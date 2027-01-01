@@ -246,7 +246,7 @@ export function shareSummaryNotes(summary) {
   const notes = [];
   if (!summary) return notes;
   const skipped = Number(summary.skipped) || 0;
-  if (skipped > 0) notes.push(`${skipped} could not be read and will not be sent.`);
+  if (skipped > 0) notes.push(`${listNames(summary.unread || []) || skipped} could not be read and will not be sent.`);
   if (summary.truncated) notes.push('Only the first 500 items are included. Share the rest again.');
   return notes;
 }
@@ -403,10 +403,13 @@ export function shareView(screen, ctx = {}) {
         closeLabel: 'Cancel',
         bar: [{ action: 'send', label: machine ? `Send to ${machine}` : 'Send', primary: true, disabled: !machine }],
       });
-    case 'empty':
-      return problem('Nothing to send', ctx.ownFiles ? 'Legion can send files, not folders.' : "The app you shared from didn't give Legion access to that.", [
-        { action: 'close', label: 'Close', primary: true },
-      ], final);
+    case 'empty': {
+      let why = "The app you shared from didn't give Legion access to that.";
+      if (screen.words) why = 'Legion can send files, not text or links.';
+      else if (ctx.takesFolders) why = 'This could not be read. Try again.';
+      else if (ctx.ownFiles) why = 'Legion can send files, not folders.';
+      return problem('Nothing to send', why, [{ action: 'close', label: 'Close', primary: true }], final);
+    }
     case 'no_machines':
       return problem('No machines yet', 'Pair a machine, then share again.', [
         { action: 'close', label: 'Close' },

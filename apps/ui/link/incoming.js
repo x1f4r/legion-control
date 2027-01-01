@@ -29,11 +29,14 @@ export function createIncoming({
     return last;
   }
 
-  /** Holds `files` and shows the share screen. A share already being sent goes on by itself. */
-  function offer(files) {
+  /**
+   * Holds `files` and shows the share screen, which also names what was `unread`. A share already
+   * being sent goes on by itself.
+   */
+  function offer(files, unread = []) {
     const groups = groupUploads(files);
-    if (groups.length === 0) return;
-    held = { id: `web-${(sequence += 1)}`, files, groups, sent: null, gone: false, open: parseRoute(hash()) };
+    if (groups.length === 0 && unread.length === 0) return;
+    held = { id: `web-${(sequence += 1)}`, files, unread, groups, sent: null, gone: false, open: parseRoute(hash()) };
     for (const watcher of watchers) watcher();
   }
 
@@ -43,16 +46,17 @@ export function createIncoming({
    */
   function expect() {
     const mine = (drops += 1);
-    return (files) => mine === drops && offer(files);
+    return (files, unread) => mine === drops && offer(files, unread);
   }
 
   const share = {
     // Their person's own, not what another app gave away.
     ownFiles: true,
+    takesFolders: true,
 
     async pending() {
       if (!held) return null;
-      const { id, groups, sent, open } = held;
+      const { id, groups, unread, sent, open } = held;
       // Files dropped while a folder is open are most likely meant for it.
       const folder = open.section === 'files' && open.view === 'folder' && open.machine && open.path;
       return {
@@ -68,7 +72,8 @@ export function createIncoming({
         })),
         textPreview: null,
         saveName: null,
-        skipped: 0,
+        skipped: unread.length,
+        unread,
         truncated: false,
         shortcutMachine: folder ? open.machine : null,
         shortcutDir: folder ? open.path : null,

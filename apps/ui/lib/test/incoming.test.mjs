@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createIncoming } from '../../link/incoming.js';
+import { readFiles } from '../file-drop.js';
 
 /** An upload queue that records what it is asked and lets the test set each state. */
 function fakeUploads() {
@@ -134,4 +135,26 @@ test('a folder that was still being read is not offered to whoever signs in next
   newer([named('new')]);
   older([named('old')]);
   assert.equal((await share.pending()).items[0].name, 'new');
+});
+
+test('what cannot be read of a drop is named, and the rest is offered', async () => {
+  const gone = (ok, fail) => fail(new Error('gone'));
+  const file = (name, give = (ok) => ok(new File(['x'], name))) => ({ name, isFile: true, file: give });
+  const folder = (name, children) => ({
+    name,
+    isDirectory: true,
+    createReader: () => ({ readEntries: children ? (ok) => ok(children.splice(0, 1)) : gone }),
+  });
+  const drop = (...entries) => ({
+    items: entries.map((entry) => ({ kind: 'file', webkitGetAsEntry: () => entry, getAsFile: () => null })),
+  });
+  const { offer, share, shown } = setup();
+  const some = await readFiles(drop(folder('trip', [file('a'), folder('locked'), file('b', gone), file('c')])));
+  offer(some.files, some.unread);
+  const held = await share.pending();
+  assert.deepEqual([held.count, held.totalBytes, held.skipped, held.unread], [1, 2, 2, ['trip/locked', 'trip/b']]);
+  const none = await readFiles(drop(folder('locked')));
+  offer(none.files, none.unread);
+  assert.equal(shown(), 2);
+  assert.equal((await share.pending()).count, 0);
 });

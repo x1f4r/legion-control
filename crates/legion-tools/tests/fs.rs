@@ -633,6 +633,21 @@ async fn write_supports_modes_parents_base64_expect_hash_and_redacts_audit() {
         ErrorCode::Exists
     );
 
+    // So does a directory, whose name is as taken; only replacing one is a wrong argument.
+    for (mode, code) in [
+        ("create", ErrorCode::Exists),
+        ("overwrite", ErrorCode::InvalidArgs),
+    ] {
+        let err = f
+            .call(
+                "fs.write",
+                json!({"path": f.p(nested.parent().unwrap()), "content": "x", "mode": mode}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, code, "{mode}");
+    }
+
     // `expect_hash` mismatch fails with `conflict` and a hint.
     let conflict = f
         .call(

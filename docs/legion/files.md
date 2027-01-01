@@ -530,11 +530,13 @@ The interface's content security policy grows by exactly what this needs: `img-s
   `fs.write` with `mode: "create"`. A larger file grows in pieces of up to 2.75 MiB, sized to take
   about 1.5 seconds each, in a hidden `.legion-put-<random>.legion-part` beside its destination, and
   `fs.move` gives it its name when every byte is there. A taken name becomes `name (2).ext`, and
-  a backslash in a name becomes `_` unless the machine says it does not run Windows. When an answer
-  is lost, `fs.stat` says how much arrived before anything is sent again. The size is checked
-  after every piece and at the end; unlike the app there is no BLAKE3 comparison. A folder is one row
-  in Activity, and never merges into one of the same name. Closing the page ends its uploads, so the
-  browser asks first.
+  a backslash in a name becomes `_` unless the machine says it does not run Windows, with a number
+  where that name is taken beside it. When an answer is lost, `fs.stat` says how much arrived before
+  anything is sent again. The size is checked after every piece and at the end; unlike the app there
+  is no BLAKE3 comparison. A folder is one row in Activity, and never merges into one of the same
+  name. Going on after a pause or a failure, `fs.stat` checks each file already sent, and what is
+  gone is sent again. What the browser cannot read of a drop is named on the share screen, and the
+  rest is sent. Closing the page ends its uploads, so the browser asks first.
 - **Share to Legion** (Android app; desktops hand files over through
   `transfers/desktop_share.rs`, see [platforms](platforms.md)): Legion appears in Android's share sheet (an `activity-alias`
   for `SEND` and `SEND_MULTIPLE`, no new activity). Everything an intent carries is untrusted: only
@@ -546,7 +548,7 @@ The interface's content security policy grows by exactly what this needs: `img-s
   the allowed roots for a confined role, then the last folder used on that machine), queued as
   one batch through the same upload queue as "Add from this device", with a "Preparing" phase
   while each file is checked before sending. Back cancels before sending and hides while sending;
-  the send carries on in the background. Text and links show "Nothing to send" for now.
+  the send carries on in the background. Text and links show "Nothing to send" for now, with the reason.
 - **Share to Legion** (iPhone and iPad app): the share sheet offers "Open in Legion" for files, and
   for nothing else. iOS lends a file for a moment, so Legion copies it at once below `transfers/` in
   its own data, where it stays until it has been sent or the share is dropped, also across a

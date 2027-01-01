@@ -303,6 +303,8 @@ shareTest('radio keys, unavailable rows, press feedback, and focus', async ({ br
   assert.equal(await pi.evaluate((el) => getComputedStyle(el).opacity), '0.45');
   await pi.click({ force: true });
   assert.equal(await pi.getAttribute('aria-checked'), 'false', 'An unavailable machine cannot be chosen');
+  await page.keyboard.press('Enter');
+  assert.equal(await page.locator('.share').getAttribute('data-state'), 'choose', 'Enter on it does not send to another machine');
 
   const group = page.getByRole('radiogroup', { name: 'To' });
   assert.equal(await group.count(), 1);
