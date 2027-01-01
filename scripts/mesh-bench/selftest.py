@@ -201,9 +201,10 @@ def line_checks(network, name, wanted, client, server, part, port=WEB):
         times = sorted(float(value) for value in re.findall(r"time=([\d.]+)", answer))
         near(times[len(times) // 2] if times else None, rtt, f"{way}, round trip by ping", "ms")
     for direction in ("up", "down"):
-        # Time to fill the line first: many round trips where they are long.
+        # Time to fill the line first: many round trips where they are long. One connection alone may
+        # take it for full too early, and then needs longer than this.
         skip = 1 + rtt / 30
-        found = network.probe(client, "tcp", direction, server, port, str(skip + 4), str(skip))
+        found = network.probe(client, "tcp", direction, server, port, str(skip + 4), str(skip), "4")
         if wanted["loss"]:
             # TCP takes loss for a full line and slows down, so here it only has to get through.
             check(found.get("mbits", 0) > 1, f"{way}, TCP {direction}: {found.get('mbits', found)} Mbit/s in spite of the loss")

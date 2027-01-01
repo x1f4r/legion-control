@@ -6,7 +6,7 @@ probe.py wait-udp <host> <port>        until a UDP server answers what every QUI
 probe.py connect <host> <port>         can a TCP connection be opened? And its round trip in ms
 probe.py hold <host> <port> <seconds>  does the other side end a TCP connection within that time?
 probe.py ask <host> <port>             does a UDP server answer? And the address it sees
-probe.py tcp <up|down> <host> <port> <seconds> <skip>
+probe.py tcp <up|down> <host> <port> <seconds> <skip> [connections]
 probe.py udp <up|down> <host> <port> <Mbit/s> <packets> <payload>
 probe.py punch <relay> <port> <other port> <name> <peer>
                                        try to reach the peer by UDP through the routers of both
@@ -26,6 +26,7 @@ import struct
 import sys
 import threading
 import time
+from concurrent import futures
 
 # What the line counts of a packet beside its payload: Ethernet, IPv4, and UDP.
 UDP_AROUND = 14 + 20 + 8
@@ -285,9 +286,15 @@ def ask(host, port):
     return {"seen": who_am_i(udp_socket(), (socket.gethostbyname(host), int(port)))}
 
 
-def tcp(direction, host, port, seconds, skip):
-    seconds, skip = float(seconds), float(skip)
-    sock, lines = request(host, int(port), {"do": f"tcp-{direction}", "seconds": seconds, "skip": skip})
+def tcp(direction, host, port, seconds, skip, connections=1):
+    """The rate of all connections together, each of which sends as much as it can."""
+    with futures.ThreadPoolExecutor(int(connections)) as pool:
+        rates = list(pool.map(lambda _: one_tcp(direction, host, int(port), float(seconds), float(skip))["mbits"], range(int(connections))))
+    return {"mbits": sum(rates)}
+
+
+def one_tcp(direction, host, port, seconds, skip):
+    sock, lines = request(host, port, {"do": f"tcp-{direction}", "seconds": seconds, "skip": skip})
     with sock:
         if direction == "down":
             return swallow(sock, skip, seconds)
