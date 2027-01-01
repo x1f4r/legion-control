@@ -3,8 +3,8 @@
 //! System and process figures come from `sysinfo` and `legion_os::hardware`, whose reads block on
 //! the file system or the kernel, so every read runs on the blocking pool or in a bounded probe
 //! task and the async runtime keeps serving other calls. CPU usage is a rate, which takes two
-//! samples a short interval apart; hardware probes run concurrently during that interval so
-//! `sys.info` and `sys.procs` stay as fast as their slowest single probe.
+//! samples a short interval apart; [`usage`] keeps one for the next call, and the probes run at the
+//! same time, so `sys.info` and `sys.procs` are as fast as their slowest single probe.
 //!
 //! One rule for every result of the `sys` and `exec` families: a field that may have no value is
 //! left out when it has none, never sent as `null`, so a caller tests for presence and never for
@@ -12,8 +12,10 @@
 
 pub(crate) mod disks;
 mod probe;
+mod usage;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use legion_core::proto::{Effect, ErrorBody, ErrorCode};
@@ -25,8 +27,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sysinfo::{
-    CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind,
-    System, ThreadKind, UpdateKind, Users,
+    MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, ThreadKind,
+    UpdateKind, Users,
 };
 
 pub use disks::Disk;
@@ -58,8 +60,8 @@ pub fn register(registry: &mut Registry) {
     );
 }
 
-/// How long apart the two CPU samples are taken. `sysinfo` needs at least 200 ms on some
-/// platforms before a difference means anything.
+/// The least time between two CPU samples. `sysinfo` needs 200 ms on some platforms before a
+/// difference means anything.
 const CPU_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// How long a single `pid` call waits before escalating to force.
@@ -172,7 +174,8 @@ pub struct Cpu {
     pub model: String,
     /// Logical cores.
     pub cores: usize,
-    /// Usage across all cores over a quarter of a second, in percent.
+    /// Usage across all cores since the last call, or over a quarter of a second when that was more
+    /// than 10 seconds ago, in percent.
     pub usage_pct: f64,
     /// The load average over 1, 5 and 15 minutes; Windows has none.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -241,65 +244,31 @@ async fn collect_info_with_sample_interval(
     let disk_task =
         want_disks.then(|| tokio::spawn(disks::probe_disks_bounded(disks::DISK_PROBE_TIMEOUT)));
 
-    let system = if want_cpu || want_memory {
-        let mut kind = RefreshKind::nothing();
-        if want_cpu {
-            kind = kind.with_cpu(CpuRefreshKind::nothing().with_usage());
-        }
-        if want_memory {
-            kind = kind.with_memory(MemoryRefreshKind::everything());
-        }
-        let sys = blocking(move || {
-            let mut system = System::new_with_specifics(kind)
-                .map_err(|error| failed("read the processor and memory figures", &error))?;
-            if want_cpu {
-                system.refresh_cpu_usage();
-            }
-            Ok(system)
-        })
-        .await?;
-        if want_cpu {
-            tokio::time::sleep(cpu_sample_interval).await;
-        }
-        Some(sys)
+    let cpu = if want_cpu {
+        Some(usage::cpu(cpu_sample_interval).await?)
     } else {
         None
     };
 
     let windows = ctx.os() == "windows";
     let (mut cpu, memory, os_parts, hostname, uptime_s, boot_id) = blocking(move || {
-        let mut system = system;
-        let cpu = if want_cpu {
-            let sys = system.as_mut().ok_or_else(|| {
-                ErrorBody::new(ErrorCode::Internal, "CPU state was not initialised.")
-            })?;
-            sys.refresh_cpu_usage();
-            let model = sys
-                .cpus()
-                .first()
-                .map(|cpu| cpu.brand().trim().to_owned())
-                .unwrap_or_default();
-            let load = if windows {
+        let cpu = cpu.map(|cpu| Cpu {
+            model: cpu.model,
+            cores: cpu.cores,
+            usage_pct: round1(cpu.usage_pct),
+            load: if windows {
                 None
             } else {
                 System::load_average()
                     .ok()
                     .map(|load| [round2(load.one), round2(load.five), round2(load.fifteen)])
-            };
-            Some(Cpu {
-                model,
-                cores: sys.cpus().len(),
-                usage_pct: round1(f64::from(sys.global_cpu_usage())),
-                load,
-                temperature_c: None,
-            })
-        } else {
-            None
-        };
+            },
+            temperature_c: None,
+        });
         let memory = if want_memory {
-            let sys = system.as_ref().ok_or_else(|| {
-                ErrorBody::new(ErrorCode::Internal, "Memory state was not initialised.")
-            })?;
+            let kind = RefreshKind::nothing().with_memory(MemoryRefreshKind::everything());
+            let sys = System::new_with_specifics(kind)
+                .map_err(|error| failed("read the memory figures", &error))?;
             Some(Memory {
                 total: sys.total_memory(),
                 used: sys.used_memory(),
@@ -476,8 +445,8 @@ pub struct Proc {
     /// The account it runs as, when that can be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
-    /// CPU usage over a quarter of a second, in percent of one core, so a busy process on several
-    /// cores can pass 100.
+    /// CPU usage since the last call, or over a quarter of a second when that was more than 10
+    /// seconds ago, in percent of one core, so a busy process on several cores can pass 100.
     pub cpu_pct: f64,
     /// Resident memory, in bytes.
     pub memory: u64,
@@ -572,18 +541,14 @@ async fn procs(_ctx: &Ctx, args: ProcsArgs) -> Result<Procs, ToolError> {
         .with_cmd(UpdateKind::OnlyIfNotSet)
         .with_user(UpdateKind::OnlyIfNotSet)
         .without_tasks();
-    let mut system = blocking(move || {
-        let mut system = System::new().map_err(|error| failed("list the processes", &error))?;
-        system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
-        Ok(system)
-    })
-    .await?;
-    tokio::time::sleep(CPU_SAMPLE_INTERVAL).await;
+    let earlier = usage::earlier_proc_times(CPU_SAMPLE_INTERVAL).await?;
     let gpu_mem = gpu_mem_task.await.unwrap_or_default();
     let filter = args.filter.map(|filter| filter.to_lowercase());
     let sort = args.sort;
     let mut list = blocking(move || {
-        system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+        let mut system = System::new().map_err(|error| failed("list the processes", &error))?;
+        let times = Arc::new(usage::ProcTimes::read(&mut system, refresh));
+        usage::keep_proc_times(&times, CPU_SAMPLE_INTERVAL);
         let self_pids = procid::self_and_ancestors();
         let self_uid = legion_os::user::effective_uid()
             .map(|u| u.to_string())
@@ -640,7 +605,7 @@ async fn procs(_ctx: &Ctx, args: ProcsArgs) -> Result<Procs, ToolError> {
                     name,
                     cmd,
                     user,
-                    cpu_pct: round1(f64::from(process.cpu_usage())),
+                    cpu_pct: round1(times.usage_since(&earlier, pid)),
                     memory: process.memory(),
                     gpu_memory: gpu_mem.get(&pid).copied(),
                     start_time: rfc3339(process.start_time()),
