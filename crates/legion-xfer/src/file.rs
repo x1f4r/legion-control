@@ -892,13 +892,6 @@ impl PutSession {
         // It is placed by name, which others can write to or give to another file while it waits for
         // an answer.
         hashed.check_named(&self.partial)?;
-        // Any other way to place it asks about the name it finds for the file.
-        if self.if_exists == IfExists::Replace
-            && let Err(refused) = check_target(&self.target)
-        {
-            self.discard();
-            return Err(refused);
-        }
         // Not before it is sure to be placed: a partial file that stays must stay private, and
         // writable for the next attempt.
         if let Err(err) = hashed.set_mode(final_mode) {
@@ -907,19 +900,27 @@ impl PutSession {
         }
 
         let mut changed = false;
-        let outcome = match place_file_with_state(
-            &self.state_dir,
-            &self.partial,
-            &self.target,
-            self.if_exists,
-            |candidate| {
-                check_target(candidate)?;
-                // It can take thousands of names to find one that is free.
-                hashed
-                    .check_named(&self.partial)
-                    .inspect_err(|_| changed = true)
-            },
-        ) {
+        // The other ways to place it ask about each name they try.
+        let may_replace = match self.if_exists {
+            IfExists::Replace => check_target(&self.target),
+            _ => Ok(()),
+        };
+        let placed = may_replace.and_then(|()| {
+            place_file_with_state(
+                &self.state_dir,
+                &self.partial,
+                &self.target,
+                self.if_exists,
+                |candidate| {
+                    check_target(candidate)?;
+                    // It can take thousands of names to find one that is free.
+                    hashed
+                        .check_named(&self.partial)
+                        .inspect_err(|_| changed = true)
+                },
+            )
+        });
+        let outcome = match placed {
             Ok(outcome) => outcome,
             Err(err) => {
                 if !changed
@@ -2685,11 +2686,12 @@ mod tests {
             ..PutQuestions::default()
         };
         // The disk, or a policy, can refuse another name than the one asked for.
-        let check_target = |_: &Path| {
-            Err(Error::Io {
+        let check_target = |name: &Path| match name == target {
+            true => Ok(()),
+            false => Err(Error::Io {
                 path: None,
                 source: io::Error::other("the disk failed"),
-            })
+            }),
         };
         let rest = &data[usize::try_from(offset).unwrap()..];
         let ended = session.finish_asking(hash, rest, Some(0o444), check_target, questions);
