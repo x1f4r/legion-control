@@ -515,3 +515,82 @@ manageTest('no token is made before the names a machine has are known', {}, asyn
   await button('Try again').click();
   await button('Make a token').waitFor();
 });
+
+manageTest('shared settings: what did not arrive is not sent on', {}, async ({ page, open, button, sheet }) => {
+  await open('sync', 'fleet,spread');
+  await fail(page, 'studio:policy.toml');
+  await button('Make the same').click();
+  await button('Make the same', sheet).click();
+  await page.getByText('Roles from studio did not reach tower and pi').waitFor();
+  // A device that came in now would act under the old roles.
+  await page.getByText('Paired devices from studio did not reach tower and pi').waitFor();
+  const sent = (await changes(page, 'fleet.sync')).filter((c) => c.direction === 'push').flatMap((c) => c.documents);
+  assert.deepEqual([...new Set(sent)], ['favorites.toml']);
+});
+
+manageTest('a role is given while another machine hangs, and who did not answer is named', {}, async ({ page, open, button, sheet }) => {
+  await open('agents');
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool, on }) => (tool === 'config.read' && on === 'pi' ? new Promise(() => {}) : null);
+  });
+  await button('Connect Codex on tower').click();
+  await sheet.getByText('laptop, nas and pi did not say what it may do there.').waitFor();
+  await button('Connect', sheet).click();
+  await button('Disconnect Codex on tower').waitFor();
+
+  await open('tokens');
+  await page.evaluate(() => window.__LEGION_MOCK__.setMachineReachable('pi', false));
+  await button('Make a token').click();
+  await sheet.getByText(/did not say what this name may do there/).waitFor();
+});
+
+manageTest('what was done without an answer keeps its role, and is not called undone', {}, async ({ page, open, button, sheet }) => {
+  await open('agents');
+  await fail(page, 'lost:agent.add');
+  await button('Connect Codex on tower').click();
+  await sheet.getByRole('radio', { name: /^Change files/ }).check();
+  await button('Connect', sheet).click();
+  await button('Disconnect Codex on tower').waitFor();
+  assert.equal((await changes(page, 'config.write')).length, 1);
+
+  await open('tokens');
+  await fail(page, 'lost:token.add');
+  await button('Make a token').click();
+  await sheet.getByLabel('Name').fill('work');
+  await button('Make it', sheet).click();
+  await sheet.getByText(/work was made, but the token itself did not arrive/).waitFor();
+
+  await go(page, '#/settings/connections/incoming/Work%20laptop');
+  await page.getByRole('radio', { name: /^Change files/ }).check();
+  await fail(page, 'lost:device.set');
+  await button('Save').click();
+  await page.getByText('pi, studio, laptop and nas may not have got this').waitFor();
+  await fail(page, 'lost:device.remove');
+  await button('Remove').click();
+  await button('Remove', sheet).click();
+  await page.getByText(/may still let it in until settings are shared/).waitFor();
+
+  // Its code was never seen, so the invite is taken back.
+  await go(page, '#/settings/connections/invite');
+  await page.getByLabel('Name for this device').fill('tablet');
+  await fail(page, 'lost:device.invite');
+  await button('Make invite').click();
+  await page.getByText('tower stopped answering before this was done.').waitFor();
+  assert.equal((await changes(page, 'device.remove')).length, 2);
+});
+
+manageTest('a token that was made while the person looked elsewhere waits for them', {}, async ({ page, open, button, sheet }) => {
+  await open('tokens');
+  await button('Make a token').click();
+  await sheet.getByLabel('Name').fill('work');
+  await holdAnswer(page, 'token.add');
+  await button('Make it', sheet).click();
+  await go(page, '#/settings/about');
+  await page.locator('.manage').waitFor({ state: 'detached' });
+  await letAnswer(page);
+  await page.locator('.toast-banner', { hasText: 'work is made.' }).waitFor();
+  await go(page, '#/actions/tokens');
+  await sheet.locator('.manage-secret').waitFor();
+  await button('Done', sheet).click();
+  await sheet.waitFor({ state: 'detached' });
+});
