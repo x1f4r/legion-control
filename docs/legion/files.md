@@ -523,7 +523,8 @@ The interface's content security policy grows by exactly what this needs: `img-s
   numbered `name (2).ext` sibling on `exists` when the node advertises `if_exists`, and keeping an
   `fs.stat` pre-check for older nodes that do not), remote `.legion-part` resume and BLAKE3
   verification.
-- **Share to Legion** (Android app): Legion appears in Android's share sheet (an `activity-alias`
+- **Share to Legion** (Android app; desktops hand files over through
+  `transfers/desktop_share.rs`, see [platforms](platforms.md)): Legion appears in Android's share sheet (an `activity-alias`
   for `SEND` and `SEND_MULTIPLE`, no new activity). Everything an intent carries is untrusted: only
   `content:` addresses from another app are taken (never `file:`, never Legion's own provider), at
   most 500 items. Each item is opened at once and its descriptor held, so the send survives the

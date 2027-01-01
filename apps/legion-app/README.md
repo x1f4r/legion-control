@@ -8,7 +8,7 @@ an internal `Backend` trait.
 ## What the app does
 
 - **Pairing and SSH transport:** On every platform, the app enrols with a node from a single-use
-  `legion pair` invite (via camera QR scan on Android or pasted invite text), generates an Ed25519
+  `legion pair` invite (by camera, as an image on a desktop, or as pasted text), generates an Ed25519
   device key on first use, and keeps its configuration (`LinkConfig`, active node, and node
   metadata) in `legion-app.json` inside the platform app data directory.
 - **Desktop local pipe:** On Linux, macOS and Windows, if a `legion` binary is present on an
@@ -93,7 +93,9 @@ fixed log line.
   (`barcode-scanner:allow-check-permissions`, `allow-request-permissions`, `allow-scan`,
   `allow-cancel`), so when `scan_invite` returns `mode: "use_plugin"`, the interface invokes
   `plugin:barcode-scanner|scan` directly.
-- **Desktop:** `scan_invite` opens a native PNG or JPEG file picker and returns
+- **Desktop:** With a camera, the interface shows its picture (`apps/ui/views/scan.js`) and hands
+  grey frames to `scan_invite_frame`, which finds the code with `rqrr`. Nothing leaves the process.
+  Without one, `scan_invite` opens a native PNG or JPEG file picker and returns
   `{ "mode": "scanned", "content": "<invite>" }`. Confirm the pairing target.
   You can also paste an invite or use the local `legion rpc` pipe.
 
@@ -124,7 +126,12 @@ fixed log line.
   Machine backups.
 - **Desktop window and single instance:** Desktop builds default to `1080x740` (above the `820px`
   wide-layout breakpoint) with a `360x540` minimum and register `tauri-plugin-single-instance` so
-  a second launch focuses the existing main window.
+  a second launch focuses the existing main window. `window.rs` remembers place, size, zoom and the
+  theme for the frame in `window.json`, and keeps the window hidden until it has all of them, so it
+  opens without a flash. On macOS the title bar lies over the page, and `menu.rs` fills the menu bar.
+- **Files from the system:** files dropped on the window or the Dock icon, opened with Legion or
+  passed as arguments go to the share screen that Android's share sheet uses
+  (`transfers/desktop_share.rs`). `windows/send-to.nsh` adds the "Send to" entry on Windows.
 - **WebView isolation and Content Security Policy:** `tauri.conf.json` enforces `default-src 'none'`,
   restricts scripts, styles and images to `'self'` plus `tauri:` (needed for Apple `WKWebView`
   custom-scheme assets), opens `img-src` and `media-src` only to `http://127.0.0.1:*` across all
@@ -189,7 +196,7 @@ fixed log line.
   - **Desktop (Linux, macOS, Windows):** downloads land in the user's Downloads folder, uploads use
     the native file dialog (`rfd`), "Open in another app" uses `open`. Closing the window while the
     queue is active hides the window, sends a system notification, and exits automatically once no
-    active transfers remain; quitting outright asks for confirmation first.
+    active transfers remain. Ended transfers and jobs are announced while another window has focus; quitting outright asks for confirmation first.
   - **iOS and iPadOS:** runs in foreground, pauses on `WindowEvent::Suspended`, resumes on
     `WindowEvent::Resumed` (also probing/recovering the loopback content listener), exposes
     `Documents/Downloads` in Apple Files (`UIFileSharingEnabled` and

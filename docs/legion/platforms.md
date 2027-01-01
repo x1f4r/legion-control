@@ -89,7 +89,11 @@ and any alternative here. An implementation gap stays open until it has an equiv
 | Feature | Android | iOS and iPadOS | macOS | Windows | Linux | Browser and home screen |
 | --- | --- | --- | --- | --- | --- | --- |
 | Run tools on this device | Controller only | Controller only | Local node | Local node | Local node | Served node only |
-| Pair with an invite | Camera or text | Camera or text | QR image or text | QR image or text | QR image or text | Token instead |
+| Pair with an invite | Camera or text | Camera or text | Camera, image or text | Camera, image or text | Camera, image or text | Token instead |
+| Take files from the system | Share sheet | Not yet | Dock, Open With, drop | Send to, drop | Open With, drop | No |
+| Notice when a transfer ends | Yes | Not yet | When in another window | When in another window | When in another window | Page must be open |
+| Notice when a job ends | Not yet | Not yet | When in another window | When in another window | When in another window | Not yet |
+| Keys for places, full screen and zoom | No | No | Menu bar | Ctrl and F11 | Ctrl and F11 | The browser's own |
 | Background music and system controls | Native session | Native Now Playing | Media Session | Media Session | Media Session | Media Session |
 | Keep screen awake during video | Window flag | Idle timer | caffeinate | Display request | Portal or ScreenSaver | Screen Wake Lock |
 | Picture in picture | Native | WebKit | Web view | Web view | Web view | Browser API |
@@ -97,7 +101,12 @@ and any alternative here. An implementation gap stays open until it has an equiv
 
 - **Local control and pairing.** Mobile apps run in a sandbox without the node's system access.
   A browser connects over HTTPS with a token and has no local process or SSH pipe. Desktop apps
-  can import an invite image without a camera. Live camera capture is still mobile-only.
+  read the code through a camera too, or from an image where there is none.
+- **Window and system.** The desktop window takes the theme chosen in Appearance, frame included, and
+  opens where it was closed. Wayland keeps a window's place to itself, so there only the size comes
+  back. Files from the system go to the same screen as Android's share sheet; folders are left out,
+  since a share carries files. An app that is not open gets no notice, and macOS shows notices under
+  the name of Script Editor, because its own need a signed app.
 - **[Playback](player.md).** Desktop and browser music continues across views. Hiding or closing
   the desktop window pauses it. Browsers can suspend a tab. System controls and floating video
   depend on the actions and APIs exposed by the browser or embedded web view. Android also
