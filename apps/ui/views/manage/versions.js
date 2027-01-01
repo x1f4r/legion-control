@@ -1,7 +1,7 @@
 // Update Legion: which version every machine runs, and bringing them all to the newest.
 
 import { html, useEffect } from '../../vendor/preact-htm.js';
-import { describeUpdate, summarizeVersions } from '../../lib/manage.js';
+import { describeUpdate, makeSure, summarizeVersions } from '../../lib/manage.js';
 import { Notice } from '../common.js';
 import { keepState, sayLate } from '../kept.js';
 import { Gaps, Headline, mayUse, useFleetRead, Waiting } from './parts.js';
@@ -11,11 +11,16 @@ const updates = keepState();
 const HERE = 'versions';
 const isUpdating = ({ runs = {}, all = false }) => all || Object.values(runs).some((r) => r.state === 'busy');
 
-async function update({ link, capsStore }, machine) {
+async function update({ link, capsStore }, machine, next) {
   const put = (run) => updates.patch(HERE, { runs: { ...updates.get(HERE).runs, [machine]: run } });
   put({ state: 'busy' });
   try {
-    const result = await link.call('meta.update', {}, { on: machine });
+    const result = await makeSure(machine, () => link.call('meta.update', {}, { on: machine }), async () => {
+      const { version } = await link.call('meta.version', {}, { on: machine });
+      // What runs there can still be the old one, which says nothing about the one that starts next.
+      if (version !== next) throw version;
+      return { installed_version: next };
+    });
     put({ state: 'done', version: result?.installed_version, note: result?.note });
     capsStore.invalidate(machine);
   } catch (error) {
@@ -50,8 +55,8 @@ export function VersionsScreen(props) {
   // One after the other, and last the machine every other one is reached through.
   async function updateAll() {
     updates.patch(HERE, { all: true });
-    const names = ready.map((r) => r.machine).sort((a, b) => Number(a === nodeInfo?.node) - Number(b === nodeInfo?.node));
-    for (const name of names) await update(props, name);
+    const isNode = (r) => Number(r.machine === nodeInfo?.node);
+    for (const r of [...ready].sort((a, b) => isNode(a) - isNode(b))) await update(props, r.machine, r.next);
     updates.patch(HERE, { all: false });
     onRefreshFleet?.();
   }
@@ -80,7 +85,7 @@ export function VersionsScreen(props) {
         ${rows.map((row) => html`<${VersionRow} key=${row.machine} row=${row} technical=${technical}
           can=${mayUse(props, row.machine, 'meta.update')} locked=${updating} only=${ready.length === 1}
           onUpdate=${async () => {
-            await update(props, row.machine);
+            await update(props, row.machine, row.next);
             onRefreshFleet?.();
           }} />`)}
       </div>

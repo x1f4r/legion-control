@@ -2,13 +2,21 @@
 
 import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { leaveScreenFor } from '../../lib/history.js';
-import { nameFoundProjects } from '../../lib/manage.js';
+import { joinNames, makeSure, nameFoundProjects } from '../../lib/manage.js';
 import { routeHref } from '../../lib/route.js';
 import { Notice } from '../common.js';
 import { Outcome } from '../connection-parts.js';
 import { sayLate } from '../kept.js';
 import { busyProject, cloneProject } from '../projects.js';
 import { FormSheet, Gaps, MachineSelect, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
+
+/** Calls `tool` for a project. When the answer is lost, `isDone` reads it from the machine's list. */
+const set = (link, machine, tool, args, isDone) =>
+  makeSure(
+    machine,
+    () => link.call(tool, args, { on: machine }),
+    async () => isDone((await link.call('proj.list', {}, { on: machine })).projects.find((p) => p.name === args.name)),
+  );
 
 export function AddProjectScreen(props) {
   const { item = null, inMachine = false, link, capsStore, snapshot, nodeInfo, onRequestConfirm, onRegisterRefresh } = props;
@@ -27,7 +35,7 @@ export function AddProjectScreen(props) {
   const turn = useRef(0);
   // Moves when another machine is shown, or none any more. What ends after that belongs elsewhere.
   const place = useRef(0);
-  const { reads, reload } = useFleetRead({ capsStore, machines, tool: 'proj.list' });
+  const { reads, reload, change } = useFleetRead({ capsStore, machines, tool: 'proj.list' });
 
   async function look(where = folder) {
     if (!machine) return;
@@ -71,7 +79,7 @@ export function AddProjectScreen(props) {
     let failed = null;
     try {
       for (const p of projects) {
-        await link.call('proj.add', { name: p.name, path: p.path, ...(p.repo ? { repo: p.repo } : {}) }, { on: machine });
+        await set(link, machine, 'proj.add', { name: p.name, path: p.path, ...(p.repo ? { repo: p.repo } : {}) }, (now) => now?.path === p.path);
       }
     } catch (err) {
       failed = err;
@@ -89,8 +97,8 @@ export function AddProjectScreen(props) {
       summary: 'Its files stay where they are.',
       confirmLabel: 'Forget',
       async onConfirm() {
-        await link.call('proj.remove', { name: project.name }, { on: machine });
-        await again(here);
+        await change(machine, () => set(link, machine, 'proj.remove', { name: project.name }, (now) => !now?.path));
+        if (here === place.current) await look();
       },
     });
   }
@@ -99,7 +107,9 @@ export function AddProjectScreen(props) {
   // Adding goes by the names the machine already has, so it waits for them.
   const { value: list, error: unread } = reads.get(machine) || {};
   const known = list?.projects || [];
-  const fresh = nameFoundProjects((found?.found || []).filter((p) => !p.already_listed && !p.error), known);
+  const isNew = (found?.found || []).filter((p) => !p.already_listed);
+  const fresh = nameFoundProjects(isNew.filter((p) => !p.error), known);
+  const closed = isNew.filter((p) => p.error).map((p) => p.name);
   const listed = known.filter((p) => p.path);
   const mayAdd = mayUse(props, machine, 'proj.add');
   return html`
@@ -138,9 +148,10 @@ export function AddProjectScreen(props) {
                 )}
               </div>
             `
-          : error
+          : error || closed.length
             ? null
             : html`<p class="manage-gaps">${listed.length ? 'No other git folder there.' : 'No git folder there.'}</p>`}
+      ${closed.length ? html`<p class="manage-gaps">${joinNames(closed)} could not be read.</p>` : null}
       ${mayAdd
         ? html`<div class="manage-actions">
             ${fresh.length > 1
@@ -204,7 +215,7 @@ function CloneForm({ machine: first, places, link, read, reload, onClose, onStar
       onSubmit=${async () => {
         const busy = busyProject(machine);
         if (busy) throw { code: 'busy', message: `${machine} is still working on ${busy}.`, hint: null };
-        await link.call('proj.add', { name, repo: repo.trim() }, { on: machine });
+        await set(link, machine, 'proj.add', { name, repo: repo.trim() }, (now) => now?.repo === repo.trim());
         onStarted(machine, name);
       }}>
       <${TextField} label="Address" value=${repo} placeholder="https://git.example/me/notes.git" inputmode="url"
