@@ -234,7 +234,7 @@ export function CommandComposer({
   return html`
     <div class="composer" data-hold=${running || undefined}>
       ${state?.error ? html`<${Notice} error=${state.error} onDismiss=${() => onStateChange({ error: null })} />` : null}
-      <form class="prompt" onSubmit=${submit}>
+      <form id="command-line" class="prompt" onSubmit=${submit}>
         <input
           ref=${inputRef}
           type="text"
@@ -282,8 +282,9 @@ export function CommandComposer({
                     <input
                       class="input plain"
                       type="text"
+                      form="command-line"
                       value=${jobName}
-                      disabled=${running}
+                      readonly=${running}
                       onInput=${(e) => onStateChange({ jobName: e.target.value })}
                       placeholder="Name, optional"
                       aria-label="Name for background task"

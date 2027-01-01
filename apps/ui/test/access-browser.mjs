@@ -442,7 +442,7 @@ accessTest('a command says only what it will do while it starts and runs', DESK,
   await keep.check();
   await line.fill('make');
   await holdAnswer(page, 'job.start');
-  await line.press('Enter');
+  await page.getByLabel('Name for background task').press('Enter');
   await page.getByRole('button', { name: 'Starting', exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: 'Stop', exact: true }).count(), 0, 'nothing to stop yet');
   await letAnswer(page, 'job.start');
