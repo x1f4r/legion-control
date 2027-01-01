@@ -16,7 +16,7 @@ import {
 } from '../lib/proc.mjs';
 import { summarizeSamples } from '../lib/stats.mjs';
 
-function findBrowser() {
+export function findBrowser() {
   if (process.env.LEGION_CHROME && fs.existsSync(process.env.LEGION_CHROME)) {
     return process.env.LEGION_CHROME;
   }
@@ -33,7 +33,7 @@ function findBrowser() {
   throw new Error('No Chromium or Chrome binary found; set LEGION_CHROME.');
 }
 
-async function loadPlaywright(repoRoot) {
+export async function loadPlaywright(repoRoot) {
   const pkgPath = path.join(repoRoot, 'apps', 'ui', 'test', 'node_modules', 'playwright-core', 'index.mjs');
   if (!fs.existsSync(pkgPath)) {
     throw new Error(`playwright-core not found at ${pkgPath}`);

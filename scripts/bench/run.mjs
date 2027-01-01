@@ -9,7 +9,7 @@
 //   --compare <path>       Optional baseline binary for interleaved A/B comparison
 //   --label <name>         Display label for candidate binary
 //   --compare-label <name> Display label for baseline binary (default: baseline)
-//   --suite <list>         Comma-separated subset of: stream,http-content,fs-tools,cold-start,ui-browser
+//   --suite <list>         Comma-separated subset of: stream,http-content,fs-tools,cold-start,ui-browser,ui-start
 //   --case <list>          Optional comma-separated subset of case IDs within selected suites
 //   --runs <n>             Override run count per benchmark case
 //   --scratch <dir>        Scratch/fixture directory (default: ~/.cache/legion-perf/work)
@@ -29,11 +29,12 @@ import { runFsToolsSuite } from './suites/fs_tools.mjs';
 import { runHttpContentSuite } from './suites/http_content.mjs';
 import { runStreamSuite } from './suites/stream.mjs';
 import { runUiBrowserSuite } from './suites/ui_browser.mjs';
+import { runUiStartSuite } from './suites/ui_start.mjs';
 
 const BENCH_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(BENCH_DIR, '..', '..');
 
-const ALL_SUITES = ['stream', 'http-content', 'fs-tools', 'cold-start', 'ui-browser'];
+const ALL_SUITES = ['stream', 'http-content', 'fs-tools', 'cold-start', 'ui-browser', 'ui-start'];
 
 function parseArgs(argv) {
   const opts = {
@@ -190,6 +191,7 @@ async function main() {
     'fs-tools': runFsToolsSuite,
     'cold-start': runColdStartSuite,
     'ui-browser': runUiBrowserSuite,
+    'ui-start': runUiStartSuite,
   };
 
   const jsonPath = path.join(outDir, 'results.json');
