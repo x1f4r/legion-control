@@ -394,7 +394,7 @@ textarea {
 }
 
 /* The glyph, not its press area, lines up with the edge of the content. */
-.top > .btn.icon:last-of-type {
+.top > .btn.icon:not(:has(~ .btn.icon)) {
   margin-inline-end: -11px;
 }
 
@@ -412,6 +412,14 @@ textarea {
 
 .top.sub h1 small {
   margin-top: 0;
+}
+
+.top.sub h1:not(:has(small)) {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .top.sub .btn.icon {
@@ -922,7 +930,7 @@ small code,
 .more summary {
   display: inline-flex;
   align-items: center;
-  min-height: 36px;
+  min-height: var(--tap);
   color: var(--dim);
   font-size: var(--text-sub);
   cursor: pointer;
@@ -1001,7 +1009,7 @@ button.row:active {
 }
 
 .row-pair > :first-child {
-  flex: 1 1 5em;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -1022,19 +1030,20 @@ button.row:active {
   color: inherit;
 }
 
+/* Words take the lines they need. Code stays on one line, and a very long name ends after three. */
 .row .title {
-  display: block;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
   letter-spacing: -0.005em;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-weight: 500;
 }
 
 .row .title.fn-title {
+  display: block;
   overflow: visible;
-  text-overflow: clip;
-  white-space: normal;
 }
 
 /* Fitted file/folder names: exact measured lines, secondary colour for shared leads, search hit mark. */
@@ -1089,14 +1098,18 @@ button.row:active {
   }
 }
 
-.row .title:has(> .chip) {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.row .title.mono {
+  display: block;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.row .title.mono {
-  font-weight: 600;
+.row .title:has(> .chip) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 8px;
 }
 
 .row .sub {
@@ -1104,14 +1117,16 @@ button.row:active {
   min-height: 1.35em;
   color: var(--dim);
   font-size: var(--text-sub);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   transition: color 140ms ease;
 }
 
-.row .sub.wrap {
-  white-space: normal;
+/* What is said about a piece of code is read in full on its own page. */
+.row .title.mono + .sub {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
 }
 
 .row .chev {
@@ -1221,38 +1236,36 @@ button.row:active {
 
 /* A transfer on its way: its progress runs under the name and the buttons, across the whole row. */
 .act.live {
-  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .act.live > .row {
-  display: block;
+  grid-area: 1 / 1 / 2 / 3;
+  display: grid;
+  grid-template-columns: subgrid;
+  row-gap: 8px;
 }
 
 .act.live .body {
-  display: block;
   min-height: 40px;
-  margin-inline-end: 38px;
-}
-
-.act.live.two .body {
-  margin-inline-end: 82px;
 }
 
 .act.live > .act-ctl {
-  position: absolute;
-  top: calc(var(--row-py) - 2px);
-  inset-inline-end: 0;
+  grid-area: 1 / 2;
+  align-self: start;
+  margin-top: calc(var(--row-py) - 2px);
 }
 
 .act-live {
-  display: block;
-  margin-top: 8px;
+  grid-column: 1 / -1;
 }
 
 .act-foot {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 12px;
+  gap: 0 12px;
   margin-top: 5px;
   color: var(--dim);
   font-size: var(--text-sub);
@@ -2771,7 +2784,7 @@ input[type="search"]::-webkit-search-cancel-button {
   margin: 0 0 0 6px;
   padding: 0 2px 0 10px;
   gap: 4px;
-  overflow: hidden;
+  overflow: visible;
   background: none;
   box-shadow: none;
   animation: none;

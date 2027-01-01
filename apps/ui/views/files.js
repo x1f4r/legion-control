@@ -2080,13 +2080,15 @@ export function FilesHome({
               }}
             >
               <span class=${m.reachable ? 'dot' : 'dot off'} aria-hidden="true"></span>
-              <span class="body">
-                <span class="title"><${MachineName} name=${m.name} /></span>
-                ${m.isLocalComputer && m.name !== PENDING_LOCAL_MACHINE_NAME
-                  ? html`<span class="sub">This computer</span>`
-                  : null}
+              <span class="row-pair">
+                <span>
+                  <span class="title"><${MachineName} name=${m.name} /></span>
+                  ${m.isLocalComputer && m.name !== PENDING_LOCAL_MACHINE_NAME
+                    ? html`<span class="sub">This computer</span>`
+                    : null}
+                </span>
+                <span class="row-fact">${m.reachable ? freeSpace(m) : offlineMachineSub(m)}</span>
               </span>
-              <span class="row-fact">${m.reachable ? freeSpace(m) : offlineMachineSub(m)}</span>
             </a>
           `;
         })}

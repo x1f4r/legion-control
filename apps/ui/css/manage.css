@@ -74,10 +74,6 @@
   text-align: start;
 }
 
-.manage .row .sub {
-  overflow-wrap: anywhere;
-}
-
 .manage-late {
   color: var(--bad);
 }
@@ -188,14 +184,17 @@
 }
 
 .manage-facts {
+  display: grid;
+  grid-template-columns: minmax(7.5em, auto) minmax(0, 1fr);
   margin: 0;
   padding: 0 var(--row-px) 8px;
   font-size: var(--text-sub);
 }
 
 .manage-facts > div {
+  grid-column: 1 / -1;
   display: grid;
-  grid-template-columns: minmax(0, 7.5em) minmax(0, 1fr);
+  grid-template-columns: subgrid;
   gap: 2px 16px;
   padding: 5px 0;
 }
@@ -272,10 +271,6 @@
 
 .manage-entry > .row > .body {
   flex: 1 1 150px;
-}
-
-.manage-entry > .row .title {
-  white-space: normal;
 }
 
 .manage-entry.open {

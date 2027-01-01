@@ -468,7 +468,7 @@ function FittedTitle({ title, technical, before, after }) {
       name=${title}
       before=${before}
       after=${after}
-      lines=${1}
+      lines=${2}
       titleOnHover=${false}
     />
   `;
@@ -594,7 +594,7 @@ export function DeviceTransferRow({
   const controls = canControl && (moving || resumable);
   return html`
     <div
-      class=${['act', live ? 'live' : '', controls ? 'two' : ''].filter(Boolean).join(' ')}
+      class=${live ? 'act live' : 'act'}
       role="group"
       aria-label=${title}
       title=${title}

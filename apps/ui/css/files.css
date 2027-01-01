@@ -40,6 +40,8 @@
 .kind-ext {
   font: 600 var(--text-small)/1 var(--sans);
   letter-spacing: -0.01em;
+  /* Part of a picture, which does not grow. */
+  -webkit-text-size-adjust: 100%;
 }
 
 .thumb .kind-ext { font-size: 11px; }
@@ -281,12 +283,12 @@
   }
 
   :is(.file-row, .columns) .col-size {
-    width: 76px;
+    min-width: 76px;
     text-align: right;
   }
 
   :is(.file-row, .columns) .col-modified {
-    width: 112px;
+    min-width: 112px;
     padding-left: 12px;
   }
 }
@@ -344,7 +346,7 @@
 
 .file-heads .folder-select,
 .file-heads .range-hint {
-  width: var(--file-slot);
+  min-width: var(--file-slot);
   margin-left: auto;
   text-align: center;
 }
@@ -421,6 +423,7 @@
 .folder-trail[data-cut] { mask-image: linear-gradient(to right, transparent, #000 28px); }
 
 .folder-trail a {
+  flex: none;
   display: inline-flex;
   align-items: center;
   min-height: var(--folder-tap);
@@ -483,7 +486,8 @@
   display: grid;
   align-content: center;
   align-self: center;
-  height: 0;
+  width: min-content;
+  margin-block: -4px;
   visibility: hidden;
 }
 
@@ -869,6 +873,8 @@ a[data-entry-path] {
   gap: 2px;
 }
 
+.selection-tools { flex-wrap: wrap; }
+
 .files-wide-tools > .btn { flex: none; }
 
 .files-wide-tools .input {
@@ -926,14 +932,16 @@ a[data-entry-path] {
 .selection-tools { min-height: var(--tap); }
 .selection-tools > .btn:last-child { margin-left: auto; }
 
+/* Equal parts while every word fits; larger text takes another line. */
 .bar4 {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: 1fr;
+  display: flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 
 .bar4 button {
+  flex: 1 1 0;
+  min-width: max-content;
   display: grid;
   justify-items: center;
   align-content: center;
@@ -976,8 +984,8 @@ a[data-entry-path] {
 
 .bar4 button[aria-busy='true'] { cursor: progress; }
 
-.selection-tools .bar4 { grid-auto-columns: minmax(44px, auto); gap: 2px; flex: none; }
-.selection-tools .bar4 button { min-height: var(--tap); padding: 2px 6px; gap: 2px; }
+.selection-tools .bar4 { gap: 2px; flex: 0 1 auto; }
+.selection-tools .bar4 button { flex: 0 0 auto; min-width: 44px; min-height: var(--tap); padding: 2px 6px; gap: 2px; }
 .selection-tools .bar4 button svg { width: 18px; height: 18px; }
 
 @container shell (min-width: 1100px) {
