@@ -1,121 +1,26 @@
-// Friendly Actions catalog mapping everyday tasks onto real Legion tools and machine screens.
+// What a person can do and where they can go: the actions behind `#/actions/<id>`, a machine's
+// power choices, and the index "Jump to" searches.
 
-export const ACTION_GROUPS = ['Power', 'Files', 'Run', 'Projects', 'Services', 'Fleet'];
+import { routeHref } from './route.js';
+import { unavailableReason } from './schema.js';
 
+/**
+ * `tab` opens a section of the chosen machine, `power` asks to confirm on the chosen machine, and
+ * `form` fills in the tool's own arguments (on a chosen machine when `pick` is set).
+ */
 export const ACTION_DEFS = [
-  {
-    id: 'sleep',
-    group: 'Power',
-    title: 'Sleep',
-    summary: 'Put a machine to sleep',
-    tool: 'power.sleep',
-    mode: 'tool',
-    targetFilter: 'on',
-  },
-  {
-    id: 'wake',
-    group: 'Power',
-    title: 'Wake',
-    summary: 'Switch on one that is off',
-    tool: 'power.wake',
-    mode: 'tool',
-    targetFilter: 'wakeable',
-  },
-  {
-    id: 'restart',
-    group: 'Power',
-    title: 'Restart',
-    summary: 'Also into another system',
-    tool: 'power.restart',
-    mode: 'tool',
-    targetFilter: 'on',
-  },
-  {
-    id: 'shutdown',
-    group: 'Power',
-    title: 'Shut down',
-    summary: 'Switch a machine off',
-    tool: 'power.shutdown',
-    mode: 'tool',
-    targetFilter: 'on',
-  },
-  {
-    id: 'browse',
-    group: 'Files',
-    title: 'Browse',
-    summary: 'Look at files on a machine',
-    tool: 'fs.list',
-    mode: 'machine-tab',
-    machineTab: 'files',
-    targetFilter: 'on',
-  },
-  {
-    id: 'copy',
-    group: 'Files',
-    title: 'Copy',
-    summary: 'From one machine to another',
-    tool: 'fs.transfer',
-    fallbackTools: ['fs.copy'],
-    mode: 'tool',
-    targetFilter: 'none',
-  },
-  {
-    id: 'command',
-    group: 'Run',
-    title: 'Command',
-    summary: 'Run one and see what it says',
-    tool: 'exec.run',
-    mode: 'machine-tab',
-    machineTab: 'command',
-    targetFilter: 'on',
-  },
-  {
-    id: 'update',
-    group: 'Run',
-    title: 'Update Legion',
-    summary: 'Get the latest version',
-    tool: 'meta.update',
-    mode: 'tool',
-    targetFilter: 'on',
-  },
-  {
-    id: 'projects',
-    group: 'Projects',
-    title: 'Projects',
-    summary: 'Pull code and run tasks',
-    tool: 'proj.list',
-    mode: 'machine-tab',
-    machineTab: 'projects',
-    targetFilter: 'on',
-  },
-  {
-    id: 'services',
-    group: 'Services',
-    title: 'Services',
-    summary: 'Check, start or restart services',
-    tool: 'svc.list',
-    mode: 'machine-tab',
-    machineTab: 'services',
-    targetFilter: 'on',
-  },
-  {
-    id: 'ping',
-    group: 'Fleet',
-    title: 'Check machines',
-    summary: 'See which machines answer',
-    tool: 'fleet.ping',
-    mode: 'tool',
-    targetFilter: 'none',
-  },
-  {
-    id: 'add-machine',
-    group: 'Fleet',
-    title: 'Add a machine',
-    summary: 'Connect another computer to the fleet',
-    tool: 'fleet.add',
-    mode: 'tool',
-    targetFilter: 'none',
-  },
+  { id: 'sleep', title: 'Sleep', tool: 'power.sleep', kind: 'power' },
+  { id: 'wake', title: 'Wake', tool: 'power.wake', kind: 'wake' },
+  { id: 'restart', title: 'Restart', tool: 'power.restart', kind: 'power' },
+  { id: 'shutdown', title: 'Shut down', tool: 'power.shutdown', kind: 'power' },
+  { id: 'browse', title: 'Files', tool: 'fs.list', kind: 'tab', tab: 'files' },
+  { id: 'copy', title: 'Copy between machines', tool: 'fs.transfer', fallbackTools: ['fs.copy'], kind: 'form', aliases: 'move send transfer files' },
+  { id: 'command', title: 'Run a command', tool: 'exec.run', kind: 'tab', tab: 'command' },
+  { id: 'update', title: 'Update Legion', tool: 'meta.update', kind: 'form', pick: true, aliases: 'upgrade version' },
+  { id: 'projects', title: 'Projects', tool: 'proj.list', kind: 'tab', tab: 'projects' },
+  { id: 'services', title: 'Services', tool: 'svc.list', kind: 'tab', tab: 'services' },
+  { id: 'ping', title: 'Check machines', tool: 'fleet.ping', kind: 'form', aliases: 'ping refresh answer' },
+  { id: 'add-machine', title: 'Add a machine', tool: 'fleet.add', kind: 'form', aliases: 'connect new computer' },
 ];
 
 export function plainDenyReason(toolSpec, whoami) {
@@ -129,78 +34,191 @@ export function plainDenyReason(toolSpec, whoami) {
   return role ? `Not allowed for ${role}` : 'Not allowed on this device';
 }
 
-/**
- * Resolves the friendly action list against the node's live tool catalog and caller permissions.
- */
-export function buildActionGroups({ tools = [], allowedSet = null, whoami = null, query = '', technical = false } = {}) {
-  const specMap = new Map();
-  for (const t of tools || []) {
-    if (t && t.name) specMap.set(t.name, t);
-  }
-
-  const needle = String(query || '').trim().toLowerCase();
-  const byGroup = new Map();
-  for (const g of ACTION_GROUPS) byGroup.set(g, []);
-
-  for (const def of ACTION_DEFS) {
-    let resolvedTool = def.tool;
-    let spec = specMap.get(resolvedTool) || null;
-    if (!spec && Array.isArray(def.fallbackTools)) {
-      for (const alt of def.fallbackTools) {
-        if (specMap.has(alt)) {
-          resolvedTool = alt;
-          spec = specMap.get(alt);
-          break;
-        }
-      }
-    }
-    // Hide actions whose underlying tool does not exist on this node at all (when catalog loaded).
-    if (specMap.size > 0 && !spec) continue;
-
-    const allowed = allowedSet ? allowedSet.has(resolvedTool) : true;
-    const reason = allowed ? null : plainDenyReason(spec, whoami);
-
-    if (needle) {
-      const hay = [
-        def.title,
-        def.summary,
-        def.group,
-        technical ? resolvedTool : '',
-      ]
-        .join(' ')
-        .toLowerCase();
-      if (!hay.includes(needle)) continue;
-    }
-
-    const bucket = byGroup.get(def.group);
-    if (bucket) {
-      bucket.push({
-        ...def,
-        tool: resolvedTool,
-        spec,
-        allowed,
-        reason,
-      });
-    }
-  }
-
+/** The actions the node's live tool catalogue has, each with whether this device may use it. */
+export function resolveActions({ tools = [], allowedSet = null, whoami = null } = {}) {
+  const specs = new Map();
+  for (const t of tools || []) if (t?.name) specs.set(t.name, t);
   const out = [];
-  for (const group of ACTION_GROUPS) {
-    const items = byGroup.get(group) || [];
-    // Hide groups where this device's role allows nothing at all.
-    if (items.length > 0 && items.some((item) => item.allowed)) {
-      out.push({ group, items });
-    }
+  for (const def of ACTION_DEFS) {
+    const tool = [def.tool, ...(def.fallbackTools || [])].find((name) => specs.has(name)) || def.tool;
+    const spec = specs.get(tool) || null;
+    // An older node without the tool does not offer the action, once its catalogue is known.
+    if (specs.size > 0 && !spec) continue;
+    const allowed = allowedSet ? allowedSet.has(tool) : true;
+    out.push({ ...def, tool, spec, allowed, reason: allowed ? null : plainDenyReason(spec, whoami) });
   }
   return out;
 }
 
 export function findActionById(id, tools = [], allowedSet = null, whoami = null) {
-  const groups = buildActionGroups({ tools, allowedSet, whoami });
-  for (const g of groups) {
-    for (const item of g.items) {
-      if (item.id === id) return item;
+  return resolveActions({ tools, allowedSet, whoami }).find((item) => item.id === id) || null;
+}
+
+/**
+ * What the power menu of `machine` offers: the verbs, which of them are refused and why, and what
+ * the machine is already about to do.
+ */
+export function powerChoices(machine, { allowedSet = null, whoami = null, technical = false, wakePending = false } = {}) {
+  const may = (tool) => (allowedSet ? allowedSet.has(tool) : true);
+  const deny = (tool) =>
+    technical
+      ? unavailableReason({ name: tool, effect: 'power' }, whoami)
+      : plainDenyReason({ name: tool, effect: 'power' }, whoami);
+  const choice = (tool, label, args = {}) => ({
+    key: `${tool}:${args.into || ''}`,
+    tool,
+    label,
+    args,
+    reason: may(tool) ? null : deny(tool),
+  });
+
+  if (!machine || machine.status === 'asking' || machine.asking) {
+    return { state: 'asking', items: [], pending: null };
+  }
+  if (!machine.reachable) {
+    if (wakePending) return { state: 'waking', items: [], pending: null };
+    const wake = choice('power.wake', 'Wake', { machine: machine.name });
+    if (!machine.canWake) wake.reason = 'Wake-on-LAN is not set up for this machine';
+    return { state: 'off', items: [wake], pending: null };
+  }
+  // One power action at a time: until it has happened, calling it off is the only choice left.
+  const pending = machine.power?.pending || null;
+  if (pending) return { state: 'on', items: [], pending, canCancel: may('power.cancel') };
+  const targets = Array.isArray(machine.power?.targets) ? machine.power.targets : [];
+  return {
+    state: 'on',
+    pending: null,
+    items: [
+      choice('power.sleep', 'Sleep'),
+      choice('power.restart', 'Restart'),
+      ...targets
+        .filter((t) => t?.name)
+        .map((t) => choice('power.restart', `Restart into ${t.name}`, { into: t.name })),
+      choice('power.shutdown', 'Shut down'),
+    ],
+  };
+}
+
+const POWER_ALIASES = {
+  'power.sleep': 'suspend power',
+  'power.restart': 'reboot power',
+  'power.shutdown': 'shutdown turn switch power off',
+  'power.wake': 'turn switch power on start',
+};
+
+/**
+ * Everything "Jump to" finds. `home` entries are listed before anything is typed; the rest appear
+ * once the query names them. An entry has an `href` to open, a `power` choice to confirm, or a
+ * `run` name the caller carries out.
+ */
+export function jumpIndex({
+  deviceNoun = 'device',
+  machines = [],
+  tools = [],
+  allowedSet = null,
+  whoami = null,
+  showOffline = true,
+  technical = false,
+  canPair = false,
+} = {}) {
+  const out = [];
+  const add = (entry) => out.push({ detail: '', aliases: '', home: false, ...entry });
+  const go = (id, title, icon, route, rest = {}) => add({ id, title, icon, href: routeHref(route), ...rest });
+  const actions = resolveActions({ tools, allowedSet, whoami });
+  const action = (id) => actions.find((a) => a.id === id && a.allowed) || null;
+  const listed = machines.filter((m) => showOffline || m.reachable || m.asking || m.status === 'asking');
+
+  for (const m of listed) {
+    const asking = m.asking || m.status === 'asking';
+    go(`m:${m.name}`, m.name, 'machines', { section: 'machines', machine: m.name }, {
+      group: 'Machines',
+      home: true,
+      detail: m.reachable ? '' : asking ? 'Checking' : 'Off',
+      aliases: 'machine overview',
+      dot: m.reachable ? (m.busy ? 'dot busy' : 'dot') : asking ? 'dot asking' : 'dot off',
+    });
+  }
+
+  go('files', 'Files', 'files', { section: 'files' }, { group: 'Places', home: true });
+  go('favourites', 'Favourites', 'star', { section: 'files', view: 'favourites' }, { group: 'Places', home: true, aliases: 'files starred pinned' });
+  go('recent', 'Recent', 'timer', { section: 'files', view: 'recent' }, { group: 'Places', home: true, aliases: 'files opened' });
+  go('activity', 'Activity', 'activity', { section: 'activity' }, { group: 'Places', home: true, aliases: 'jobs transfers running' });
+  go('settings', 'Settings', 'gear', { section: 'settings' }, { group: 'Places', home: true, aliases: 'technical details preferences' });
+  go('machines', 'Machines', 'machines', { section: 'machines' }, { group: 'Places', aliases: 'fleet home' });
+
+  if (action('ping')) {
+    add({ id: 'ping', title: 'Check machines', icon: 'refresh', run: 'check', group: 'Actions', home: true, aliases: action('ping').aliases });
+  }
+  if (action('add-machine')) {
+    go('add-machine', 'Add a machine', 'link', { section: 'settings', page: 'connections', sub: 'add' }, { group: 'Actions', home: true, aliases: action('add-machine').aliases });
+  }
+  for (const [id, icon] of [['copy', 'copy'], ['update', 'download']]) {
+    const a = action(id);
+    if (a) go(id, a.title, icon, { section: 'actions', action: id }, { group: 'Actions', home: true, aliases: a.aliases });
+  }
+  if (technical) {
+    go('tools', 'All tools', 'actions', { section: 'actions', allTools: true }, { group: 'Actions', home: true });
+  }
+
+  for (const m of listed) {
+    for (const c of powerChoices(m, { allowedSet }).items) {
+      if (c.reason) continue;
+      add({
+        id: `p:${m.name}:${c.key}`,
+        title: c.args.into ? `Restart ${m.name} into ${c.args.into}` : `${c.label} ${m.name}`,
+        icon: 'power',
+        power: { machine: m.name, choice: c },
+        aliases: POWER_ALIASES[c.tool],
+      });
+    }
+    if (!m.reachable) continue;
+    if (action('browse')) go(`f:${m.name}`, `Files on ${m.name}`, 'files', { section: 'files', view: 'folder', machine: m.name }, { aliases: 'browse folders' });
+    if (action('command')) go(`c:${m.name}`, `Run a command on ${m.name}`, 'actions', { section: 'machines', machine: m.name, tab: 'command' }, { aliases: 'terminal shell' });
+    if (action('services')) go(`s:${m.name}`, `Services on ${m.name}`, 'gear', { section: 'machines', machine: m.name, tab: 'services' }, { aliases: 'daemon' });
+    if (action('projects')) go(`j:${m.name}`, `Projects on ${m.name}`, 'archive', { section: 'machines', machine: m.name, tab: 'projects' }, { aliases: 'git pull tasks' });
+    go(`a:${m.name}`, `Activity on ${m.name}`, 'activity', { section: 'machines', machine: m.name, tab: 'activity' }, { aliases: 'jobs' });
+  }
+
+  const setting = (page, title, aliases) =>
+    go(`set:${page}`, title, 'gear', { section: 'settings', page }, { detail: 'Settings', aliases });
+  setting('device', `This ${deviceNoun}`, 'role permissions forget identity');
+  setting('connections', 'Connections', 'paired devices pairing');
+  setting('appearance', 'Appearance', 'theme dark light accent colour color text size spacing');
+  setting('refreshing', 'Refreshing', 'interval offline metrics');
+  setting('about', 'About', 'version update release');
+  if (canPair) go('pair', 'Pair a machine', 'link', { section: 'settings', page: 'connections', sub: 'pair' }, { detail: 'Settings', aliases: 'invite scan qr code' });
+  if (tools.some((t) => t?.name === 'device.invite') && (!allowedSet || allowedSet.has('device.invite'))) {
+    go('invite', 'Let another device in', 'link', { section: 'settings', page: 'connections', sub: 'invite' }, { detail: 'Settings', aliases: 'invite qr code phone' });
+  }
+  if (technical) {
+    for (const t of tools) {
+      if (!t?.name || (allowedSet && !allowedSet.has(t.name))) continue;
+      go(`t:${t.name}`, t.name, 'actions', { section: 'actions', allTools: true, tool: t.name }, { detail: 'Tool', mono: true });
     }
   }
-  return null;
+  return out;
+}
+
+/** The entries a query names, best first: a title that starts with a word beats one that holds it. */
+export function searchJump(index, query, limit = 60) {
+  const terms = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+  if (terms.length === 0) return index.filter((e) => e.home);
+  const scored = [];
+  index.forEach((entry, order) => {
+    const title = entry.title.toLowerCase();
+    const rest = `${entry.detail} ${entry.aliases}`.toLowerCase();
+    let score = title === terms.join(' ') ? -1 : 0;
+    for (const term of terms) {
+      const at = title.indexOf(term);
+      if (at === 0) continue;
+      if (at > 0) score += /[\s._-]/.test(title[at - 1]) ? 1 : 2;
+      else if (rest.includes(term)) score += 3;
+      else return;
+    }
+    scored.push({ entry, order, score });
+  });
+  return scored
+    .sort((a, b) => a.score - b.score || a.order - b.order)
+    .slice(0, limit)
+    .map((s) => s.entry);
 }

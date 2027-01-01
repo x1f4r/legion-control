@@ -311,6 +311,15 @@ textarea {
 
 /* ── Shell ──────────────────────────────────────────────────────────────────────────────────── */
 
+/* Where the system draws its window buttons over the page, this much at the top left is theirs. */
+:root {
+  --titlebar: 0px;
+}
+
+:root[data-titlebar="overlay"] {
+  --titlebar: 38px;
+}
+
 .shell {
   position: relative;
   height: 100dvh;
@@ -327,85 +336,88 @@ textarea {
   overflow: hidden;
 }
 
+/* Every row is always there. One without content takes no room. */
 .app {
   position: relative;
   height: 100%;
   display: grid;
-  grid-template: "bar" auto "main" minmax(0, 1fr) "nav" auto / minmax(0, 1fr);
-}
-
-.app.has-mini {
-  grid-template: "bar" auto "main" minmax(0, 1fr) "mini" auto "nav" auto / minmax(0, 1fr);
-}
-
-.app.docked {
-  grid-template: "bar" auto "main" minmax(0, 1fr) "dock" auto "nav" auto / minmax(0, 1fr);
-}
-
-.app.docked.has-mini {
   grid-template: "bar" auto "main" minmax(0, 1fr) "dock" auto "mini" auto "nav" auto / minmax(0, 1fr);
 }
 
-.app.standalone {
-  grid-template: "bar" auto "main" minmax(0, 1fr) / minmax(0, 1fr);
-}
-
-.app.standalone.has-mini {
-  grid-template: "bar" auto "main" minmax(0, 1fr) "mini" auto / minmax(0, 1fr);
-}
-
-.app.standalone.docked {
-  grid-template: "bar" auto "main" minmax(0, 1fr) "dock" auto / minmax(0, 1fr);
-}
-
-.app.standalone.docked.has-mini {
-  grid-template: "bar" auto "main" minmax(0, 1fr) "dock" auto "mini" auto / minmax(0, 1fr);
-}
-
-/* The top of a screen says where you are and nothing else. No product name. */
+/* The top of a screen says where you are and, at most, one more thing. */
 .top {
   grid-area: bar;
   display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  padding: calc(var(--safe-top) + 18px) var(--pad) 10px;
+  align-items: flex-start;
+  gap: 4px;
+  /* The same height with and without a fact, so changing place moves nothing. */
+  min-height: calc(var(--safe-top) + var(--titlebar) + 76px);
+  padding: calc(var(--safe-top) + var(--titlebar) + 16px) var(--pad) 6px;
 }
 
 .top h1 {
   flex: 1;
   min-width: 0;
   margin: 0;
-  font: 600 var(--text-title)/1.15 var(--sans);
+  font: 600 var(--text-title)/30px var(--sans);
   letter-spacing: -0.025em;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .top h1 small {
   display: block;
-  margin-top: 5px;
-  font: 400 var(--text-sub)/1.3 var(--sans);
+  margin-top: 2px;
+  font: 400 var(--text-sub)/1.35 var(--sans);
   letter-spacing: 0;
   color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.top .btn.icon {
+  flex: none;
+  margin-block: -7px;
+  color: var(--dim);
+}
+
+/* The glyph, not its press area, lines up with the edge of the content. */
+.top > .btn.icon:last-of-type {
+  margin-inline-end: -11px;
 }
 
 .top.sub {
   align-items: center;
-  padding-top: calc(var(--safe-top) + 12px);
+  min-height: calc(var(--safe-top) + var(--titlebar) + var(--tap) + 16px);
+  padding-top: calc(var(--safe-top) + var(--titlebar) + 8px);
+  padding-bottom: 8px;
 }
 
 .top.sub h1 {
-  font-size: var(--text-heading);
+  font: 600 var(--text-heading)/24px var(--sans);
   letter-spacing: -0.015em;
 }
 
-.top .btn.icon {
-  margin: 0 -8px -6px 0;
-  color: var(--dim);
+.top.sub h1 small {
+  margin-top: 0;
 }
 
-.top .back {
-  margin: 0 0 0 -12px;
+.top.sub .btn.icon {
+  margin-block: 0;
+}
+
+.top .btn.icon.back {
+  margin-inline: -13px 0;
+}
+
+.top > .dot {
+  margin-inline: 2px 8px;
+}
+
+.top.with-tabs {
+  flex-wrap: wrap;
+  padding-bottom: 0;
 }
 
 .main {
@@ -434,30 +446,11 @@ textarea {
   padding-bottom: calc(14px + 56px);
 }
 
-.main.command-stream {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.main.command-stream > :first-child {
-  margin-top: auto;
-}
-
-.main.command-stream > .pull-indicator {
-  margin-top: 0;
-  flex: 0 0 auto;
-}
-
-.main.command-stream > .pull-indicator + * {
-  margin-top: auto;
-}
-
 .dock {
   grid-area: dock;
   position: relative;
   z-index: 2;
-  padding: 8px var(--pad) 10px;
+  padding: 8px var(--pad);
   border-top: 1px solid var(--line);
   background: var(--bg);
 }
@@ -466,18 +459,27 @@ textarea {
   padding-bottom: calc(10px + max(0px, var(--safe-bottom) - var(--ime-inset-bottom, 0px)));
 }
 
-.dock-switch {
-  margin: 4px 2px 0;
-  min-height: 36px;
+/* On a phone the newest output sits right above the line to type on. */
+.main.command-stream {
+  display: flex;
+  flex-direction: column;
 }
 
-.dock-switch > span {
-  font-size: var(--text-sub);
-  color: var(--dim);
+.main.command-stream > .pull-indicator {
+  flex: none;
 }
 
-.dock-name {
-  margin-top: 8px;
+.main.command-stream > .pull-indicator + * {
+  margin-top: auto;
+}
+
+/* Words that only appear when a wait has lasted long enough to need them. */
+.late {
+  animation: late-in var(--quick) 400ms both;
+}
+
+@keyframes late-in {
+  from { opacity: 0; }
 }
 
 .pull-indicator {
@@ -514,7 +516,7 @@ textarea {
   width: 16px;
   height: 16px;
   transform: rotate(calc(var(--pull-progress, 0) * 180deg));
-  transition: transform 120ms ease;
+  transition: transform var(--quick) var(--ease);
 }
 
 .pull-indicator.is-armed .pull-glyph {
@@ -541,119 +543,25 @@ textarea {
   margin: 0 auto;
 }
 
-.nav {
-  grid-area: nav;
-  position: relative;
-  z-index: 2;
-  display: flex;
-  border-top: 1px solid var(--line);
-  background: var(--bg);
-  padding-bottom: max(0px, calc(var(--safe-bottom) - var(--ime-inset-bottom, 0px)));
-}
-
-.nav a {
-  min-width: 0;
-  flex: 1;
-  display: grid;
-  justify-items: center;
-  gap: 3px;
-  padding: 9px 4px 8px;
-  color: var(--dim);
-  font: 550 11px/16px var(--sans);
-  text-decoration: none;
-}
-
-.nav.parts a {
-  font-size: 12px;
-}
-
-.nav a svg {
-  width: 22px;
-  height: 22px;
-  stroke: currentColor;
-  fill: none;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.nav a[aria-current="page"] {
-  color: var(--text);
-}
-
-.nav a[aria-current="page"] svg {
-  stroke: var(--text);
-}
-
-/* Wide: navigation becomes a rail, and a list can sit beside its detail. */
+/* Wide: the bar becomes a rail at the side, and a list can sit beside its detail. */
 @container shell (min-width: 820px) {
   .app {
-    grid-template: "nav bar" auto "nav main" minmax(0, 1fr) / var(--rail) minmax(0, 1fr);
-  }
-
-  .app.has-mini {
-    grid-template: "nav bar" auto "nav main" minmax(0, 1fr) "nav mini" auto / var(--rail) minmax(0, 1fr);
-  }
-
-  .app.docked {
-    grid-template: "nav bar" auto "nav main" minmax(0, 1fr) "nav dock" auto / var(--rail) minmax(0, 1fr);
-  }
-
-  .app.docked.has-mini {
     grid-template: "nav bar" auto "nav main" minmax(0, 1fr) "nav dock" auto "nav mini" auto / var(--rail) minmax(0, 1fr);
   }
 
   .app.standalone {
-    grid-template: "bar" auto "main" minmax(0, 1fr) / minmax(0, 1fr);
+    grid-template-columns: 0 minmax(0, 1fr);
   }
 
-  .app.standalone.has-mini {
-    grid-template: "bar" auto "main" minmax(0, 1fr) "mini" auto / minmax(0, 1fr);
+  .top,
+  .top.sub {
+    padding-inline: 28px;
   }
 
-  .app.standalone.docked {
-    grid-template: "bar" auto "main" minmax(0, 1fr) "dock" auto / minmax(0, 1fr);
-  }
-
-  .app.standalone.docked.has-mini {
-    grid-template: "bar" auto "main" minmax(0, 1fr) "dock" auto "mini" auto / minmax(0, 1fr);
-  }
-
-  .top {
-    padding-left: 28px;
-    padding-right: 28px;
-  }
-
-  .dock {
-    padding-left: 28px;
-    padding-right: 28px;
-    padding-bottom: calc(12px + var(--safe-bottom));
-  }
-
-  .nav {
-    min-height: 0;
-    overflow-y: auto;
-    scrollbar-width: none;
-    flex-direction: column;
-    justify-content: flex-start;
-    gap: 4px;
-    border-top: 0;
-    border-right: 1px solid var(--line);
-    padding: 18px 8px calc(12px + var(--safe-bottom));
-  }
-
-  .nav a {
-    flex: none;
-    border-radius: var(--radius-s);
-    padding: 10px 4px;
-  }
-
-  .nav a[aria-current="page"] {
-    background: var(--selection);
-  }
-
-  .nav .last {
-    margin-top: auto;
+  /* The window's buttons sit on the rail. Beside it a header can start at the very top. */
+  .app:not(.standalone) .top {
+    min-height: calc(var(--safe-top) + var(--tap) + 22px);
+    padding-top: calc(var(--safe-top) + 14px);
   }
 
   .main {
@@ -702,17 +610,15 @@ textarea {
   }
 
   .split-left {
-    border-right: 1px solid var(--line);
+    border-inline-end: 1px solid var(--line);
   }
 
   .split-left > .split-row {
-    padding-left: 28px;
-    padding-right: 24px;
+    padding-inline: 24px 20px;
   }
 
   .split-right > .split-row {
-    padding-left: 24px;
-    padding-right: 28px;
+    padding-inline: 28px;
   }
 
   .split-row {
@@ -725,10 +631,9 @@ textarea {
     grid-row: title;
     display: flex;
     align-items: baseline;
-    padding-top: 22px;
-    padding-bottom: 12px;
-    overflow-y: auto;
-    overflow-x: hidden;
+    padding-top: 20px;
+    padding-bottom: 10px;
+    overflow: hidden;
   }
 
   .split-title::before {
@@ -741,28 +646,38 @@ textarea {
 
   .split-fact {
     flex: none;
-    margin-left: auto;
-    padding-left: 12px;
+    margin-inline-start: auto;
+    padding-inline-start: 12px;
     color: var(--dim);
     font: 400 var(--text-sub)/20px var(--sans);
     white-space: nowrap;
   }
 
-  .split-tools:not(:empty) { min-height: calc(var(--tap) + 14px); }
+  /* Buttons beside a title never make its row taller. */
+  .split-actions {
+    flex: none;
+    align-self: center;
+    display: flex;
+    gap: 4px;
+    margin-block: -8px;
+    margin-inline: 12px -11px;
+    color: var(--dim);
+  }
 
   .split-tools {
     grid-row: tools;
     display: flex;
     align-items: center;
-    padding-top: 4px;
-    padding-bottom: 10px;
-    overflow-y: auto;
-    overflow-x: hidden;
+    padding-block: 4px 10px;
+    overflow: hidden;
+  }
+
+  .split-tools:not(:empty) {
+    min-height: calc(var(--tap) + 14px);
   }
 
   .split-tools:empty {
-    padding-top: 0;
-    padding-bottom: 0;
+    padding-block: 0;
   }
 
   .split-tools > * {
@@ -774,19 +689,12 @@ textarea {
     margin: 0;
   }
 
-  .split-tools .tabs {
-    margin: 0;
-    padding: 5px 4px;
-  }
-
   .split-label {
     grid-row: label;
     display: flex;
     align-items: baseline;
-    padding-top: 6px;
-    padding-bottom: 10px;
-    overflow-y: auto;
-    overflow-x: hidden;
+    padding-block: 6px 10px;
+    overflow: hidden;
   }
 
   .split-label::before {
@@ -812,8 +720,8 @@ textarea {
 
   .split-label-fact {
     flex: none;
-    margin-left: auto;
-    padding-left: 12px;
+    margin-inline-start: auto;
+    padding-inline-start: 12px;
   }
 
   .split-label .where {
@@ -824,7 +732,8 @@ textarea {
     display: flex;
     align-items: baseline;
     gap: 6px;
-    margin: 0;
+    /* Its links are taller than a line of text. They reach past the line, not push it. */
+    margin: -2px 0;
     padding: 0;
     background: none;
     font: 400 var(--text-sub)/20px var(--sans);
@@ -844,8 +753,9 @@ textarea {
     align-items: baseline;
     gap: 8px;
     margin: 0;
-    margin-left: auto;
-    padding: 0 0 0 12px;
+    margin-inline-start: auto;
+    padding: 0;
+    padding-inline-start: 12px;
     font: 400 var(--text-sub)/20px var(--sans);
     color: var(--dim);
     white-space: nowrap;
@@ -868,6 +778,16 @@ textarea {
     padding-bottom: calc(28px + var(--safe-bottom));
   }
 
+  /* A detail with nothing to say above its content starts where the list's label does. */
+  .split-right > .split-label:empty:not([aria-hidden]) {
+    display: none;
+  }
+
+  .split-right > .split-label:empty:not([aria-hidden]) + .split-body {
+    grid-row: label / -1;
+    padding-top: 6px;
+  }
+
   .app.has-mini .split-body {
     padding-bottom: calc(28px + 56px + var(--safe-bottom));
   }
@@ -878,8 +798,7 @@ textarea {
   }
 
   .split-body .label {
-    margin-left: 0;
-    margin-right: 0;
+    margin-inline: 0;
   }
 
   .split-body-empty {
@@ -906,7 +825,7 @@ textarea {
   gap: 10px;
   margin: 0;
   font: 600 var(--text-heading)/28px var(--sans);
-  letter-spacing: -0.02em;
+  letter-spacing: -0.015em;
   color: var(--text);
 }
 
@@ -918,19 +837,9 @@ textarea {
 }
 
 .pane-title .dot,
-.pane-title .chip,
-.pane-title .split-back {
+.pane-title .chip {
   flex: none;
   align-self: center;
-}
-
-.split-back {
-  min-height: 26px;
-  height: 26px;
-  width: 26px;
-  margin-left: -4px;
-  padding: 0;
-  color: var(--dim);
 }
 
 /* ── Text blocks ────────────────────────────────────────────────────────────────────────────── */
@@ -1690,46 +1599,72 @@ button.row:active {
 .fx.power { --c: var(--fx-power); }
 .fx.admin { --c: var(--fx-admin); }
 
-/* ── Tabs (wide machine view) ───────────────────────────────────────────────────────────────── */
+/* ── Tabs (a machine's sections) ────────────────────────────────────────────────────────────── */
 
 .tabs {
+  flex: 1 1 auto;
   display: flex;
-  gap: 6px;
-  margin: 0 0 6px;
-  padding: 5px 4px;
+  min-width: 0;
+  min-height: var(--tap);
+  /* Room for a focus ring, which the strip would clip. */
+  margin: 0 -5px;
+  padding: 5px;
   overflow-x: auto;
-  scrollbar-width: thin;
-  /* Pinned shadows are covered by the scrolling background at each end. */
-  background:
-    linear-gradient(to right, var(--bg) 60%, transparent) left / 28px 100% local,
-    linear-gradient(to left, var(--bg) 60%, transparent) right / 28px 100% local,
-    linear-gradient(to right, var(--line), transparent) left / 20px 100%,
-    linear-gradient(to left, var(--line), transparent) right / 20px 100%;
-  background-repeat: no-repeat;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
 }
-.tabs::-webkit-scrollbar { height: 3px; }
-.tabs::-webkit-scrollbar-thumb { background: var(--line-strong); }
+
+.tabs::-webkit-scrollbar {
+  display: none;
+}
+
+/* An end with more behind it fades out. */
+.tabs:is(.more-before, .more-after) {
+  --fade-start: 0px;
+  --fade-end: 0px;
+  --to-end: right;
+  mask-image: linear-gradient(to var(--to-end), transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
+}
+
+.tabs:is(.more-before, .more-after):dir(rtl) {
+  --to-end: left;
+}
+
+.tabs.more-before {
+  --fade-start: 28px;
+}
+
+.tabs.more-after {
+  --fade-end: 28px;
+}
+
+.top > .tabs {
+  flex: 1 0 100%;
+  margin: 0 calc(-1 * var(--pad));
+  padding: 5px calc(var(--pad) - 4px);
+  scroll-padding-inline: var(--pad);
+}
 
 .tabs button {
+  position: relative;
   flex: none;
-  height: 34px;
-  padding: 0 11px;
+  min-height: calc(var(--tap) - 10px);
+  padding: 0 12px;
   border: 0;
   border-radius: var(--radius-s);
   background: none;
   color: var(--dim);
-  font-size: 14px;
   font-weight: 500;
   cursor: pointer;
   touch-action: manipulation;
-  transition: transform 120ms ease, background-color 120ms ease, color 120ms ease;
+  transition: color var(--quick) var(--ease), background-color var(--quick) var(--ease), transform var(--quick) var(--ease);
 }
 
-.tabs button:active:not([disabled]) {
-  transform: scale(0.97);
-  background-color: var(--press-surface);
-  color: var(--text);
-  transition-duration: 0ms;
+/* The whole height of the strip takes the press, not only the shape one sees. */
+.tabs button::after {
+  content: "";
+  position: absolute;
+  inset: -5px 0;
 }
 
 .tabs button[aria-selected="true"] {
@@ -1737,9 +1672,11 @@ button.row:active {
   color: var(--text);
 }
 
-.tabs button[aria-selected="true"]:active:not([disabled]) {
-  background-color: color-mix(in srgb, var(--text) 82%, var(--bg));
-  color: var(--bg);
+.tabs button:active {
+  transform: scale(0.97);
+  background: var(--press-surface);
+  color: var(--text);
+  transition-duration: 0ms;
 }
 
 /* ── Buttons ────────────────────────────────────────────────────────────────────────────────── */
@@ -1765,6 +1702,8 @@ button.row:active {
 @media (hover: hover) {
   .btn:hover:not([disabled]) {
     background-color: var(--press-surface);
+    /* A press right after the pointer arrives must not wait for a fade still under way. */
+    transition-duration: 0ms;
   }
 
   .btn.primary:hover:not([disabled]) {
@@ -1863,6 +1802,7 @@ button.row:active {
     background-color: var(--raised);
     opacity: 1;
     transform: translate(-50%, -50%) scale(1);
+    transition-duration: 0ms;
   }
 }
 
@@ -2450,12 +2390,6 @@ button.row:active {
 }
 @container shell (max-width: 379px) {
   .top .file-note:has(.transfer-detail) { max-width: calc(100% - 144px); }
-  .top.sub { gap: 2px; padding-inline: 12px; }
-  .top.sub > .dot { margin-inline: 4px; }
-  .top.sub h1 { font-size: 16px; }
-  .power-actions .row { flex-wrap: wrap; }
-  .power-actions .body { flex-basis: 100%; }
-  .power-actions .btn { white-space: normal; }
   .top .file-note { margin: 0; gap: 0; }
   .file-note .btn { padding-inline: 4px; min-width: 36px; }
 }
@@ -2519,153 +2453,181 @@ button.row:active {
 
 /* ── Navigation ────────────────────────────────────────────────────────────────────────────────── */
 
-/* Navigation and the fleet switcher */
-.identity,
-.jump-trigger,
-.jump-search,
-.jump-place {
+/* The same places everywhere: a bar at the foot of a phone, a rail beside a wide window. */
+.nav {
+  grid-area: nav;
+  position: relative;
+  z-index: 2;
   display: flex;
-  align-items: center;
-  gap: 10px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+  padding-bottom: max(0px, calc(var(--safe-bottom) - var(--ime-inset-bottom, 0px)));
 }
 
-.identity {
-  justify-content: center;
-  margin-bottom: 12px;
-  font: 700 19px/1 var(--sans);
-  letter-spacing: -0.035em;
+/* What is docked above the bar already has the line. */
+.dock ~ .nav {
+  border-top-color: transparent;
 }
 
-.nav .jump-trigger {
-  flex: none;
-  min-height: 44px;
-  justify-content: center;
-  margin-bottom: 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-s);
-  background: var(--surface);
+.nav :is(a, button) {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 2px;
+  min-height: 56px;
+  padding: 4px 0;
+  border: 0;
+  background: none;
   color: var(--dim);
+  font: 500 var(--text-small)/16px var(--sans);
+  text-decoration: none;
   cursor: pointer;
+  touch-action: manipulation;
+  transition: color var(--quick) var(--ease);
 }
 
-.nav .jump-trigger svg,
-.jump-search > svg,
-.jump-place svg,
-.action-library svg,
+.nav-icon {
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 30px;
+  border-radius: 15px;
+  transition: transform var(--quick) var(--ease), background-color var(--quick) var(--ease);
+}
+
+.nav svg,
+.jump svg,
+.jump-page svg,
 .settings-index svg {
   flex: none;
-  width: 20px;
-  height: 20px;
+  width: 21px;
+  height: 21px;
   fill: none;
   stroke: currentColor;
   stroke-linejoin: round;
   stroke-linecap: round;
-  stroke-width: 2;
+  stroke-width: 1.9;
 }
 
-@container shell (max-width: 1319px) {
-  .identity span, .nav .jump-trigger kbd { display: none; }
-  .nav .jump-trigger {
-    flex-direction: column;
-    padding: 8px 0;
-    font: 550 11px/16px var(--sans);
-    gap: 3px;
-  }
+.nav :is(a[aria-current="page"], :active) {
+  color: var(--text);
 }
 
-@container shell (min-width: 1320px) {
-  .app { --rail: 184px; }
+.nav a[aria-current="page"] .nav-icon {
+  background: var(--selection);
+}
+
+.nav :active .nav-icon {
+  transform: scale(0.97);
+  background: var(--press-surface);
+  transition-duration: 0ms;
+}
+
+.nav :focus-visible {
+  outline: none;
+}
+
+.nav :focus-visible .nav-icon {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@container shell (min-width: 820px) {
   .nav {
-    padding: 18px 12px;
+    min-height: 0;
+    flex-direction: column;
+    gap: 6px;
+    border: 0;
+    padding-block: calc(var(--safe-top) + max(var(--titlebar), 12px)) calc(var(--safe-bottom) + 10px);
+    padding-inline-start: var(--safe-left);
     background: var(--surface);
+    overflow-y: auto;
+    scrollbar-width: none;
   }
-  .identity {
-    justify-content: flex-start;
-    padding-left: 9px;
-    margin-bottom: 16px;
+
+  .nav :is(a, button) {
+    flex: none;
   }
-  .nav a, .nav .jump-trigger {
-    display: flex;
-    align-items: center;
-    justify-content: flex-start;
-    padding: 0 11px;
-    min-height: 44px;
-    font: 550 14px/20px var(--sans);
-    gap: 10px;
-  }
-  .nav a svg { width: 20px; height: 20px; }
-  .nav .jump-trigger {
-    background: var(--bg);
-    border-color: var(--line-strong);
-    margin-bottom: 16px;
-    color: var(--text);
-    font-size: 13px;
-    gap: 7px;
-  }
-  .jump-trigger kbd {
-    margin-left: auto;
-    font: 11px/18px var(--sans);
-    color: var(--dim);
+
+  .nav .last {
+    margin-top: auto;
   }
 }
 
+/* A phone on its side, a tiny window: the frame gives its room to the content. */
 @media (max-height: 510px) {
-  .identity { display: none; }
-  .shell .app .top { min-height: calc(50px + var(--safe-top)); padding-block: calc(2px + var(--safe-top)) 2px; }
-  .shell .app .top h1 { font-size: 19px; }
-  .app .top h1 small { font-size: 12px; margin-top: 1px; }
-  .app .dock { padding-block: 4px; }
-  .split-title { padding-block: 8px; }
-  .split-tools:not(:empty) { min-height: calc(var(--tap) + 4px); padding-block: 2px; }
-  .split-label { padding-block: 2px 6px; }
-  .nav .jump-trigger { margin: 0; }
-  @container shell (min-width: 820px) {
-    .nav { padding-block: 6px; gap: 2px; }
-    .nav a, .nav .jump-trigger { padding-block: 4px; }
+  .shell .top {
+    min-height: calc(var(--safe-top) + var(--titlebar) + var(--tap) + 4px);
+    padding-block: calc(var(--safe-top) + var(--titlebar) + 4px) 0;
   }
-}
 
-@container shell (max-width: 819px) {
-  .top:not(.sub) {
+  .shell .top:not(.sub) {
     align-items: center;
-    min-height: calc(82px + var(--safe-top));
-    padding-top: calc(12px + var(--safe-top));
   }
-  .top h1 {
-    font-size: 26px;
-    white-space: nowrap;
+
+  .shell .top:not(.sub) h1 {
+    font: 600 var(--text-heading)/22px var(--sans);
   }
-  .top h1 small { font-size: var(--text-sub); overflow: hidden; text-overflow: ellipsis; }
-  .top.sub { min-height: calc(var(--tap) + 24px + var(--safe-top)); }
-  .top .btn.icon:not(.back) { margin: 0 -6px 0 0; flex: none; }
-  .nav a { position: relative; }
-  .nav a[aria-current="page"]::before {
-    content: "";
-    position: absolute;
-    top: 0;
-    width: 40px;
-    height: 3px;
-    border-radius: 0 0 3px 3px;
-    background: currentColor;
+
+  .shell .top:not(.sub) .btn.icon {
+    margin-block: 0;
+  }
+
+  .app .dock {
+    padding-block: 4px;
+  }
+
+  .split-title {
+    padding-block: 10px 4px;
+  }
+
+  .split-tools:not(:empty) {
+    min-height: calc(var(--tap) + 4px);
+    padding-block: 2px;
+  }
+
+  .split-label {
+    padding-block: 2px 6px;
+  }
+
+  .nav {
+    gap: 0;
+  }
+
+  .nav :is(a, button) {
+    min-height: 50px;
+    padding-block: 2px;
   }
 }
 
 @media (hover: hover) {
   .bar4 button:not(:disabled, :active):hover,
   .grid .cell:not(.selected, .picked, :active):hover { background-color: color-mix(in srgb, var(--press-surface) 60%, transparent); }
-  .nav a:not([aria-current]):hover,
-  .nav .jump-trigger:hover,
-  .jump-place[aria-selected="false"]:hover,
+
+  .nav :is(a:not([aria-current]), button):not(:active):hover,
+  .tabs button[aria-selected="false"]:not(:active):hover {
+    color: var(--text);
+  }
+
+  .tabs button[aria-selected="false"]:not(:active):hover {
+    background: var(--surface);
+  }
+
+  .nav :is(a:not([aria-current]), button):not(:active):hover .nav-icon {
+    background: var(--raised);
+  }
+
   :is(a, button).row:not(.selected, .picked, :disabled, :active):hover,
   a.machine:not(.selected, :active):hover,
-  a.tile:not(:active):hover,
-  .tabs button[aria-selected="false"]:hover:not(:active) {
+  a.tile:not(:active):hover {
     color: var(--text);
     background-color: var(--surface);
   }
 }
 
-:is(.list, .tiles, .nav) :is(.row, .machine, .tile, a):focus-visible {
+:is(.list, .tiles) :is(.row, .machine, .tile, a):focus-visible {
   outline-offset: -3px;
 }
 
@@ -2679,6 +2641,7 @@ button.row:active {
   .chip-btn:active,
   .seg button:active,
   .tabs button:active,
+  .nav :active .nav-icon,
   .filters button:active,
   .bar4 button:active,
   .swipe-action:active,

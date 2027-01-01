@@ -543,7 +543,7 @@ async function runPhoneSuite() {
   await waitForMachineWithStats(page, 'tower');
   await waitForMachineWithStats(page, 'pi');
   await page.getByText('Paired with tower and shared with pi.').waitFor({ state: 'visible', timeout: 15000 });
-  assert.equal(await page.locator('nav.nav a').count(), 4, 'Expected 4 root bottom nav items');
+  assert.equal(await page.locator('nav.nav a').count(), 3, 'Expected 3 root bottom nav items');
   await takeShot(page, '02-paired-fleet.png');
 
   // 2b. Second machine reached only through the fleet:

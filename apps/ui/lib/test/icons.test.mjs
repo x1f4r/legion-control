@@ -47,6 +47,13 @@ function collectUsedIcons() {
       record(m[1], rel);
     }
 
+    // "Jump to" entries carry their icon as `icon: 'name'` or as the third argument of `go()`.
+    if (rel === path.join('lib', 'actions.js')) {
+      for (const m of src.matchAll(/icon: '([^']+)'|\bgo\([^,]+, [^,]+, '([^']+)'/g)) {
+        record(m[1] || m[2], rel);
+      }
+    }
+
     // Dynamic expression: <${Icon} name=${...} />
     for (const m of src.matchAll(/<\$\{Icon\}\s+name=\$\{([^}]+)\}/g)) {
       const expr = m[1];

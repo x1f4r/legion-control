@@ -3,6 +3,7 @@
 // `grid-template-rows: subgrid`, so baselines and tops align structurally across every tab.
 
 import { html } from '../vendor/preact-htm.js';
+import { parseRoute, scrollPlace } from '../lib/route.js';
 import { ScrollContainer } from './scroll-container.js';
 
 export function SplitView({
@@ -17,6 +18,7 @@ export function SplitView({
 
   rightTitle = null,
   rightFact = null,
+  rightActions = null,
   rightTools = null,
   rightLabel = null,
   rightLabelFact = null,
@@ -26,14 +28,17 @@ export function SplitView({
   rightBodyRef = null,
 }) {
   const isEmptyRight = Boolean(rightEmpty);
+  const route = parseRoute(window.location.hash);
+  // Folders keep their own position; every other list and detail comes back to where it was.
+  const listPlace = route.section === 'files' ? null : `list:${route.section}`;
 
   return html`
     <div class="split">
       <section class="split-pane split-left">
-        <div class="split-row split-title">
-          <h1 class="pane-title">
+        <div class="split-row split-title" data-tauri-drag-region>
+          <h1 class="pane-title" data-tauri-drag-region>
             ${typeof leftTitle === 'string'
-              ? html`<span class="pane-title-text">${leftTitle}</span>`
+              ? html`<span class="pane-title-text" data-tauri-drag-region>${leftTitle}</span>`
               : leftTitle}
           </h1>
           ${leftFact ? html`<span class="split-fact">${leftFact}</span>` : null}
@@ -55,6 +60,7 @@ export function SplitView({
           as="div"
           className="split-row split-body"
           containerRef=${leftBodyRef}
+          place=${listPlace}
           onRefresh=${onLeftRefresh}
         >
           ${leftBody}
@@ -62,12 +68,12 @@ export function SplitView({
       </section>
 
       <section class="split-pane split-right">
-        <div class="split-row split-title" aria-hidden=${isEmptyRight ? 'true' : undefined}>
+        <div class="split-row split-title" data-tauri-drag-region aria-hidden=${isEmptyRight ? 'true' : undefined}>
           ${!isEmptyRight && rightTitle
             ? html`
-                <h2 class="pane-title">
+                <h2 class="pane-title" data-tauri-drag-region>
                   ${typeof rightTitle === 'string'
-                    ? html`<span class="pane-title-text">${rightTitle}</span>`
+                    ? html`<span class="pane-title-text" data-tauri-drag-region>${rightTitle}</span>`
                     : rightTitle}
                 </h2>
               `
@@ -77,6 +83,7 @@ export function SplitView({
               ? html`<span class="split-fact">${rightFact}</span>`
               : rightFact
             : null}
+          ${!isEmptyRight && rightActions ? html`<div class="split-actions">${rightActions}</div>` : null}
         </div>
         <div class="split-row split-tools" aria-hidden=${isEmptyRight ? 'true' : undefined}>
           ${!isEmptyRight ? rightTools || null : null}
@@ -104,6 +111,7 @@ export function SplitView({
                 as="div"
                 className="split-row split-body"
                 containerRef=${rightBodyRef}
+                place=${listPlace && scrollPlace(route)}
                 onRefresh=${onRightRefresh}
               >
                 ${rightBody}

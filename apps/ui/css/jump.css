@@ -1,4 +1,4 @@
-/* ── Tiles (Actions) ────────────────────────────────────────────────────────────────────────── */
+/* ── Tiles ──────────────────────────────────────────────────────────────────────────────────── */
 
 .tiles {
   display: grid;
@@ -27,7 +27,7 @@
   cursor: pointer;
 }
 
-.tile:active:not(.na) {
+.tile:active {
   background: var(--raised);
 }
 
@@ -39,17 +39,6 @@
   color: var(--dim);
   font-size: var(--text-sub);
   line-height: 1.35;
-}
-
-.tile .tile-tool {
-  margin-top: 2px;
-  font: var(--text-small) var(--mono);
-  color: var(--faint);
-}
-
-.tile.na {
-  opacity: 0.5;
-  cursor: default;
 }
 
 .tile.missing {
@@ -68,80 +57,184 @@
   color: var(--dim);
 }
 
+/* ── Jump to ────────────────────────────────────────────────────────────────────────────────── */
+
+/* The dialog is the backdrop too, so the tokens reach it in every engine. */
 .jump {
-  width: min(540px, calc(100vw - 24px));
-  height: min(470px, calc(100dvh - var(--ime-inset-bottom, 0px) - var(--safe-top) - var(--safe-bottom) - 36px));
-  margin: max(var(--safe-top), min(12dvh, 80px)) auto auto;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
   padding: 0;
+  padding-bottom: var(--ime-inset-bottom, 0px);
+  border: 0;
+  background: var(--bg);
   color: var(--text);
-  border: 1px solid var(--line-strong);
-  border-radius: 16px;
-  background: var(--surface);
-  box-shadow: 0 14px 60px #0004;
 }
 
-.jump::backdrop { background: rgb(0 0 0 / 0.47); }
-.jump-content { display: flex; flex-direction: column; height: 100%; }
+.jump::backdrop {
+  background: none;
+}
+
+.jump-content {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.jump .jump-content {
+  height: 100%;
+  padding-top: calc(var(--safe-top) + var(--titlebar));
+}
+
 .jump-search {
-  padding: 5px 8px 5px 18px;
-  border-bottom: 1px solid var(--line);
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: calc(var(--tap) + 16px);
+  padding-inline: var(--pad) calc(var(--pad) - 11px);
   color: var(--dim);
 }
-.jump-search:focus-within { border-color: var(--accent); }
+
 .jump-search input {
   flex: 1;
   min-width: 0;
-  font-size: 16px;
-  color: var(--text);
-  background: transparent;
+  min-height: var(--tap);
+  padding: 0;
   border: 0;
   outline: none;
-}
-.jump-search input::placeholder { color: var(--dim); }
-#jump-list { overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: 7px; }
-.jump-place {
-  cursor: pointer;
-  min-height: max(46px, var(--tap));
-  padding: 7px 12px;
-  border-radius: var(--radius-s);
-}
-.jump-place strong { font-weight: 550; overflow-wrap: anywhere; }
-.jump-place span { margin-left: auto; color: var(--dim); font-size: var(--text-sub); text-align: right; }
-.jump-place svg { color: var(--dim); }
-.jump-place[aria-selected="true"] { background: var(--selection); }
-.jump-place[aria-selected="true"] svg { color: var(--accent); }
-
-@media (max-width: 819px), (max-height: 600px) {
-  .jump { margin-top: calc(var(--safe-top) + 10px); }
+  background: none;
+  color: var(--text);
+  /* A smaller field makes iOS zoom into it. */
+  font-size: max(16px, var(--text-heading));
 }
 
-.action-library {
-  display: grid;
-  gap: 12px 24px;
-  align-items: start;
-  max-width: 1440px;
+.jump-search input::placeholder {
+  color: var(--faint);
 }
-.action-library .tile strong {
+
+.jump-none {
+  margin: 0;
+  padding: 8px var(--pad);
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+
+#jump-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 0 8px calc(var(--safe-bottom) + 12px);
+}
+
+#jump-list .label {
+  margin: 14px 0 4px;
+}
+
+.jump-option {
   display: flex;
   align-items: center;
-  gap: 8px;
-  line-height: 1.3;
+  gap: 12px;
+  min-height: var(--tap);
+  padding: 6px 12px;
+  border-radius: var(--radius-s);
+  cursor: pointer;
 }
-.action-library .tile {
+
+.jump-mark {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 21px;
+  color: var(--dim);
+}
+
+.jump-name {
+  flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
-  gap: 8px;
 }
-.action-library .empty { grid-column: 1 / -1; }
+
+.jump-detail {
+  flex: none;
+  color: var(--dim);
+  font-size: var(--text-sub);
+}
+
+.jump-option[aria-selected="true"] {
+  background: var(--selection);
+}
+
+.jump-option[aria-selected="true"] .jump-mark {
+  color: var(--text);
+}
+
+.jump-option:active {
+  background: var(--press-surface);
+}
+
+@media (hover: hover) {
+  .jump-option[aria-selected="false"]:not(:active):hover {
+    background: var(--surface);
+  }
+
+  .jump .jump-option[aria-selected="false"]:not(:active):hover {
+    background: var(--raised);
+  }
+}
+
 @container shell (min-width: 820px) {
-  .action-library { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .action-library .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .action-library .tile:only-child { grid-column: span 2; }
-  .action-library > :first-child { grid-column: 1 / -1; }
-  .action-library > :first-child .tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .top:not(.sub):has(~ .main .action-library) h1 { font: 600 22px/28px var(--sans); }
+  .jump {
+    background: var(--scrim);
+  }
+
+  .jump .jump-content {
+    width: min(560px, calc(100% - 48px));
+    height: auto;
+    max-height: min(520px, 76%);
+    margin: min(14dvh, 120px) auto 0;
+    padding-top: 0;
+    border-radius: var(--radius-l);
+    background: var(--surface);
+    box-shadow: var(--lift);
+    overflow: hidden;
+    animation: dialog-in var(--quick) var(--ease);
+  }
+
+  .jump #jump-list {
+    padding-bottom: 8px;
+  }
 }
-@container shell (max-width: 359px) {
-  .action-library .tile { padding: 11px; }
-  .action-library .tile strong { flex-direction: column; align-items: start; }
+
+/* As a page the list scrolls with the screen, and the line to type on stays at the top. */
+.jump-page {
+  max-width: 640px;
+}
+
+.jump-page .jump-search {
+  position: sticky;
+  top: -4px;
+  z-index: 1;
+  padding-inline: 14px;
+  margin-bottom: 4px;
+  min-height: var(--tap);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.jump-page .jump-search input {
+  font-size: max(16px, var(--text-base));
+}
+
+.jump-page #jump-list {
+  overflow: visible;
+  padding: 0;
+}
+
+.jump-page .jump-none {
+  padding-inline: 12px;
 }

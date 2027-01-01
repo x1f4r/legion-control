@@ -1,9 +1,8 @@
 // Hash routing for the Legion interface, Files path encoding, and one-time #token= extraction.
 
-export const ROOT_SECTIONS = ['machines', 'files', 'activity', 'actions'];
-export const MACHINE_PARTS = ['overview', 'files', 'power', 'more'];
-export const MACHINE_TABS = ['overview', 'files', 'power', 'command', 'services', 'projects', 'activity', 'more'];
-export const WIDE_MACHINE_TABS = ['overview', 'files', 'power', 'command', 'services', 'projects', 'activity'];
+export const ROOT_SECTIONS = ['machines', 'files', 'activity'];
+/** A machine's sections, the same on every size. Power is a menu in its header, not a section. */
+export const MACHINE_TABS = ['overview', 'files', 'command', 'services', 'projects', 'activity'];
 export const SETTINGS_PAGES = ['device', 'connections', 'appearance', 'refreshing', 'about'];
 
 function safeDecode(value) {
@@ -224,6 +223,10 @@ export function parseRoute(hash) {
     if (rawTab === 'activity' && segments[3]) {
       return { section: 'machines', machine, tab: 'activity', jobId: segments[3] };
     }
+    // `/power` is the machine's screen with its power menu open.
+    if (rawTab === 'power') {
+      return { section: 'machines', machine, tab: 'overview', jobId: null, power: true };
+    }
     const tab = MACHINE_TABS.includes(rawTab) ? rawTab : 'overview';
     return { section: 'machines', machine, tab, jobId: null };
   }
@@ -289,6 +292,7 @@ export function routeHref(route) {
   if (!route || route.section === 'machines') {
     if (!route?.machine) return '#/machines';
     if (route.jobId) return `#/machines/${enc(route.machine)}/activity/${enc(route.jobId)}`;
+    if (route.power) return `#/machines/${enc(route.machine)}/power`;
     const tab = route.tab && route.tab !== 'overview' ? `/${enc(route.tab)}` : '';
     return `#/machines/${enc(route.machine)}${tab}`;
   }
@@ -351,4 +355,17 @@ export function routeHref(route) {
     return `#/settings/${enc(route.page)}`;
   }
   return '#/machines';
+}
+
+/**
+ * Names the place a route's scroll position belongs to, or null where the screen looks after its
+ * own (a folder keeps its position per path, a command's output follows its last line).
+ */
+export function scrollPlace(route) {
+  if (!route) return null;
+  if (route.section === 'files') {
+    return route.view === 'folder' ? null : routeHref({ ...route, viewer: null });
+  }
+  if (route.section === 'machines' && (route.tab === 'files' || route.tab === 'command')) return null;
+  return routeHref({ ...route, power: false });
 }

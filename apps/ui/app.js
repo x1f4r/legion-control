@@ -1,7 +1,7 @@
 // Legion interface entry point: startup, hash routing, settings, gestures, polling, and shell.
 
 import { html, render, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
-import { JumpButton, JumpDialog } from './views/jump.js';
+import { JumpButton, JumpDialog, jumpShortcut } from './views/jump.js';
 import { Icon, IconSprite } from './icons.js';
 import { findActionById } from './lib/actions.js';
 import {
@@ -55,10 +55,11 @@ import {
 } from './lib/gestures.js';
 import {
   extractHashToken,
-  MACHINE_PARTS,
+  MACHINE_TABS,
   parseRoute,
   ROOT_SECTIONS,
   routeHref,
+  scrollPlace,
 } from './lib/route.js';
 import {
   applySettingsToRoot,
@@ -80,9 +81,12 @@ import { ActivityView } from './views/activity.js';
 import { MachineName, Notice, Sheet, WakeSheet } from './views/common.js';
 import { FilesDock, FilesView } from './views/files.js';
 import { FilesViewer } from './views/files-viewer.js';
-import { CommandComposer } from './views/machine.js';
+import { CommandComposer, mayCommand } from './views/command.js';
+import { MachineTabs, openTab } from './views/machine.js';
 import { MachinesView } from './views/machines.js';
+import { leaveOverlay } from './views/menu.js';
 import { MiniPlayer } from './views/music-mini.js';
+import { onOpenPower, pendingSentence, PowerButton, PowerMenu, powerRequest } from './views/power.js';
 import { ScrollContainer } from './views/scroll-container.js';
 import { SettingsView } from './views/settings.js';
 import { ShareFlow } from './views/share.js';
@@ -166,11 +170,11 @@ function ConfirmSheet({ request, technical, onClose }) {
     }
   }
 
-  async function runReal() {
+  async function runReal(run) {
     setBusy(true);
     setRealError(null);
     try {
-      await request.onConfirm();
+      await run();
       onClose();
     } catch (err) {
       setRealError(err);
@@ -195,6 +199,8 @@ function ConfirmSheet({ request, technical, onClose }) {
     !containsTechnicalText(refusalParts.detailHint)
       ? refusalParts.detailHint
       : null;
+  // A busy machine refuses. The person has seen why, so the same button now offers to go ahead.
+  const force = realError?.code === 'busy' && request.onForce ? request.onForce : null;
   const plainDrySummary = dryResult
     ? describeDryRunSummary(request.tool, request.targetName || request.target, request.args)
     : '';
@@ -213,7 +219,7 @@ function ConfirmSheet({ request, technical, onClose }) {
                         ${technical ? j.command || j.name || j.id : friendlyJobName(j)}
                       </span>
                       <span class="sub">
-                        running${j.created ? ` · started ${formatRelativeTime(j.created)}` : ''}
+                        ${j.created ? `Started ${formatRelativeTime(j.created)}` : 'Running'}
                       </span>
                     </span>
                   </div>
@@ -292,9 +298,9 @@ function ConfirmSheet({ request, technical, onClose }) {
           type="button"
           class=${request.danger === false ? 'btn primary full' : 'btn danger full'}
           disabled=${busy}
-          onClick=${runReal}
+          onClick=${() => runReal(force || request.onConfirm)}
         >
-          ${busy ? 'Running…' : request.confirmLabel || 'Confirm'}
+          ${busy ? 'Running…' : force ? request.forceLabel : request.confirmLabel || 'Confirm'}
         </button>
       </div>
     <//>
@@ -397,7 +403,8 @@ function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [confirmRequest, setConfirmRequest] = useState(null);
   const [jumpOpen, setJumpOpen] = useState(false);
-  const [actionsQuery, setActionsQuery] = useState('');
+  // The machine whose power menu is open.
+  const [powerFor, setPowerFor] = useState(null);
   const [commandRunsByMachine, setCommandRunsByMachine] = useState({});
   const [commandDraft, setCommandDraft] = useState({
     cmd: '',
@@ -873,16 +880,6 @@ function App() {
   }, [snapshot, folderChanges]);
 
   useEffect(() => {
-    if (mainRef.current && route.section !== 'files') mainRef.current.scrollTop = 0;
-  }, [route.section]);
-
-  useEffect(() => {
-    if (!wide && mainRef.current && route.tab !== 'command' && route.section !== 'files') {
-      mainRef.current.scrollTop = 0;
-    }
-  }, [wide, route.section, route.machine, route.tab, route.tool, route.action, route.jobId, route.page, route.sub]);
-
-  useEffect(() => {
     const el = shellRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((entries) => {
@@ -925,12 +922,9 @@ function App() {
         setFilesViewModeOverride(null);
         setFilesKindFilter('');
       }
-      setRoute((prev) => {
-        if (mainRef.current && next.section !== 'files' && (prev.section !== next.section || !wideRef.current)) {
-          mainRef.current.scrollTop = 0;
-        }
-        return next;
-      });
+      // One change of the address can arrive twice. Only leaving the machine closes its menu.
+      setPowerFor((open) => (open === next.machine ? open : null));
+      setRoute(next);
     }
     function onPopState() {
       closingOverlay.current = false;
@@ -1311,6 +1305,7 @@ function App() {
       setRefreshing(true);
       setFleetError(null);
 
+      let settled = null;
       const baseSnap = options.initialSnapshot !== undefined ? options.initialSnapshot : snapshotRef.current;
 
       try {
@@ -1331,6 +1326,7 @@ function App() {
           },
           onSettled(finalSnap) {
             if (ctrl.signal.aborted) return;
+            settled = finalSnap;
             if (link.kind !== 'mock') {
               const activeName = nodeInfoRef.current?.node || targetNode.node;
               if (isRealMachineName(activeName)) {
@@ -1348,6 +1344,7 @@ function App() {
           setRefreshing(false);
         }
       }
+      return settled;
     },
     [link, persistentCache, handleLocalNodeResolved],
   );
@@ -1886,6 +1883,12 @@ function App() {
           [machineName]: [...(prev[machineName] || []), entry].slice(-25),
         }));
       },
+      clearRuns(machineName) {
+        setCommandRunsByMachine((prev) => ({
+          ...prev,
+          [machineName]: (prev[machineName] || []).filter((run) => run.status === 'running'),
+        }));
+      },
       updateRun(machineName, runId, updater) {
         setCommandRunsByMachine((prev) => {
           const list = prev[machineName] || [];
@@ -2042,6 +2045,72 @@ function App() {
     (machine, options) => wakeController.ensureAwake(machine, options),
     [wakeController],
   );
+
+  const cancelPower = useCallback(
+    async (machine) => {
+      try {
+        await link.call('power.cancel', {}, { on: machine.name });
+        showToast(`${machine.name} stays on`);
+      } catch (err) {
+        showToast(
+          plainErrorMessage(err, `Could not cancel on ${machine.name}.`, {
+            technical: Boolean(settingsRef.current?.technical),
+            deviceNoun,
+          }),
+          { tone: 'error' },
+        );
+      }
+      refreshFleet(nodeInfoRef.current);
+    },
+    [link, showToast, refreshFleet, deviceNoun],
+  );
+
+  /** Carries out one power choice: waking starts at once, everything else asks first. */
+  const requestPower = useCallback(
+    (machine, choice) => {
+      if (choice.tool === 'power.wake') {
+        ensureAwakeMachine(machine, { kind: 'wake', immediate: true, forgettable: true });
+        return;
+      }
+      const canCancel = !allowedSetRef.current || allowedSetRef.current.has('power.cancel');
+      openConfirm(
+        powerRequest({
+          machine,
+          choice,
+          link,
+          onDone(result) {
+            showToast(
+              pendingSentence(machine.name, result),
+              canCancel ? { actionLabel: 'Cancel', onAction: () => cancelPower(machine) } : {},
+            );
+            refreshFleet(nodeInfoRef.current);
+          },
+        }),
+      );
+    },
+    [link, ensureAwakeMachine, openConfirm, cancelPower, showToast, refreshFleet],
+  );
+
+  useEffect(() => onOpenPower(setPowerFor), []);
+
+  // A link to a machine's power opens its menu over the machine's screen.
+  useLayoutEffect(() => {
+    if (!route.power) return;
+    const plain = { ...route, power: false };
+    window.history.replaceState(window.history.state, '', routeHref(plain));
+    lastHashRef.current = window.location.hash;
+    setRoute(plain);
+    setPowerFor(route.machine);
+  }, [route]);
+
+  // On that screen already, such a link only opens the menu: nothing to go back from.
+  function onShellClick(e) {
+    if (e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const target = parseRoute(e.target.closest?.('a[href^="#/machines/"]')?.hash);
+    if (!target.power || target.machine !== (routeRef.current?.machine || null)) return;
+    e.preventDefault();
+    setPowerFor(target.machine);
+  }
 
   const filesActions = useMemo(
     () => ({
@@ -2322,18 +2391,16 @@ function App() {
   const isRootPlace =
     (route.section === 'machines' && !route.machine) ||
     isFilesRoot ||
-    (route.section === 'activity' && !route.jobId) ||
-    (route.section === 'actions' && !route.action && !route.allTools);
+    (route.section === 'activity' && !route.jobId);
 
   const inMachinePhone = !wide && route.section === 'machines' && Boolean(route.machine);
   const isPhoneCommand =
     inMachinePhone &&
     route.tab === 'command' &&
+    mayCommand(allowedSet) &&
     Boolean(selectedMachine?.reachable || (selectedMachine?.canWake && allowedSet?.has('power.wake')));
   const isPhoneMachineFiles =
     inMachinePhone && route.tab === 'files' && Boolean(selectedMachine?.reachable);
-  const isActionsRoot =
-    route.section === 'actions' && !route.action && !route.allTools;
   const isWideSplitHost =
     wide &&
     (route.section === 'machines' ||
@@ -2345,7 +2412,7 @@ function App() {
     (route.section === 'files' &&
       !wide && (filesSelecting || isFilesRoot || isFilesFolder || isFilesSearch)) ||
     isPhoneMachineFiles;
-  const hasDock = isActionsRoot || isPhoneCommand || hasFilesDock;
+  const hasDock = isPhoneCommand || hasFilesDock;
 
   // Hide bottom bar on phone for Settings, single-item detail pages, and Files selection mode.
   const showBottomNav =
@@ -2355,6 +2422,11 @@ function App() {
     (route.section === 'files' && !filesSelecting);
 
   function goBack() {
+    // Opened from Jump to: back is where the person came from, not one level up.
+    if (window.history.state?.legionFromJump && !filesSheet && !filesSelecting) {
+      window.history.back();
+      return;
+    }
     if (route.section === 'files') {
       if (filesSheet) {
         filesActions.closeSheet();
@@ -2385,10 +2457,6 @@ function App() {
         window.location.hash = routeHref({ section: 'machines', machine: route.machine, tab: 'activity' });
         return;
       }
-      if (['command', 'services', 'projects', 'activity'].includes(route.tab)) {
-        window.location.hash = routeHref({ section: 'machines', machine: route.machine, tab: 'more' });
-        return;
-      }
       window.location.hash = '#/machines';
       return;
     }
@@ -2397,11 +2465,7 @@ function App() {
       return;
     }
     if (route.section === 'actions') {
-      if (route.allTools && route.tool) {
-        window.location.hash = '#/actions/all';
-        return;
-      }
-      window.location.hash = '#/actions';
+      window.location.hash = route.allTools && route.tool ? '#/actions/all' : '#/machines';
       return;
     }
     if (route.section === 'settings') {
@@ -2423,7 +2487,7 @@ function App() {
     }
   }
 
-  // Horizontal navigation gestures: root-place swipe, machine-part swipe, non-Android edge back.
+  // Horizontal gestures: between places, between a machine's sections, and back from the edge.
   function finishHorizontalSwipe(start, endX, endY) {
     if (wide || !start) return;
 
@@ -2457,15 +2521,8 @@ function App() {
     }
 
     if (inMachinePhone && route.machine) {
-      const currentPart = MACHINE_PARTS.includes(route.tab) ? route.tab : 'more';
-      const nextPart = stepTab(MACHINE_PARTS, currentPart, swipe);
-      if (nextPart) {
-        window.location.hash = routeHref({
-          section: 'machines',
-          machine: route.machine,
-          tab: nextPart,
-        });
-      }
+      const nextTab = route.jobId ? null : stepTab(MACHINE_TABS, route.tab, swipe);
+      if (nextTab) openTab(route.machine, nextTab);
     }
   }
 
@@ -2597,10 +2654,57 @@ function App() {
     }
     setJumpOpen(true);
   }, [canJump]);
-  function closeJump() {
+  /** Closes Jump to, then runs `then` once its history entry is gone. */
+  function closeJump(then = null) {
     setJumpOpen(false);
-    if (history.state?.legionJump) popOverlay();
+    closingOverlay.current = Boolean(history.state?.legionJump);
+    leaveOverlay('legionJump', then);
   }
+
+  async function checkMachines() {
+    showToast('Checking machines');
+    triggerLearnInBackground();
+    const settled = await refreshFleet(nodeInfoRef.current, { forceOffline: true });
+    if (!settled) return;
+    const all = settled.machines || [];
+    const on = all.filter((m) => m.reachable).length;
+    showToast(on === all.length ? `All ${on} machines answered` : `${on} of ${all.length} machines answered`);
+  }
+
+  function runJump(entry) {
+    if (entry.run === 'check') {
+      checkMachines();
+      return;
+    }
+    const machine = (snapshotRef.current?.machines || []).find((m) => m.name === entry.power?.machine);
+    if (machine) requestPower(machine, entry.power.choice);
+  }
+
+  function chooseJump(entry) {
+    if (!entry.href) {
+      if (jumpOpen) closeJump(() => runJump(entry));
+      else runJump(entry);
+    } else if (entry.href === window.location.hash) {
+      closeJump();
+    } else if (history.state?.legionJump) {
+      // The result takes the overlay's place in history, so Back returns to where it was opened.
+      history.replaceState({ legionFromJump: true }, '', entry.href);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    } else {
+      window.location.hash = entry.href;
+    }
+  }
+
+  const jumpSource = {
+    deviceNoun,
+    machines,
+    tools,
+    allowedSet,
+    whoami: nodeInfo?.whoami || null,
+    showOffline: settings.showOffline !== false,
+    technical: Boolean(settings.technical),
+    canPair: link.kind === 'app',
+  };
 
   useLayoutEffect(() => {
     function shortcut(e) {
@@ -2613,16 +2717,6 @@ function App() {
     window.addEventListener('keydown', shortcut);
     return () => window.removeEventListener('keydown', shortcut);
   }, [canJump, openJump]);
-
-  function phoneTools() {
-    if (wide) return null;
-    return html`
-      <${JumpButton} compact onOpen=${openJump} />
-      <a class="btn icon" href="#/settings" aria-label="Settings">
-        <${Icon} name="gear" />
-      </a>
-    `;
-  }
 
   function settingsHeaderTitle() {
     if (!route.page) return 'Settings';
@@ -2641,274 +2735,125 @@ function App() {
     return 'Settings';
   }
 
+  /** The header of a place: its name, one fact when there is one worth saying, search and settings. */
+  function rootHeader(title, fact = null) {
+    return html`
+      <header class="top" data-tauri-drag-region>
+        <h1 data-tauri-drag-region>${title}${fact ? html`<small>${fact}</small>` : null}</h1>
+        ${wide
+          ? null
+          : html`
+              <${JumpButton} onOpen=${openJump} />
+              <a class="btn icon" href="#/settings" aria-label="Settings"><${Icon} name="gear" /></a>
+            `}
+      </header>
+    `;
+  }
+
+  /** The header of a screen inside a place: back, its name, and what belongs beside it. */
+  function subHeader(title, { fact = null, before = null, after = null, back = goBack, backLabel = 'Back', className = '' } = {}) {
+    return html`
+      <header class=${`top sub ${className}`.trim()} data-tauri-drag-region>
+        <button type="button" class="btn icon back" aria-label=${backLabel} onClick=${back}>
+          <${Icon} name="back" />
+        </button>
+        ${before}
+        <h1 data-tauri-drag-region>${title}${fact ? html`<small>${fact}</small>` : null}</h1>
+        ${after}
+      </header>
+    `;
+  }
+
+  function filesHeader() {
+    if (filesSelecting) {
+      const sum = selectionSummary(filesMeta.entries, filesSelectedPaths);
+      const allPicked = filesMeta.entries.length > 0 && sum.count >= filesMeta.entries.length;
+      return subHeader(`${sum.count} selected`, {
+        fact: sum.allSizesKnown ? formatBytes(sum.totalBytes) : null,
+        back: () => filesActions.endSelect(),
+        backLabel: 'Stop selecting',
+        after: html`
+          <button
+            type="button"
+            class="btn small quiet"
+            onClick=${() => filesActions.toggleSelectAll(filesMeta.entries)}
+          >
+            ${allPicked ? 'Deselect all' : 'Select all'}
+          </button>
+        `,
+      });
+    }
+    if (route.view === 'folder') {
+      const title = folderDisplayName(filesMeta.resolvedPath || route.path, {
+        technical: Boolean(settings.technical),
+        homePath: folderChanges.getHome(route.machine),
+      });
+      return subHeader(title, { after: inFolderTitle ? banner : null });
+    }
+    if (route.view === 'search') {
+      const { searching, count, machineCount } = filesSearchSummary;
+      const where = route.machine
+        ? `in ${folderDisplayName(route.path, { homePath: folderChanges.getHome(route.machine) })}`
+        : machineCount > 0
+          ? `on ${machineCount} ${machineCount === 1 ? 'machine' : 'machines'}`
+          : null;
+      return subHeader('Search', { fact: searching ? 'Searching…' : where ? `${count} found ${where}` : null });
+    }
+    if (route.view === 'sync') {
+      const folder = (filesMeta.syncFolders || []).find((f) => f.id === route.syncId);
+      const members = folder?.members?.length || 0;
+      return subHeader(folder?.name || 'Synced folder', {
+        fact: members > 0 ? `Kept in sync on ${members} machines` : null,
+      });
+    }
+    if (route.view === 'favourites') return subHeader('Favourites');
+    if (route.view === 'recent') return subHeader('Recent', { fact: `Opened on this ${deviceNoun}` });
+    return rootHeader('Files');
+  }
+
   function renderHeader() {
-    if (isWideSplitHost) {
-      return null;
-    }
+    if (isWideSplitHost) return null;
+    if (route.section === 'files') return filesHeader();
 
-    // Files headers: selection mode, folder, search, sync, favourites, recent, and root.
-    if (route.section === 'files') {
-      if (filesSelecting) {
-        const sum = selectionSummary(filesMeta.entries, filesSelectedPaths);
-        const allPicked = filesMeta.entries.length > 0 && sum.count >= filesMeta.entries.length;
-        return html`
-          <header class="top sub">
-            <button
-              type="button"
-              class="btn icon back"
-              aria-label="Stop selecting"
-              onClick=${() => filesActions.endSelect()}
-            >
-              <${Icon} name="back" />
-            </button>
-            <h1>
-              ${`${sum.count} selected`}
-              ${sum.allSizesKnown ? html`<small>${formatBytes(sum.totalBytes)}</small>` : null}
-            </h1>
-            <button
-              type="button"
-              class="btn small quiet"
-              onClick=${() => filesActions.toggleSelectAll(filesMeta.entries)}
-            >
-              ${allPicked ? 'Deselect all' : 'Select all'}
-            </button>
-          </header>
-        `;
-      }
-      if (!wide && route.view === 'folder') {
-        const homePath = folderChanges.getHome(route.machine);
-        const title = folderDisplayName(filesMeta.resolvedPath || route.path, {
-          technical: Boolean(settings.technical),
-          homePath,
-        });
-        return html`
-          <header class="top sub">
-            <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-              <${Icon} name="back" />
-            </button>
-            <h1>${title}</h1>
-            ${inFolderTitle && banner}
-          </header>
-        `;
-      }
-      if (!wide && route.view === 'search') {
-        const sub = filesSearchSummary.searching
-          ? 'Searching…'
-          : route.machine
-            ? `${filesSearchSummary.count} found in ${folderDisplayName(route.path, { homePath: folderChanges.getHome(route.machine) })}`
-            : filesSearchSummary.machineCount > 0
-              ? `${filesSearchSummary.count} found on ${filesSearchSummary.machineCount} ${filesSearchSummary.machineCount === 1 ? 'machine' : 'machines'}`
-              : 'Search across your machines';
-        return html`
-          <header class="top sub">
-            <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-              <${Icon} name="back" />
-            </button>
-            <h1>Search<small>${sub}</small></h1>
-          </header>
-        `;
-      }
-      if (!wide && route.view === 'sync') {
-        const sf = (filesMeta.syncFolders || []).find((f) => f.id === route.syncId);
-        const memberCount = sf?.members?.length || 0;
-        return html`
-          <header class="top sub">
-            <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-              <${Icon} name="back" />
-            </button>
-            <h1>
-              ${sf?.name || 'Synced folder'}
-              ${memberCount > 0 ? html`<small>Kept in sync on ${memberCount} machines</small>` : null}
-            </h1>
-          </header>
-        `;
-      }
-      if (!wide && route.view === 'favourites') {
-        return html`
-          <header class="top sub">
-            <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-              <${Icon} name="back" />
-            </button>
-            <h1>Favourites</h1>
-          </header>
-        `;
-      }
-      if (!wide && route.view === 'recent') {
-        return html`
-          <header class="top sub">
-            <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-              <${Icon} name="back" />
-            </button>
-            <h1>Recent<small>Opened on this ${deviceNoun}</small></h1>
-          </header>
-        `;
-      }
-
-      const onlineCount = machines.filter((m) => m.reachable).length;
-      const filesSub =
-        onlineCount === 0
-          ? 'No machines are on'
-          : onlineCount === 1
-            ? '1 machine is on'
-            : `${onlineCount} machines are on`;
-      return html`
-        <header class="top">
-          <h1>
-            Files
-            ${machines.length > 0 ? html`<small>${filesSub}</small>` : null}
-          </h1>
-          ${phoneTools()}
-        </header>
-      `;
-    }
-
-    // Phone inside a machine.
-    if (inMachinePhone && route.machine) {
+    if (inMachinePhone) {
       const m = selectedMachine;
-      const dotClass =
-        m?.status === 'asking' || m?.asking
-          ? 'dot asking'
-          : !m?.reachable
-            ? 'dot off'
-            : m.busy
-              ? 'dot busy'
-              : 'dot';
-      const subTabNames = {
-        command: 'Command',
-        services: 'Services',
-        projects: 'Projects',
-        activity: 'Activity',
-      };
-      if (subTabNames[route.tab]) {
-        return html`
-          <header class="top sub">
-            <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-              <${Icon} name="back" />
-            </button>
-            <h1>
-              ${subTabNames[route.tab]}
-              <small>${route.machine}</small>
-            </h1>
-          </header>
-        `;
-      }
-      return html`
-        <header class="top sub">
-          <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-            <${Icon} name="back" />
-          </button>
-          <span class=${dotClass} aria-hidden="true"></span>
-          <h1>
-            ${route.machine}
-            ${m
-              ? html`<small>
-                  ${formatMachineDetailSubtitle(m, Date.now(), {
-                    wakePending: wakePendingSet.has(m.name),
-                  })}
-                </small>`
-              : null}
-          </h1>
-        </header>
-      `;
-    }
-
-    // Phone Activity detail.
-    if (!wide && route.section === 'activity' && route.jobId) {
-      return html`
-        <header class="top sub">
-          <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-            <${Icon} name="back" />
-          </button>
-          <h1>Activity</h1>
-        </header>
-      `;
-    }
-
-    // Actions sub-pages (All tools or one Action).
-    if (route.section === 'actions' && route.allTools) {
-      const spec = route.tool ? (tools || []).find((t) => t.name === route.tool) : null;
-      return html`
-        <header class="top sub">
-          <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-            <${Icon} name="back" />
-          </button>
-          <h1>${!wide && route.tool ? route.tool : 'All tools'}</h1>
-          ${!wide && spec ? html`<span class=${`chip fx ${spec.effect}`}>${spec.effect}</span>` : null}
-        </header>
-      `;
-    }
-
-    if (route.section === 'actions' && route.action) {
-      const act = findActionById(route.action, tools, allowedSet, nodeInfo?.whoami);
-      return html`
-        <header class="top sub">
-          <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-            <${Icon} name="back" />
-          </button>
-          <h1>${act ? act.title : 'Action'}</h1>
-        </header>
-      `;
-    }
-
-    // Settings (phone gets Back + title; wide gets big "Settings" title, or sub-back for deep connections flows).
-    if (route.section === 'settings') {
-      if (!wide || route.sub) {
-        return html`
-          <header class="top sub">
-            <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-              <${Icon} name="back" />
-            </button>
-            <h1>${settingsHeaderTitle()}</h1>
-          </header>
-        `;
-      }
-      return html`
-        <header class="top">
-          <h1>Settings</h1>
-        </header>
-      `;
-    }
-
-    // Root places: Machines, Activity, Actions.
-    if (route.section === 'activity') {
-      const activeDeviceCount = deviceTransfers.filter(
-        (t) => t.state === 'running' || t.state === 'queued',
-      ).length;
-      const runningCount = (snapshot?.runningJobs || []).length + activeDeviceCount;
-      return html`
-        <header class="top">
-          <h1>
-            Activity
-            ${runningCount > 0
-              ? html`<small>${runningCount} ${runningCount === 1 ? 'thing' : 'things'} running</small>`
-              : html`<small>Nothing running</small>`}
-          </h1>
-          ${phoneTools()}
-        </header>
-      `;
+      const dot = m?.status === 'asking' || m?.asking ? 'asking' : !m?.reachable ? 'off' : m.busy ? 'busy' : '';
+      return subHeader(route.machine, {
+        className: 'with-tabs',
+        fact: m ? formatMachineDetailSubtitle(m, Date.now(), { wakePending: wakePendingSet.has(m.name) }) : null,
+        before: html`<span class=${`dot ${dot}`.trim()} aria-hidden="true"></span>`,
+        after: html`
+          <${PowerButton} machine=${m} />
+          <${MachineTabs} machineName=${route.machine} tab=${route.tab} />
+        `,
+      });
     }
 
     if (route.section === 'actions') {
-      return html`
-        <header class="top">
-          <h1>Actions<small>Choose a task, then a machine</small></h1>
-          ${phoneTools()}
-        </header>
-      `;
+      if (route.allTools) {
+        const spec = route.tool ? (tools || []).find((t) => t.name === route.tool) : null;
+        return subHeader(route.tool || 'All tools', {
+          after: spec ? html`<span class=${`chip fx ${spec.effect}`}>${spec.effect}</span>` : null,
+        });
+      }
+      if (route.action) {
+        const act = findActionById(route.action, tools, allowedSet, nodeInfo?.whoami);
+        return subHeader(act ? act.title : 'Action');
+      }
+      return subHeader('Jump to');
     }
 
-    const machinesSub = formatMachinesHeaderSubtitle(machines, {
-      cachedAt: snapshot?.cachedAt ?? null,
-    });
-    return html`
-      <header class="top">
-        <h1>
-          Machines
-          ${machinesSub ? html`<small>${machinesSub}</small>` : null}
-        </h1>
-        ${phoneTools()}
-      </header>
-    `;
+    if (route.section === 'settings') return subHeader(settingsHeaderTitle());
+
+    if (route.section === 'activity') {
+      if (route.jobId) return subHeader('Activity');
+      const running =
+        (snapshot?.runningJobs || []).length +
+        deviceTransfers.filter((t) => t.state === 'running' || t.state === 'queued').length;
+      return rootHeader('Activity', running > 0 ? `${running} running` : null);
+    }
+
+    return rootHeader('Machines', formatMachinesHeaderSubtitle(machines, { cachedAt: snapshot?.cachedAt ?? null }));
   }
 
   function renderDock() {
@@ -2940,40 +2885,19 @@ function App() {
         />
       `;
     }
-    if (isActionsRoot) {
-      return html`
-        <div class="dock">
-          <input
-            class="input plain"
-            type="search"
-            value=${actionsQuery}
-            onInput=${(e) => setActionsQuery(e.target.value)}
-            placeholder="Find something to do"
-            aria-label="Find something to do"
-          />
-        </div>
-      `;
-    }
     if (isPhoneCommand && selectedMachine) {
       return html`
         <div class="dock">
           <${CommandComposer}
             machine=${selectedMachine}
-            nodeInfo=${nodeInfo}
             link=${link}
             allowedSet=${allowedSet}
+            runs=${commandRunsByMachine[selectedMachine.name]}
             state=${commandDraft}
             onStateChange=${commandRunsApi.setDraft}
             onAppendRun=${commandRunsApi.appendRun}
             onUpdateRun=${commandRunsApi.updateRun}
-            onOpenJob=${(id) => {
-              window.location.hash = routeHref({
-                section: 'machines',
-                machine: selectedMachine.name,
-                tab: 'activity',
-                jobId: id,
-              });
-            }}
+            onClearRuns=${commandRunsApi.clearRuns}
             onEnsureAwake=${ensureAwakeMachine}
           />
         </div>
@@ -2984,43 +2908,17 @@ function App() {
 
   function renderNav() {
     if (!showBottomNav) return null;
-
-    // Phone inside a machine: 4 parts of this machine.
-    if (inMachinePhone && route.machine) {
-      const moreActive = ['more', 'command', 'services', 'projects', 'activity'].includes(route.tab);
-      return html`
-        <nav class="nav parts" aria-label=${`${route.machine} sections`}>
-          <a
-            href=${routeHref({ section: 'machines', machine: route.machine, tab: 'overview' })}
-            aria-current=${route.tab === 'overview' ? 'page' : undefined}
-          >
-            <${Icon} name="overview" />Overview
-          </a>
-          <a
-            href=${routeHref({ section: 'machines', machine: route.machine, tab: 'files' })}
-            aria-current=${route.tab === 'files' ? 'page' : undefined}
-          >
-            <${Icon} name="files" />Files
-          </a>
-          <a
-            href=${routeHref({ section: 'machines', machine: route.machine, tab: 'power' })}
-            aria-current=${route.tab === 'power' ? 'page' : undefined}
-          >
-            <${Icon} name="power" />Power
-          </a>
-          <a
-            href=${routeHref({ section: 'machines', machine: route.machine, tab: 'more' })}
-            aria-current=${moreActive ? 'page' : undefined}
-          >
-            <${Icon} name="more" />More
-          </a>
-        </nav>
-      `;
-    }
-
-    // Root 4 places (plus Settings at the foot of the wide rail).
+    const place = (section, icon, label, className) => html`
+      <a
+        class=${className}
+        href=${routeHref({ section })}
+        aria-current=${route.section === section ? 'page' : undefined}
+      >
+        <span class="nav-icon"><${Icon} name=${icon} /></span>${label}
+      </a>
+    `;
     return html`
-      <nav class="nav" aria-label="Main" onClick=${(e) => {
+      <nav class="nav" aria-label="Main" data-tauri-drag-region onClick=${(e) => {
         // Replace the temporary selection entry so Back reaches the original folder.
         if (!filesSelecting || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
         const hash = e.target.closest('a')?.hash;
@@ -3028,45 +2926,25 @@ function App() {
         e.preventDefault();
         filesActions.pushHref(hash);
       }}>
-        ${wide && html`
-          <div class="identity"><img width="34" height="34" src="/icons/legion.svg" alt="" /><span>Legion</span></div>
-          <${JumpButton} onOpen=${openJump} disabled=${!canJump} />
-        `}
-        <a
-          href="#/machines"
-          aria-current=${route.section === 'machines' ? 'page' : undefined}
-        >
-          <${Icon} name="machines" />Machines
-        </a>
-        <a
-          href="#/files"
-          aria-current=${route.section === 'files' ? 'page' : undefined}
-        >
-          <${Icon} name="files" />Files
-        </a>
-        <a
-          href="#/activity"
-          aria-current=${route.section === 'activity' ? 'page' : undefined}
-        >
-          <${Icon} name="activity" />Activity
-        </a>
-        <a
-          href="#/actions"
-          aria-current=${route.section === 'actions' ? 'page' : undefined}
-        >
-          <${Icon} name="actions" />Actions
-        </a>
         ${wide
           ? html`
-              <a
-                class="last"
-                href="#/settings"
-                aria-current=${route.section === 'settings' ? 'page' : undefined}
+              <button
+                type="button"
+                aria-label="Jump to"
+                aria-haspopup="dialog"
+                aria-keyshortcuts="Control+k Meta+k"
+                title=${`Jump to (${jumpShortcut()})`}
+                disabled=${!canJump}
+                onClick=${openJump}
               >
-                <${Icon} name="gear" />Settings
-              </a>
+                <span class="nav-icon"><${Icon} name="search" /></span>Jump to
+              </button>
             `
           : null}
+        ${place('machines', 'machines', 'Machines')}
+        ${place('files', 'files', 'Files')}
+        ${place('activity', 'activity', 'Activity')}
+        ${wide ? place('settings', 'gear', 'Settings', 'last') : null}
       </nav>
     `;
   }
@@ -3196,6 +3074,7 @@ function App() {
         </div>
       `
     : null;
+  const powerMachine = powerFor ? machines.find((m) => m.name === powerFor) || null : null;
   const showMiniPlayer = Boolean(
     linkState?.ready && !booting && !pairingOpen && musicState.loaded && !musicOverlayOpen && !route.viewer,
   );
@@ -3211,15 +3090,14 @@ function App() {
     .join(' ');
 
   return html`
-    <div ref=${shellRef} class="shell">
+    <div ref=${shellRef} class="shell" onClick=${onShellClick}>
       <${IconSprite} />
       ${startupUpdating
         ? html`<div class="startup-update" role="status" aria-live="polite">Updating…</div>`
         : booting
         ? html`
             <div class="app standalone">
-              <header class="top"><h1>Machines</h1></header>
-              <main class="main"><div class="empty">Connecting…</div></main>
+              <main class="main"><div class="empty late" role="status">Connecting</div></main>
             </div>
           `
         : !linkState?.ready || pairingOpen
@@ -3248,6 +3126,7 @@ function App() {
                 <${ScrollContainer}
                   as="main"
                   containerRef=${mainRef}
+                  place=${isWideSplitHost ? null : scrollPlace(route)}
                   className=${isPhoneCommand ? 'main command-stream' : isWideSplitHost ? 'main split-host' : 'main'}
                   onRefresh=${isWideSplitHost ? null : handlePullRefresh}
                   disabled=${pullDisabled || isWideSplitHost}
@@ -3296,8 +3175,6 @@ function App() {
                           filesActions=${filesActions}
                           wakePendingSet=${wakePendingSet}
                           onEnsureAwake=${ensureAwakeMachine}
-                          onWakeSent=${markWakeSent}
-                          onRequestConfirm=${openConfirm}
                           onRefresh=${() => {
                             const p = refreshFleet(nodeInfo, { forceOffline: true });
                             triggerLearnInBackground();
@@ -3384,11 +3261,11 @@ function App() {
                                 onRegisterRefresh=${registerScreenRefresh}
                                 settings=${settings}
                                 wide=${wide}
-                                query=${actionsQuery}
-                                onWakeSent=${markWakeSent}
+                                jumpSource=${jumpSource}
+                                onJump=${chooseJump}
+                                onPower=${requestPower}
                                 onEnsureAwake=${ensureAwakeMachine}
                                 onRequestConfirm=${openConfirm}
-                                onRefreshFleet=${() => refreshFleet(nodeInfo)}
                               />
                             `
                           : html`
@@ -3478,9 +3355,22 @@ function App() {
                     `
                   : null}
                 ${renderNav()}
-                ${jumpOpen && html`
-                  <${JumpDialog} deviceNoun=${deviceNoun} machines=${machines} tools=${tools} allowedSet=${allowedSet}
-                    showOffline=${settings.showOffline !== false} technical=${settings.technical} onClose=${closeJump} />
+                ${jumpOpen &&
+                html`<${JumpDialog} source=${jumpSource} onChoose=${chooseJump} onClose=${() => closeJump()} />`}
+                ${powerMachine &&
+                html`
+                  <${PowerMenu}
+                    key=${powerMachine.name}
+                    machine=${powerMachine}
+                    link=${link}
+                    allowedSet=${allowedSet}
+                    whoami=${nodeInfo?.whoami || null}
+                    technical=${Boolean(settings.technical)}
+                    wakePending=${wakePendingSet.has(powerMachine.name)}
+                    onChoose=${requestPower}
+                    onCancelPending=${cancelPower}
+                    onClose=${() => setPowerFor(null)}
+                  />
                 `}
               </div>
             `}

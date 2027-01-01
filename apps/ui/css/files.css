@@ -677,7 +677,6 @@
   }
 
   .range-hint small { white-space: normal; font-size: var(--text-small); line-height: 1.15; }
-  .tabs button { height: 44px; border-radius: 22px; }
   .folder-path .folder-trail a {
     display: inline-flex;
     align-items: center;

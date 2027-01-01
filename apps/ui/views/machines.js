@@ -1,6 +1,6 @@
 // Machines screen: labelled metrics for on machines, calm Off section, and wide split detail.
 
-import { html, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
+import { html, useState } from '../vendor/preact-htm.js';
 import { MachineName, Meter, Notice } from './common.js';
 import {
   formatMachineDetailSubtitle,
@@ -8,10 +8,11 @@ import {
 } from '../lib/activity.js';
 import { machineMetrics } from '../lib/format.js';
 import { machineAttentionLabel } from '../lib/machine-monitor.js';
-import { routeHref, WIDE_MACHINE_TABS } from '../lib/route.js';
+import { routeHref } from '../lib/route.js';
 import { formatPairSyncNotice } from '../lib/settings.js';
-import { MachineDetail, WIDE_TAB_LABELS } from './machine.js';
+import { MachineDetail, MachineTabs } from './machine.js';
 import { OverviewLabelRow } from './machine-overview.js';
+import { PowerButton } from './power.js';
 import { SplitView } from './split-view.js';
 
 function OnlineMachineCard({ machine, selected, showMetrics }) {
@@ -146,8 +147,6 @@ export function MachinesView({
   filesActions = null,
   wakePendingSet,
   onEnsureAwake,
-  onWakeSent,
-  onRequestConfirm,
   onRefresh,
   onUpdateMachineSys,
   commandRuns,
@@ -167,12 +166,6 @@ export function MachinesView({
   const onlineMachines = shown.filter((m) => m.reachable);
   const askingMachines = shown.filter((m) => !m.reachable && (m.status === 'asking' || m.asking));
   const offMachines = shown.filter((m) => !m.reachable && m.status !== 'asking' && !m.asking);
-
-  const tabsRef = useRef(null);
-  useLayoutEffect(() => {
-    const current = tabsRef.current?.querySelector('[aria-selected=true]');
-    current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [wide, route.tab, route.machine]);
 
   const selectedName = wide
     ? route.machine || machines.find((m) => m.reachable)?.name || machines[0]?.name || null
@@ -349,20 +342,15 @@ export function MachinesView({
       : 'dot off';
 
     let rightLabel = null;
-    let rightLabelFact = null;
     if (selectedMachine) {
       if (effectiveTab === 'overview' && selectedMachine.reachable) {
         rightLabel = html`
           <${OverviewLabelRow} machine=${selectedMachine} link=${link} capsStore=${capsStore} allowedSet=${allowedSet} />
         `;
       } else {
-        rightLabel = selectedMachine.reachable ? WIDE_TAB_LABELS[effectiveTab] || 'Overview' : 'Status';
-        const detailSub = formatMachineDetailSubtitle(selectedMachine, Date.now(), {
+        rightLabel = formatMachineDetailSubtitle(selectedMachine, Date.now(), {
           wakePending: selectedWakePending,
         });
-        rightLabelFact = detailSub
-          ? html`<span class="machine-state"><span>${detailSub}</span></span>`
-          : null;
       }
     }
 
@@ -388,45 +376,11 @@ export function MachinesView({
               <span class="pane-title-text"><${MachineName} name=${selectedMachine.name} /></span>
             `
           : null}
+        rightActions=${selectedMachine ? html`<${PowerButton} machine=${selectedMachine} />` : null}
         rightTools=${selectedMachine
-          ? html`
-              <div class="tabs" role="tablist" ref=${tabsRef}
-                onKeyDown=${(e) => {
-                  const tabs = Array.from(e.currentTarget.children);
-                  const index = tabs.indexOf(e.target);
-                  if (index < 0 || e.altKey || e.ctrlKey || e.metaKey) return;
-                  const next = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: tabs.length - 1 }[e.key];
-                  if (typeof next !== 'number') return;
-                  e.preventDefault();
-                  const tab = tabs[(next + tabs.length) % tabs.length];
-                  tab.focus();
-                  tab.click();
-                }} aria-label=${`${selectedMachine.name} sections`}>
-                ${WIDE_MACHINE_TABS.map(
-                  (id) => html`
-                    <button
-                      type="button"
-                      key=${id}
-                      role="tab"
-                      tabIndex=${effectiveTab === id ? 0 : -1}
-                      aria-selected=${effectiveTab === id ? 'true' : 'false'}
-                      onClick=${() => {
-                        window.location.hash = routeHref({
-                          section: 'machines',
-                          machine: selectedMachine.name,
-                          tab: id,
-                        });
-                      }}
-                    >
-                      ${WIDE_TAB_LABELS[id]}
-                    </button>
-                  `,
-                )}
-              </div>
-            `
+          ? html`<${MachineTabs} machineName=${selectedMachine.name} tab=${route.tab} />`
           : null}
         rightLabel=${rightLabel}
-        rightLabelFact=${rightLabelFact}
         rightEmpty=${!selectedMachine ? 'Choose a machine on the left.' : null}
         rightBody=${selectedMachine
           ? html`
@@ -435,7 +389,6 @@ export function MachinesView({
                 tab=${route.tab || 'overview'}
                 jobId=${route.jobId || null}
                 wide=${true}
-                hideWideChrome=${true}
                 link=${link}
                 capsStore=${capsStore}
                 folderChanges=${folderChanges}
@@ -452,8 +405,6 @@ export function MachinesView({
                 filesActions=${filesActions}
                 wakePending=${selectedWakePending}
                 onEnsureAwake=${onEnsureAwake}
-                onWakeSent=${onWakeSent}
-                onRequestConfirm=${onRequestConfirm}
                 onRefreshFleet=${onRefresh}
                 onUpdateMachineSys=${onUpdateMachineSys}
                 commandRuns=${commandRuns}
@@ -488,8 +439,6 @@ export function MachinesView({
         filesActions=${filesActions}
         wakePending=${Boolean(wakePendingSet?.has(selectedMachine.name))}
         onEnsureAwake=${onEnsureAwake}
-        onWakeSent=${onWakeSent}
-        onRequestConfirm=${onRequestConfirm}
         onRefreshFleet=${onRefresh}
         onUpdateMachineSys=${onUpdateMachineSys}
         commandRuns=${commandRuns}
