@@ -15,6 +15,7 @@ use legion_os::OsError;
 use legion_os::run::{RunOptions, run};
 use legion_os::shell::CommandSpec;
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
+use legion_wire::not_yet;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,7 @@ pub fn register(registry: &mut Registry, fleet: Fleet) {
     registry.add_document::<FleetFile>();
     crate::transfer::register(registry, fleet.clone());
     crate::install::register(registry, fleet.clone());
+    crate::join::register(registry, fleet.clone());
     crate::power::register(registry, fleet.clone());
     crate::sync::register(registry, fleet.clone());
     crate::updates::register(registry, fleet.clone());
@@ -81,7 +83,8 @@ pub fn register(registry: &mut Registry, fleet: Fleet) {
     ));
 }
 
-struct FleetTool<A, O, F> {
+/// A tool that keeps hold of the [`Fleet`].
+pub(crate) struct FleetTool<A, O, F> {
     spec: LazySpec,
     fleet: Fleet,
     handler: F,
@@ -97,7 +100,13 @@ where
         + Sync
         + 'static,
 {
-    fn new(name: &str, effect: Effect, description: &str, fleet: Fleet, handler: F) -> Self {
+    pub(crate) fn new(
+        name: &str,
+        effect: Effect,
+        description: &str,
+        fleet: Fleet,
+        handler: F,
+    ) -> Self {
         Self {
             spec: LazySpec::new(name, effect, description, input_schema::<A>),
             fleet,
@@ -452,6 +461,10 @@ async fn fleet_add(fleet: &Fleet, ctx: &Ctx, args: AddArgs) -> Result<AddResult,
 struct RemoveArgs {
     /// Name of the machine to remove from fleet.toml.
     name: String,
+    /// Remove the machine although it is this one or the last other owner, after which only ssh or a
+    /// person at the machine gets back in. Off unless given as true.
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -465,6 +478,9 @@ async fn fleet_remove(
     ctx: &Ctx,
     args: RemoveArgs,
 ) -> Result<RemoveResult, ToolError> {
+    if args.force {
+        return Err(not_yet("remove a machine by its key"));
+    }
     let config_dir = ctx.config().dir().to_path_buf();
     let lock_path = ctx.paths().state_dir().join(FLEET_LOCK_FILE);
     let name = args.name.clone();
@@ -487,10 +503,22 @@ async fn fleet_remove(
     })
 }
 
+/// Where `fleet.discover` looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum DiscoverFrom {
+    /// What the Tailscale client of this machine knows.
+    Tailscale,
+}
+
 /// Arguments of `fleet.discover`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DiscoverArgs {
+    /// Where to look: `"tailscale"`, the Tailscale client of this machine, which is also asked when
+    /// absent.
+    #[serde(default)]
+    from: Option<DiscoverFrom>,
     /// Add every addable discovered machine (same Tailscale user, not shared in, not tagged) that
     /// is not already listed in fleet.toml. Requires admin permission.
     #[serde(default)]
@@ -541,6 +569,8 @@ async fn fleet_discover(
         ));
     }
 
+    // The only place there is, so far.
+    let DiscoverFrom::Tailscale = args.from.unwrap_or(DiscoverFrom::Tailscale);
     let existing = ctx.config().get::<FleetFile>()?;
     let options = RunOptions::new(CommandSpec::argv("tailscale", ["status", "--json"]))
         .c_locale()

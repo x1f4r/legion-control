@@ -27,6 +27,7 @@ legion-proto.workspace = true
 # share with the local power tools.
 legion-tools.workspace = true
 legion-update = { workspace = true, features = ["schemars"] }
+legion-wire.workspace = true
 legion-xfer.workspace = true
 schemars.workspace = true
 serde.workspace = true

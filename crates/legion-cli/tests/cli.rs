@@ -1,6 +1,6 @@
 //! `legion <tool>`, `legion tools` and `legion help`, run as a user would run them.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
 
@@ -648,13 +648,121 @@ fn rename_and_bin_a_favourite() -> Result<(), String> {
     Ok(())
 }
 
+/// The tools for what machines do with each other, with their effects and arguments that each takes.
+/// Policies and agents name them, so neither may change any more.
+const BETWEEN_MACHINES: &[(&str, &str, &str)] = &[
+    (
+        "term.open",
+        "exec",
+        r#"{"run":"top","cwd":"/","env":{"A":"1"},"cols":80,"rows":24,"name":"build"}"#,
+    ),
+    ("term.list", "read", "{}"),
+    (
+        "term.read",
+        "read",
+        r#"{"id":"t1","from":0,"max":4096,"as":"screen"}"#,
+    ),
+    ("term.send", "exec", r#"{"id":"t1","text":"ls","at":0}"#),
+    (
+        "term.wait",
+        "read",
+        r#"{"id":"t1","text":"done","from":0,"timeout_s":1}"#,
+    ),
+    ("term.resize", "exec", r#"{"id":"t1","cols":100,"rows":30}"#),
+    ("term.close", "exec", r#"{"id":"t1"}"#),
+    (
+        "term.share",
+        "admin",
+        r#"{"id":"t1","principal":"agent:claude","mode":"watch","minutes":5,"history":true}"#,
+    ),
+    (
+        "net.publish",
+        "admin",
+        r#"{"name":"notes","target":"127.0.0.1:3000","kind":"http"}"#,
+    ),
+    ("net.unpublish", "admin", r#"{"name":"notes"}"#),
+    ("net.services", "read", "{}"),
+    (
+        "net.grant",
+        "admin",
+        r#"{"principal":"agent:claude","service":"notes"}"#,
+    ),
+    (
+        "net.revoke",
+        "admin",
+        r#"{"principal":"agent:claude","service":"notes"}"#,
+    ),
+    (
+        "net.forward",
+        "exec",
+        r#"{"machine":"tower","service":"notes","local_port":8080}"#,
+    ),
+    (
+        "net.listen",
+        "exec",
+        r#"{"machine":"tower","port":3000,"at":8080}"#,
+    ),
+    ("net.forwards", "read", "{}"),
+    ("net.unforward", "exec", r#"{"id":"f1"}"#),
+    (
+        "guest.invite",
+        "admin",
+        r#"{"name":"anna","term":"build","mode":"control","valid":"8h","history":true,"allow_owner":true}"#,
+    ),
+    ("guest.list", "admin", "{}"),
+    ("guest.remove", "admin", r#"{"name":"anna"}"#),
+    ("node.hostkeys", "read", "{}"),
+    ("fleet.peers", "read", "{}"),
+    (
+        "fleet.join",
+        "admin",
+        r#"{"machine":"tower","system":"linux","principal":"agent:claude","allow_owner":true,"replace":true}"#,
+    ),
+    (
+        "fleet.invite",
+        "admin",
+        r#"{"name":"laptop","principal":"agent:claude","valid":"15m","allow_owner":true}"#,
+    ),
+    ("fleet.accept", "admin", r#"{"merge":true}"#),
+    ("fleet.identity", "admin", r#"{"nonce":"00"}"#),
+];
+
+#[test]
+fn the_tools_between_machines_are_there_and_say_that_they_cannot_yet() {
+    let home = Home::new();
+    let tools = home.run(&["tools", "--json"]);
+    assert_eq!(tools.code, 0, "{}", tools.stderr);
+    let tools = tools.json();
+    let specs = tools["tools"].as_array().unwrap();
+    for (name, effect, args) in BETWEEN_MACHINES {
+        let spec = specs
+            .iter()
+            .find(|spec| spec["name"] == json!(name))
+            .unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(spec["effect"], json!(effect), "{name}");
+        let run = home.run(&[name, "--args", args]);
+        assert_eq!(run.code, 1, "{name}: {}", run.stdout);
+        let answer = run.json();
+        assert_eq!(answer["code"], json!("unsupported"), "{name}: {answer}");
+        // A misspelt argument is named, and not passed over until the work behind the tool is there.
+        let mut wrong: Value = serde_json::from_str(args).unwrap();
+        wrong["no_such_argument"] = json!(1);
+        let run = home.run(&[name, "--args", &wrong.to_string()]);
+        assert_eq!(run.json()["code"], json!("invalid_args"), "{name}");
+    }
+
+    // New arguments of tools that were there before.
+    let forced = home.run(&["fleet.remove", "name=tower", "force=true"]);
+    assert_eq!(forced.json()["code"], json!("unsupported"));
+}
+
 #[test]
 fn sys_and_doctor_new_args_fields_tool_count_and_legacy_call_shapes() {
     use std::time::{Duration, Instant};
 
     let home = Home::new();
 
-    // Built-in tool count stays at 88 (excluding test.* fixtures built under testing feature).
+    // Built-in tool count stays at 114 (excluding test.* fixtures built under testing feature).
     let tools = home.run(&["tools", "--json"]);
     assert_eq!(tools.code, 0, "{}", tools.stderr);
     let builtin_count = tools.json()["tools"]
@@ -663,7 +771,7 @@ fn sys_and_doctor_new_args_fields_tool_count_and_legacy_call_shapes() {
         .iter()
         .filter(|spec| !spec["name"].as_str().unwrap().starts_with("test."))
         .count();
-    assert_eq!(builtin_count, 88, "built-in tool count must stay at 88");
+    assert_eq!(builtin_count, 114, "built-in tool count must stay at 114");
 
     // Old call shape: `sys.info` with no args returns the full shape as before.
     let full_info = home.run(&["sys.info"]);

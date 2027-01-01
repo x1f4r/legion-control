@@ -18,14 +18,19 @@ pub mod fav;
 pub mod fav_identity;
 pub mod floor;
 pub mod fs;
+pub mod guest;
+pub mod hostkeys;
 pub mod job;
 pub mod meta;
+pub mod net;
 pub mod package;
 pub mod power;
 pub mod proj;
 pub mod roles;
+pub mod sftp;
 pub mod svc;
 pub mod sys;
+pub mod term;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod token;
@@ -34,6 +39,9 @@ pub mod update;
 pub mod xfer;
 
 use legion_core::Registry;
+// The `term` tools will stand on it. Named already, so that every build shows whether it can be made
+// for that system.
+use legion_term as _;
 
 /// Adds every built-in family to `registry`.
 pub fn register_all(registry: &mut Registry) {
@@ -51,6 +59,10 @@ pub fn register_all(registry: &mut Registry) {
     token::register(registry);
     device::register(registry);
     power::register(registry);
+    term::register(registry);
+    net::register(registry);
+    guest::register(registry);
+    hostkeys::register(registry);
     ext::register(registry);
     #[cfg(feature = "testing")]
     testing::register(registry);

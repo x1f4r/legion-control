@@ -13,6 +13,7 @@ pub mod connector;
 pub mod gate;
 mod guard;
 pub mod install;
+mod join;
 pub mod pool;
 pub mod power;
 mod reuse;
