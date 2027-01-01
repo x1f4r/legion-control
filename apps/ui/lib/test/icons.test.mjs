@@ -47,6 +47,16 @@ function collectUsedIcons() {
       record(m[1], rel);
     }
 
+    // Controls that draw their own icon: <${ConfirmButton} icon="foo" />, <${Menu} icon="foo" />.
+    for (const m of src.matchAll(/<\$\{(?:ConfirmButton|Menu)\}[^>]*?\sicon="([^"]+)"/g)) {
+      record(m[1], rel);
+    }
+
+    // An entry of a menu: { label: '…', icon: 'foo' }.
+    for (const m of src.matchAll(/\bicon: '([a-z0-9-]+)'/g)) {
+      record(m[1], rel);
+    }
+
     // Dynamic expression: <${Icon} name=${...} />
     for (const m of src.matchAll(/<\$\{Icon\}\s+name=\$\{([^}]+)\}/g)) {
       const expr = m[1];
