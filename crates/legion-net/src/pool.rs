@@ -2589,6 +2589,8 @@ impl Fleet {
                 events: call.events.for_machine(machine.as_str()),
                 hops: call.hops,
                 credential_expires: call.credential_expires,
+                peer: call.peer.clone(),
+                carried: call.carried.clone(),
             };
             set.spawn(async move {
                 let outcome = if machine == here {

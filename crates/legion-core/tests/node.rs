@@ -6,10 +6,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use legion_core::audit::{AuditPeer, Outcome};
 use legion_core::proto::{Effect, ErrorBody, ErrorCode, EventKind, HelloParams, PROTOCOL};
 use legion_core::{
-    Access, Call, CancellationToken, ConfigStore, Ctx, Door, EventSink, Node, Paths, Registry,
-    ToolError,
+    Access, Call, CallPeer, CancellationToken, ConfigStore, Ctx, Door, EventSink, Node, Paths,
+    PeerKey, Registry, ToolError,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -184,6 +185,120 @@ async fn the_owner_calls_a_tool_and_the_call_is_audited() {
     );
     assert!(line["duration"].is_number());
     assert!(line["time"].as_str().unwrap().ends_with('Z'));
+}
+
+/// Says for whom the call is made, as a tool sees it.
+async fn behalf(ctx: &Ctx, _args: Map<String, Value>) -> Result<Map<String, Value>, ToolError> {
+    let mut seen = Map::new();
+    seen.insert("behalf".to_owned(), json!(ctx.behalf()));
+    seen.insert("peer".to_owned(), json!(ctx.peer().map(|peer| &peer.name)));
+    Ok(seen)
+}
+
+fn from_pi() -> CallPeer {
+    CallPeer {
+        name: "pi".to_owned(),
+        key: PeerKey([0xab; 32]),
+        conn: 7,
+    }
+}
+
+#[tokio::test]
+async fn a_call_from_the_mesh_says_where_it_came_from() {
+    let fixture = Fixture::with(|registry| {
+        registry.add_fn("t.behalf", Effect::Read, "Says for whom.", behalf);
+    });
+    let mut call = Call::new(Door::Mesh, "t.behalf", json!({}));
+    call.peer = Some(from_pi());
+    call.carried = vec![PeerKey([1; 32])];
+    let seen = fixture.node.call(call).await.unwrap();
+    assert_eq!(
+        seen,
+        json!({"behalf": [PeerKey([0xab; 32]), PeerKey([1; 32])], "peer": "pi"})
+    );
+    let seen = fixture.call("t.behalf", json!({})).await.unwrap();
+    assert_eq!(seen, json!({"behalf": [], "peer": null}));
+
+    let audit = fixture.audit();
+    assert_eq!(audit[0]["door"], json!("mesh"));
+    // Ten digits of the key, and no more.
+    assert_eq!(
+        audit[0]["peer"],
+        json!({"name": "pi", "key": "ababababab", "conn": 7})
+    );
+    // A call that came another way is written down with the fields it always had.
+    let fields: Vec<&String> = audit[1].as_object().unwrap().keys().collect();
+    assert_eq!(
+        fields,
+        [
+            "time",
+            "principal",
+            "door",
+            "tool",
+            "target",
+            "outcome",
+            "duration",
+            "args"
+        ]
+    );
+}
+
+#[test]
+fn a_call_is_made_for_its_peer_and_for_whoever_that_one_names() {
+    let id = |byte: u8| PeerKey([byte; 32]);
+    let mut call = Call::new(Door::Mesh, "t.echo", json!({}));
+    assert!(call.behalf().is_empty());
+
+    call.peer = Some(from_pi());
+    assert_eq!(call.behalf(), [id(0xab)]);
+    call.carried = vec![id(1), id(0xab), id(1), id(2)];
+    assert_eq!(call.behalf(), [id(0xab), id(1), id(2)]);
+    call.carried = (1..=20).map(id).collect();
+    let behalf = call.behalf();
+    assert_eq!(behalf.len(), 8);
+    assert_eq!((behalf[0], behalf[7]), (id(0xab), id(7)));
+
+    // A token of the HTTP door stands for whoever it was made for, and came from no peer.
+    call.peer = None;
+    call.carried = vec![id(3)];
+    assert_eq!(call.behalf(), [id(3)]);
+    // A device that comes by ssh is not known by a key here.
+    let mut by_ssh = Call::new(Door::Ssh, "t.echo", json!({}));
+    by_ssh.device = Some("phone".to_owned());
+    by_ssh.pairing_id = Some("0123456789abcdef0123456789abcdef".to_owned());
+    assert!(by_ssh.behalf().is_empty());
+}
+
+#[test]
+fn what_happens_on_the_mesh_is_written_down_beside_the_calls() {
+    let fixture = Fixture::new();
+    fixture.write_config("node.toml", "name = \"tower\"\n");
+    let log = fixture.node.audit_log();
+    log.event(
+        "mesh.close",
+        Some(AuditPeer::from(&from_pi())),
+        Some("operator"),
+        Outcome::Ok,
+        json!({"sent": 12, "why": "legion-join-1.abc"}),
+    );
+    log.event(
+        "mesh.refused",
+        None,
+        None,
+        Outcome::Error(ErrorCode::Denied),
+        json!({"count": 3}),
+    );
+    let audit = fixture.audit();
+    assert_eq!(audit[0]["tool"], json!("mesh.close"));
+    assert_eq!(audit[0]["door"], json!("mesh"));
+    assert_eq!(audit[0]["target"], json!("tower"));
+    assert_eq!(audit[0]["principal"], json!("operator"));
+    assert_eq!(audit[0]["peer"]["key"], json!("ababababab"));
+    assert_eq!(audit[0]["args"]["sent"], json!(12));
+    assert_eq!(audit[0]["args"]["why"], json!({"redacted_bytes": 17}));
+    assert_eq!(audit[1]["outcome"], json!("denied"));
+    assert_eq!(audit[1]["principal"], json!(null));
+    assert!(audit[1].get("peer").is_none());
 }
 
 #[tokio::test]

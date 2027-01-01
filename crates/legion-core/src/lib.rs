@@ -21,7 +21,7 @@ pub mod tokens;
 mod tool;
 
 pub use config::{ConfigStore, Document};
-pub use ctx::{Ctx, Door, Event, EventSink};
+pub use ctx::{CallPeer, Ctx, Door, Event, EventSink};
 pub use exe::{current_exe, record_current_exe, validate_recorded_exe};
 pub use node::{CANCEL_GRACE, Call, Node, VERSION, build, format_version_line, record_build};
 pub use paths::Paths;
@@ -32,6 +32,9 @@ pub use route::{
     open_local_content,
 };
 pub use tool::{BoxFuture, Handler, LazySpec, NoArgs, Tool, ToolError, input_schema, parse_args};
+
+/// Keys and names of other machines, as the mesh writes them.
+pub use legion_wire::PeerKey;
 
 /// The wire types, so a tool family needs only this crate.
 pub use legion_proto as proto;

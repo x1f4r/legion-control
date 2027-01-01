@@ -1095,6 +1095,8 @@ async fn supervise_transfer(paths: Paths, id: &str) -> Result<(), String> {
         events,
         hops: 0,
         credential_expires,
+        peer: None,
+        carried: Vec::new(),
     };
 
     let outcome = node.call(call).await;

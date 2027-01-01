@@ -369,6 +369,8 @@ impl McpDoor {
             events,
             hops: 0,
             credential_expires: self.authenticated(context).and_then(|who| who.expires),
+            peer: None,
+            carried: Vec::new(),
         };
         let node = self.node.clone();
         let router = Arc::clone(&self.router);

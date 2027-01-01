@@ -368,8 +368,90 @@ fn hello() {
 
 #[test]
 fn tools() {
-    pin(ToolsParams {}, json!({}));
-    pin(ToolsResult { tools: vec![] }, json!({"tools": []}));
+    pin(ToolsParams { if_hash: None }, json!({}));
+    pin(
+        ToolsResult {
+            tools: vec![],
+            hash: None,
+            same: false,
+        },
+        json!({"tools": []}),
+    );
+}
+
+#[test]
+fn tools_by_hash() {
+    let hash = "0011223344556677".to_owned();
+    pin(
+        ToolsParams {
+            if_hash: Some(hash.clone()),
+        },
+        json!({"if_hash": hash}),
+    );
+    pin(
+        ToolsResult {
+            tools: vec![],
+            hash: Some(hash.clone()),
+            same: true,
+        },
+        json!({"tools": [], "hash": hash, "same": true}),
+    );
+}
+
+/// What a node writes that uses none of the newer fields, byte for byte as an older one wrote it.
+#[test]
+fn requests_without_the_newer_fields_are_written_as_before() {
+    assert_eq!(
+        serde_json::to_string(&ToolsParams::default()).unwrap(),
+        "{}"
+    );
+    let list = ToolList::from(vec!["fs.read", "sys.info"]);
+    assert_eq!(
+        serde_json::to_string(&list).unwrap(),
+        r#"{"tools":["fs.read","sys.info"]}"#
+    );
+    let call = CallParams {
+        tool: "fs.read".into(),
+        args: json!({"path": "~/notes.txt"}),
+        as_principal: Some("owner".into()),
+        on: None,
+        hops: 1,
+    };
+    let written = r#"{"tool":"fs.read","args":{"path":"~/notes.txt"},"as":"owner","hops":1}"#;
+    assert_eq!(serde_json::to_string(&call).unwrap(), written);
+    let params = with_behalf(serde_json::to_value(&call).unwrap(), &[]);
+    assert_eq!(serde_json::to_string(&params).unwrap(), written);
+}
+
+#[test]
+fn a_call_says_for_whom_it_is_made() {
+    let call = json!({"tool": "meta.version", "args": {}});
+    let ids: Vec<String> = (0..10).map(|n| format!("{n:064x}")).collect();
+    let params = with_behalf(call.clone(), &ids[..2]);
+    assert_eq!(
+        params,
+        json!({"tool": "meta.version", "args": {}, "behalf": [ids[0], ids[1]]})
+    );
+    assert_eq!(behalf_of(&params), ids[..2]);
+    // An older node, which reads the call without this field, still reads the call.
+    let read: CallParams = serde_json::from_value(params).unwrap();
+    assert_eq!(read.tool, "meta.version");
+
+    // Never more than eight, whoever wrote them.
+    assert_eq!(
+        behalf_of(&with_behalf(call.clone(), &ids)),
+        ids[..MAX_BEHALF]
+    );
+    let mut long = call.clone();
+    long["behalf"] = json!(ids);
+    assert_eq!(behalf_of(&long), ids[..MAX_BEHALF]);
+
+    for none in [json!(null), json!("a"), json!({"a": 1}), json!([1, null])] {
+        let mut odd = call.clone();
+        odd["behalf"] = none;
+        assert!(behalf_of(&odd).is_empty());
+    }
+    assert!(behalf_of(&call).is_empty());
 }
 
 #[test]

@@ -374,9 +374,7 @@ impl Session {
             }
             method::TOOLS => match params::<ToolsParams>(request.params) {
                 Ok(_) => {
-                    let result = ToolList {
-                        tools: self.node.tool_specs(),
-                    };
+                    let result = ToolList::from(self.node.tool_specs());
                     send(&self.out, &Response::ok(Some(id), result)).await;
                 }
                 Err(error) => self.reply(Some(id), Err(error)).await,
@@ -503,6 +501,8 @@ impl Session {
             events,
             hops: params.hops,
             credential_expires: None,
+            peer: None,
+            carried: Vec::new(),
         };
         let node = self.node.clone();
         let router = Arc::clone(&self.router);

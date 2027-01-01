@@ -216,7 +216,7 @@ async fn run(command: Command) -> ExitCode {
             let mut tools = node.tool_specs();
             tools.retain(|spec| filter.matches(spec));
             if wants_json(json) {
-                print_json(&ToolList { tools }, json);
+                print_json(&ToolList::from(tools), json);
             } else {
                 out(&render::tools(&tools));
             }

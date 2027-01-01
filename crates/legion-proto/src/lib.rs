@@ -17,7 +17,8 @@ pub use error::{ErrorBody, ErrorCode};
 pub use events::{Event, EventSink};
 pub use methods::{
     CallParams, CancelParams, CancelResult, EventKind, EventParams, FanOut, HelloParams,
-    HelloResult, MachineOutcome, Target, ToolList, ToolsParams, ToolsResult,
+    HelloResult, MAX_BEHALF, MachineOutcome, Target, ToolList, ToolsParams, ToolsResult, behalf_of,
+    with_behalf,
 };
 pub use rpc::{
     INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Id, METHOD_NOT_FOUND, Notification, Outcome,

@@ -65,7 +65,7 @@ use crate::guard::{Expected, Guarded, Watch};
 use legion_core::audit::{self, AuditLog, Entry as AuditEntry, Outcome};
 use legion_core::config::ConfigStore;
 use legion_core::policy::Policy;
-use legion_core::{Access, CancellationToken, CreateKind, Door, Grant, Paths};
+use legion_core::{Access, CallPeer, CancellationToken, CreateKind, Door, Grant, Paths};
 use legion_os::atomic::{
     FileIdentity, WriteOptions, file_identity, symlink_file_identity, write_atomic,
 };
@@ -896,6 +896,8 @@ pub struct StreamServeOptions {
     pub fleet: Option<crate::Fleet>,
     /// Optional Tokio runtime handle used when relaying streams from a blocking thread.
     pub runtime: Option<tokio::runtime::Handle>,
+    /// Who the stream comes from, when it comes over the mesh. Nothing looks at it yet.
+    pub peer: Option<CallPeer>,
 }
 
 impl Default for StreamServeOptions {
@@ -914,6 +916,7 @@ impl Default for StreamServeOptions {
             most_busy: crate::transfer::MOST_BUSY,
             fleet: None,
             runtime: None,
+            peer: None,
         }
     }
 }
@@ -2285,6 +2288,7 @@ pub(crate) fn record_for_target(
         principal,
         door,
         device: device.map(str::to_owned),
+        peer: None,
         tool: tool.to_owned(),
         target: target.to_owned(),
         outcome: match result {

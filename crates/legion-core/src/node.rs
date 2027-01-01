@@ -10,13 +10,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use legion_os::lock::{FileLock, LockMode};
 pub use legion_proto::{CANCEL_GRACE, VERSION};
-use legion_proto::{ErrorBody, ErrorCode, HelloParams, HelloResult, PROTOCOL, ToolSpec};
+use legion_proto::{
+    ErrorBody, ErrorCode, HelloParams, HelloResult, MAX_BEHALF, PROTOCOL, ToolSpec,
+};
+use legion_wire::PeerKey;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::audit::{self, AuditLog, Entry, Outcome};
+use crate::audit::{self, AuditLog, AuditPeer, Entry, Outcome};
 use crate::config::{ConfigStore, NodeFile, NodeName, write_atomically};
-use crate::ctx::{Ctx, Door, EventSink};
+use crate::ctx::{CallPeer, Ctx, Door, EventSink};
 use crate::paths::Paths;
 use crate::policy::Policy;
 use crate::registry::{Registry, SourceCheck};
@@ -84,6 +87,10 @@ pub struct Call {
     /// HTTP token with an expiry. Whatever the call makes on the caller's behalf, such as another
     /// token, may last no longer.
     pub credential_expires: Option<jiff::Timestamp>,
+    /// Who it came from, when it came over the mesh.
+    pub peer: Option<CallPeer>,
+    /// For whom that one made it: the ids in the field `behalf` of the request.
+    pub carried: Vec<PeerKey>,
 }
 
 impl Call {
@@ -102,7 +109,30 @@ impl Call {
             events: EventSink::discard(),
             hops: 0,
             credential_expires: None,
+            peer: None,
+            carried: Vec::new(),
         }
+    }
+
+    /// The machines and devices this call is made for: the one it came from, and then those its own
+    /// call came from, each once and at most [`MAX_BEHALF`]. Empty for a person or a program on this
+    /// machine, and for one that came by ssh.
+    ///
+    /// What a call creates may outlive it, so this is stored with it, and it goes along when the
+    /// call is passed on to a further machine.
+    pub fn behalf(&self) -> Vec<PeerKey> {
+        let mut ids = Vec::new();
+        for id in self
+            .peer
+            .iter()
+            .map(|peer| peer.key)
+            .chain(self.carried.iter().copied())
+        {
+            if ids.len() < MAX_BEHALF && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
     }
 }
 
@@ -350,6 +380,7 @@ impl Node {
         let tool = call.tool.clone();
         let door = call.door;
         let device = call.device.clone();
+        let peer = call.peer.as_ref().map(AuditPeer::from);
 
         let (principal, result) = self.run(&name, call).await;
         let result = result.map_err(|error| match error.machine {
@@ -362,6 +393,7 @@ impl Node {
             principal,
             door,
             device,
+            peer,
             tool,
             target: name,
             outcome: match &result {
@@ -414,6 +446,7 @@ impl Node {
             principal,
             door,
             device,
+            peer: None,
             tool,
             target,
             outcome: match result {
@@ -450,6 +483,7 @@ impl Node {
             principal,
             door,
             device,
+            peer: None,
             tool,
             target,
             outcome: match result {
@@ -598,6 +632,7 @@ impl Node {
             return (Some(principal), Err(cancelled(&call.tool)));
         }
 
+        let behalf = call.behalf();
         let ctx = Ctx {
             node: self.clone(),
             name: name.to_owned(),
@@ -609,6 +644,8 @@ impl Node {
             events: call.events,
             hops: call.hops,
             credential_expires: call.credential_expires,
+            peer: call.peer,
+            behalf,
         };
         let work = async {
             let work = tool.call(&ctx, call.args);
