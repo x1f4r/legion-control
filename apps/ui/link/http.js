@@ -153,6 +153,22 @@ function toError(body, status) {
   };
 }
 
+/**
+ * The JSON of an answer, or null for an error that carries none. A success that broke off says as
+ * little about what happened as an answer that never came.
+ */
+async function readAnswer(res) {
+  try {
+    return await res.json();
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw { code: 'cancelled', message: 'The call was cancelled.', hint: null, machine: null };
+    }
+    if (!res.ok) return null;
+    throw { code: 'unreachable', message: 'The answer did not arrive whole.', hint: 'Try again.', machine: null };
+  }
+}
+
 function readToken() {
   try {
     return localStorage.getItem(TOKEN_KEY) || '';
@@ -193,6 +209,8 @@ const CAPABILITY_TOOLS = new Set(['meta.version', 'meta.whoami', 'meta.tools']);
 
 export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS } = {}) {
   let token = readToken();
+  // Counts sign-ins and sign-outs, so that an earlier sign-in answered late is not taken.
+  let signIns = 0;
   let doorSupportsContent = false;
   let localNodeName = '';
   let localNodeBuild = '';
@@ -468,12 +486,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
       };
     }
 
-    let parsed = null;
-    try {
-      parsed = await res.json();
-    } catch {
-      parsed = null;
-    }
+    const parsed = await readAnswer(res);
 
     if (res.ok || isFanOut(parsed)) {
       const answer = fanOutFromServer(parsed);
@@ -518,16 +531,11 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         machine: null,
       };
     }
-    let parsed = null;
-    try {
-      parsed = await res.json();
-    } catch {
-      parsed = null;
-    }
+    const parsed = await readAnswer(res);
     if (!res.ok) throw toError(parsed, res.status);
     if (localNodeName) clearContentUnsupported([localNodeName]);
     const list = Array.isArray(parsed?.tools) ? parsed.tools : [];
-    cachedLocalTools = list;
+    if (current === (token || readToken())) cachedLocalTools = list;
     return list;
   }
 
@@ -578,7 +586,12 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
     return resolved;
   }
 
-  const state = () => connect(token || readToken());
+  async function state() {
+    const bearer = token || readToken();
+    const answer = await connect(bearer);
+    // Who was signed in when this was asked may not be any more.
+    return bearer === (token || readToken()) ? answer : state();
+  }
 
   /** Who `bearer` is here. Only the token this browser holds may stand on what was known of it. */
   async function connect(bearer) {
@@ -636,6 +649,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         machine: null,
       };
     }
+    const mine = (signIns += 1);
     const nextState = await connect(trimmed);
     if (!nextState.ready) {
       throw (
@@ -646,6 +660,9 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
           machine: null,
         }
       );
+    }
+    if (mine !== signIns) {
+      throw { code: 'cancelled', message: 'This sign-in was stopped.', hint: 'Enter the token again.', machine: null };
     }
     const previous = token || readToken();
     if (trimmed !== previous) {
@@ -665,6 +682,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
   }
 
   async function forget() {
+    signIns += 1;
     dropWork();
     token = '';
     writeToken('');
@@ -731,12 +749,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
       };
     }
 
-    let parsed = null;
-    try {
-      parsed = await res.json();
-    } catch {
-      parsed = null;
-    }
+    const parsed = await readAnswer(res);
     if (!res.ok) {
       const err = toError(parsed, res.status);
       if (marksContentUnsupported(err)) {
@@ -814,11 +827,24 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
 
   const incoming = createIncoming({ uploads });
 
+  /** Another tab signed in or forgot this browser. What this one shows belongs to who was there before. */
+  function followOtherTab({ key }) {
+    if (key !== TOKEN_KEY && key !== null) return;
+    const previous = token;
+    token = readToken();
+    if (!previous || token === previous) return;
+    signIns += 1;
+    dropWork();
+    if (!token) writeLastNode(null);
+    window.location.reload();
+  }
+
   /** Ties the link to the page that shows it. */
   function attachToPage() {
     guardUnload(uploads);
     watchFiles(incoming.offer);
     window.addEventListener('online', uploads.retryNow);
+    window.addEventListener('storage', followOtherTab);
   }
 
   return {

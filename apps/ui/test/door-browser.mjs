@@ -257,6 +257,23 @@ doorTest('a token that was taken away asks for a new one', async ({ page, server
   assert.equal(await page.evaluate(() => localStorage.getItem('legion.door')), null);
 });
 
+doorTest('forgetting this browser in one tab signs the others out', async ({ page, context, server, machine, tracker }) => {
+  await signIn(page, server.url, machine.token);
+  const other = tracker.attach(await context.newPage());
+  await other.goto(`${server.url}/#/machines`);
+  await other.locator('a.machine', { hasText: 'tower' }).waitFor();
+  await page.evaluate(async () => {
+    const { createHttpLink } = await import('/link/http.js');
+    await createHttpLink().forget();
+  });
+  await other.getByLabel('Token', { exact: true }).waitFor();
+  assert.equal(await other.locator('a.machine').count(), 0);
+  assert.deepEqual(
+    await other.evaluate(() => [localStorage.getItem('legion.token'), localStorage.getItem('legion.door')]),
+    [null, null],
+  );
+});
+
 doorTest('a new token entered while the machine is away is not taken', async ({ page, server, machine }) => {
   const proxy = await startProxy(server.url);
   try {

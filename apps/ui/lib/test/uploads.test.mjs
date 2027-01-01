@@ -328,3 +328,93 @@ test('a backslash in a name never becomes a separator on Windows, and stays else
     ['~', '~/trip', '~/trip/..\\..\\empty', '~/trip/day\\1'],
   ]);
 });
+
+test('a name keeps every backslash on Unix, also one in front that hides a parent', async () => {
+  const machine = fakeMachine();
+  const { uploads, settled } = start(machine);
+  const files = [
+    { file: fileOf('x', bytesOf(1)), path: 'folder/\\../file' },
+    { file: fileOf('x', bytesOf(1)), path: '\\..' },
+  ];
+  const { ids } = await uploads.upload({ machine: 'tower', dir: '/home/me', files });
+  for (const id of ids) assert.equal((await settled(id)).error, null);
+  assert.deepEqual([...machine.files.keys()].sort(), ['/home/me/\\..', '/home/me/folder/\\../file']);
+  assert.ok(machine.dirs.has('/home/me/folder/\\..'));
+});
+
+test('trying again after the file took its name does not send it a second time', async () => {
+  for (const [what, size, lostFrom] of [
+    ['the check of a large file', 2 * MIB, { tool: 'fs.stat', when: 'before' }],
+    ['the move of a large file', 2 * MIB, { tool: 'fs.move', when: 'after' }],
+    ['the write of a small file', 10, { tool: 'fs.write', when: 'after' }],
+  ]) {
+    let down = false;
+    let armed = true;
+    const machine = fakeMachine({
+      before(c) {
+        if (armed && lostFrom.when === 'before' && c.tool === lostFrom.tool) down = true;
+        if (down) throw offline;
+      },
+      after(c) {
+        if (armed && lostFrom.when === 'after' && c.tool === lostFrom.tool) down = true;
+        if (down) throw offline;
+      },
+    });
+    const bytes = bytesOf(size);
+    const { uploads, settled } = start(machine);
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('x', bytes)] });
+    assert.equal((await settled(id)).error.code, 'unreachable', what);
+    assert.deepEqual([...machine.files.keys()], ['~/x'], what);
+    down = false;
+    armed = false;
+    await uploads.transferControl(id, 'resume');
+    const item = await settled(id);
+    assert.deepEqual([item.state, item.path], ['done', '~/x'], what);
+    assert.deepEqual([...machine.files.keys()], ['~/x'], what);
+    assert.ok(machine.files.get('~/x').equals(Buffer.from(bytes)), what);
+  }
+});
+
+test('an upload whose size the machine does not confirm is not done', async () => {
+  for (const size of [10, 2 * MIB]) {
+    for (const answer of [null, {}, { size: size - 1 }]) {
+      const machine = fakeMachine();
+      const call = async (tool, ...rest) => {
+        const result = await machine.call(tool, ...rest);
+        return tool === 'fs.write' ? answer : result;
+      };
+      const { uploads, settled } = start({ call });
+      const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('x', bytesOf(size))] });
+      const item = await settled(id);
+      assert.deepEqual([item.state, item.error?.code], ['failed', 'conflict'], `${size} ${JSON.stringify(answer)}`);
+    }
+  }
+});
+
+test('cancelling a folder makes no further folders, and never ends as done', async () => {
+  for (const blocked of [1, 3]) {
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    const machine = fakeMachine({ before: (c) => (c.tool === 'fs.mkdir' && c.number === blocked ? held : undefined) });
+    const ended = [];
+    const { uploads, settled } = start(machine, { onSettled: (items) => ended.push(items) });
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [{ path: 'trip/a/' }, { path: 'trip/b/' }] });
+    while (machine.calls.length < blocked) await new Promise((resolve) => setTimeout(resolve, 1));
+    await uploads.transferControl(id, 'cancel');
+    release();
+    assert.equal((await settled(id)).state, 'cancelled');
+    assert.equal(machine.calls.length, blocked);
+    assert.deepEqual(ended, []);
+  }
+});
+
+test('files picked by someone who signed out meanwhile go nowhere', async () => {
+  const machine = fakeMachine();
+  let choose;
+  const { uploads } = start(machine, { pick: () => new Promise((resolve) => (choose = resolve)) });
+  const asked = uploads.upload({ machine: 'tower', dir: '~' });
+  uploads.clear();
+  choose([fileOf('x', bytesOf(1))]);
+  assert.equal(await asked, null);
+  assert.deepEqual(machine.calls, []);
+});
