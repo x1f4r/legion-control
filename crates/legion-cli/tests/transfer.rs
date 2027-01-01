@@ -1756,7 +1756,8 @@ fn only_the_changed_blocks_of_a_big_file_are_sent() {
         fs::write(&there, edit(5_000_000)).unwrap();
         fs::write(&here, &old).unwrap();
         if longer {
-            let file = fs::File::options().append(true).open(&here).unwrap();
+            // Windows does not let one that may only append do that.
+            let file = fs::File::options().write(true).open(&here).unwrap();
             file.set_len(2 * BIG as u64).unwrap();
         }
         let before = stream_lines(&pi).len();
