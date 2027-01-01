@@ -343,6 +343,26 @@ export function createUploads({
     }
   }
 
+  /**
+   * Windows reads a backslash in a name as a separator, so `..\` would lead out of the chosen
+   * folder. To other systems it is a character like any other, and there it stays.
+   */
+  async function makeNamesSafe(job) {
+    const { group } = job;
+    const paths = [...group.files.map((entry) => entry.parts), ...(group.dirs || [])];
+    if (![[group.name], ...paths].some((parts) => parts.some((part) => part.includes('\\')))) return;
+    try {
+      const { os } = await ask(job, 'meta.version', {});
+      if (os && os !== 'windows') return;
+    } catch (err) {
+      // A role may hide which system it is. Then the names have to be safe on any.
+      if (err?.code !== 'denied') throw err;
+    }
+    checkpoint(job);
+    group.name = group.name.replaceAll('\\', '_');
+    for (const parts of paths) parts.forEach((part, i) => (parts[i] = part.replaceAll('\\', '_')));
+  }
+
   async function sendFolder(job) {
     if (!job.root) {
       const name = await withFreeName(job.group.name, { folder: true }, (candidate) =>
@@ -389,6 +409,7 @@ export function createUploads({
     try {
       job.rateFrom = { at: now(), bytes: job.item.bytes_done };
       setState(job, 'running');
+      await makeNamesSafe(job);
       if (job.group.folder) {
         await sendFolder(job);
       } else {

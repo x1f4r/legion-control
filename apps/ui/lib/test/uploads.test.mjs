@@ -4,8 +4,8 @@ import { createUploads, groupUploads, numberedName } from '../../link/uploads.js
 
 const MIB = 1024 * 1024;
 
-/** A machine with the four file tools an upload uses. `hooks.before` and `hooks.after` lose answers. */
-function fakeMachine(hooks = {}) {
+/** A machine with the tools an upload uses. `hooks.before` and `hooks.after` lose answers. */
+function fakeMachine(hooks = {}, os = 'linux') {
   const files = new Map();
   const dirs = new Set(['~']);
   const calls = [];
@@ -13,6 +13,7 @@ function fakeMachine(hooks = {}) {
     throw { code, message: code };
   };
   const tools = {
+    'meta.version': () => ({ os }),
     'fs.write'({ path, content, mode }) {
       const bytes = Buffer.from(content, 'base64');
       if (mode === 'create' && files.has(path)) fail('exists');
@@ -296,4 +297,34 @@ test('a batch longer than the history is reported whole, and leaves the history 
   const third = await uploads.upload({ machine: 'tower', dir: '~', files: many(200, 1) });
   while (ended.length < 3) await new Promise((resolve) => setTimeout(resolve, 1));
   assert.deepEqual((await uploads.transfers()).map((item) => item.id), [...second.ids, ...third.ids]);
+});
+
+test('a backslash in a name never becomes a separator on Windows, and stays elsewhere', async () => {
+  const send = async (machine) => {
+    const { uploads, settled } = start(machine);
+    const files = [
+      { file: fileOf('x', bytesOf(1)), path: '..\\..\\loose.txt' },
+      { file: fileOf('x', bytesOf(1)), path: 'trip/..\\..\\evil.txt' },
+      { file: fileOf('x', bytesOf(1)), path: 'trip/day\\1/a.txt' },
+      { path: 'trip/..\\..\\empty/' },
+    ];
+    const { ids } = await uploads.upload({ machine: 'tower', dir: '~', files });
+    for (const id of ids) assert.equal((await settled(id)).error, null);
+    return [[...machine.files.keys()].sort(), [...machine.dirs].sort()];
+  };
+  const safe = [
+    ['~/.._.._loose.txt', '~/trip/.._.._evil.txt', '~/trip/day_1/a.txt'],
+    ['~', '~/trip', '~/trip/.._.._empty', '~/trip/day_1'],
+  ];
+  assert.deepEqual(await send(fakeMachine({}, 'windows')), safe);
+  const silent = fakeMachine({
+    before(c) {
+      if (c.tool === 'meta.version') throw { code: 'denied', message: 'No.' };
+    },
+  });
+  assert.deepEqual(await send(silent), safe);
+  assert.deepEqual(await send(fakeMachine()), [
+    ['~/..\\..\\loose.txt', '~/trip/..\\..\\evil.txt', '~/trip/day\\1/a.txt'],
+    ['~', '~/trip', '~/trip/..\\..\\empty', '~/trip/day\\1'],
+  ]);
 });
