@@ -636,7 +636,9 @@ replaced by their size.
   (`fs_read`), every tool gains the optional `on` argument, and effects become the standard
   annotations (`readOnlyHint` for `read`, `destructiveHint` for every other effect). A failed
   call is a result with `isError` and the same error object as text, so the agent can read the
-  code and the hint. `--compact` serves four tools instead (`legion_tools`, `legion_describe`,
+  code and the hint. Long lists leave this door as tables that say how to read them
+  ([AI agents](agents.md#long-lists-come-as-tables)), so the tools and the other doors keep one
+  form. `--compact` serves four tools instead (`legion_tools`, `legion_describe`,
   `legion_read` and `legion_call`) for agents that should not carry dozens of schemas in their
   context; `legion_read` runs only tools whose effect is `read` and is annotated read-only, so a
   client that approves read-only tools by itself can use it, while `legion_call` runs any. Two
