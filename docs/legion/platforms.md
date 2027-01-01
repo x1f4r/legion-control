@@ -125,6 +125,8 @@ the other desktops comes from WebKitGTK, the web view that Linux has:
   entry, so that a general icon is shown, and cannot jump to a position from there.
 - **After a crash** of the web view the page comes back by itself, as it was. When it crashes again
   within a minute, the start page opens, and a fourth crash in that minute leaves the window alone.
+- **Choosing files.** The desktop's own window opens through the portal, and GTK's where a desktop
+  has none.
 - **Title bar of the AppImage.** GTK draws it in its own style, with the buttons that the desktop
   portal reports.
 
