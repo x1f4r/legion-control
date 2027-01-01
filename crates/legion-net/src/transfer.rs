@@ -196,6 +196,7 @@ impl Tool for TransferTool {
                     MOVE_BETWEEN_PLACES_UNSUPPORTED,
                 ));
             }
+            check_exclude(&args.exclude)?;
             if args.background {
                 return start_background(ctx, args).await;
             }
@@ -210,6 +211,23 @@ impl Tool for TransferTool {
             })
         })
     }
+}
+
+/// Refuses more `exclude` patterns than names are sent at once: both ends are sent all of them in
+/// one header, which would be refused there for its length without a word about `exclude`.
+fn check_exclude(patterns: &[String]) -> Result<(), ErrorBody> {
+    let bytes: usize = patterns.iter().map(String::len).sum();
+    if patterns.len() <= BATCH_NAMES && bytes <= BATCH_BYTES {
+        return Ok(());
+    }
+    Err(ErrorBody::new(
+        ErrorCode::InvalidArgs,
+        format!(
+            "exclude has {} patterns of {bytes} bytes in all, and takes at most {BATCH_NAMES} patterns of {BATCH_BYTES} bytes.",
+            patterns.len()
+        ),
+    )
+    .with_hint("Use fewer, wider patterns, such as `cache/` for everything in folders of that name."))
 }
 
 /// How `fs.transfer` behaves when a destination entry already exists.
@@ -265,7 +283,8 @@ pub(crate) struct TransferArgs {
     #[serde(default)]
     pub(crate) checksum: bool,
     /// Globs of paths to leave out at both ends, relative to the tree; a trailing `/` matches
-    /// directories only. What is left out at the destination is never deleted.
+    /// directories only. What is left out at the destination is never deleted. At most 20000
+    /// patterns, and 4 MiB of them.
     #[serde(default)]
     pub(crate) exclude: Vec<String>,
     /// List and plan, and report what would be sent, deleted and removed, without changing anything.
@@ -1638,8 +1657,42 @@ impl Transfer<'_> {
         }
     }
 
+    /// Every folder below `from`, also those that `exclude` or an error left out of `source`: the
+    /// destination can be in one of them. An error if one of them may still be missing.
+    async fn every_folder(
+        &self,
+        from: &End,
+        exclude: &[String],
+        source: &Manifest,
+    ) -> Result<Vec<String>, ErrorBody> {
+        // Without hashes a file that cannot be read is listed as the file it is.
+        let whole = if exclude.is_empty() && source.skipped.is_empty() {
+            None
+        } else {
+            Some(self.manifest(from, false, &[]).await?)
+        };
+        let listed = whole.as_ref().unwrap_or(source);
+        if let Some(entry) = listed.skipped.first() {
+            return Err(ErrorBody::new(
+                ErrorCode::Failed,
+                format!(
+                    "{} on {} could not be listed ({}).",
+                    entry.path, from.machine, entry.reason
+                ),
+            )
+            .with_machine(from.machine.clone()));
+        }
+        Ok(listed
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Dir)
+            .map(|entry| entry.path.clone())
+            .collect())
+    }
+
     /// Up-front tree-move probe checking whether `to_dir` (or its nearest existing ancestor when
-    /// `to_dir` does not exist yet) aliases `from_dir` or any subdirectory of `from_dir`.
+    /// `to_dir` does not exist yet) aliases `from_dir` or any subdirectory of `from_dir`. An error
+    /// means that it could not be told, and never that they are distinct.
     #[allow(clippy::too_many_arguments)]
     async fn probe_tree_root_upfront(
         &self,
@@ -1651,7 +1704,7 @@ impl Transfer<'_> {
         to_exists: bool,
         cache: &mut HashMap<(String, String), DirPairProof>,
     ) -> Result<bool, ErrorBody> {
-        let mut probe_conn = match self
+        let mut probe_conn = self
             .open_with_caps(
                 to,
                 json!({
@@ -1663,72 +1716,71 @@ impl Transfer<'_> {
                 }),
                 &[CAP_PROBE],
             )
-            .await
-        {
-            Ok(conn) => conn,
-            Err(_) => return Ok(false),
-        };
+            .await?;
         let created: ProbeReply = match probe_conn.first().await {
             Ok(reply) => reply,
-            Err(_) => {
+            Err(error) => {
                 probe_conn.abort().await;
-                return Ok(false);
+                return Err(error);
             }
         };
         let to_locality = created.effective_locality();
         let (Some(_probe_dir), Some(marker)) = (created.dir, created.marker) else {
             probe_conn.close().await;
-            return Ok(false);
-        };
-        let check_res: Result<ProbeReply, ErrorBody> = self
-            .request_required(
-                from,
-                json!({
-                    "op": "probe_read",
-                    "dir": from_dir,
-                    "marker": marker,
-                    "subdirs": from_subdirs,
-                }),
-                &[CAP_PROBE],
+            return Err(ErrorBody::new(
+                ErrorCode::Failed,
+                format!("No marker could be left in {to_dir} on {}.", to.machine),
             )
-            .await;
-        let held_confirmed = Self::confirm_held_probe(probe_conn).await;
-        if !held_confirmed {
-            return Ok(false);
+            .with_machine(to.machine.clone()));
+        };
+        // As many folders at once as names elsewhere, all while the one marker is held. The first
+        // question is asked of a tree without folders too, for it is about `from_dir` itself.
+        let mut rounds = batches(from_subdirs);
+        if rounds.is_empty() {
+            rounds.push(&[]);
         }
-        match check_res {
-            Ok(reply) => {
-                let from_locality = reply.effective_locality();
-                if let Some(reason) = Self::non_local_reason(to_dir, &to.machine, &to_locality) {
-                    if to_exists {
-                        cache.insert(
-                            (from_dir.to_owned(), to_dir.to_owned()),
-                            DirPairProof::Inconclusive(reason),
-                        );
-                    }
-                    return Ok(false);
-                }
-                if let Some(reason) =
-                    Self::non_local_reason(from_dir, &from.machine, &from_locality)
-                {
-                    if to_exists {
-                        cache.insert(
-                            (from_dir.to_owned(), to_dir.to_owned()),
-                            DirPairProof::Inconclusive(reason),
-                        );
-                    }
-                    return Ok(false);
-                }
-                if !reply.exists && to_exists {
-                    cache.insert(
-                        (from_dir.to_owned(), to_dir.to_owned()),
-                        DirPairProof::ProvenDistinct,
-                    );
-                }
-                Ok(reply.exists)
+        let mut answer = Ok(ProbeReply::default());
+        for subdirs in rounds {
+            answer = self
+                .request_required::<ProbeReply>(
+                    from,
+                    json!({
+                        "op": "probe_read",
+                        "dir": from_dir,
+                        "marker": marker,
+                        "subdirs": subdirs,
+                    }),
+                    &[CAP_PROBE],
+                )
+                .await;
+            if !matches!(&answer, Ok(reply) if !reply.exists) {
+                break;
             }
-            Err(_) => Ok(false),
         }
+        let held_confirmed = Self::confirm_held_probe(probe_conn).await;
+        let reply = answer?;
+        // Nobody else makes a marker of this name, so one that was seen proves it on any file
+        // system. Only one that was not seen proves nothing on those that may show it late.
+        if reply.exists {
+            return Ok(true);
+        }
+        if !held_confirmed {
+            return Err(ErrorBody::new(
+                ErrorCode::Failed,
+                format!("The marker in {to_dir} on {} did not last.", to.machine),
+            )
+            .with_machine(to.machine.clone()));
+        }
+        if to_exists {
+            let from_locality = reply.effective_locality();
+            let reason = Self::non_local_reason(to_dir, &to.machine, &to_locality)
+                .or_else(|| Self::non_local_reason(from_dir, &from.machine, &from_locality));
+            cache.insert(
+                (from_dir.to_owned(), to_dir.to_owned()),
+                reason.map_or(DirPairProof::ProvenDistinct, DirPairProof::Inconclusive),
+            );
+        }
+        Ok(false)
     }
 
     /// Acquires exclusive move locks on `from_paths` (on `from`) and `to_paths` (on `to`) in a
@@ -2566,17 +2618,19 @@ impl Transfer<'_> {
     }
 
     /// What is at `end`, with the hash of a file, and with its blocks too if they are to be compared.
-    /// They only serve to send less, so a node that has no such operation, or does not get its answer
-    /// across, is asked without.
+    /// They only serve to send less: an older node says nothing of them, and one that does not get
+    /// its answer across is asked without.
     async fn look(
         &self,
         end: &End,
         mut header: Value,
         compare: bool,
     ) -> Result<(StatReply, HashSet<String>), ErrorBody> {
+        header["op"] = json!("stat");
         header["path"] = json!(end.path);
+        header["checksum"] = json!(true);
         if compare {
-            header["op"] = json!("stat_blocks");
+            header["blocks"] = json!(true);
             let mut conn = self.open(end, header.clone()).await?;
             let answer = conn.first().await;
             let caps = conn.capabilities.clone();
@@ -2592,19 +2646,15 @@ impl Transfer<'_> {
                     let of_blocks = matches!(
                         error.code,
                         // The last is what a relay says of a node that closed without an answer.
-                        ErrorCode::Unsupported
-                            | ErrorCode::Timeout
-                            | ErrorCode::Failed
-                            | ErrorCode::Unreachable
+                        ErrorCode::Timeout | ErrorCode::Failed | ErrorCode::Unreachable
                     );
                     if !(greeted && of_blocks) {
                         return Err(error);
                     }
                 }
             }
+            header["blocks"] = json!(false);
         }
-        header["op"] = json!("stat");
-        header["checksum"] = json!(true);
         self.request_with_caps(end, header, &[]).await
     }
 
@@ -2885,26 +2935,31 @@ impl Transfer<'_> {
             .manifest(from, effective_checksum, &args.exclude)
             .await?;
         let mut proof_cache: HashMap<(String, String), DirPairProof> = HashMap::new();
+        let mut undecided: Option<String> = None;
         if args.move_source && !args.dry_run {
-            let source_subdirs: Vec<String> = source
-                .entries
-                .iter()
-                .filter(|e| e.kind == EntryKind::Dir)
-                .map(|e| e.path.clone())
-                .collect();
-            let same_or_subtree = self
-                .probe_tree_root_upfront(
-                    from,
-                    &from.path,
-                    &source_subdirs,
-                    to,
-                    &to.path,
-                    !missing,
-                    &mut proof_cache,
-                )
-                .await?;
-            if same_or_subtree {
-                return Err(same_file_move_error(from, to));
+            let probed = match self.every_folder(from, &args.exclude, &source).await {
+                Ok(folders) => {
+                    self.probe_tree_root_upfront(
+                        from,
+                        &from.path,
+                        &folders,
+                        to,
+                        &to.path,
+                        !missing,
+                        &mut proof_cache,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            match probed {
+                Ok(true) => return Err(same_file_move_error(from, to)),
+                Ok(false) => {}
+                // What is removed or replaced there to make room could be part of the source, long
+                // before each folder is looked at once more. Into a new directory nothing is, so
+                // there the copy is made and the source kept.
+                Err(error) if !missing => return Err(cannot_tell_apart_error(from, to, error)),
+                Err(error) => undecided = Some(error.message),
             }
         }
         let dest = if missing {
@@ -3055,6 +3110,17 @@ impl Transfer<'_> {
         let mut renamed: Vec<RenamedEntry> = Vec::new();
         let mut unsafe_dirs: HashSet<String> = HashSet::new();
         let mut any_source_kept = false;
+        if let Some(reason) = &undecided {
+            // Keeps every folder of the source, the empty ones too, which no file speaks for below.
+            unsafe_dirs.insert(String::new());
+            skipped.push(SkippedEntry {
+                path: from.path.clone(),
+                reason: format!(
+                    "kept source because {} on {} and {} on {} could not be proven distinct ({reason})",
+                    from.path, from.machine, to.path, to.machine
+                ),
+            });
+        }
         for names in rounds {
             let budget = archive_budget(names, &listed);
             let done = self
@@ -3108,9 +3174,15 @@ impl Transfer<'_> {
                         } else {
                             join(&to.path, sub)
                         };
-                        let proof = self
-                            .prove_dir_pair(from, &from_sub, to, &to_sub, &mut proof_cache)
-                            .await;
+                        // That two folders are distinct does not make up for what could not be told
+                        // of the whole tree.
+                        let proof = match &undecided {
+                            Some(reason) => DirPairProof::Inconclusive(reason.clone()),
+                            None => {
+                                self.prove_dir_pair(from, &from_sub, to, &to_sub, &mut proof_cache)
+                                    .await
+                            }
+                        };
                         match proof {
                             DirPairProof::ProvenDistinct => {
                                 let Some(entry) = listed.get(rel.as_str()) else {
@@ -3947,6 +4019,21 @@ fn same_file_move_error(from: &End, to: &End) -> ErrorBody {
     .with_machine(from.machine.clone())
 }
 
+/// Refuses a move into a directory that may be the source or a part of it, for all that is known.
+fn cannot_tell_apart_error(from: &End, to: &End, error: ErrorBody) -> ErrorBody {
+    ErrorBody::new(
+        error.code,
+        format!(
+            "Cannot move {} to {}: it could not be checked whether the destination is a part of the source. {}",
+            from.named(),
+            to.named(),
+            error.message
+        ),
+    )
+    .with_hint("Nothing was changed. Try again, choose a destination that does not exist yet, or copy without move.")
+    .with_machine(error.machine.unwrap_or_else(|| to.machine.clone()))
+}
+
 /// Returns the parent directory of `path` in the path syntax the caller wrote.
 fn parent_dir_of(path: &str) -> String {
     let trimmed = path.trim_end_matches(['/', '\\']);
@@ -4075,6 +4162,13 @@ impl Conn {
         required_caps: &[&str],
     ) -> Result<Conn, ErrorBody> {
         header["protocol"] = json!(stream::STREAM_PROTOCOL);
+        if end.remote {
+            // The other node decides whether the caller may act as this principal, as it does
+            // for a forwarded call.
+            header["as"] = json!(ctx.principal());
+        }
+        let mut line = header.to_string().into_bytes();
+        line.push(b'\n');
         let (reader, writer, process, revoke_token): (
             BoxRead,
             BoxWrite,
@@ -4098,11 +4192,7 @@ impl Conn {
             })?;
             let mut needed = vec![underlying];
             needed.extend(stream::op_also_needs(&op));
-            let mut recorded = header.clone();
-            stream::shorten_ranges(&mut recorded);
-            // The other node decides whether the caller may act as this principal, as it does
-            // for a forwarded call.
-            header["as"] = json!(ctx.principal());
+            let recorded = stream::for_audit(&header, line.len());
             let pipe = fleet
                 .open_stream_pipe(ctx, &end.machine, &op, &needed, &recorded)
                 .await?;
@@ -4169,8 +4259,6 @@ impl Conn {
             pending_lines: VecDeque::new(),
             partial_line: Vec::new(),
         };
-        let mut line = header.to_string().into_bytes();
-        line.push(b'\n');
         match conn.send_header(&line).await {
             Ok(()) => Ok(conn),
             Err(error) => {

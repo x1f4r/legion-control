@@ -18,6 +18,7 @@ use legion_core::policy::{NOBODY, Policy};
 use legion_core::{CancellationToken, Door, Paths};
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use legion_xfer::blocks::{ByteRange, MAX_BLOCKS, check_ranges, ranges_from, ranges_len};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt,
@@ -208,7 +209,7 @@ where
 pub(crate) fn validate_relay_header(
     host: &Host,
     on: &str,
-    request: &Value,
+    request: Value,
 ) -> Result<(Op, Map<String, Value>), ErrorBody> {
     if let Err(reason) = validate_machine_name(on) {
         return Err(ErrorBody::new(ErrorCode::InvalidArgs, format!("{reason}."))
@@ -220,9 +221,9 @@ pub(crate) fn validate_relay_header(
 
 pub(crate) fn parse_relay_inner(
     host: &Host,
-    request: &Value,
+    request: Value,
 ) -> Result<(Op, Map<String, Value>), ErrorBody> {
-    let Value::Object(fields) = request else {
+    let Value::Object(mut fields) = request else {
         return Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
             "A relay stream's `request` must be a JSON object.",
@@ -255,7 +256,7 @@ pub(crate) fn parse_relay_inner(
             .with_machine(host.name()));
         }
         Some("tunnel") => {
-            validate_tunnel_fields(fields).map_err(|err| err.with_machine(host.name()))?;
+            validate_tunnel_fields(&fields).map_err(|err| err.with_machine(host.name()))?;
         }
         Some(op) if OPS.contains(&op) => {}
         Some(op) => {
@@ -273,8 +274,8 @@ pub(crate) fn parse_relay_inner(
             .with_machine(host.name()));
         }
     }
-    refuse_stray_ranges(fields).map_err(|err| err.with_machine(host.name()))?;
-    let inner_op: Op = serde_json::from_value(request.clone()).map_err(|error| {
+    refuse_stray_ranges(&fields).map_err(|err| err.with_machine(host.name()))?;
+    let inner_op = Op::deserialize(&fields).map_err(|error| {
         ErrorBody::new(
             ErrorCode::InvalidArgs,
             format!("The relayed request is not a valid stream operation: {error}."),
@@ -292,9 +293,8 @@ pub(crate) fn parse_relay_inner(
         ))
         .with_machine(host.name()));
     }
-    let mut sanitized = fields.clone();
-    sanitized.remove("as");
-    Ok((inner_op, sanitized))
+    fields.remove("as");
+    Ok((inner_op, fields))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -698,25 +698,26 @@ impl DownstreamGuard {
 }
 
 fn build_downstream_header(
-    inner_map: &Map<String, Value>,
+    mut inner_map: Map<String, Value>,
     principal: &str,
     target: &str,
     chained: bool,
     next_hops: u32,
 ) -> Vec<u8> {
     let payload = if chained {
-        json!({
+        let mut relay = json!({
             "protocol": STREAM_PROTOCOL,
             "op": "relay",
             "on": target,
             "hops": next_hops,
             "as": principal,
-            "request": Value::Object(inner_map.clone()),
-        })
+        });
+        // Not inside `json!`, which would build it a second time.
+        relay["request"] = Value::Object(inner_map);
+        relay
     } else {
-        let mut direct = inner_map.clone();
-        direct.insert("as".to_owned(), Value::String(principal.to_owned()));
-        Value::Object(direct)
+        inner_map.insert("as".to_owned(), Value::String(principal.to_owned()));
+        Value::Object(inner_map)
     };
     let mut bytes = payload.to_string().into_bytes();
     bytes.push(b'\n');
@@ -812,7 +813,7 @@ pub(crate) fn serve_relay_remote_spawned<R: Read + Send + 'static, W: Write>(
     mut output: BufWriter<W>,
 ) -> Result<(), ErrorBody> {
     let config = Arc::new(ConfigStore::new(host.paths().config_dir()));
-    let (inner_op, inner_map) = match validate_relay_header(host, &on, &request) {
+    let (inner_op, inner_map) = match validate_relay_header(host, &on, request) {
         Ok(parsed) => parsed,
         Err(error) => {
             let _ = reply_error(&mut output, &error);
@@ -1601,7 +1602,7 @@ async fn relay_read_or_control<W: Write>(
         chained,
     } = opened;
 
-    let header_bytes = build_downstream_header(&inner_map, &principal, target, chained, next_hops);
+    let header_bytes = build_downstream_header(inner_map, &principal, target, chained, next_hops);
     let sent = send_downstream_header(
         &mut stdin,
         &header_bytes,
@@ -1635,7 +1636,7 @@ async fn relay_read_or_control<W: Write>(
     }
 
     let longest_reply = match inner_op {
-        Op::Blocks { .. } | Op::StatBlocks { .. } => MAX_BLOCKS_LINE,
+        Op::Blocks { .. } | Op::Stat { blocks: true, .. } => MAX_BLOCKS_LINE,
         _ => MAX_REPLY_LINE,
     };
     let first_reply = read_downstream_reply_forwarding_busy(
@@ -1736,7 +1737,7 @@ async fn relay_read_or_control<W: Write>(
     };
 
     let outcome: Result<(), ErrorBody> = match inner_op {
-        Op::StatBlocks { .. } | Op::Blocks { .. } => {
+        Op::Blocks { .. } | Op::Stat { blocks: true, .. } => {
             pass_on_checked(&first_raw, host, auth_check, output).await
         }
         Op::Stat { .. }
@@ -2227,7 +2228,7 @@ async fn relay_keep_open_gets<W: Write>(
                         );
                         continue;
                     }
-                    let (inner_op, inner_map) = match parse_relay_inner(host, &next_req) {
+                    let (inner_op, inner_map) = match parse_relay_inner(host, next_req) {
                         Ok(parsed) => parsed,
                         Err(err) => {
                             if reply_error(output, &err).is_err() {
@@ -2351,7 +2352,7 @@ async fn relay_keep_open_gets<W: Write>(
             &req.principal,
         ));
         let header_bytes = build_downstream_header(
-            &req.inner_map,
+            req.inner_map,
             &req.principal,
             target,
             chained,
@@ -2729,7 +2730,7 @@ async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
         chained,
     } = opened;
 
-    let header_bytes = build_downstream_header(&inner_map, &principal, target, chained, next_hops);
+    let header_bytes = build_downstream_header(inner_map, &principal, target, chained, next_hops);
     let sent = send_downstream_header(
         &mut stdin,
         &header_bytes,
@@ -3237,7 +3238,7 @@ async fn relay_tunnel_spawned<R: Read + Send + 'static, W: Write>(
         },
         _ => options,
     };
-    let header_bytes = build_downstream_header(&inner_map, &principal, target, chained, next_hops);
+    let header_bytes = build_downstream_header(inner_map, &principal, target, chained, next_hops);
     let header_err = match wait_downstream(
         async {
             stdin.write_all(&header_bytes).await?;
@@ -3687,7 +3688,7 @@ pub(crate) fn unwrap_local_relay_next(host: &Host, next: NextHeader) -> NextHead
                         .with_machine(host.name()),
                     );
                 }
-                match parse_relay_inner(host, &request) {
+                match parse_relay_inner(host, request) {
                     Ok((inner_op, _)) => NextHeader::Header((
                         Header {
                             as_principal: hdr.as_principal,
@@ -3737,6 +3738,42 @@ mod tests {
                 assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
                 assert!(started.elapsed() < MOST_LINE + Duration::from_secs(5));
             }
+        }
+    }
+
+    /// What a relay checked is what the target reads: a field given twice goes on once, as it was
+    /// checked, one that this node does not know goes on as it came, and nobody's `as` does.
+    #[test]
+    fn a_target_is_sent_what_the_relay_checked() {
+        let host = Host::new(Paths::under(std::env::temp_dir().join("legion")), "relay");
+        let sent = r#"{"protocol":1,"op":"relay","on":"studio","as":"phone","request":{"op":"delete"},
+            "request":{"as":"owner","op":"delete","path":"b","new":{"as":[1]},"protocol":1,
+                "op":"get","path":"a","as":"owner"}}"#;
+        let sent = sent.replace('\n', " ") + "\n";
+        let read = |line: &[u8]| read_next_header(&mut &line[..]).unwrap().unwrap().0;
+        let header = read(sent.as_bytes());
+        let Op::Relay { on, request, .. } = header.op else {
+            panic!("{header:?}");
+        };
+        let (checked, fields) = validate_relay_header(&host, &on, request).unwrap();
+        assert!(matches!(&checked, Op::Get { path, .. } if path == "a"));
+        for chained in [false, true] {
+            let passed = build_downstream_header(fields.clone(), "phone", "studio", chained, 1);
+            let text = String::from_utf8(passed.clone()).unwrap();
+            let count = |what: &str| text.matches(what).count();
+            assert_eq!(count(r#""path""#), 1, "{text}");
+            assert_eq!(count("delete") + count("owner"), 0, "{text}");
+            assert_eq!(count(r#""new":{"as":[1]}"#), 1, "{text}");
+            let target = read(&passed);
+            assert_eq!(target.as_principal.as_deref(), Some("phone"));
+            let op = match target.op {
+                Op::Relay { request, hops, .. } if chained => {
+                    assert_eq!(hops, 1);
+                    parse_relay_inner(&host, request).unwrap().0
+                }
+                op => op,
+            };
+            assert_eq!(format!("{op:?}"), format!("{checked:?}"));
         }
     }
 

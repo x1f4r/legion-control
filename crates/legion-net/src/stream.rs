@@ -23,8 +23,7 @@
 //! | `op` | Header | Reply |
 //! | --- | --- | --- |
 //! | `manifest` | `{root, checksum?, exclude?}` | one line per entry, then `{done, entries, skipped}` |
-//! | `stat` | `{path, checksum?, if_size?, if_hash?}` | `{kind, size, mode?, hash?, mtime?, partial?, …}` |
-//! | `stat_blocks` | `{path, if_size?, if_hash?}` | as `stat` with `checksum`, and `{block, blocks}` from the same reading |
+//! | `stat` | `{path, checksum?, if_size?, if_hash?, blocks?}` | `{kind, size, mode?, hash?, mtime?, partial?, …}`; with `blocks`, `{block, blocks}` from the reading that gives the hash |
 //! | `blocks` | `{path, block, length?}` | `{size, mtime, block, hashes}`: the hash of every `block` bytes of a file, or of its start |
 //! | `get` | `{path, offset?, length?}` | `{size, offset, length, mtime}`, then `length` bytes starting at `offset` |
 //! | `get_ranges` | `{path, ranges}` | as `get`, then just what the `ranges` hold |
@@ -36,7 +35,8 @@
 //!
 //! What a node may not know has an operation of its own rather than a field of an old one. A field it
 //! does not know is ignored, which would take a few ranges for the whole file, or let a relay pass
-//! on what it would have to refuse; an operation it does not know is refused.
+//! on what it would have to refuse; an operation it does not know is refused. `blocks` is a field of
+//! `stat` because an answer without them is as good: it saves asking an older node twice.
 //!
 //! Each operation is authorised as the file tool it amounts to would be (`fs.read` for what only
 //! reads, `fs.write` for `put`, `patch` and `unpack`, `fs.remove` for `delete`; a `patch`, which
@@ -49,7 +49,7 @@
 //! ends and the reason goes to stderr. A receiver that refuses replies and returns at once, which
 //! closes its input, so a sender writing to it is never left blocked.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, FileTimes};
@@ -91,13 +91,14 @@ pub(crate) use legion_xfer::{
 };
 #[cfg(test)]
 use legion_xfer::{PendingRenameRecovery, decide_pending_rename_recovery};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// The version of this exchange: a header names it, and a node refuses one it does not speak.
 pub const STREAM_PROTOCOL: u32 = 1;
 
-/// Stream capability: node knows `stat_blocks`, `blocks`, `get_ranges` and `patch`, with which a
+/// Stream capability: node knows `blocks`, `get_ranges` and `patch`, with which a
 /// file is sent as the blocks that differ from the version the destination holds.
 pub const CAP_BLOCKS: &str = "blocks";
 /// Stream capability: destination honours `if_exists` (`fail`, `skip`, `replace`, `rename`).
@@ -188,10 +189,9 @@ static STREAM_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The operations this node knows, as `unsupported` names them.
 #[cfg(feature = "move-between-places")]
-pub(crate) const OPS: [&str; 17] = [
+pub(crate) const OPS: [&str; 16] = [
     "manifest",
     "stat",
-    "stat_blocks",
     "blocks",
     "get",
     "get_ranges",
@@ -209,10 +209,9 @@ pub(crate) const OPS: [&str; 17] = [
 ];
 /// The operations this node knows, as `unsupported` names them.
 #[cfg(not(feature = "move-between-places"))]
-pub(crate) const OPS: [&str; 14] = [
+pub(crate) const OPS: [&str; 13] = [
     "manifest",
     "stat",
-    "stat_blocks",
     "blocks",
     "get",
     "get_ranges",
@@ -229,6 +228,11 @@ pub(crate) const OPS: [&str; 14] = [
 /// The longest header read. A header carries the names a `pack` or `delete` acts on, which a
 /// transfer sends in batches well below this; anything longer is a client gone wrong.
 pub const LONGEST_HEADER: usize = 64 * 1024 * 1024;
+
+/// The most values a header holds, the names of fields among them. Each takes far more memory than
+/// its text, up to some hundred bytes for two characters. A header with [`MAX_BLOCKS`] ranges has
+/// three for each, and an `unpack` of the 20,000 entries that a transfer sends at once eleven.
+const MOST_VALUES: usize = 4 * MAX_BLOCKS as usize;
 
 /// How much output is gathered before it is written: a file's bytes go out in large writes, and
 /// a listing's lines are not written one by one.
@@ -329,17 +333,11 @@ pub(crate) enum Op {
         if_size: Option<u64>,
         #[serde(default)]
         if_hash: Option<String>,
-    },
-    /// A `stat` with `checksum` that also says what `blocks` would of a file it hashes, which saves
-    /// reading the file once more for it. The block length is the one for the file's own size, and
-    /// a file whose hash is `if_hash` has nothing to compare.
-    #[serde(rename = "stat_blocks")]
-    StatBlocks {
-        path: String,
+        /// Also say what `blocks` would of a file that is hashed, which saves reading the file once
+        /// more for it. The block length is the one for the file's own size, and a file whose hash
+        /// is `if_hash` has nothing to compare.
         #[serde(default)]
-        if_size: Option<u64>,
-        #[serde(default)]
-        if_hash: Option<String>,
+        blocks: bool,
     },
     /// The hash of every `block` bytes of a regular file, or of its first `length` bytes.
     Blocks {
@@ -507,7 +505,6 @@ impl Op {
         match self {
             Op::Manifest { .. } => "manifest",
             Op::Stat { .. } => "stat",
-            Op::StatBlocks { .. } => "stat_blocks",
             Op::Blocks { .. } => "blocks",
             Op::Get { .. } => "get",
             Op::GetRanges { .. } => "get_ranges",
@@ -545,8 +542,9 @@ pub(crate) fn op_also_needs(op: &str) -> Option<(&'static str, Effect)> {
 /// Maps a stream header's `op` name to the file tool and effect it corresponds to.
 pub(crate) fn op_tool(op: &str) -> Option<(&'static str, Effect)> {
     match op {
-        "manifest" | "stat" | "stat_blocks" | "blocks" | "get" | "get_ranges" | "pack"
-        | "probe_read" => Some(("fs.read", Effect::Read)),
+        "manifest" | "stat" | "blocks" | "get" | "get_ranges" | "pack" | "probe_read" => {
+            Some(("fs.read", Effect::Read))
+        }
         "put" | "patch" | "unpack" | "probe_write" | "lock" => Some(("fs.write", Effect::Write)),
         "rename" => Some(("fs.move", Effect::Write)),
         "delete" => Some(("fs.remove", Effect::Destroy)),
@@ -619,7 +617,7 @@ pub(crate) struct StatReply {
     /// Whether the path as given (before following the final link) is a symbolic link.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_symlink: bool,
-    /// With `stat_blocks`, the file's blocks as [`BlocksReply::hashes`] has them, when it was hashed
+    /// With `blocks`, the file's blocks as [`BlocksReply::hashes`] has them, when it was hashed
     /// and has another hash than the request named, and how long each of them is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<String>,
@@ -998,24 +996,24 @@ pub fn serve_with_options<R: Read + Send + 'static, W: Write>(
     };
     if let Op::Relay { on, request, hops } = header.op {
         if on == host.name {
-            let (inner_op, _) =
-                match crate::stream_relay::validate_relay_header(host, &on, &request) {
-                    Ok(parsed) => parsed,
-                    Err(error) => {
-                        let _ = reply_error(&mut output, &error);
-                        record(
-                            host,
-                            pinned.map(str::to_owned),
-                            door,
-                            device,
-                            "stream.relay",
-                            recorded,
-                            started,
-                            &Err(error.clone()),
-                        );
-                        return Err(error);
-                    }
-                };
+            let (inner_op, _) = match crate::stream_relay::validate_relay_header(host, &on, request)
+            {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let _ = reply_error(&mut output, &error);
+                    record(
+                        host,
+                        pinned.map(str::to_owned),
+                        door,
+                        device,
+                        "stream.relay",
+                        recorded,
+                        started,
+                        &Err(error.clone()),
+                    );
+                    return Err(error);
+                }
+            };
             let local_header = Header {
                 as_principal: header.as_principal,
                 op: inner_op,
@@ -1587,7 +1585,7 @@ pub(crate) fn read_next_header<R: BufRead>(
     if read == 0 {
         return Ok(None);
     }
-    parse_header_bytes(&line).map(Some)
+    parse_header_bytes(line).map(Some)
 }
 
 /// Reads and parses the header line, returning it and the arguments the audit log records.
@@ -1610,10 +1608,125 @@ fn read_header<R: BufRead>(input: &mut R) -> Result<(Header, Value), ErrorBody> 
         )
         .with_hint("Send one JSON object on the first line, such as {\"op\":\"stat\",\"path\":\"~/notes.txt\"}."));
     }
-    parse_header_bytes(&line)
+    parse_header_bytes(line)
 }
 
-fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
+/// Reads any JSON value as [`Value`] does, and stops at the first one past as many as are left.
+struct Counted<'a> {
+    left: &'a Cell<usize>,
+}
+
+impl Counted<'_> {
+    fn count<E: serde::de::Error>(&self) -> Result<(), E> {
+        let left = self.left.get().checked_sub(1);
+        self.left
+            .set(left.ok_or_else(|| E::custom("too many values"))?);
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Counted<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        self.count()?;
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Counted<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(Counted { left: self.left })? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut fields = serde_json::Map::new();
+        while let Some(name) = map.next_key::<String>()? {
+            self.count()?;
+            fields.insert(name, map.next_value_seed(Counted { left: self.left })?);
+        }
+        Ok(Value::Object(fields))
+    }
+}
+
+/// Reads the JSON of a header, refusing one of too many values where the first of them is.
+fn header_value(line: &[u8]) -> Result<Value, ErrorBody> {
+    let left = Cell::new(MOST_VALUES);
+    let mut json = serde_json::Deserializer::from_slice(line);
+    Counted { left: &left }
+        .deserialize(&mut json)
+        .and_then(|value| json.end().map(|()| value))
+        .map_err(|error| {
+            if error.is_data() {
+                return ErrorBody::new(
+                    ErrorCode::InvalidArgs,
+                    format!("The stream's header has more than {MOST_VALUES} values."),
+                )
+                .with_hint("Send the names of a big tree in several operations.");
+            }
+            ErrorBody::new(
+                ErrorCode::InvalidArgs,
+                format!("The stream's header is not JSON: {error}."),
+            )
+        })
+}
+
+/// A header of `len` bytes as the audit log is given it: without whom it acts as, and with the
+/// length of its `ranges` instead of them, which would push out the path and everything else the
+/// line is there to say. The same goes for every list of a header that is too long for the log.
+pub(crate) fn for_audit(header: &Value, len: usize) -> Value {
+    let Value::Object(fields) = header else {
+        return header.clone();
+    };
+    let kept = fields.iter().filter(|(name, _)| *name != "as");
+    let kept = kept.map(|(name, value)| {
+        let value = match value {
+            Value::Object(_) if name == "request" => for_audit(value, len),
+            Value::Array(items) if len > audit::LARGEST_ARGS || name == "ranges" => {
+                json!(items.len())
+            }
+            _ => value.clone(),
+        };
+        (name.clone(), value)
+    });
+    Value::Object(kept.collect())
+}
+
+fn parse_header_bytes(line: Vec<u8>) -> Result<(Header, Value), ErrorBody> {
     if line.len() > LONGEST_HEADER {
         return Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
@@ -1621,12 +1734,9 @@ fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
         )
         .with_hint("Send the names of a big tree in several operations."));
     }
-    let value: Value = serde_json::from_slice(line).map_err(|error| {
-        ErrorBody::new(
-            ErrorCode::InvalidArgs,
-            format!("The stream's header is not JSON: {error}."),
-        )
-    })?;
+    let value = header_value(&line)?;
+    let len = line.len();
+    drop(line);
     let Value::Object(fields) = &value else {
         return Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
@@ -1678,22 +1788,15 @@ fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
             ));
         }
     }
-    let header: Header = serde_json::from_value(value.clone()).map_err(|error| {
+    let recorded = for_audit(&value, len);
+    let header: Header = serde_json::from_value(value).map_err(|error| {
         ErrorBody::new(
             ErrorCode::InvalidArgs,
             format!("The stream's header does not name an operation it can do: {error}."),
         )
-        .with_hint("op is one of manifest, stat, stat_blocks, blocks, get, get_ranges, put, patch, pack, unpack, delete, relay and tunnel.")
+        .with_hint("op is one of manifest, stat, blocks, get, get_ranges, put, patch, pack, unpack, delete, relay and tunnel.")
     })?;
     validate_op_enabled(&header.op)?;
-    let mut recorded = value;
-    if let Value::Object(map) = &mut recorded {
-        map.remove("as");
-        if let Some(Value::Object(req)) = map.get_mut("request") {
-            req.remove("as");
-        }
-    }
-    shorten_ranges(&mut recorded);
     Ok((header, recorded))
 }
 
@@ -1715,18 +1818,6 @@ pub(crate) fn refuse_stray_ranges(
 
 /// Where a header can have `ranges`.
 const RANGES_AT: [&str; 2] = ["/ranges", "/request/ranges"];
-
-/// Leaves only how many `ranges` a header has, for the audit log: a long list would push out the
-/// path and everything else the line is there to say.
-pub(crate) fn shorten_ranges(recorded: &mut Value) {
-    for place in RANGES_AT {
-        if let Some(ranges) = recorded.pointer_mut(place)
-            && let Some(list) = ranges.as_array()
-        {
-            *ranges = json!(list.len());
-        }
-    }
-}
 
 /// Refuses stream operations or move-only `delete` options disabled in this build (when the
 /// `move-between-places` feature is off), matching direct and relayed requests identically.
@@ -2333,6 +2424,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             checksum,
             if_size,
             if_hash,
+            blocks,
         } => stat(
             host,
             config,
@@ -2343,24 +2435,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             checksum,
             if_size,
             if_hash.as_deref(),
-            false,
-            output,
-        ),
-        Op::StatBlocks {
-            path,
-            if_size,
-            if_hash,
-        } => stat(
-            host,
-            config,
-            acts_as,
-            options,
-            grant,
-            &path,
-            true,
-            if_size,
-            if_hash.as_deref(),
-            true,
+            blocks,
             output,
         ),
         Op::Blocks {
@@ -2726,35 +2801,31 @@ fn stat<W: Write>(
         let hash = checksum && if_size.is_none_or(|size| size == found.len());
         // Derived here, so that whoever asks need not know the size first.
         let block = block_len(found.len());
-        let (listed, read) = busy(output, || {
-            // A file of one block, and one that cannot be read in blocks, is hashed as it is without
-            // them.
-            let read = (with_blocks && hash && found.len() > block)
-                .then(|| FileBlocks::read_whole(&path, block).ok().flatten())
-                .flatten();
-            let options = ManifestOptions {
-                checksum: hash && read.is_none(),
-                exclude: Vec::new(),
+        let (entry, mtime, read) = busy(output, || {
+            let list = |checksum| {
+                let options = ManifestOptions {
+                    checksum,
+                    exclude: Vec::new(),
+                };
+                legion_xfer::manifest::build(&path, &options)
+                    .map(|listed| listed.entries.into_iter().next())
             };
-            legion_xfer::manifest::build(&path, &options).map(|listed| (listed, read))
+            // A file of one block is hashed as it is without them.
+            let read = || {
+                (with_blocks && found.len() > block)
+                    .then(|| FileBlocks::read_whole(&path, block).ok().flatten())
+                    .flatten()
+            };
+            look_at_file(hash, list, read)
         })?
         .map_err(xfer_error)?;
-        let entry = listed.entries.into_iter().next();
-        // Both must be of the same state of the file, or it goes without a hash, as one that
-        // cannot be read does.
-        let (blocks, whole) = read
-            .filter(|(blocks, _)| {
-                entry
-                    .as_ref()
-                    .is_some_and(|entry| (entry.size, entry.mtime) == (blocks.size, blocks.mtime))
-            })
-            .unzip();
+        let (blocks, whole) = read.unzip();
         let blocks = blocks.filter(|_| whole != expected_hash);
         StatReply {
             kind: "file".to_owned(),
             size: entry.as_ref().map_or(found.len(), |entry| entry.size),
             mode: entry.as_ref().and_then(|entry| entry.mode),
-            mtime: entry.as_ref().map(|entry| entry.mtime),
+            mtime,
             hash: whole.or(entry.and_then(|entry| entry.hash)),
             block: blocks.as_ref().map(|_| block),
             blocks: blocks.map(|blocks| blocks.hashes),
@@ -2793,6 +2864,38 @@ fn stat<W: Write>(
     } else {
         reply(output, &answer)
     }
+}
+
+/// A file's blocks, and the hash of the whole from the same reading.
+type ReadWhole = (FileBlocks, Hash);
+
+/// What `list` says of a file, with its hash when asked, the time of what was hashed, and what `read`
+/// found in it. When the file changed while it was read in blocks, if only its time, it is read once
+/// more. One that changes again, or cannot be read in blocks, is hashed without them.
+///
+/// When it changed during that too, nobody knows which time belongs to the hash, and it is given
+/// none. A copy that got the wrong one could pass for another version of the file, and a later sync
+/// would leave it out. Whether size and hash belong together shows in the transfer.
+fn look_at_file(
+    hash: bool,
+    mut list: impl FnMut(bool) -> legion_xfer::Result<Option<Entry>>,
+    mut read: impl FnMut() -> Option<ReadWhole>,
+) -> legion_xfer::Result<(Option<Entry>, Option<Timestamp>, Option<ReadWhole>)> {
+    let state = |entry: &Option<Entry>| entry.as_ref().map(|entry| (entry.size, entry.mtime));
+    for _ in 0..2 {
+        // One that grew or shrank under the reading gives nothing either.
+        let Some(read) = hash.then(&mut read).flatten() else {
+            continue;
+        };
+        let entry = list(false)?;
+        if state(&entry) == Some((read.0.size, read.0.mtime)) {
+            return Ok((entry, Some(read.0.mtime), Some(read)));
+        }
+    }
+    let entry = list(hash)?;
+    let steady = !hash || state(&list(false)?) == state(&entry);
+    let mtime = entry.as_ref().map(|entry| entry.mtime);
+    Ok((entry, mtime.filter(|_| steady), None))
 }
 
 /// Refuses a block length that no list of hashes is made for.
@@ -5577,6 +5680,233 @@ mod tests {
         case_insensitive: true,
         unicode_normalizing: true,
     };
+
+    fn parsed(header: &str) -> Result<(Header, Value), ErrorBody> {
+        read_header(&mut header.as_bytes())
+    }
+
+    /// What a header says must not depend on how its values are counted: a field given twice, say,
+    /// would otherwise be one thing to this node and another to one that it is passed on to.
+    #[test]
+    fn a_header_is_read_as_any_other_json_is() {
+        for text in [
+            r#"{"op":"stat","path":"a","op":"get","path":"b","x":{"y":1,"y":[2]}}"#,
+            r#"{"\u006fp":"\ud83d\ude00\n\"","":null," ":[true,false,[],{}]}"#,
+            "[0,-0,-1,1.0,1e2,-0.0,18446744073709551615,18446744073709551616,-9223372036854775808]",
+            " [ ] \r\n",
+            "\"text\"",
+        ] {
+            let plain: Value = serde_json::from_str(text).unwrap();
+            let counted = header_value(text.as_bytes()).unwrap();
+            assert_eq!(counted.to_string(), plain.to_string());
+        }
+        let deep = "[".repeat(200);
+        for text in [
+            "",
+            "{",
+            "[1,]",
+            "{} {}",
+            "1e999",
+            r#"{"a":"\ud800"}"#,
+            &deep,
+        ] {
+            let plain = serde_json::from_str::<Value>(text).unwrap_err();
+            let refused = header_value(text.as_bytes()).unwrap_err();
+            let said = format!("The stream's header is not JSON: {plain}.");
+            assert_eq!(refused.message, said);
+        }
+    }
+
+    /// The most that a transfer of any version sends: [`MAX_BLOCKS`] ranges, and 20,000 entries or
+    /// names at once.
+    #[test]
+    fn the_longest_headers_a_transfer_sends_are_read() {
+        let name = |at: usize| format!("{at:05}/{}", "n".repeat(200));
+        let names: Vec<String> = (0..20_000).map(name).collect();
+        let hash = legion_xfer::hash::hash_bytes(b"x");
+        // No kind of entry has a size and a target, and one day one may.
+        let entries: Vec<Value> = names
+            .iter()
+            .map(|n| json!({"path": n, "kind": "file", "size": 1, "hash": hash, "target": n}))
+            .collect();
+        let ranges: Vec<ByteRange> = (0..MAX_BLOCKS).map(|at| (at << 40, 1 << 39)).collect();
+        for request in [
+            json!({"op": "pack", "root": "~/a", "names": names}),
+            json!({"op": "delete", "root": "~/a", "names": names}),
+            json!({"op": "unpack", "root": "~/a", "entries": entries, "if_exists": "skip"}),
+            json!({"op": "get_ranges", "path": "~/a", "ranges": ranges}),
+            json!({
+                "op": "patch", "path": "~/a", "size": 1, "hash": hash, "ranges": ranges,
+                "mode": 1, "mtime": {"secs": 1, "nanos": 1}, "if_exists": "replace",
+            }),
+        ] {
+            let mut request = request;
+            request["protocol"] = json!(1);
+            request["as"] = json!("owner");
+            let relayed = json!({
+                "op": "relay", "protocol": 1, "on": "studio", "hops": 1, "as": "owner",
+                "request": request,
+            });
+            let (direct, recorded) = parsed(&request.to_string()).unwrap();
+            assert_eq!(direct.op.name(), request["op"]);
+            // The log is told where it was and how long the list, and not as whom.
+            let mut short = request.clone();
+            short.as_object_mut().unwrap().remove("as");
+            for list in ["names", "entries", "ranges"] {
+                if let Some(items) = request[list].as_array() {
+                    short[list] = json!(items.len());
+                }
+            }
+            assert_eq!(recorded, short);
+            let (relay, recorded) = parsed(&relayed.to_string()).unwrap();
+            let Op::Relay { request: inner, .. } = relay.op else {
+                panic!("{relayed}");
+            };
+            assert!(inner == request);
+            let logged = json!({
+                "op": "relay", "protocol": 1, "on": "studio", "hops": 1, "request": short,
+            });
+            assert_eq!(recorded, logged);
+        }
+    }
+
+    /// A list goes into the log for as long as the log has room for it, and beyond that only its
+    /// length, with which the rest of the line stays.
+    #[test]
+    fn the_log_is_told_what_a_short_list_holds_and_how_long_a_long_one_is() {
+        for (names, kept) in [(3, true), (300, true), (600, false)] {
+            let names: Vec<String> = (0..names).map(|at| format!("{at:030}")).collect();
+            let request = json!({"op": "pack", "protocol": 1, "root": "~/a", "names": names});
+            let relayed = json!({"op": "relay", "protocol": 1, "on": "b", "request": request});
+            for (header, place) in [(request, "/names"), (relayed, "/request/names")] {
+                let (_, recorded) = parsed(&header.to_string()).unwrap();
+                let mut logged = header.clone();
+                if !kept {
+                    *logged.pointer_mut(place).unwrap() = json!(names.len());
+                }
+                assert_eq!(audit::redact(&recorded), logged);
+            }
+        }
+        // What is not a list stays as it is, and whether blocks were asked for with it.
+        let stat = json!({"op": "stat", "protocol": 1, "path": "~/a", "blocks": true});
+        let mut asked = stat.clone();
+        asked["as"] = json!("owner");
+        asked["x"] = json!(vec![0; 10_000]);
+        for (place, header) in [
+            ("", asked.clone()),
+            (
+                "/request",
+                json!({"op": "relay", "protocol": 1, "on": "b", "request": asked}),
+            ),
+        ] {
+            let mut logged = parsed(&header.to_string()).unwrap().1;
+            let request = logged.pointer_mut(place).unwrap();
+            assert_eq!(
+                request.as_object_mut().unwrap().remove("x"),
+                Some(json!(10_000))
+            );
+            assert_eq!(*request, stat);
+        }
+    }
+
+    /// Each of these takes some hundred times the memory of its text. What comes after the value too
+    /// many is no JSON, so a node that says so has read on.
+    #[test]
+    fn a_header_of_too_many_values_is_refused_where_they_are_too_many() {
+        for (item, values) in [("[0]", 2), ("[[]]", 2), (r#"{"":0}"#, 3), (r#""""#, 1)] {
+            let list = |values: usize| [item].repeat(values).join(",");
+            let most = MOST_VALUES / values;
+            for (before, after) in [
+                (r#"{"op":"pack","protocol":1,"root":"a","names":["#, "]}"),
+                (
+                    r#"{"op":"stat","protocol":1,"path":"a","blocks":true,"x":["#,
+                    "]}",
+                ),
+                (
+                    r#"{"op":"relay","protocol":1,"on":"b","request":{"blocks":true,"x":["#,
+                    "]}}",
+                ),
+            ] {
+                let refused = parsed(&format!("{before}{},?{after}", list(most))).unwrap_err();
+                assert_eq!(refused.code, ErrorCode::InvalidArgs);
+                let said = "The stream's header has more than 262144 values.";
+                assert_eq!(refused.message, said, "{before}{item}");
+                let fewer = header_value(format!("{before}{}{after}", list(most - 20)).as_bytes());
+                assert!(fewer.is_ok(), "{before}{item}");
+            }
+        }
+    }
+
+    /// Hashing a big file takes a while. When it changes meanwhile, if only its time, what is said of
+    /// it is what it holds afterwards, with its blocks unless it changes each time it is read. Only
+    /// one that changes under the last hash as well has no time, as it may not be that of the hash.
+    #[test]
+    fn a_file_that_changes_while_its_blocks_are_read_is_still_hashed() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        let block = MIN_BLOCK_LEN;
+        let old = vec![1; 3 * usize::try_from(block).unwrap()];
+        let list = |checksum| {
+            let options = ManifestOptions {
+                checksum,
+                exclude: Vec::new(),
+            };
+            legion_xfer::manifest::build(&path, &options).map(|mut listed| listed.entries.pop())
+        };
+        // In `grown` the file grows before its end is read, and there is nothing to say of it.
+        for (changes, appended, grown) in [
+            (0, "", false),
+            (1, "", false),
+            (1, "more", false),
+            (1, "more", true),
+            (2, "", false),
+            (2, "more", false),
+            (3, "", false),
+        ] {
+            fs::write(&path, &old).unwrap();
+            let readings = Cell::new(0);
+            let change = || {
+                readings.set(readings.get() + 1);
+                if readings.get() > changes {
+                    return false;
+                }
+                let mut file = fs::File::options().append(true).open(&path).unwrap();
+                file.write_all(appended.as_bytes()).unwrap();
+                drop(file);
+                let file = fs::File::options().write(true).open(&path).unwrap();
+                let time = SystemTime::now() + Duration::from_secs(60 * readings.get());
+                file.set_modified(time).unwrap();
+                true
+            };
+            let hashed = |checksum| {
+                let listed = list(checksum);
+                if checksum {
+                    change();
+                }
+                listed
+            };
+            let (entry, mtime, read) = look_at_file(true, hashed, || {
+                let read = FileBlocks::read_whole(&path, block).unwrap();
+                read.filter(|_| !change() || !grown)
+            })
+            .unwrap();
+            let what = format!("{changes} changes, {appended:?} appended, grown {grown}");
+            assert_eq!(read.is_some(), changes < 2, "{what}");
+            let now = fs::read(&path).unwrap();
+            let entry = entry.unwrap();
+            assert_eq!(entry.size, now.len() as u64, "{what}");
+            let after = list(false).unwrap().unwrap().mtime;
+            assert_eq!(mtime, (changes < 3).then_some(after), "{what}");
+            if let Some((blocks, _)) = &read {
+                let whole = FileBlocks::read(&path, block, u64::MAX).unwrap();
+                assert_eq!(blocks.hashes, whole.hashes, "{what}");
+            }
+            let hash = read.map(|(_, hash)| hash).or(entry.hash);
+            assert_eq!(hash, Some(legion_xfer::hash::hash_bytes(&now)), "{what}");
+        }
+    }
 
     /// Released apps count these lines over all of a `put`, its upload included, and give up at the
     /// 61st. A node that wrote one every 10 seconds, and did not ask, set the measure.

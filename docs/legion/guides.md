@@ -184,7 +184,8 @@ dry_run          false
   file at both ends) and verifies each unpacked file against its planned hash before replacing the
   destination.
 - `--exclude <glob>` is repeatable; a trailing `/` matches directories only (for example
-  `--exclude target/ --exclude '*.tmp'`).
+  `--exclude target/ --exclude '*.tmp'`). A transfer takes at most 20,000 patterns, and 4 MiB of
+  them; a wider pattern does the work of many.
 - **Single-file resume**: when a large single-file transfer is interrupted, the destination keeps
   its partial file beside the target. Re-running `legion cp` asks the destination where it stopped,
   streams only the remaining bytes, verifies the whole-file BLAKE3 digest, and atomically renames

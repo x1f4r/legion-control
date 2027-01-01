@@ -489,7 +489,7 @@ const STRING_RULES: [fn(&str) -> bool; 6] = [
 const LONGEST_KEPT: usize = 4096;
 /// The most the arguments of one call take up in the log, as JSON; past it they are content,
 /// however they are split up.
-const LARGEST_ARGS: usize = 16 * 1024;
+pub const LARGEST_ARGS: usize = 16 * 1024;
 
 /// Arguments as the log records them.
 pub fn redact(args: &Value) -> Value {

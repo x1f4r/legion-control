@@ -2,7 +2,8 @@
 
 Every operation Legion performs is a tool with a name, an effect, and a JSON Schema for its
 arguments. The command line, MCP, HTTP, and RPC doors expose the same registry, so a tool listed
-here behaves identically through every door.
+here behaves identically through every door. Only MCP gives long lists another form, as
+[tables](agents.md#long-lists-come-as-tables).
 
 Run `legion tools` on any machine to see its live registry (including any local extensions in
 `tools.d/`), or `legion help <tool>` for one tool's schema.
@@ -660,7 +661,7 @@ Copy a file or a directory tree between machines, or within one. Each of from an
 | `to` | `string` | yes | - | Where it goes, in the same form. It names the destination itself; a file sent to an existing directory lands inside it. |
 | `delete` | `boolean` | no | `false` | Remove from the destination tree what the source no longer has. |
 | `checksum` | `boolean` | no | `false` | Compare files by BLAKE3 hash instead of size and modification time, which reads them all. |
-| `exclude` | `array of string` | no | `[]` | Globs of paths to leave out at both ends, relative to the tree; a trailing `/` matches directories only. What is left out at the destination is never deleted. |
+| `exclude` | `array of string` | no | `[]` | Globs of paths to leave out at both ends, relative to the tree; a trailing `/` matches directories only. What is left out at the destination is never deleted. At most 20000 patterns, and 4 MiB of them. |
 | `dry_run` | `boolean` | no | `false` | List and plan, and report what would be sent, deleted and removed, without changing anything. |
 | `if_exists` | `string` | no | `"replace"` | What to do when a destination entry already exists: `replace` (default), `fail`, `skip`, or `rename` (`name (2).ext`, decided atomically at the destination). `replace`: Overwrite the destination entry atomically (default). `fail`: Refuse with `exists` before overwriting anything. `skip`: Keep the existing destination entry untouched and skip sending. `rename`: Write beside the existing entry as `name (2).ext`, counting up atomically at the destination. Allowed values: `replace`, `fail`, `skip`, `rename`. |
 | `background` | `boolean` | no | `false` | Run the transfer as a detached job on this node and return `{job: {id, machine}}` at once. The job runs under the caller's principal and grant, survives the caller disconnecting, and finishes with the same result object a foreground transfer returns. |
