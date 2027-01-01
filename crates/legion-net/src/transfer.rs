@@ -90,9 +90,13 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a stream may go without moving a byte in either direction while bytes are relayed,
-/// or without a line while a reply is awaited. A node that is busy says so every
+/// or without a byte while a line is awaited. A node that is busy says so every
 /// [`stream::HEARTBEAT`], well inside this, so only a stall runs it out.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long one line may take to arrive, as long as some of it keeps coming. The longest lists of
+/// blocks are about 4 MiB, which even 20 kbit/s carry in this time.
+pub(crate) const MOST_LINE: Duration = Duration::from_secs(30 * 60);
 
 /// How long an end whose input was cut off is given to clean up (an unpack removes the temporary
 /// file it was writing) and exit before it is killed. See [`PipeHandle::grace_when_unwanted`] for the
@@ -2539,7 +2543,8 @@ impl Transfer<'_> {
     }
 
     /// What is at `end`, with the hash of a file, and with its blocks too if they are to be compared.
-    /// A node from before blocks could be asked for refuses that, and is asked without.
+    /// They only serve to send less, so a node that has no such operation, or does not get its answer
+    /// across, is asked without.
     async fn look(
         &self,
         end: &End,
@@ -2549,9 +2554,26 @@ impl Transfer<'_> {
         header["path"] = json!(end.path);
         if compare {
             header["op"] = json!("stat_blocks");
-            match self.request_with_caps(end, header.clone(), &[]).await {
-                Err(error) if error.code == ErrorCode::Unsupported => {}
-                answer => return answer,
+            let mut conn = self.open(end, header.clone()).await?;
+            let answer = conn.first().await;
+            let caps = conn.capabilities.clone();
+            // One that never said anything would not answer the second time either.
+            let greeted = conn.greeted;
+            match answer {
+                Ok(reply) => {
+                    conn.close().await;
+                    return Ok((reply, caps));
+                }
+                Err(error) => {
+                    conn.abort().await;
+                    let of_blocks = matches!(
+                        error.code,
+                        ErrorCode::Unsupported | ErrorCode::Timeout | ErrorCode::Failed
+                    );
+                    if !(greeted && of_blocks) {
+                        return Err(error);
+                    }
+                }
             }
         }
         header["op"] = json!("stat");
@@ -4269,8 +4291,10 @@ impl Conn {
         };
         let mut line = std::mem::take(&mut self.partial_line);
         let binary_is_foreign = !self.answered;
+        // Once it has greeted, a slow line is waited for as long as some of it arrives.
+        let most = if self.answered { MOST_LINE } else { wait };
         let read = tokio::time::timeout(
-            wait,
+            most,
             read_line(
                 &mut self.reader,
                 &mut line,
@@ -4279,11 +4303,23 @@ impl Conn {
                     noise,
                 },
                 binary_is_foreign,
+                wait,
             ),
         )
         .await;
         match read {
-            Err(_) => Err(self.stalled(if self.answered {
+            Err(_) if self.answered => Err(ErrorBody::new(
+                ErrorCode::Timeout,
+                format!(
+                    "{} did not finish one line of a stream within {} minutes.",
+                    self.machine,
+                    MOST_LINE.as_secs() / 60
+                ),
+            )
+            .with_hint("The connection is too slow for this; check it and run the transfer again.")
+            .with_machine(self.machine.clone())),
+            Err(_) => Err(self.stalled(FIRST_REPLY_TIMEOUT)),
+            Ok(Ok(Read::Silent)) => Err(self.stalled(if self.answered {
                 IDLE_TIMEOUT
             } else {
                 FIRST_REPLY_TIMEOUT
@@ -4560,6 +4596,8 @@ enum Read {
     TooLong { reply: bool },
     /// A NUL byte, which no line of text holds.
     Binary,
+    /// Nothing more for as long as that may take.
+    Silent,
 }
 
 /// How long a line may grow: one that begins as a JSON object is a reply, anything else noise.
@@ -4569,15 +4607,20 @@ struct Longest {
 }
 
 /// Reads one line into `line`, newline included, without taking more than `longest` allows, and
-/// stopping at the first NUL byte when `stop_at_binary` says to, without waiting for a newline.
+/// stopping at the first NUL byte when `stop_at_binary` says to, without waiting for a newline, and
+/// once nothing arrives for `idle`.
 async fn read_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     line: &mut Vec<u8>,
     longest: Longest,
     stop_at_binary: bool,
+    idle: Duration,
 ) -> std::io::Result<Read> {
     loop {
-        let available = reader.fill_buf().await?;
+        let Ok(available) = tokio::time::timeout(idle, reader.fill_buf()).await else {
+            return Ok(Read::Silent);
+        };
+        let available = available?;
         if available.is_empty() {
             return Ok(if line.is_empty() {
                 Read::End
@@ -5476,6 +5519,41 @@ mod tests {
         let error = conn.first::<StatReply>().await.unwrap_err();
         assert_eq!(error.code, ErrorCode::Timeout, "{error:?}");
         assert!(error.message.contains("middle of a stream"), "{error:?}");
+    }
+
+    /// The blocks of a big file make a line that a slow link takes longer for than a silence may last.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_line_has_as_long_as_it_keeps_arriving() {
+        // 256 kbit/s, and as little as keeps it from being a silence.
+        for (piece, whole) in [(32 * 1024, true), (1, false)] {
+            let (mut conn, mut out, _in) = conn("pi");
+            let started = tokio::time::Instant::now();
+            tokio::spawn(async move {
+                out.write_all(HELLO).await.unwrap();
+                let line = json!({
+                    "kind": "file", "size": 1_u64 << 32, "block": 65_536,
+                    "blocks": "0".repeat(4 * 1024 * 1024),
+                });
+                let pause = if whole { 1 } else { 119 };
+                for bytes in format!("{line}\n").as_bytes().chunks(piece) {
+                    tokio::time::sleep(Duration::from_secs(pause)).await;
+                    if out.write_all(bytes).await.is_err() {
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+            let answer = conn.first::<StatReply>().await;
+            if whole {
+                assert_eq!(answer.unwrap().blocks.unwrap().len(), 4 * 1024 * 1024);
+                assert!(started.elapsed() > IDLE_TIMEOUT);
+            } else {
+                let error = answer.unwrap_err();
+                assert_eq!(error.code, ErrorCode::Timeout, "{error:?}");
+                assert!(error.message.contains("one line"), "{error:?}");
+                assert_eq!(started.elapsed(), MOST_LINE);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

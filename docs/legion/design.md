@@ -116,8 +116,10 @@ follow in the direction the operation needs. The node's first line on stdout, be
 refusal, is `{"protocol": 1, "capabilities": ["blocks", "if_exists", "rename", "stream.relay", "stream.tunnel", "stream.relay.tunnel"]}` (older nodes
 emit `{"protocol": 1}` without `capabilities`) so both ends agree on the protocol version and
 optional stream capabilities before bulk bytes move (waiting up to 60 seconds for the handshake and
-first reply, and 120 seconds between messages or chunks, except active `tunnel` pipes which have no
-idle timeout). While an operation works on something long
+first reply, and 120 seconds without a byte after that, except active `tunnel` pipes which have no
+idle timeout). A long line, such as a list of blocks, may take longer than that as long as some of it
+keeps arriving, up to 30 minutes; a relay, which passes on whole lines, meanwhile writes the `busy`
+lines itself. While an operation works on something long
 it writes `{"busy": true}` every 10 seconds (every second during a `patch`) where a
 reply line is awaited. A transfer and a relay give up on a node that said nothing but that for 6
 hours, a relay counting from the last byte that node took:
@@ -383,13 +385,14 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
   changed blocks only. This is an attempt to send less and never decides whether the transfer works.
   It is made when one end is another machine, both advertise `blocks`, `if_exists` is `replace`, the
   destination is a regular file (not a link), and at least 8 MiB and a quarter of the file are left
-  to send; when less than a quarter of that is shared, or an end refuses, the file is sent whole. So
-  it is, too, when the old file changed meanwhile and the result has the wrong hash. `bytes_sent`
-  counts the bytes of the file that were sent, those of an attempt that failed included; progress
-  counts what the destination had already as done. Not in it are the lists the ends exchange: 1 MiB
-  of hashes for each GiB from each end that is another machine, at most 4 MiB, and less than 1 MiB
-  of `ranges` to each when changes are scattered all over the file. A source on another machine
-  sends its list with the hash, before it is known whether there is anything to compare it with.
+  to send; when less than a quarter of that is shared, or an end refuses or does not get its list
+  across, the file is sent whole. So it is, too, when the old file changed meanwhile and the result
+  has the wrong hash. `bytes_sent` counts the bytes of the file that were sent, those of an attempt
+  that failed included; progress counts what the destination had already as done. Not in it are the
+  lists the ends exchange: 1 MiB of hashes for each GiB from each end that is another machine, at
+  most 4 MiB, and less than 1 MiB of `ranges` to each when changes are scattered all over the file.
+  A source on another machine sends its list with the hash, before it is known whether there is
+  anything to compare it with.
   The comparison is not free. An old file of the same size was read for its hash before, too, but
   one of another size is now read where it was not, and where little is shared that gains nothing.
   With 1 GiB, a link of 50 MB/s and a fast disk that is lost in the rest (22.2 and 22.3 s with

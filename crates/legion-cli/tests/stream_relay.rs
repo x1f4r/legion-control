@@ -329,6 +329,23 @@ fn helper(args: &[String]) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Some("slow-list") => {
+            // Args: slow-list <how long its answer is>
+            // Lists blocks in one line, which it takes 3 seconds to write.
+            let mut out = std::io::stdout().lock();
+            let greeting = json!({ "protocol": 1, "capabilities": ["stream.relay"] });
+            writeln!(out, "{greeting}").unwrap();
+            out.flush().unwrap();
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            let line = json!({ "size": 1, "hashes": "0".repeat(args[1].parse().unwrap()) });
+            let line = format!("{line}\n").into_bytes();
+            for piece in line.chunks(line.len().div_ceil(10)) {
+                std::thread::sleep(Duration::from_millis(300));
+                out.write_all(piece).unwrap();
+                out.flush().unwrap();
+            }
+            ExitCode::SUCCESS
+        }
         Some("paced-get") => {
             let mut out = std::io::stdout().lock();
             writeln!(
@@ -907,25 +924,30 @@ fn relayed_blocks_and_ranges_reach_the_target() {
     const BLOCK: usize = 64 * 1024;
     let tower = node("tower");
     let studio = node("studio");
-    tower.write_config("fleet.toml", &fleet_entry_for_node("studio", &studio));
+    // As long as the list of a file of 1.3 GB, which is longer than any other reply.
+    let longest = (20_000 * 64).to_string();
+    tower.write_config(
+        "fleet.toml",
+        &format!(
+            "{}{}",
+            fleet_entry_for_node("studio", &studio),
+            fleet_entry_for_helper("attic", "slow-list", &[&longest])
+        ),
+    );
     for home in [&tower, &studio] {
         write_device_policy(home, "allow = [\"fs.read\", \"fs.write\"]\n");
     }
-    // So many blocks that the list of them is longer than any other reply.
-    let big = studio.home().join("big.bin");
-    let size = 20_000 * BLOCK as u64;
-    fs::File::create(&big).unwrap().set_len(size).unwrap();
     let old = vec![1u8; 3 * BLOCK];
     write_home_file(&studio, "f.bin", &old);
 
-    let ask = |request: Value, body: &[u8]| -> Vec<u8> {
-        let mut child = spawn_stream(&tower, Some("device"));
+    let ask_within = |limit: Option<u64>, on: &str, request: Value, body: &[u8]| -> Vec<u8> {
+        let mut child = spawn_stream_with_timeout(&tower, Some("device"), limit);
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let _ = read_greeting(&mut stdout);
         write_json_line(
             &mut stdin,
-            &json!({"protocol": 1, "op": "relay", "on": "studio", "request": request}),
+            &json!({"protocol": 1, "op": "relay", "on": on, "request": request}),
         );
         stdin.write_all(body).unwrap();
         // The input stays open: the relay must know by itself how much of it there is.
@@ -935,24 +957,24 @@ fn relayed_blocks_and_ranges_reach_the_target() {
         drop(stdin);
         out
     };
-    let out = ask(
-        json!({"protocol": 1, "op": "blocks", "path": "~/big.bin", "block": BLOCK}),
-        b"",
-    );
-    let reply: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(reply["size"], size);
-    assert_eq!(reply["hashes"].as_str().unwrap().len(), 20_000 * 64);
+    let ask = |request: Value, body: &[u8]| ask_within(None, "studio", request, body);
+    let blocks = json!({"protocol": 1, "op": "blocks", "path": "~/f.bin", "block": BLOCK});
     let other = legion_xfer::hash::hash_bytes(b"other");
-    let out = ask(
-        json!({
-            "protocol": 1, "op": "stat_blocks", "path": "~/big.bin",
-            "if_size": size, "if_hash": other,
-        }),
-        b"",
-    );
-    let stat: Value =
-        serde_json::from_slice(out.split(|byte| *byte == b'\n').rev().nth(1).unwrap()).unwrap();
+    let stat_blocks = json!({
+        "protocol": 1, "op": "stat_blocks", "path": "~/f.bin",
+        "if_size": old.len(), "if_hash": other,
+    });
+    let reply = read_answer(&mut &ask(blocks.clone(), b"")[..]);
+    assert_eq!(reply["size"], old.len());
+    assert_eq!(reply["hashes"].as_str().unwrap().len(), 3 * 64);
+    let stat = read_answer(&mut &ask(stat_blocks.clone(), b"")[..]);
     assert_eq!(stat["blocks"], reply["hashes"]);
+    // A target may take longer for a line than it may be silent.
+    for request in [blocks, stat_blocks] {
+        let list = read_answer(&mut &ask_within(Some(1000), "attic", request, b"")[..]);
+        let hashes = list["hashes"].as_str().unwrap_or_else(|| panic!("{list}"));
+        assert_eq!(hashes.len().to_string(), longest);
+    }
 
     let out = ask(
         json!({"protocol": 1, "op": "get_ranges", "path": "~/f.bin", "ranges": [[0, 3], [BLOCK, 4]]}),

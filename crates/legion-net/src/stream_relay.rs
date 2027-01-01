@@ -19,7 +19,9 @@ use legion_core::{CancellationToken, Door, Paths};
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use legion_xfer::blocks::{ByteRange, MAX_BLOCKS, check_ranges, ranges_from, ranges_len};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader,
+};
 use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc as async_mpsc};
 
@@ -28,12 +30,13 @@ use crate::connector::{PipeHandle, PipeReader, StderrTail};
 use crate::pool::{Fleet, MAX_HOPS, RelayPipe};
 use crate::stream::{
     ActsAs, CAP_STREAM_RELAY, CAP_STREAM_RELAY_TUNNEL, CAP_STREAM_TUNNEL, GetAuditBucket, GetReady,
-    Header, Host, NextHeader, OPS, OUTPUT_BUFFER, Op, PutReady, QUEUED_CHUNKS,
+    HEARTBEAT, Header, Host, NextHeader, OPS, OUTPUT_BUFFER, Op, PutReady, QUEUED_CHUNKS,
     RECHECK_INTERVAL_BYTES, RECHECK_INTERVAL_TIME, RECHECK_POLL_INTERVAL, STREAM_PROTOCOL,
-    StreamServeOptions, check_pairing_not_revoked, gone, machine_or, read_next_header,
+    StreamServeOptions, check_pairing_not_revoked, gone, line, machine_or, read_next_header,
     record_for_target, refuse_stray_ranges, reply_error, unsupported, validate_op_enabled,
 };
 use crate::stream_tunnel::{authorise_tunnel_relay, validate_tunnel_fields};
+use crate::transfer::MOST_LINE;
 
 /// Maximum time to wait for a downstream node's opening `{"protocol": 1}` greeting line.
 const DOWNSTREAM_GREETING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1207,7 +1210,7 @@ async fn read_downstream_greeting(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        let n = read_bounded_async_line(stdout, &mut buf, MAX_REPLY_LINE)
+        let n = read_bounded_async_line(stdout, &mut buf, MAX_REPLY_LINE, || {})
             .await
             .map_err(|err| {
                 ErrorBody::new(
@@ -1338,15 +1341,29 @@ async fn read_downstream_reply_forwarding_busy<W: Write>(
 ) -> Result<ReplyLine, ErrorBody> {
     let started = Instant::now();
     let mut buf = Vec::new();
+    let only_read = Notify::new();
+    // What is written and what is read both show that the target has not stalled.
+    let moved = progress.map_or(&only_read, |progress| &progress.made);
     loop {
         buf.clear();
+        // A line is passed on once it is whole. Until then whoever waits for it hears that it is
+        // on its way, as often as from a target at work.
+        let mut said = tokio::time::Instant::now();
+        let arriving = || {
+            moved.notify_one();
+            if said.elapsed() >= HEARTBEAT {
+                said = tokio::time::Instant::now();
+                // That it cannot be written shows when the line is passed on.
+                let _ = line(output, &json!({"busy": true})).and_then(|()| output.flush());
+            }
+        };
         let read_res = match wait_downstream(
-            read_bounded_async_line(stdout, &mut buf, longest),
+            read_bounded_async_line(stdout, &mut buf, longest, arriving),
             options.downstream_read_timeout,
             options.shutdown.as_ref(),
             options.client_gone.as_ref(),
             Some(auth_check.revoke_token()),
-            progress.map(|progress| &progress.made),
+            Some(moved),
             external_timeout,
         )
         .await
@@ -1368,13 +1385,7 @@ async fn read_downstream_reply_forwarding_busy<W: Write>(
                 ));
             }
         };
-        let n = read_res.map_err(|err| {
-            ErrorBody::new(
-                ErrorCode::Failed,
-                format!("Reading stream reply from {target} failed: {err}."),
-            )
-            .with_machine(target)
-        })?;
+        let n = read_res.map_err(|err| unread_line_error("stream reply", target, &err))?;
         if n == 0 {
             return Ok(ReplyLine::Eof);
         }
@@ -1765,6 +1776,7 @@ async fn pump_manifest_lines<W: Write>(
 ) -> Result<(), ErrorBody> {
     let mut buf = Vec::new();
     let mut since_check = 0u64;
+    let moved = Notify::new();
     loop {
         if let Err(err) = auth_check.maybe_recheck_async(&mut since_check, None).await {
             let _ = reply_error(output, &err);
@@ -1772,12 +1784,12 @@ async fn pump_manifest_lines<W: Write>(
         }
         buf.clear();
         let read_res = match wait_downstream(
-            read_bounded_async_line(stdout, &mut buf, MAX_REPLY_LINE),
+            read_bounded_async_line(stdout, &mut buf, MAX_REPLY_LINE, || moved.notify_one()),
             options.downstream_read_timeout,
             options.shutdown.as_ref(),
             options.client_gone.as_ref(),
             Some(auth_check.revoke_token()),
-            None,
+            Some(&moved),
             None,
         )
         .await
@@ -1805,11 +1817,7 @@ async fn pump_manifest_lines<W: Write>(
         let n = match read_res {
             Ok(n) => n,
             Err(err) => {
-                let error = ErrorBody::new(
-                    ErrorCode::Failed,
-                    format!("Reading manifest stream from {target} failed: {err}."),
-                )
-                .with_machine(target);
+                let error = unread_line_error("manifest stream", target, &err);
                 let _ = reply_error(output, &error);
                 return Err(error);
             }
@@ -2492,7 +2500,7 @@ async fn relay_keep_open_gets<W: Write>(
         if target_keep_open {
             let mut trailer = Vec::with_capacity(32);
             let trailer_wait = wait_downstream(
-                read_bounded_async_line(&mut stdout, &mut trailer, MAX_DONE_LINE),
+                read_bounded_async_line(&mut stdout, &mut trailer, MAX_DONE_LINE, || {}),
                 options.downstream_read_timeout,
                 options.shutdown.as_ref(),
                 options.client_gone.as_ref(),
@@ -3575,12 +3583,16 @@ async fn relay_tunnel_spawned<R: Read + Send + 'static, W: Write>(
     outcome
 }
 
+/// Reads one line of at most `limit` bytes into `out` and gives its length, 0 at the end. Calls
+/// `arriving` whenever some of it came and more is to come, which may go on for [`MOST_LINE`].
 async fn read_bounded_async_line(
-    reader: &mut AsyncBufReader<PipeReader>,
+    reader: &mut (impl AsyncBufRead + Unpin),
     out: &mut Vec<u8>,
     limit: usize,
+    mut arriving: impl FnMut(),
 ) -> io::Result<usize> {
     let mut total = 0usize;
+    let mut began = None;
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
@@ -3608,7 +3620,25 @@ async fn read_bounded_async_line(
         out.extend_from_slice(available);
         reader.consume(n);
         total += n;
+        let began = *began.get_or_insert_with(tokio::time::Instant::now);
+        if began.elapsed() > MOST_LINE {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "one line of the downstream stream took too long to arrive",
+            ));
+        }
+        arriving();
     }
+}
+
+/// The error of [`read_bounded_async_line`] when it read `what` from `target`.
+fn unread_line_error(what: &str, target: &str, err: &io::Error) -> ErrorBody {
+    let code = match err.kind() {
+        io::ErrorKind::TimedOut => ErrorCode::Timeout,
+        _ => ErrorCode::Failed,
+    };
+    ErrorBody::new(code, format!("Reading {what} from {target} failed: {err}."))
+        .with_machine(target)
 }
 
 /// Unwraps a subsequent header on a local `on == host.name` `keep_open` relayed stream.
@@ -3654,6 +3684,32 @@ pub(crate) fn unwrap_local_relay_next(host: &Host, next: NextHeader) -> NextHead
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_line_may_arrive_slowly_but_not_for_ever() {
+        for (pieces, whole) in [(200, true), (4000, false)] {
+            let (reader, mut writer) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                for _ in 0..pieces {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let _ = writer.write_all(b"some of it ").await;
+                }
+                let _ = writer.write_all(b"\n").await;
+            });
+            let mut reader = AsyncBufReader::new(reader);
+            let (mut read, mut told) = (Vec::new(), 0);
+            let started = tokio::time::Instant::now();
+            let ended =
+                read_bounded_async_line(&mut reader, &mut read, MAX_REPLY_LINE, || told += 1).await;
+            if whole {
+                assert_eq!(ended.unwrap(), 200 * 11 + 1);
+                assert!(told >= 199, "{told}");
+            } else {
+                assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                assert!(started.elapsed() < MOST_LINE + Duration::from_secs(5));
+            }
+        }
+    }
 
     #[test]
     fn relay_auth_check_reuses_config_store_and_detects_live_revocation() {

@@ -908,6 +908,12 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
             );
             return ExitCode::from(1);
         }
+        // No list of its blocks gets across.
+        ("blocks-cut-short", "stat_blocks" | "blocks") => {
+            println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
+            print!("{{\"kind\":\"file\",\"size\":1");
+            return ExitCode::from(1);
+        }
         // Fails as soon as it is asked for an archive.
         ("fail-pack", "pack") => {
             let error =
@@ -1864,6 +1870,7 @@ fn changed_blocks_are_never_taken_on_a_peers_word() {
     // where that was tried first.
     for (behaviour, sent) in [
         ("blocks-denied", whole),
+        ("blocks-cut-short", whole),
         ("blocks-too-few", whole),
         ("blocks-garbled", whole),
         ("blocks-other-size", whole),
