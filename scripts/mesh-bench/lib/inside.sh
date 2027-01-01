@@ -3,6 +3,7 @@
 #
 #   inside.sh on|root_on <machine> <command...>
 #   inside.sh move|sleep|wake <machine>
+#   inside.sh links
 #   inside.sh case <name> [NAME=value...]
 set -euo pipefail
 # shellcheck source=bench.sh
@@ -16,6 +17,7 @@ case "$command" in
   move) net_move "$1" ;;
   sleep) net_sleep "$1" ;;
   wake) net_wake "$1" ;;
+  links) wait_for_links ;;
   case) ;;
   *) die "unknown command '$command'" ;;
 esac

@@ -58,7 +58,7 @@ case_profiles() { [[ "$WAY" != web ]]; }   # optional: can it run in this profil
 case_setup() {                             # optional: what it takes, not measured
   bring "$LEGION" legion
   start tower node LEGION_HOME=/run/me/legion legion node run
-  wait_tcp laptop tower 443
+  wait_udp laptop tower 41414
 }
 case_run() {                               # the measurement
   on laptop python3 -I "$B/lib/measure.py" command --runs "${RUNS:-50}" -- legion sys.info on=tower |
@@ -75,9 +75,11 @@ settings; `MACHINES=4` makes a network of four.
 - `start <machine> <label> ...` and `start_root` leave it running. Its output is shown if the case fails.
 - `stop <machine>` ends all programs of a machine at once, as a power cut would.
 - `bring <file> [name]` puts a program into the `PATH` of every machine.
-- `wait_tcp <from> <host> <port>` waits until somebody answers.
-- `net_move laptop` changes to the other network, and back the next time, within a few milliseconds.
-  `net_sleep <machine>` and `net_wake <machine>` freeze one and let it go on. They return once it is done.
+- `wait_tcp <from> <host> <port>` waits until somebody answers, for 10 seconds at most. `wait_udp` does it
+  for UDP: it asks with a QUIC packet of a version that does not exist. Every QUIC server has to answer
+  that, and no connection begins, so the next one is still the first.
+- `net_move laptop` changes to the other network, and back the next time. `net_sleep <machine>` and
+  `net_wake <machine>` freeze one and let it go on. They return once it is done and packets pass.
 - `address_of <machine>` is its own address, `reach_of` the one others find it at.
 - `report <metric> <unit>...` reads rows of numbers, one column for each metric, and prints the results.
 - `lib/measure.py` times a command and counts its bytes, or times Ctrl-C on a terminal.

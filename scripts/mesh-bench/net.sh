@@ -235,9 +235,13 @@ space() {
 }
 
 # cable <space> <device> <space> <device>. Packets cross it as they would a wire: none is larger
-# than 1500 bytes, as it would be counted, delayed and lost in one piece.
+# than 1500 bytes, as it would be counted, delayed and lost in one piece. Every end has a number of its
+# own in the whole network: if both had the same, the kernel would take one for a device without another
+# end, and would let up to a second pass before it notices that the cable has been plugged in.
+CABLE_ENDS=100
 cable() {
-  ip link add "$2" netns "$1" mtu 1500 type veth peer name "$4" netns "$3" mtu 1500
+  CABLE_ENDS=$((CABLE_ENDS + 2))
+  ip link add "$2" netns "$1" index "$CABLE_ENDS" mtu 1500 type veth peer name "$4" netns "$3" index "$((CABLE_ENDS + 1))" mtu 1500
   ip -n "$1" link set "$2" gso_max_segs 1
   ip -n "$3" link set "$4" gso_max_segs 1
 }
@@ -454,6 +458,8 @@ keep() {
     printf 'PROFILE=%q WAY=%q RATE=%q RTT=%q LOSS=%q CGROUP=%q\n' "$profile" "$way" "$rate" "$rtt" "$loss" "$group"
     printf 'MACHINES=(%s)\n' "${machines[*]}"
   } >"$B/settings"
+  # Programs find the lines open from their first packet on.
+  bash "$B/lib/inside.sh" links
   echo ready >&7
   exec 7>&-
   # As the first process here it also takes in every program whose parent has ended.

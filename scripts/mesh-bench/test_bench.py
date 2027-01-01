@@ -17,6 +17,7 @@ sys.path[:0] = [str(HERE), str(HERE / "lib")]
 import compare  # noqa: E402
 import data  # noqa: E402
 import measure  # noqa: E402
+import probe  # noqa: E402
 import report  # noqa: E402
 
 PROFILES = (HERE / "profiles.conf").read_text()
@@ -71,6 +72,15 @@ class Measure(unittest.TestCase):
             file.write(table)
             file.flush()
             self.assertEqual(measure.wire_bytes(file.name), (15200, 1100))
+
+
+class Probe(unittest.TestCase):
+    def test_the_question_for_any_quic_server_has_the_form_all_versions_share(self):
+        question = probe.quic_question()
+        self.assertGreaterEqual(len(question), 1200, "a server need not answer a smaller one")
+        self.assertEqual(question[0] & 0x80, 0x80, "a long header")
+        self.assertEqual([byte & 0x0F for byte in question[1:5]], [0x0A] * 4, "a version no server has")
+        self.assertEqual(probe.quic_versions(question)[:23], b"\x80\0\0\0\0\x08our-side\x08far-side")
 
 
 class Files(unittest.TestCase):

@@ -2,6 +2,7 @@
 
 probe.py serve <port>...               answer on these ports, TCP and UDP, until killed
 probe.py wait <host> <port>            until a TCP server answers, 10 seconds at most
+probe.py wait-udp <host> <port>        until a UDP server answers what every QUIC server has to answer
 probe.py connect <host> <port>         can a TCP connection be opened? And its round trip in ms
 probe.py ask <host> <port>             does a UDP server answer? And the address it sees
 probe.py tcp <up|down> <host> <port> <seconds> <skip>
@@ -38,6 +39,18 @@ def udp_socket():
         except PermissionError:
             sock.setsockopt(socket.SOL_SOCKET, usual, BUFFER)
     return sock
+
+
+def quic_question():
+    """The first packet of a QUIC connection in a version that is there to be refused (RFC 9000, 15)."""
+    return (b"\xc0\x1a\x2a\x3a\x4a" + b"\x08far-side" + b"\x08our-side").ljust(1200, b"\0")
+
+
+def quic_versions(question):
+    """The answer to it: the versions the server knows, with the two names exchanged (RFC 8999, 6)."""
+    far = question[6 : 6 + question[5]]
+    our = question[7 + len(far) :][: question[6 + len(far)]]
+    return b"\x80\0\0\0\0" + bytes([len(our)]) + our + bytes([len(far)]) + far + b"\0\0\0\1"
 
 
 def label_bytes(label):
@@ -123,6 +136,8 @@ class Server:
             label = data[:LABEL]
             if (counter := self.counters.get(label)) is not None:
                 counter.add(len(data))
+            elif data[:1] == b"\xc0":
+                sock.sendto(quic_versions(data), caller)
             elif label == b"who-am-i":
                 sock.sendto(f"{caller[0]}:{caller[1]}".encode(), caller)
             elif label == b"tick    ":
@@ -202,6 +217,24 @@ def wait(host, port):
         except OSError:
             time.sleep(0.05)
     sys.exit(f"probe: {host} does not answer on port {port}")
+
+
+def wait_udp(host, port):
+    sock = udp_socket()
+    sock.connect((socket.gethostbyname(host), int(port)))
+    sock.settimeout(0.25)
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        try:
+            sock.send(quic_question())
+            # Any answer will do, also one to an earlier question.
+            return {"answers": bool(sock.recv(2048))}
+        except TimeoutError:
+            pass
+        except OSError:
+            # The port is closed as yet.
+            time.sleep(0.05)
+    sys.exit(f"probe: {host} does not answer on UDP port {port}")
 
 
 def connect(host, port):
@@ -324,7 +357,8 @@ def main(command, *arguments):
         host, port, label = arguments
         print(json.dumps(simple_request(host, int(port), {"do": "ticks", "label": label})))
     else:
-        print(json.dumps({"wait": wait, "connect": connect, "ask": ask, "tcp": tcp, "udp": udp, "punch": punch}[command](*arguments)))
+        commands = {"wait": wait, "wait-udp": wait_udp, "connect": connect, "ask": ask, "tcp": tcp, "udp": udp, "punch": punch}
+        print(json.dumps(commands[command](*arguments)))
 
 
 if __name__ == "__main__":

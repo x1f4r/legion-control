@@ -60,6 +60,28 @@ bring() {
 # wait_tcp <from> <host> <port>: until somebody answers there, 10 seconds at most.
 wait_tcp() { on "$1" python3 -I "$B/lib/probe.py" wait "$2" "$3" >/dev/null || die "nobody answers at $2 port $3, asked from $1"; }
 
+# wait_udp <from> <host> <port>: the same for UDP. Every QUIC server answers, and no connection begins.
+wait_udp() { on "$1" python3 -I "$B/lib/probe.py" wait-udp "$2" "$3" >/dev/null || die "nobody answers at $2 UDP port $3, asked from $1"; }
+
+# wait_for_links [space...]: until every device there, or anywhere, that is plugged in passes packets.
+# The kernel notices a cable a moment after it was plugged in, and drops what gets there before.
+wait_for_links() {
+  local space waiting="" _
+  if (($# == 0)); then
+    # shellcheck disable=SC2046
+    set -- $(ip netns list | cut -d' ' -f1)
+  fi
+  for _ in {1..250}; do
+    waiting="$(for space in "$@"; do
+      ip -n "$space" -d -o link show up | awk -v space="$space" '/LOWER_UP/ && !/LOOPBACK/ &&
+        (!/ state UP / || (/ bridge_slave / && !/ bridge_slave state forwarding /)) { sub(/@.*|:$/, "", $2); print space ":" $2 }'
+    done)"
+    [[ -n "$waiting" ]] || return 0
+    sleep 0.02
+  done
+  die "no packets pass these devices: ${waiting//$'\n'/ }"
+}
+
 # <rows> | report <metric> <unit> [<metric> <unit>...]: one line of JSON for each column. They are
 # printed once the whole case has succeeded.
 report() { python3 -I "$B/lib/report.py" "$CASE" "$PROFILE" "$@" >&3; }
@@ -79,6 +101,7 @@ addr add $address/24 dev $to
 route replace default via $gateway dev $to
 COMMANDS
   echo "$address $address" >"$B/ns/laptop.address"
+  wait_for_links laptop laptop-router cafe-router
 }
 
 # A machine falls asleep: none of its programs runs on, and nothing gets in or out, as on a laptop

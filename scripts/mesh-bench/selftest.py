@@ -3,6 +3,7 @@
 
     sudo scripts/mesh-bench/selftest.py [profile...]      these profiles, or all of them
     sudo scripts/mesh-bench/selftest.py sizes cases       four machines; what a case can rely on
+    sudo scripts/mesh-bench/selftest.py first             the first packets through a new network
     sudo scripts/mesh-bench/selftest.py kill              ends of runs and networks by force
     sudo scripts/mesh-bench/selftest.py together refused  several at the same time; a host that says no
     sudo scripts/mesh-bench/selftest.py baseline          ssh, for comparison with the mesh
@@ -346,6 +347,26 @@ def check_profile(name, wanted):
     gone(network, f"{name}: a second `down`")
 
 
+def check_first():
+    """Whoever gets a network can send at once. Often enough, as what is late is not late every time."""
+    for name, server in (("wan", "tower"), ("lan", "tower"), ("nat", "relay"), ("move", "tower")):
+        lost = []
+        for _ in range(4):
+            need(NET, "up", name)
+            lost.append(lost_pings(name, "laptop", server))
+            if name == "move":
+                need(NET, "move", name)
+                lost.append(lost_pings(name, "laptop", server))
+            need(NET, "down", name)
+        check(not any(lost), f"first: {name}: of the first 20 packets from laptop to {server} none is lost: {lost}")
+
+
+def lost_pings(name, machine, server):
+    answer = run(NET, "exec", name, "--root", machine, "ping", "-n", "-c", "20", "-i", "0.05", "-W", "1", server)
+    found = re.search(r"(\d+) received", answer.stdout)
+    return 20 - int(found[1]) if found else f"ping failed: {answer.stderr.strip()}"
+
+
 def check_sizes():
     """Four machines all reach each other, on a local network and through their routers."""
     for name in ("lan", "wan"):
@@ -375,6 +396,7 @@ case_setup() {
   bring /bin/true left-behind-too
   start_root tower server python3 -I "$B/lib/probe.py" serve 443
   wait_tcp laptop tower 443
+  wait_udp laptop tower 443
 }
 case_run() {
   # 2000 packets with 1200 bytes of content, 28 of UDP and IP, and a little talk around them.
@@ -394,6 +416,9 @@ case_run() {
   if [[ "$SETTING" != "a value" ]]; then left=5; fi
   echo "$left" | report left times
 }
+""",
+    "nobody": """
+case_run() { wait_udp laptop tower 5000; echo 1 | report never ms; }
 """,
     "fails": """
 case_run() {
@@ -433,6 +458,8 @@ def check_cases():
         result = run(command, "move", "fails")
         check(result.returncode == 1 and not result.stdout, f"cases: one that fails ends with {result.returncode} and without a result")
         check("the last words" in result.stderr, "cases: and shows what its programs have said")
+        result = run(command, "lan", "nobody")
+        check(result.returncode == 1 and "nobody answers at tower UDP port 5000" in result.stderr, "cases: to wait for a UDP server that is not there ends")
         result = run(command, "move", "elsewhere")
         check(result.returncode == 3 and not result.stdout, f"cases: one that cannot run in the profile ends with {result.returncode}")
         with (bench / "profiles.conf").open("a") as file:
@@ -617,6 +644,7 @@ def main(names):
     wanted = profiles()
     extra = {
         "sizes": check_sizes,
+        "first": check_first,
         "cases": check_cases,
         "together": check_together,
         "refused": check_refused,
