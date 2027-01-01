@@ -965,6 +965,7 @@ pub fn run() {
                 app_handle.try_state::<SharedBackend>(),
                 app_handle.try_state::<SharedTransfers>(),
             ) {
+                let before = transfers.0.notification_summary();
                 match handle_desktop_close_request(&updater.0, backend.0.as_ref(), &transfers.0) {
                     DesktopCloseOutcome::HideForDrain => {
                         api.prevent_close();
@@ -974,7 +975,7 @@ pub fn run() {
                         if let Some(desktop) =
                             app_handle.try_state::<SharedDesktopTransferPlatform>()
                         {
-                            desktop.0.mark_hidden_for_drain();
+                            desktop.0.mark_hidden_for_drain(&transfers.0, &before);
                         }
                     }
                     DesktopCloseOutcome::CloseWithUpdate => {

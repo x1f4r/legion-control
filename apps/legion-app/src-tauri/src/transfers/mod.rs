@@ -1236,6 +1236,14 @@ impl TransferManager {
         })
     }
 
+    /// The queue as its notification describes it.
+    pub fn notification_summary(&self) -> QueueNotificationSummary {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .notification_summary()
+    }
+
     /// Returns the current list of transfers (newest first).
     pub fn list(&self) -> Vec<DeviceTransfer> {
         let guard = self
