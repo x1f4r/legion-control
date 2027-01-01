@@ -49,7 +49,7 @@ browserTest(
 
       await page.goto(`${server.url}/?mock=minimal#/machines/pi`, { waitUntil: 'domcontentloaded' });
       await page.getByText('Nothing much is running.').waitFor({ timeout: 10_000 });
-      assert.equal(await page.locator('.gauge').count(), 0, 'Minimal machine must render zero empty meters');
+      assert.equal(await page.locator('.ov-line, .meter, .trace').count(), 0, 'Minimal machine must render zero empty meters');
       assert.equal(await page.locator('p.label', { hasText: /^Now$/ }).count(), 0, 'Now heading omitted when no rows exist');
       assert.equal(await page.locator('.machine-state').count(), 0, 'Phone already shows state in header subtitle');
       assert.equal(await page.locator('dt', { hasText: 'Status' }).count(), 0, 'About must not repeat Status');
@@ -154,7 +154,7 @@ browserTest(
 
       await deskPage.goto(`${server.url}/?mock=amber#/machines/tower`, { waitUntil: 'domcontentloaded' });
       await deskPage.locator('.ov-strip', { hasText: /running hot/ }).waitFor({ timeout: 10_000 });
-      await deskPage.locator('.machine-state', { hasText: 'Busy · on for 11 hours' }).waitFor();
+      await deskPage.locator('.machine-state', { hasText: 'Busy, on for 11 hours' }).waitFor();
       // Wide is a table: the figure sits in the Processor column, not in a line of words.
       await deskPage.locator('button.ov-prog', { hasText: 'rustc' }).locator('.ov-cell[data-col="cpu"]', { hasText: '62%' }).waitFor();
       await captureShot(deskPage, 'desktop-overview-busy');
@@ -313,7 +313,7 @@ browserTest(
       await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
       await sheet.getByRole('button', { name: 'Stop waiting' }).click();
       await sheet.waitFor({ state: 'hidden' });
-      await page.locator('.machine.off', { hasText: 'laptop' }).getByText('Wake sent · waiting for it to answer').waitFor();
+      await page.locator('.machine.off', { hasText: 'laptop' }).getByText('Waking…').waitFor();
 
       await ctx.close();
     }
