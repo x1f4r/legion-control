@@ -113,6 +113,36 @@ final class LegionFilePicker: NSObject, PHPickerViewControllerDelegate, UIDocume
     }
   }
 
+  /// Answers with what could be read. When something could not, the person decides first whether the
+  /// rest goes out without it.
+  private func deliver(_ files: [[String: Any]], failed: Int) {
+    guard call != nil, failed > 0, !files.isEmpty else {
+      answer(files, failed: failed)
+      return
+    }
+    guard let presenter = LegionNativeBridge.presenter() else {
+      // The picker is still leaving the screen.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.deliver(files, failed: failed) }
+      return
+    }
+    let question = UIAlertController(
+      title: failed == 1 ? "1 file could not be read" : "\(failed) files could not be read",
+      message: nil,
+      preferredStyle: .alert
+    )
+    question.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+      // Each copy has a folder of its own.
+      for path in files.compactMap({ $0["path"] as? String }) {
+        try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent())
+      }
+      self.answer([])
+    })
+    let send = UIAlertAction(title: "Send the rest", style: .default) { _ in self.answer(files) }
+    question.addAction(send)
+    question.preferredAction = send
+    presenter.present(question, animated: true)
+  }
+
   private func newFolder() -> URL {
     URL(fileURLWithPath: call?.text("dir") ?? NSTemporaryDirectory())
       .appendingPathComponent(UUID().uuidString)
@@ -131,7 +161,7 @@ final class LegionFilePicker: NSObject, PHPickerViewControllerDelegate, UIDocume
   ) {
     // These are already copies of Legion's own, so moving them costs nothing.
     let files = urls.compactMap { try? LegionFiles.stage($0, in: newFolder(), move: true) }
-    answer(files, failed: urls.count - files.count)
+    deliver(files, failed: urls.count - files.count)
   }
 
   func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
@@ -171,7 +201,7 @@ final class LegionFilePicker: NSObject, PHPickerViewControllerDelegate, UIDocume
     group.notify(queue: .main) {
       picker.dismiss(animated: true)
       let read = files.compactMap { $0 }
-      self.answer(read, failed: files.count - read.count)
+      self.deliver(read, failed: files.count - read.count)
     }
   }
 }
