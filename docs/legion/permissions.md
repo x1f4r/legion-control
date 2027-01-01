@@ -56,6 +56,11 @@ role = "editor"
 - **Deny wins over allow.** A tool must match at least one `allow` rule and zero `deny` rules.
 - **No silent fallbacks.** If `policy.toml` has a syntax error, an unknown key, or is an empty file,
   every call fails naming the file and line instead of falling back to `owner`.
+- **A rule this version cannot read never widens access.** A newer version can add effects or kinds of
+  rules, and a synced `policy.toml` can hold them before every machine is updated. Under `allow` such
+  a rule grants nothing. Under `deny` it refuses the whole role, since nobody can say here what it was
+  meant to keep out. A misspelt rule is treated the same way. `legion meta.doctor` lists each of them
+  (`policy.unread`).
 
 ## Effects and what each promises
 

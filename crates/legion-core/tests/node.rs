@@ -268,10 +268,7 @@ async fn policy_decides_and_an_edit_applies_to_the_next_call() {
 #[tokio::test]
 async fn a_policy_that_does_not_parse_fails_every_call_instead_of_allowing_it() {
     let fixture = Fixture::new();
-    fixture.write_config(
-        "policy.toml",
-        "[roles.observer]\nallow = [\"effect:look\"]\n",
-    );
+    fixture.write_config("policy.toml", "[roles.observer]\nallow = \"effect:read\"\n");
     let error = fixture.call("t.echo", json!({})).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Failed);
     assert!(error.message.contains("policy.toml"), "{}", error.message);
