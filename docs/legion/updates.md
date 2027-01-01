@@ -61,7 +61,7 @@ debug simulator `.app` and unsigned device `.ipa`) compile with the run's positi
 requiring each binary to contain literally one `LEGION_UPDATE_SEQUENCE=<N>` marker,
 `LEGION_UPDATE_PREVIEW_KEY=none` (zero preview key fingerprints), and no preview-key build log
 notice. On iOS, updates still come exclusively from TestFlight or the App Store, and carrying the
-run's positive sequence identifies the build in Settings > About (keeping it reported as "Managed
+run's positive sequence identifies the build in Settings > Updates (keeping it reported as "Managed
 outside Legion" rather than a sequence-0 local dev build); because Xcode's build service does not
 forward arbitrary shell environment variables into Run Script phases, iOS builds pass
 `LEGION_BUILD_SEQUENCE` to the `Build Rust Code` phase via the gitignored
@@ -179,16 +179,16 @@ half-copying and records the exact install state in `rollback-<seq>.json`.
 A single transient rollback never pins a desktop to the old version forever: after a first rollback,
 Legion retries the same sequence once more at the next natural install point at least one hour
 later. If that second attempt also rolls back, Legion skips that sequence automatically until a
-newer sequence arrives, shows in plain words in Settings > About > Updates that the new version did
+newer sequence arrives, shows in plain words in Settings > Updates that the new version did
 not start cleanly and the previous copy was kept, and offers **Try again** to clear the skip for
 that sequence. Failures on an older sequence never affect a strictly newer sequence. If a device's
 `floor.json` becomes damaged or unreadable, Legion rebuilds the floor at the running build's
-sequence and surfaces the recovery in Settings > About (with raw error details under Technical
+sequence and surfaces the recovery in Settings > Updates (with raw error details under Technical
 details).
 
 ## What a person sees
 
-Settings > About shows **Updates**:
+Settings > Updates shows:
 
 - One plain line of state: "Up to date", "Version 0.2.0 is ready", "Downloading…", "Restart to
   finish", "Updates disabled in this build" (for sequence-0 dev builds), or a plain sentence when

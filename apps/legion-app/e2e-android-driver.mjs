@@ -591,7 +591,7 @@ async function runPhoneSuite() {
   await techToggle.waitFor({ state: 'visible', timeout: 15000 });
   await techToggle.click();
   await page.evaluate(() => {
-    window.location.hash = '#/settings/connections';
+    window.location.hash = '#/settings/connections/node/pi';
   });
   await page.getByText(/Direct route skipped \(malformed_endpoint\)/).waitFor({ state: 'visible', timeout: 15000 });
   await page.evaluate(() => {
@@ -808,14 +808,14 @@ async function runPhoneSuite() {
   );
   log('Confirmed ranged media stream on pi switched seamlessly to direct route after learn()');
 
-  // 3. Settings -> Connections shows BOTH tower and pi as "directly".
+  // 3. Settings -> Connections shows a direct route to BOTH tower and pi.
   log('Step 3: verifying Settings -> Connections shows direct routes to both tower and pi');
   await page.evaluate(() => {
     window.location.hash = '#/settings/connections';
   });
-  await page.getByText('Paired machines').waitFor({ state: 'visible', timeout: 15000 });
-  await page.locator('a.row[href="#/settings/connections/node/tower"]').getByText('directly').waitFor({ timeout: 20000 });
-  await page.locator('a.row[href="#/settings/connections/node/pi"]').getByText('directly').waitFor({ timeout: 20000 });
+  await page.getByText(/^Machines this (phone|tablet) can use$/).waitFor({ state: 'visible', timeout: 15000 });
+  await page.locator('a.row[href="#/settings/connections/node/tower"]').getByText('Used first').waitFor({ timeout: 20000 });
+  await page.locator('a.row[href="#/settings/connections/node/pi"]').getByText('Direct').waitFor({ timeout: 20000 });
   const connText = await page.locator('main.main').innerText();
   const connLeaks = connText.match(/\b(?:power|fs|exec|job|svc|proj|fleet|sys|meta|device|token|config)\.[a-z_]+\b/g) || [];
   assert.deepEqual(connLeaks, [], `Tool name(s) leaked in plain Connections: ${connLeaks.join(', ')}`);
@@ -872,33 +872,33 @@ async function runPhoneSuite() {
   await runCommandOnMachine(page, 'tower', 'echo tower-while-pi-off', 'tower-while-pi-off');
   await takeShot(page, '08-tower-works-pi-off.png');
 
-  // 7. Start B (pi)'s sshd again, then pair a second device from the app ("Let another device in")
+  // 7. Start B (pi)'s sshd again, then pair a second device from the app ("Let a device in")
   //    with a chosen role (observer) and verify it appears on both nodes.
   log('Step 7: inviting a second device from the app with chosen role and verifying fleet delivery');
   await startSshd('pi');
   await page.evaluate(() => {
     window.location.hash = '#/settings/connections/invite';
   });
-  const roleSelect = page.locator('label.field:has-text("Role") select');
-  await roleSelect.waitFor({ state: 'visible', timeout: 15000 });
+  const role = (name) => page.locator(`.choices input[type="radio"][value="${name}"]`);
+  await role('owner').waitFor({ state: 'visible', timeout: 15000 });
   await page.getByText('Name for this device').waitFor({ state: 'visible' });
   await page.locator('label.field input[type="text"]').fill('tablet-peer');
 
   // Verify owner-strength switch gates owner role.
-  await roleSelect.selectOption('owner');
+  await role('owner').check();
   await page.getByText('Allow full owner access').waitFor({ state: 'visible' });
   const makeInviteBtn = page.getByRole('button', { name: 'Make invite' });
   assert.equal(await makeInviteBtn.isDisabled(), true, 'Owner invite must stay disabled until confirmed');
 
   // Choose observer role (plain description "Look only...") and create the invite.
-  await roleSelect.selectOption('observer');
-  await page.locator('small', { hasText: /Look only/i }).waitFor({ state: 'visible' });
+  await role('observer').check();
+  await page.locator('.choice:has(input:checked)', { hasText: /Look only/i }).waitFor({ state: 'visible' });
   const plainInviteText = await page.locator('main.main').innerText();
   const inviteLeaks = plainInviteText.match(/\b(?:power|fs|exec|job|svc|proj|fleet|sys|meta|device|token|config)\.[a-z_]+\b/g) || [];
   assert.deepEqual(inviteLeaks, [], `Tool name(s) leaked in plain invite screen: ${inviteLeaks.join(', ')}`);
   await makeInviteBtn.click();
 
-  const codeEl = page.locator('.code code').first();
+  const codeEl = page.locator('.invite-line code').first();
   await codeEl.waitFor({ state: 'visible', timeout: 15000 });
   const appInvite = (await codeEl.innerText()).trim();
   assert.ok(appInvite.startsWith('legion-invite-'), `Unexpected app-generated invite: ${appInvite}`);
