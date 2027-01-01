@@ -2536,7 +2536,7 @@ test('createAppLink restorePairing() invokes restore_pairing with existingPrinci
   }
 });
 
-test('createAppLink exposes nativeAudio only on Android, asks notification permission once on first play, and forwards state events', async () => {
+test('createAppLink exposes nativeAudio only on Android, plays without asking for a permission, and forwards state events', async () => {
   const prevWindow = globalThis.window;
   const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const calls = [];
@@ -2552,9 +2552,6 @@ test('createAppLink exposes nativeAudio only on Android, asks notification permi
       core: {
         invoke(command, payload) {
           calls.push({ command, payload });
-          if (command === 'audio_request_notification_permission') {
-            return Promise.resolve(false);
-          }
           if (command === 'audio_state') {
             return Promise.resolve({ loaded: true, playing: true, path: '/music/01.mp3' });
           }
@@ -2581,14 +2578,12 @@ test('createAppLink exposes nativeAudio only on Android, asks notification permi
     assert.equal(seen.length, 1);
     assert.equal(seen[0].path, '/music/01.mp3');
 
-    // Loading paused does not ask notification permission yet.
     await link.nativeAudio.loadQueue({ machine: 'tower', tracks: [{ path: '/music/01.mp3', name: '01.mp3' }], startIndex: 0, autoPlay: false });
-    assert.equal(calls.filter((c) => c.command === 'audio_request_notification_permission').length, 0);
 
-    // First play asks notification permission once and still sends play even if refused.
+    // Android shows playback controls without the notification permission, so playing asks nothing.
     await link.nativeAudio.command('play');
     await link.nativeAudio.command('play');
-    assert.equal(calls.filter((c) => c.command === 'audio_request_notification_permission').length, 1);
+    assert.equal(calls.filter((c) => /permission/.test(c.command)).length, 0);
     assert.equal(calls.filter((c) => c.command === 'audio_command' && c.payload?.action === 'play').length, 2);
 
     const st = await link.nativeAudio.getState();

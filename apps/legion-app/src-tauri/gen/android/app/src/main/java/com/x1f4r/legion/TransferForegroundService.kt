@@ -94,7 +94,8 @@ class TransferForegroundService : Service() {
 
   private fun promoteMinimalAndStop(startId: Int) {
     val placeholder = NotificationCompat.Builder(this, CHANNEL_ONGOING)
-      .setSmallIcon(R.mipmap.ic_launcher)
+      .setSmallIcon(R.drawable.ic_notification)
+      .setColor(ContextCompat.getColor(this, R.color.mark_ground))
       .setContentTitle("Legion transfers")
       .setContentText("Finishing up")
       .setSilent(true)
@@ -367,7 +368,8 @@ class TransferForegroundService : Service() {
       )
 
       val notification = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_notification)
+        .setColor(ContextCompat.getColor(context, R.color.mark_ground))
         .setContentTitle(decision.title)
         .setContentText(decision.body)
         .setGroup("legion_complete_$requestCode")
@@ -398,7 +400,8 @@ class TransferForegroundService : Service() {
         }
       }
       val builder = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_notification)
+        .setColor(ContextCompat.getColor(context, R.color.mark_ground))
         .setContentTitle(title)
         .setContentText(params.optString("text", ""))
         .setAutoCancel(true)
@@ -452,7 +455,8 @@ class TransferForegroundService : Service() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
       val notification = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_notification)
+        .setColor(ContextCompat.getColor(context, R.color.mark_ground))
         .setContentTitle("Transfers paused by Android")
         .setContentText("Background transfer time limit reached. Open Legion to resume.")
         .setAutoCancel(true)
@@ -485,7 +489,8 @@ class TransferForegroundService : Service() {
       )
 
       val builder = NotificationCompat.Builder(context, CHANNEL_ONGOING)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_notification)
+        .setColor(ContextCompat.getColor(context, R.color.mark_ground))
         .setContentTitle(title)
         .setContentText(detail)
         .setOnlyAlertOnce(true)

@@ -565,8 +565,8 @@ Transfers to and from the device run in a queue on the app's native side, not in
 so they do not depend on a screen being open:
 
 - **Android**: a `dataSync` foreground service (`TransferForegroundService`) with one ongoing
-  notification (what is moving, progress, Pause/Resume and Cancel; `POST_NOTIFICATIONS` requested
-  lazily on first user transfer with a one-sentence rationale). It keeps going when the person
+  notification (what is moving, progress, Pause/Resume and Cancel; `POST_NOTIFICATIONS` is asked for
+  by the first transfer a person starts). It keeps going when the person
   switches apps, locks the screen or swipes Legion away from Recents. While all transfers are
   paused, the service detaches from foreground state so paused jobs do not consume Android 15+'s
   6-hour rolling `dataSync` quota while keeping Resume and Cancel buttons live. If Android's

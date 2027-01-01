@@ -183,6 +183,11 @@ cmd_start() {
 	done
 
 	wait_for_ready "$serial"
+	# Android counts as booted some seconds before it has a network.
+	for _ in $(seq 1 60); do
+		adb -s "$serial" shell ip route get 10.0.2.2 >/dev/null 2>&1 && break
+		sleep 1
+	done
 	say "Emulator '$AVD' ready ($serial)."
 }
 

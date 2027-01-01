@@ -193,6 +193,8 @@ pub(super) struct ShareRegistry {
     open_batches: HashSet<String>,
     /// Shares let go of in this process, so ones still cancelling are not rebuilt as orphans.
     discarded: HashSet<String>,
+    /// Held while a share is taken over from the system, which hands it out only once.
+    taking: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct HeldShare {
@@ -389,6 +391,10 @@ impl TransferManager {
     /// older one that was never sent.
     pub async fn share_pending(self: &Arc<Self>) -> Result<Option<ShareSummary>, AppError> {
         self.recover_orphaned_shares();
+        // The page asks when a share arrives and again when it comes to the front, often at once.
+        // Without this the second answer would say there is none while the first still takes it.
+        let taking = lock(&self.shares).taking.clone();
+        let _turn = taking.lock().await;
         let native = self.platform.take_pending_share(true).await?;
         let mut replaced = Vec::new();
         if let Some(native) = native {
@@ -500,7 +506,7 @@ impl TransferManager {
                 ));
             }
         }
-        // Ask for notification permission (with its one-sentence rationale) the first time.
+        // Ask for notification permission the first time.
         let _ = self.platform.before_user_transfer().await;
 
         let created = now_rfc3339_utc();
@@ -823,8 +829,8 @@ fn batch_notice(batch: &str, members: &[&DeviceTransfer], noun: &str) -> Option<
             return None;
         }
         let text = match done.as_slice() {
-            [one] => format!("{} · in {folder}", one.name),
-            many => format!("{} items · in {folder}", many.len()),
+            [one] => format!("{} in {folder}", one.name),
+            many => format!("{} items in {folder}", many.len()),
         };
         (format!("Sent to {machine}"), text, false, true)
     } else if done.is_empty() {
@@ -1037,7 +1043,10 @@ mod tests {
             _wait: bool,
         ) -> BoxFuture<'_, Result<Option<NativeShare>, AppError>> {
             let taken = self.0.pending.lock().unwrap().take();
-            Box::pin(async move { Ok(taken) })
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                Ok(taken)
+            })
         }
 
         fn release_share<'a>(&'a self, share_id: &'a str) -> BoxFuture<'a, ()> {
@@ -1177,6 +1186,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn asking_twice_at_once_gives_the_new_share_to_both() {
+        let h = harness();
+        offer_share(&h, "s-a", &[("a.jpg", Some(data(10, 1)))]);
+        let (first, second) = tokio::join!(h.mgr.share_pending(), h.mgr.share_pending());
+        assert_eq!(first.unwrap().unwrap().id, "s-a");
+        assert_eq!(second.unwrap().unwrap().id, "s-a");
+    }
+
+    #[tokio::test]
     async fn the_native_side_cannot_name_paths_or_exceed_the_item_limit() {
         let h = harness();
         let items = (0..(MAX_SHARE_ITEMS as u32 + 3))
@@ -1267,7 +1285,7 @@ mod tests {
         let notices = h.platform.notices.lock().unwrap().clone();
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert_eq!(notices[0].title, "Sent to tower");
-        assert_eq!(notices[0].text, "2 items · in Downloads");
+        assert_eq!(notices[0].text, "2 items in Downloads");
         assert!(notices[0].open_folder);
         assert!(!notices[0].retry);
         assert_eq!(notices[0].dir, FOLDER);
@@ -1309,7 +1327,7 @@ mod tests {
         })
         .await;
         let notice = h.platform.notices.lock().unwrap()[0].clone();
-        assert_eq!(notice.text, "IMG_2041 (2).jpg · in Downloads");
+        assert_eq!(notice.text, "IMG_2041 (2).jpg in Downloads");
     }
 
     #[tokio::test]
@@ -1626,7 +1644,7 @@ mod tests {
         assert_eq!(*h.platform.completed.lock().unwrap(), vec![single.id]);
         let notices = h.platform.notices.lock().unwrap().clone();
         assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].text, "2 items · in Pair");
+        assert_eq!(notices[0].text, "2 items in Pair");
     }
 
     #[test]
@@ -1721,7 +1739,7 @@ mod tests {
         let n = batch_notice("b", &[&one], "phone").unwrap();
         assert_eq!(
             (n.title.as_str(), n.text.as_str()),
-            ("Sent to tower", "a.jpg · in Downloads")
+            ("Sent to tower", "a.jpg in Downloads")
         );
         assert_eq!(n.dir, "~/Downloads");
 

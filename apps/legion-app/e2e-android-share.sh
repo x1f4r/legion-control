@@ -177,6 +177,9 @@ trap cleanup EXIT INT TERM
 # Release legion binary from NODE_REF in ~/.cache, playwright-core, debug x86_64 APK
 # ---------------------------------------------------------------------------
 
+# Legion refuses to put a binary that others can change, or whose folder they can change, into a
+# forced command, and Ubuntu makes new files and folders writable for the group.
+umask 022
 mkdir -p "$CACHE_DIR" "$SHOTS_DIR"
 NODE_SRC="$CACHE_DIR/e2e-node-src"
 NODE_TARGET="$CACHE_DIR/e2e-node-target"
@@ -374,7 +377,7 @@ command = ["ssh", "-F", "$FLEET_SSH_CFG", "tower", "legion", "rpc"]
 EOF
 
 PENALTIES_LINE=""
-if "$SSHD_BIN" -T -o PerSourcePenalties=no -h "$HOST_KEY_A" >/dev/null 2>&1; then
+if "$SSHD_BIN" -T -f /dev/null -o PerSourcePenalties=no -h "$HOST_KEY_A" >/dev/null 2>&1; then
 	PENALTIES_LINE="PerSourcePenalties no"
 fi
 

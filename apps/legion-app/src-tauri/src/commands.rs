@@ -762,14 +762,6 @@ pub fn audio_state(audio: State<'_, SharedAudio>) -> Value {
     audio.0.state()
 }
 
-/// Requests Android 13+ notification permission once when music starts for the first time.
-#[tauri::command]
-pub async fn audio_request_notification_permission(
-    audio: State<'_, SharedAudio>,
-) -> Result<bool, AppError> {
-    Ok(audio.0.request_notification_permission().await)
-}
-
 /// Debug/test-only readout of the native Android music service's 1-second position and event log.
 #[cfg(debug_assertions)]
 #[tauri::command]

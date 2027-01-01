@@ -14,12 +14,14 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Rect
+import android.animation.ObjectAnimator
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Rational
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
@@ -28,6 +30,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
+import androidx.core.animation.doOnEnd
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -41,6 +44,7 @@ import app.tauri.plugin.PluginManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.ref.WeakReference
+import kotlin.math.roundToInt
 
 class MainActivity : TauriActivity() {
   private var attachedWebView: WebView? = null
@@ -60,6 +64,10 @@ class MainActivity : TauriActivity() {
   @Volatile
   private var pendingOpenMusicPlayer = false
   private var pendingOpenFiles: JSONObject? = null
+  private var pageDrawn = false
+  /** Whether the page is dark under the status and navigation bars, once it has said so. */
+  private var darkUnderStatusBar: Boolean? = null
+  private var darkUnderNavigationBar: Boolean? = null
 
   private val pipControlReceiver = object : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -248,6 +256,18 @@ class MainActivity : TauriActivity() {
         pendingOpenFiles?.let { openFiles ->
           pendingOpenFiles = null
           runCatching { replyProxy.postMessage(openFiles.toString()) }
+        }
+      }
+      "shown" -> runOnUiThread { uncoverPage() }
+      "look" -> {
+        val theme = msg.optString("theme", AppTheme.SYSTEM)
+        val top = msg.optBoolean("top")
+        val bottom = msg.optBoolean("bottom")
+        runOnUiThread {
+          AppTheme.set(this, theme)
+          darkUnderStatusBar = top
+          darkUnderNavigationBar = bottom
+          applySystemBarStyle(resources.configuration)
         }
       }
       "leave_app" -> {
@@ -510,8 +530,13 @@ class MainActivity : TauriActivity() {
     }
     requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    AppTheme.restore(this)
     applySystemBarStyle(resources.configuration)
     super.onCreate(savedInstanceState)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      // The window already shows the same picture, so the splash screen leaves without a fade.
+      splashScreen.setOnExitAnimationListener { it.remove() }
+    }
     // If the process stayed alive for TransferForegroundService or MusicPlaybackService after
     // MainActivity was swiped away from Recents, notify Rust so it rebuilds the main WebView.
     TransferBridge.sendEvent(JSONObject().put("event", "activity_created"))
@@ -538,10 +563,37 @@ class MainActivity : TauriActivity() {
     ViewCompat.requestApplyInsets(window.decorView)
   }
 
+  /**
+   * Covers a new WebView with what the splash screen showed, so that it gives way to the interface
+   * and not to an empty page. A page that never answers is shown as it is.
+   */
+  private fun coverPage(webView: WebView) {
+    pageDrawn = false
+    webView.foreground = ContextCompat.getDrawable(this, R.drawable.launch_background)?.mutate()
+    mainHandler.postDelayed({ if (attachedWebView === webView) uncoverPage() }, COVER_LIMIT_MS)
+  }
+
+  private fun uncoverPage() {
+    val webView = attachedWebView ?: return
+    if (pageDrawn) return
+    pageDrawn = true
+    webView.postVisualStateCallback(0L, object : WebView.VisualStateCallback() {
+      override fun onComplete(requestId: Long) {
+        val cover = webView.foreground ?: return
+        ObjectAnimator.ofInt(cover, "alpha", 255, 0).apply {
+          duration = COVER_FADE_MS
+          doOnEnd { webView.foreground = null }
+        }.start()
+        applySystemBarStyle(resources.configuration)
+      }
+    })
+  }
+
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     attachedWebView = webView
     bridgeReplyProxy = null
+    coverPage(webView)
     rebindPluginsIfActivityRecreated(webView)
     resetPlayerWindowState()
 
@@ -735,7 +787,14 @@ class MainActivity : TauriActivity() {
     if (AudioBridge.currentActivity() === this) {
       AudioBridge.setActiveActivity(null)
     }
+    val webView = attachedWebView
+    attachedWebView = null
+    bridgeReplyProxy = null
     super.onDestroy()
+    // The process outlives the activity while music plays. Without this its page would live on too,
+    // asking every machine for news beside the page of the next activity.
+    (webView?.parent as? ViewGroup)?.removeView(webView)
+    webView?.destroy()
   }
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -749,6 +808,8 @@ class MainActivity : TauriActivity() {
 
   override fun onConfigurationChanged(newConfig: Configuration) {
     super.onConfigurationChanged(newConfig)
+    // The web view reads Android's text size only when it is made.
+    attachedWebView?.settings?.textZoom = (newConfig.fontScale * 100).roundToInt()
     if (isInPictureInPictureMode || pipState.inPip) {
       window.decorView.setBackgroundColor(Color.BLACK)
       attachedWebView?.setBackgroundColor(Color.BLACK)
@@ -770,22 +831,27 @@ class MainActivity : TauriActivity() {
       reapplyImmersiveBarsIfActive()
       return
     }
-    val isDark = (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-    val barStyle = if (isDark) {
+    val isDark = AppTheme.isDark(this, config)
+    val darkTop = darkUnderStatusBar ?: isDark
+    val darkBottom = darkUnderNavigationBar ?: isDark
+    enableEdgeToEdge(statusBarStyle = barStyle(darkTop), navigationBarStyle = barStyle(darkBottom))
+
+    val controller = WindowInsetsControllerCompat(window, window.decorView)
+    controller.isAppearanceLightStatusBars = !darkTop
+    controller.isAppearanceLightNavigationBars = !darkBottom
+
+    val bg = AppTheme.background(this, isDark)
+    // Until the page has drawn, the window shows the theme's launch background.
+    if (pageDrawn) window.decorView.setBackgroundColor(bg)
+    attachedWebView?.setBackgroundColor(bg)
+  }
+
+  private fun barStyle(dark: Boolean): SystemBarStyle =
+    if (dark) {
       SystemBarStyle.dark(Color.TRANSPARENT)
     } else {
       SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
     }
-    enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
-
-    val controller = WindowInsetsControllerCompat(window, window.decorView)
-    controller.isAppearanceLightStatusBars = !isDark
-    controller.isAppearanceLightNavigationBars = !isDark
-
-    val bg = if (isDark) 0xFF0D0E10.toInt() else 0xFFF3F2EE.toInt()
-    window.decorView.setBackgroundColor(bg)
-    attachedWebView?.setBackgroundColor(bg)
-  }
 
   private fun pushInsetsToWebView() {
     val proxy = bridgeReplyProxy ?: return
@@ -818,6 +884,8 @@ class MainActivity : TauriActivity() {
     private const val PIP_REQ_TOGGLE_PLAY = 1002
     private const val PIP_REQ_SEEK_FWD = 1003
     private const val PIP_DISMISS_CLEANUP_MS = 500L
+    private const val COVER_LIMIT_MS = 3000L
+    private const val COVER_FADE_MS = 120L
     @Volatile
     private var pluginsInitializedOnce = false
     @Volatile
@@ -850,6 +918,7 @@ class MainActivity : TauriActivity() {
           r.style.setProperty('--safe-area-inset-bottom', Number(values[2]).toFixed(2) + 'px');
           r.style.setProperty('--safe-area-inset-left', Number(values[3]).toFixed(2) + 'px');
           r.style.setProperty('--ime-inset-bottom', Number(values[4] || 0).toFixed(2) + 'px');
+          r.toggleAttribute('data-keyboard', Number(values[4] || 0) > 0);
           window.dispatchEvent(new Event('legion-insets'));
         }
 
@@ -902,7 +971,70 @@ class MainActivity : TauriActivity() {
           }
         };
 
+        function post(message){
+          try {
+            bridge.postMessage(JSON.stringify(message));
+          } catch (_) {
+            // Ignore if bridge is unavailable.
+          }
+        }
+
+        // The splash screen stays until the first screen with content, or for a moment longer than
+        // a quick answer takes when the machine is slow.
+        var shown = false;
+        function pageShown(){
+          if (shown) return;
+          shown = true;
+          post({ type: 'shown' });
+        }
+        function showSoon(){
+          var fonts = document.fonts ? document.fonts.ready : Promise.resolve();
+          Promise.race([fonts, new Promise(function(done){ setTimeout(done, 300); })])
+            .then(function(){ setTimeout(pageShown, 30); });
+        }
+
+        // The bars lie over the page, so their icons follow what the page draws under them: its
+        // theme, or a picture on black in either theme.
+        var lastLook = '';
+        var systemDark = window.matchMedia('(prefers-color-scheme: dark)');
+        function isDarkAt(y){
+          var stack = document.elementsFromPoint(window.innerWidth / 2, y);
+          for (var i = 0; i < stack.length; i++) {
+            var colour = getComputedStyle(stack[i]).backgroundColor;
+            var v = (colour.match(/-?[\d.]+(?:e-?\d+)?/g) || []).map(Number);
+            if (v.length < 3 || (v.length > 3 && v[3] < 0.5)) continue;
+            var scale = colour.indexOf('rgb') === 0 ? 255 : 1;
+            return (0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2]) / scale < 0.5;
+          }
+          return systemDark.matches;
+        }
+        function sendLook(){
+          if (!document.body) return;
+          var theme = document.documentElement.getAttribute('data-theme');
+          var look = {
+            type: 'look',
+            theme: theme === 'dark' || theme === 'light' ? theme : 'system',
+            top: isDarkAt(2),
+            bottom: isDarkAt(window.innerHeight - 2)
+          };
+          var key = JSON.stringify(look) + systemDark.matches;
+          if (key === lastLook) return;
+          lastLook = key;
+          post(look);
+        }
+        var lookTimers = [];
+        function lookAgain(){
+          lookTimers.forEach(clearTimeout);
+          // Once as the next screen appears and once when its transition is over.
+          lookTimers = [setTimeout(sendLook, 40), setTimeout(sendLook, 320)];
+        }
+        systemDark.addEventListener('change', lookAgain);
+        window.addEventListener('resize', lookAgain);
+        document.addEventListener('click', lookAgain, true);
+        document.addEventListener('keyup', lookAgain, true);
+
         window.__LEGION_ANDROID__ = {
+          ready: showSoon,
           hasLocalNetwork: function(){
             return hasLocalNetwork;
           },
@@ -1021,9 +1153,15 @@ class MainActivity : TauriActivity() {
 
         document.addEventListener('DOMContentLoaded', function(){
           if (cachedInsets) applyInsets(cachedInsets);
+          new MutationObserver(lookAgain).observe(document.documentElement, {
+            attributes: true, attributeFilter: ['data-theme']
+          });
+          lookAgain();
+          setTimeout(showSoon, 900);
         }, { once: true });
 
         function notifyHistoryChanged(){
+          lookAgain();
           try {
             bridge.postMessage(JSON.stringify({ type: 'history_changed' }));
           } catch (_) {

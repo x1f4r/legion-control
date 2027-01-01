@@ -360,8 +360,7 @@ fn android_files_transfer_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 }
 
 /// Registers the in-app `AudioPlugin` Kotlin plugin on Android to connect `AudioBridge` to Rust's
-/// private `LocalSocket` and handle the lazy notification-permission rationale dialog on first
-/// music playback.
+/// private `LocalSocket`.
 #[cfg(target_os = "android")]
 fn android_audio_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri::plugin::Builder::new("audio-player")
@@ -816,7 +815,6 @@ pub fn run() {
                 commands::audio_set_modes,
                 commands::audio_dismiss,
                 commands::audio_state,
-                commands::audio_request_notification_permission,
                 commands::transfer_download,
                 commands::transfer_pick_uploads,
                 commands::transfer_upload,

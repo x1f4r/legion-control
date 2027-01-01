@@ -1220,6 +1220,7 @@ export function createAppLink() {
   function signalReady() {
     if (readySent) return;
     readySent = true;
+    if (typeof window !== 'undefined') window.__LEGION_ANDROID__?.ready?.();
     let fired = false;
     const fire = () => {
       if (fired) return;
@@ -2431,16 +2432,6 @@ export function createAppLink() {
   // On Android, background music runs in a native Media3 MediaSessionService over a private
   // LocalSocket bridge so songs keep advancing with the screen off and lock-screen controls work.
   if (androidPlatform && Boolean(tauriCore())) {
-    let audioPermissionAsked = false;
-    const ensureAudioNotificationPermissionOnce = async () => {
-      if (audioPermissionAsked) return;
-      audioPermissionAsked = true;
-      try {
-        await invoke('audio_request_notification_permission');
-      } catch {
-        // Refusing notification permission must never block playback.
-      }
-    };
     const audioStateListeners = new Set();
     let audioStateUnlisten = null;
     let audioStateReady = null;
@@ -2499,9 +2490,6 @@ export function createAppLink() {
 
     link.nativeAudio = {
       async loadQueue(payload = {}) {
-        if (payload?.autoPlay) {
-          await ensureAudioNotificationPermissionOnce();
-        }
         try {
           return await invoke('audio_load_queue', {
             payload: {
@@ -2514,9 +2502,6 @@ export function createAppLink() {
         }
       },
       async command(action, payload = {}) {
-        if (action === 'play' || action === 'toggle') {
-          await ensureAudioNotificationPermissionOnce();
-        }
         try {
           return await invoke('audio_command', { action: String(action || ''), payload });
         } catch (err) {

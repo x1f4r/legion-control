@@ -109,11 +109,14 @@ and any alternative here. An implementation gap stays open until it has an equiv
 | Opens while the machine is away | Yes | Yes | Yes | Yes | Yes | Yes, once connected |
 | Open a file in another app | App chooser | Share sheet | Default app | Default app | Default app | Download it |
 | Text size from the system | Yes | Yes | App setting | App setting | App setting | Browser zoom |
+| Launch and system bars in the chosen theme | All | Bars, keyboard and sheets | Window | Window | Window | Installed page |
+| Touch feedback | Vibration | Taptic Engine | None | None | None | None |
 | Automatic app updates | APK when permitted | Apple distribution | App bundle | Per-user installer | AppImage only | Reload from node |
 
 - **Local control and pairing.** Mobile apps run in a sandbox without the node's system access.
   A browser connects over HTTPS with a token and has no local process or SSH pipe. Desktop apps
-  read the code through a camera too, or from an image where there is none.
+  read the code through a camera too, or from an image where there is none. Phones
+  read an invite only through the camera.
 - **Window and system.** The desktop window takes the theme chosen in Appearance, frame included, and
   opens where it was closed. Wayland keeps a window's place to itself, so there only the size comes
   back. Files from the system go to the same screen as Android's share sheet; folders are left out,
@@ -135,6 +138,12 @@ and any alternative here. An implementation gap stays open until it has an equiv
   Still open: iOS 26 can finish a long transfer in the background with progress on the lock screen.
 - **Screen wake.** A browser needs a visible, secure page and may deny the request to save power.
   Linux needs a session service that supports idle inhibition. Playback still works without it.
+- **Theme outside the page.** Android draws its splash screen, its bars and the text in them from
+  the theme chosen in Appearance, or from the picture that lies under the bars. iOS and iPadOS do
+  the same once the app runs, but their launch screen is a fixed file that knows only the system's
+  theme.
+- **Touch feedback** needs a device that is held. Desktops have none, and a browser offers no short
+  tick on every system.
 - **[Updates](updates.md).** Supported desktop installs can apply verified updates at startup or
   when the last window closes. Linux packages stay under package manager control. Android may
   require installer confirmation. Apple controls iOS and iPadOS installation, and the browser

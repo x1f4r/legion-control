@@ -313,7 +313,8 @@ async function connectWebView() {
 
   try {
     await waitForCdpEndpoint(port);
-    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+    // A WebView has no browser contexts, which Playwright's defaults try to set up.
+    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true });
     let page = null;
     const deadline = Date.now() + 20000;
     while (Date.now() < deadline) {
@@ -415,7 +416,7 @@ async function pairViaUi(page, invite, deviceName) {
   await inviteTextarea.fill(invite);
   await inviteTextarea.blur();
   await sleep(300);
-  const pairBtn = page.getByRole('button', { name: 'Pair device' });
+  const pairBtn = page.getByRole('button', { name: /^Pair (with tower|device)$/ });
   await pairBtn.scrollIntoViewIfNeeded();
   await pairBtn.click();
 }
@@ -1021,7 +1022,7 @@ async function runTabletSuite() {
   await page.waitForFunction(
     () => {
       const text = document.body.innerText || '';
-      return /health/i.test(text) && text.includes('Processor') && text.includes('tower') && text.includes('pi');
+      return text.includes('Overview') && text.includes('Processor') && text.includes('tower') && text.includes('pi');
     },
     null,
     { timeout: 20000 },

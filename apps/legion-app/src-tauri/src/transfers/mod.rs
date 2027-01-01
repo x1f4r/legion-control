@@ -549,8 +549,7 @@ impl UploadByteSource for FileUploadSource {
 
 /// Platform hook implemented for Android, Desktop, iOS, and unit tests.
 pub trait TransferPlatform: Send + Sync + 'static {
-    /// Runs before the first user-initiated transfer (on Android, requests `POST_NOTIFICATIONS`
-    /// with a one-sentence rationale).
+    /// Runs before the first user-initiated transfer (on Android, requests `POST_NOTIFICATIONS`).
     fn before_user_transfer(&self) -> BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async { Ok(()) })
     }
@@ -4734,7 +4733,7 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
             _ => "Paused",
         };
         (
-            format!("{reason} · {}", t.name),
+            format!("{reason}: {}", t.name),
             format_progress_line(t.bytes_done, t.bytes_total),
             Some(t.id.clone()),
         )
