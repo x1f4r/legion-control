@@ -459,7 +459,7 @@ fn build_main_webview_window(app: &tauri::AppHandle) -> tauri::Result<tauri::Web
         let _ = window.with_webview(|webview| {
             linux_desktop::recover_from_crashes(&webview.inner());
         });
-        linux_desktop::match_window_buttons();
+        linux_desktop::match_title_bar();
     }
 
     #[cfg(target_os = "windows")]
@@ -518,7 +518,10 @@ pub fn run() {
     }
 
     #[cfg(target_os = "linux")]
-    linux_desktop::set_name();
+    {
+        linux_desktop::free_theme();
+        linux_desktop::set_name();
+    }
 
     let builder = tauri::Builder::default();
 

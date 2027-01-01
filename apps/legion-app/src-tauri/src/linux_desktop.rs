@@ -1,5 +1,5 @@
 //! What a Linux desktop needs from the app that the other systems get from their web view or from
-//! the package: its name, a page that comes back after a crash, and the window buttons.
+//! the package: its name, a page that comes back after a crash, and the title bar of the AppImage.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -19,6 +19,15 @@ const ALL_BUTTONS: &str = "menu:minimize,maximize,close";
 /// name of the program file. Has to run before the first web view.
 pub fn set_name() {
     gtk::glib::set_application_name("Legion");
+}
+
+/// Lets an AppImage follow the desktop from light to dark and back. Its start script fixes the
+/// colours of the moment in `GTK_THEME`, and WebKit then keeps a page that started dark dark. Has to
+/// run before GTK starts and before there is a second thread. `APPIMAGE_GTK_THEME` still decides.
+pub fn free_theme() {
+    if std::env::var_os("APPDIR").is_some() && std::env::var_os("APPIMAGE_GTK_THEME").is_none() {
+        gtk::glib::unsetenv("GTK_THEME");
+    }
 }
 
 /// What to do after a crash.
@@ -80,15 +89,19 @@ fn without_fragment(uri: &str) -> &str {
     uri.split_once('#').map_or(uri, |(page, _)| page)
 }
 
-/// In an AppImage, gives the title bar the buttons that the desktop uses. The image brings the
-/// plain settings of GNOME, which only have a close button, and cannot see the settings of the
-/// distribution. The answer comes from the desktop portal, in its own time.
-pub fn match_window_buttons() {
+/// In an AppImage, gives the title bar GTK's own style and the buttons that the desktop uses. The
+/// image brings the plain settings of GNOME, which only have a close button, and cannot see those
+/// of the distribution. The answer comes from the desktop portal, in its own time.
+pub fn match_title_bar() {
     if std::env::var_os("APPDIR").is_none() {
         return;
     }
+    // The only theme in the image. One of the desktop's may not fit its GTK.
+    if let Some(settings) = gtk::Settings::default() {
+        settings.set_gtk_theme_name(Some("Adwaita"));
+    }
     let _ = std::thread::Builder::new()
-        .name("legion-window-buttons".to_owned())
+        .name("legion-title-bar".to_owned())
         .spawn(|| {
             let layout = desktop_button_layout().unwrap_or_else(|| ALL_BUTTONS.to_owned());
             gtk::glib::idle_add_once(move || {
