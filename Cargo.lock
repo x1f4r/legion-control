@@ -1173,6 +1173,7 @@ dependencies = [
  "blake3",
  "dunce",
  "gethostname",
+ "getrandom 0.4.4",
  "jiff",
  "legion-os",
  "legion-proto",
@@ -1186,7 +1187,9 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "toml_edit",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]
