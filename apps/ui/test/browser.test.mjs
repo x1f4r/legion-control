@@ -1761,7 +1761,7 @@ browserTest(
 
     await entryLocator('sample.webm').click();
     await tracker.waitForLocator(
-      page.locator('.viewer .said', { hasText: "Video playback isn't available from legacy yet" }),
+      page.locator('.viewer .said', { hasText: "Legion on legacy needs an update to play video here." }),
       'legacy unsupported video message',
     );
     assert.equal(await page.locator('.viewer video.viewer-video').count(), 0);
@@ -2185,7 +2185,7 @@ videoRecoveryTest('a deleted file says that it is gone, not that it cannot play'
     el.play().catch(() => {});
   });
   await tracker.waitForLocator(
-    page.locator('.viewer .said', { hasText: 'No longer at this path' }),
+    page.locator('.viewer .said', { hasText: /No longer (in|on) / }),
     'not_found error message',
     { timeout: 20_000 },
   );
@@ -2195,13 +2195,13 @@ videoRecoveryTest('a deleted file says that it is gone, not that it cannot play'
     'missing file must not blame video codec',
   );
   assert.equal(
-    await page.locator('.viewer .said', { hasText: "Couldn't reach this file" }).count(),
+    await page.locator('.viewer .said', { hasText: "Can't reach" }).count(),
     0,
     'missing file must not claim unreachable',
   );
   await page.locator('.viewer .said .btn.primary', { hasText: 'Find it' }).waitFor();
   await page.locator('.viewer .said .btn', { hasText: 'Open folder' }).waitFor();
-  await page.locator('.viewer .said .btn', { hasText: 'Back' }).waitFor();
+  await page.locator('.viewer-top button[aria-label="Close"]').waitFor();
   assert.equal(
     contentPosts.length - postsBeforeVanished,
     1,

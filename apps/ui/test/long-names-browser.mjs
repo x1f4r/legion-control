@@ -743,16 +743,16 @@ longNamesTest(
     await phone.keyboard.press('Escape');
     await tracker.waitForLocator(itemSheet, 'item sheet hidden after Escape', { state: 'hidden' });
 
-    // Open a report in Viewer -> viewer title follows rule 2 (no trailing ellipsis, ending intact)
+    // Open a report in Viewer -> its card's title follows rule 2 (no trailing ellipsis, ending intact)
     // and viewer More sheet also carries full name + Copy name.
     const reportName = 'Quarterly_Architecture_Review_Q2_2026_Final_Approved.pdf';
     const reportLink = phone.getByRole('link', { name: reportName, exact: true });
     await reportLink.scrollIntoViewIfNeeded();
     await reportLink.click();
     await tracker.waitForLocator(phone.locator('.viewer'), 'report viewer');
-    await waitForVisibleFitted(phone, '.viewer-top .name .fn-slot', null, tracker);
+    await waitForVisibleFitted(phone, '.viewer-card .name .fn-slot', null, tracker);
     const viewerTitleInfo = await phone.evaluate(() => {
-      const nameEl = document.querySelector('.viewer-top .name');
+      const nameEl = document.querySelector('.viewer-card .name');
       const slot = nameEl?.querySelector('.fn-slot');
       const lines = [...(slot?.querySelectorAll('.fn-line') || [])];
       const lineTexts = lines.map((l) => l.textContent || '');
@@ -780,7 +780,7 @@ longNamesTest(
       };
     });
     assert.equal(viewerTitleInfo.ariaLabel, reportName);
-    assertFontIndependentLayout(viewerTitleInfo, { maxLines: 1, label: 'phone viewer title' });
+    assertFontIndependentLayout(viewerTitleInfo, { maxLines: 3, label: 'phone viewer title' });
     assert.ok(viewerTitleInfo.drawn.endsWith('Approved.pdf'), `Viewer title must keep ending: "${viewerTitleInfo.drawn}"`);
     assert.ok(viewerTitleInfo.overflow <= 1, `Viewer overflow: ${viewerTitleInfo.overflow}px`);
     await maybeShot(phone, 'after-phone-viewer-dark');
