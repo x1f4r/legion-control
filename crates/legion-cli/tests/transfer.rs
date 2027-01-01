@@ -62,6 +62,10 @@ fn main() -> ExitCode {
             "a_tree_is_whole_whatever_becomes_of_its_changed_blocks",
             a_tree_is_whole_whatever_becomes_of_its_changed_blocks,
         ),
+        (
+            "a_deleted_file_takes_its_partial_file_along",
+            a_deleted_file_takes_its_partial_file_along,
+        ),
         #[cfg(feature = "move-between-places")]
         (
             "a_moved_tree_sends_changed_blocks_and_removes_what_arrived",
@@ -2202,6 +2206,34 @@ fn a_tree_is_whole_whatever_becomes_of_its_changed_blocks() {
     let report = ok(&transfer(&laptop, args, &[]));
     assert_eq!(report["bytes_sent"], BLOCK, "{report}");
     assert!(fs::read(pi.home().join("d/f")).unwrap() == new);
+}
+
+/// A listing does not name the partial file, so nobody else would remove it.
+fn a_deleted_file_takes_its_partial_file_along() {
+    let (laptop, pi) = big_file_nodes("node", vec![]);
+    let sub = pi.home().join("d/sub");
+    fs::create_dir(&sub).unwrap();
+    let content = data(1000, 7);
+    let hash = legion_xfer::hash::hash_bytes(&content);
+    let args = json!({"from": "~/d", "to": "pi:~/d", "delete": true});
+    fs::write(sub.join("f"), b"old").unwrap();
+    leave_part(&pi, "d/sub/f", &content[..500], 1000, hash);
+
+    // One that another transfer is writing stays, and its directory with it.
+    let target = pi.home().canonicalize().unwrap().join("d/sub/f");
+    let lock = legion_xfer::part_lock_state_path(&pi.state(), &target);
+    let held = legion_xfer::try_lock_state_file(&lock).unwrap().unwrap();
+    let report = ok(&transfer(&laptop, args.clone(), &[]));
+    assert_eq!(report["deleted"], 1, "{report}");
+    assert_eq!(report["skipped"][0]["path"], "sub", "{report}");
+    assert_eq!(names_in(&sub), ["f.legion-part"]);
+    drop(held);
+
+    fs::write(sub.join("f"), b"old").unwrap();
+    let report = ok(&transfer(&laptop, args, &[]));
+    assert_eq!(report["deleted"], 2, "{report}");
+    assert_eq!(report["skipped"], json!([]), "{report}");
+    assert!(!sub.exists());
 }
 
 #[cfg(feature = "move-between-places")]

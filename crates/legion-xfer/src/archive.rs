@@ -611,7 +611,7 @@ where
                         (placing.check_target)(cand, EntryKind::Symlink)
                     })? {
                         SymlinkPlace::Placed(chosen) => {
-                            remove_stale_part_file(state_dir, &chosen);
+                            crate::file::remove_stale_part(state_dir, &chosen);
                             placing.dirs_to_sync.insert(parent);
                             if chosen != dest
                                 && let Some(chosen_name) =
@@ -846,19 +846,6 @@ fn parse_pax_mtime(raw: &str) -> Option<SystemTime> {
         UNIX_EPOCH.checked_sub(delta)
     } else {
         UNIX_EPOCH.checked_add(delta)
-    }
-}
-
-/// Removes a stale `<name>.legion-part` file beside `dest` and its state-directory metadata when
-/// `unpack` replaces `dest`.
-fn remove_stale_part_file(state_dir: &Path, dest: &Path) {
-    if let Ok(partial) = crate::file::part_path(dest)
-        && let Ok(meta) = fs::symlink_metadata(&partial)
-        && meta.file_type().is_file()
-    {
-        let _ = fs::remove_file(&partial);
-        let meta_path = crate::file::part_meta_state_path(state_dir, dest);
-        let _ = fs::remove_file(&meta_path);
     }
 }
 
@@ -1149,7 +1136,7 @@ where
         )? {
             PlaceOutcome::Placed(chosen) => {
                 guard.disarm();
-                remove_stale_part_file(self.state_dir, &chosen);
+                crate::file::remove_stale_part(self.state_dir, &chosen);
                 self.dirs_to_sync.insert(parent);
 
                 let placed_rel = if chosen != dest

@@ -3829,7 +3829,17 @@ fn remove_one(
             .or_else(|error| fs::remove_dir(&path).map_err(|_| error))
             .map_err(|error| error.to_string())
     } else {
-        fs::remove_file(&path).map_err(|error| error.to_string())
+        fs::remove_file(&path)
+            .map(|()| {
+                // No listing names what an interrupted transfer to it left, so nobody else would
+                // remove that, nor could the directory go.
+                if legion_xfer::part_path(&path)
+                    .is_ok_and(|part| grant.check_path(&part, Access::Write).is_ok())
+                {
+                    legion_xfer::remove_stale_part(state_dir, &path);
+                }
+            })
+            .map_err(|error| error.to_string())
     };
     match removed {
         Ok(()) => RemoveOutcome::Removed,

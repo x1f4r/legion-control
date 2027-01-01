@@ -1604,6 +1604,18 @@ pub fn part_path(target: &Path) -> Result<PathBuf> {
     })
 }
 
+/// Removes the partial file of a `target` that was replaced or removed, with its record in
+/// `state_dir`. One that a transfer is writing stays.
+pub fn remove_stale_part(state_dir: &Path, target: &Path) {
+    if let Ok(partial) = part_path(target)
+        && fs::symlink_metadata(&partial).is_ok_and(|meta| meta.file_type().is_file())
+        && let Ok(Some(_lock)) = try_lock_state_file(&part_lock_state_path(state_dir, target))
+    {
+        let _ = fs::remove_file(&partial);
+        let _ = fs::remove_file(part_meta_state_path(state_dir, target));
+    }
+}
+
 /// Returns the resumable byte offset for `target` using the default transfer state directory.
 pub fn resume_offset(target: &Path) -> Result<u64> {
     resume_offset_with_state(&default_xfer_state_dir(), target)

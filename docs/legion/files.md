@@ -230,7 +230,9 @@ The existing move implementation and its tests remain behind the off-by-default 
   Only temporaries and empty claims backed by an explicit ownership record under the node's state
   directory whose recorded `(dev, ino, ctime, btime)` identity matches (together with single link
   and 0-byte size for claims) are ever cleaned up automatically; files without a matching ownership
-  record (including leftovers from older versions) are never deleted by name. Partial metadata,
+  record (including leftovers from older versions) are never deleted by name. A `<name>.legion-part`
+  goes when the file it is for is replaced or deleted by a transfer, unless one is writing it. Partial
+  metadata,
   claim, temp-ownership, and rename recovery sidecars live under the node's state directory.
 - `background`: start the transfer as a job on the node that runs it and return
   `{job: {id, machine}}` at once. The job belongs to the caller's principal (and pairing id when
