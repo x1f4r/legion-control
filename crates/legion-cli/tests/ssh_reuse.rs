@@ -69,8 +69,10 @@ impl Pair {
         std::fs::write(
             &ssh,
             format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' -F '{}' \"$@\"\n",
+                "#!/bin/sh\necho \"$*\" >> '{}'\n[ ! -f '{}' ] || . '{1}'\n\
+                 exec '{}' -F '{}' \"$@\"\n",
                 calls.display(),
+                bin.join("first").display(),
                 sshd.ssh_bin().display(),
                 ssh_config.display()
             ),
@@ -466,6 +468,26 @@ fn a_machine_without_legion_does_not_collect_connections() {
     pair.ask();
     pair.copy("hello again");
     assert_eq!(pair.connections(), before, "{}", pair.sshd.logs());
+}
+
+#[test]
+fn what_the_old_connection_said_counts_if_the_new_one_is_silent() {
+    let Some(pair) = Pair::new() else { return };
+    pair.ask();
+    let holders = pair.holders();
+    // The machine runs another system than it did, so what was right for it fails there, and no
+    // new connection to find that out is to be had in time.
+    std::fs::write(
+        pair.tower.home().join("bin/first"),
+        "case \"$*\" in\n\
+         *' -G '*) ;;\n\
+         *ControlMaster*'sh -c'*) sleep 3; exit 127 ;;\n\
+         *'sh -c'*) exec sleep 60 ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    pair.ask();
+    assert_eq!(pair.holders(), holders);
 }
 
 #[test]

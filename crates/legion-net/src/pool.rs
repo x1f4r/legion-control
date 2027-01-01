@@ -2423,39 +2423,28 @@ impl Fleet {
             let first = unless_cancelled(cancel, machine, Box::pin(first))
                 .await
                 .map_err(OpenError::Cancelled)?;
-            // `ssh` got there, but what it ran ended, as where `legion` is not installed.
-            let ended_there = |failed: &Result<Session, OpenError>| {
-                matches!(
-                    failed,
-                    Err(OpenError::Unreachable {
-                        retry_other_os: true,
-                        ..
-                    })
-                )
-            };
-            // Such a connection is good unless a new one gets further, since a login can know more
-            // than the one before. If it were given up, each call would leave one more behind.
-            let (opened, is_dead) = match first {
+            let (opened, failed) = match first {
                 First::Reused(opened) => return opened,
-                First::Fresh(opened, failed) => {
-                    let is_good = opened.is_err() && failed.as_ref().is_some_and(ended_there);
-                    (Some(opened), !is_good)
-                }
+                First::Fresh(opened, failed) => (Some(opened), failed.filter(ended_there)),
                 First::Dead(failed) if ended_there(&failed) => {
-                    let opened = Box::pin(open(None)).await;
-                    let works = opened.is_ok();
-                    (Some(opened), works)
+                    (Some(Box::pin(open(None)).await), Some(failed))
                 }
-                First::Dead(_) => (None, true),
+                First::Dead(_) => (None, None),
             };
-            // Nothing but a greeting was sent over it, so a new one may be asked.
-            if is_dead {
-                shared = found.retire();
-            } else {
+            // A connection over which something ended on the machine is good unless a new one gets
+            // further, since a login can know more than the one before. If it were given up, each
+            // call would leave one more behind.
+            if failed.is_some() && matches!(opened, Some(Err(_))) {
                 found.keep();
+            } else {
+                // Nothing but a greeting was sent over it, so a new one may be asked.
+                shared = found.retire();
             }
             if let Some(opened) = opened {
-                return opened;
+                return match failed {
+                    Some(failed) if never_got_there(&opened) => failed,
+                    _ => opened,
+                };
             }
         }
         Box::pin(open(shared.as_ref())).await
@@ -3921,6 +3910,30 @@ impl Fleet {
         self.query_remote_effect(direct_machine, direct_entry, tool, cancel)
             .await
     }
+}
+
+/// Whether `ssh` got to the machine, but what it ran there ended, as where `legion` is not
+/// installed or the machine runs another system than was thought.
+fn ended_there<T>(opened: &Result<T, OpenError>) -> bool {
+    matches!(
+        opened,
+        Err(OpenError::Unreachable {
+            retry_other_os: true,
+            ..
+        })
+    )
+}
+
+/// Whether nothing was heard of the machine, so that whatever another connection has to say about
+/// it, and whether to try another system there, is worth more.
+fn never_got_there<T>(opened: &Result<T, OpenError>) -> bool {
+    matches!(
+        opened,
+        Err(OpenError::Unreachable {
+            retry_other_os: false,
+            ..
+        })
+    )
 }
 
 /// Waits for `work` on a connection to `machine`, or gives it up when the caller does.

@@ -338,9 +338,11 @@ pub(crate) async fn plan(
     let question = ["-vv", "-G"].map(str::to_owned).into_iter();
     let args = question.chain(args.iter().cloned());
     let limit = head_start(timeout).min(LOCAL_LIMIT);
-    let output = run(RunOptions::new(CommandSpec::argv("ssh", args)).timeout(limit))
-        .await
-        .ok()?;
+    // It holds nothing that it would have to put away first.
+    let question = RunOptions::new(CommandSpec::argv("ssh", args))
+        .timeout(limit)
+        .kill_grace(Duration::ZERO);
+    let output = run(question).await.ok()?;
     let resolved = &output.stdout.text;
     // Two names that are not text read the same here.
     if resolved.contains(char::REPLACEMENT_CHARACTER) {
