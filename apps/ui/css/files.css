@@ -878,8 +878,8 @@ a[data-entry-path] {
 
 /* The path takes the room its words need, and the search gives way first. */
 .files-wide-tools .where + .input {
-  flex: 0 4 260px;
-  min-width: 104px;
+  flex: 0 1000 260px;
+  min-width: min(160px, 30%);
   margin-inline: auto 4px;
 }
 

@@ -116,8 +116,9 @@ async function findNearestExistingParent({ link, capsStore, machine, targetPath,
     try {
       const st = await statCall(cur);
       if (st) return cur;
-    } catch {
-      // Walk up on missing/unreadable ancestor.
+    } catch (err) {
+      // A missing or closed folder leads further up. A machine that does not answer leads nowhere.
+      if (err?.code === 'unreachable' || err?.code === 'timeout') break;
     }
     const up = parentFilePath(cur);
     if (!up || up === cur) break;
@@ -1179,7 +1180,9 @@ function useMachineCaps(capsStore, machine, { fallbackTools = [], fallbackAllowe
 
   useEffect(() => {
     if (!capsStore || !machine || !enabled) return;
-    if (!capsStore.isKnown(machine)) {
+    // Each answer redraws and runs this again, so a refusal is not asked about a second time here.
+    const { status, error } = capsStore.get(machine);
+    if (status !== 'known' && !(status === 'unknown' && error)) {
       capsStore.ensure(machine).catch(() => {});
     }
   }, [capsStore, machine, enabled, rev]);
@@ -1652,6 +1655,17 @@ function FilesBlank({ icon = null, title = null, children = null, actions = null
   `;
 }
 
+/** Says that a list could not be read. What was read before stays below it. A machine that is off is no fault. */
+function UnreadNotice({ what, error, onRetry }) {
+  return html`<${Notice}
+    error=${error}
+    title=${`Could not read your ${what}.`}
+    hint=${plainErrorMessage(error, '')}
+    kind=${error.code === 'unreachable' ? 'neutral' : 'bad'}
+    onRetry=${onRetry}
+  />`;
+}
+
 /** What a thing is, at a glance: a solid folder, a picture of the file, or a tile with its kind. */
 function EntryThumb({ entry, thumbUrl, registerThumb = null, starred = false }) {
   const thumbRef = useRef(null);
@@ -1714,7 +1728,7 @@ function FolderTools({ machine, path, crumbs, name, mode, onNavigate, onSearch, 
       <input
         class="input plain"
         type="search"
-        placeholder=${`Search in ${name}`}
+        placeholder="Search"
         aria-label=${`Search in ${name}`}
         onKeyDown=${(e) => {
           if (e.key !== 'Enter') return;
@@ -1873,6 +1887,8 @@ export function FilesHome({
   onOpenFile,
   onOpenItemSheet = null,
   onOpenMissingFav = null,
+  readErrors = {},
+  onRetryRead = null,
 }) {
   const reachableMap = useMemo(() => new Map((machines || []).map((m) => [m.name, Boolean(m.reachable)])), [machines]);
   const pinned = useMemo(() => (favourites || []).filter((f) => f.pinned), [favourites]);
@@ -1890,8 +1906,8 @@ export function FilesHome({
       [onOpenItemSheet],
     ),
   );
-  const hasPinned = Boolean(caps?.hasFav && pinned.length > 0);
-  const hasSync = Boolean(caps?.hasSync && syncFolders.length > 0);
+  const hasPinned = pinned.length > 0;
+  const hasSync = syncFolders.length > 0;
 
   const allowPinnedAudio = Boolean(capsStore || caps?.hasAudioThumb);
   const pinnedByMachine = useMemo(() => {
@@ -1918,8 +1934,17 @@ export function FilesHome({
     thumbCache,
   });
 
+  const unread = [readErrors.favourites && 'favourites', readErrors.sync && 'synced folders'].filter(Boolean);
+
   return html`
     <div class="files-home">
+      ${unread.length > 0
+        ? html`<${UnreadNotice}
+            what=${unread.join(' and ')}
+            error=${readErrors.favourites || readErrors.sync}
+            onRetry=${onRetryRead}
+          />`
+        : null}
       ${hasPinned
         ? html`
             <p class="label">Pinned</p>
@@ -2069,7 +2094,7 @@ export function FilesHome({
 
       <div class="list files-shortcuts">
         ${[
-          caps?.hasFav && { view: 'favourites', label: 'Favourites', icon: 'star', count: favourites.length },
+          (caps?.hasFav || favourites.length > 0) && { view: 'favourites', label: 'Favourites', icon: 'star', count: favourites.length },
           { view: 'recent', label: 'Recent', icon: 'timer', count: recentFiles.length },
         ]
           .filter(Boolean)
@@ -2167,6 +2192,7 @@ function FolderBrowser({
   const [serverFilteredKind, setServerFilteredKind] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [pageError, setPageError] = useState(null);
   const [renderLimit, setRenderLimit] = useState(RENDER_STEP);
   const [quietRefreshSeq, setQuietRefreshSeq] = useState(0);
   const [refreshFailures, setRefreshFailures] = useState(0);
@@ -2288,8 +2314,11 @@ function FolderBrowser({
     if (quiet) {
       quietFetchCountRef.current += 1;
     } else {
+      // If this is cut short, nothing of what was there before counts as loaded.
+      lastLoadRef.current = null;
       loadingMoreRef.current = false;
       setLoadingMore(false);
+      setPageError(null);
       setLoading(true);
       setError(null);
       setRefreshFailures(0);
@@ -2459,6 +2488,7 @@ function FolderBrowser({
         kind: p.kindFilter,
         usedServerSort,
         usedServerCategories,
+        partial: nextHasMorePages,
       };
       loadedAtRef.current = nowMs;
 
@@ -2471,6 +2501,7 @@ function FolderBrowser({
       setServerSorted(usedServerSort);
       setServerFilteredKind(usedServerCategories);
       setHasMorePages(nextHasMorePages);
+      setPageError(null);
       setOldTruncated(nextOldTruncated);
       offsetRef.current = list.length;
       setLoading(false);
@@ -2507,10 +2538,8 @@ function FolderBrowser({
       setRefreshFailures(0);
       p.folderChanges?.deleteCached(p.machine, reqPath);
       setError(err);
-      if (!quiet) {
-        setResolvedPath(reqPath);
-        setLoading(false);
-      }
+      setLoading(false);
+      if (!quiet) setResolvedPath(reqPath);
     } finally {
       releaseQuietCount();
     }
@@ -2536,7 +2565,11 @@ function FolderBrowser({
       return undefined;
     }
 
+    // What ran for the last choice was stopped with it. The next page needs a signal of its own.
+    if (abortRef.current?.signal.aborted) abortRef.current = new AbortController();
+
     const prev = lastLoadRef.current;
+    let changesKind = false;
     const sameDir =
       prev &&
       prev.machine === machine &&
@@ -2558,9 +2591,10 @@ function FolderBrowser({
     if (sameDir) {
       const sortChanged = prev.sort !== sortPref.sort || prev.order !== sortPref.order;
       const kindChanged = prev.kind !== (kindFilter || '');
-      const needsServerForSort = sortChanged && prev.usedServerSort;
-      const needsServerForKind = kindChanged && prev.usedServerCategories;
-      if (!needsServerForSort && !needsServerForKind) {
+      // The next page counts on from this one, so both have to be in the same order and of one kind.
+      const needsServerForSort = sortChanged && (prev.usedServerSort || prev.partial);
+      changesKind = kindChanged && (prev.usedServerCategories || prev.partial);
+      if (!needsServerForSort && !changesKind) {
         return () => {
           runner.cancel();
         };
@@ -2602,6 +2636,7 @@ function FolderBrowser({
           kind: kindFilter || '',
           usedServerSort: cached.serverSorted,
           usedServerCategories: cached.serverFilteredKind,
+          partial: cached.hasMorePages,
         };
         const stale = folderChanges.isStale(machine, cached.resolvedPath || reqPath, {
           loadedAt: cached.loadedAt,
@@ -2620,7 +2655,8 @@ function FolderBrowser({
     const ctrl = new AbortController();
     abortRef.current = ctrl;
 
-    const quietReload = Boolean(prev && prev.machine === machine && prev.path === reqPath && rawEntriesRef.current.length > 0);
+    // Rows of one kind say nothing about another, so they do not stay while that one loads.
+    const quietReload = Boolean(!changesKind && prev && prev.machine === machine && prev.path === reqPath && rawEntriesRef.current.length > 0);
     runDirectoryFetch({ quiet: quietReload, highlightNew: quietReload, signal: ctrl.signal });
 
     return () => {
@@ -2725,9 +2761,12 @@ function FolderBrowser({
       ) {
         return false;
       }
-      if (!manual && !isForegroundVisible(link)) return false;
+      // After a failure only the person asks again. The end of the list is still in view, and
+      // would send the same request over and over.
+      if (!manual && (pageError || !isForegroundVisible(link))) return false;
       loadingMoreRef.current = true;
       setLoadingMore(true);
+      setPageError(null);
       const reqArgs = {
         path: resolvedPath,
         depth: 1,
@@ -2796,13 +2835,14 @@ function FolderBrowser({
             }
           }
         })
-        .catch(() => {
+        .catch((err) => {
           loadingMoreRef.current = false;
           setLoadingMore(false);
+          if (request === abortRef.current && !request?.signal.aborted) setPageError(err);
         });
       return true;
     },
-    [loadingMore, hasMorePages, caps?.hasListOffset, caps?.hasListSort, caps?.hasListCategories, resolvedPath, path, showHidden, sortPref.sort, sortPref.order, kindFilter, capsStore, folderChanges, link, machine],
+    [loadingMore, pageError, hasMorePages, caps?.hasListOffset, caps?.hasListSort, caps?.hasListCategories, resolvedPath, path, showHidden, sortPref.sort, sortPref.order, kindFilter, capsStore, folderChanges, link, machine],
   );
 
   // Client-side filter & sort guarantees consistent behavior on older nodes too.
@@ -3038,26 +3078,31 @@ function FolderBrowser({
   if (unknown) return html`<${FilesBlank}>There is no machine called ${machine}.<//>`;
   if (machineRefused(machineObj)) return html`<${FilesBlank}>${machine} refused this device.<//>`;
   if (!reachable || error?.code === 'unreachable') {
+    const wake = machineObj?.canWake && canWake && onEnsureAwake
+      ? html`
+          <button
+            type="button"
+            class="btn primary"
+            disabled=${isWaking}
+            onClick=${() => onEnsureAwake(machineObj, { kind: 'files', label: 'open its files' })}
+          >
+            ${isWaking ? `Waking ${machine}…` : `Wake ${machine}`}
+          </button>
+        `
+      : null;
+    // The list of machines can still count it as on, and then nothing else would ask again.
+    const again = reachable && !isWaking
+      ? html`<button type="button" class="btn" onClick=${() => runDirectoryFetch()}>Try again</button>`
+      : null;
     return html`
       <${FilesBlank}
         icon="power"
-        title=${`${machine} is off.`}
-        actions=${machineObj?.canWake && canWake && onEnsureAwake
-          ? html`
-              <button
-                type="button"
-                class="btn primary"
-                disabled=${isWaking}
-                onClick=${() => onEnsureAwake(machineObj, { kind: 'files', label: 'open its files' })}
-              >
-                ${isWaking ? `Waking ${machine}…` : `Wake ${machine}`}
-              </button>
-            `
-          : null}
+        title=${reachable ? `Can't reach ${machine} right now.` : `${machine} is off.`}
+        actions=${wake || again ? html`${wake}${again}` : null}
       >
         ${isWaking
           ? 'This folder opens here when it answers.'
-          : machineObj && offlineMachineSub(machineObj) !== 'Off'
+          : machineObj && !reachable && offlineMachineSub(machineObj) !== 'Off'
             ? `${offlineMachineSub(machineObj)}.`
             : null}
       <//>
@@ -3367,7 +3412,7 @@ function FolderBrowser({
 
       ${error?.code === 'denied' || isFileNotFoundError(error)
         ? null
-        : loading && rawEntries.length === 0
+        : loading
           ? html`<${FilesBlank} late=${true}>Loading folder…<//>`
           : entries.length === 0 && !error
             ? kindFilter
@@ -3429,6 +3474,9 @@ function FolderBrowser({
         ? html`
             <div ref=${pagerRef} class="folder-pager">
               <span>${formatShowingCount(visibleEntries.length, totalCount, totalExact)}</span>
+              ${pageError && !hasMoreToRender
+                ? html`<span class="field-err" role="status">${plainErrorMessage(pageError, undefined, { technical, deviceNoun })}</span>`
+                : null}
               <button
                 type="button"
                 class="btn small"
@@ -3438,7 +3486,7 @@ function FolderBrowser({
                   else loadNextPage({ manual: true });
                 }}
               >
-                ${loadingMore ? 'Loading more…' : 'Show more'}
+                ${loadingMore ? 'Loading more…' : pageError && !hasMoreToRender ? 'Try again' : 'Show more'}
               </button>
             </div>
           `
@@ -3493,12 +3541,10 @@ export function FilesSearchView({
     ),
   );
 
-  const [resultsByMachine, setResultsByMachine] = useState({});
-  const [truncatedByMachine, setTruncatedByMachine] = useState({});
-  const [searching, setSearching] = useState(false);
-  const [error, setError] = useState(null);
+  // What each machine answered: `entries` and `truncated`, or the `error` it failed with.
+  const [hits, setHits] = useState({});
   const [searchRev, setSearchRev] = useState(0);
-  const abortRef = useRef(null);
+  const lastSearchRef = useRef('');
   const refreshResolversRef = useRef([]);
 
   const settleRefreshWaiters = useCallback(() => {
@@ -3523,10 +3569,9 @@ export function FilesSearchView({
   const allowSearchAudio = Boolean(capsStore || caps?.hasAudioThumb);
   const searchThumbsByMachine = useMemo(() => {
     const map = new Map();
-    for (const [mName, items] of Object.entries(resultsByMachine)) {
-      if (!Array.isArray(items) || items.length === 0) continue;
+    for (const [mName, hit] of Object.entries(hits)) {
       const eligible = [];
-      for (const entry of items) {
+      for (const entry of hit.entries || []) {
         if (!isThumbEligible(entry, { allowAudio: allowSearchAudio })) continue;
         eligible.push({
           path: entry.path,
@@ -3537,7 +3582,7 @@ export function FilesSearchView({
       if (eligible.length > 0) map.set(mName, eligible);
     }
     return map;
-  }, [resultsByMachine, allowSearchAudio]);
+  }, [hits, allowSearchAudio]);
 
   useMultiMachineThumbs({
     itemsByMachine: searchThumbsByMachine,
@@ -3554,29 +3599,27 @@ export function FilesSearchView({
 
   const onlineMachines = useMemo(() => machines.filter((m) => m.reachable), [machines]);
   const offMachines = useMemo(() => machines.filter((m) => !m.reachable), [machines]);
-  const onlineKey = useMemo(() => onlineMachines.map((m) => m.name).join(','), [onlineMachines]);
+  const machineOrder = scopeMachine ? [scopeMachine] : onlineMachines.map((m) => m.name);
+  const searchedKey = machineOrder.join(',');
+  const hasCriteria = Boolean(q.trim() || kinds.length > 0 || size || changed);
 
   useEffect(() => {
-    if (abortRef.current) abortRef.current.abort();
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-
-    const hasCriteria = Boolean(q.trim() || kinds.length > 0 || size || changed);
+    // The same search again keeps what it found until the new answers arrive. Another one starts empty.
+    const search = JSON.stringify([q.trim(), kindsKey, size, changed, scopeMachine, scopePath]);
+    const again = search === lastSearchRef.current;
+    lastSearchRef.current = search;
+    setHits((prev) =>
+      again
+        ? Object.fromEntries(
+            Object.entries(prev).filter(([, hit]) => hit.entries).map(([name, hit]) => [name, { ...hit, error: null }]),
+          )
+        : {},
+    );
     if (!hasCriteria) {
-      setResultsByMachine({});
-      setTruncatedByMachine({});
-      setSearching(false);
-      if (onResultCountChange) onResultCountChange({ count: 0, machineCount: 0, searching: false });
       settleRefreshWaiters();
-      return () => ctrl.abort();
+      return undefined;
     }
-
-    setSearching(true);
-    setError(null);
-    if (searchRev === 0) {
-      setResultsByMachine({});
-      setTruncatedByMachine({});
-    }
+    const ctrl = new AbortController();
 
     const { min_size, max_size } = sizePresetBounds(size);
     const modified_after = changedPresetCutoff(changed);
@@ -3635,140 +3678,45 @@ export function FilesSearchView({
     };
 
     const searchOneMachine = async (mName, basePath) => {
-      if (capsStore) {
-        if (!capsStore.isKnown(mName)) {
-          await capsStore.ensure(mName, { signal: ctrl.signal });
-        }
-        if (ctrl.signal.aborted) return null;
-        const mCaps = capsStore.fileCapabilities(mName);
-        const { args, optional } = buildArgsForMachine(basePath, mCaps);
-        const outcome = await capsStore.call('fs.find', args, {
-          on: mName,
-          optional,
-          signal: ctrl.signal,
-        });
-        const entries = filterClient(outcome.value);
-        return { entries, truncated: Boolean(outcome.value?.truncated) };
+      if (!capsStore) {
+        const { args } = buildArgsForMachine(basePath, caps);
+        return link.call('fs.find', args, { on: mName, signal: ctrl.signal });
       }
-      const { args } = buildArgsForMachine(basePath, caps);
-      const res = await link.call('fs.find', args, { on: mName, signal: ctrl.signal });
-      const entries = filterClient(res);
-      return { entries, truncated: Boolean(res?.truncated) };
+      // Each machine gets only what its own version understands.
+      await capsStore.ensure(mName, { signal: ctrl.signal });
+      const { args, optional } = buildArgsForMachine(basePath, capsStore.fileCapabilities(mName));
+      const outcome = await capsStore.call('fs.find', args, { on: mName, optional, signal: ctrl.signal });
+      return outcome.value;
     };
 
-    if (scopeMachine) {
-      searchOneMachine(scopeMachine, scopePath || '~')
-        .then((hit) => {
-          if (ctrl.signal.aborted || !hit) return;
-          setResultsByMachine({ [scopeMachine]: hit.entries });
-          setTruncatedByMachine({ [scopeMachine]: hit.truncated });
-          setSearching(false);
-          if (onResultCountChange) {
-            onResultCountChange({ count: hit.entries.length, machineCount: 1, searching: false });
-          }
-          settleRefreshWaiters();
-        })
-        .catch((err) => {
-          if (ctrl.signal.aborted) return;
-          setError(err);
-          setSearching(false);
-          if (onResultCountChange) onResultCountChange({ count: 0, machineCount: 0, searching: false });
-          settleRefreshWaiters();
-        });
-    } else if (capsStore && onlineMachines.length > 0) {
-      // Fan out per online machine using each machine's own capabilities so mixed-version fleets
-      // never send unsupported arguments to older machines.
-      (async () => {
-        const nextMap = {};
-        const nextTrunc = {};
-        let firstErr = null;
-        let okCount = 0;
-
-        await Promise.all(
-          onlineMachines.map(async (m) => {
-            try {
-              const hit = await searchOneMachine(m.name, '~');
-              if (ctrl.signal.aborted || !hit) return;
-              okCount += 1;
-              nextMap[m.name] = hit.entries;
-              nextTrunc[m.name] = hit.truncated;
-              setResultsByMachine((prev) => ({ ...prev, [m.name]: hit.entries }));
-              setTruncatedByMachine((prev) => ({ ...prev, [m.name]: hit.truncated }));
-            } catch (err) {
-              if (ctrl.signal.aborted) return;
-              if (!firstErr) firstErr = err;
-              nextMap[m.name] = [];
-              setResultsByMachine((prev) => ({ ...prev, [m.name]: [] }));
-            }
-          }),
-        );
-
-        if (ctrl.signal.aborted) return;
-        if (okCount === 0 && firstErr) {
-          setError(firstErr);
+    Promise.all(
+      machineOrder.map(async (mName) => {
+        let hit;
+        try {
+          const res = await searchOneMachine(mName, (scopeMachine && scopePath) || '~');
+          hit = { entries: filterClient(res), truncated: Boolean(res?.truncated) };
+        } catch (error) {
+          hit = { error };
         }
-        setSearching(false);
-        const total = Object.values(nextMap).reduce((s, arr) => s + arr.length, 0);
-        if (onResultCountChange) {
-          onResultCountChange({ count: total, machineCount: okCount, searching: false });
-        }
-        settleRefreshWaiters();
-      })();
-    } else {
-      const { args } = buildArgsForMachine('~', caps);
-      link
-        .call('fs.find', args, {
-          on: 'all',
-          signal: ctrl.signal,
-          onEvent(evt) {
-            if (ctrl.signal.aborted) return;
-            if (evt?.kind === 'find_machine' && evt.machine && evt.data) {
-              const entries = filterClient(evt.data);
-              setResultsByMachine((prev) => ({ ...prev, [evt.machine]: entries }));
-              setTruncatedByMachine((prev) => ({ ...prev, [evt.machine]: Boolean(evt.data.truncated) }));
-            }
-          },
-        })
-        .then((res) => {
-          if (ctrl.signal.aborted) return;
-          const nextMap = {};
-          const nextTrunc = {};
-          const rawResults = res?.results || {};
-          for (const [mName, outcome] of Object.entries(rawResults)) {
-            if (outcome?.ok) {
-              nextMap[mName] = filterClient(outcome.ok);
-              nextTrunc[mName] = Boolean(outcome.ok.truncated);
-            }
-          }
-          setResultsByMachine(nextMap);
-          setTruncatedByMachine(nextTrunc);
-          setSearching(false);
-          const total = Object.values(nextMap).reduce((s, arr) => s + arr.length, 0);
-          if (onResultCountChange) {
-            onResultCountChange({ count: total, machineCount: Object.keys(nextMap).length, searching: false });
-          }
-          settleRefreshWaiters();
-        })
-        .catch((err) => {
-          if (ctrl.signal.aborted) return;
-          setError(err);
-          setSearching(false);
-          if (onResultCountChange) onResultCountChange({ count: 0, machineCount: 0, searching: false });
-          settleRefreshWaiters();
-        });
-    }
+        if (!ctrl.signal.aborted) setHits((prev) => ({ ...prev, [mName]: { ...prev[mName], ...hit } }));
+      }),
+    ).then(() => {
+      if (!ctrl.signal.aborted) settleRefreshWaiters();
+    });
 
     return () => {
       ctrl.abort();
       settleRefreshWaiters();
     };
-  }, [q, kindsKey, size, changed, scopeMachine, scopePath, onlineKey, capsStore, link, searchRev, settleRefreshWaiters]);
+  }, [q, kindsKey, size, changed, scopeMachine, scopePath, searchedKey, capsStore, link, searchRev, settleRefreshWaiters]);
 
-  const machineOrder = scopeMachine
-    ? [scopeMachine]
-    : onlineMachines.map((m) => m.name);
+  const answered = machineOrder.filter((mName) => hits[mName]?.entries);
+  const failed = machineOrder.filter((mName) => hits[mName]?.error);
+  const totalMatches = answered.reduce((sum, mName) => sum + hits[mName].entries.length, 0);
+  useEffect(() => {
+    onResultCountChange?.({ count: totalMatches, machineCount: answered.length, searching: false });
+  }, [totalMatches, answered.length]);
 
-  const hasCriteria = Boolean(q.trim() || kinds.length > 0 || size || changed);
   const activeKinds = new Set(kinds);
   const hasMoreFilters = Boolean(size || changed);
   const showMoreFilters = caps ? Boolean(caps.known && caps.hasFindFilters) : true;
@@ -3817,21 +3765,29 @@ export function FilesSearchView({
     `;
   }
 
-  const totalMatches = machineOrder.reduce(
-    (sum, mName) => sum + (Array.isArray(resultsByMachine[mName]) ? resultsByMachine[mName].length : 0),
-    0,
-  );
-  const anyPending = machineOrder.some((mName) => resultsByMachine[mName] === undefined);
-
+  // No machines at all means that the list of them is still on its way.
+  const nothingYet = machineOrder.length > 0 ? !machineOrder.some((mName) => hits[mName]) : machines.length === 0;
+  // A search that ran out of time without a match has not shown that there is none.
+  const cutShort = answered.filter((mName) => hits[mName].truncated && hits[mName].entries.length === 0);
+  const nothingFound =
+    answered.length > 0 && totalMatches === 0 && cutShort.length === 0 && machineOrder.every((mName) => hits[mName]);
   const hasActiveFilters = kinds.length > 0 || Boolean(size) || Boolean(changed);
 
   return html`
     <div>
       ${wideFilterBar}
-      ${error ? html`<${Notice} error=${error} />` : null}
-      ${searching && Object.keys(resultsByMachine).length === 0
+      ${failed.length > 0
+        ? html`<${Notice}
+            error=${hits[failed[0]].error}
+            title=${`Could not search ${joinMemberNames(failed.map((machine) => ({ machine })))}.`}
+            hint=${failed.length === 1 ? plainErrorMessage(hits[failed[0]].error, '', { technical }) : null}
+            technical=${technical}
+            onRetry=${() => setSearchRev((n) => n + 1)}
+          />`
+        : null}
+      ${nothingYet
         ? html`<${FilesBlank} late=${true}>Searching…<//>`
-        : !searching && !anyPending && totalMatches === 0
+        : nothingFound
           ? html`
               <${FilesBlank}
                 icon="search"
@@ -3848,8 +3804,8 @@ export function FilesSearchView({
               <//>
             `
           : machineOrder.map((mName) => {
-              const items = resultsByMachine[mName];
-              if (items === undefined) {
+              const items = hits[mName]?.entries;
+              if (!hits[mName]) {
                 return html`
                   <div key=${mName}>
                     <p class="label">${mName}</p>
@@ -3857,7 +3813,7 @@ export function FilesSearchView({
                   </div>
                 `;
               }
-              if (items.length === 0) return null;
+              if (!items?.length) return null;
               return html`
                 <div key=${mName}>
                   <p class="label">${mName}</p>
@@ -3919,13 +3875,20 @@ export function FilesSearchView({
                       `;
                     })}
                   <//>
-                  ${truncatedByMachine[mName]
+                  ${hits[mName].truncated
                     ? html`<p class="search-note">Showing the first ${items.length} matches on ${mName}. Narrow your search to see more.</p>`
                     : null}
                 </div>
               `;
             })}
 
+      ${cutShort.length > 0
+        ? html`
+            <p class="search-note">
+              ${`Found nothing on ${joinMemberNames(cutShort.map((machine) => ({ machine })))}, but not all of it was searched. Try a smaller folder.`}
+            </p>
+          `
+        : null}
       ${!scopeMachine && offMachines.length > 0
         ? html`
             <p class="search-note">
@@ -3943,6 +3906,9 @@ export function FilesSearchView({
 
 function FavouritesView({
   favourites,
+  loaded,
+  error = null,
+  onRetry,
   machines,
   technical,
   onNavigateFolder,
@@ -3967,10 +3933,14 @@ function FavouritesView({
     [onOpenItemSheet],
   );
   const favLongPress = useItemLongPress(favMenu);
-  if (!favourites || favourites.length === 0) {
+  const notice = error ? html`<${UnreadNotice} what="favourites" error=${error} onRetry=${onRetry} />` : null;
+  if (favourites.length === 0) {
+    if (notice) return notice;
+    if (!loaded) return html`<${FilesBlank} late=${true}>Loading favourites…<//>`;
     return html`<${FilesBlank} icon="star">Star a file or folder to find it here from any device.<//>`;
   }
   return html`
+    ${notice}
     <${FileNameList} className="list" lines=${2}>
       ${favourites.map((item, idx) => {
         const label = item.label || baseFileName(item.path);
@@ -4171,6 +4141,7 @@ function SyncFolderView({
   const [detail, setDetail] = useState(null);
   const [error, setError] = useState(null);
   const [busyPause, setBusyPause] = useState(false);
+  const [pauseError, setPauseError] = useState(null);
 
   const load = useCallback(() => {
     setError(null);
@@ -4209,12 +4180,13 @@ function SyncFolderView({
 
   async function togglePause(checked) {
     setBusyPause(true);
+    setPauseError(null);
     try {
       await link.call(checked ? 'sync.pause' : 'sync.resume', { id: detail.id }, { on: localNode });
-      load();
+      await load();
       if (onSyncChanged) onSyncChanged();
     } catch (err) {
-      setError(err);
+      setPauseError(err);
     } finally {
       setBusyPause(false);
     }
@@ -4231,7 +4203,8 @@ function SyncFolderView({
       async onConfirm() {
         await link.call('sync.delete', { id: detail.id }, { on: localNode });
         if (onSyncChanged) onSyncChanged();
-        if (onCloseSync) onCloseSync();
+        // The sheet runs this once it has gone. Going while it is open would only lead back here.
+        return onCloseSync;
       },
     });
   }
@@ -4243,7 +4216,7 @@ function SyncFolderView({
 
   return html`
     <div class="sync-folder">
-      ${error ? html`<${Notice} error=${error} />` : null}
+      ${error ? html`<${Notice} error=${error} onRetry=${load} />` : null}
       ${conflictsCount > 0 || binCount > 0
         ? html`
             <div class="list">
@@ -4331,6 +4304,7 @@ function SyncFolderView({
             onChange=${(e) => togglePause(e.target.checked)}
           />
         </label>
+        ${pauseError ? html`<${Notice} error=${pauseError} />` : null}
       </div>
 
       <div class="actions">
@@ -4376,6 +4350,16 @@ export function FilesView({
   const machines = snapshot?.machines || [];
   const technical = Boolean(settings?.technical);
   const localNode = nodeInfo?.node || machines.find((m) => m.reachable)?.name || null;
+  // A move or delete can end after the person went elsewhere. What follows it is about the place they are at.
+  const routeRef = useRef(route);
+  routeRef.current = route;
+  const sheetRef = useRef(null);
+  sheetRef.current = filesState.sheet;
+  // Gone from the screen, this view has no place of its own that late work could change.
+  useEffect(() => () => {
+    routeRef.current = null;
+    sheetRef.current = null;
+  }, []);
 
   // Determine active machine/folder for wide split detail when on `#/files`.
   const defaultWideMachine = useMemo(() => {
@@ -4393,7 +4377,7 @@ export function FilesView({
   const viewerMachine = route.viewer?.machine || null;
   const searchMachine = route.view === 'search' ? route.machine || null : null;
 
-  const { caps: localCaps } = useMachineCaps(capsStore, localNode, {
+  const { caps: localCaps, entry: localEntry } = useMachineCaps(capsStore, localNode, {
     fallbackTools: tools,
     fallbackAllowedSet: allowedSet,
     link,
@@ -4448,6 +4432,9 @@ export function FilesView({
 
   const [favourites, setFavourites] = useState([]);
   const [syncFolders, setSyncFolders] = useState([]);
+  const [favouritesLoaded, setFavouritesLoaded] = useState(false);
+  const [readErrors, setReadErrors] = useState({});
+  const setReadError = (list, error) => setReadErrors((prev) => ({ ...prev, [list]: error }));
   const [recentFiles, setRecentFiles] = useState(() => readRecentFiles(safeStorage()));
   const [missingRecents, setMissingRecents] = useState(() => new Set());
   const [folderEntries, setFolderEntries] = useState([]);
@@ -4460,6 +4447,7 @@ export function FilesView({
   const migratedFavNodeRef = useRef(null);
   const peerFavCacheRef = useRef(new Map());
   const favLoadSeqRef = useRef(0);
+  const favBusyRef = useRef(new Set());
   const recentStatCacheRef = useRef(new Map());
   const machinesRef = useRef(machines);
   machinesRef.current = machines;
@@ -4608,13 +4596,24 @@ export function FilesView({
     return updated;
   }, []);
 
+  /** Asks again what this machine can do. Why it did not answer is kept with what is known of it. */
+  const learnLocalNode = useCallback(
+    () => Promise.resolve(capsStore?.ensure(localNode)).then(() => {}, () => {}),
+    [capsStore, localNode],
+  );
+
   const loadFavourites = useCallback(
     ({ forcePeers = false } = {}) => {
-      if (!localCaps.hasFav || !localNode) {
+      if (!localNode) return Promise.resolve();
+      // Not known yet is not "has none". Once the machine says what it can do, this runs again.
+      if (!localCaps.known) return learnLocalNode();
+      const seq = ++favLoadSeqRef.current;
+      setReadError('favourites', null);
+      if (!localCaps.hasFav) {
         setFavourites([]);
+        setFavouritesLoaded(true);
         return Promise.resolve();
       }
-      const seq = ++favLoadSeqRef.current;
       if (forcePeers) {
         peerFavCacheRef.current.clear();
       }
@@ -4637,6 +4636,7 @@ export function FilesView({
             }
           }
           setFavourites(normalized);
+          setFavouritesLoaded(true);
 
           if (
             isRealMachineName(localNode) &&
@@ -4690,13 +4690,18 @@ export function FilesView({
             });
           }
         })
-        .catch(() => setFavourites([]));
+        .catch((err) => {
+          if (seq === favLoadSeqRef.current) setReadError('favourites', err);
+        });
     },
-    [localCaps.hasFav, localCaps.hasFavWrite, capsStore, link, localNode, mergePeerFavourites],
+    [learnLocalNode, localCaps.known, localCaps.hasFav, localCaps.hasFavWrite, capsStore, link, localNode, mergePeerFavourites],
   );
 
   const loadSyncFolders = useCallback(() => {
-    if (!localCaps.hasSync || !localNode) {
+    if (!localNode) return Promise.resolve();
+    if (!localCaps.known) return learnLocalNode();
+    setReadError('sync', null);
+    if (!localCaps.hasSync) {
       setSyncFolders([]);
       return Promise.resolve();
     }
@@ -4705,13 +4710,20 @@ export function FilesView({
       : link.call('sync.list', {}, { on: localNode });
     return req
       .then((res) => setSyncFolders(Array.isArray(res?.folders) ? res.folders : []))
-      .catch(() => setSyncFolders([]));
-  }, [localCaps.hasSync, capsStore, link, localNode]);
+      .catch((err) => setReadError('sync', err));
+  }, [learnLocalNode, localCaps.known, localCaps.hasSync, capsStore, link, localNode]);
 
   useEffect(() => {
     loadFavourites();
     loadSyncFolders();
   }, [loadFavourites, loadSyncFolders]);
+
+  const shownReadErrors =
+    !localCaps.known && localEntry?.error ? { favourites: localEntry.error, sync: localEntry.error } : readErrors;
+  const retryRead = () => {
+    loadFavourites();
+    loadSyncFolders();
+  };
 
   const refreshFilesHome = useCallback(async () => {
     setRecentFiles(readRecentFiles(safeStorage()));
@@ -4794,8 +4806,9 @@ export function FilesView({
   );
 
   useEffect(() => {
-    if (typeof onRegisterRefresh !== 'function' || wide) return undefined;
-    if (route.view === 'home' || route.view === 'favourites' || route.view === 'recent') {
+    if (typeof onRegisterRefresh !== 'function') return undefined;
+    // In a wide window the home screen is on the left, and the folder beside it refreshes itself.
+    if ((route.view === 'home' && !wide) || route.view === 'favourites' || route.view === 'recent') {
       return onRegisterRefresh(refreshFilesHome);
     }
     return undefined;
@@ -4854,64 +4867,92 @@ export function FilesView({
     [capsStore, allowedSet, folderCaps],
   );
 
-  const toggleStar = useCallback(
-    async (machine, entry) => {
-      const targetCaps = machineCapsFor(machine);
-      if (!localCaps.hasFavWrite || (machine && !targetCaps.hasFavWrite)) return;
-      const existing = favourites.find((f) => f.machine === machine && f.path === entry.path);
+  /** One change at a time for each file: until the list is read again, a second tap would repeat the first. */
+  const changeFavourite = useCallback(
+    async (machine, entry, fallback, change) => {
+      const key = `${machine}\0${entry.path}`;
+      if (favBusyRef.current.has(key)) return;
+      favBusyRef.current.add(key);
       try {
-        if (existing) {
-          await link.call('fav.remove', { id: existing.id }, { on: localNode });
-          if (onToast) onToast(`Removed ${entry.name || baseFileName(entry.path)} from Favourites.`);
-        } else {
-          await link.call(
-            'fav.add',
-            { machine, path: entry.path, pinned: false },
-            { on: localNode },
-          );
-          if (onToast) onToast(`Starred ${entry.name || baseFileName(entry.path)}.`);
-        }
-        loadFavourites({ forcePeers: true });
+        onToast?.(await change(favourites.find((f) => f.machine === machine && f.path === entry.path)));
+        await loadFavourites({ forcePeers: true });
       } catch (err) {
-        if (onToast) onToast(plainErrorMessage(err, 'Could not update favourite.', { technical, deviceNoun }));
+        onToast?.(plainErrorMessage(err, fallback, { technical, deviceNoun }), { tone: 'error' });
+      } finally {
+        favBusyRef.current.delete(key);
       }
     },
-    [localCaps.hasFavWrite, machineCapsFor, favourites, link, localNode, loadFavourites, onToast, technical, deviceNoun],
+    [favourites, loadFavourites, onToast, technical, deviceNoun],
+  );
+
+  const toggleStar = useCallback(
+    (machine, entry) =>
+      changeFavourite(machine, entry, 'Could not update favourite.', async (existing) => {
+        const name = entry.name || baseFileName(entry.path);
+        if (existing) {
+          await link.call('fav.remove', { id: existing.id }, { on: localNode });
+          return `Removed ${name} from Favourites.`;
+        }
+        await link.call('fav.add', { machine, path: entry.path, pinned: false }, { on: localNode });
+        return `Starred ${name}.`;
+      }),
+    [changeFavourite, link, localNode],
   );
 
   const togglePin = useCallback(
-    async (machine, entry) => {
-      const targetCaps = machineCapsFor(machine);
-      if (!localCaps.hasFavWrite || (machine && !targetCaps.hasFavWrite)) return;
-      const existing = favourites.find((f) => f.machine === machine && f.path === entry.path);
-      try {
+    (machine, entry) =>
+      changeFavourite(machine, entry, 'Could not update pin.', async (existing) => {
         if (existing) {
-          const nextPin = !existing.pinned;
-          const displayLabel = existing.label || baseFileName(existing.path);
-          await link.call('fav.set', { id: existing.id, pinned: nextPin }, { on: localNode });
-          if (onToast) onToast(nextPin ? `Pinned ${displayLabel} to Files.` : `Unpinned ${displayLabel}.`);
-        } else {
-          const label = entry.name || folderDisplayName(entry.path);
-          await link.call('fav.add', { machine, path: entry.path, pinned: true }, { on: localNode });
-          if (onToast) onToast(`Pinned ${label} to Files.`);
+          const label = existing.label || baseFileName(existing.path);
+          await link.call('fav.set', { id: existing.id, pinned: !existing.pinned }, { on: localNode });
+          return existing.pinned ? `Unpinned ${label}.` : `Pinned ${label} to Files.`;
         }
-        loadFavourites({ forcePeers: true });
-      } catch (err) {
-        if (onToast) onToast(plainErrorMessage(err, 'Could not update pin.', { technical, deviceNoun }));
-      }
-    },
-    [localCaps.hasFavWrite, machineCapsFor, favourites, link, localNode, loadFavourites, onToast, technical, deviceNoun],
+        await link.call('fav.add', { machine, path: entry.path, pinned: true }, { on: localNode });
+        return `Pinned ${entry.name || folderDisplayName(entry.path)} to Files.`;
+      }),
+    [changeFavourite, link, localNode],
   );
+
+  /** Stars what has no star yet. It never takes one away, whatever else is selected. */
+  async function starAll(machine, items) {
+    const starred = new Set(favourites.filter((f) => f.machine === machine).map((f) => f.path));
+    const missing = items.filter((item) => !starred.has(item.path));
+    if (missing.length === 0) {
+      onToast?.('Already in Favourites.');
+      return;
+    }
+    let added = 0;
+    let error = null;
+    for (const item of missing) {
+      try {
+        await link.call('fav.add', { machine, path: item.path, pinned: false }, { on: localNode });
+        added += 1;
+      } catch (err) {
+        error ||= err;
+        if (err?.code === 'unreachable' || err?.code === 'timeout') break;
+      }
+    }
+    if (added > 0) loadFavourites({ forcePeers: true });
+    const what = missing.length === 1 ? missing[0].name : `${missing.length} items`;
+    if (!error) onToast?.(`Starred ${what}.`);
+    else {
+      const why = plainErrorMessage(error, '', { technical, deviceNoun });
+      onToast?.(`${added > 0 ? `Starred ${added} of ${what}.` : `Could not star ${what}.`} ${why}`.trim(), { tone: 'error' });
+    }
+  }
 
   const openFindItForMissing = useCallback(
     async (machineName, targetPath) => {
+      const asked = sheetRef.current;
       const searchRoot = await findNearestExistingParent({
         link,
         capsStore,
         machine: machineName,
         targetPath,
         maxSteps: 6,
-      }).catch(() => '~');
+      });
+      // Whoever closed the sheet meanwhile does not want to be taken anywhere.
+      if (sheetRef.current !== asked) return;
       navigateHref(buildFindItHref(machineName, targetPath, { searchRoot }));
     },
     [link, capsStore, navigateHref],
@@ -4981,17 +5022,22 @@ export function FilesView({
       const started = results.filter(Boolean);
       const transferIds = started.map((r) => r?.id).filter(Boolean);
       if (onToast) {
-        if (started.length === 0 && firstError) {
-          onToast(plainErrorMessage(firstError, 'Could not start download.', { technical, deviceNoun }), { tone: 'error' });
+        if (started.length === 0) {
+          if (firstError) {
+            onToast(plainErrorMessage(firstError, 'Could not start download.', { technical, deviceNoun }), { tone: 'error' });
+          }
           return;
         }
         onToast(
-          list.length === 1
-            ? `Downloading ${list[0].name || baseFileName(list[0].path)}.`
-            : `Downloading ${list.length} items.`,
+          (firstError
+            ? `Downloading ${started.length} of ${list.length} items. ${plainErrorMessage(firstError, '', { technical, deviceNoun })}`.trim()
+            : list.length === 1
+              ? `Downloading ${list[0].name || baseFileName(list[0].path)}.`
+              : `Downloading ${list.length} items.`) + (items.length > list.length ? ' Folders are not included.' : ''),
           {
             // The browser keeps its own list of downloads; they are not in Activity.
             ...(link?.kind === 'http' ? {} : { actionLabel: 'Activity', actionHref: '#/activity' }),
+            tone: firstError ? 'error' : null,
             summary: 'Downloading',
             transferIds,
           },
@@ -5149,7 +5195,7 @@ export function FilesView({
               localNode,
               isLocalMachine: link?.isLocalMachine,
               musicController,
-              route,
+              route: routeRef.current,
               closeViewer: filesActions.closeViewer,
             });
           }
@@ -5184,17 +5230,15 @@ export function FilesView({
         startDownload(machine, items);
         filesActions.endSelect();
       },
-      async onBulkStar(machine, items) {
-        for (const item of items) {
-          await toggleStar(machine, item);
-        }
+      onBulkStar(machine, items) {
+        starAll(machine, items);
         filesActions.endSelect();
       },
       onBulkDelete(machine, items) {
         requestDelete(machine, items, neighbourOf(items));
       },
     });
-  }, [filesActions, startDownload, toggleStar, requestDelete, folderEntries, filesState.resolvedViewMode]);
+  }, [filesActions, startDownload, favourites, loadFavourites, onToast, requestDelete, folderEntries, filesState.resolvedViewMode]);
 
   // After a move or copy within one machine: everything that points at a moved file follows it.
   function finishLocalSend(machine, result, { undone = false, focusNext = false } = {}) {
@@ -5214,7 +5258,7 @@ export function FilesView({
           localNode,
           isLocalMachine: link?.isLocalMachine,
           musicController,
-          route,
+          route: routeRef.current,
           replaceHref: (href) => {
             window.history.replaceState(window.history.state, '', href);
             window.dispatchEvent(new HashChangeEvent('hashchange'));
@@ -5322,7 +5366,7 @@ export function FilesView({
           missingFeatures=${folderMissing}
           folderChanges=${folderChanges}
           onPruneSelection=${filesActions.pruneSelection}
-          onRegisterRefresh=${wide ? null : onRegisterRefresh}
+          onRegisterRefresh=${onRegisterRefresh}
           allowedSet=${allowedSet}
           technical=${technical}
           deviceNoun=${deviceNoun}
@@ -5421,7 +5465,7 @@ export function FilesView({
           technical=${technical}
           thumbCache=${thumbCache}
           wide=${wide}
-          onRegisterRefresh=${wide ? null : onRegisterRefresh}
+          onRegisterRefresh=${onRegisterRefresh}
           onNavigateFolder=${navigateFolder}
           onOpenFile=${openFile}
           onOpenItemSheet=${openItemSheet}
@@ -5441,6 +5485,9 @@ export function FilesView({
       return html`
         <${FavouritesView}
           favourites=${favourites}
+          loaded=${favouritesLoaded}
+          error=${shownReadErrors.favourites}
+          onRetry=${retryRead}
           machines=${machines}
           technical=${technical}
           caps=${localCaps}
@@ -5471,12 +5518,13 @@ export function FilesView({
     if (route.view === 'sync' && route.syncId) {
       return html`
         <${SyncFolderView}
+          key=${route.syncId}
           syncId=${route.syncId}
           localNode=${localNode}
           machines=${machines}
           link=${link}
           technical=${technical}
-          onRegisterRefresh=${wide ? null : onRegisterRefresh}
+          onRegisterRefresh=${onRegisterRefresh}
           onNavigateFolder=${navigateFolder}
           onRequestConfirm=${onRequestConfirm}
           onSyncChanged=${loadSyncFolders}
@@ -5503,6 +5551,8 @@ export function FilesView({
         onOpenFile=${openFile}
         onOpenItemSheet=${openItemSheet}
         onOpenMissingFav=${openMissingFavSheet}
+        readErrors=${shownReadErrors}
+        onRetryRead=${retryRead}
       />
     `;
   }
@@ -5643,6 +5693,8 @@ export function FilesView({
         onOpenFile=${openFile}
         onOpenItemSheet=${openItemSheet}
         onOpenMissingFav=${openMissingFavSheet}
+        readErrors=${route.view === 'favourites' ? { sync: shownReadErrors.sync } : shownReadErrors}
+        onRetryRead=${retryRead}
       />
     `;
 
