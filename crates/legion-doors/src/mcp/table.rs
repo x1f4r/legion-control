@@ -5,8 +5,6 @@
 //! the HTTP API and other nodes read the tool's own form. Nothing is left out. A list stays as the
 //! tool gave it unless the table is much shorter, since the plain form is easier to read.
 
-use std::collections::HashMap;
-
 use serde_json::{Map, Value, json};
 
 /// The key, first in an answer that has tables, whose text says how to read them.
@@ -127,7 +125,7 @@ fn table(list: &[Value]) -> Option<Value> {
                 .collect();
             let differs = usual
                 .iter()
-                .rposition(|(_, column, value)| entry.get(*column) != *value)
+                .rposition(|(_, column, value)| !same(entry.get(*column), *value))
                 .map_or(0, |last| last + 1);
             row.extend(
                 usual[..differs]
@@ -193,14 +191,44 @@ fn usual_value<'a>(
     entries: &[&'a Map<String, Value>],
     column: &str,
 ) -> Option<(Option<&'a Value>, usize)> {
-    let mut counts: HashMap<Option<&Value>, usize> = HashMap::new();
-    for entry in entries {
-        *counts.entry(entry.get(column)).or_default() += 1;
+    // Only the value that is left after each other one has taken one of it away can have a majority.
+    let mut candidate = None;
+    let mut left = 0;
+    for value in entries.iter().map(|entry| entry.get(column)) {
+        if left == 0 {
+            candidate = value;
+        }
+        if same(candidate, value) {
+            left += 1;
+        } else {
+            left -= 1;
+        }
     }
-    counts
-        .into_iter()
-        .find(|(_, count)| count * 2 > entries.len())
-        .map(|(value, count)| (value, entries.len() - count))
+    let count = entries
+        .iter()
+        .filter(|entry| same(entry.get(column), candidate))
+        .count();
+    (count * 2 > entries.len()).then_some((candidate, entries.len() - count))
+}
+
+/// Whether two values are written the same. `==` is not enough: it takes -0.0 for 0.0, and an object
+/// for one with the same fields in another order.
+fn same(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (Some(Value::Number(a)), Some(Value::Number(b))) => {
+            a == b && a.as_f64().map(f64::is_sign_negative) == b.as_f64().map(f64::is_sign_negative)
+        }
+        (Some(Value::Array(a)), Some(Value::Array(b))) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(Some(a), Some(b)))
+        }
+        (Some(Value::Object(a)), Some(Value::Object(b))) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((a, one), (b, other))| a == b && same(Some(one), Some(other)))
+        }
+        _ => a == b,
+    }
 }
 
 /// The directories every text in a column starts with, or nothing when they are not worth
@@ -411,6 +439,34 @@ mod tests {
             inside,
         ] {
             assert_eq!(text(answer.clone()), answer.to_string());
+        }
+    }
+
+    #[test]
+    fn values_that_are_equal_and_written_differently_stay_apart() {
+        for (usual, other) in [
+            ("0.0", "-0.0"),
+            ("-0.0", "0"),
+            ("0", "0.0"),
+            ("1", "1.0"),
+            ("18446744073709551615", "18446744073709551616"),
+            ("-9223372036854775808", "-9223372036854775808.0"),
+            ("[0.0]", "[-0.0]"),
+            (r#"{"a":1,"b":2}"#, r#"{"b":2,"a":1}"#),
+            (r#"{"a":{"b":0.0}}"#, r#"{"a":{"b":-0.0}}"#),
+            (r#""1""#, "1"),
+            ("false", "0"),
+        ] {
+            let mut answer = listing("/usr/bin/", 50);
+            for entry in answer["entries"].as_array_mut().unwrap() {
+                entry["at"] = serde_json::from_str(usual).unwrap();
+            }
+            answer["entries"][7]["at"] = serde_json::from_str(other).unwrap();
+            let plain = answer["entries"].as_array().unwrap();
+            let read = read(&text(answer.clone()));
+            for (read, plain) in read["entries"].as_array().unwrap().iter().zip(plain) {
+                assert_eq!(read["at"].to_string(), plain["at"].to_string());
+            }
         }
     }
 
