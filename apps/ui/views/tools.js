@@ -3,7 +3,7 @@
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { CodeText, Notice, ResultView } from './common.js';
 import { SplitView } from './split-view.js';
-import { parentFilePath } from '../lib/files.js';
+import { baseFileName, parentFilePath } from '../lib/files.js';
 import { parseTransferTarget } from '../lib/folder-changes.js';
 import { splitFirstSentence } from '../lib/format.js';
 import { routeHref } from '../lib/route.js';
@@ -270,20 +270,11 @@ export function ToolDetail({
       }
     }
     if (tool.name === 'fs.transfer' && args && typeof args === 'object') {
-      const fromVal = typeof args.from === 'string' ? args.from : '';
-      const rawPath = fromVal.includes(':') ? fromVal.slice(fromVal.indexOf(':') + 1) : fromVal;
-      const baseName = rawPath.replace(/\/+$/, '').split('/').pop() || 'files';
+      const name = baseFileName(parseTransferTarget(args.from, localNode)?.path) || 'files';
       const verb = args.move ? 'move' : 'send';
       for (const key of ['from', 'to']) {
-        const val = typeof args[key] === 'string' ? args[key] : '';
-        const colon = val.indexOf(':');
-        if (colon > 0) {
-          const m = byName.get(val.slice(0, colon));
-          if (m && !m.reachable) {
-            const prep = key === 'to' ? 'to' : 'from';
-            return { machine: m, kind: 'transfer', label: `${verb} ${baseName} ${prep} ${m.name}` };
-          }
-        }
+        const m = byName.get(parseTransferTarget(args[key])?.machine);
+        if (m && !m.reachable) return { machine: m, kind: 'transfer', label: `${verb} ${name} ${key} ${m.name}` };
       }
     }
     return null;
