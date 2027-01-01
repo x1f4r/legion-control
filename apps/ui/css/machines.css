@@ -23,11 +23,13 @@ a.machine:active {
   background: var(--selection);
 }
 
+/* What does not fit beside the name or the state stands under it. */
 .machine-head,
 .machine-line {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 8px;
+  gap: 0 8px;
   min-width: 0;
 }
 
@@ -61,19 +63,15 @@ a.machine:active {
 }
 
 .machine-line {
-  /* With large text on a small phone the state stands above the figures. */
-  flex-wrap: wrap;
   min-height: 1.45em;
   color: var(--dim);
   font-size: var(--text-sub);
 }
 
 .machine-word {
-  flex: 1 1 6.5em;
+  flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 /* Three figures in columns that hold still, so a fleet reads down as well as across. */
@@ -81,7 +79,8 @@ a.machine:active {
   flex: none;
   margin-inline-start: auto;
   display: grid;
-  grid-template-columns: repeat(3, minmax(2.7em, auto));
+  grid-template-columns: repeat(3, minmax(2.1em, auto));
+  column-gap: 8px;
   font-variant-numeric: tabular-nums;
   text-align: right;
 }

@@ -370,14 +370,21 @@ textarea {
   text-overflow: ellipsis;
 }
 
+/* Takes the width the title has, and never makes it wider. */
 .top h1 small {
   display: block;
+  width: 0;
+  min-width: 100%;
   margin-top: 2px;
   font: 400 var(--text-sub)/1.35 var(--sans);
   letter-spacing: 0;
   color: var(--dim);
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+}
+
+/* A screen's own name stays whole beside its buttons on the smallest phone with the largest text. */
+.top:not(.sub) h1 {
+  font-size: min(var(--text-title), 12.5cqi - 14px);
 }
 
 .top .btn.icon {
@@ -545,7 +552,7 @@ textarea {
 /* Wide: the bar becomes a rail at the side, and a list can sit beside its detail. */
 @container shell (min-width: 820px) {
   .app {
-    grid-template: "nav bar" auto "nav main" minmax(0, 1fr) "nav dock" auto "nav mini" auto / var(--rail) minmax(0, 1fr);
+    grid-template: "nav bar" auto "nav main" minmax(0, 1fr) "nav dock" auto "nav mini" auto / minmax(var(--rail), max-content) minmax(0, 1fr);
   }
 
   .app.standalone {
@@ -720,10 +727,20 @@ textarea {
     text-overflow: ellipsis;
   }
 
+  .split-label:has(> .split-label-fact) {
+    flex-wrap: wrap;
+    column-gap: 12px;
+  }
+
+  .split-label:has(> .split-label-fact)::before {
+    content: none;
+  }
+
   .split-label-fact {
-    flex: none;
+    min-width: 0;
     margin-inline-start: auto;
-    padding-inline-start: 12px;
+    text-align: end;
+    white-space: normal;
   }
 
   /* A list's label lines up with the rows under it. */
@@ -857,17 +874,18 @@ textarea {
   margin-top: 8px;
 }
 
+/* What does not fit beside a label goes on a line of its own. */
 .label.label-row {
-  white-space: nowrap;
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 12px;
+  gap: 0 12px;
 }
 
 .label.label-row .label-fact {
-  flex: none;
-  white-space: nowrap;
+  margin-inline-start: auto;
+  text-align: end;
 }
 
 .lede {
@@ -1658,74 +1676,53 @@ button.row:active {
 .tabs {
   flex: 1 1 auto;
   display: flex;
+  /* Every section stays in sight: first the words and the space around them give way, then they
+     take a second line. The six words are 23.1 times as wide as their letters are high. */
+  flex-wrap: wrap;
+  row-gap: 2px;
   min-width: 0;
   min-height: var(--tap);
-  /* Room for a focus ring, which the strip would clip. */
   margin: 0 -5px;
   padding: 5px;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  scrollbar-width: none;
 }
 
-.tabs::-webkit-scrollbar {
-  display: none;
-}
-
-/* An end with more behind it fades out. */
-.tabs:is(.more-before, .more-after) {
-  --fade-start: 0px;
-  --fade-end: 0px;
-  --to-end: right;
-  mask-image: linear-gradient(to var(--to-end), transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
-}
-
-.tabs:is(.more-before, .more-after):dir(rtl) {
-  --to-end: left;
-}
-
-.tabs.more-before {
-  --fade-start: 28px;
-}
-
-.tabs.more-after {
-  --fade-end: 28px;
+.top,
+.split-tools {
+  container-type: inline-size;
 }
 
 .top > .tabs {
   flex: 1 0 100%;
   margin: 0 calc(-1 * var(--pad));
-  padding: 5px calc(var(--pad) - 4px);
-  scroll-padding-inline: var(--pad);
+  padding: 5px calc(var(--pad) - 12px);
 }
 
 .tabs button {
   position: relative;
-  flex: none;
+  flex: 1 1 auto;
+  display: grid;
+  grid-template-columns: minmax(5px, 12px) auto minmax(5px, 12px);
+  place-content: center;
+  width: min-content;
+  min-width: 44px;
+  max-width: max-content;
   min-height: calc(var(--tap) - 10px);
-  padding: 0 12px;
+  padding: 0;
   border: 0;
   border-radius: var(--radius-s);
   background: none;
   color: var(--dim);
+  font-size: clamp(var(--text-small), (100cqi - 60px) / 23.1, var(--text-base));
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   touch-action: manipulation;
   transition: color var(--quick) var(--ease), background-color var(--quick) var(--ease), transform var(--quick) var(--ease);
 }
 
-/* Beside a list in a narrow window the last one would be out of sight. */
-@container shell (min-width: 820px) and (max-width: 939px) {
-  .tabs button {
-    padding-inline: 8px;
-    font-size: var(--text-sub);
-  }
-}
-
-@container shell (min-width: 820px) and (max-width: 859px) {
-  .tabs button {
-    padding-inline: 6px;
-  }
+/* Holds the first of the three columns. */
+.tabs button::before {
+  content: "";
 }
 
 /* The whole height of the strip takes the press, not only the shape one sees. */

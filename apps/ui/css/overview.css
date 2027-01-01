@@ -133,6 +133,7 @@
   grid-column: 3;
   color: var(--dim);
   text-align: right;
+  text-wrap: balance;
 }
 
 .ov-full .meter {

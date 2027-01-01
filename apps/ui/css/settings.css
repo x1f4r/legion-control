@@ -562,7 +562,7 @@
 
 .steps p {
   margin: 0;
-  line-height: 26px;
+  line-height: max(26px, 1.4em);
   font-weight: 500;
 }
 
