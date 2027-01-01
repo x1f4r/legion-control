@@ -1,5 +1,6 @@
 //! Resumable single-file streaming (`get` and `put`) with whole-file verification.
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use legion_os::atomic::{FileClaimIdentity, RenameNoReplaceError};
 use serde::{Deserialize, Serialize};
 
+use crate::blocks::{ByteRange, check_ranges, ranges_len};
 use crate::error::{Error, Result, classify_io};
 use crate::hash::{Hash, hash_file};
 use crate::manifest::Timestamp;
@@ -1539,6 +1541,8 @@ pub struct GetStream {
     size: u64,
     offset: u64,
     length: u64,
+    /// What is sent instead of `length` bytes from `offset`, when the caller named ranges.
+    ranges: Option<Vec<ByteRange>>,
     mtime: Timestamp,
     file_id: Option<u64>,
 }
@@ -1604,9 +1608,23 @@ impl GetStream {
             size,
             offset,
             length: actual_length,
+            ranges: None,
             mtime,
             file_id,
         })
+    }
+
+    /// Opens `path` as [`Self::open_range`] does, to stream just `ranges`, one after the other.
+    pub fn open_ranges(path: &Path, ranges: Vec<ByteRange>) -> Result<Self> {
+        let mut opened = Self::open_range(path, 0, Some(0))?;
+        check_ranges(&ranges, opened.size).map_err(|reason| Error::Conflict {
+            path: path.to_path_buf(),
+            reason,
+        })?;
+        opened.offset = ranges.first().map_or(0, |(start, _)| *start);
+        opened.length = ranges_len(&ranges);
+        opened.ranges = Some(ranges);
+        Ok(opened)
     }
 
     /// Returns the file's total byte length captured via `fstat` when opened.
@@ -1670,7 +1688,18 @@ impl GetStream {
                 .map_err(|e| StreamCheckedError::Xfer(e.into()))?;
             return Ok(0);
         }
-        let mut limited = self.file.take(remaining);
+        let mut limited = match self.ranges {
+            None => RangesReader {
+                file: self.file,
+                left: remaining,
+                ranges: VecDeque::new(),
+            },
+            Some(ranges) => RangesReader {
+                file: self.file,
+                left: 0,
+                ranges: ranges.into(),
+            },
+        };
         let mut buf = vec![0u8; STREAM_BUFFER_SIZE];
         let mut written = 0u64;
 
@@ -1713,6 +1742,30 @@ impl GetStream {
     }
 }
 
+/// Reads `left` bytes from where `file` stands, then each of `ranges`.
+struct RangesReader {
+    file: File,
+    left: u64,
+    ranges: VecDeque<ByteRange>,
+}
+
+impl Read for RangesReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0
+            && let Some((start, len)) = self.ranges.pop_front()
+        {
+            self.file.seek(SeekFrom::Start(start))?;
+            self.left = len;
+        }
+        let want = usize::try_from(self.left)
+            .unwrap_or(buf.len())
+            .min(buf.len());
+        let read = self.file.read(&mut buf[..want])?;
+        self.left -= read as u64;
+        Ok(read)
+    }
+}
+
 /// Opens `path` at `offset` for two-phase size inspection and bounded streaming to the end.
 pub fn open_get(path: &Path, offset: u64) -> Result<GetStream> {
     GetStream::open(path, offset)
@@ -1721,6 +1774,11 @@ pub fn open_get(path: &Path, offset: u64) -> Result<GetStream> {
 /// Opens `path` at `offset` for up to `length` bytes (or to the end when `None`).
 pub fn open_get_range(path: &Path, offset: u64, length: Option<u64>) -> Result<GetStream> {
     GetStream::open_range(path, offset, length)
+}
+
+/// Opens `path` to send just `ranges` of it, one after the other.
+pub fn open_get_ranges(path: &Path, ranges: Vec<ByteRange>) -> Result<GetStream> {
+    GetStream::open_ranges(path, ranges)
 }
 
 /// Streams the bytes of `path` starting at `offset` into `writer` and returns the total file size.

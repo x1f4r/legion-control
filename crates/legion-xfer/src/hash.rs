@@ -7,7 +7,7 @@ use std::io::{self, Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::thread;
 
 use blake3::hazmat::{
@@ -231,6 +231,72 @@ pub fn hash_open_file(
         progress(n)?;
     }
     Ok((Hash(hasher.finalize()), bytes))
+}
+
+/// The digest of each `block` bytes of the first `len` bytes of `file`, in order, hashed on several
+/// threads. `None` when the file turns out to be shorter.
+pub(crate) fn hash_blocks(file: &File, len: u64, block: u64) -> io::Result<Option<Vec<Hash>>> {
+    let count = len.div_ceil(block);
+    let next = AtomicU64::new(0);
+    let work = || -> io::Result<Option<Vec<(u64, Hash)>>> {
+        let mut buf = vec![0u8; PARALLEL_BUFFER_SIZE];
+        let mut hashed = Vec::new();
+        loop {
+            let index = next.fetch_add(1, AtomicOrdering::Relaxed);
+            if index >= count {
+                return Ok(Some(hashed));
+            }
+            let (mut at, end) = (index * block, len.min((index + 1) * block));
+            let mut hasher = blake3::Hasher::new();
+            while at < end {
+                let want = usize::try_from(end - at).map_or(buf.len(), |left| left.min(buf.len()));
+                let read = read_at_retrying(file, &mut buf[..want], at);
+                if !matches!(read, Ok(read) if read > 0) {
+                    // The other threads find no block left to take.
+                    next.store(count, AtomicOrdering::Relaxed);
+                    return read.map(|_| None);
+                }
+                let read = read?;
+                hasher.update(&buf[..read]);
+                at += read as u64;
+            }
+            hashed.push((index, Hash(hasher.finalize())));
+        }
+    };
+    let cores = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let helpers = if len < PARALLEL_MIN_LEN {
+        0
+    } else {
+        helper_budget(cores)
+    };
+    let helpers = Helpers::take(&HASH_HELPERS, helpers);
+    let parts = thread::scope(|scope| {
+        let started: Vec<_> = (0..helpers.0)
+            .filter_map(|_| {
+                thread::Builder::new()
+                    .name("legion-hash".to_owned())
+                    .spawn_scoped(scope, work)
+                    .ok()
+            })
+            .collect();
+        // This thread takes blocks too, so the work is done even if no helper could start.
+        let mut parts = vec![work()];
+        parts.extend(started.into_iter().map(|helper| {
+            helper
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("a hashing thread stopped")))
+        }));
+        parts
+    });
+    let mut hashed = Vec::new();
+    for part in parts {
+        match part? {
+            Some(part) => hashed.extend(part),
+            None => return Ok(None),
+        }
+    }
+    hashed.sort_unstable_by_key(|(index, _)| *index);
+    Ok(Some(hashed.into_iter().map(|(_, hash)| hash).collect()))
 }
 
 /// How many threads may help hash big files at once, across the process, on a machine with
