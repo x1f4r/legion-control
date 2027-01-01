@@ -4698,7 +4698,8 @@ fn snapshot_transfers(items: &[TransferRecord]) -> Vec<DeviceTransfer> {
 }
 
 /// Drops the oldest finished transfers past the limit. A batch in `open` still owes its notice,
-/// which counts every member, so those stay until it is given.
+/// which counts every member, so those stay until it is given. A share that can still be retried
+/// needs to know what has arrived, so all of it stays or goes, by its newest member.
 fn prune_terminal_locked(
     items: &mut Vec<TransferRecord>,
     open: &HashSet<String>,
@@ -4707,21 +4708,38 @@ fn prune_terminal_locked(
         r.transfer.state.is_terminal()
             && r.transfer.batch.as_ref().is_none_or(|b| !open.contains(b))
     };
-    let terminal_count = items.iter().filter(|r| droppable(r)).count();
-    if terminal_count <= MAX_RETAINED_TERMINAL {
-        return Vec::new();
-    }
-    let mut to_drop = terminal_count - MAX_RETAINED_TERMINAL;
-    let mut pruned = Vec::with_capacity(to_drop);
-    let mut kept = Vec::with_capacity(items.len() - to_drop);
-    for rec in items.drain(..) {
-        if to_drop > 0 && droppable(&rec) {
-            to_drop -= 1;
-            pruned.push(rec);
-        } else {
-            kept.push(rec);
+    // Whether each share with something left to send is kept, once that is known.
+    let mut retryable: HashMap<String, Option<bool>> = HashMap::new();
+    for rec in items.iter() {
+        let state = rec.transfer.state;
+        if let Some((share, _)) = share::share_of(&rec.transfer)
+            && !matches!(state, TransferState::Done | TransferState::Cancelled)
+        {
+            let kept = retryable.entry(share.to_owned()).or_default();
+            if !droppable(rec) {
+                *kept = Some(true);
+            }
         }
     }
+    let mut finished = 0;
+    let mut pruned = Vec::new();
+    let mut kept = Vec::with_capacity(items.len());
+    for rec in items.drain(..).rev() {
+        if !droppable(&rec) {
+            kept.push(rec);
+            continue;
+        }
+        let fits = finished < MAX_RETAINED_TERMINAL;
+        let share = share::share_of(&rec.transfer).and_then(|(id, _)| retryable.get_mut(id));
+        if share.map_or(fits, |whole| *whole.get_or_insert(fits)) {
+            finished += 1;
+            kept.push(rec);
+        } else {
+            pruned.push(rec);
+        }
+    }
+    kept.reverse();
+    pruned.reverse();
     *items = kept;
     pruned
 }

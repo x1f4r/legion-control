@@ -235,7 +235,7 @@ pub fn share_item_path(share_id: &str, n: u32) -> String {
 }
 
 /// The share and item number of an upload whose source is a held shared file.
-fn share_of(t: &DeviceTransfer) -> Option<(&str, u32)> {
+pub(super) fn share_of(t: &DeviceTransfer) -> Option<(&str, u32)> {
     if t.direction != TransferDirection::Upload {
         return None;
     }
@@ -1790,33 +1790,113 @@ mod tests {
         );
     }
 
+    /// Item `i` of share `s-<batch>` as the queue records it.
+    fn member(batch: &str, i: u32, state: TransferState) -> TransferRecord {
+        let mut r = new_upload_record(
+            format!("{batch}-{i}"),
+            "tower",
+            FOLDER,
+            PickedUploadFile {
+                local_path: share_item_path(&format!("s-{batch}"), i),
+                name: format!("{i}.jpg"),
+                size: 1,
+                mime: None,
+            },
+            "2026-12-04T00:00:00Z",
+            false,
+            Some(batch.into()),
+        );
+        r.transfer.state = state;
+        r
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_long_share_sends_only_what_failed() {
+        let h = harness();
+        {
+            let mut guard = lock(&h.mgr.state);
+            let states = (0..250).map(|i| match i {
+                249 => TransferState::Failed,
+                _ => TransferState::Done,
+            });
+            guard.items = (0..).zip(states).map(|(i, s)| member("a", i, s)).collect();
+        }
+        h.platform.sources.lock().unwrap().insert(
+            share_item_path("s-a", 249),
+            SourceSpec::Bytes(Arc::new(data(20, 3))),
+        );
+        // Another share goes out before the person comes back to the first.
+        offer_share(&h, "s-b", &[("b.txt", Some(data(30, 1)))]);
+        assert_eq!(h.mgr.share_pending().await.unwrap().unwrap().id, "s-b");
+        let other = h
+            .mgr
+            .share_send("s-b", "tower".into(), FOLDER.into())
+            .await
+            .unwrap();
+        wait_all_terminal(&h.mgr, &other.ids).await;
+
+        let again = h
+            .mgr
+            .share_send("s-a", "tower".into(), FOLDER.into())
+            .await
+            .unwrap();
+        assert_eq!(again.count, 1, "the others have arrived already");
+        assert_eq!(again.ids.len(), 250);
+        wait_all_terminal(&h.mgr, &again.ids).await;
+        wait_until("the notice of the retry", || {
+            let notices = h.platform.notices.lock().unwrap();
+            notices.iter().any(|n| n.text == "250 items in Downloads")
+        })
+        .await;
+    }
+
+    #[test]
+    fn a_share_with_something_to_retry_leaves_the_history_whole() {
+        let prune = |items: &mut Vec<TransferRecord>| {
+            prune_terminal_locked(items, &HashSet::new())
+                .iter()
+                .map(|r| r.transfer.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let done = |batch: &str, count: u32| {
+            (0..count)
+                .map(|i| member(batch, i, TransferState::Done))
+                .collect::<Vec<_>>()
+        };
+        let long = |last: TransferState| {
+            let mut items = done("old", 249);
+            items.push(member("old", 249, last));
+            items
+        };
+
+        let mut items = long(TransferState::Failed);
+        items.extend(done("new", 199));
+        assert!(prune(&mut items).is_empty());
+        // Once there are enough newer ones it goes, and with all it has.
+        items.extend(done("newer", 1));
+        assert_eq!(prune(&mut items).len(), 250);
+        assert_eq!(items.len(), 200);
+
+        // One that is being sent again stays however old it is.
+        let mut items = long(TransferState::Running);
+        items.extend(done("new", 300));
+        assert!(prune(&mut items).iter().all(|id| id.starts_with("new-")));
+
+        // With nothing left to retry, each counts for itself.
+        let mut items = long(TransferState::Cancelled);
+        assert_eq!(prune(&mut items).len(), 50);
+    }
+
     #[test]
     fn an_early_failure_in_a_long_share_is_still_counted() {
-        let member = |i: u32, state: TransferState| {
-            let mut r = new_upload_record(
-                format!("t{i}"),
-                "tower",
-                "~/Downloads",
-                PickedUploadFile {
-                    local_path: share_item_path("s-long", i),
-                    name: format!("{i}.jpg"),
-                    size: 1,
-                    mime: None,
-                },
-                "2026-12-04T00:00:00Z",
-                false,
-                Some("long".into()),
-            );
-            r.transfer.state = state;
-            r
-        };
-        let mut items = vec![member(0, TransferState::Failed)];
-        items.extend((1..500).map(|i| member(i, TransferState::Done)));
+        let mut items = vec![member("long", 0, TransferState::Failed)];
+        items.extend((1..500).map(|i| member("long", i, TransferState::Done)));
         let open = HashSet::from(["long".to_owned()]);
         assert!(prune_terminal_locked(&mut items, &open).is_empty());
         let members: Vec<&DeviceTransfer> = items.iter().map(|r| &r.transfer).collect();
         let notice = batch_notice("long", &members, "phone").unwrap();
         assert_eq!(notice.title, "499 of 500 sent to tower");
+        items[0].transfer.state = TransferState::Cancelled;
         assert_eq!(
             prune_terminal_locked(&mut items, &HashSet::new()).len(),
             300
