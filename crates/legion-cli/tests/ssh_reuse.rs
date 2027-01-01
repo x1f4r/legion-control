@@ -159,6 +159,17 @@ impl Pair {
         assert_eq!(std::fs::read_to_string(to).unwrap(), text);
     }
 
+    /// Whether the `ssh` used here understands its configuration.
+    fn reads_config(&self) -> bool {
+        let question = Command::new(self.sshd.ssh_bin())
+            .arg("-F")
+            .arg(&self.ssh_config)
+            .args(["-G", "pi"])
+            .output()
+            .unwrap();
+        question.status.success()
+    }
+
     /// How many connections `sshd` has let in.
     fn connections(&self) -> usize {
         self.sshd.logs().matches("Accepted publickey").count()
@@ -543,9 +554,13 @@ fn nothing_is_shared_where_it_was_switched_off_or_set_up_already() {
         "PermitLocalCommand yes\n  LocalCommand true",
         // What it says can be another thing by the time of the connection.
         "Match exec true\n  Port 1",
-        "Match localnetwork 192.0.2.0/24\n  Port 1",
+        "Match LocalNetwork 192.0.2.0/24\n  Port 1",
     ] {
         std::fs::write(&pair.ssh_config, format!("{config}  {own}\n")).unwrap();
+        // An `ssh` from before 2023 does not know this one and refuses to connect at all.
+        if own.contains("LocalNetwork") && !pair.reads_config() {
+            continue;
+        }
         std::fs::write(&pair.calls, "").unwrap();
         pair.ask();
         let calls = std::fs::read_to_string(&pair.calls).unwrap();

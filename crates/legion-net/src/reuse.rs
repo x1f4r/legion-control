@@ -514,9 +514,9 @@ const EVERYBODYS_KNOWN_HOSTS: [&str; 3] = [
     "/usr/local/etc/ssh/ssh_known_hosts",
 ];
 
-/// Whether `files` can only mean one list of files. `ssh -G` prints one file with a space in its
-/// name like two, so more than one are only taken if they are what `ssh` uses when nobody says,
-/// which for a user is in `home`.
+/// Whether `files` means one list of files. `ssh -G` prints one file with a space in its name like
+/// two, so more than one are only taken if they are what `ssh` uses when nobody says, which for a
+/// user is in `home`. One file that is called like those two together is still taken for them.
 fn is_one_list(files: &str, home: Option<&Path>) -> bool {
     let first = files.split(' ').next().unwrap_or_default();
     let usual = EVERYBODYS_KNOWN_HOSTS.contains(&first)
@@ -527,11 +527,14 @@ fn is_one_list(files: &str, home: Option<&Path>) -> bool {
 
 /// Whether the `ssh` that connects can come to another configuration than the one that was asked a
 /// moment before, and so to another machine: a command in it decides, or the network this one is
-/// in. `notes` is what `ssh -vv -G` says about how it read the configuration.
+/// in. `notes` is what `ssh -vv -G` says about how it read the configuration, which it repeats as
+/// it was written, in capitals or not.
 fn can_change(notes: &str) -> bool {
-    notes.lines().any(|line| {
-        line.contains("Executing command:")
-            || (line.contains("checking match for") && line.contains("localnetwork"))
+    notes.to_lowercase().lines().any(|line| {
+        line.contains("executing command:")
+            || (line.contains("checking match for")
+                // The end is missing when the line was too long for `ssh` to say all of it.
+                && (line.contains("localnetwork") || !line.contains("' host ")))
     })
 }
 
@@ -701,6 +704,8 @@ mod tests {
         for more in [
             "debug1: Executing command: 'at-home'",
             "debug2: checking match for 'localnetwork 192.0.2.0/24' host pi originally pi",
+            "debug2: checking match for 'LocalNetwork 192.0.2.0/24' host pi originally pi",
+            "debug2: checking match for 'host pi,one,two,thr",
         ] {
             assert!(can_change(&format!("{plain}{more}\n")), "{more}");
         }
