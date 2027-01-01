@@ -235,7 +235,7 @@ function assertNear(actual, expected, tolerance, label) {
   );
 }
 
-function assertSplitAligned(m, label, { expectRightContent = true, expectMatchingFirstTop = true, expectRightFactAlignedWithList = false } = {}) {
+function assertSplitAligned(m, label, { expectRightContent = true, expectMatchingFirstTop = true, expectRightFactAlignedWithList = false, expectRightLabel = true } = {}) {
   assert.equal(m.hasTopHeader, false, `${label}: header.top must be absent in wide split mode`);
   assert.equal(m.hasSplit, true, `${label}: .split must be mounted`);
   assert.equal(m.dividerWidth, 1, `${label}: 1px divider expected between panes`);
@@ -257,7 +257,7 @@ function assertSplitAligned(m, label, { expectRightContent = true, expectMatchin
     ['leftToolsRow', m.leftToolsRow],
     ['rightToolsRow', m.rightToolsRow],
     ['leftLabelRow', m.leftLabelRow],
-    ['rightLabelRow', m.rightLabelRow],
+    ...(expectRightLabel ? [['rightLabelRow', m.rightLabelRow]] : []),
   ]) {
     assert.ok(
       rowBox.scrollHeight <= rowBox.clientHeight + 1,
@@ -270,9 +270,14 @@ function assertSplitAligned(m, label, { expectRightContent = true, expectMatchin
   assertNear(m.leftTitleRow.height, m.rightTitleRow.height, 1, `${label} title row height`);
   assertNear(m.leftToolsRow.top, m.rightToolsRow.top, 1, `${label} tools row top`);
   assertNear(m.leftToolsRow.height, m.rightToolsRow.height, 1, `${label} tools row height`);
-  assertNear(m.leftLabelRow.top, m.rightLabelRow.top, 1, `${label} label row top`);
-  assertNear(m.leftLabelRow.height, m.rightLabelRow.height, 1, `${label} label row height`);
-  assertNear(m.leftBody.top, m.rightBody.top, 1, `${label} body row top`);
+  if (expectRightLabel) {
+    assertNear(m.leftLabelRow.top, m.rightLabelRow.top, 1, `${label} label row top`);
+    assertNear(m.leftLabelRow.height, m.rightLabelRow.height, 1, `${label} label row height`);
+    assertNear(m.leftBody.top, m.rightBody.top, 1, `${label} body row top`);
+  } else {
+    // A detail with nothing to say above its content leaves no gap there.
+    assertNear(m.leftLabelRow.top, m.rightBody.top, 1, `${label} detail starts at the label row`);
+  }
 
   // Scrollbar gutters reserved on both bodies.
   assert.ok(m.leftBodyGutter.includes('stable'), `${label}: left body scrollbar-gutter should be stable (got "${m.leftBodyGutter}")`);
@@ -321,8 +326,10 @@ function assertSplitAligned(m, label, { expectRightContent = true, expectMatchin
     }
 
     // Both label rows sit on one baseline within 1 px.
-    assert.ok(m.leftLabelBase && m.rightLabelBase, `${label}: both label rows must render text`);
-    assertNear(m.leftLabelBase.baseline, m.rightLabelBase.baseline, 1, `${label} label baseline`);
+    if (expectRightLabel) {
+      assert.ok(m.leftLabelBase && m.rightLabelBase, `${label}: both label rows must render text`);
+      assertNear(m.leftLabelBase.baseline, m.rightLabelBase.baseline, 1, `${label} label baseline`);
+    }
 
     if (m.rightLabelFactBase) {
       assertNear(m.rightLabelBase.baseline, m.rightLabelFactBase.baseline, 1, `${label} right label vs fact baseline`);
@@ -382,10 +389,10 @@ const TABS = [
       await page.locator('.split-right h2.pane-title', { hasText: 'tower' }).waitFor();
       await page.locator('.split-right .list .gauge').first().waitFor();
       // Counts sit on the section labels they describe ("ON … 3", "OFF … 2").
-      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'ON');
+      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'On');
       assert.equal(await page.locator('.split-left .split-label-fact').innerText(), '3');
       assert.equal(
-        await page.locator('.split-left .label-row', { hasText: 'OFF' }).locator('.label-fact').innerText(),
+        await page.locator('.split-left .label-row', { hasText: 'Off' }).locator('.label-fact').innerText(),
         '2',
       );
     },
@@ -400,11 +407,11 @@ const TABS = [
       await page.locator('.split-right .split-fact', { hasText: /items/ }).waitFor();
       await page.locator('.split-right .split-body .list .row').first().waitFor();
       // When PINNED is first, its label has no machines fact; "3 ON" sits on the MACHINES label.
-      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'PINNED');
+      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'Pinned');
       assert.equal(await page.locator('.split-left .split-label-fact').count(), 0);
       assert.equal(
-        await page.locator('.split-left .label-row', { hasText: 'MACHINES' }).locator('.label-fact').innerText(),
-        '3 ON',
+        await page.locator('.split-left .label-row', { hasText: 'Machines' }).locator('.label-fact').innerText(),
+        '3 on',
       );
     },
     expectRightFactAlignedWithList: true,
@@ -416,7 +423,7 @@ const TABS = [
       await page.locator('.split-left .pane-title', { hasText: 'Activity' }).waitFor();
       await page.locator('.split-right .pane-title', { hasText: 'Photo backup' }).waitFor();
       await page.locator('.split-right .split-body .list').first().waitFor();
-      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'RUNNING NOW');
+      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'Running now');
       assert.equal(await page.locator('.split-left .split-label-fact').innerText(), '2');
     },
     expectRightFactAlignedWithList: true,
@@ -428,7 +435,7 @@ const TABS = [
       await page.locator('.split-left .pane-title', { hasText: 'Settings' }).waitFor();
       await page.locator('.split-right .pane-title', { hasText: /This / }).waitFor();
       await page.locator('.split-right .split-body .list').first().waitFor();
-      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'GENERAL');
+      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'General');
       assert.equal(await page.locator('.split-left .split-label-fact').count(), 0);
     },
     expectRightFactAlignedWithList: false,
@@ -447,6 +454,7 @@ const TABS = [
     expectRightFactAlignedWithList: false,
     // Tools detail starts with a description paragraph before the first form card.
     expectMatchingFirstTop: false,
+    expectRightLabel: false,
   },
 ];
 
@@ -472,6 +480,7 @@ for (const vp of VIEWPORTS) {
           expectRightContent: true,
           expectMatchingFirstTop: tab.expectMatchingFirstTop !== false,
           expectRightFactAlignedWithList: tab.expectRightFactAlignedWithList,
+          expectRightLabel: tab.expectRightLabel !== false,
         });
 
         if (tab.name === 'files' && vp.width === 1100) {
@@ -550,6 +559,9 @@ edgeCaseTest(
       expectMatchingFirstTop: true,
       expectRightFactAlignedWithList: true,
     });
+    // The name just fits at this width, so narrow the window until it cannot.
+    await edgePage.setViewportSize({ width: 1100, height: 900 });
+    await waitForLayoutSettled(edgePage, 2);
     const longTitleTruncated = await edgePage.evaluate(() => {
       const el = document.querySelector('.split-right .pane-title-text');
       const fact = document.querySelector('.split-right .split-fact');

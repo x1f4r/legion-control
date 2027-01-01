@@ -13,7 +13,7 @@ browserTest('Shell: Jump to, keyboard and Back, filters and stable folder contro
       await page.goto(server.url + '/?mock#/machines');
       await page.locator('a.machine').first().waitFor();
       const jump = page.getByRole('button', { name: 'Jump to', exact: true });
-      const field = page.getByRole('combobox', { name: 'Find a destination' });
+      const field = page.getByRole('combobox', { name: 'Jump to' });
       await jump.click();
       await field.fill('xyznoresult');
       await page.locator('.jump [role=status]').waitFor();
@@ -42,9 +42,12 @@ browserTest('Shell: Jump to, keyboard and Back, filters and stable folder contro
       await waitForLayoutSettled(page);
       assert.ok(await field.isVisible(), 'A pending route notification must not dismiss Jump to');
       await field.fill('tower reboot');
-      await page.getByRole('option', { name: /tower.*Power/i }).waitFor();
+      await page.getByRole('option', { name: 'Restart tower', exact: true }).waitFor();
       await field.fill('tower files');
-      assert.equal(await page.getByRole('option').count(), 1);
+      assert.deepEqual(await page.getByRole('option').allInnerTexts(), [
+        'Files on tower',
+        'Search files for “tower files”',
+      ]);
       await field.press('Enter');
       await page.locator('.folder-trail').waitFor();
       assert.match(new URL(page.url()).hash, /^#\/files\/tower\//);

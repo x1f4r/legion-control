@@ -225,7 +225,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   assert.equal(await page.locator('header.top .chip').count(), 0);
   assert.equal(await page.locator('button[aria-label="Refresh"]').count(), 0);
   await page.locator('header.top a[aria-label="Settings"]').waitFor();
-  assert.equal(await page.locator('nav.nav a').count(), 4, 'Root bottom bar has 4 places');
+  assert.equal(await page.locator('nav.nav a').count(), 3, 'The bottom bar has three places');
 
   const towerCard = page.locator('a.machine', { hasText: 'tower' });
   await towerCard.waitFor();
@@ -249,28 +249,28 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await dispatchSwipe(page, 'main.main', { startX: 195, startY: 160, endX: 195, endY: 280 });
   await page.getByText('2 are on').waitFor({ timeout: 10_000 });
 
-  // Horizontal swipe across root places: Machines -> Files -> Activity -> Actions -> Activity -> Files -> Machines.
+  // Horizontal swipe across root places: Machines -> Files -> Activity -> Files -> Machines.
   await dispatchSwipe(page, 'main.main', { startX: 300, startY: 360, endX: 100, endY: 365 });
   await page.locator('header.top h1', { hasText: 'Files' }).waitFor();
   await dispatchSwipe(page, 'main.main', { startX: 300, startY: 360, endX: 100, endY: 365 });
-  await page.locator('header.top h1', { hasText: 'Activity' }).waitFor();
-  await dispatchSwipe(page, 'main.main', { startX: 300, startY: 360, endX: 100, endY: 365 });
-  await page.locator('header.top h1', { hasText: 'Actions' }).waitFor();
-  await dispatchSwipe(page, 'main.main', { startX: 100, startY: 360, endX: 300, endY: 365 });
   await page.locator('header.top h1', { hasText: 'Activity' }).waitFor();
   await dispatchSwipe(page, 'main.main', { startX: 100, startY: 360, endX: 300, endY: 365 });
   await page.locator('header.top h1', { hasText: 'Files' }).waitFor();
   await dispatchSwipe(page, 'main.main', { startX: 100, startY: 360, endX: 300, endY: 365 });
   await page.locator('header.top h1', { hasText: 'Machines' }).waitFor();
 
-  // Open busy machine (pi) -> bottom nav becomes 4 machine parts (Overview, Files, Power, More).
+  // Open busy machine (pi): the bottom bar keeps its three places, the sections are tabs.
   await piCard.click();
-  assert.equal(await page.locator('nav.nav.parts a').count(), 4);
+  await page.getByRole('tab', { name: 'Overview' }).waitFor();
+  assert.deepEqual(
+    await page.getByRole('tab').allInnerTexts(),
+    ['Overview', 'Files', 'Command', 'Services', 'Projects', 'Activity'],
+  );
+  assert.equal(await page.locator('nav.nav a').count(), 3, 'The bottom bar stays the same inside a machine');
   await page.getByText('agents: busy: 1239887 worker').waitFor({ timeout: 5_000 });
   await assertNoToolNames(page, 'real phone pi overview');
-  await page.locator('nav.nav.parts a', { hasText: 'Power' }).click();
-  await page.getByText('Loading power state…').waitFor({ state: 'hidden' });
-  await page.getByText('agents: busy: 1239887 worker').waitFor({ timeout: 5_000 });
+  await page.getByRole('button', { name: 'Power, pi' }).click();
+  await page.locator('dialog.menu').getByRole('button', { name: 'Shut down' }).waitFor();
   await assertNoToolNames(page, 'real phone pi power');
 
   // Dry-run refusal on busy pi in plain mode: neutral notice, plain sentence, collapsed "More", no commands.
@@ -288,6 +288,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await maybeShot(page, 'real-phone-dark-power-refusal-plain');
   await piDialog.getByRole('button', { name: 'Cancel' }).click();
   await piDialog.waitFor({ state: 'hidden' });
+  await page.getByText('agents: busy: 1239887 worker').waitFor({ timeout: 5_000 });
 
   // Back to Machines and open tower.
   await page.locator('header.top button[aria-label="Back"]').click();
@@ -306,7 +307,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
 
   // Horizontal swipe across machine parts: Overview -> Files; opens same Files browser at tower.
   await dispatchSwipe(page, 'main.main', { startX: 300, startY: 360, endX: 100, endY: 362 });
-  await page.locator('nav.nav.parts a[aria-current="page"]', { hasText: 'Files' }).waitFor();
+  await page.locator('[role=tab][aria-selected="true"]', { hasText: 'Files' }).waitFor();
   await page.locator('.list a.row', { hasText: 'docs' }).waitFor();
   assert.equal(
     await page.locator('.older-note').count(),
@@ -344,7 +345,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await page.locator('.viewer-top button[aria-label="Close"]').click();
   await page.locator('.viewer').waitFor({ state: 'hidden' });
   await page.goto(`${server.url}/#/machines/tower/power`, { waitUntil: 'domcontentloaded' });
-  await page.getByText('Loading power state…').waitFor({ state: 'hidden' });
+  await page.locator('dialog.menu').waitFor();
   await page.getByRole('button', { name: 'Sleep', exact: true }).waitFor();
   await page.getByRole('button', { name: 'Restart', exact: true }).waitFor();
   await page.getByRole('button', { name: 'Shut down', exact: true }).waitFor();
@@ -366,21 +367,21 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await towerPlainDialog.getByRole('button', { name: 'Cancel' }).click();
   await towerPlainDialog.waitFor({ state: 'hidden' });
 
-  // More -> Command (docked at bottom with "Keep running after I leave" + "Name it").
-  await page.locator('nav.nav.parts a', { hasText: 'More' }).click();
-  await assertNoToolNames(page, 'real phone tower more');
-  await page.locator('a.row', { hasText: 'Command' }).click();
+  // Command (docked at bottom with "Keep running after I leave" and a name for the task).
+  await page.getByRole('tab', { name: 'Command' }).click();
   await page.locator('.dock input[aria-label="Command"]').waitFor();
   await page.locator('.dock input[aria-label="Command"]').fill('echo hello-stream-one; sleep 0.15; echo hello-stream-two');
   await page.locator('.dock button[type="submit"]').click();
-  await page.locator('pre.out').getByText('Finished').waitFor({ timeout: 10_000 });
+  // The time it took replaces "Running" once the command is over.
+  await page.locator('.run-meta:not([role=status])', { hasText: /\d/ }).waitFor({ timeout: 10_000 });
+  assert.match(await page.locator('.run-cmd').innerText(), /^echo hello-stream-one/);
   const runOut = await page.locator('pre.out').innerText();
-  assert.match(runOut, /\nhello-stream-one\n/);
+  assert.match(runOut, /^hello-stream-one\n/);
   assert.match(runOut, /\nhello-stream-two/);
-  assert.match(runOut, /Finished/);
+  assert.equal(await page.locator('.run-meta.failed').count(), 0);
   await maybeShot(page, 'real-phone-dark-machine-command');
 
-  // Start a named background job using "Keep running after I leave" + "Name it".
+  // Start a named background job using "Keep running after I leave" and a name.
   await page.getByLabel(/Keep running after I leave/i).check();
   await page.getByLabel('Name for background task').fill('Stream check');
   await page.locator('.dock input[aria-label="Command"]').fill('echo job-live-line; sleep 30');
@@ -403,7 +404,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await page.getByLabel('Name for background task').fill('');
   await page.locator('.dock input[aria-label="Command"]').fill('echo secret-shell-cmd-token');
   await page.locator('.dock button[type="submit"]').click();
-  await page.locator('.notice', { hasText: 'Started Command' }).waitFor({ timeout: 10_000 });
+  await page.locator('.run-job', { hasText: 'Started Command' }).waitFor({ timeout: 10_000 });
 
   // Activity screen in plain mode: shows "Stream check" and "Command", NO raw shell command, NO exit 0.
   await page.goto(`${server.url}/#/activity`, { waitUntil: 'domcontentloaded' });
@@ -416,13 +417,17 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await assertNoToolNames(page, 'real phone plain activity');
   await maybeShot(page, 'real-phone-dark-activity-plain');
 
-  // Actions screen: tiles + bottom-docked search, NO All tools while Technical details is off.
-  await page.locator('nav.nav a', { hasText: 'Actions' }).click();
-  await page.locator('.dock input[aria-label="Find something to do"]').waitFor();
-  await page.locator('.tile[href="#/actions/restart"]').waitFor();
-  assert.equal(await page.locator('a.row', { hasText: 'All tools' }).count(), 0);
+  // "Jump to" finds every action, and no tools while Technical details is off.
+  await page.getByRole('button', { name: 'Jump to', exact: true }).click();
+  const jumpField = page.getByRole('combobox', { name: 'Jump to' });
+  await jumpField.fill('tools');
+  await page.locator('.jump [role=status]').waitFor();
+  await jumpField.fill('restart tower');
+  await page.getByRole('option', { name: 'Restart tower', exact: true }).waitFor();
   await assertNoToolNames(page, 'real phone plain actions');
   await maybeShot(page, 'real-phone-dark-actions');
+  await jumpField.press('Escape');
+  await jumpField.waitFor({ state: 'detached' });
 
   // Settings via top-right gear: turn Technical details on, inspect Appearance live, check This browser.
   await page.locator('header.top a[aria-label="Settings"]').click();
@@ -454,9 +459,9 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await page.locator('.state', { hasText: 'exit 0' }).first().waitFor({ timeout: 10_000 });
   await maybeShot(page, 'real-phone-dark-activity-tech');
 
-  // Actions in technical mode shows All tools -> fan-out meta.version & power.restart dry-run + sheet.
-  await page.locator('nav.nav a', { hasText: 'Actions' }).click();
-  await page.locator('a.row', { hasText: 'All tools' }).click();
+  // Technical mode adds All tools -> fan-out meta.version & power.restart dry-run + sheet.
+  await page.getByRole('button', { name: 'Jump to', exact: true }).click();
+  await page.getByRole('option', { name: 'All tools' }).click();
   await page.getByLabel('Search tools').fill('token.add');
   await page.locator('a.row.off', { hasText: 'token.add' }).waitFor();
   await page.getByLabel('Search tools').fill('meta.version');
@@ -518,9 +523,11 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await wide.getByText('Stream check').first().waitFor({ timeout: 10_000 });
   await maybeShot(wide, 'real-wide-dark-activity');
 
-  await wide.locator('nav.nav a', { hasText: 'Actions' }).click();
-  await wide.locator('.tile[href="#/actions/restart"]').waitFor();
+  await wide.getByRole('button', { name: 'Jump to', exact: true }).click();
+  await wide.getByRole('option', { name: 'Check machines' }).waitFor();
   await maybeShot(wide, 'real-wide-dark-actions');
+  await wide.keyboard.press('Escape');
+  await wide.locator('.jump').waitFor({ state: 'detached' });
 
   await wide.locator('nav.nav a.last', { hasText: 'Settings' }).click();
   await wide.getByText('Forget this browser').waitFor();
@@ -622,9 +629,10 @@ for (const [label, viewport] of mockViewports) {
       await p.locator('.swipe-action', { hasText: 'Stop' }).waitFor();
     }
 
-    // Mock Actions + Which machine?
+    // The address of the former Actions page opens the same index as "Jump to".
     await p.goto(`${server.url}/?mock#/actions`, { waitUntil: 'domcontentloaded' });
-    await p.locator('.tile', { hasText: 'Sleep' }).waitFor();
+    await p.getByRole('combobox', { name: 'Jump to' }).fill('sleep');
+    await p.getByRole('option', { name: 'Sleep tower' }).waitFor();
     await assertNoToolNames(p, `mock ${label} actions plain`);
     await maybeShot(p, `mock-${label}-dark-actions`);
     if (SHOTS_DIR) {
@@ -686,17 +694,20 @@ for (const [label, viewport] of mockViewports) {
     await assertNoToolNames(p, `mock ${label} activity empty`);
     await maybeShot(p, `mock-${label}-dark-activity-empty`);
 
-    // Mock limited role: groups with zero allowed actions (Power, Run) are hidden; remaining groups show cleanly.
+    // A limited role finds what it may do and nothing it may not.
     await p.goto(`${server.url}/?mock=limited#/actions`, { waitUntil: 'domcontentloaded' });
-    await p.locator('.tile', { hasText: 'Browse' }).waitFor();
-    assert.equal(await p.locator('.label', { hasText: /^Power$/i }).count(), 0, 'Power group should be hidden when none allowed');
-    assert.equal(await p.locator('.label', { hasText: /^Run$/i }).count(), 0, 'Run group should be hidden when none allowed');
+    const limitedField = p.getByRole('combobox', { name: 'Jump to' });
+    await limitedField.fill('tower');
+    await p.getByRole('option', { name: 'Files on tower' }).waitFor();
+    assert.equal(await p.getByRole('option', { name: /^(Sleep|Restart|Shut down|Run a command)/ }).count(), 0);
+    await limitedField.fill('');
     await assertNoToolNames(p, `mock ${label} actions limited`);
     await maybeShot(p, `mock-${label}-dark-actions-limited`);
 
-    // Mock role with zero actions allowed anywhere: one calm sentence.
+    // A role with no actions at all still finds the places.
     await p.goto(`${server.url}/?mock=none#/actions`, { waitUntil: 'domcontentloaded' });
-    await p.getByText('This device is not allowed to run actions here.').waitFor();
+    await p.getByRole('option', { name: 'Settings', exact: true }).waitFor();
+    assert.equal(await p.getByRole('option', { name: /machine|Copy|Update/ }).count(), 0);
     await assertNoToolNames(p, `mock ${label} actions empty`);
     await maybeShot(p, `mock-${label}-dark-actions-empty`);
 
@@ -1184,7 +1195,7 @@ fleetConnectionsTest('update states in About and the notice after an update', as
   const updateRow = p.locator('.update-note');
   await updateRow.waitFor();
   assert.equal(await updateRow.locator('.btn').count(), 0, 'Post-update row must not contain bordered buttons');
-  assert.equal(await p.locator('nav.nav a').count(), 4, 'Root bottom bar has 4 tabs alongside update notice');
+  assert.equal(await p.locator('nav.nav a').count(), 3, 'The bottom bar keeps its places beside the update notice');
   await maybeShot(p, 'mock-phone-dark-updated');
   await updateRow.locator('.update-note-link').click();
   await p.locator('.sheet').getByText('What is new in 0.2.0').waitFor();

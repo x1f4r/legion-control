@@ -1,7 +1,6 @@
-// Technical All tools view and schema-driven tool runner (reused by Actions and Settings).
+// All tools (technical mode) and the form that runs one tool, which Actions and Settings share.
 
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
-import { Icon } from '../icons.js';
 import { CodeText, Notice, ResultView } from './common.js';
 import { SplitView } from './split-view.js';
 import { parentFilePath } from '../lib/files.js';
@@ -39,8 +38,16 @@ function FieldHelp({ description }) {
   `;
 }
 
-function FieldInput({ field, value, onChange, error, idPrefix }) {
+/** `if_exists` as a person would say it: "If exists". Technical mode keeps the argument's own name. */
+function fieldLabel(name, technical) {
+  if (technical) return name;
+  const words = name.replace(/_/g, ' ');
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function FieldInput({ field, value, onChange, error, idPrefix, technical }) {
   const id = `${idPrefix}-${field.name}`;
+  const label = fieldLabel(field.name, technical);
   const placeholder =
     field.defaultValue !== undefined ? String(field.defaultValue) : undefined;
   const helpParts = splitFirstSentence(field.description);
@@ -50,8 +57,7 @@ function FieldInput({ field, value, onChange, error, idPrefix }) {
       <div>
         <label class="switch" htmlFor=${id}>
           <span>
-            <span class="mono">${field.name}</span>
-            ${field.required ? html` <em class="dim">required</em>` : null}
+            <span class=${technical ? 'mono' : undefined}>${label}</span>
             ${helpParts.first
               ? html`<small class="help"><${CodeText} text=${helpParts.first} /></small>`
               : null}
@@ -81,8 +87,8 @@ function FieldInput({ field, value, onChange, error, idPrefix }) {
     return html`
       <div class="field">
         <span>
-          ${field.name}
-          <em>${field.required ? 'required' : 'optional'}</em>
+          ${label}
+          ${field.required ? null : html`<em>optional</em>`}
         </span>
         <${FieldHelp} description=${field.description} />
         <div class="nested">
@@ -94,6 +100,7 @@ function FieldInput({ field, value, onChange, error, idPrefix }) {
                 value=${obj[sub.name]}
                 onChange=${(nextVal) => onChange({ ...obj, [sub.name]: nextVal })}
                 idPrefix=${id}
+                technical=${technical}
               />
             `,
           )}
@@ -107,8 +114,8 @@ function FieldInput({ field, value, onChange, error, idPrefix }) {
     <div class="field">
       <label htmlFor=${id} class="field-label">
         <span>
-          ${field.name}
-          <em>${field.required ? 'required' : 'optional'}</em>
+          ${label}
+          ${field.required ? null : html`<em>optional</em>`}
         </span>
       </label>
       ${field.kind === 'enum'
@@ -446,7 +453,7 @@ export function ToolDetail({
       ${!hideTargetPicker
         ? html`
             <label class="field" htmlFor="tool-target-on">
-              <span>on <em>where to run it</em></span>
+              <span>Run on</span>
               <select
                 id="tool-target-on"
                 value=${targetMode}
@@ -462,7 +469,7 @@ export function ToolDetail({
                 ${remoteMachines.map((m) => {
                   const suffix =
                     m.status === 'asking' || m.asking
-                      ? ' (checking…)'
+                      ? ' (checking)'
                       : !m.reachable
                         ? ' (off)'
                         : '';
@@ -478,19 +485,19 @@ export function ToolDetail({
                     `
                   : null}
                 ${machineNames.length > 1
-                  ? html`<option value="multi">Choose several machines…</option>`
+                  ? html`<option value="multi">Several machines</option>`
                   : null}
               </select>
               ${isSingleRemote
                 ? html`
                     <small>
-                      ${`Showing tools from ${localNode}; ${targetMode} checks its own tools and permissions when you run.`}
+                      ${`${targetMode} checks its own tools and permissions.`}
                     </small>
                   `
                 : targetMode === 'all' && skippedNames.length > 0
                   ? html`
                       <small>
-                        ${`Running on answering machines only; skipping ${skippedNames.join(', ')}.`}
+                        ${`Skips ${skippedNames.join(', ')}.`}
                       </small>
                     `
                   : null}
@@ -507,8 +514,8 @@ export function ToolDetail({
                   m.name === localNode || m.reachable
                     ? ''
                     : m.status === 'asking' || m.asking
-                      ? ' · checking…'
-                      : ' · off';
+                      ? ' (checking)'
+                      : ' (off)';
                 return html`
                   <button
                     type="button"
@@ -564,6 +571,7 @@ export function ToolDetail({
                   value=${values[field.name]}
                   error=${fieldErrors[field.name]}
                   idPrefix="arg"
+                  technical=${technical}
                   onChange=${(nextVal) =>
                     setValues((prev) => ({ ...prev, [field.name]: nextVal }))}
                 />
@@ -688,7 +696,6 @@ export function ToolsView({
                               <span class="title mono">
                                 <span>${tool.name}</span>
                                 <span class=${`chip fx ${tool.effect}`}>${tool.effect}</span>
-                                ${!tool.allowed ? html`<span class="chip">unavailable</span>` : null}
                               </span>
                               <span class="sub">
                                 ${tool.allowed
@@ -714,16 +721,10 @@ export function ToolsView({
           ? `${shownTools} of ${totalTools}`
           : String(totalTools)
         : null;
-    const selectedFamily = selectedTool ? selectedTool.name.split('.')[0] : null;
 
     return html`
       <${SplitView}
-        leftTitle=${html`
-          <a class="btn icon split-back" href="#/actions" aria-label="Back to Actions">
-            <${Icon} name="back" />
-          </a>
-          <span class="pane-title-text">All tools</span>
-        `}
+        leftTitle="All tools"
         leftFact=${toolsCountFact}
         leftTools=${searchInputEl}
         leftLabel=${groups[0]?.family || 'Tools'}
@@ -734,8 +735,6 @@ export function ToolsView({
               <span class=${`chip fx ${selectedTool.effect}`}>${selectedTool.effect}</span>
             `
           : null}
-        rightLabel=${selectedTool ? selectedFamily || 'Tool' : null}
-        rightLabelFact=${selectedTool && nodeInfo?.node ? nodeInfo.node : null}
         rightEmpty=${!selectedTool ? 'Choose a tool on the left.' : null}
         rightBody=${selectedTool
           ? html`

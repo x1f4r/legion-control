@@ -105,7 +105,7 @@ filesTabTest(
     // 1. Start on Machines, open Files 4th tab, inspect Files first screen.
     await page.goto(`${server.url}/?mock#/machines`, { waitUntil: 'domcontentloaded' });
     await page.getByText('3 are on, 2 are off').waitFor();
-    assert.equal(await page.locator('nav.nav a').count(), 4);
+    assert.equal(await page.locator('nav.nav a').count(), 3);
     await page.locator('nav.nav a', { hasText: 'Files' }).click();
     await page.locator('header.top h1', { hasText: 'Files' }).waitFor();
     await page.getByText('Pinned').waitFor();
@@ -1646,7 +1646,7 @@ browserTest(
     await maybeOldShot(page, '01-old-machine-overview');
 
     // 2. Open studio > Files -> search/sort/grid/more live in bottom thumb dock (not at top!).
-    await page.locator('nav.nav.parts a', { hasText: 'Files' }).click();
+    await page.getByRole('tab', { name: 'Files' }).click();
     await page.locator('.list a.row', { hasText: 'Documents' }).waitFor();
     assert.equal(await page.locator('.files-wide-tools').count(), 0, 'Phone machine > Files must not put tools at top');
     const dock = page.locator('.dock.tools');
@@ -1775,12 +1775,12 @@ browserTest(
     await assertNoPlainLeaks(page, 'old studio search');
     await maybeOldShot(page, '05-old-search');
 
-    // 8. Check Activity, Actions, and Settings with Technical details off for plain-mode cleanliness.
+    // 8. Check Activity, the action index, and Settings with Technical details off for plain-mode cleanliness.
     await page.goto(`${server.url}/?mock=multi,mixed#/activity`, { waitUntil: 'domcontentloaded' });
     await page.locator('header.top h1', { hasText: 'Activity' }).waitFor();
     await assertNoPlainLeaks(page, 'activity plain');
     await page.goto(`${server.url}/?mock=multi,mixed#/actions`, { waitUntil: 'domcontentloaded' });
-    await page.locator('header.top h1', { hasText: 'Actions' }).waitFor();
+    await page.getByRole('combobox', { name: 'Jump to' }).waitFor();
     await assertNoPlainLeaks(page, 'actions plain');
     await page.goto(`${server.url}/?mock=multi,mixed#/settings`, { waitUntil: 'domcontentloaded' });
     await page.locator('header.top h1', { hasText: 'Settings' }).waitFor();

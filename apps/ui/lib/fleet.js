@@ -466,6 +466,13 @@ export async function refreshFleetProgressive({
           updateMachine(targetKey(), (prev) => ({
             ...prev,
             system: power.system || prev.system,
+            // The power menu and Jump to offer the other systems and show what is about to happen.
+            power: {
+              targets: Array.isArray(power.targets) ? power.targets : [],
+              pending: power.pending || null,
+              sudo: Boolean(power.sudo),
+              at: now(),
+            },
             busyState,
             busyReasons,
             busy: (prev.runningJobs || 0) > 0 || busyState === 'busy',
