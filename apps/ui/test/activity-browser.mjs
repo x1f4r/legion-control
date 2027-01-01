@@ -163,7 +163,7 @@ browserTest('Stop on a row asks once, and only the second press stops it', async
   await sure.waitFor({ state: 'detached' });
   await build.getByRole('button', { name: 'Stop' }).click();
   await sure.waitFor();
-  await page.getByPlaceholder('Filter').click();
+  await page.getByRole('heading', { name: 'Activity' }).click();
   await sure.waitFor({ state: 'detached' });
 
   // A double tap is not a decision.
@@ -184,7 +184,7 @@ browserTest('a machine that does not answer is named, and the rest of the list s
     };
   });
   await page.getByText('Nightly build').waitFor();
-  await page.getByText('No answer from studio, so this may be out of date.').waitFor();
+  await page.getByText('Could not read studio, so this may be out of date.').waitFor();
   assert.equal(await page.locator('.notice').count(), 0);
 
   const all = await openFixture(t, PHONE, '', () => {
@@ -220,7 +220,7 @@ browserTest('older activity comes on request, and a long list can be filtered', 
   await page.getByLabel('Filter activity').fill('step 11');
   await page.waitForFunction(() => document.querySelectorAll('.act').length === 11);
   await page.getByLabel('Filter activity').fill('no such thing');
-  await page.getByText('Nothing matches').waitFor();
+  await page.getByText('Nothing found.').waitFor();
 });
 
 browserTest('a job shows its newest output first, earlier output on request, and follows what comes', async (t) => {

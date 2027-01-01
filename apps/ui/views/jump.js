@@ -117,7 +117,7 @@ export function JumpList({ index, allowedSet, onChoose, onClose = null, autoFocu
           : null}
       </div>
       ${typed && found.length === 0
-        ? html`<p class="jump-none" role="status">Nothing here is called “${typed}”.</p>`
+        ? html`<p class="jump-none" role="status">Nothing found.</p>`
         : null}
       <div id="jump-list" role="listbox" aria-label="Results" ref=${list}>
         ${typed

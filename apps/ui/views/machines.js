@@ -2,7 +2,7 @@
 // floor of its row; a machine that is off has no line.
 
 import { html, useState } from '../vendor/preact-htm.js';
-import { MachineName, Notice, PassingNote, Trace } from './common.js';
+import { Empty, MachineName, Notice, PassingNote, Trace } from './common.js';
 import {
   formatMachineRowState,
   isSampleCurrent,
@@ -279,6 +279,8 @@ export function MachinesView({
     ? route.machine || machines.find((m) => m.reachable)?.name || machines[0]?.name || null
     : route.machine || null;
   const selectedMachine = machines.find((m) => m.name === selectedName) || null;
+  const unknown =
+    route.machine && !selectedMachine && machines.length > 0 ? `There is no machine called ${route.machine}.` : null;
   const hasTopBanner = Boolean(error || rolledBack || justUpdated || syncBanner);
 
   const onWords = answering > 0 ? `${answering} on` : 'Checking';
@@ -334,13 +336,14 @@ export function MachinesView({
         ? loading
           ? html`<${FleetPlaceholder} />`
           : html`
-              <div class="empty">
-                <span>No machines yet.</span>
-                <a class="btn" href=${routeHref({ section: 'settings', page: 'connections' })}>Add a machine</a>
-              </div>
+              <${Empty}
+                action=${{ label: 'Add a machine', href: routeHref({ section: 'settings', page: 'connections' }) }}
+              >
+                No machines yet.
+              <//>
             `
         : onMachines.length + shownOff.length + refused.length === 0
-          ? html`<div class="empty" role="status">${needle ? 'No machine has that name.' : 'Every machine is off.'}</div>`
+          ? html`<div class="empty" role="status">${needle ? 'Nothing found.' : 'Every machine is off.'}</div>`
           : html`
               <${FleetRows}
                 on=${onMachines}
@@ -378,7 +381,7 @@ export function MachinesView({
       <${SplitView}
         leftTitle="Machines"
         leftTools=${canFilter ? html`
-          <input type="search" class="input plain" placeholder="Filter machines" aria-label="Filter machines"
+          <input type="search" class="input plain" data-typed placeholder="Filter machines" aria-label="Filter machines"
             value=${filter} onInput=${(e) => setFilter(e.currentTarget.value)}
             onKeyDown=${(e) => {
               if (e.key !== 'Enter' || e.isComposing || !filter.trim()) return;
@@ -407,11 +410,7 @@ export function MachinesView({
           : null}
         rightLabel=${selectedMachine && projects ? html`<h3 class="split-label-text over-rows">Add a project</h3>` : null}
         onRightRefresh=${onScreenRefresh}
-        rightEmpty=${selectedMachine
-          ? null
-          : route.machine && !loading && machines.length > 0
-            ? `There is no machine called ${route.machine}.`
-            : 'Choose a machine on the left.'}
+        rightEmpty=${unknown}
         rightBody=${selectedMachine
           ? html`
               <${MachineDetail}
@@ -468,14 +467,5 @@ export function MachinesView({
     `;
   }
 
-  if (route.machine && !loading && machines.length > 0) {
-    return html`
-      <div class="empty" role="status">
-        <span>There is no machine called ${route.machine}.</span>
-        <a class="btn" href="#/machines">All machines</a>
-      </div>
-    `;
-  }
-
-  return listColumn;
+  return unknown ? html`<${Empty}>${unknown}<//>` : listColumn;
 }
