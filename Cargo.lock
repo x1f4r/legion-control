@@ -2289,6 +2289,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "legion-node"
+version = "0.2.1"
+dependencies = [
+ "blake3",
+ "bytes",
+ "getrandom 0.4.4",
+ "httparse",
+ "jiff",
+ "legion-core",
+ "legion-doors",
+ "legion-mesh",
+ "legion-net",
+ "legion-os",
+ "legion-proto",
+ "legion-term",
+ "legion-tools",
+ "legion-wire",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+]
+
+[[package]]
 name = "legion-os"
 version = "0.2.1"
 dependencies = [
