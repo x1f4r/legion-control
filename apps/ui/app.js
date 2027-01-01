@@ -2713,12 +2713,15 @@ function App() {
   async function checkMachines() {
     showToast('Checking machines');
     triggerLearnInBackground();
+    const startedAt = Date.now();
     const settled = await refreshFleet(nodeInfoRef.current, { forceOffline: true });
-    if (settled === null) showToast('Could not check the machines.', { tone: 'error' });
-    if (!settled) return;
-    const all = settled.machines || [];
-    const on = all.filter((m) => m.reachable).length;
-    showToast(on === all.length ? `All ${on} machines answered` : `${on} of ${all.length} machines answered`);
+    if (settled === undefined) return;
+    const all = settled?.machines || [];
+    // The machine this app talks to keeps its last state on screen, so only a new answer counts.
+    const on = all.filter((m) => m.reachable && m.lastSeenAt >= startedAt).length;
+    if (on === 0) showToast('No machine answered.', { tone: 'error' });
+    else if (on < all.length) showToast(`${on} of ${all.length} machines answered`);
+    else showToast(on === 1 ? `${all[0].name} answered` : `All ${on} machines answered`);
   }
 
   function runJump(entry) {

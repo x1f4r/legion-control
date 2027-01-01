@@ -237,6 +237,17 @@ test('refreshFleetProgressive shows local node first, pings once per remote, and
   );
 });
 
+test('a fleet list that fails does not take the known machines away', async () => {
+  const on = { status: 'answering', reachable: true, lastSeenAt: 1, sys: { os: { family: 'linux' } } };
+  const settled = await refreshFleetProgressive({
+    link: { async call() { throw { code: 'unreachable', message: 'down' }; } },
+    localNode: 'tower',
+    initialMachines: [{ ...on, name: 'tower', thisNode: true }, { ...on, name: 'pi', canWake: true }],
+  });
+  assert.deepEqual(settled.machines.map((m) => [m.name, m.reachable]), [['tower', true], ['pi', false]]);
+  assert.equal(settled.machines[1].canWake, true);
+});
+
 test('refreshFleetProgressive shows a new machine at once and passes newer figures on together', async () => {
   let load = 10;
   const names = ['tower', 'pi', 'studio'];
