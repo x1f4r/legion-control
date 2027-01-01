@@ -13,6 +13,7 @@ const SAMPLE_TOOLS = [
   { name: 'meta.update', effect: 'admin' },
   { name: 'proj.list', effect: 'read' },
   { name: 'svc.list', effect: 'read' },
+  { name: 'meta.doctor', effect: 'read' },
   { name: 'fleet.ping', effect: 'read' },
   { name: 'fleet.add', effect: 'admin' },
 ];

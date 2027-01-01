@@ -6,7 +6,8 @@ import { unavailableReason } from './schema.js';
 
 /**
  * `tab` opens a section of the chosen machine, `power` asks to confirm on the chosen machine, and
- * `form` fills in the tool's own arguments (on a chosen machine when `pick` is set).
+ * `form` fills in the tool's own arguments (on a chosen machine when `pick` is set). `screen` has a
+ * screen of its own in views/manage.
  */
 export const ACTION_DEFS = [
   { id: 'sleep', title: 'Sleep', tool: 'power.sleep', kind: 'power' },
@@ -16,11 +17,19 @@ export const ACTION_DEFS = [
   { id: 'browse', title: 'Files', tool: 'fs.list', kind: 'tab', tab: 'files' },
   { id: 'copy', title: 'Copy between machines', tool: 'fs.transfer', fallbackTools: ['fs.copy'], kind: 'form', aliases: 'move send transfer files' },
   { id: 'command', title: 'Run a command', tool: 'exec.run', kind: 'tab', tab: 'command' },
-  { id: 'update', title: 'Update Legion', tool: 'meta.update', kind: 'form', pick: true, aliases: 'upgrade version' },
+  { id: 'update', title: 'Update Legion', tool: 'meta.update', kind: 'screen', icon: 'download', home: true, aliases: 'upgrade version versions release' },
+  { id: 'checkup', title: 'Check-up', tool: 'meta.doctor', kind: 'screen', icon: 'check', aliases: 'doctor health problems diagnose fix' },
+  { id: 'text-search', title: 'Search in files', tool: 'fs.grep', kind: 'screen', icon: 'search', aliases: 'grep find text words inside' },
+  { id: 'custom-tools', title: 'Your tools', tool: 'ext.list', kind: 'screen', icon: 'star', aliases: 'custom own commands scripts saved' },
+  { id: 'add-project', title: 'Add a project', tool: 'proj.discover', kind: 'screen', icon: 'archive', aliases: 'git clone repository discover' },
+  { id: 'sync', title: 'Shared settings', tool: 'fleet.sync', kind: 'screen', icon: 'sync', aliases: 'sync fleet config same' },
+  { id: 'agents', title: 'AI agents', tool: 'agent.list', kind: 'screen', icon: 'send', aliases: 'mcp claude codex assistant access' },
+  { id: 'tokens', title: 'Access tokens', tool: 'token.list', kind: 'screen', icon: 'link', aliases: 'token key sign in script api' },
+  { id: 'history', title: 'History', tool: 'audit.tail', kind: 'screen', icon: 'timer', aliases: 'audit log who did what' },
   { id: 'projects', title: 'Projects', tool: 'proj.list', kind: 'tab', tab: 'projects' },
   { id: 'services', title: 'Services', tool: 'svc.list', kind: 'tab', tab: 'services' },
   { id: 'ping', title: 'Check machines', tool: 'fleet.ping', kind: 'form', aliases: 'ping refresh answer' },
-  { id: 'add-machine', title: 'Add a machine', tool: 'fleet.add', kind: 'form', aliases: 'connect new computer' },
+  { id: 'add-machine', title: 'Add a machine', tool: 'fleet.add', kind: 'screen', icon: 'link', home: true, aliases: 'connect new computer ssh tailscale' },
 ];
 
 export function plainDenyReason(toolSpec, whoami) {
@@ -149,12 +158,12 @@ export function jumpIndex({
   if (action('ping')) {
     add({ id: 'ping', title: 'Check machines', icon: 'refresh', run: 'check', group: 'Actions', home: true, aliases: action('ping').aliases });
   }
-  if (action('add-machine')) {
-    go('add-machine', 'Add a machine', 'link', { section: 'settings', page: 'connections', sub: 'add' }, { group: 'Actions', home: true, aliases: action('add-machine').aliases });
+  if (action('copy')) {
+    go('copy', action('copy').title, 'copy', { section: 'actions', action: 'copy' }, { group: 'Actions', home: true, aliases: action('copy').aliases });
   }
-  for (const [id, icon] of [['copy', 'copy'], ['update', 'download']]) {
-    const a = action(id);
-    if (a) go(id, a.title, icon, { section: 'actions', action: id }, { group: 'Actions', home: true, aliases: a.aliases });
+  for (const a of actions) {
+    if (a.kind !== 'screen' || !a.allowed) continue;
+    go(a.id, a.title, a.icon, { section: 'actions', action: a.id }, { group: 'Actions', home: Boolean(a.home), aliases: a.aliases });
   }
   if (technical) {
     go('tools', 'All tools', 'actions', { section: 'actions', allTools: true }, { group: 'Actions', home: true });
@@ -181,11 +190,10 @@ export function jumpIndex({
 
   const setting = (page, title, aliases) =>
     go(`set:${page}`, title, 'gear', { section: 'settings', page }, { detail: 'Settings', aliases });
-  setting('device', `This ${deviceNoun}`, 'role permissions forget identity');
-  setting('connections', 'Connections', 'paired devices pairing');
+  setting('connections', 'Connections', `this ${deviceNoun} paired devices pairing role permissions forget identity`);
   setting('appearance', 'Appearance', 'theme dark light accent colour color text size spacing');
-  setting('refreshing', 'Refreshing', 'interval offline metrics');
-  setting('about', 'About', 'version update release');
+  setting('refreshing', 'Machine list', 'refresh refreshing interval offline load bars');
+  setting('about', 'Updates', 'about version update release');
   if (canPair) go('pair', 'Pair a machine', 'link', { section: 'settings', page: 'connections', sub: 'pair' }, { detail: 'Settings', aliases: 'invite scan qr code' });
   if (tools.some((t) => t?.name === 'device.invite') && (!allowedSet || allowedSet.has('device.invite'))) {
     go('invite', 'Let another device in', 'link', { section: 'settings', page: 'connections', sub: 'invite' }, { detail: 'Settings', aliases: 'invite qr code phone' });

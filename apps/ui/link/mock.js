@@ -1,6 +1,7 @@
 import { formatBusyReasonLines } from '../lib/format.js';
 import { createBrowserImmersive } from '../lib/immersive-browser.js';
 import { createMockFilesState, FILES_EXTRA_TOOLS, OLD_FS_FIND_TOOL } from './mock-files.js';
+import { createMockManage, withManageTools } from './mock-manage.js';
 import { mountMockShare } from './mock-share.js';
 import {
   OLD_FIXTURE_BUILD,
@@ -30,6 +31,7 @@ import {
 //   mac       - studio answers as an Apple-silicon Mac: shared graphics memory, fans not reported
 //   perrole   - owner on pi, observer on tower (roles differ per machine)
 //   disks     - tower reports four disks, one of them almost full
+//   calm, slowly - see mock-manage.js
 //   rejectparts - every node lists `parts` on sys.info but refuses it, as a node from before it did
 //
 // Tests can set window.__LEGION_MOCK_FAIL_TOOLS__ to a list of tool names that then fail ("sys.info",
@@ -710,7 +712,9 @@ export function createMockLink(mode = '') {
       ]
     : FILES_EXTRA_TOOLS.filter((t) => !(isNoSync && t.name.startsWith('sync.')));
 
-  const fullBaseTools = [...baseTools, ...extraFileTools];
+  const fullBaseTools = isOldNode
+    ? [...baseTools, ...extraFileTools]
+    : withManageTools([...baseTools, ...extraFileTools]);
 
   const mockToolsList = isFleet
     ? [
@@ -782,10 +786,13 @@ export function createMockLink(mode = '') {
       ]
     : fullBaseTools;
 
+  let manage = null;
   const role = isNone ? 'guest' : isLimited ? 'observer' : 'owner';
   const roleFor = (machineName) => (isPerRole && machineName === 'tower' ? 'observer' : role);
   const toolsForMachine = (machineName) =>
-    isMachineOld(machineName) ? OLD_FIXTURE_TOOLS : mockToolsList;
+    isMachineOld(machineName)
+      ? OLD_FIXTURE_TOOLS
+      : [...mockToolsList, ...(manage?.customTools(machineName) || [])];
   const allowedToolsForMachine = (machineName) => {
     const list = toolsForMachine(machineName);
     if (isNone) {
@@ -1360,6 +1367,8 @@ export function createMockLink(mode = '') {
       allowedToolsForMachine(machineName || activeNode).includes('fs.read') && !isDenyRead,
   });
 
+  manage = createMockManage({ machines, flags, activeNodeRef: () => activeNode });
+
   // A deterministic load series per machine, so traces move the same way on every run.
   const SYS_PART_KEYS = {
     os: ['os', 'hostname'],
@@ -1492,6 +1501,8 @@ export function createMockLink(mode = '') {
       const handled = filesState.handleTool(name, tool, args, onEvent);
       if (handled !== undefined) return handled;
     }
+    const managed = manage.answer(name, tool, args);
+    if (managed !== undefined) return managed;
 
     switch (tool) {
       case 'meta.version':
@@ -1565,7 +1576,7 @@ export function createMockLink(mode = '') {
             wake_via: [],
           });
         }
-        return { node: answering, answered_by: answering, machines: list };
+        return manage.patchFleetList({ node: answering, answered_by: answering, machines: list });
       }
       case 'fleet.ping': {
         const answering = isPrimaryOffline && activeNode === 'tower' ? 'pi' : activeNode;

@@ -1,0 +1,272 @@
+// What the screens in views/manage share: reading one thing from every machine, first-load rows,
+// the lines about machines left out, and small form pieces.
+
+import { html, useCallback, useEffect, useLayoutEffect, useRef, useState } from '../../vendor/preact-htm.js';
+import { describeGaps, unexplainedFailures } from '../../lib/manage.js';
+import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite } from '../../lib/settings.js';
+import { Notice, Sheet } from '../common.js';
+
+const AT_ONCE = 6;
+
+/**
+ * Calls one read-only tool on every machine that is on. What is already known stays while it is
+ * asked again, and each machine shows up as soon as it answers.
+ */
+export function useFleetRead({ capsStore, machines, tool, args, optional, onRegisterRefresh, enabled = true }) {
+  const [reads, setReads] = useState(() => new Map());
+  const alive = useRef(true);
+  const asked = useRef(new Set());
+  const latest = useRef(null);
+  latest.current = { capsStore, tool, args, optional };
+  useEffect(() => () => {
+    alive.current = false;
+  }, []);
+
+  const put = useCallback((name, patch) => {
+    if (!alive.current) return;
+    setReads((prev) => {
+      const next = new Map(prev);
+      next.set(name, { ...(prev.get(name) || {}), ...patch });
+      return next;
+    });
+  }, []);
+
+  const ask = useCallback(async (names) => {
+    const queue = [...names];
+    async function worker() {
+      while (queue.length > 0) {
+        const name = queue.shift();
+        const { capsStore: store, tool: toolName, args: toolArgs, optional: drop } = latest.current;
+        put(name, { busy: true });
+        try {
+          const { value } = await store.call(toolName, toolArgs || {}, { on: name, optional: drop || [] });
+          put(name, { busy: false, value, error: null });
+        } catch (error) {
+          put(name, { busy: false, error });
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(AT_ONCE, queue.length) }, worker));
+  }, [put]);
+
+  const on = machines.filter((m) => m.reachable).map((m) => m.name);
+  const key = enabled ? on.join('\n') : '';
+  useEffect(() => {
+    if (!enabled) return;
+    for (const name of asked.current) if (!on.includes(name)) asked.current.delete(name);
+    const fresh = on.filter((name) => !asked.current.has(name));
+    for (const name of fresh) asked.current.add(name);
+    ask(fresh);
+  }, [key, enabled, ask]);
+
+  const reload = useCallback(
+    (names) => ask(Array.isArray(names) ? names : key.split('\n').filter(Boolean)),
+    [ask, key],
+  );
+  useEffect(() => {
+    if (typeof onRegisterRefresh !== 'function') return undefined;
+    return onRegisterRefresh(() => reload());
+  }, [onRegisterRefresh, reload]);
+
+  // In the order of the machines, and without the ones that went off.
+  const shown = new Map(on.filter((name) => reads.has(name)).map((name) => [name, reads.get(name)]));
+  const settled = on.filter((name) => shown.get(name)?.value !== undefined || shown.get(name)?.error);
+  return {
+    reads: shown,
+    reload,
+    put,
+    /** Nothing has answered yet. */
+    waiting: enabled && (on.length > 0 ? settled.length === 0 : machines.some((m) => m.asking)),
+    /** Some machines have answered and some have not. */
+    pending: on.filter((name) => !settled.includes(name)),
+  };
+}
+
+/** Whether this device may use `tool` on `machine`. */
+export function mayUse({ capsStore, allowedSet, nodeInfo }, machine, tool) {
+  const entry = capsStore?.get?.(machine);
+  if (entry?.status === 'known') {
+    return entry.toolMap.has(tool) && (entry.allowedSet ? entry.allowedSet.has(tool) : true);
+  }
+  return machine === nodeInfo?.node && allowedSet ? allowedSet.has(tool) : false;
+}
+
+/** Rows in the shape of what is coming. They say so in words only when it takes a while. */
+export function Waiting({ rows = 3, children }) {
+  return html`
+    <div class="manage-wait" role="status">
+      ${Array.from({ length: rows }, (_, i) => html`<div key=${i} class="row" aria-hidden="true"><span class="body"><i></i><i></i></span></div>`)}
+      <p>${children}</p>
+    </div>
+  `;
+}
+
+/** Which machines are not part of what is shown, and why. */
+export function Gaps({ machines, reads, pending = [], children = null }) {
+  const lines = describeGaps(machines, reads);
+  const failed = unexplainedFailures(machines, reads);
+  return html`
+    ${failed.map(
+      ({ machine, error }) => html`<${Notice} key=${machine} error=${{ machine, ...error }} />`,
+    )}
+    ${lines.length || pending.length || children
+      ? html`
+          <div class="manage-gaps">
+            ${pending.length ? html`<p>Waiting for ${pending.join(', ')}…</p>` : null}
+            ${lines.map((line) => html`<p key=${line}>${line}</p>`)}
+            ${children}
+          </div>
+        `
+      : null}
+  `;
+}
+
+/** One line that says how things stand, before the details. */
+export function Headline({ level = 'ok', busy = false, children, action = null }) {
+  return html`
+    <div class="manage-head">
+      <p class=${`manage-say ${level}`} role="status" aria-busy=${String(busy)}>${children}</p>
+      ${action}
+    </div>
+  `;
+}
+
+/** A sheet with a form: Enter sends it, and it stays open with the reason when it fails. */
+export function FormSheet({ title, submit, busyLabel, onSubmit, onClose, children, ready = true, danger = false }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const alive = useRef(true);
+  const form = useRef(null);
+  useLayoutEffect(() => {
+    // A keyboard that opens over the sheet hides what it asks for, so only a mouse gets the focus.
+    if (window.matchMedia?.('(pointer: fine)').matches) form.current?.querySelector('input:not([type="radio"]), textarea')?.focus();
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  async function send(e) {
+    e.preventDefault();
+    if (busy || !ready) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await onSubmit();
+    } catch (err) {
+      if (alive.current) setError(err);
+    } finally {
+      if (alive.current) setBusy(false);
+    }
+  }
+  return html`
+    <${Sheet} title=${title} onClose=${onClose} className="manage-sheet">
+      <form ref=${form} onSubmit=${send} noValidate>
+        ${children}
+        ${error ? html`<${Notice} error=${error} />` : null}
+        <div class="actions">
+          <button type="button" class="btn" onClick=${onClose}>Cancel</button>
+          <button type="submit" class=${danger ? 'btn danger' : 'btn primary'} disabled=${busy || !ready}>
+            ${busy ? busyLabel || 'Saving…' : submit}
+          </button>
+        </div>
+      </form>
+    <//>
+  `;
+}
+
+let fieldCount = 0;
+
+export function TextField({ label, value, onInput, problem = null, hint = null, area = false, plain = true, ...rest }) {
+  const [id] = useState(() => `manage-field-${++fieldCount}`);
+  const note = problem || hint;
+  const props = {
+    id,
+    class: plain ? 'input plain' : 'input',
+    value,
+    onInput: (e) => onInput(e.currentTarget.value),
+    autocomplete: 'off',
+    autocapitalize: 'off',
+    spellcheck: false,
+    'aria-invalid': problem ? 'true' : undefined,
+    'aria-describedby': note ? `${id}-note` : undefined,
+    ...rest,
+  };
+  return html`
+    <div class="field">
+      <label for=${id} class="field-label"><span>${label}</span></label>
+      ${area ? html`<textarea ...${props} rows="3"></textarea>` : html`<input type="text" ...${props} />`}
+      ${note ? html`<small id=${`${id}-note`} class=${problem ? 'field-err' : ''}>${note}</small>` : null}
+    </div>
+  `;
+}
+
+export function SelectField({ label, value, options, onChange }) {
+  const [id] = useState(() => `manage-field-${++fieldCount}`);
+  if (options.length < 2) return null;
+  return html`
+    <div class="field">
+      <label for=${id} class="field-label"><span>${label}</span></label>
+      <select id=${id} class="input plain" value=${value} onChange=${(e) => onChange(e.currentTarget.value)}>
+        ${options.map((o) => html`<option key=${o.value} value=${o.value}>${o.label}</option>`)}
+      </select>
+    </div>
+  `;
+}
+
+/** One choice out of a few that each need a line of explanation. */
+export function ChoiceList({ label, options, value, onChange }) {
+  const [name] = useState(() => `manage-choice-${++fieldCount}`);
+  return html`
+    <fieldset class="manage-choices">
+      <legend>${label}</legend>
+      ${options.map(
+        (o) => html`
+          <label key=${o.value} class="row">
+            <input type="radio" name=${name} checked=${o.value === value} onChange=${() => onChange(o.value)} />
+            <span class="body">
+              <span class="title">${o.label}</span>
+              ${o.detail ? html`<span class="sub wrap">${o.detail}</span>` : null}
+            </span>
+          </label>
+        `,
+      )}
+    </fieldset>
+  `;
+}
+
+const capital = (text) => (text ? text.charAt(0).toUpperCase() + text.slice(1) : '');
+
+/** The roles this device may hand out on `machine`, weakest first as the node lists them. */
+export function useRoles({ link, machine, tools }) {
+  const [state, setState] = useState({ machine: null, roles: null, error: null });
+  useEffect(() => {
+    let live = true;
+    (async () => {
+      let roles = null;
+      try {
+        roles = normalizeNodeRoles(await link.call('device.roles', {}, { on: machine }));
+      } catch (error) {
+        if (error?.code !== 'unknown_tool') throw error;
+      }
+      if (!roles) {
+        const read = await link.call('config.read', { document: 'policy.toml' }, { on: machine });
+        roles = extractInviteRoles(parsePolicyForInvite(read?.content || ''), null, { tools });
+      }
+      if (live) setState({ machine, roles, error: null });
+    })().catch((error) => {
+      if (live) setState({ machine, roles: null, error });
+    });
+    return () => {
+      live = false;
+    };
+  }, [link, machine]);
+  const current = state.machine === machine ? state : { roles: null, error: null };
+  return {
+    error: current.error,
+    roles: current.roles,
+    options: (current.roles || []).map((r) => ({
+      value: r.name,
+      label: capital(r.name),
+      detail: capital(r.description),
+    })),
+  };
+}

@@ -1,0 +1,166 @@
+// Headless Chromium tests for the screens in views/manage: every one fits a small phone and takes a
+// finger, and each does what it is for.
+
+import assert from 'node:assert/strict';
+import { browserTest, launchBrowser, startStaticUiServer } from './browser-helpers.mjs';
+
+const SCREENS = ['checkup', 'update', 'add-machine', 'sync', 'agents', 'tokens', 'history', 'custom-tools', 'add-project', 'text-search'];
+
+function manageTest(name, { viewport = { width: 1180, height: 760 }, touch = false } = {}, run) {
+  browserTest(`manage: ${name}`, async (_t, tracker) => {
+    const srv = await startStaticUiServer();
+    const browser = await launchBrowser();
+    try {
+      const context = await browser.newContext({ viewport, hasTouch: touch, isMobile: touch });
+      const page = await context.newPage();
+      const errors = [];
+      tracker.attach(page);
+      page.on('pageerror', (err) => errors.push(err.message));
+      page.on('console', (msg) => msg.type() === 'error' && errors.push(msg.text()));
+      const open = async (screen, mock = 'fleet') => {
+        tracker.setStep(screen);
+        await page.goto('about:blank');
+        await page.goto(`${srv.url}/?mock=${mock}#/actions/${screen}`);
+        await page.locator('.manage').waitFor();
+        await page.waitForFunction(() => !document.querySelector('.manage-wait'));
+      };
+      const button = (label, root = page) => root.getByRole('button', { name: label });
+      const sheet = page.locator('.sheet').last();
+      await run({ page, open, button, sheet });
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+      await srv.stop();
+    }
+  });
+}
+
+manageTest('every screen fits a small phone with large text and takes a finger', { viewport: { width: 320, height: 568 }, touch: true }, async ({ page, open }) => {
+  for (const screen of SCREENS) {
+    await open(screen, 'fleet,longnames');
+    await page.evaluate(() => document.documentElement.setAttribute('data-text', 'large'));
+    const found = await page.evaluate(() => {
+      const wrong = [];
+      if (document.documentElement.scrollWidth > window.innerWidth) wrong.push('scrolls sideways');
+      for (const el of document.querySelectorAll('.manage :is(a, button, select, input, summary)')) {
+        const box = el.getBoundingClientRect();
+        const after = getComputedStyle(el, '::after');
+        const more = after.position === 'absolute' ? -2 * parseFloat(after.top) : 0;
+        if (box.height + Math.max(0, more) < 43.5) wrong.push(`${Math.round(box.height + more)} px: ${el.textContent.trim()}`);
+        if (box.right > window.innerWidth + 1 || box.left < -1) wrong.push(`sticks out: ${el.textContent.trim()}`);
+      }
+      return wrong;
+    });
+    assert.deepEqual(found, [], screen);
+  }
+});
+
+manageTest('a check-up repairs what it can and counts again', {}, async ({ page, open, button }) => {
+  await open('checkup');
+  await page.getByText('5 things need a look').waitFor();
+  await button('Start: Browser access on tower').click();
+  await page.getByText('4 things need a look').waitFor();
+  await open('checkup', 'fleet,calm');
+  await page.getByText('All 3 machines are fine').waitFor();
+});
+
+manageTest('every machine gets the newest Legion, and a package is left to its manager', {}, async ({ page, open, button }) => {
+  await open('update');
+  await page.getByText('updated by apt').waitFor();
+  await button('Update all').click();
+  await page.getByText('Updated to 0.2.0').nth(1).waitFor();
+  assert.equal(await button(/^Update/).count(), 0);
+});
+
+manageTest('shared settings: sends, gets, and asks which side to keep', {}, async ({ page, open, button, sheet }) => {
+  await open('sync');
+  await page.getByText('5 differences').waitFor();
+  await button('Make the same').click();
+  await sheet.getByText('Devices paired with tower get into pi.').waitFor();
+  await button('Make the same', sheet).click();
+  await page.getByText('One difference').waitFor();
+  await button(/^Choose/).click();
+  await button('Keep tower', sheet).click();
+  await page.getByText(/share the same settings/).waitFor();
+});
+
+manageTest('a machine is added, gets Legion over SSH, and can be removed', {}, async ({ page, open, button, sheet }) => {
+  await open('add-machine');
+  await button('Add by address').click();
+  await button('Add', sheet).click();
+  await sheet.getByText('Where is it?').waitFor();
+  await page.keyboard.press('Escape');
+  await sheet.waitFor({ state: 'detached' });
+  await button('Add desk').click();
+  await button('Add', sheet).click();
+  await button('Install Legion', sheet).click();
+  await sheet.getByText('desk is ready').waitFor();
+  await button('Done', sheet).click();
+  await button(/^desk/).click();
+  await button('Remove from the fleet', sheet).click();
+  await button('Remove', sheet).last().click();
+  await button('Add desk').waitFor();
+});
+
+manageTest('an agent and a token each get a role of their own', {}, async ({ page, open, button, sheet }) => {
+  await open('agents');
+  await button('Connect Codex on tower').click();
+  await sheet.getByRole('radio', { name: /^Editor/ }).check();
+  await button('Connect', sheet).click();
+  await button('Disconnect Codex on tower').waitFor();
+
+  await open('tokens');
+  await button('Make a token').click();
+  await sheet.getByLabel('Name').fill('Living Room');
+  await button('Make it', sheet).click();
+  await sheet.getByText('living-room is made').waitFor();
+  const secret = await sheet.locator('.manage-secret').textContent();
+  await button('Done', sheet).click();
+  await page.getByText('living-room').waitFor();
+  assert.equal((await page.locator('body').textContent()).includes(secret), false, 'the token is shown once');
+});
+
+manageTest('a command is saved as a tool and runs', {}, async ({ page, open, button, sheet }) => {
+  await open('custom-tools');
+  await button('New tool').click();
+  await sheet.getByLabel('Name').fill('Say hello');
+  await sheet.getByLabel('What it does').fill('Greets someone.');
+  await sheet.getByLabel('Command', { exact: true }).fill('echo "hello $LEGION_ARG_WHO"');
+  await sheet.getByLabel('Asks for').fill('who');
+  await sheet.getByText('LEGION_ARG_WHO').last().waitFor();
+  await button('Save', sheet).click();
+  await button(/^Say hello/).click();
+  await sheet.locator('input').first().fill('world');
+  await sheet.getByRole('button', { name: 'Run', exact: true }).click();
+  await sheet.getByText('Done.').first().waitFor();
+});
+
+manageTest('history, projects and words in files', {}, async ({ page, open, button }) => {
+  await open('history');
+  await page.getByText('7 times').waitFor();
+  await page.getByRole('button', { name: 'Failed', exact: true }).click();
+  await page.getByText('Ran a command').waitFor({ state: 'detached' });
+  await button(/^Deleted/).click();
+  await page.getByText(/its role editor does not allow/).waitFor();
+
+  await open('add-project');
+  await button('Add all 3').click();
+  await button('Forget recipes').waitFor();
+
+  await open('text-search');
+  await page.getByPlaceholder('Words in a file').fill('menu');
+  await page.keyboard.press('Enter');
+  await page.locator('.manage mark').first().waitFor();
+  assert.equal(await page.locator('.manage mark').first().textContent(), 'menu');
+  await page.getByPlaceholder('Words in a file').fill('nothing');
+  await page.keyboard.press('Enter');
+  await page.locator('.manage mark').first().waitFor({ state: 'detached' });
+});
+
+manageTest('a machine that refuses does not close the screen for the others', {}, async ({ page, open }) => {
+  await open('agents', 'multi,perrole');
+  await page.getByText('This device may not see this on tower.').waitFor();
+  await page.getByText('Codex').first().waitFor();
+  await open('tokens', 'multi,limited');
+  await page.getByText('This device may not see this on tower, pi and studio.').waitFor();
+});

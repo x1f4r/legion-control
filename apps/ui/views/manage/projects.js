@@ -1,0 +1,183 @@
+// Add a project: git folders a machine already has, or an address to clone from.
+
+import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
+import { nameFoundProjects } from '../../lib/manage.js';
+import { Notice } from '../common.js';
+import { FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
+
+export function AddProjectScreen(props) {
+  const { item = null, link, capsStore, snapshot, nodeInfo, onRequestConfirm, onRegisterRefresh } = props;
+  const machines = snapshot?.machines || [];
+  const on = machines.filter((m) => m.reachable);
+  const [picked, setPicked] = useState(item);
+  const machine = on.find((m) => m.name === picked)?.name || on.find((m) => m.name === nodeInfo?.node)?.name || on[0]?.name || null;
+  const [folder, setFolder] = useState('~');
+  const [found, setFound] = useState(null);
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(null);
+  const [cloning, setCloning] = useState(false);
+  const turn = useRef(0);
+  const { reads, reload } = useFleetRead({ capsStore, machines, tool: 'proj.list' });
+
+  async function look(where = folder) {
+    if (!machine) return;
+    const mine = ++turn.current;
+    setError(null);
+    setBusy('look');
+    try {
+      const { value } = await capsStore.call('proj.discover', { root: where.trim() || '~' }, { on: machine });
+      if (mine === turn.current) setFound(value);
+    } catch (err) {
+      if (mine === turn.current) {
+        setFound({ found: [] });
+        setError(err);
+      }
+    } finally {
+      if (mine === turn.current) setBusy(null);
+    }
+  }
+  useEffect(() => {
+    setFound(null);
+    look();
+    return () => {
+      turn.current += 1;
+    };
+  }, [machine]);
+  useEffect(() => onRegisterRefresh?.(() => Promise.all([look(), reload([machine])])), [onRegisterRefresh, machine, folder]);
+
+  async function add(projects) {
+    setBusy(projects.length > 1 ? 'all' : projects[0].path);
+    setError(null);
+    try {
+      for (const p of projects) {
+        await link.call('proj.add', { name: p.name, path: p.path, ...(p.repo ? { repo: p.repo } : {}) }, { on: machine });
+      }
+    } catch (err) {
+      setError(err);
+    }
+    await Promise.all([look(), reload([machine])]);
+  }
+  function remove(project) {
+    onRequestConfirm({
+      title: `Forget ${project.name} on ${machine}?`,
+      summary: 'Its files stay where they are.',
+      confirmLabel: 'Forget',
+      async onConfirm() {
+        await link.call('proj.remove', { name: project.name }, { on: machine });
+        await Promise.all([look(), reload([machine])]);
+      },
+    });
+  }
+
+  if (!machine) return html`<div class="manage"><${Gaps} machines=${machines} reads=${new Map()} /></div>`;
+  const known = reads.get(machine)?.value?.projects || [];
+  const fresh = nameFoundProjects((found?.found || []).filter((p) => !p.already_listed && !p.error), known);
+  const listed = known.filter((p) => p.path);
+  const mayAdd = mayUse(props, machine, 'proj.add');
+  return html`
+    <div class="manage">
+      <form class="manage-filter" onSubmit=${(e) => {
+        e.preventDefault();
+        look();
+      }}>
+        ${on.length > 1
+          ? html`<select class="input plain" aria-label="Machine" value=${machine} onChange=${(e) => setPicked(e.currentTarget.value)}>
+              ${on.map((m) => html`<option key=${m.name} value=${m.name}>${m.name}</option>`)}
+            </select>`
+          : null}
+        <input class="input" aria-label="Folder to look in" value=${folder} autocapitalize="off" autocomplete="off" spellcheck=${false}
+          enterkeyhint="search" onInput=${(e) => setFolder(e.currentTarget.value)} />
+        <button type="submit" class="btn" disabled=${busy !== null}>${busy === 'look' ? 'Looking…' : 'Look'}</button>
+      </form>
+      ${error ? html`<${Notice} error=${error} />` : null}
+      ${!found
+        ? html`<${Waiting}>Looking for git folders…<//>`
+        : fresh.length > 0
+          ? html`
+              <p class="label label-row"><span>Found</span>${found.truncated ? html`<span class="label-fact">There may be more deeper down</span>` : null}</p>
+              <div class="list">
+                ${fresh.map(
+                  (p) => html`
+                    <div key=${p.path} class="row">
+                      <span class="body">
+                        <span class="title">${p.name}</span>
+                        <span class="sub"><bdi>${p.path}</bdi></span>
+                      </span>
+                      ${mayAdd
+                        ? html`<button type="button" class="btn small" disabled=${busy !== null} aria-label=${`Add ${p.name}`} onClick=${() => add([p])}>
+                            ${busy === p.path ? 'Adding…' : 'Add'}
+                          </button>`
+                        : null}
+                    </div>
+                  `,
+                )}
+              </div>
+            `
+          : error
+            ? null
+            : html`<p class="manage-gaps">${listed.length ? 'No other git folder there.' : 'No git folder there.'}</p>`}
+      ${mayAdd
+        ? html`<div class="manage-actions">
+            ${fresh.length > 1
+              ? html`<button type="button" class="btn primary" disabled=${busy !== null} onClick=${() => add(fresh)}>${busy === 'all' ? 'Adding…' : `Add all ${fresh.length}`}</button>`
+              : null}
+            <button type="button" class="btn" onClick=${() => setCloning(true)}>Clone from an address</button>
+          </div>`
+        : null}
+      ${listed.length > 0
+        ? html`
+            <p class="label">Already a project</p>
+            <div class="list">
+              ${listed.map(
+                (p) => html`
+                  <div key=${p.name} class="row">
+                    <span class="body">
+                      <span class="title">${p.name}</span>
+                      <span class="sub"><bdi>${p.path}</bdi></span>
+                    </span>
+                    ${mayUse(props, machine, 'proj.remove')
+                      ? html`<button type="button" class="btn small" aria-label=${`Forget ${p.name}`} onClick=${() => remove(p)}>Forget</button>`
+                      : null}
+                  </div>
+                `,
+              )}
+            </div>
+          `
+        : null}
+      ${cloning
+        ? html`<${CloneForm} machine=${machine} places=${on.map((m) => m.name)} link=${link} onClose=${() => setCloning(false)}
+            onDone=${async () => {
+              setCloning(false);
+              await Promise.all([look(), reload([machine])]);
+            }} />`
+        : null}
+    </div>
+  `;
+}
+
+function CloneForm({ machine: first, places, link, onClose, onDone }) {
+  const [machine, setMachine] = useState(first);
+  const [repo, setRepo] = useState('');
+  const [name, setName] = useState('');
+  const [named, setNamed] = useState(false);
+  const clean = (text) => text.replace(/[^\w.-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '');
+  return html`
+    <${FormSheet} title="Clone a project" submit="Clone" busyLabel="Cloning…" ready=${Boolean(repo.trim() && name)} onClose=${onClose}
+      onSubmit=${async () => {
+        await link.call('proj.add', { name, repo: repo.trim() }, { on: machine });
+        await link.call('proj.clone', { project: name }, { on: machine });
+        await onDone();
+      }}>
+      <${TextField} label="Address" value=${repo} placeholder="https://git.example/me/notes.git" inputmode="url"
+        onInput=${(v) => {
+          setRepo(v);
+          if (!named) setName(clean(v.trim().replace(/\/+$/, '').split(/[/:]/).pop().replace(/\.git$/, '')));
+        }} />
+      <${TextField} label="Name" value=${name} onInput=${(v) => {
+        setNamed(v !== '');
+        setName(clean(v));
+      }} hint=${name ? html`Goes to <code>~/projects/${name}</code>` : null} />
+      <${SelectField} label="On" value=${machine} options=${places.map((m) => ({ value: m, label: m }))} onChange=${setMachine} />
+    <//>
+  `;
+}

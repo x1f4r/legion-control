@@ -66,6 +66,11 @@ test('parseRoute and routeHref round-trip all v2 views', () => {
       '#/actions/sleep',
     ],
     [
+      '#/actions/history/studio%20one',
+      { section: 'actions', allTools: false, tool: null, action: 'history', item: 'studio one' },
+      '#/actions/history/studio%20one',
+    ],
+    [
       '#/actions/all',
       { section: 'actions', allTools: true, tool: null, action: null },
       '#/actions/all',

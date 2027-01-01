@@ -22,10 +22,6 @@ export function IconSprite() {
       <symbol id="i-actions" viewBox="0 0 24 24" stroke-width="1.75">
         <path d="M13.5 3 5.5 13.5h6l-1 7.5 8-10.5h-6z" />
       </symbol>
-      <symbol id="i-speed" viewBox="0 0 24 24" stroke-width="1.75">
-        <path d="M4.6 18a9 9 0 1 1 14.8 0H4.6ZM12 14l4-6" />
-        <circle cx="12" cy="14" r="1" />
-      </symbol>
       <symbol id="i-timer" viewBox="0 0 24 24" stroke-width="1.75">
         <circle cx="12" cy="12" r="9" />
         <path d="M12 7v5l3 2" />
@@ -45,11 +41,6 @@ export function IconSprite() {
       </symbol>
       <symbol id="i-down" viewBox="0 0 24 24" stroke-width="1.75">
         <path d="M4 8.3l8 8 8-8" />
-      </symbol>
-      <symbol id="i-overview" viewBox="0 0 24 24" stroke-width="1.75">
-        <rect x="3" y="8.8" width="3.4" height="9.2" rx="1" />
-        <rect x="9.9" y="3.4" width="3.4" height="14.6" rx="1" />
-        <rect x="16.8" y="6.4" width="3.4" height="11.6" rx="1" />
       </symbol>
       <symbol id="i-files" viewBox="0 0 24 24" stroke-width="1.75">
         <path d="M3.2 6.5a2 2 0 0 1 2-2h5.2l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5.2a2 2 0 0 1-2-2z" />
