@@ -479,6 +479,23 @@ mod tests {
         assert_eq!(ended(&error), Some(&Ended::stream(Code::Cancelled)));
     }
 
+    #[tokio::test]
+    async fn a_write_of_nothing_is_no_end() {
+        let (mut near, mut far) = StreamIo::pair(64);
+        near.send.write_all(b"a").await.unwrap();
+        assert_eq!(near.send.write(&[]).await.unwrap(), 0);
+        near.send.write_all(b"b").await.unwrap();
+        near.send.shutdown().await.unwrap();
+        let mut all = Vec::new();
+        far.recv.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, b"ab");
+        near.send.write(&[]).await.unwrap_err();
+
+        let (mut near, far) = StreamIo::pair(64);
+        drop(far);
+        near.send.write(&[]).await.unwrap_err();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn shutdown_waits_for_the_reader_but_not_for_ever() {
         let (mut near, mut far) = StreamIo::pair(64);

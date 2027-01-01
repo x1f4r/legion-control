@@ -155,8 +155,12 @@ impl AsyncWrite for MemWrite {
         if state.finished.is_some() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
+        // A part without bytes would look like the end to the reader.
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let count = bytes.len().min(state.room - state.len);
-        if count == 0 && !bytes.is_empty() {
+        if count == 0 {
             state.writer = Some(cx.waker().clone());
             return Poll::Pending;
         }
