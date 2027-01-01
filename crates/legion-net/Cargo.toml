@@ -16,6 +16,7 @@ move-between-places = []
 
 [dependencies]
 base64.workspace = true
+blake3.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
 legion-core.workspace = true

@@ -411,6 +411,9 @@ pub struct NodeFile {
     /// `[devices]`: settings for paired remote devices (`device.*` and `legion gate --enrol`).
     #[serde(default)]
     pub devices: DevicesConfig,
+    /// `[ssh]`: how this node connects to other machines.
+    #[serde(default)]
+    pub ssh: SshConfig,
     /// Which system of this machine this is, such as `linux` or `windows`. `hello` reports it, so
     /// a machine that was restarted into another system says which one answered.
     #[serde(default)]
@@ -460,6 +463,23 @@ impl Default for ServeConfig {
 
 fn default_true() -> bool {
     true
+}
+
+/// The `[ssh]` table of `node.toml`: how this node connects to other machines.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshConfig {
+    /// Whether calls that follow each other use one SSH connection on Linux and macOS. Enabled by
+    /// default; set `reuse = false` to connect anew for every `legion` process, for example so
+    /// that a hardware key asks for a touch each time.
+    #[serde(default = "default_true")]
+    pub reuse: bool,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self { reuse: true }
+    }
 }
 
 /// The `[devices]` table of `node.toml`: where paired devices' SSH keys, host keys, and direct

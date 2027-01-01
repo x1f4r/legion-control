@@ -162,7 +162,7 @@ impl TestSshd {
                 .spawn()
                 .map_err(|e| format!("spawn {}: {e}", sshd_bin.display()))?;
 
-            match wait_for_listen(&mut child, port, Duration::from_secs(15)) {
+            match wait_for_listen(&mut child, port, &log_path, Duration::from_secs(15)) {
                 Ok(()) => {
                     return Ok(Some(TestSshd {
                         dir,
@@ -188,6 +188,11 @@ impl TestSshd {
         Err(format!(
             "throwaway sshd failed to start after retries: {last_error}"
         ))
+    }
+
+    /// The process id of the listening `sshd`, whose children serve the connections.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// Loopback host address (`127.0.0.1`).
@@ -505,7 +510,15 @@ fn quote_sshd_arg(value: &str) -> String {
     }
 }
 
-fn wait_for_listen(child: &mut Child, port: u16, timeout: Duration) -> Result<(), String> {
+/// Waits until `child` takes connections on `port`. Somebody else can have taken the port since it
+/// was chosen, so `child` has to say that it has it.
+fn wait_for_listen(
+    child: &mut Child,
+    port: u16,
+    log: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    let listens = format!("Server listening on 127.0.0.1 port {port}");
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Some(status) = child
@@ -514,11 +527,13 @@ fn wait_for_listen(child: &mut Child, port: u16, timeout: Duration) -> Result<()
         {
             return Err(format!("sshd exited early with status {status}"));
         }
-        if TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            Duration::from_millis(100),
-        )
-        .is_ok()
+        let says = fs::read_to_string(log).unwrap_or_default();
+        if says.contains(&listens)
+            && TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(100),
+            )
+            .is_ok()
         {
             return Ok(());
         }

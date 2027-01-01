@@ -6,6 +6,7 @@
 //! routed events with their source machine, and closes every session cleanly on shutdown or drop.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -23,7 +24,8 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::config::{FleetFile, MachineEntry, RemoteOs, ResolvedSystem, Transport};
-use crate::connector::{Pipe, Subcommand};
+use crate::connector::{Pipe, Subcommand, ssh_args_for};
+use crate::reuse::{self, First, Shared};
 use crate::session::{self, CallError, OpenError, Session};
 use crate::state::{ReportedNode, StateStore};
 use serde::{Deserialize, Serialize};
@@ -83,6 +85,11 @@ impl Default for FleetOptions {
 
 /// Default connect timeout for a single-system machine.
 const SINGLE_SYSTEM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a stream may take to greet when a connection that was there and a new one are tried
+/// beside each other: as long as a transfer waits for a first reply, since a machine can be slow to
+/// start `legion` however quickly it connects.
+const STREAM_GREETING_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Shorter per-system connect timeout when probing a multi-system machine.
 const MULTI_SYSTEM_TIMEOUT: Duration = Duration::from_secs(4);
@@ -180,6 +187,9 @@ struct PoolInner {
     slots: Mutex<HashMap<String, Arc<MachineSlot>>>,
     connect_permits: Arc<Semaphore>,
     state: StateStore,
+    state_dir: PathBuf,
+    /// This node's own settings, for what concerns its connections.
+    config: ConfigStore,
     options: FleetOptions,
     reaper_started: AtomicBool,
     shutdown: CancellationToken,
@@ -199,7 +209,7 @@ struct MachineSlot {
 
 struct IdleContentPipe {
     stdin: tokio::process::ChildStdin,
-    reader: tokio::io::BufReader<tokio::process::ChildStdout>,
+    reader: tokio::io::BufReader<crate::connector::PipeReader>,
     handle: crate::connector::PipeHandle,
     stderr: Arc<crate::connector::StderrTail>,
     systems_fingerprint: Vec<ResolvedSystem>,
@@ -528,6 +538,8 @@ impl Fleet {
                 slots: Mutex::new(HashMap::new()),
                 connect_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTS)),
                 state: StateStore::new(paths.state_dir()),
+                state_dir: paths.state_dir().to_path_buf(),
+                config: ConfigStore::new(paths.config_dir()),
                 options,
                 reaper_started: AtomicBool::new(false),
                 shutdown: CancellationToken::new(),
@@ -909,8 +921,7 @@ impl Fleet {
             ))
             .with_machine(here));
         }
-        self.spawn_direct_pipe(machine, entry, subcommand, cancel)
-            .await
+        Box::pin(self.spawn_direct_pipe(machine, entry, subcommand, true, cancel)).await
     }
 
     /// Opens a downstream `legion stream` pipe for relaying a stream operation toward `target`,
@@ -933,9 +944,15 @@ impl Fleet {
             )
             .with_machine(here));
         }
-        let pipe = self
-            .spawn_direct_pipe(direct_machine, direct_entry, Subcommand::Stream, cancel)
-            .await?;
+        // What is relayed for a device keeps a connection of its own, which ends with it.
+        let pipe = Box::pin(self.spawn_direct_pipe(
+            direct_machine,
+            direct_entry,
+            Subcommand::Stream,
+            false,
+            cancel,
+        ))
+        .await?;
         Ok(RelayPipe {
             pipe,
             next_hop: direct_machine.to_owned(),
@@ -943,11 +960,14 @@ impl Fleet {
         })
     }
 
+    /// Its callers keep this on the heap, since it may hold two pipes that are opening at once, and
+    /// the main thread has 1 MiB of stack on Windows.
     async fn spawn_direct_pipe(
         &self,
         machine: &str,
         entry: &MachineEntry,
         subcommand: Subcommand,
+        reuse: bool,
         cancel: CancellationToken,
     ) -> Result<Pipe, ErrorBody> {
         let systems = entry.resolved_systems();
@@ -997,13 +1017,101 @@ impl Fleet {
                 target, program, ..
             } => {
                 let os = resolved_os.unwrap_or(RemoteOs::Unix);
-                Pipe::spawn_ssh(
-                    target,
-                    os,
-                    subcommand,
-                    program.as_deref(),
-                    SINGLE_SYSTEM_TIMEOUT,
-                )
+                let program = program.as_deref();
+                // `legion stream` greets before it is asked; `legion rpc` does not, so a raw pipe
+                // to it could not tell a dead connection from a live one.
+                let mut shared = None;
+                if reuse && subcommand == Subcommand::Stream {
+                    let limit = SINGLE_SYSTEM_TIMEOUT;
+                    let args = ssh_args_for(target, os, subcommand, program, limit)
+                        .map_err(|err| err.with_machine(machine))?;
+                    let plan = self.shared(target, &args, subcommand, limit);
+                    shared = unless_cancelled(&cancel, machine, plan).await?;
+                }
+                // Not before, for the reason given in `open_over_ssh`.
+                let deadline = Instant::now() + SINGLE_SYSTEM_TIMEOUT;
+                let spawn = |shared: Option<&Shared>| {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let args = ssh_args_for(target, os, subcommand, program, left)?;
+                    Pipe::spawn_ssh_over(args, shared)
+                };
+                if let Some(found) = shared.take_if(|shared| shared.was_there()) {
+                    let silent_at = Instant::now() + STREAM_GREETING_TIMEOUT;
+                    let greets = async |shared: Option<&Shared>| {
+                        let mut pipe = spawn(shared)?;
+                        let limit = silent_at.saturating_duration_since(Instant::now());
+                        let greets = pipe.greets_within(limit).await;
+                        Ok::<_, ErrorBody>((pipe, greets))
+                    };
+                    let ended_there =
+                        async |failed: Option<Result<(Pipe, bool), ErrorBody>>| match failed {
+                            Some(Ok((mut pipe, _))) => pipe.ended_there().await,
+                            _ => false,
+                        };
+                    let first = found.first(
+                        Box::pin(greets(Some(&found))),
+                        Box::pin(greets(None)),
+                        SINGLE_SYSTEM_TIMEOUT,
+                        |opened| matches!(opened, Ok((_, true))),
+                    );
+                    let opened = match unless_cancelled(&cancel, machine, Box::pin(first)).await? {
+                        First::Reused(opened) => {
+                            return opened.map_err(|err| err.with_machine(machine)).map(
+                                |(mut pipe, _)| {
+                                    pipe.hold(found);
+                                    pipe
+                                },
+                            );
+                        }
+                        First::Fresh(opened, failed) => {
+                            let works = matches!(opened, Ok((_, true)));
+                            if !works && ended_there(failed).await {
+                                found.keep();
+                            } else {
+                                found.retire();
+                            }
+                            Some(opened)
+                        }
+                        First::Dead(failed) => {
+                            if ended_there(Some(failed)).await {
+                                // The connection is good, and only worth giving up if `legion`
+                                // starts over a new one.
+                                let again = Box::pin(greets(None));
+                                let again = unless_cancelled(&cancel, machine, again).await?;
+                                if matches!(again, Ok((_, true))) {
+                                    found.retire();
+                                } else {
+                                    found.keep();
+                                }
+                                Some(again)
+                            } else {
+                                shared = found.retire();
+                                None
+                            }
+                        }
+                    };
+                    if let Some(opened) = opened {
+                        let (pipe, greets) = opened.map_err(|err| err.with_machine(machine))?;
+                        // One that ended says why to whoever reads it.
+                        if !greets && Instant::now() >= silent_at {
+                            return Err(ErrorBody::new(
+                                ErrorCode::Timeout,
+                                format!(
+                                    "{machine} did not answer a stream within {} seconds.",
+                                    STREAM_GREETING_TIMEOUT.as_secs()
+                                ),
+                            )
+                            .with_machine(machine));
+                        }
+                        return Ok(pipe);
+                    }
+                }
+                spawn(shared.as_ref()).map(|mut pipe| {
+                    if let Some(shared) = shared {
+                        pipe.hold(shared);
+                    }
+                    pipe
+                })
             }
         }
         .map_err(|err| err.with_machine(machine))
@@ -2216,26 +2324,18 @@ impl Fleet {
                 };
                 let mut last_err = None;
                 for (index, candidate_os) in attempts.iter().copied().enumerate() {
-                    let pipe = Pipe::spawn_ssh(
-                        target,
-                        candidate_os,
-                        Subcommand::Rpc,
-                        program.as_deref(),
-                        timeout,
-                    )
-                    .map_err(|err| OpenError::Unreachable {
-                        error: err.with_machine(machine),
-                        retry_other_os: false,
-                    })?;
-                    match session::open_pipe(
-                        pipe,
+                    // On the heap, since it may hold two sessions that are opening at once, and the
+                    // main thread has 1 MiB of stack on Windows.
+                    let opened = Box::pin(self.open_over_ssh(
                         machine,
-                        reported_system.clone(),
+                        sys,
+                        target,
+                        program.as_deref(),
+                        candidate_os,
                         timeout,
-                        cancel.clone(),
-                    )
-                    .await
-                    {
+                        &cancel,
+                    ));
+                    match opened.await {
                         Ok(session) => {
                             let learned_os = if session.info().hello.os == "windows" {
                                 RemoteOs::Windows
@@ -2273,6 +2373,104 @@ impl Fleet {
                 })
             }
         }
+    }
+
+    /// Opens a session on `target` as `os` within `timeout`: over the connection another process
+    /// left behind if there is one and it answers, or else over a new one.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_over_ssh(
+        &self,
+        machine: &str,
+        sys: &ResolvedSystem,
+        target: &str,
+        program: Option<&str>,
+        os: RemoteOs,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Session, OpenError> {
+        let mut shared = match ssh_args_for(target, os, Subcommand::Rpc, program, timeout) {
+            Ok(args) => {
+                let plan = self.shared(target, &args, Subcommand::Rpc, timeout);
+                unless_cancelled(cancel, machine, plan)
+                    .await
+                    .map_err(OpenError::Cancelled)?
+            }
+            // Said when it is spawned.
+            Err(_) => None,
+        };
+        // Only now, since a command in the configuration can take its time and runs again for the
+        // connection, which must not have less of it than without the question.
+        let deadline = Instant::now() + timeout;
+        let open = async |shared: Option<&Shared>| {
+            let limit = deadline.saturating_duration_since(Instant::now());
+            let pipe = ssh_args_for(target, os, Subcommand::Rpc, program, limit)
+                .and_then(|args| Pipe::spawn_ssh_over(args, shared))
+                .map_err(|err| OpenError::Unreachable {
+                    error: err.with_machine(machine),
+                    retry_other_os: false,
+                })?;
+            let system = sys.explicit.then(|| sys.name.clone());
+            session::open_pipe(pipe, machine, system, limit, cancel.clone()).await
+        };
+        if let Some(found) = shared.take_if(|shared| shared.was_there()) {
+            let reached = |opened: &Result<Session, OpenError>| {
+                !matches!(opened, Err(OpenError::Unreachable { .. }))
+            };
+            let first = found.first(
+                Box::pin(open(Some(&found))),
+                Box::pin(open(None)),
+                timeout,
+                reached,
+            );
+            // Who is cancelled learned nothing about the connection, so that must not count as an
+            // answer to either of them.
+            let first = unless_cancelled(cancel, machine, Box::pin(first))
+                .await
+                .map_err(OpenError::Cancelled)?;
+            let (opened, failed) = match first {
+                First::Reused(opened) => return opened,
+                First::Fresh(opened, failed) => (Some(opened), failed.filter(ended_there)),
+                First::Dead(failed) if ended_there(&failed) => {
+                    (Some(Box::pin(open(None)).await), Some(failed))
+                }
+                First::Dead(_) => (None, None),
+            };
+            // A connection over which something ended on the machine is good unless a new one gets
+            // further, since a login can know more than the one before. If it were given up, each
+            // call would leave one more behind.
+            if failed.is_some() && matches!(opened, Some(Err(_))) {
+                found.keep();
+            } else {
+                // Nothing but a greeting was sent over it, so a new one may be asked.
+                shared = found.retire();
+            }
+            if let Some(opened) = opened {
+                return match failed {
+                    Some(failed) => what_counts(failed, opened),
+                    None => opened,
+                };
+            }
+        }
+        Box::pin(open(shared.as_ref())).await
+    }
+
+    /// The connection `ssh` to `target` should share with other processes, if it may.
+    async fn shared(
+        &self,
+        target: &str,
+        args: &[String],
+        subcommand: Subcommand,
+        timeout: Duration,
+    ) -> Option<Shared> {
+        reuse::plan(
+            &self.inner.config,
+            &self.inner.state_dir,
+            target,
+            args,
+            subcommand,
+            timeout,
+        )
+        .await
     }
 
     fn record_connection_state(
@@ -2813,7 +3011,7 @@ const REMOTE_STREAM_BUF: usize = 256 * 1024;
 
 struct ActiveRemotePipe {
     stdin: tokio::process::ChildStdin,
-    reader: tokio::io::BufReader<tokio::process::ChildStdout>,
+    reader: tokio::io::BufReader<crate::connector::PipeReader>,
     handle: crate::connector::PipeHandle,
     stderr: Arc<crate::connector::StderrTail>,
     systems_fingerprint: Vec<ResolvedSystem>,
@@ -3718,6 +3916,74 @@ impl Fleet {
     }
 }
 
+/// Whether `ssh` got to the machine, but what it ran there ended, as where `legion` is not
+/// installed or the machine runs another system than was thought.
+fn ended_there<T>(opened: &Result<T, OpenError>) -> bool {
+    matches!(
+        opened,
+        Err(OpenError::Unreachable {
+            retry_other_os: true,
+            ..
+        })
+    )
+}
+
+/// What to tell of two connections, where something ended on the machine over the `old` one. If
+/// nothing was heard of the machine over the `new` one, the old one knows more about it, and about
+/// whether to try another system there. Why the new one failed is added, since that can be news.
+fn what_counts<T>(old: Result<T, OpenError>, new: Result<T, OpenError>) -> Result<T, OpenError> {
+    match (old, new) {
+        (
+            Err(OpenError::Unreachable {
+                error,
+                retry_other_os,
+            }),
+            Err(OpenError::Unreachable {
+                error: news,
+                retry_other_os: false,
+            }),
+        ) => {
+            // What the machine printed is at the end of a hint, and does not always end a sentence.
+            let known = error.hint.iter().map(|hint| {
+                let hint = hint.trim_end();
+                let end = if hint.ends_with('.') { "" } else { "." };
+                format!("{hint}{end}")
+            });
+            let news = [
+                Some(format!("A new connection failed too: {}", news.message)),
+                news.hint,
+            ];
+            let hints: Vec<String> = known.chain(news.into_iter().flatten()).collect();
+            Err(OpenError::Unreachable {
+                error: error.with_hint(hints.join(" ")),
+                retry_other_os,
+            })
+        }
+        (_, new) => new,
+    }
+}
+
+/// Waits for `work` on a connection to `machine`, or gives it up when the caller does.
+async fn unless_cancelled<T>(
+    cancel: &CancellationToken,
+    machine: &str,
+    work: impl Future<Output = T>,
+) -> Result<T, ErrorBody> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(connect_cancelled(machine)),
+        done = work => Ok(done),
+    }
+}
+
+fn connect_cancelled(machine: &str) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Cancelled,
+        format!("Connecting to {machine} was cancelled."),
+    )
+    .with_machine(machine)
+}
+
 async fn acquire_connect_permit<'a>(
     semaphore: &'a Semaphore,
     machine: &str,
@@ -3725,11 +3991,7 @@ async fn acquire_connect_permit<'a>(
 ) -> Result<tokio::sync::SemaphorePermit<'a>, ErrorBody> {
     tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(ErrorBody::new(
-            ErrorCode::Cancelled,
-            format!("Connecting to {machine} was cancelled."),
-        )
-        .with_machine(machine)),
+        () = cancel.cancelled() => Err(connect_cancelled(machine)),
         permit = semaphore.acquire() => permit.map_err(|_| {
             ErrorBody::new(
                 ErrorCode::Unreachable,
