@@ -17,6 +17,8 @@ local = ["tokio/process"]
 # In-process fakes for tests in this crate and its embedders: relays that open sealed tunnels to an
 # in-process SSH target (`legion_link::testing`). Never enabled in a shipped build.
 testing = ["ssh"]
+# The way over the mesh: an endpoint of its own in the app, beside ssh.
+mesh = ["dep:legion-mesh", "dep:legion-wire"]
 # Optional JSON Schema derives for shared wire/command enums used by legion-net.
 schemars = ["dep:schemars"]
 
@@ -24,7 +26,9 @@ schemars = ["dep:schemars"]
 base64.workspace = true
 getrandom = { workspace = true, optional = true }
 jiff.workspace = true
+legion-mesh = { workspace = true, optional = true }
 legion-proto.workspace = true
+legion-wire = { workspace = true, optional = true }
 russh = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
 serde.workspace = true

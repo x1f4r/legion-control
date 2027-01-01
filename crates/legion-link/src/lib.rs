@@ -13,6 +13,7 @@
 //! - **`ssh`**: adds `DeviceKey`, `ssh::open`, `enrol`, and `Link::pair` using `russh`.
 //! - **`local`**: adds `local::open_local_session` for desktop apps that spawn a local `legion
 //!   rpc` child process.
+//! - **`mesh`**: adds `mesh::PhoneMesh`, the way to machines by their keys, over `legion-mesh`.
 //! - **`schemars`**: derives `JsonSchema` on [`RemoteOs`] for `legion-net`.
 //!
 //! ## SSH crypto backend choice
@@ -97,6 +98,8 @@ pub mod key;
 pub mod link;
 #[cfg(feature = "local")]
 pub mod local;
+#[cfg(feature = "mesh")]
+pub mod mesh;
 pub mod put;
 pub mod relay_gate;
 pub mod session;
