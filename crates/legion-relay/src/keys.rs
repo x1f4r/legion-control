@@ -1,0 +1,60 @@
+//! Who the relay lets through.
+//!
+//! Only the seam: it takes no list and lets nobody through.
+#![cfg_attr(not(test), expect(dead_code, reason = "no relay runs yet"))]
+
+use std::sync::Arc;
+
+use legion_proto::ErrorBody;
+use legion_wire::peers::RelayList;
+use legion_wire::{PeerKey, not_yet};
+use tokio::sync::watch;
+
+/// The keys on the lists that machines have sent, and of their guests. Every clone is the same.
+#[derive(Clone, Debug)]
+pub(crate) struct RelayKeys {
+    changed: Arc<watch::Sender<u64>>,
+}
+
+impl RelayKeys {
+    /// Lets nobody through yet.
+    pub(crate) fn new() -> RelayKeys {
+        RelayKeys {
+            changed: Arc::new(watch::Sender::new(0)),
+        }
+    }
+
+    /// Takes from the list of the machine `from` what that machine may say: another owner's machine
+    /// names everybody, any other only its own guests. Gives the keys that never come back, which
+    /// tells the machine that they were taken.
+    pub(crate) fn take(&self, list: RelayList, from: &PeerKey) -> Result<Vec<PeerKey>, ErrorBody> {
+        let _ = (list, from);
+        Err(not_yet("run a relay"))
+    }
+
+    /// Whether this key may connect, with the token it brought if it is on no list.
+    pub(crate) fn admits(&self, key: &PeerKey, token: Option<&str>) -> bool {
+        let _ = (key, token);
+        false
+    }
+
+    /// Counts up whenever somebody may have lost his place, so that the connections are looked
+    /// through.
+    pub(crate) fn changed(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_gets_through_without_a_list() {
+        let keys = RelayKeys::new();
+        let key = PeerKey([1; 32]);
+        assert!(!keys.admits(&key, None) && !keys.admits(&key, Some("lr1.abc")));
+        assert!(keys.take(RelayList::default(), &key).is_err());
+        assert!(!keys.changed().has_changed().unwrap());
+    }
+}

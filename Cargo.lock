@@ -2324,6 +2324,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "legion-relay"
+version = "0.2.1"
+dependencies = [
+ "iroh-relay",
+ "legion-core",
+ "legion-mesh",
+ "legion-proto",
+ "legion-relay",
+ "legion-wire",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+]
+
+[[package]]
+name = "legion-ssh"
+version = "0.2.1"
+dependencies = [
+ "bytes",
+ "legion-proto",
+ "legion-term",
+ "legion-wire",
+ "russh",
+ "tokio",
+ "tokio-util",
+ "zeroize",
+]
+
+[[package]]
 name = "legion-sync"
 version = "0.2.1"
 dependencies = [
