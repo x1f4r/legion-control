@@ -1,0 +1,70 @@
+// Dialogs and the address bar's history. An open sheet has an entry of its own, so Back (the
+// system's gesture too) closes the sheet and not the screen under it.
+
+/** Open sheets, oldest first: `{ id, close, hash }`. */
+const open = [];
+// Never the number of an entry an earlier load of the page left behind.
+let lastId = Date.now();
+
+const shownId = () => window.history.state?.legionDialog || 0;
+const isOpen = (id) => open.some((d) => d.id === id);
+
+function enter(dialog) {
+  const state = { ...window.history.state, legionDialog: dialog.id };
+  // One sheet straight after another takes over the entry the first one left.
+  if (shownId() && !isOpen(shownId())) window.history.replaceState(state, '');
+  else window.history.pushState(state, '');
+  dialog.hash = window.location.hash;
+}
+
+function leaveStale() {
+  if (shownId() && !isOpen(shownId())) window.history.back();
+}
+
+function onPop(event) {
+  const id = shownId();
+  if (id && !isOpen(id)) {
+    // The entry of a sheet that is gone is not a place to stop at.
+    event.stopImmediatePropagation();
+    window.history.back();
+    return;
+  }
+  const above = open.filter((d) => d.id > id && d.hash === window.location.hash);
+  if (above.length === 0) return;
+  event.stopImmediatePropagation();
+  for (const dialog of above.reverse()) dialog.close();
+  // A sheet that stays, because it is busy or has something to say once, gets its entry back.
+  window.setTimeout(() => {
+    for (const dialog of above.reverse()) if (isOpen(dialog.id) && shownId() < dialog.id) enter(dialog);
+  }, 50);
+}
+
+/** Gives a sheet its history entry. Returns what to call when it goes. */
+export function openDialog(close) {
+  if (open.length === 0) window.addEventListener('popstate', onPop, true);
+  const dialog = { id: ++lastId, close, hash: '' };
+  enter(dialog);
+  open.push(dialog);
+  return () => {
+    open.splice(open.indexOf(dialog), 1);
+    // What closed the sheet may open the next one, or go to another screen.
+    window.setTimeout(leaveStale);
+  };
+}
+
+/** Skips entries that sheets left behind. Runs before the app's own listeners. */
+export function watchDialogHistory() {
+  window.addEventListener('popstate', onPop, true);
+  leaveStale();
+}
+
+/** One level up. A parent the person came from is gone back to, so Back never leads down again. */
+export function goUp(href) {
+  const entries = window.navigation?.entries?.() || [];
+  let at = (window.navigation?.currentEntry?.index ?? 0) - 1;
+  const hashOf = (entry) => (entry?.url ? new URL(entry.url).hash : null);
+  // A sheet's entry has the address of the screen below it.
+  while (at >= 0 && hashOf(entries[at]) === window.location.hash) at -= 1;
+  if (at >= 0 && hashOf(entries[at]) === href) window.history.go(at - window.navigation.currentEntry.index);
+  else window.location.replace(href);
+}

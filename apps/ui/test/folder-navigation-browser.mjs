@@ -146,7 +146,8 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
     await pane.evaluate(el => { el.scrollTop = 1500; });
     await waitForLayoutSettled(page);
     const bottom = await pane.locator('a[data-entry-path]').evaluateAll(rows =>
-      rows.filter(row => row.getBoundingClientRect().bottom <= innerHeight).at(-1).ariaLabel);
+      // Playwright scrolls a row at the very edge into view before it clicks.
+      rows.filter(row => row.getBoundingClientRect().bottom <= innerHeight - 8).at(-1).ariaLabel);
     const row = pane.locator(`a[data-entry-path][aria-label="${bottom}"]`);
     const before = await row.boundingBox();
     await row.click({ modifiers: ['Control'] });

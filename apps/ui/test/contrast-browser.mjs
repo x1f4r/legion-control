@@ -36,6 +36,7 @@ browserTest('a contrast theme still shows what is chosen, on and full', async ()
       );
       const off = await look('.switch input:not(:checked)');
       await page.locator('.switch input').first().click();
+      await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)));
       const on = await look('.switch input:checked');
       assert.notEqual(on.ground, off.ground, colorScheme);
       assert.notEqual(on.ground, (await look('.switch input:checked', '::after')).ground, colorScheme);
@@ -54,7 +55,7 @@ browserTest('a contrast theme still shows what is chosen, on and full', async ()
       // Full and nearly full ones have colours of their own.
       await page.goto('about:blank');
       await page.goto(`${server.url}/?mock=amber#/machines/pi`);
-      await page.locator('.gauge .meter:is(.warn, .high, .full) i').first().waitFor();
+      await page.locator('.meter:is(.warn, .high, .full) i').first().waitFor();
       for (const fill of await page.locator('.meter i').evaluateAll((nodes) =>
         nodes.map((node) => getComputedStyle(node).backgroundColor))) assert.notEqual(fill, canvas, colorScheme);
       await context.close();

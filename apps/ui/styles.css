@@ -1821,7 +1821,7 @@ button.row:active {
 }
 
 .btn[aria-busy="true"] > * {
-  visibility: hidden;
+  opacity: 0;
 }
 
 .btn[aria-busy="true"]::after {
@@ -1857,7 +1857,7 @@ button.row:active {
   }
 
   .btn[aria-busy="true"] > * {
-    visibility: visible;
+    opacity: 1;
   }
 
   .btn[aria-busy="true"]::after {

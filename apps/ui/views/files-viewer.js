@@ -164,20 +164,8 @@ function makeIdleOpenState(key) {
   };
 }
 
-// The shortest time "Opening…" stays on the button, so an open that returns at once never
-// flickers the label.
+// The shortest time the button says it is busy, so an open that returns at once does not flicker.
 const MIN_OPENING_LABEL_MS = 400;
-
-// Swaps a button's label without changing its size: both labels share one grid cell and the
-// hidden one keeps its space, so nothing around the button moves.
-function BusyLabel({ busy, idle, active }) {
-  return html`
-    <span class="busy-label">
-      <span class=${busy ? 'off' : ''}>${idle}</span>
-      <span class=${busy ? '' : 'off'}>${active}</span>
-    </span>
-  `;
-}
 
 function menuRow(label, onClick, className = 'row') {
   return html`
@@ -388,7 +376,7 @@ export function FilesViewer({
   const openStateRef = useRef(activeOpen);
   openStateRef.current = activeOpen;
   // The file key of an in-place open still waiting for the other app, so a second press made
-  // before the "Opening…" label renders is ignored too.
+  // before the button says it is busy is ignored too.
   const openingInPlaceKeyRef = useRef(null);
   const playbackRef = useRef({ key: fileKey, time: 0, wantPlay: false });
   const pendingResumeRef = useRef(null);
@@ -2257,7 +2245,7 @@ export function FilesViewer({
     open: {
       key: 'open',
       label: 'Open in another app',
-      busy: openingInPlace ? 'Opening…' : null,
+      busy: openingInPlace,
       run: handleOpenExternally,
     },
     download: { key: 'download', label: 'Download', run: handleDownloadClick },
@@ -2330,9 +2318,7 @@ export function FilesViewer({
                           aria-busy=${a.busy ? 'true' : null}
                           onClick=${a.run}
                         >
-                          ${a.key === 'open'
-                            ? html`<${BusyLabel} busy=${Boolean(a.busy)} idle=${a.label} active="Opening…" />`
-                            : a.label}
+                          ${a.label}
                         </button>
                       `;
                 })}
@@ -2746,7 +2732,7 @@ export function FilesViewer({
                                   onClick=${handleOpenExternally}
                                 >
                                   <${Icon} name="open-external" />
-                                  <${BusyLabel} busy=${openingInPlace} idle="Open in…" active="Opening…" />
+                                  Open in…
                                 </button>
                               `
                             : null}

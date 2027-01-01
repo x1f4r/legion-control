@@ -955,19 +955,6 @@ a[data-entry-path] {
 
 /* Two labels in one cell: the hidden one keeps the button's size while the other shows, so a
    label change ("Open in…" to "Opening…") never moves anything. */
-.busy-label {
-  display: inline-grid;
-}
-
-.busy-label > span {
-  grid-area: 1 / 1;
-  text-align: center;
-}
-
-.busy-label > .off {
-  visibility: hidden;
-}
-
 /* Kind filters by the search box: they scroll sideways and never wrap. */
 .filters {
   display: flex;

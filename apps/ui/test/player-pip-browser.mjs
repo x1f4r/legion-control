@@ -1228,6 +1228,8 @@ browserTest(
             }
             return targetPaths.every((p) => {
               const item = document.querySelector(`.list.vlist .vlist-item[data-vlist-key="${CSS.escape(p)}"]`);
+              // Names that took two lines pushed it out of view: then it waits until it is scrolled to.
+              if (item && item.getBoundingClientRect().top > sr.bottom) return true;
               return Boolean(item?.querySelector('.thumb img[src^="data:"]'));
             });
           },
