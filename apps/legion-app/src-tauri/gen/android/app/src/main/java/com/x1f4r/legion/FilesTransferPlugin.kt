@@ -147,8 +147,8 @@ class FilesTransferPlugin(private val activity: Activity) : Plugin(activity) {
           if (cursor.moveToFirst()) {
             val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-              val queried = cursor.getString(nameIdx)?.trim().orEmpty()
-              if (queried.isNotEmpty()) displayName = queried
+              val queried = cursor.getString(nameIdx).orEmpty()
+              if (queried.isNotBlank()) displayName = queried
             }
             val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
             if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {

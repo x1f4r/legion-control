@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { forgetInterface, keepInterface } from '../../link/browser-door.js';
+import { forgetInterface, keepInterface, uploadsEndedText } from '../../link/browser-door.js';
 
 /** A window whose timers run when the test says so, and a browser that holds one worker at most. */
 function fakeBrowser(readyState = 'complete') {
@@ -65,4 +65,14 @@ test('forgetting stops a worker that is still to be installed, at every step of 
   await new Promise(setImmediate);
   assert.equal(installing.worker, true, 'signing in again keeps the interface again');
   await forgetInterface({ nav: installing.nav, store });
+});
+
+test('the notification of ended uploads does not say more than what arrived', () => {
+  const title = (...items) => uploadsEndedText(items.map((item) => ({ machine: 'tower', name: 'trip', ...item })))?.title;
+  const partly = { state: 'failed', unsent: { count: 1, total: 3 } };
+  assert.equal(title({ state: 'done' }), 'Sent to tower');
+  assert.equal(title({ state: 'failed' }), 'Not sent to tower');
+  assert.equal(title(partly), 'Only partly sent to tower');
+  assert.equal(title({ state: 'done' }, partly), '1 of 2 sent to tower');
+  assert.equal(title({ state: 'cancelled' }), undefined);
 });

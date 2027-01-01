@@ -477,15 +477,15 @@ object TransferPathPolicy {
     fileName: String,
     localUri: String,
   ): NotificationTapDecision {
-    val safeName = sanitizeFileName(fileName)
     if (direction == "upload") {
       return NotificationTapDecision(
         target = NotificationTapTarget.OPEN_APP,
         mime = null,
-        title = "Uploaded $safeName",
+        title = "Uploaded $fileName",
         body = "Finished uploading",
       )
     }
+    val safeName = sanitizeFileName(fileName)
     if (!canOpenFileName(safeName)) {
       return NotificationTapDecision(
         target = NotificationTapTarget.OPEN_DOWNLOADS,

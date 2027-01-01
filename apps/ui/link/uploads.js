@@ -22,14 +22,44 @@ const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 const KEEP_FINISHED = 50;
 const NAME_TRIES = 200;
 const PROGRESS_INTERVAL_MS = 150;
+// Linux takes no more in a name, and a machine needs some of it for its own while it writes a file.
+const MAX_NAME_BYTES = 255;
+const MAX_WRITE_NAME_BYTES = 200;
+const MAX_EXTENSION_LENGTH = 32;
+// Then it is not about the files any more, as with a full disk.
+const MAX_REFUSALS_IN_A_ROW = 10;
 
 const TERMINAL = new Set(['done', 'failed', 'cancelled']);
 
-/** "photo.jpg" → "photo (2).jpg"; a folder, or a name that only has a leading dot, gets it at the end. */
+const bytesIn = (text) => new TextEncoder().encode(text).length;
+
+/**
+ * "photo.jpg" → "photo (2).jpg"; a folder, or a name that only has a leading dot, gets it at the end.
+ * A name too long for a machine loses the end of its stem, also as number 1.
+ */
 export function numberedName(name, number, { folder = false } = {}) {
-  if (number <= 1) return name;
   const dot = folder ? -1 : name.lastIndexOf('.');
-  return dot > 0 ? `${name.slice(0, dot)} (${number})${name.slice(dot)}` : `${name} (${number})`;
+  const at = dot > 0 && name.length - dot <= MAX_EXTENSION_LENGTH ? dot : name.length;
+  const tail = `${number > 1 ? ` (${number})` : ''}${name.slice(at)}`;
+  const room = MAX_NAME_BYTES - bytesIn(tail);
+  const stem = name.slice(0, at);
+  if (bytesIn(stem) <= room) return stem + tail;
+  let cut = '';
+  let used = 0;
+  for (const char of stem) {
+    used += bytesIn(char);
+    if (used > room) break;
+    cut += char;
+  }
+  return cut.replace(/[. ]+$/, '') + tail;
+}
+
+/** The name Windows takes instead of `name`, which is `name` itself unless something in it is forbidden. */
+export function windowsName(name) {
+  return name
+    .replace(/[\\:*?"<>|\u0000-\u001f]/g, '_')
+    .replace(/[. ]$/, '_')
+    .replace(/^(?=(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[1-9¹²³]) *(\.|$))/i, '_');
 }
 
 async function toBase64(blob) {
@@ -48,20 +78,25 @@ async function toBase64(blob) {
 }
 
 /**
- * One file on its way. `part` is its partial file, `unsure` whether a piece may still be on its way
- * to that, `maybe` the name it may have taken when the answer to that was lost, and `name` the one
- * it has.
+ * How far a file is. `part` is its partial file, `unsure` whether a piece may still be on its way to
+ * that, `maybe` the name it may have taken when the answer to that was lost, and `name` the one it
+ * has.
  */
-const entryOf = (file, parts) => ({
-  file,
-  parts,
-  sent: 0,
-  done: false,
-  part: null,
-  unsure: false,
-  maybe: null,
-  name: null,
-});
+const notSent = () => ({ sent: 0, done: false, part: null, unsure: false, maybe: null, name: null });
+
+/** One file on its way, and where it lay in its folder. */
+const entryOf = (file, parts) => ({ file, parts, source: [...parts], ...notSent() });
+
+/**
+ * Where a file lies in the folder that was chosen. Chrome turns each backslash of that path into a
+ * "/", and only the file's own name still has it.
+ */
+function pathOf(file) {
+  const name = file?.name || '';
+  const path = file?.webkitRelativePath || name;
+  const last = `/${name.replaceAll('\\', '/')}`;
+  return path.endsWith(last) ? path.slice(0, 1 - last.length) + name : path;
+}
 
 /**
  * Sorts what a person chose into what becomes one row each: a loose file, or a whole folder.
@@ -73,7 +108,7 @@ export function groupUploads(files) {
   const folders = new Map();
   for (const item of files || []) {
     const file = item?.file || (typeof item?.slice === 'function' ? item : null);
-    const relative = item?.path || file?.webkitRelativePath || file?.name || '';
+    const relative = item?.path || pathOf(file);
     const parts = String(relative).split('/').filter((part) => part && part !== '.');
     if (parts.length === 0 || parts.includes('..')) continue;
     if (file && parts.length === 1) {
@@ -82,7 +117,7 @@ export function groupUploads(files) {
     }
     let group = folders.get(parts[0]);
     if (!group) {
-      group = { name: parts[0], folder: true, files: [], dirs: [] };
+      group = { name: parts[0], source: parts[0], folder: true, files: [], dirs: [] };
       folders.set(parts[0], group);
       groups.push(group);
     }
@@ -126,6 +161,14 @@ function isLost(err) {
 
 const CANCELLED = Symbol('cancelled');
 const PAUSED = Symbol('paused');
+
+/** The name a disk in a format of Windows takes where another system runs: `CON` is fine there. */
+const diskName = (name) => (/[\\:*?"<>|\u0000-\u001f]| $/.test(name) ? windowsName(name) : name);
+
+/** Whether such a disk refuses a name in `path`. */
+const isOdd = (path) => path.split('/').some((name) => diskName(name) !== name);
+
+const stopsAll = (err) => err === CANCELLED || err === PAUSED || isLost(err);
 
 const notWhole = () => ({ code: 'conflict', message: 'The file did not arrive whole.', hint: 'Try again.' });
 
@@ -173,7 +216,7 @@ export function createUploads({
   }
 
   function setState(job, state, extra = {}) {
-    Object.assign(job.item, { state, error: null, rate: null }, extra);
+    Object.assign(job.item, { state, error: null, rate: null, unsent: null }, extra);
     if (!jobs.includes(job)) return;
     if (TERMINAL.has(state)) job.item.finished = new Date(now()).toISOString();
     notify();
@@ -257,9 +300,15 @@ export function createUploads({
         code: 'failed',
         message: `${file.name || 'This file'} can no longer be read. It was moved, changed or removed.`,
         hint: 'Choose it again.',
+        named: true,
       };
     }
   }
+
+  const renamedFiles = (job) =>
+    job.group.files
+      .filter((entry) => entry.name !== entry.source.at(-1))
+      .map((entry) => ({ original: entry.source.at(-1), saved: entry.name }));
 
   const bytesSent = (job) => job.group.files.reduce((sum, file) => sum + file.sent, 0);
 
@@ -375,13 +424,16 @@ export function createUploads({
     } else {
       Object.assign(entry, { part: partIn(dir), unsure: false, maybe: null });
     }
-    for (let attempt = 0; offset < file.size; ) {
+    // An empty file still has to be made.
+    let begun = file.size > 0;
+    for (let attempt = 0; !begun || offset < file.size; ) {
       checkpoint(job);
       const length = Math.min(chunkBytes, file.size - offset);
       const content = await read(file, file.slice(offset, offset + length));
       const startedAt = now();
       try {
         if ((await append(job, entry, offset, content)) !== offset + length) throw notWhole();
+        begun = true;
         offset += length;
         const wanted = Math.min(length * 2, (length * CHUNK_TARGET_MS) / Math.max(1, now() - startedAt));
         if (length >= chunkBytes) chunkBytes = Math.round(Math.max(MIN_CHUNK_BYTES, Math.min(MAX_CHUNK_BYTES, wanted)));
@@ -421,7 +473,8 @@ export function createUploads({
     sending += 1;
     try {
       checkpoint(job);
-      const sent = entry.file.size <= SMALL_FILE_BYTES ? sendSmall : sendLarge;
+      const small = entry.file.size <= SMALL_FILE_BYTES && bytesIn(name) <= MAX_WRITE_NAME_BYTES;
+      const sent = small ? sendSmall : sendLarge;
       entry.name = await sent(job, entry, dir, name);
       entry.done = true;
       progress(job, entry, entry.file.size);
@@ -433,40 +486,49 @@ export function createUploads({
   }
 
   /**
-   * Windows reads a backslash in a name as a separator, so `..\` would lead out of the chosen
-   * folder. To other systems it is a character like any other, and there it stays. `a\b` and `a_b`
-   * in one folder stay two, as two folders of one name would become one.
+   * Gives what the machine could not store another name. Above all Windows reads a backslash as a
+   * separator, so `..\` would lead out of the chosen folder. To other systems it is a character like
+   * any other, and there it stays. `a\b` and `a_b` in one folder stay two, as two folders of one name
+   * would become one.
    */
   async function makeNamesSafe(job) {
     const { group } = job;
     const paths = [...group.files.map((entry) => entry.parts), ...(group.dirs || [])];
-    if (![[group.name], ...paths].some((parts) => parts.some((part) => part.includes('\\')))) return;
-    try {
-      const { os } = await ask(job, 'meta.version', {});
-      if (os && os !== 'windows') return;
-    } catch (err) {
-      // A role may hide which system it is. Then the names have to be safe on any.
-      if (err?.code !== 'denied') throw err;
+    let { allowed } = job;
+    if (!allowed && [group.name, ...paths.flat()].some((name) => windowsName(name) !== name)) {
+      try {
+        const { os } = await ask(job, 'meta.version', {});
+        if (!os || os === 'windows') allowed = windowsName;
+      } catch (err) {
+        // A role may hide which system it is. Then the names have to be safe on any.
+        if (err?.code !== 'denied') throw err;
+        allowed = windowsName;
+      }
+      checkpoint(job);
     }
-    checkpoint(job);
-    group.name = group.name.replaceAll('\\', '_');
+    job.allowed = allowed;
+    allowed ??= (name) => name;
+    group.name = allowed(group.name);
     const pathTo = (parts, i, name = parts[i]) => [...parts.slice(0, i), name].join('/');
-    const taken = new Set(paths.flatMap((parts) => parts.map((_, i) => pathTo(parts, i))));
+    const key = (path) => path.toLowerCase();
+    const taken = new Set(paths.flatMap((parts) => parts.map((_, i) => key(pathTo(parts, i)))));
     const names = new Map();
-    for (const parts of paths) {
+    paths.forEach((parts, at) => {
       const source = [...parts];
       source.forEach((part, i) => {
-        if (!part.includes('\\')) return;
+        const inner = { folder: i < source.length - 1 || at >= group.files.length };
+        if (numberedName(allowed(part), 1, inner) === part) return;
         const from = pathTo(source, i);
         for (let number = 1; !names.has(from); number += 1) {
-          const name = numberedName(part.replaceAll('\\', '_'), number, { folder: i < source.length - 1 });
-          if (taken.has(pathTo(source, i, name))) continue;
-          taken.add(pathTo(source, i, name));
+          const name = numberedName(allowed(part), number, inner);
+          if (taken.has(key(pathTo(source, i, name)))) continue;
+          taken.add(key(pathTo(source, i, name)));
           names.set(from, name);
+          if (inner.folder) job.renamed.push({ original: part, saved: name });
         }
         parts[i] = names.get(from);
       });
-    }
+    });
   }
 
   /**
@@ -485,7 +547,7 @@ export function createUploads({
 
   /** Takes back that `entry` was sent, so that it is sent from its start. */
   function sendAgain(job, entry) {
-    Object.assign(entry, entryOf(entry.file, entry.parts));
+    Object.assign(entry, notSent());
     progress(job, entry, 0);
   }
 
@@ -508,27 +570,104 @@ export function createUploads({
       if (parts.length > 0 && !made.has(path)) made.set(path, ask(job, 'fs.mkdir', { path, parents: true }));
       return Promise.resolve(made.get(path)).then(() => path);
     };
-    for (const parts of job.group.dirs) await folderFor(parts);
-    const left = [...job.group.files];
-    let failure = null;
-    const worker = async () => {
-      while (!failure && left.length > 0) {
-        const entry = left.shift();
-        try {
-          const dir = await folderFor(entry.parts.slice(0, -1));
-          if (entry.done) {
-            // Sent before a pause or a failure, and it may be gone since.
-            if ((await sizeOnDisk(job, joinFilePath(dir, entry.name))) === entry.file.size) continue;
-            sendAgain(job, entry);
-          }
-          await send(job, entry, dir, entry.parts.at(-1));
-        } catch (err) {
-          failure ??= err;
+    const { files, dirs, source } = job.group;
+    const refused = [];
+    const reasons = new Set();
+    let inARow = 0;
+    let stopped = null;
+    /** Runs `act` for one of the files or folders. That one is refused does not stop the others. */
+    const attempt = async (path, act) => {
+      try {
+        await act();
+        inARow = 0;
+      } catch (err) {
+        if (stopsAll(err)) {
+          stopped ??= err;
+          return;
         }
+        refused.push({ path: [source, ...path].join('/'), err });
+        // A file this device cannot read says nothing about the machine, and all files of a folder
+        // that was refused share its answer.
+        if (!err?.named && !reasons.has(err)) inARow += 1;
+        reasons.add(err);
       }
     };
-    await Promise.all(Array.from({ length: PARALLEL }, worker));
-    if (failure) throw failure;
+    const eachOf = async (list, act) => {
+      const left = [...list];
+      const worker = async () => {
+        while (!stopped && inARow < MAX_REFUSALS_IN_A_ROW && left.length > 0) await act(left.shift());
+      };
+      await Promise.all(Array.from({ length: PARALLEL }, worker));
+      if (stopped) throw stopped;
+    };
+    const sendAll = (entries) =>
+      eachOf(entries, (entry) =>
+        attempt(entry.source, async () => {
+          await send(job, entry, await folderFor(entry.parts.slice(0, -1)), entry.parts.at(-1));
+        }),
+      );
+    for (const parts of dirs) {
+      await attempt(parts, () => folderFor(parts));
+      if (stopped) throw stopped;
+    }
+    // Sent before a pause or a failure, and it may be gone since. What is new goes first.
+    const earlier = new Map();
+    for (const entry of files.filter((each) => each.done)) {
+      const dir = entry.parts.slice(0, -1).reduce(joinFilePath, root.path);
+      if (!earlier.has(dir)) earlier.set(dir, []);
+      earlier.get(dir).push(entry);
+    }
+    await sendAll(files.filter((entry) => !entry.done));
+    const gone = [];
+    await eachOf([...earlier], async ([dir, entries]) => {
+      try {
+        gone.push(...(await missingFrom(job, dir, entries)));
+      } catch (err) {
+        stopped ??= err;
+      }
+    });
+    for (const entry of gone) sendAgain(job, entry);
+    await sendAll(gone);
+    if (refused.length === 0) return;
+    const byMachine = refused.filter((each) => !each.err?.named);
+    job.refused = byMachine.map((each) => each.path);
+    const gaveUp = inARow >= MAX_REFUSALS_IN_A_ROW;
+    const { path, err } = gaveUp ? byMachine.at(-1) : refused[0];
+    const refusedDirs = dirs.filter((parts) => refused.some((each) => each.path === [source, ...parts].join('/')));
+    const count = files.filter((entry) => !entry.done).length + refusedDirs.length;
+    const total = files.length + dirs.length;
+    // Nothing of it arrived, so the reason is not about this one file.
+    if (count === total || (files.length > 0 && !files.some((entry) => entry.done))) throw err;
+    job.unsent = { names: gaveUp ? [] : refused.map((each) => each.path), count, total };
+    if (gaveUp || (count === 1 && err?.named)) throw err;
+    const more = count > 1 ? ` and ${count - 1} more` : '';
+    throw { code: 'failed', message: `${path}${more} could not be sent.`, hint: err?.message || null };
+  }
+
+  /** Those of `entries` that are no longer in `dir`, which is read once and not once for each. */
+  async function missingFrom(job, dir, entries) {
+    const sizes = new Map();
+    try {
+      for (let offset = 0, more = true; more; ) {
+        checkpoint(job);
+        const page = await ask(job, 'fs.list', { path: dir, limit: 5_000, ...(offset > 0 && { offset }) });
+        for (const { name, size } of page?.entries || []) sizes.set(name, size);
+        offset += page?.entries?.length || 0;
+        more = Boolean(page?.truncated && page.entries?.length);
+      }
+    } catch (err) {
+      if (err?.code === 'not_found') return entries;
+      if (stopsAll(err)) throw err;
+      // An older machine or a role that may not list. Then each file is asked for.
+    }
+    const missing = [];
+    for (const entry of entries) {
+      if (sizes.get(entry.name) === entry.file.size) continue;
+      checkpoint(job);
+      // A disk may list a name in another spelling of the same letters.
+      if ((await sizeOnDisk(job, joinFilePath(dir, entry.name))) !== entry.file.size) missing.push(entry);
+    }
+    return missing;
   }
 
   /** Best effort: a role that may write but not remove leaves the hidden partial file behind. */
@@ -542,20 +681,40 @@ export function createUploads({
     job.item.bytes_done = bytesSent(job);
   }
 
+  async function sendOnce(job) {
+    job.unsent = null;
+    job.refused = [job.group.name];
+    await makeNamesSafe(job);
+    if (job.group.folder) {
+      await sendFolder(job);
+    } else {
+      const name = await send(job, job.group.files[0], job.dir, job.group.name);
+      Object.assign(job.item, { name, path: joinFilePath(job.dir, name) });
+    }
+  }
+
+  /** Whether only names a disk in a format of Windows refuses were refused, and none was taken. */
+  function refusesOddNames({ allowed, refused, root, group }, err) {
+    if (allowed || err?.named || !['failed', 'invalid_args'].includes(err?.code)) return false;
+    if (refused.length === 0 || !refused.every(isOdd)) return false;
+    return !(root.path && isOdd(group.name)) && !group.files.some((entry) => entry.done && isOdd(entry.source.join('/')));
+  }
+
   async function run(job) {
     try {
       job.rateFrom = { at: now(), bytes: job.item.bytes_done };
       setState(job, 'running');
-      await makeNamesSafe(job);
-      if (job.group.folder) {
-        await sendFolder(job);
-      } else {
-        const name = await send(job, job.group.files[0], job.dir, job.group.name);
-        Object.assign(job.item, { name, path: joinFilePath(job.dir, name) });
+      try {
+        await sendOnce(job);
+      } catch (err) {
+        if (!refusesOddNames(job, err)) throw err;
+        job.allowed = diskName;
+        await sendOnce(job);
       }
       // Also when it was cancelled during the last call: everything is there.
       job.started = false;
-      setState(job, 'done', { bytes_done: job.item.bytes_total });
+      const renamed = job.group.folder ? [...job.renamed, ...renamedFiles(job)] : [];
+      setState(job, 'done', { bytes_done: job.item.bytes_total, ...(renamed.length > 0 && { renamed }) });
     } catch (err) {
       // After a pause or a lost connection the partial file stays, so that Resume goes on from there.
       if (err !== PAUSED && !isLost(err)) await removeParts(job);
@@ -563,7 +722,7 @@ export function createUploads({
       job.started = false;
       if (err === CANCELLED || job.cancelled) setState(job, 'cancelled');
       else if (err === PAUSED) setState(job, job.paused ? 'paused' : 'queued');
-      else setState(job, 'failed', { error: err });
+      else setState(job, 'failed', { error: err, unsent: job.unsent });
     }
   }
 
@@ -600,6 +759,9 @@ export function createUploads({
         started: false,
         waiting: [],
         rateFrom: null,
+        allowed: null,
+        unsent: null,
+        renamed: [],
         item: {
           id,
           batch,

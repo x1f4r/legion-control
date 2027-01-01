@@ -280,10 +280,11 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     dir,
     deviceNoun,
     ownFiles: Boolean(share.ownFiles),
-    takesFolders: Boolean(share.takesFolders),
     technical,
     role: targetWhoami?.role || '',
     firstName,
+    unread: summary?.unread,
+    folders: summary?.folders,
     notifications: send?.notifications,
   });
   const inStatus = Boolean(send && !choosing) || screen.kind === 'empty' || screen.kind === 'no_machines' || screen.kind === 'no_writable';

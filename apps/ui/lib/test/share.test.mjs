@@ -215,6 +215,9 @@ test('summary lines for one file, many files, unknown sizes, links, and text', (
   assert.equal(shareSummaryLines(summary(['clip.mp4'], [null])).sub, '');
   assert.equal(shareSummaryLines(summary(['clip.mp4'], [3_000_000])).icon, 'video');
 
+  const folder = { ...summary(['trip.jpg'], [31]), items: [{ name: 'trip.jpg', size: 31, folder: true }] };
+  assert.equal(shareSummaryLines(folder).icon, 'files');
+
   const link = { ...summary([]), kind: 'link', count: 0, items: [], textPreview: 'https://docs.example/guide/start' };
   assert.deepEqual(shareSummaryLines(link), { icon: 'link', name: 'docs.example', more: '', sub: 'Link', plain: true });
   assert.equal(shareSummaryLines({ ...link, saveName: 'docs.example.url' }).sub, 'Link, saves as docs.example.url');
@@ -239,6 +242,7 @@ test('summary notes: skipped items and the item limit', () => {
     '2 could not be read and will not be sent.',
     'Only the first 500 items are included. Share the rest again.',
   ]);
+  assert.deepEqual(shareSummaryNotes({ ...summary(), folders: 1 }), ['Folders are not included.']);
 });
 
 // ── State from the transfer list (every row of the state table) ──────────────────────────────────
@@ -433,6 +437,44 @@ test('done strings: count, size, folder, one item, renamed', () => {
   assert.equal(renamedMany.detail, '2 already existed there and were saved with a number in the name.');
 });
 
+test('a name the machine could not take is not said to have been taken', () => {
+  const done = (names, saved, extra = {}) => {
+    const s = summary(names, names.map(() => 1));
+    const send = { ...SEND, ids: names.map((_, i) => `t${i}`) };
+    const transfers = names.map((_, i) => transfer(`t${i}`, { state: 'done', name: saved[i], ...extra }));
+    const screen = deriveSendState({ summary: s, send, transfers });
+    const { sentence, detail } = shareView(screen, { machine: 'winbox', dir: '~/Downloads', firstName: names[0] });
+    return [sentence, detail];
+  };
+  assert.deepEqual(done(['c\\d.txt'], ['c_d.txt']), ['c\\d.txt in Downloads', 'Saved as c_d.txt.']);
+  assert.deepEqual(done(['a (1).txt'], ['a (1) (2).txt']), ['a (1) (2).txt in Downloads', 'a (1).txt already existed there.']);
+  assert.equal(done(['abcdef.txt'], ['abc (2).txt'])[1], 'abcdef.txt already existed there.');
+  assert.equal(done(['a', 'x?', '.env'], ['a (2)', 'x_', '.env'])[1], 'a already existed there and was saved as a (2). x? was saved as x_.');
+  assert.equal(done(['a?', 'x?'], ['a_', 'x_'])[1], "2 names can't be used on winbox and were changed.");
+  // What a folder holds is not the folder.
+  const inside = { renamed: [{ original: 'aux.c', saved: '_aux.c' }] };
+  assert.deepEqual(done(['trip'], ['trip'], inside), ['trip in Downloads', 'aux.c was saved as _aux.c.']);
+});
+
+test('a folder of which some files arrived says how many, and which did not', () => {
+  const failed = (unsent, error = { code: 'failed', message: 'x could not be sent.' }) => transfer('t0', { state: 'failed', error, unsent });
+  const view = (transfers, names = ['trip']) => {
+    const send = { ...SEND, ids: names.map((_, i) => `t${i}`) };
+    return shareView(deriveSendState({ summary: summary(names, names.map(() => 1)), send, transfers }), { machine: 'tower' });
+  };
+  const one = view([failed({ names: ['trip/a'], count: 1, total: 31 })]);
+  assert.deepEqual([one.title, one.sentence], ['30 of 31 sent', "trip/a couldn't be sent."]);
+  const many = view([failed({ names: ['trip/a', 'trip/b', 'trip/c', 'trip/d'], count: 40, total: 50 })]);
+  assert.equal(many.sentence, "trip/a, trip/b, trip/c and 37 more couldn't be sent.");
+  const gone = { code: 'failed', message: 'a can no longer be read.', named: true };
+  assert.equal(view([failed({ names: ['trip/a'], count: 1, total: 2 }, gone)]).sentence, 'a can no longer be read.');
+  const full = { code: 'failed', message: 'No space left.' };
+  const stopped = view([failed({ names: [], count: 90, total: 100 }, full)]);
+  assert.deepEqual([stopped.title, stopped.sentence], ['10 of 100 sent', 'No space left.']);
+  const two = view([failed({ names: ['trip/a'], count: 1, total: 2 }), transfer('t1', { state: 'failed', error: { code: 'denied' } })], ['trip', 'b']);
+  assert.deepEqual([two.title, two.sentence], ['Only partly sent to tower', "trip/a and b couldn't be sent."]);
+});
+
 test('problem strings and the one way forward each offers', () => {
   const ctx = { machine: 'tower', dir: '~/Downloads', role: 'observer', deviceNoun: 'phone' };
   const p1 = shareView({ kind: 'unreachable', n: 3, k: 0 }, ctx);
@@ -514,7 +556,9 @@ test('kind groups', () => {
 });
 
 test('a computer names its own reason when dropped files cannot be sent', () => {
-  assert.match(JSON.stringify(shareView({ kind: 'empty' }, { ownFiles: true })), /files, not folders/);
-  assert.match(JSON.stringify(shareView({ kind: 'empty' }, { ownFiles: true, takesFolders: true })), /could not be read/);
+  const why = (ctx) => shareView({ kind: 'empty' }, { ownFiles: true, ...ctx }).sentence;
+  assert.equal(why({ folders: 2 }), 'Legion can send files, not folders.');
+  assert.equal(why({}), 'This could not be read. Try again.');
+  assert.equal(why({ unread: ['trip/locked', 'b'] }), 'trip/locked and b could not be read. Try again.');
   assert.notDeepEqual(shareView({ kind: 'gone' }, { ownFiles: true }), shareView({ kind: 'gone' }, {}));
 });

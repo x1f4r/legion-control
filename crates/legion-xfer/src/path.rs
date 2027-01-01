@@ -90,13 +90,16 @@ pub(crate) fn parse_relative_path_bytes(raw: &[u8]) -> Result<Option<(String, Ve
     Ok(Some((normalized, segments)))
 }
 
-/// Validates the final filename component of a local target path used by single-file operations.
+/// Validates the final filename component of a local target path used by single-file operations. Only
+/// Windows reads anything into such a name: elsewhere a colon is a character like any other.
 pub(crate) fn validate_target_filename(path: &Path) -> Result<&OsStr> {
     let file_name = path.file_name().ok_or_else(|| Error::Conflict {
         path: path.to_path_buf(),
         reason: "target path has no file name".to_string(),
     })?;
-    if let Some(name) = file_name.to_str() {
+    if cfg!(windows)
+        && let Some(name) = file_name.to_str()
+    {
         validate_segment(name, &path.display().to_string())?;
     }
     Ok(file_name)

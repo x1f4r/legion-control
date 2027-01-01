@@ -2145,11 +2145,17 @@ mod tests {
     }
 
     #[test]
-    fn put_rejects_colon_in_target_filename() {
+    fn put_rejects_a_colon_in_the_target_filename_only_on_windows() {
         let dir = tempfile::tempdir().unwrap();
-        let ads = dir.path().join("file.txt:stream");
-        let err = put(&ads, 0, hash_bytes(b""), 0, Cursor::new(b""), None).unwrap_err();
-        assert!(matches!(err, Error::UnsafeArchiveEntry { .. }), "{err:?}");
+        let path = dir.path().join("file.txt:stream");
+        let put = put(&path, 0, hash_bytes(b""), 0, Cursor::new(b""), None);
+        if cfg!(windows) {
+            let err = put.unwrap_err();
+            assert!(matches!(err, Error::UnsafeArchiveEntry { .. }), "{err:?}");
+        } else {
+            put.unwrap();
+            assert!(path.is_file());
+        }
     }
 
     #[cfg(unix)]

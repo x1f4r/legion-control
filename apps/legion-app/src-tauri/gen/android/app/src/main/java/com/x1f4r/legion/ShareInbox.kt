@@ -283,7 +283,7 @@ object ShareInbox {
           if (cursor.moveToFirst()) {
             val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-              name = cursor.getString(nameIdx)?.trim()?.takeIf { it.isNotEmpty() }
+              name = cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }
             }
             val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
             if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
@@ -303,9 +303,7 @@ object ShareInbox {
       items.add(
         Item(
           n = n,
-          name = TransferPathPolicy.sanitizeFileName(
-            name ?: uri.lastPathSegment?.substringAfterLast('/') ?: "Shared file ${n + 1}",
-          ),
+          name = name ?: uri.lastPathSegment?.substringAfterLast('/') ?: "Shared file ${n + 1}",
           size = if (regular) stat!!.st_size else size,
           mime = mime,
           pfd = pfd,

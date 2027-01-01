@@ -143,6 +143,8 @@ test('plainErrorMessage strips technical hints and jargon in plain mode and pres
     plainErrorMessage(err, 'Fallback.', { technical: false, deviceNoun: 'phone' }),
     "studio doesn't let this phone do that.",
   );
+  const full = { code: 'failed', message: 'Cannot write ~/a: No space left on device (os error 28).', machine: 'studio' };
+  assert.equal(plainErrorMessage(full), 'There is no space left on the disk.');
   assert.equal(
     plainErrorMessage(err, 'Fallback.', { technical: true, deviceNoun: 'phone' }),
     'studio: Principal "device:phone" (role "observer") is not allowed to call `fs.write`.',

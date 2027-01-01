@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createUploads, groupUploads, numberedName } from '../../link/uploads.js';
+import { createUploads, groupUploads, numberedName, windowsName } from '../../link/uploads.js';
 
 const MIB = 1024 * 1024;
 
@@ -10,6 +10,7 @@ const MAX_READ_BYTES = 768 * 1024 - 384;
 /**
  * A machine with the tools an upload uses. `hooks.before` and `hooks.after` lose answers, and
  * `hooks.old` makes it an older Legion, without `expect_size` and with `invalid_args` for a folder.
+ * It refuses the names its system does, and a new file whose name leaves no room for a machine's own.
  */
 function fakeMachine(hooks = {}, os = 'linux') {
   const files = new Map();
@@ -18,10 +19,16 @@ function fakeMachine(hooks = {}, os = 'linux') {
   const fail = (code) => {
     throw { code, message: code };
   };
+  const check = (path, room = 255) => {
+    const names = path.split(/[\\/]/).slice(1);
+    if (os === 'windows' && names.some((name) => /[:*?"<>|]|[. ]$|^(aux|con|nul)(\.|$)/i.test(name))) fail('invalid_args');
+    if (names.some((name, i) => Buffer.byteLength(name) > (i === names.length - 1 ? room : 255))) fail('failed');
+  };
   const tools = {
     'meta.version': () => ({ os }),
     'fs.write'({ path, content, mode, expect_size }) {
       const bytes = Buffer.from(content, 'base64');
+      check(path, mode === 'create' ? 214 : 255);
       if (expect_size !== undefined) {
         if (hooks.old) fail('invalid_args');
         if (!files.has(path) && expect_size > 0) fail('not_found');
@@ -32,7 +39,14 @@ function fakeMachine(hooks = {}, os = 'linux') {
       files.set(path, mode === 'append' ? Buffer.concat([files.get(path) || Buffer.alloc(0), bytes]) : bytes);
       return { path, size: files.get(path).length };
     },
+    'fs.list'({ path, limit, offset = 0 }) {
+      if (!dirs.has(path)) fail('not_found');
+      const all = [...files].filter(([name]) => name.slice(0, name.lastIndexOf('/')) === path);
+      const entries = all.slice(offset, offset + limit).map(([name, { length }]) => ({ name: name.slice(path.length + 1), size: length }));
+      return { entries, truncated: offset + entries.length < all.length };
+    },
     'fs.stat'({ path }) {
+      check(path);
       if (dirs.has(path)) return { path, size: 4096 };
       return files.has(path) ? { path, size: files.get(path).length } : fail('not_found');
     },
@@ -41,6 +55,7 @@ function fakeMachine(hooks = {}, os = 'linux') {
       return { content: files.get(path).subarray(offset, offset + Math.min(length, MAX_READ_BYTES)).toString('base64') };
     },
     'fs.move'({ from, to }) {
+      check(to);
       if (!files.has(from) && !dirs.has(from)) fail('not_found');
       if (files.has(to) || dirs.has(to)) fail('exists');
       if (dirs.delete(from)) {
@@ -52,6 +67,7 @@ function fakeMachine(hooks = {}, os = 'linux') {
       return {};
     },
     'fs.mkdir'({ path, parents }) {
+      check(path);
       if (dirs.has(path) && !parents) fail('exists');
       dirs.add(path);
       return {};
@@ -107,6 +123,32 @@ test('numberedName keeps the extension and leaves dotfiles and folders whole', (
   assert.equal(numberedName('v1.2', 3, { folder: true }), 'v1.2 (3)');
 });
 
+test('a name no machine could store is cut, with its extension and number', () => {
+  const long = `${'日'.repeat(100)}.jpg`;
+  assert.equal(numberedName(long, 1), `${'日'.repeat(83)}.jpg`);
+  assert.equal(numberedName(long, 2), `${'日'.repeat(82)} (2).jpg`);
+  assert.equal(Buffer.byteLength(numberedName('😀'.repeat(90), 12)), 252 - 4 + 5);
+  const fits = `${'a'.repeat(251)}.jpg`;
+  assert.equal(numberedName(fits, 1), fits);
+});
+
+test('windowsName changes only what Windows refuses', () => {
+  for (const [name, safe] of [
+    ['Scan 10:20.pdf', 'Scan 10_20.pdf'],
+    ['a\\b?*"<>|.txt', 'a_b______.txt'],
+    ['ends with a dot.', 'ends with a dot_'],
+    ['space ', 'space_'],
+    ['aux.c', '_aux.c'],
+    ['COM1', '_COM1'],
+    ['nul .txt', '_nul .txt'],
+    ['auxiliary.c', 'auxiliary.c'],
+    ['.env', '.env'],
+    ['über 日本 😀.txt', 'über 日本 😀.txt'],
+  ]) {
+    assert.equal(windowsName(name), safe);
+  }
+});
+
 test('groupUploads makes one row per loose file and per folder, and refuses paths that climb', () => {
   const a = fileOf('a.txt', bytesOf(1));
   const groups = groupUploads([
@@ -117,12 +159,14 @@ test('groupUploads makes one row per loose file and per folder, and refuses path
     { path: 'alone/' },
     { file: a, path: '../evil/a.txt' },
     { file: a, path: 'trip/../../evil.txt' },
+    // As Chrome gives a file "a\\b.txt" of a chosen folder.
+    Object.assign(fileOf('a\\b.txt', bytesOf(1)), { webkitRelativePath: 'trip/day 2/a/b.txt' }),
   ]);
   assert.deepEqual(
     groups.map((g) => [g.name, g.folder, g.files.map((f) => f.parts.join('/')), g.dirs?.map((d) => d.join('/'))]),
     [
       ['a.txt', false, [''], undefined],
-      ['trip', true, ['day 1/a.txt', 'b.txt'], ['empty']],
+      ['trip', true, ['day 1/a.txt', 'b.txt', 'day 2/a\\b.txt'], ['empty']],
       ['alone', true, [], []],
     ],
   );
@@ -621,4 +665,153 @@ test('files picked by someone who signed out meanwhile go nowhere', async () => 
   choose([fileOf('x', bytesOf(1))]);
   assert.equal(await asked, null);
   assert.deepEqual(machine.calls, []);
+});
+
+test('names Windows does not allow arrive under another one, and the person can read which', async () => {
+  const files = ['Scan 10:20.pdf', 'aux.c', 'what?/ever.txt', 'plain.txt', '.env'].map((path, i) => ({
+    file: fileOf(path, bytesOf(i + 1)),
+    path: `trip/${path}`,
+  }));
+  const machine = fakeMachine({}, 'windows');
+  const { uploads, settled } = start(machine);
+  const loose = { file: fileOf('notes: draft.md', bytesOf(3)) };
+  const { ids } = await uploads.upload({ machine: 'winbox', dir: '~', files: [...files, loose] });
+  const [folder, file] = await Promise.all(ids.map((id) => settled(id)));
+  assert.deepEqual([folder.state, file.state, file.name], ['done', 'done', 'notes_ draft.md']);
+  assert.deepEqual([...machine.files.keys()].sort(), [
+    '~/notes_ draft.md',
+    '~/trip/.env',
+    '~/trip/Scan 10_20.pdf',
+    '~/trip/_aux.c',
+    '~/trip/plain.txt',
+    '~/trip/what_/ever.txt',
+  ]);
+  assert.deepEqual(folder.renamed, [
+    { original: 'what?', saved: 'what_' },
+    { original: 'Scan 10:20.pdf', saved: 'Scan 10_20.pdf' },
+    { original: 'aux.c', saved: '_aux.c' },
+  ]);
+  const linux = fakeMachine();
+  const other = start(linux);
+  await other.settled((await other.uploads.upload({ machine: 'tower', dir: '~', files })).id);
+  assert.ok(linux.files.has('~/trip/Scan 10:20.pdf') && linux.files.has('~/trip/aux.c'));
+});
+
+test('long names arrive whole as far as a machine takes them, also of an empty file', async () => {
+  const machine = fakeMachine();
+  const { uploads, settled } = start(machine);
+  const whole = `${'日'.repeat(83)}.jpg`;
+  machine.files.set(`~/${whole}`, Buffer.from('mine'));
+  const files = [whole, `${'x'.repeat(250)}.md`].map((name, i) => ({ file: fileOf(name, bytesOf(i)) }));
+  const dir = '語'.repeat(90);
+  const { ids } = await uploads.upload({ machine: 'tower', dir: '~', files: [...files, { file: fileOf('a', bytesOf(1)), path: `${dir}/${dir}/a` }] });
+  for (const id of ids) assert.equal((await settled(id)).error, null);
+  const cut = '語'.repeat(85);
+  assert.deepEqual(
+    [...machine.files.keys()].sort(),
+    [`~/${whole}`, `~/${'日'.repeat(82)} (2).jpg`, `~/${'x'.repeat(250)}.md`, `~/${cut}/${cut}/a`].sort(),
+  );
+});
+
+test('a refused file does not stop the others, and is named', async () => {
+  let refuse = true;
+  const machine = fakeMachine({
+    before(c) {
+      if (refuse && /\/(bad|locked)/.test(c.args.path || '')) throw { code: 'denied', message: 'No.' };
+    },
+  });
+  const { uploads, settled } = start(machine);
+  const names = ['bad.txt', ...Array.from({ length: 30 }, (_, i) => `${i}.jpg`), ...Array.from({ length: 20 }, (_, i) => `locked/${i}`), 'z'];
+  const files = names.map((name) => ({ file: fileOf(name, bytesOf(1)), path: `trip/${name}` }));
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
+  const item = await settled(id);
+  assert.equal(machine.files.size, 31);
+  assert.equal(item.error.message, 'trip/bad.txt and 20 more could not be sent.');
+  assert.deepEqual([item.unsent.names.slice(0, 2), item.unsent.count, item.unsent.total], [['trip/bad.txt', 'trip/locked/0'], 21, 52]);
+  refuse = false;
+  await uploads.transferControl(id, 'resume');
+  const again = await settled(id);
+  assert.deepEqual([again.state, again.unsent, machine.files.size], ['done', null, 52]);
+});
+
+test('a folder whose every file is refused stops soon, with the machine\'s own reason', async () => {
+  const machine = fakeMachine({
+    before(c) {
+      if (c.tool === 'fs.write') throw { code: 'denied', message: 'No.' };
+    },
+  });
+  const { uploads, settled } = start(machine);
+  const files = Array.from({ length: 500 }, (_, i) => ({ file: fileOf('x', bytesOf(1)), path: `trip/${i}` }));
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
+  const item = await settled(id);
+  assert.deepEqual([item.error.code, item.unsent], ['denied', null]);
+  assert.ok(machine.calls.length < 20);
+});
+
+test('a disk in a format of Windows gets names it takes, whatever the machine runs', async () => {
+  const machine = fakeMachine({
+    before(c) {
+      if (/[:?]/.test(c.args.to || (c.tool === 'fs.write' && c.args.path) || '')) throw { code: 'failed', message: 'Invalid argument.' };
+      if (c.tool === 'fs.mkdir' && /[:?]/.test(c.args.path)) throw { code: 'failed', message: 'Invalid argument.' };
+    },
+  });
+  const { uploads, settled } = start(machine);
+  const names = ['a.txt', 'CON', 'end./c', 'day?/b.txt', ...Array.from({ length: 30 }, (_, i) => `Scan 10:${i}.pdf`)];
+  const files = names.map((name) => ({ file: fileOf(name, bytesOf(1)), path: `trip/${name}` }));
+  const loose = { file: fileOf('c:d.txt', bytesOf(1)) };
+  const { ids } = await uploads.upload({ machine: 'tower', dir: '~', files: [...files, loose, { file: fileOf('x', bytesOf(1)), path: 'e:f/x' }] });
+  const items = await Promise.all(ids.map((id) => settled(id)));
+  assert.deepEqual(items.map((item) => [item.name, item.state]), [['trip', 'done'], ['c_d.txt', 'done'], ['e_f', 'done']]);
+  assert.equal(items[0].renamed.length, 31);
+  assert.equal(machine.files.size, 36);
+  assert.ok(machine.files.has('~/trip/CON') && machine.files.has('~/trip/end./c'));
+  assert.ok(machine.files.has('~/trip/day_/b.txt') && machine.files.has('~/trip/Scan 10_29.pdf'));
+});
+
+test('a full disk stops a folder soon and is the reason given, and unreadable files stop nothing', async () => {
+  let full = false;
+  const machine = fakeMachine({
+    before(c) {
+      full ||= c.tool === 'fs.write' && c.number > 5;
+      if (full && c.tool === 'fs.write') throw { code: 'failed', message: 'No space left.' };
+    },
+  });
+  const { uploads, settled } = start(machine);
+  const files = Array.from({ length: 300 }, (_, i) => ({ file: fileOf('x', bytesOf(1)), path: `trip/a:${i}` }));
+  const item = await settled((await uploads.upload({ machine: 'tower', dir: '~', files })).id);
+  assert.deepEqual([item.error.message, item.unsent], ['No space left.', { names: [], count: 295, total: 300 }]);
+  assert.ok(machine.calls.length < 30);
+
+  const gone = Array.from({ length: 40 }, (_, i) => {
+    const file = fileOf(`gone ${i}`, bytesOf(1));
+    return { file: Object.assign(file, { arrayBuffer: () => Promise.reject(new Error('gone')) }), path: `trip/gone ${i}` };
+  });
+  const other = fakeMachine();
+  const second = start(other);
+  const last = { file: fileOf('last', bytesOf(1)), path: 'trip/last' };
+  const partly = await second.settled((await second.uploads.upload({ machine: 'tower', dir: '~', files: [...gone, last] })).id);
+  assert.deepEqual([partly.unsent.count, [...other.files.keys()]], [40, ['~/trip/last']]);
+});
+
+test('after a pause the remaining files go first, and the sent ones are checked a folder at a time', async () => {
+  let pauseAt = 200;
+  const machine = fakeMachine({
+    after(c) {
+      if (c.tool === 'fs.write' && c.number === pauseAt) uploads.transferControl(id, 'pause');
+    },
+  });
+  const { uploads, settled } = start(machine);
+  const files = Array.from({ length: 300 }, (_, i) => ({ file: fileOf('x', bytesOf(1)), path: `trip/${i % 3}/${i}` }));
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
+  while ((await uploads.transfers())[0].state !== 'paused' || machine.calls.length !== (await new Promise((r) => setTimeout(() => r(machine.calls.length), 5))));
+  machine.files.delete('~/trip/0/0');
+  const from = machine.calls.length;
+  await uploads.transferControl(id, 'resume');
+  assert.equal((await settled(id)).state, 'done');
+  assert.equal(machine.files.size, 300);
+  const calls = machine.calls.slice(from).map((c) => c.tool);
+  assert.ok(calls.indexOf('fs.write') < calls.indexOf('fs.list'));
+  assert.equal(calls.filter((tool) => tool === 'fs.list').length, 3);
+  // The folder itself, and the one file that was gone.
+  assert.equal(calls.filter((tool) => tool === 'fs.stat').length, 2);
 });
