@@ -22,6 +22,7 @@ machines of a network share with the host.
 import contextlib
 import json
 import socket
+import struct
 import sys
 import threading
 import time
@@ -161,6 +162,10 @@ class Server:
             line = lines.readline()
             if line:
                 sock.sendall((json.dumps(self.answer(json.loads(line), sock, lines, udp)) + "\n").encode())
+                # To close while something is unread would take the answer back if it got lost on the way.
+                sock.shutdown(socket.SHUT_WR)
+                while sock.recv(65536):
+                    pass
 
     def wait_for(self, table, key):
         with self.changed:
@@ -289,7 +294,10 @@ def tcp(direction, host, port, seconds, skip):
         lines.readline()
         # The far side stops to count before this side stops to send.
         flood(sock, seconds + 1)
-        return json.loads(lines.readline())
+        answer = json.loads(lines.readline())
+        # What is still to be sent would be in the way of the next measurement: throw it away.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        return answer
 
 
 def udp(direction, host, port, mbits, packets, payload):
