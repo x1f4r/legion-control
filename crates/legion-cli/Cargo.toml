@@ -28,6 +28,7 @@ tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "r
 
 [dev-dependencies]
 legion-testkit.workspace = true
+legion-xfer.workspace = true
 legion-tools = { workspace = true, features = ["testing"] }
 socket2.workspace = true
 tempfile.workspace = true

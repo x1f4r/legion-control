@@ -8,7 +8,7 @@
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -46,8 +46,29 @@ fn main() -> ExitCode {
             an_interrupted_file_resumes_where_it_stopped,
         ),
         (
+            "only_the_changed_blocks_of_a_big_file_are_sent",
+            only_the_changed_blocks_of_a_big_file_are_sent,
+        ),
+        (
+            "a_big_file_is_sent_whole_where_its_blocks_cannot_be_used",
+            a_big_file_is_sent_whole_where_its_blocks_cannot_be_used,
+        ),
+        (
+            "changed_blocks_are_never_taken_on_a_peers_word",
+            changed_blocks_are_never_taken_on_a_peers_word,
+        ),
+        (
+            "an_interrupted_transfer_of_changed_blocks_goes_on_with_them",
+            an_interrupted_transfer_of_changed_blocks_goes_on_with_them,
+        ),
+        (
             "a_cancelled_transfer_leaves_nothing_half_written_under_a_final_name",
             a_cancelled_transfer_leaves_nothing_half_written_under_a_final_name,
+        ),
+        #[cfg(unix)]
+        (
+            "a_cancelled_download_leaves_the_old_file",
+            a_cancelled_download_leaves_the_old_file,
         ),
         (
             "each_end_applies_its_own_policy_and_says_which_machine_refused",
@@ -249,7 +270,8 @@ fn helper(args: &[String]) -> ExitCode {
             let mut input = BufReader::new(std::io::stdin().lock());
             let mut header = Vec::new();
             input.read_until(b'\n', &mut header).unwrap();
-            let cut = header.starts_with(b"{\"op\":\"put\"") && !marker.exists();
+            let sends = [&b"{\"op\":\"put\""[..], b"{\"op\":\"patch\""];
+            let cut = sends.iter().any(|start| header.starts_with(start)) && !marker.exists();
             let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
             let mut child_in = child.stdin.take().unwrap();
             child_in.write_all(&header).unwrap();
@@ -391,7 +413,7 @@ fn helper(args: &[String]) -> ExitCode {
             let mut stdout = std::io::stdout().lock();
             let hello = json!({"protocol": 1, "capabilities": ["if_exists", "lock", "move", "probe", "rename"]});
             match op {
-                "stat" => {
+                "stat" | "stat_blocks" => {
                     writeln!(stdout, "{hello}").unwrap();
                     writeln!(
                         stdout,
@@ -659,6 +681,7 @@ fn helper(args: &[String]) -> ExitCode {
             });
             exit_of(child.wait().unwrap())
         }
+        "before-blocks" if subcommand == "stream" => common::stream_before_blocks(command),
         // Simulates an older v1 peer (before stream capabilities) by stripping `capabilities` from
         // the greeting line while forwarding everything else unchanged.
         "legacy-v1" if subcommand == "stream" => {
@@ -759,6 +782,7 @@ fn helper(args: &[String]) -> ExitCode {
         | "slow"
         | "evil"
         | "legacy-v1"
+        | "before-blocks"
         | "hold-put"
         | "network-fs-peer"
         | "unknown-fs-peer"
@@ -825,6 +849,85 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
             fs::remove_file(&temporary).unwrap();
             return ExitCode::from(1);
         }
+        // The file about to be replaced is edited in place, once its blocks were compared.
+        ("old-file-changes", "patch") => {
+            let path = home.join(header["path"].as_str().unwrap().trim_start_matches("~/"));
+            let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.seek(SeekFrom::Start(5 * 1024 * 1024)).unwrap();
+            file.write_all(b"somebody else's").unwrap();
+        }
+        // So it is here, and then the input ends before the block that is sent.
+        ("old-file-changes-and-stops", "patch") => {
+            let path = home.join(header["path"].as_str().unwrap().trim_start_matches("~/"));
+            let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.seek(SeekFrom::Start(700_000)).unwrap();
+            file.write_all(b"somebody else's").unwrap();
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut child_in = child.stdin.take().unwrap();
+            writeln!(child_in, "{header}").unwrap();
+            let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+            // The greeting and where to start, and for how it ended something else.
+            for _ in 0..2 {
+                println!("{}", replies.next().unwrap().unwrap());
+            }
+            input.read_exact(&mut vec![0; BLOCK]).unwrap();
+            drop(child_in);
+            assert!(replies.next().unwrap().unwrap().contains("error"));
+            child.wait().unwrap();
+            println!(
+                "{}",
+                json!({"error": {"code": "denied", "message": "It may not read that."}})
+            );
+            return ExitCode::from(1);
+        }
+        // Its principal loses the right to read once the blocks were compared.
+        ("loses-read", "patch") => {
+            fs::write(
+                home.join("../legion/config/policy.toml"),
+                "[principals.mover]\nrole = \"drop\"\n\n[roles.drop]\nallow = [\"effect:write\"]\n",
+            )
+            .unwrap();
+        }
+        // A block of its file that is to be sent is edited in place once the blocks were compared.
+        ("source-changes", "get_ranges") => {
+            let path = home.join(header["path"].as_str().unwrap().trim_start_matches("~/"));
+            let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.seek(SeekFrom::Start(5_000_000)).unwrap();
+            file.write_all(b"somebody else's").unwrap();
+        }
+        // Knows the operation, and will not say what its blocks hold.
+        ("blocks-denied", "blocks") => {
+            println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
+            println!(
+                "{}",
+                json!({"error": {"code": "denied", "message": "It may not read that."}})
+            );
+            return ExitCode::from(1);
+        }
+        // No list of its blocks gets across.
+        ("blocks-cut-short", "stat_blocks" | "blocks") => {
+            println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
+            print!("{{\"kind\":\"file\",\"size\":1");
+            return ExitCode::from(1);
+        }
+        // Closes without an answer, or fails the way `behaviour` ends with, as a relay would say it.
+        ("blocks-closed", "stat_blocks") | ("ranges-closed", "patch" | "get_ranges") => {
+            println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
+            return ExitCode::from(1);
+        }
+        ("blocks-unreachable", "stat_blocks") | ("patch-timeout" | "patch-cancelled", "patch") => {
+            let code = behaviour.rsplit('-').next().unwrap();
+            println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
+            println!(
+                "{}",
+                json!({"error": {"code": code, "message": "It is gone."}})
+            );
+            return ExitCode::from(1);
+        }
         // Fails as soon as it is asked for an archive.
         ("fail-pack", "pack") => {
             let error =
@@ -876,6 +979,39 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
                 let mut reply: Value = serde_json::from_str(&line.unwrap()).unwrap();
                 if reply.get("kind").is_some() {
                     reply["case_insensitive"] = json!(true);
+                }
+                writeln!(out, "{reply}").unwrap();
+            }
+        }
+        // Lies about the blocks of its file: says they are all those of `lie.bin`, leaves one out,
+        // sends something that is no hash, or means another size of block.
+        (
+            "blocks-all-equal" | "blocks-too-few" | "blocks-garbled" | "blocks-other-size"
+            | "blocks-other-file" | "blocks-denied",
+            "blocks" | "stat_blocks",
+        ) => {
+            // `stat_blocks` lists them as well, for a file of the size asked about.
+            let list = if op == "stat_blocks" {
+                "blocks"
+            } else {
+                "hashes"
+            };
+            for line in replies.lines() {
+                let mut reply: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                if let Some(hashes) = reply[list].as_str().map(str::to_owned) {
+                    match behaviour {
+                        "blocks-all-equal" => {
+                            reply[list] = json!(fs::read_to_string(home.join("lie.txt")).unwrap());
+                        }
+                        "blocks-too-few" => reply[list] = json!(hashes[64..]),
+                        "blocks-garbled" => reply[list] = json!("\u{e9}".repeat(hashes.len() / 2)),
+                        // These are lies `stat_blocks` has no room for, so it says nothing of blocks.
+                        _ if op == "stat_blocks" => {
+                            drop(reply.as_object_mut().unwrap().remove(list))
+                        }
+                        "blocks-other-size" => reply["block"] = json!(1),
+                        _ => reply["size"] = json!(1),
+                    }
                 }
                 writeln!(out, "{reply}").unwrap();
             }
@@ -1511,6 +1647,347 @@ fn an_interrupted_file_resumes_where_it_stopped() {
     );
 }
 
+const BLOCK: usize = 64 * 1024;
+/// Big enough for its blocks to be compared, and not a whole number of them.
+const BIG: usize = 10 * 1024 * 1024 + 1000;
+
+/// What a directory holds, which shows a partial or temporary file left behind.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Two nodes reached from a laptop, each with a directory `d` for one file.
+fn big_file_nodes(mode: &str, extra: Vec<String>) -> (Home, Home) {
+    let (laptop, pi) = (node("laptop"), node("pi"));
+    fleet(&laptop, &[("pi", &pi, mode, extra)]);
+    for home in [&laptop, &pi] {
+        fs::create_dir(home.home().join("d")).unwrap();
+    }
+    (laptop, pi)
+}
+
+fn only_the_changed_blocks_of_a_big_file_are_sent() {
+    let (laptop, pi) = big_file_nodes("node", vec![]);
+    let tower = node("tower");
+    fs::create_dir(tower.home().join("d")).unwrap();
+    fleet(
+        &laptop,
+        &[
+            ("pi", &pi, "node", vec![]),
+            ("tower", &tower, "node", vec![]),
+        ],
+    );
+    let mut rpc = laptop.caller();
+    let old = data(BIG, 7);
+    let edit = |at: usize| {
+        let mut new = old.clone();
+        new[at] ^= 1;
+        new
+    };
+    let cut_short = old[..BIG - 3 * BLOCK].to_vec();
+    let cut_at_a_block = old[..BIG - BIG % BLOCK].to_vec();
+    let mut appended = old.clone();
+    appended.extend_from_slice(&data(100_000, 8));
+    let cases = [
+        ("in the middle", edit(5_000_000), BLOCK),
+        ("in the last block", edit(BIG - 1), BIG % BLOCK),
+        ("appended", appended, BIG % BLOCK + 100_000),
+        ("cut short", cut_short, 0),
+        ("cut at a block", cut_at_a_block, 0),
+    ];
+    let (here, there, far) = (
+        laptop.home().join("d/f"),
+        pi.home().join("d/f"),
+        tower.home().join("d/f"),
+    );
+    let ways = [
+        ("~/d/f", "pi:~/d/f", &here, &there),
+        ("pi:~/d/f", "~/d/f", &there, &here),
+        ("pi:~/d/f", "tower:~/d/f", &there, &far),
+    ];
+    for (at, (what, new, sent)) in cases.iter().enumerate() {
+        for (from, to, source, target) in ways {
+            // Each direction takes the first case, and the others take turns.
+            if at > 0 && ways[at % ways.len()].1 != to {
+                continue;
+            }
+            fs::write(target, &old).unwrap();
+            fs::write(source, new).unwrap();
+            let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            fs::File::options()
+                .write(true)
+                .open(source)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+            let args = json!({"from": from, "to": to});
+            let mut dry_args = args.clone();
+            dry_args["dry_run"] = json!(true);
+            let dry = ok(&rpc.transfer(dry_args));
+            assert_eq!(dry["bytes_sent"], *sent, "{what} {from} {to}: {dry}");
+            assert!(fs::read(target).unwrap() == old);
+
+            let (run, events) = rpc.watch("fs.transfer", args);
+            let report = ok(&run);
+            assert_eq!(report["bytes_sent"], *sent, "{what} {from} {to}: {report}");
+            assert_eq!(report["files_sent"], 1, "{report}");
+            assert!(report.get("resumed_from").is_none(), "{report}");
+            assert!(fs::read(target).unwrap() == *new, "{what} {from} {to}");
+            assert_eq!(fs::metadata(target).unwrap().modified().unwrap(), time);
+            assert_eq!(names_in(target.parent().unwrap()), ["f"]);
+            let last = &events
+                .iter()
+                .rfind(|event| event["params"]["kind"] == "progress")
+                .unwrap()["params"]["data"];
+            assert_eq!(last["bytes_done"], new.len(), "{last}");
+            assert_eq!(last["bytes_total"], new.len(), "{last}");
+        }
+    }
+    // Of a far longer old file only as much is read as the new one has: in blocks of this size a
+    // file this long would not be compared at all.
+    #[cfg(unix)]
+    {
+        fs::write(&here, edit(5_000_000)).unwrap();
+        fs::write(&far, &old).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&far)
+            .unwrap()
+            .set_len(5 << 30)
+            .unwrap();
+        let report = ok(&rpc.transfer(json!({"from": "~/d/f", "to": "tower:~/d/f"})));
+        assert_eq!(report["bytes_sent"], BLOCK, "{report}");
+        assert!(fs::read(&far).unwrap() == edit(5_000_000));
+    }
+    // A source is read twice, for its hash and its blocks at once and then for what is sent, whether
+    // the old file has its size or another.
+    for longer in [false, true] {
+        fs::write(&there, edit(5_000_000)).unwrap();
+        fs::write(&here, &old).unwrap();
+        if longer {
+            // Windows does not let one that may only append do that.
+            let file = fs::File::options().write(true).open(&here).unwrap();
+            file.set_len(2 * BIG as u64).unwrap();
+        }
+        let before = stream_lines(&pi).len();
+        let report = ok(&rpc.transfer(json!({"from": "pi:~/d/f", "to": "~/d/f"})));
+        assert_eq!(report["bytes_sent"], BLOCK, "{report}");
+        let asked: Vec<Value> = stream_lines(&pi)[before..]
+            .iter()
+            .map(|line| line["tool"].clone())
+            .collect();
+        assert_eq!(asked, ["stream.stat_blocks", "stream.get_ranges"]);
+    }
+    // Both ends say what was asked of them, and by whom.
+    let audit = stream_lines(&pi);
+    for tool in ["stream.blocks", "stream.get_ranges", "stream.patch"] {
+        assert!(
+            audit
+                .iter()
+                .any(|line| line["tool"] == tool && line["args"]["path"] == "~/d/f"),
+            "{tool}: {audit:?}"
+        );
+    }
+}
+
+fn a_big_file_is_sent_whole_where_its_blocks_cannot_be_used() {
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    new[5_000_000] ^= 1;
+
+    // A peer that does not know the operation, or does not say that it does, in both directions.
+    for older in ["before-blocks", "legacy-v1"] {
+        let (laptop, pi) = big_file_nodes(older, vec![]);
+        let mut rpc = laptop.caller();
+        let (here, there) = (laptop.home().join("d/f"), pi.home().join("d/f"));
+        for (from, to, source, target) in [
+            ("~/d/f", "pi:~/d/f", &here, &there),
+            ("pi:~/d/f", "~/d/f", &there, &here),
+        ] {
+            fs::write(source, &new).unwrap();
+            fs::write(target, &old).unwrap();
+            let report = ok(&rpc.transfer(json!({"from": from, "to": to})));
+            assert_eq!(report["bytes_sent"], BIG, "{older}: {report}");
+            assert!(fs::read(target).unwrap() == new, "{older}");
+        }
+    }
+
+    let (laptop, pi) = big_file_nodes("node", vec![]);
+    let mut rpc = laptop.caller();
+    let (here, there) = (laptop.home().join("d/f"), pi.home().join("d/f"));
+    fs::write(&here, &new).unwrap();
+    // `if_exists` decides as ever: only `replace` touches the old file, and so only it uses it.
+    fs::write(&there, &old).unwrap();
+    let args = |mode: &str| json!({"from": "~/d/f", "to": "pi:~/d/f", "if_exists": mode});
+    assert_eq!(refused(&rpc.transfer(args("fail")))["code"], "exists");
+    assert_eq!(ok(&rpc.transfer(args("skip")))["files_skipped"], 1);
+    let renamed = ok(&rpc.transfer(args("rename")));
+    assert_eq!(renamed["bytes_sent"], BIG, "{renamed}");
+    assert!(fs::read(pi.home().join("d/f (2)")).unwrap() == new);
+    assert!(fs::read(&there).unwrap() == old);
+    fs::remove_file(pi.home().join("d/f (2)")).unwrap();
+
+    // Nothing in common, or too little.
+    let mut mostly_new = data(BIG, 9);
+    mostly_new[..2 * 1024 * 1024].copy_from_slice(&new[..2 * 1024 * 1024]);
+    for other in [data(BIG, 9), mostly_new] {
+        fs::write(&there, other).unwrap();
+        let report = ok(&rpc.transfer(args("replace")));
+        assert_eq!(report["bytes_sent"], BIG, "{report}");
+        assert!(fs::read(&there).unwrap() == new);
+    }
+
+    // A small file, a file within one machine, and a link, which is replaced and not followed.
+    fs::write(&here, &new[..BIG / 2]).unwrap();
+    fs::write(&there, &old[..BIG / 2]).unwrap();
+    let small = ok(&rpc.transfer(args("replace")));
+    assert_eq!(small["bytes_sent"], BIG / 2, "{small}");
+    assert!(fs::read(&there).unwrap() == new[..BIG / 2]);
+    fs::write(&here, &new).unwrap();
+    fs::write(laptop.home().join("d/copy"), &old).unwrap();
+    let local = ok(&rpc.transfer(json!({"from": "~/d/f", "to": "~/d/copy"})));
+    assert_eq!(local["bytes_sent"], BIG, "{local}");
+    assert!(fs::read(laptop.home().join("d/copy")).unwrap() == new);
+    #[cfg(unix)]
+    {
+        let real = pi.home().join("real");
+        fs::write(&real, &old).unwrap();
+        fs::remove_file(&there).unwrap();
+        std::os::unix::fs::symlink(&real, &there).unwrap();
+        let linked = ok(&rpc.transfer(args("replace")));
+        assert_eq!(linked["bytes_sent"], BIG, "{linked}");
+        assert!(fs::symlink_metadata(&there).unwrap().is_file());
+        assert!(fs::read(&real).unwrap() == old);
+        assert!(fs::read(&there).unwrap() == new);
+    }
+    assert_eq!(names_in(&pi.home().join("d")), ["f"]);
+}
+
+fn changed_blocks_are_never_taken_on_a_peers_word() {
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    new[5_000_000] ^= 1;
+    let scratch = tempfile::tempdir().unwrap();
+    let hashes = |bytes: &[u8]| -> String {
+        let path = scratch.path().join("f");
+        fs::write(&path, bytes).unwrap();
+        legion_xfer::blocks::FileBlocks::read(&path, BLOCK as u64, u64::MAX)
+            .unwrap()
+            .hashes
+    };
+    let whole = BIG as u64;
+    // What the destination does, and how many bytes are sent: the whole file, after the one block
+    // where that was tried first.
+    for (behaviour, sent) in [
+        ("blocks-denied", whole),
+        ("blocks-cut-short", whole),
+        // Only the list that comes with the hash is missing, and is asked for by itself.
+        ("blocks-closed", BLOCK as u64),
+        ("blocks-unreachable", BLOCK as u64),
+        // The ranges do not get across.
+        ("ranges-closed", whole),
+        ("patch-timeout", whole),
+        ("blocks-too-few", whole),
+        ("blocks-garbled", whole),
+        ("blocks-other-size", whole),
+        ("blocks-other-file", whole),
+        // Says it has the new file already, so nothing is sent at first.
+        ("blocks-all-equal", whole),
+        ("old-file-changes", whole + BLOCK as u64),
+        ("loses-read", whole),
+        // The same, but not before 76 blocks of it were copied: they are continued, turn out not to
+        // be the new file's, and then everything is sent.
+        ("old-file-changes-and-stops", 2 * whole - 75 * BLOCK as u64),
+    ] {
+        let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
+        fs::write(pi.home().join("lie.txt"), hashes(&new)).unwrap();
+        fs::write(laptop.home().join("d/f"), &new).unwrap();
+        fs::write(pi.home().join("d/f"), &old).unwrap();
+        for home in [&laptop, &pi] {
+            home.write_config(
+                "policy.toml",
+                "[principals.mover]\nrole = \"both\"\n\n[roles.both]\nallow = [\"effect:read\", \"effect:write\"]\n",
+            );
+        }
+        let report = ok(&transfer(
+            &laptop,
+            json!({"from": "~/d/f", "to": "pi:~/d/f"}),
+            &["--as", "mover"],
+        ));
+        assert_eq!(report["bytes_sent"], sent, "{behaviour}: {report}");
+        assert!(
+            fs::read(pi.home().join("d/f")).unwrap() == new,
+            "{behaviour}"
+        );
+        assert_eq!(names_in(&pi.home().join("d")), ["f"], "{behaviour}");
+    }
+    // A transfer that is stopped does not start over.
+    let (laptop, pi) = big_file_nodes("evil", vec!["patch-cancelled".to_owned()]);
+    fs::write(laptop.home().join("d/f"), &new).unwrap();
+    fs::write(pi.home().join("d/f"), &old).unwrap();
+    let run = transfer(&laptop, json!({"from": "~/d/f", "to": "pi:~/d/f"}), &[]);
+    assert_eq!(refused(&run)["code"], "cancelled");
+    assert!(fs::read(pi.home().join("d/f")).unwrap() == old);
+    // A source that lies, or whose file changes, never gets a wrong file put in place.
+    for (behaviour, arrives) in [
+        ("blocks-all-equal", true),
+        ("ranges-closed", true),
+        ("source-changes", false),
+    ] {
+        let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
+        fs::write(pi.home().join("lie.txt"), hashes(&old)).unwrap();
+        fs::write(pi.home().join("d/f"), &new).unwrap();
+        fs::write(laptop.home().join("d/f"), &old).unwrap();
+        let run = transfer(&laptop, json!({"from": "pi:~/d/f", "to": "~/d/f"}), &[]);
+        let kept = fs::read(laptop.home().join("d/f")).unwrap();
+        if arrives {
+            assert_eq!(ok(&run)["bytes_sent"], whole);
+            assert!(kept == new, "{behaviour}");
+        } else {
+            assert_eq!(refused(&run)["code"], "conflict");
+            assert!(kept == old, "{behaviour}");
+        }
+        assert_eq!(names_in(&laptop.home().join("d")), ["f"], "{behaviour}");
+    }
+}
+
+fn an_interrupted_transfer_of_changed_blocks_goes_on_with_them() {
+    let dir = node("markers");
+    let marker = dir.home().join("cut");
+    let limit = BLOCK + 1000;
+    let (laptop, pi) = big_file_nodes(
+        "cut",
+        vec![marker.to_string_lossy().into_owned(), limit.to_string()],
+    );
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    for at in [1, 10, 80] {
+        new[at * BLOCK] ^= 1;
+    }
+    fs::write(laptop.home().join("d/f"), &new).unwrap();
+    fs::write(pi.home().join("d/f"), &old).unwrap();
+    let args = json!({"from": "~/d/f", "to": "pi:~/d/f"});
+
+    refused(&transfer(&laptop, args.clone(), &[]));
+    assert!(marker.exists());
+    // The old file is whole, and beside it is what any interrupted transfer leaves, no more.
+    assert!(fs::read(pi.home().join("d/f")).unwrap() == old);
+    assert_eq!(names_in(&pi.home().join("d")), ["f", "f.legion-part"]);
+    let done = 10 * BLOCK + 1000;
+    assert!(fs::read(pi.home().join("d/f.legion-part")).unwrap() == new[..done]);
+
+    let report = ok(&transfer(&laptop, args, &[]));
+    assert_eq!(report["resumed_from"], done, "{report}");
+    assert_eq!(report["bytes_sent"], 2 * BLOCK - 1000, "{report}");
+    assert!(fs::read(pi.home().join("d/f")).unwrap() == new);
+    assert_eq!(names_in(&pi.home().join("d")), ["f"]);
+}
+
 fn a_cancelled_transfer_leaves_nothing_half_written_under_a_final_name() {
     let laptop = node("laptop");
     let pi = node("pi");
@@ -1629,6 +2106,61 @@ allow = ["effect:read"]
 [roles.keeper]
 allow = ["effect:read", "effect:write"]
 "#;
+
+/// However short ago this node, which is the destination, last said something to itself.
+#[cfg(unix)]
+fn a_cancelled_download_leaves_the_old_file() {
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    new[5_000_000] ^= 1;
+    std::thread::scope(|scope| {
+        // With nothing of the old file in common it is sent whole.
+        for (what, old, delay) in [
+            ("whole", data(BIG, 9), "150"),
+            ("whole", data(BIG, 9), "500"),
+            ("blocks", old, "500"),
+        ] {
+            let new = &new;
+            scope.spawn(move || {
+                let (laptop, pi) = big_file_nodes("node", vec![]);
+                let (here, there) = (laptop.home().join("d/f"), pi.home().join("d/f"));
+                let partial = laptop.home().join("d/f.legion-part");
+                fs::write(&there, new).unwrap();
+                // On a slow machine the signal can come too late, and is then sent again. Where the
+                // old file is replaced all the same, that never helps.
+                let deadline = Instant::now() + PATIENCE;
+                loop {
+                    let _ = fs::remove_file(&partial);
+                    fs::write(&here, &old).unwrap();
+                    let args = ["fs.transfer", "from=pi:~/d/f", "to=~/d/f", "--json"];
+                    let mut command = laptop.command(&args);
+                    command.env("LEGION_TEST_PUT_PLACE_DELAY_MS", delay);
+                    let mut copy = command.stdout(Stdio::null()).spawn().unwrap();
+                    wait_until("everything has arrived", || {
+                        fs::metadata(&partial).is_ok_and(|meta| meta.len() == BIG as u64)
+                            || fs::read(&here).unwrap() == *new
+                    });
+                    let _ = Command::new("kill")
+                        .args(["-INT", &copy.id().to_string()])
+                        .status();
+                    let cancelled = !copy.wait().unwrap().success();
+                    if cancelled && fs::read(&here).unwrap() == old {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "{what}, {delay} ms");
+                }
+
+                let report = ok(&transfer(
+                    &laptop,
+                    json!({"from": "pi:~/d/f", "to": "~/d/f"}),
+                    &[],
+                ));
+                assert_eq!(report["resumed_from"], BIG, "{what}, {delay} ms: {report}");
+                assert!(fs::read(&here).unwrap() == *new, "{what}, {delay} ms");
+            });
+        }
+    });
+}
 
 fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
     let laptop = node("laptop");

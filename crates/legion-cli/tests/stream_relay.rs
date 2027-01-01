@@ -53,6 +53,30 @@ fn main() -> ExitCode {
             relayed_put_cancel_leaves_same_partial_as_direct_and_resumes,
         ),
         (
+            "relayed_blocks_and_ranges_reach_the_target",
+            relayed_blocks_and_ranges_reach_the_target,
+        ),
+        (
+            "what_an_older_relay_or_target_does_not_know_is_refused_and_not_misread",
+            what_an_older_relay_or_target_does_not_know_is_refused_and_not_misread,
+        ),
+        (
+            "a_relay_lets_only_a_caller_it_lets_read_put_ranges",
+            a_relay_lets_only_a_caller_it_lets_read_put_ranges,
+        ),
+        (
+            "losing_the_right_to_read_ends_a_put_of_ranges_direct_and_relayed",
+            losing_the_right_to_read_ends_a_put_of_ranges_direct_and_relayed,
+        ),
+        (
+            "a_cancelled_put_leaves_the_old_file_direct_and_relayed",
+            a_cancelled_put_leaves_the_old_file_direct_and_relayed,
+        ),
+        (
+            "a_relay_waits_for_a_target_that_is_busy_between_ranges",
+            a_relay_waits_for_a_target_that_is_busy_between_ranges,
+        ),
+        (
             "relayed_stat_manifest_pack_unpack_delete_and_local_self",
             relayed_stat_manifest_pack_unpack_delete_and_local_self,
         ),
@@ -81,6 +105,10 @@ fn main() -> ExitCode {
             heartbeats_and_data_reset_the_deadline_between_messages,
         ),
         (
+            "a_relay_gives_up_on_a_target_that_is_only_ever_busy",
+            a_relay_gives_up_on_a_target_that_is_only_ever_busy,
+        ),
+        (
             "relay_shutdown_is_labelled_with_relay_machine",
             relay_shutdown_is_labelled_with_relay_machine,
         ),
@@ -107,6 +135,10 @@ fn main() -> ExitCode {
         (
             "relayed_pack_revoked_by_role_narrowing_matches_direct",
             relayed_pack_revoked_by_role_narrowing_matches_direct,
+        ),
+        (
+            "an_unread_list_of_blocks_stops_when_the_right_to_read_goes",
+            an_unread_list_of_blocks_stops_when_the_right_to_read_goes,
         ),
         (
             "relayed_stalled_get_revoked_on_relay_stops_both_sides_like_direct",
@@ -164,6 +196,17 @@ fn helper(args: &[String]) -> ExitCode {
                 let status = cmd.status().expect("spawn legion node");
                 ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8)
             }
+        }
+        Some("node-before-blocks") => {
+            // Args: node-before-blocks <legion_home> <user_home> <subcommand> [--as <principal>]
+            let mut cmd = Command::new(LEGION_BIN);
+            cmd.args(&args[3..])
+                .env("LEGION_HOME", &args[1])
+                .env("HOME", &args[2])
+                .env("USERPROFILE", &args[2])
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_STATE_HOME");
+            common::stream_before_blocks(cmd)
         }
         Some("node-pid") => {
             // Args: node-pid <pid_file> <legion_home> <user_home> <subcommand>
@@ -237,6 +280,74 @@ fn helper(args: &[String]) -> ExitCode {
             std::thread::sleep(PACED_BY);
             writeln!(out, "{}", json!({ "kind": "file", "size": 456 })).unwrap();
             out.flush().unwrap();
+            ExitCode::SUCCESS
+        }
+        Some("slow-copier") => {
+            // Args: slow-copier <whether it says it is busy> <how many bytes it then takes>
+            // Takes a put, and copies for longer than the relay waits before it reads any of it.
+            let busy = args[1] == "busy";
+            let length: u64 = args[2].parse().unwrap();
+            let mut out = std::io::stdout().lock();
+            let mut say = |line: Value| {
+                writeln!(out, "{line}").unwrap();
+                out.flush().unwrap();
+            };
+            say(json!({ "protocol": 1, "capabilities": ["blocks", "stream.relay"] }));
+            let mut stdin = BufReader::with_capacity(1024, std::io::stdin());
+            stdin.read_line(&mut String::new()).unwrap();
+            say(json!({ "offset": 0 }));
+            for _ in 0..8 {
+                std::thread::sleep(PACED_BY);
+                if busy {
+                    say(json!({ "busy": true }));
+                }
+            }
+            let taken = std::io::copy(&mut stdin.take(length), &mut std::io::sink()).unwrap();
+            say(json!({ "ok": taken == length, "size": length, "hash": "" }));
+            ExitCode::SUCCESS
+        }
+        Some("always-busy") => {
+            // Args: always-busy <how many bytes it takes slowly> <whether it then answers>
+            // Says that it is busy all the time: for a stat, while it takes a put, and after that.
+            let (length, answers) = (args[1].parse::<usize>().unwrap(), args[2] == "answers");
+            let mut out = std::io::stdout().lock();
+            let mut say = |line: Value| writeln!(out, "{line}").and_then(|()| out.flush());
+            say(json!({ "protocol": 1, "capabilities": ["stream.relay"] })).unwrap();
+            let mut stdin = BufReader::with_capacity(1024, std::io::stdin());
+            let mut header = String::new();
+            stdin.read_line(&mut header).unwrap();
+            if header.contains("\"put\"") {
+                say(json!({ "offset": 0 })).unwrap();
+                for _ in 0..16 {
+                    std::thread::sleep(Duration::from_millis(200));
+                    stdin.read_exact(&mut vec![0; length / 16]).unwrap();
+                    say(json!({ "busy": true })).unwrap();
+                }
+            }
+            if answers {
+                let _ = say(json!({ "ok": true }));
+                return ExitCode::SUCCESS;
+            }
+            while say(json!({ "busy": true })).is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            ExitCode::SUCCESS
+        }
+        Some("slow-list") => {
+            // Args: slow-list <how long its answer is>
+            // Lists blocks in one line, which it takes 3 seconds to write.
+            let mut out = std::io::stdout().lock();
+            let greeting = json!({ "protocol": 1, "capabilities": ["stream.relay"] });
+            writeln!(out, "{greeting}").unwrap();
+            out.flush().unwrap();
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            let line = json!({ "size": 1, "hashes": "0".repeat(args[1].parse().unwrap()) });
+            let line = format!("{line}\n").into_bytes();
+            for piece in line.chunks(line.len().div_ceil(10)) {
+                std::thread::sleep(Duration::from_millis(300));
+                out.write_all(piece).unwrap();
+                out.flush().unwrap();
+            }
             ExitCode::SUCCESS
         }
         Some("paced-get") => {
@@ -532,6 +643,16 @@ fn read_json_line<R: BufRead>(reader: &mut R) -> Value {
     serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON line {line:?}: {e}"))
 }
 
+/// The next line that says more than that the node is at work.
+fn read_answer<R: BufRead>(reader: &mut R) -> Value {
+    loop {
+        let line = read_json_line(reader);
+        if line != json!({ "busy": true }) {
+            return line;
+        }
+    }
+}
+
 fn read_greeting<R: BufRead>(reader: &mut R) -> Value {
     let g = read_json_line(reader);
     assert_eq!(g["protocol"], json!(1), "bad greeting: {g}");
@@ -793,7 +914,7 @@ fn relayed_put_cancel_leaves_same_partial_as_direct_and_resumes() {
         stdin.write_all(&payload[offset..]).unwrap();
         stdin.flush().unwrap();
         drop(stdin);
-        let done = read_json_line(&mut stdout);
+        let done = read_answer(&mut stdout);
         assert_eq!(done["ok"], json!(true));
         assert_eq!(done["size"], json!(payload.len()));
         assert_eq!(done["hash"], json!(digest));
@@ -801,6 +922,395 @@ fn relayed_put_cancel_leaves_same_partial_as_direct_and_resumes() {
     }
     assert_eq!(fs::read(&relayed_target).unwrap(), payload);
     assert!(!relayed_part.exists());
+}
+
+fn relayed_blocks_and_ranges_reach_the_target() {
+    const BLOCK: usize = 64 * 1024;
+    let tower = node("tower");
+    let studio = node("studio");
+    // As long as the list of a file of 1.3 GB, which is longer than any other reply.
+    let longest = (20_000 * 64).to_string();
+    tower.write_config(
+        "fleet.toml",
+        &format!(
+            "{}{}",
+            fleet_entry_for_node("studio", &studio),
+            fleet_entry_for_helper("attic", "slow-list", &[&longest])
+        ),
+    );
+    for home in [&tower, &studio] {
+        write_device_policy(home, "allow = [\"fs.read\", \"fs.write\"]\n");
+    }
+    let old = vec![1u8; 3 * BLOCK];
+    write_home_file(&studio, "f.bin", &old);
+
+    let ask_within = |limit: Option<u64>, on: &str, request: Value, body: &[u8]| -> Vec<u8> {
+        let mut child = spawn_stream_with_timeout(&tower, Some("device"), limit);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({"protocol": 1, "op": "relay", "on": on, "request": request}),
+        );
+        stdin.write_all(body).unwrap();
+        // The input stays open: the relay must know by itself how much of it there is.
+        let mut out = Vec::new();
+        stdout.read_to_end(&mut out).unwrap();
+        assert!(child.wait().unwrap().success());
+        drop(stdin);
+        out
+    };
+    let ask = |request: Value, body: &[u8]| ask_within(None, "studio", request, body);
+    let blocks = json!({"protocol": 1, "op": "blocks", "path": "~/f.bin", "block": BLOCK});
+    let other = legion_xfer::hash::hash_bytes(b"other");
+    let stat_blocks = json!({
+        "protocol": 1, "op": "stat_blocks", "path": "~/f.bin",
+        "if_size": old.len(), "if_hash": other,
+    });
+    let reply = read_answer(&mut &ask(blocks.clone(), b"")[..]);
+    assert_eq!(reply["size"], old.len());
+    assert_eq!(reply["hashes"].as_str().unwrap().len(), 3 * 64);
+    let stat = read_answer(&mut &ask(stat_blocks.clone(), b"")[..]);
+    assert_eq!(stat["blocks"], reply["hashes"]);
+    // A target may take longer for a line than it may be silent.
+    for request in [blocks, stat_blocks] {
+        let list = read_answer(&mut &ask_within(Some(1000), "attic", request, b"")[..]);
+        let hashes = list["hashes"].as_str().unwrap_or_else(|| panic!("{list}"));
+        assert_eq!(hashes.len().to_string(), longest);
+    }
+
+    let out = ask(
+        json!({"protocol": 1, "op": "get_ranges", "path": "~/f.bin", "ranges": [[0, 3], [BLOCK, 4]]}),
+        b"",
+    );
+    assert!(out.ends_with(&[b'\n', 1, 1, 1, 1, 1, 1, 1]), "{out:?}");
+
+    let mut new = old.clone();
+    new[BLOCK..BLOCK + 4].copy_from_slice(b"four");
+    let out = ask(
+        json!({
+            "protocol": 1, "op": "patch", "path": "~/f.bin", "size": new.len(),
+            "hash": legion_xfer::hash::hash_bytes(&new), "ranges": [[BLOCK, 4]],
+        }),
+        b"four",
+    );
+    assert!(
+        String::from_utf8_lossy(&out).contains("\"ok\":true"),
+        "{out:?}"
+    );
+    assert!(fs::read(studio.home().join("f.bin")).unwrap() == new);
+    let audit = audit_entries(&tower);
+    assert!(
+        audit
+            .iter()
+            .any(|line| line["args"]["request"]["ranges"] == json!(1)),
+        "{audit:?}"
+    );
+}
+
+/// Of a relay and its target, one is from before blocks could be compared. It would take `ranges` in
+/// an operation it knows for the whole file, and a relay would ask for no more than `fs.write`.
+fn what_an_older_relay_or_target_does_not_know_is_refused_and_not_misread() {
+    let old = vec![1u8; 3 * 64 * 1024];
+    let mut new = old.clone();
+    new[..4].copy_from_slice(b"four");
+    for older_relay in [true, false] {
+        let (tower, studio) = (node("tower"), node("studio"));
+        write_device_policy(&studio, "allow = [\"fs.read\", \"fs.write\"]\n");
+        // The older relay lets its caller only write, which is no reason for it to refuse.
+        let may = if older_relay {
+            "allow = [\"fs.write\"]\n"
+        } else {
+            "allow = [\"fs.read\", \"fs.write\"]\n"
+        };
+        write_device_policy(&tower, may);
+        write_home_file(&studio, "d/f.bin", &old);
+        let homes = |home: &Home| {
+            [
+                legion_home_of(home).to_string_lossy().into_owned(),
+                home.home().to_string_lossy().into_owned(),
+            ]
+        };
+        let entry = if older_relay {
+            fleet_entry_for_node("studio", &studio)
+        } else {
+            let [state, user] = homes(&studio);
+            fleet_entry_for_helper("studio", "node-before-blocks", &[&state, &user])
+        };
+        tower.write_config("fleet.toml", &entry);
+        let ask = |request: Value, body: &[u8]| -> Value {
+            let mut child = if older_relay {
+                let [state, user] = homes(&tower);
+                Command::new(self_exe())
+                    .args([HELPER_FLAG, "node-before-blocks", &state, &user])
+                    .args(["stream", "--as", "device"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            } else {
+                spawn_stream(&tower, Some("device"))
+            };
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let _ = read_json_line(&mut stdout);
+            write_json_line(
+                &mut stdin,
+                &json!({"protocol": 1, "op": "relay", "on": "studio", "request": request}),
+            );
+            let _ = stdin.write_all(body);
+            drop(stdin);
+            let said = read_answer(&mut stdout);
+            child.wait().unwrap();
+            said
+        };
+        let hash = legion_xfer::hash::hash_bytes(&new);
+        for (mut request, body) in [
+            (
+                json!({"op": "patch", "size": new.len(), "hash": hash, "ranges": [[0, 4]]}),
+                &b"four"[..],
+            ),
+            (json!({"op": "get_ranges", "ranges": [[0, 4]]}), b""),
+            (json!({"op": "blocks", "block": 64 * 1024}), b""),
+            (json!({"op": "stat_blocks"}), b""),
+        ] {
+            request["protocol"] = json!(1);
+            request["path"] = json!("~/d/f.bin");
+            let refused = ask(request.clone(), body);
+            let what = format!("older relay {older_relay}: {request}: {refused}");
+            assert_eq!(refused["error"]["code"], "unsupported", "{what}");
+            assert!(
+                fs::read(studio.home().join("d/f.bin")).unwrap() == old,
+                "{what}"
+            );
+            assert_eq!(files_in(&studio.home().join("d")), ["f.bin"], "{what}");
+        }
+        assert!(audit_entries(&studio).is_empty(), "it reached the target");
+    }
+}
+
+/// What the handset or a relay is told of a put with ranges says what the old file holds, so a relay
+/// that lets its caller only write does not pass one on, whatever the target would allow.
+fn a_relay_lets_only_a_caller_it_lets_read_put_ranges() {
+    let tower = node("tower");
+    let studio = node("studio");
+    tower.write_config("fleet.toml", &fleet_entry_for_node("studio", &studio));
+    write_device_policy(&studio, "allow = [\"fs.read\", \"fs.write\"]\n");
+    write_home_file(&studio, "f.bin", b"old bytes");
+    let put = |ranges: Option<Value>, body: &[u8]| -> Value {
+        let mut request = json!({
+            "protocol": 1, "op": "put", "path": "~/f.bin", "size": 9,
+            "hash": legion_xfer::hash::hash_bytes(b"new bytes"),
+        });
+        if let Some(ranges) = ranges {
+            request["op"] = json!("patch");
+            request["ranges"] = ranges;
+        }
+        let mut child = spawn_stream(&tower, Some("device"));
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({"protocol": 1, "op": "relay", "on": "studio", "request": request}),
+        );
+        // A refusal can come before all of it is taken.
+        let _ = stdin.write_all(body);
+        drop(stdin);
+        let mut said = read_json_line(&mut stdout);
+        if said.get("offset").is_some() {
+            said = read_answer(&mut stdout);
+        }
+        child.wait().unwrap();
+        said
+    };
+    let ranges = || Some(json!([[0, 3]]));
+
+    write_device_policy(&tower, "allow = [\"fs.write\"]\n");
+    for (ranges, body) in [(ranges(), &b"new"[..]), (Some(json!([])), b"")] {
+        let refused = put(ranges, body);
+        assert_eq!(refused["error"]["code"], "denied", "{refused}");
+        assert_eq!(refused["error"]["machine"], "tower", "{refused}");
+    }
+    assert!(audit_entries(&studio).is_empty(), "it reached the target");
+    assert_eq!(fs::read(studio.home().join("f.bin")).unwrap(), b"old bytes");
+    // The relay that allows it changes nothing for a target that does not.
+    write_device_policy(&tower, "allow = [\"fs.read\", \"fs.write\"]\n");
+    write_device_policy(&studio, "allow = [\"fs.write\"]\n");
+    let refused = put(ranges(), b"new");
+    assert_eq!(refused["error"]["code"], "denied", "{refused}");
+    assert_eq!(refused["error"]["machine"], "studio", "{refused}");
+    // With both, and for a whole file with just the right to write, it works.
+    write_device_policy(&studio, "allow = [\"fs.read\", \"fs.write\"]\n");
+    let done = put(ranges(), b"new");
+    assert_eq!(done["ok"], json!(true), "{done}");
+    assert_eq!(fs::read(studio.home().join("f.bin")).unwrap(), b"new bytes");
+    write_device_policy(&tower, "allow = [\"fs.write\"]\n");
+    let done = put(None, b"new bytes");
+    assert_eq!(done["ok"], json!(true), "{done}");
+}
+
+/// Only the machine the handset talks to takes the right to read away, and leaves it the right to
+/// write, while the last of the ranges is still to come.
+fn losing_the_right_to_read_ends_a_put_of_ranges_direct_and_relayed() {
+    let pairing_id = "55555555666666667777777788888888";
+    let old = make_deterministic_bytes(4 * 1024 * 1024, 17);
+    let mut new = old.clone();
+    let changed = 2 * 1024 * 1024;
+    for byte in &mut new[changed..] {
+        *byte ^= 1;
+    }
+    direct_and_relayed(|relayed| {
+        let route = Route::new(relayed, pairing_id);
+        let target = route.studio.home().join("put/f.bin");
+        write_home_file(&route.studio, "put/f.bin", &old);
+        let (reply, polls) = revoke_during_upload(
+            &route,
+            pairing_id,
+            json!({
+                "protocol": 1,
+                "op": "patch",
+                "path": "~/put/f.bin",
+                "size": new.len(),
+                "hash": blake3_hex(&new),
+                "ranges": [[changed, 1000], [changed + 1000, new.len() - changed - 1000]],
+            }),
+            &new[changed..],
+            256 * 1024,
+            |_| true,
+            |machine| write_device_role_policy(machine, pairing_id, "allow = [\"fs.write\"]"),
+        );
+        assert_eq!(reply["error"]["code"], "denied", "{relayed}: {reply}");
+        assert!(polls < REVOKED_POLLS, "{relayed}: after {polls} waits");
+        assert!(fs::read(&target).unwrap() == old, "{relayed}");
+        if !relayed {
+            assert_eq!(files_in(target.parent().unwrap()), ["f.bin"]);
+        }
+    });
+}
+
+/// The handset goes away after all of its bytes have arrived, and before the file is in place.
+fn a_cancelled_put_leaves_the_old_file_direct_and_relayed() {
+    let pairing_id = "66666666777777778888888899999999";
+    let old = make_deterministic_bytes(1024 * 1024, 23);
+    let mut new = old.clone();
+    let changed = 512 * 1024;
+    new[changed] ^= 1;
+    let case = |relayed: bool, ranges: bool| {
+        let route = Route::new(relayed, pairing_id);
+        let target = route.studio.home().join("put/f.bin");
+        let partial = route.studio.home().join("put/f.bin.legion-part");
+        write_home_file(&route.studio, "put/f.bin", &old);
+        let mut request = json!({
+            "protocol": 1, "op": "put", "path": "~/put/f.bin", "size": new.len(),
+            "hash": blake3_hex(&new),
+        });
+        let mut body = &new[..];
+        if ranges {
+            request["op"] = json!("patch");
+            request["ranges"] = json!([[changed, 1]]);
+            body = &new[changed..=changed];
+        }
+        let what = format!("relayed {relayed}, ranges {ranges}");
+
+        let mut command = gate_stream(route.entry(), pairing_id);
+        command.env("LEGION_TEST_PUT_PLACE_DELAY_MS", "10000");
+        let (mut child, mut stdin, mut stdout) =
+            route.start(command.spawn().unwrap(), request.clone());
+        assert_eq!(read_json_line(&mut stdout)["offset"], json!(0), "{what}");
+        stdin.write_all(body).unwrap();
+        stdin.flush().unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while fs::metadata(&partial).map_or(0, |meta| meta.len()) < new.len() as u64 {
+            assert!(Instant::now() < deadline, "{what}: it never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // What a transfer that is cancelled does to the far end: its connection closes.
+        drop((stdin, stdout));
+        let _ = wait_child_exit_within(&mut child, PATIENCE);
+        route.wait_for_target_exit();
+        assert!(fs::read(&target).unwrap() == old, "{what}");
+        assert!(fs::read(&partial).unwrap() == new, "{what}");
+
+        let (mut child, stdin, mut stdout) = route.open(pairing_id, request);
+        let offset = read_json_line(&mut stdout)["offset"].clone();
+        assert_eq!(offset, json!(new.len()), "{what}");
+        drop(stdin);
+        let mut said = String::new();
+        stdout.read_to_string(&mut said).unwrap();
+        assert!(said.contains("\"ok\":true"), "{what}: {said}");
+        child.wait().unwrap();
+        assert!(fs::read(&target).unwrap() == new, "{what}");
+    };
+    direct_and_relayed(|relayed| case(relayed, true));
+    // A whole file says too little on the way for a relay that has to write to learn of it.
+    #[cfg(unix)]
+    direct_and_relayed(|relayed| case(relayed, false));
+}
+
+fn a_relay_waits_for_a_target_that_is_busy_between_ranges() {
+    let length = 1024 * 1024;
+    let tower = node("tower");
+    let helper = |alias: &str, busy: &str| {
+        fleet_entry_for_helper(alias, "slow-copier", &[busy, &length.to_string()])
+    };
+    tower.write_config(
+        "fleet.toml",
+        &format!("{}{}", helper("studio", "busy"), helper("attic", "silent")),
+    );
+    write_device_policy(&tower, "allow = [\"fs.read\", \"fs.write\"]\n");
+    let timeout_ms = 1200;
+    assert!(PACED_BY * 6 > Duration::from_millis(timeout_ms));
+    let put = |on: &str, ranges: bool| -> String {
+        let mut request = json!({
+            "protocol": 1, "op": "put", "path": "~/f.bin", "size": length,
+            "hash": legion_xfer::hash::hash_bytes(b""),
+        });
+        if ranges {
+            request["op"] = json!("patch");
+            request["ranges"] = json!([[0, length]]);
+        }
+        let mut child = spawn_stream_with_timeout(&tower, Some("device"), Some(timeout_ms));
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({"protocol": 1, "op": "relay", "on": on, "request": request}),
+        );
+        // More than any pipe on the way holds, so the relay cannot get rid of it.
+        let writing = std::thread::spawn(move || {
+            let _ = stdin.write_all(&vec![7; length]);
+        });
+        let mut said = String::new();
+        stdout.read_to_string(&mut said).unwrap();
+        child.wait().unwrap();
+        writing.join().unwrap();
+        said
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // A slow machine may put more than the timeout between two heartbeats.
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                let said = put("studio", true);
+                if said.contains("\"ok\":true") {
+                    break;
+                }
+                assert!(said.contains("stopped responding"), "{said}");
+                assert!(Instant::now() < deadline, "{said}");
+            }
+        });
+        // Silence is a stall, and for a whole file so is taking none of it.
+        for (on, ranges) in [("attic", true), ("studio", false)] {
+            scope.spawn(move || {
+                let said = put(on, ranges);
+                assert!(said.contains("stopped responding"), "{on}: {said}");
+            });
+        }
+    });
 }
 
 fn relayed_stat_manifest_pack_unpack_delete_and_local_self() {
@@ -1911,6 +2421,79 @@ fn heartbeats_and_data_reset_the_deadline_between_messages() {
     });
 }
 
+fn a_relay_gives_up_on_a_target_that_is_only_ever_busy() {
+    // More than the pipes on the way hold, so that the relay sees it being taken bit by bit.
+    let length = 1024 * 1024;
+    let tower = node("tower");
+    let entry = |alias: &str, answers: &str| {
+        fleet_entry_for_helper(alias, "always-busy", &[&length.to_string(), answers])
+    };
+    tower.write_config(
+        "fleet.toml",
+        &format!("{}{}", entry("studio", "answers"), entry("attic", "never")),
+    );
+    write_device_policy(&tower, "allow = [\"fs.read\", \"fs.write\"]\n");
+    let ask = |on: &str, request: Value, body: &[u8]| -> Value {
+        let mut command = Command::new(LEGION_BIN);
+        command
+            .args(["stream", "--as", "device"])
+            .env("LEGION_HOME", legion_home_of(&tower))
+            .env("HOME", tower.home())
+            .env("USERPROFILE", tower.home())
+            .env("LEGION_TEST_RELAY_MOST_BUSY_MS", "1500")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({"protocol": 1, "op": "relay", "on": on, "request": request}),
+        );
+        let _ = stdin.write_all(body);
+        let mut said = read_answer(&mut stdout);
+        if said.get("offset").is_some() {
+            said = read_answer(&mut stdout);
+        }
+        drop(stdin);
+        child.wait().unwrap();
+        said
+    };
+    let body = vec![7; length];
+    let put = json!({
+        "protocol": 1, "op": "put", "path": "~/f.bin", "size": length,
+        "hash": legion_xfer::hash::hash_bytes(&body),
+    });
+    let stat = json!({"protocol": 1, "op": "stat", "path": "~/f.bin"});
+    std::thread::scope(|scope| {
+        let ask = &ask;
+        for (request, body) in [(&put, &body[..]), (&stat, b"")] {
+            scope.spawn(move || {
+                let refused = ask("attic", request.clone(), body);
+                assert_eq!(refused["error"]["code"], "timeout", "{refused}");
+                assert_eq!(refused["error"]["machine"], "attic", "{refused}");
+                let said = refused["error"]["message"].as_str().unwrap();
+                assert!(said.contains("it was busy for"), "{said}");
+            });
+        }
+        // As long as it takes bytes it may be busy for longer. A slow machine may take none for
+        // that long, and is asked again.
+        scope.spawn(|| {
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                let said = ask("studio", put.clone(), &body);
+                if said["ok"] == json!(true) {
+                    break;
+                }
+                assert_eq!(said["error"]["code"], "timeout", "{said}");
+                assert!(Instant::now() < deadline, "{said}");
+            }
+        });
+    });
+}
+
 fn relay_shutdown_is_labelled_with_relay_machine() {
     #[cfg(unix)]
     {
@@ -2593,11 +3176,25 @@ impl Route {
         (child, stdin, stdout)
     }
 
-    /// Waits until the stream on `studio` that `tower` had opened is gone, too.
+    /// Waits until the stream on `studio` that `tower` had opened is gone, too, and holds no partial
+    /// file any more.
     fn wait_for_target_exit(&self) {
         #[cfg(unix)]
         if let Some(tower) = &self.tower {
             wait_pid_dead_within(&tower.home().join(TARGET_PID), PROMPTLY);
+        }
+        // Windows has no such pid to wait for. While the partial file is held, whoever sends the
+        // same file again gets one of their own, and starts over.
+        let deadline = Instant::now() + PATIENCE;
+        let locks = self.studio.state().join("xfer/part");
+        for name in files_in(&locks) {
+            let lock = locks.join(&name);
+            while name.ends_with(".lock")
+                && legion_xfer::try_lock_state_file(&lock).unwrap().is_none()
+            {
+                assert!(Instant::now() < deadline, "{name} is still held");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 }
@@ -2672,7 +3269,7 @@ fn revoke_during_upload(
     std::thread::scope(|scope| {
         let (done, until) = mpsc::channel();
         scope.spawn(move || trickle(stdin, &bytes[sent..], &until));
-        let (reply, polls) = counting_polls(|| read_json_line(&mut stdout));
+        let (reply, polls) = counting_polls(|| read_answer(&mut stdout));
         let status = wait_revoked_exit(&mut child);
         assert!(!status.success(), "a revoked upload must exit non-zero");
         drop(done);
@@ -2875,6 +3472,40 @@ fn relayed_stalled_get_revoked_on_relay_stops_both_sides_like_direct() {
         &json!({ "protocol": 1, "op": "get", "path": "~/stalled-get.bin" }),
         |ready| ready["length"] == json!(16 * 1024 * 1024),
     );
+}
+
+/// The list of a big file's blocks is one long line, which is given up in the middle.
+fn an_unread_list_of_blocks_stops_when_the_right_to_read_goes() {
+    const BUSY: &[u8] = b"{\"busy\":true}\n";
+    let pairing_id = "77777777888888889999999900000000";
+    let size = 256 * 1024 * 1024_u64;
+    let list = usize::try_from(size / (64 * 1024)).unwrap() * 64;
+    for op in ["blocks", "stat_blocks"] {
+        direct_and_relayed(|relayed| {
+            let route = Route::new(relayed, pairing_id);
+            let file = fs::File::create(route.studio.home().join("big.bin")).unwrap();
+            file.set_len(size).unwrap();
+            let mut request = json!({ "protocol": 1, "op": op, "path": "~/big.bin" });
+            if op == "blocks" {
+                request["block"] = json!(64 * 1024);
+            }
+            let (mut child, stdin, mut stdout) = route.open(pairing_id, request);
+            drop(stdin);
+            let mut first = [0; BUSY.len()];
+            stdout.read_exact(&mut first).unwrap();
+            while first == BUSY {
+                stdout.read_exact(&mut first).unwrap();
+            }
+
+            write_device_role_policy(route.entry(), pairing_id, "allow = [\"meta.*\"]");
+            let status = wait_revoked_exit(&mut child);
+            assert!(!status.success(), "{op}, relayed {relayed}");
+            route.wait_for_target_exit();
+            let mut rest = Vec::new();
+            let _ = stdout.read_to_end(&mut rest);
+            assert!(rest.len() < list, "{op}, relayed {relayed}: {}", rest.len());
+        });
+    }
 }
 
 fn spawn_loopback_echo_server() -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>) {
