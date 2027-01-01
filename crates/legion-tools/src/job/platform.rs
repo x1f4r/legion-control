@@ -60,23 +60,6 @@ mod imp {
             .mode(FILE_MODE)
             .open(path)
     }
-
-    pub(super) fn create_durable_mark(path: &Path) -> io::Result<()> {
-        create_private_file(path)?.sync_all()?;
-        let folder = path.parent().unwrap_or(Path::new("."));
-        match File::open(folder)?.sync_all() {
-            // Some network file systems cannot do this.
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-                ) =>
-            {
-                Ok(())
-            }
-            synced => synced,
-        }
-    }
 }
 
 #[cfg(not(unix))]
@@ -104,11 +87,6 @@ mod imp {
             .truncate(true)
             .open(path)
     }
-
-    pub(super) fn create_durable_mark(path: &Path) -> io::Result<()> {
-        // Renames with write-through, since a folder cannot be synced here.
-        legion_os::atomic::write_sync_state(path, b"", true).map_err(io::Error::other)
-    }
 }
 
 /// Ensures `path` exists as a directory private to the current user (`0o700` on Unix).
@@ -131,9 +109,4 @@ pub(super) fn open_private_append(path: &Path) -> io::Result<File> {
 /// Creates or truncates `path` for writing with owner-only permissions (`0o600` on Unix).
 pub(super) fn create_private_file(path: &Path) -> io::Result<File> {
     imp::create_private_file(path)
-}
-
-/// Creates the empty file `path` and returns only once it is there after a power cut as well.
-pub(super) fn create_durable_mark(path: &Path) -> io::Result<()> {
-    imp::create_durable_mark(path)
 }

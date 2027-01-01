@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use legion_core::proto::{ErrorBody, ErrorCode};
 use legion_os::OsError;
-use legion_os::atomic::{WriteOptions, write_atomic};
+use legion_os::atomic::{WriteOptions, write_atomic, write_sync_state};
 use legion_os::detach::{DetachHandle, detached_active};
 use legion_os::lock::{FileLock, LockMode};
 use legion_os::procid;
@@ -664,15 +664,18 @@ fn has_file(dir: &Path, name: &str) -> Result<bool, String> {
 }
 
 /// Marks the job as run. The supervisor calls this under the lock and runs nothing if it fails,
-/// because nobody could tell afterwards that the job ran, also not after a power cut.
+/// because nobody could tell afterwards that the job ran.
+///
+/// Others act on the mark as soon as they see it. So it appears only once its file is safe on the
+/// disk, and it is never taken back. If only the folder cannot be synced then, the job runs: that
+/// matters only if the power fails at this moment, and some file systems never can.
 pub(super) fn mark_started(dir: &Path) -> Result<(), ErrorBody> {
     let path = dir.join(STARTED_FILE);
-    platform::create_durable_mark(&path).map_err(|err| {
+    write_sync_state(&path, b"", true).map_err(|err| {
         let message = format!(
             "The job was not run because {} cannot be written: {err}.",
             path.display()
         );
-        let _ = fs::remove_file(&path);
         let _ = write_exit_record(dir, &start_failure(&message));
         ErrorBody::new(ErrorCode::Failed, message)
     })
@@ -1464,6 +1467,20 @@ mod tests {
         let running = derive_status(&dir, &rec, Some("same-boot"), now);
         assert_eq!(running.state, JobState::Running);
         drop(guard);
+    }
+
+    /// Without the right to read it, a folder can be changed but not opened to sync it.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_synced_does_not_keep_a_job_from_running() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        mark_started(tmp.path()).unwrap();
+        assert!(tmp.path().join(STARTED_FILE).exists());
+        assert!(!tmp.path().join(EXIT_FILE).exists());
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
