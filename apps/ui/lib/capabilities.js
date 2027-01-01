@@ -746,6 +746,7 @@ export function createCapabilitiesStore(link, options = {}) {
         entries.set(k, {
           ...makeUnknownEntry(k),
           status: 'loading',
+          error: existing?.error || null,
           version: existing?.version || prevMeta?.version || null,
           build: existing?.build || prevMeta?.build || null,
           generation: gen,

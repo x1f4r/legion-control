@@ -324,15 +324,15 @@ browserTest(
       await page.goto(`${server.url}/?mock#/files/tower/%2Fhome%2Fme%2FMusic%2FGoneAlbum`, {
         waitUntil: 'domcontentloaded',
       });
-      await page.locator('.folder-not-found strong', { hasText: 'GoneAlbum is not in Home › Music on tower any more' }).waitFor();
-      const folderCardText = await page.locator('.folder-not-found').innerText();
+      await page.locator('.empty strong', { hasText: 'GoneAlbum is not in Home › Music on tower any more' }).waitFor();
+      const folderCardText = await page.locator('.empty').innerText();
       assert.match(folderCardText, /GoneAlbum is not in .*Music on tower/);
       assert.ok(!folderCardText.includes('Documents'), `Card must not leak stale previous folder: ${folderCardText}`);
-      await page.locator('.folder-not-found .btn.primary', { hasText: /Go to .*Music/ }).waitFor();
-      await page.locator('.folder-not-found .btn', { hasText: 'Find it' }).waitFor();
+      await page.locator('.empty .btn.primary', { hasText: /Go to .*Music/ }).waitFor();
+      await page.locator('.empty .btn', { hasText: 'Find it' }).waitFor();
       const folderLayout = await page.evaluate(() => {
-        const heading = document.querySelector('.folder-not-found strong').getBoundingClientRect();
-        const body = document.querySelector('.folder-not-found .path-wrap').getBoundingClientRect();
+        const heading = document.querySelector('.empty strong').getBoundingClientRect();
+        const body = document.querySelector('.empty p').getBoundingClientRect();
         return { headingBottom: heading.bottom, bodyTop: body.top };
       });
       assert.ok(

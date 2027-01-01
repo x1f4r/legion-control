@@ -58,6 +58,7 @@ import { plainErrorMessage } from '../lib/errors.js';
 import { joinNames } from '../lib/manage.js';
 import { createCoalescedRefetch, STALE_AFTER_MS } from '../lib/folder-changes.js';
 import { formatBytes, formatElapsed, formatRelativeTime, primaryDisk } from '../lib/format.js';
+import { formatMachineStateLine } from '../lib/machine-monitor.js';
 import {
   isRealMachineName,
   migrateLocalFavouritesOnNode,
@@ -67,7 +68,7 @@ import {
 import { routeHref } from '../lib/route.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { thumbCacheKey } from '../lib/thumb-cache.js';
-import { MachineName, Notice, OlderMachineNote, ProgressBar, SwipeRow } from './common.js';
+import { Empty, Loading, MachineAway, MachineName, Notice, OlderMachineNote, ProgressBar, SwipeRow, UnreadNotice, useAskAgain } from './common.js';
 import {
   FolderMoreSheet,
   GoToFolderSheet,
@@ -1262,13 +1263,6 @@ function freeSpace(machine) {
   return free != null ? `${formatBytes(free)} free` : '';
 }
 
-function offlineMachineSub(machine) {
-  if (machine.asking) return 'Checking';
-  if (machineRefused(machine)) return 'No access';
-  const ago = machine.lastSeenAt ? formatRelativeTime(machine.lastSeenAt) : '';
-  return ago && ago !== 'just now' ? `Last on ${ago}` : 'Off';
-}
-
 /** The quiet second line on a phone. A folder gets one only when its date is what the list is about. */
 function entryDetail(entry, { technical = false, byDate = false } = {}) {
   const when = entry.mtime ? formatRelativeTime(entry.mtime) : null;
@@ -1639,22 +1633,9 @@ function useMultiMachineThumbs({ itemsByMachine, enabled, link, capsStore = null
 
 // ── Thumbnail box (fixed size, zero layout shift) ────────────────────────────────────────────
 
-/** A place with nothing to list: what it is, why, and the one thing to do about it. */
-function FilesBlank({ icon = null, title = null, children = null, actions = null, className = '', late = false }) {
-  const cls = ['empty', 'files-blank', late ? 'late' : '', className].filter(Boolean).join(' ');
-  return html`
-    <div class=${cls} role="status">
-      ${icon ? html`<span class="files-blank-icon" aria-hidden="true"><${Icon} name=${icon} /></span>` : null}
-      ${title ? html`<strong>${title}</strong>` : null}
-      ${children ? html`<p class="path-wrap">${children}</p>` : null}
-      ${actions ? html`<div class="empty-actions">${actions}</div>` : null}
-    </div>
-  `;
-}
-
 /** Says that a list could not be read. What was read before stays below it. A machine that is off is no fault. */
-function UnreadNotice({ what, error, onRetry }) {
-  return html`<${Notice}
+function UnreadListNotice({ what, error, onRetry }) {
+  return html`<${UnreadNotice}
     error=${error}
     title=${`Could not read your ${what}.`}
     hint=${plainErrorMessage(error, '')}
@@ -1717,22 +1698,96 @@ const SORT_HEADS = [
   { sort: 'modified', label: 'Modified', order: 'desc' },
 ];
 
+// ── Search ───────────────────────────────────────────────────────────────────────────────────
+
+/** Changes the open search in its own place: one more letter is no step to go back over. */
+function changeSearch(route, patch) {
+  window.history.replaceState(window.history.state, '', routeHref({ ...route, query: { ...route.query, ...patch } }));
+  window.dispatchEvent(new HashChangeEvent('hashchange'));
+}
+
+/** When the first letter opened the results. Their own field goes on from there. */
+let searchOpenedAt = 0;
+
+/** The search of a folder, or of every machine: it asks while it is typed, wherever it stands. */
+function SearchField({ route, machine = null, path = null, name = null, label = null, onNavigate }) {
+  const open = route.view === 'search' && (route.machine || null) === machine;
+  const asked = (open && route.query?.q) || '';
+  const ref = useRef(null);
+  useLayoutEffect(() => {
+    if (!open || Date.now() - searchOpenedAt > 1000 || document.activeElement !== document.body) return;
+    ref.current.focus({ preventScroll: true });
+    ref.current.setSelectionRange(asked.length, asked.length);
+  }, [open]);
+
+  function search(q) {
+    searchOpenedAt = Date.now();
+    onNavigate(routeHref({ section: 'files', view: 'search', machine, path, query: { q } }));
+  }
+  const words = machine ? `Search in ${name}` : 'Search all machines';
+  return html`
+    <input
+      ref=${ref}
+      class="input plain"
+      type="search"
+      value=${asked}
+      placeholder=${label || words}
+      aria-label=${words}
+      onInput=${(e) => {
+        const q = e.target.value;
+        if (open) changeSearch(route, { q });
+        else if (q.trim()) search(q);
+      }}
+      onKeyDown=${(e) => {
+        if (e.key !== 'Enter' || open) return;
+        e.preventDefault();
+        search(e.target.value);
+      }}
+    />
+  `;
+}
+
+const SEARCH_KIND_CHIPS = [
+  { id: 'image', label: 'Pictures' },
+  { id: 'video', label: 'Videos' },
+  { id: 'audio', label: 'Music' },
+  { id: 'document', label: 'Documents' },
+  { id: 'folder', label: 'Folders' },
+];
+
+/** What the open search is narrowed down to. */
+function SearchChips({ route, caps, onMore }) {
+  const { kinds = [], size, changed } = route.query || {};
+  return html`
+    <div class="filters" role="group" aria-label="Kind" data-no-swipe="true">
+      ${SEARCH_KIND_CHIPS.map(({ id, label }) => {
+        const on = kinds.includes(id);
+        return html`
+          <button
+            key=${id}
+            type="button"
+            aria-pressed=${on ? 'true' : 'false'}
+            onClick=${() => changeSearch(route, { kinds: on ? kinds.filter((k) => k !== id) : [...kinds, id] })}
+          >
+            ${label}
+          </button>
+        `;
+      })}
+      ${!caps || (caps.known && caps.hasFindFilters)
+        ? html`
+            <button type="button" aria-pressed=${size || changed ? 'true' : 'false'} onClick=${onMore}>More filters</button>
+          `
+        : null}
+    </div>
+  `;
+}
+
 /** In a wide window: where this is, a search of it, list or grid, and the folder's menu. */
-function FolderTools({ machine, path, crumbs, name, mode, onNavigate, onSearch, onMode, onMore }) {
+function FolderTools({ machine, path, crumbs, mode, search, onNavigate, onMode, onMore }) {
   return html`
     <div class="files-wide-tools">
       <${FolderPath} machine=${machine} path=${path} crumbs=${crumbs} onNavigate=${onNavigate} withSelect=${false} />
-      <input
-        class="input plain"
-        type="search"
-        placeholder="Search"
-        aria-label=${`Search in ${name}`}
-        onKeyDown=${(e) => {
-          if (e.key !== 'Enter') return;
-          e.preventDefault();
-          onSearch(e.target.value, machine, path);
-        }}
-      />
+      ${search}
       <button
         type="button"
         class="btn icon"
@@ -1880,6 +1935,7 @@ export function FilesHome({
   activeView = null,
   activeMachine,
   activeSyncId,
+  wakePendingSet = null,
   onNavigate,
   onOpenFile,
   onOpenItemSheet = null,
@@ -1936,7 +1992,7 @@ export function FilesHome({
   return html`
     <div class="files-home">
       ${unread.length > 0
-        ? html`<${UnreadNotice}
+        ? html`<${UnreadListNotice}
             what=${unread.join(' and ')}
             error=${readErrors.favourites || readErrors.sync}
             onRetry=${onRetryRead}
@@ -2051,12 +2107,7 @@ export function FilesHome({
           `
         : null}
 
-      <p class="label label-row">
-        <span>Machines</span>
-        ${wide && machines.length > 0
-          ? html`<span class="label-fact">${machines.filter((m) => m.reachable).length} on</span>`
-          : null}
-      </p>
+      <p class="label">Machines</p>
       <div class="list">
         ${machines.map((m) => {
           const href = routeHref({ section: 'files', view: 'folder', machine: m.name, path: '~' });
@@ -2084,7 +2135,7 @@ export function FilesHome({
                     ? html`<span class="sub">This computer</span>`
                     : null}
                 </span>
-                <span class="row-fact">${m.reachable ? freeSpace(m) : offlineMachineSub(m)}</span>
+                <span class="row-fact">${m.reachable ? freeSpace(m) : formatMachineStateLine(m, Date.now(), { wakePending: wakePendingSet?.has(m.name) })}</span>
               </span>
             </a>
           `;
@@ -2224,7 +2275,6 @@ function FolderBrowser({
 
   const reachable = machineObj ? machineObj.reachable : true;
   const isWaking = Boolean(machine && wakePendingSet?.has(machine));
-  const canWake = allowedSet ? allowedSet.has('power.wake') : false;
 
   const propsRef = useRef(null);
   propsRef.current = {
@@ -2251,44 +2301,6 @@ function FolderBrowser({
       justAddedTimerRef.current = null;
     }
   }, []);
-
-  // Poll fleet status while waking this offline machine so the folder reopens at the same path.
-  useEffect(() => {
-    if ((reachable && error?.code !== 'unreachable') || !isWaking || typeof onRefreshFleet !== 'function') {
-      return undefined;
-    }
-    let timer = null;
-    const stopTimer = () => {
-      if (timer !== null) {
-        window.clearInterval(timer);
-        timer = null;
-      }
-    };
-    const startTimer = () => {
-      if (timer === null && isForegroundVisible(link)) {
-        timer = window.setInterval(() => {
-          if (!isForegroundVisible(link)) {
-            stopTimer();
-            return;
-          }
-          onRefreshFleet({ background: true, forceOffline: true });
-        }, 600);
-      }
-    };
-    startTimer();
-    const unsubVis = subscribeForegroundVisibility(link, ({ visible }) => {
-      if (!visible) {
-        stopTimer();
-      } else {
-        startTimer();
-        onRefreshFleet({ background: true, forceOffline: true });
-      }
-    });
-    return () => {
-      unsubVis();
-      stopTimer();
-    };
-  }, [reachable, error?.code, isWaking, onRefreshFleet, link]);
 
   const runDirectoryFetch = useCallback(async ({ quiet = false, highlightNew = false, signal = null } = {}) => {
     const p = propsRef.current;
@@ -2540,6 +2552,8 @@ function FolderBrowser({
       setError(err);
       setLoading(false);
       if (!quiet) setResolvedPath(reqPath);
+      // The list of machines may not have noticed yet.
+      if (err?.code === 'unreachable') p.onRefreshFleet?.({ background: true, forceOffline: true });
     } finally {
       releaseQuietCount();
     }
@@ -2695,7 +2709,8 @@ function FolderBrowser({
     };
   }, [folderChanges, machine, path, resolvedPath, reachable, link]);
 
-  // Retry briefly without polling an idle or disconnected machine indefinitely.
+  // At once after the first failures, then ever less often.
+  useAskAgain(refreshFailures > 2 ? {} : null, () => coalescedRef.current?.trigger({ highlightNew: false }));
   useEffect(() => {
     if (!reachable || !refreshFailures || refreshFailures > 2) return;
     const timer = setTimeout(() => {
@@ -3090,38 +3105,16 @@ function FolderBrowser({
     scrollKey: wide ? 'w' : 'n',
   });
 
-  if (unknown) return html`<${FilesBlank}>There is no machine called ${machine}.<//>`;
-  if (machineRefused(machineObj)) return html`<${FilesBlank}>${machine} refused this device.<//>`;
-  if (machineObj?.asking && !reachable) return html`<${FilesBlank} late=${true}>Checking ${machine}…<//>`;
-  if (!reachable || error?.code === 'unreachable') {
-    const wake = machineObj?.canWake && canWake && onEnsureAwake
-      ? html`
-          <button
-            type="button"
-            class="btn primary"
-            disabled=${isWaking}
-            onClick=${() => onEnsureAwake(machineObj, { kind: 'files', label: 'open its files' })}
-          >
-            ${isWaking ? `Waking ${machine}…` : `Wake ${machine}`}
-          </button>
-        `
-      : null;
-    // The list of machines can still count it as on, and then nothing else would ask again.
-    const again = reachable && !isWaking
-      ? html`<button type="button" class="btn" onClick=${() => runDirectoryFetch()}>Try again</button>`
-      : null;
+  if (unknown) return html`<${Empty}>There is no machine called ${machine}.<//>`;
+  if (!reachable) {
     return html`
-      <${FilesBlank}
-        icon="power"
-        title=${reachable ? `Can't reach ${machine} right now.` : `${machine} is off.`}
-        actions=${wake || again ? html`${wake}${again}` : null}
-      >
-        ${isWaking
-          ? 'This folder opens here when it answers.'
-          : machineObj && !reachable && offlineMachineSub(machineObj) !== 'Off'
-            ? `${offlineMachineSub(machineObj)}.`
-            : null}
-      <//>
+      <${MachineAway}
+        machine=${machineObj}
+        allowedSet=${allowedSet}
+        wakePending=${isWaking}
+        technical=${technical}
+        onEnsureAwake=${onEnsureAwake}
+      />
     `;
   }
 
@@ -3372,12 +3365,10 @@ function FolderBrowser({
 
       ${error?.code === 'denied'
         ? html`
-            <${FilesBlank}
+            <${Empty}
               icon="files"
               title="You're not allowed to open this folder."
-              actions=${onGoHome
-                ? html`<button type="button" class="btn" onClick=${onGoHome}>Back to Files</button>`
-                : null}
+              action=${onGoHome && { label: 'Back to Files', onClick: onGoHome }}
             />
           `
         : isFileNotFoundError(error)
@@ -3392,29 +3383,21 @@ function FolderBrowser({
                 ? `${folderName} is not in ${formatPathForDisplay(directParent, { technical })} on ${machine} any more`
                 : `${formatPathForDisplay(targetPath, { technical })} is not on ${machine} any more`;
               return html`
-                <${FilesBlank}
-                  className="folder-not-found"
+                <${Empty}
                   icon="search"
                   title=${gone}
-                  actions=${html`
-                    <button type="button" class="btn primary" onClick=${() => onNavigateFolder(machine, goTarget)}>
-                      ${goLabel}
-                    </button>
-                    <a
-                      class="btn"
-                      href=${findHref}
-                      onClick=${(e) => {
+                  action=${[
+                    { label: goLabel, primary: true, onClick: () => onNavigateFolder(machine, goTarget) },
+                    {
+                      label: 'Find it',
+                      href: findHref,
+                      onClick(e) {
+                        if (!onOpenSearch) return;
                         e.preventDefault();
-                        if (onOpenSearch) {
-                          onOpenSearch(baseFileName(targetPath) || '', machine, goTarget);
-                        } else {
-                          window.location.hash = findHref;
-                        }
-                      }}
-                    >
-                      Find it
-                    </a>
-                  `}
+                        onOpenSearch(baseFileName(targetPath) || '', machine, goTarget);
+                      },
+                    },
+                  ]}
                 >
                   It may have been moved, renamed or deleted.
                 <//>
@@ -3422,42 +3405,40 @@ function FolderBrowser({
             })()
           : error
             ? html`
-                <${Notice} error=${error} technical=${technical} deviceNoun=${deviceNoun} onRetry=${() => runDirectoryFetch()} />
+                <${UnreadNotice}
+                  error=${error}
+                  technical=${technical}
+                  deviceNoun=${deviceNoun}
+                  onRetry=${() => runDirectoryFetch()}
+                  onAsk=${() => runDirectoryFetch({ quiet: true })}
+                />
               `
             : null}
 
       ${error?.code === 'denied' || isFileNotFoundError(error)
         ? null
         : loading
-          ? html`<${FilesBlank} late=${true}>Loading folder…<//>`
+          ? html`<${Loading} label="Loading folder" />`
           : entries.length === 0 && !error
             ? kindFilter
               ? html`
-                  <${FilesBlank}>
+                  <${Empty}>
                     No ${(KIND_FILTER_LABELS[kindFilter] || kindFilter).toLowerCase()} ${partial ? 'among the first items' : ''} in this folder.
                   <//>
                 `
               : html`
-                  <${FilesBlank}
+                  <${Empty}
                     icon="files"
-                    actions=${(caps?.hasMkdir && onNewFolder) || (caps?.hasUpload && onUpload)
-                      ? html`
-                          ${caps?.hasUpload && onUpload
-                            ? html`
-                                <button type="button" class="btn" onClick=${() => onUpload(machine, resolvedPath)}>
-                                  Add from this ${deviceNoun}
-                                </button>
-                              `
-                            : null}
-                          ${caps?.hasMkdir && onNewFolder
-                            ? html`
-                                <button type="button" class="btn" onClick=${() => onNewFolder(machine, resolvedPath)}>
-                                  New folder
-                                </button>
-                              `
-                            : null}
-                        `
-                      : null}
+                    action=${[
+                      caps?.hasUpload && onUpload && {
+                        label: `Add from this ${deviceNoun}`,
+                        onClick: () => onUpload(machine, resolvedPath),
+                      },
+                      caps?.hasMkdir && onNewFolder && {
+                        label: 'New folder',
+                        onClick: () => onNewFolder(machine, resolvedPath),
+                      },
+                    ]}
                   >
                     ${showHidden ? 'This folder is empty.' : 'Nothing here. Hidden files are not shown.'}
                   <//>
@@ -3540,8 +3521,6 @@ export function FilesSearchView({
   onOpenItemSheet = null,
   onResultCountChange,
   onClearFilters,
-  onUpdateQuery = null,
-  onOpenFilters = null,
 }) {
   const scopeMachine = route.machine || null;
   const scopePath = route.path || null;
@@ -3774,52 +3753,8 @@ export function FilesSearchView({
     onResultCountChange?.({ count: totalMatches, machineCount: withMatches.length, more });
   }, [totalMatches, withMatches.length, more]);
 
-  const activeKinds = new Set(kinds);
-  const hasMoreFilters = Boolean(size || changed);
-  const showMoreFilters = caps ? Boolean(caps.known && caps.hasFindFilters) : true;
-  const wideFilterBar =
-    wide && onUpdateQuery
-      ? html`
-          <div class="filters" role="group" aria-label="Kind" data-no-swipe="true">
-            ${SEARCH_KIND_CHIPS.map(
-              (chip) => html`
-                <button
-                  key=${chip.id}
-                  type="button"
-                  aria-pressed=${activeKinds.has(chip.id) ? 'true' : 'false'}
-                  onClick=${() => {
-                    const next = new Set(activeKinds);
-                    if (next.has(chip.id)) next.delete(chip.id);
-                    else next.add(chip.id);
-                    onUpdateQuery({ kinds: Array.from(next) });
-                  }}
-                >
-                  ${chip.label}
-                </button>
-              `,
-            )}
-            ${showMoreFilters && onOpenFilters
-              ? html`
-                  <button
-                    type="button"
-                    aria-pressed=${hasMoreFilters ? 'true' : 'false'}
-                    onClick=${onOpenFilters}
-                  >
-                    More filters
-                  </button>
-                `
-              : null}
-          </div>
-        `
-      : null;
-
   if (!hasCriteria) {
-    return html`
-      <div>
-        ${wideFilterBar}
-        <${FilesBlank} icon="search">Type a name or pick a kind.<//>
-      </div>
-    `;
+    return html`<${Empty} icon="search">Type a name or pick a kind.<//>`;
   }
 
   // No machines at all means that the list of them is still on its way.
@@ -3833,30 +3768,28 @@ export function FilesSearchView({
 
   return html`
     <div>
-      ${wideFilterBar}
       ${failed.length > 0
         ? html`<${Notice}
             error=${hits[failed[0]].error}
             title=${`Could not search ${joinNames(failed)}.`}
             hint=${failed.length === 1 ? plainErrorMessage(hits[failed[0]].error, '', { technical }) : null}
             technical=${technical}
-            onRetry=${() => setSearchRev((n) => n + 1)}
+            onRetry=${failed.every((mName) => hits[mName].error.code === 'denied') ? null : () => setSearchRev((n) => n + 1)}
           />`
         : null}
       ${nothingYet
-        ? html`<${FilesBlank} late=${true}>Searching…<//>`
+        ? html`<${Loading} label="Searching" />`
         : nothingFound
           ? html`
-              <${FilesBlank}
+              <${Empty}
                 icon="search"
-                actions=${html`
-                  ${hasActiveFilters && onClearFilters
-                    ? html`<button type="button" class="btn" onClick=${onClearFilters}>Clear filters</button>`
-                    : null}
-                  <a class="btn" href=${routeHref({ section: 'actions', action: 'text-search', item: machineOrder.length === 1 ? machineOrder[0] : null })}>
-                    Search inside files
-                  </a>
-                `}
+                action=${[
+                  hasActiveFilters && onClearFilters && { label: 'Clear filters', onClick: onClearFilters },
+                  {
+                    label: 'Search inside files',
+                    href: routeHref({ section: 'actions', action: 'text-search', item: machineOrder.length === 1 ? machineOrder[0] : null }),
+                  },
+                ]}
               >
                 ${failed.length > 0 ? `Nothing found on ${joinNames(answered)}.` : 'Nothing found.'}${showHidden ? '' : ' Hidden files were not searched.'}
               <//>
@@ -3997,11 +3930,11 @@ function FavouritesView({
     [onOpenItemSheet],
   );
   const favLongPress = useItemLongPress(favMenu);
-  const notice = error ? html`<${UnreadNotice} what="favourites" error=${error} onRetry=${onRetry} />` : null;
+  const notice = error ? html`<${UnreadListNotice} what="favourites" error=${error} onRetry=${onRetry} />` : null;
   if (favourites.length === 0) {
     if (notice) return notice;
-    if (!loaded) return html`<${FilesBlank} late=${true}>Loading favourites…<//>`;
-    return html`<${FilesBlank} icon="star">Star a file or folder to find it here from any device.<//>`;
+    if (!loaded) return html`<${Loading} label="Loading favourites" />`;
+    return html`<${Empty} icon="star">Star a file or folder to find it here from any device.<//>`;
   }
   return html`
     ${notice}
@@ -4126,7 +4059,7 @@ function RecentView({
   );
   const recentLongPress = useItemLongPress(recentMenu);
   if (!recentFiles || recentFiles.length === 0) {
-    return html`<${FilesBlank} icon="timer">Files you open on this ${deviceNoun} appear here.<//>`;
+    return html`<${Empty} icon="timer">Files you open on this ${deviceNoun} appear here.<//>`;
   }
   return html`
     <${FileNameList} className="list" lines=${2}>
@@ -4213,10 +4146,11 @@ function SyncFolderView({
 
   const load = useCallback(() => {
     const seq = ++seqRef.current;
-    setError(null);
     return link.call('sync.status', { id: syncId }, { on: localNode }).then(
       (res) => {
-        if (seq === seqRef.current) setDetail(res);
+        if (seq !== seqRef.current) return;
+        setError(null);
+        setDetail(res);
       },
       (err) => {
         if (seq === seqRef.current) setError(err);
@@ -4241,9 +4175,11 @@ function SyncFolderView({
   }, [onRegisterRefresh, load]);
 
   if (error && !detail) {
-    return html`<${Notice} error=${error} onRetry=${load} />`;
+    return error.code === 'not_found'
+      ? html`<${Empty}>This folder is not kept in sync any more.<//>`
+      : html`<${UnreadNotice} error=${error} onRetry=${load} />`;
   }
-  if (!detail) return html`<${FilesBlank} late=${true}>Loading synced folder…<//>`;
+  if (!detail) return html`<${Loading} label="Loading synced folder" />`;
 
   const onlineMap = new Map((machines || []).map((m) => [m.name, m]));
 
@@ -4300,7 +4236,7 @@ function SyncFolderView({
 
   return html`
     <div class="sync-folder">
-      ${error ? html`<${Notice} error=${error} onRetry=${load} />` : null}
+      ${error ? html`<${UnreadNotice} error=${error} onRetry=${load} />` : null}
       ${conflictsCount > 0 || binCount > 0
         ? html`
             <div class="list">
@@ -4525,7 +4461,6 @@ export function FilesView({
   const [resolvedFolderPath, setResolvedFolderPath] = useState(route.path || '~');
   const [folderSummary, setFolderSummary] = useState({ totalCount: null, totalExact: true, partial: false });
   const [wideSearchSummary, setWideSearchSummary] = useState({ count: 0, machineCount: 0 });
-  const [wideSearchText, setWideSearchText] = useState(route.query?.q || '');
   const [reloadToken, setReloadToken] = useState(0);
   const [viewerEntryCache, setViewerEntryCache] = useState(null);
   const migratedFavNodeRef = useRef(null);
@@ -4641,7 +4576,6 @@ export function FilesView({
   }, [activeFolderMachine, activeFolderPath]);
 
   useEffect(() => {
-    setWideSearchText(route.query?.q || '');
   }, [route.query?.q, route.view]);
 
   useEffect(() => {
@@ -4697,8 +4631,8 @@ export function FilesView({
       // Not known yet is not "has none". Once the machine says what it can do, this runs again.
       if (!localCaps.known) return learnLocalNode();
       const seq = ++favLoadSeqRef.current;
-      setReadError('favourites', null);
       if (!localCaps.hasFav) {
+        setReadError('favourites', null);
         setFavourites([]);
         setFavouritesLoaded(true);
         return Promise.resolve();
@@ -4712,6 +4646,7 @@ export function FilesView({
       return req
         .then(async (res) => {
           if (seq !== favLoadSeqRef.current) return;
+          setReadError('favourites', null);
           const rawEntries = Array.isArray(res?.entries) ? res.entries : [];
           let normalized = isRealMachineName(localNode)
             ? normalizeFavouritesMachine(rawEntries, localNode)
@@ -4790,8 +4725,8 @@ export function FilesView({
     if (!localNode) return Promise.resolve();
     if (!localCaps.known) return learnLocalNode();
     const seq = ++syncLoadSeqRef.current;
-    setReadError('sync', null);
     if (!localCaps.hasSync) {
+      setReadError('sync', null);
       setSyncFolders([]);
       return Promise.resolve();
     }
@@ -4800,7 +4735,9 @@ export function FilesView({
       : link.call('sync.list', {}, { on: localNode });
     return req.then(
       (res) => {
-        if (seq === syncLoadSeqRef.current) setSyncFolders(Array.isArray(res?.folders) ? res.folders : []);
+        if (seq !== syncLoadSeqRef.current) return;
+        setReadError('sync', null);
+        setSyncFolders(Array.isArray(res?.folders) ? res.folders : []);
       },
       (err) => {
         if (seq === syncLoadSeqRef.current) setReadError('sync', err);
@@ -5521,7 +5458,7 @@ export function FilesView({
           onRefreshFleet=${onRefreshFleet}
           onNewFolder=${(m, p) => filesActions.openSheet({ kind: 'mkdir', machine: m, parentPath: p })}
           onUpload=${startUpload}
-          onGoHome=${() => navigateHref('#/files')}
+          onGoHome=${wide ? null : () => navigateHref('#/files')}
           onOpenSearch=${(q, m, p) =>
             navigateHref(
               routeHref({
@@ -5529,7 +5466,7 @@ export function FilesView({
                 view: 'search',
                 machine: m,
                 path: p,
-                query: { q: q || '', kinds: [], size: '', changed: '' },
+                query: { q },
               }),
             )}
           wide=${wide}
@@ -5540,22 +5477,6 @@ export function FilesView({
         />
       `
     : null;
-
-  const updateWideSearchRoute = useCallback(
-    (patch) => {
-      const nextQuery = {
-        q: route.query?.q || '',
-        kinds: route.query?.kinds || [],
-        size: route.query?.size || '',
-        changed: route.query?.changed || '',
-        ...patch,
-      };
-      const href = routeHref({ ...route, query: nextQuery });
-      window.history.replaceState(window.history.state, '', href);
-      window.dispatchEvent(new HashChangeEvent('hashchange'));
-    },
-    [route],
-  );
 
   function renderMainContent() {
     if (route.view === 'search') {
@@ -5581,11 +5502,7 @@ export function FilesView({
             setWideSearchSummary(summary);
             filesActions.setSearchSummary(summary);
           }}
-          onClearFilters=${() => {
-            updateWideSearchRoute({ kinds: [], size: '', changed: '' });
-          }}
-          onUpdateQuery=${wide ? updateWideSearchRoute : null}
-          onOpenFilters=${wide ? () => filesActions.openSheet({ kind: 'filters' }) : null}
+          onClearFilters=${() => changeSearch(route, { kinds: [], size: '', changed: '' })}
         />
       `;
     }
@@ -5654,6 +5571,7 @@ export function FilesView({
         capsStore=${capsStore}
         link=${link}
         thumbCache=${thumbCache}
+        wakePendingSet=${wakePendingSet}
         wide=${false}
         onNavigate=${navigateHref}
         onOpenFile=${openFile}
@@ -5741,13 +5659,18 @@ export function FilesView({
         machine=${activeFolderMachine}
         path=${resolvedFolderPath}
         crumbs=${splitFileCrumbs(activeFolderMachine, resolvedFolderPath, { technical, homePath })}
-        name=${name}
         mode=${filesState.resolvedViewMode}
+        search=${html`
+          <${SearchField}
+            route=${route}
+            machine=${activeFolderMachine}
+            path=${resolvedFolderPath}
+            name=${name}
+            label="Search"
+            onNavigate=${navigateHref}
+          />
+        `}
         onNavigate=${navigateFolder}
-        onSearch=${(q, machine, path) =>
-          navigateHref(
-            routeHref({ section: 'files', view: 'search', machine, path, query: { q, kinds: [], size: '', changed: '' } }),
-          )}
         onMode=${filesActions.setViewModeOverride}
         onMore=${() => filesActions.openSheet({ kind: 'more', machine: activeFolderMachine, path: resolvedFolderPath })}
       />
@@ -5765,26 +5688,7 @@ export function FilesView({
   }
 
   function renderWideSplit() {
-    const leftTools = html`
-      <input
-        class="input plain"
-        type="search"
-        placeholder="Search all machines"
-        aria-label="Search all machines"
-        onKeyDown=${(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            navigateHref(
-              routeHref({
-                section: 'files',
-                view: 'search',
-                query: { q: e.target.value, kinds: [], size: '', changed: '' },
-              }),
-            );
-          }
-        }}
-      />
-    `;
+    const leftTools = html`<${SearchField} route=${route} onNavigate=${navigateHref} />`;
 
     const leftBody = html`
       <${FilesHome}
@@ -5796,6 +5700,7 @@ export function FilesView({
         capsStore=${capsStore}
         link=${link}
         thumbCache=${thumbCache}
+        wakePendingSet=${wakePendingSet}
         wide=${true}
         activeView=${route.view}
         activeMachine=${activeFolderMachine}
@@ -5827,27 +5732,21 @@ export function FilesView({
       rightLabel = bar.heads;
       rightBody = folderViewEl;
     } else if (route.view === 'search') {
-      const placeholder = route.machine
-        ? `Search in ${folderDisplayName(route.path, { technical })}`
-        : 'Search all machines';
       rightTitle = 'Search';
       rightFact = wideSearchSummary.count > 0 ? `${wideSearchSummary.count}${wideSearchSummary.more ? '+' : ''} found` : null;
-      rightTools = html`
-        <div class="files-wide-tools">
-          <input
-            class="input plain"
-            type="search"
-            value=${wideSearchText}
-            placeholder=${placeholder}
-            aria-label=${placeholder}
-            onInput=${(e) => {
-              const val = e.target.value;
-              setWideSearchText(val);
-              updateWideSearchRoute({ q: val });
-            }}
-          />
-        </div>
-      `;
+      // A search of every machine is typed on the left, where it began.
+      rightTools = route.machine
+        ? html`
+            <div class="files-wide-tools">
+              <${SearchField}
+                route=${route}
+                machine=${route.machine}
+                name=${folderDisplayName(route.path, { technical })}
+                onNavigate=${navigateHref}
+              />
+            </div>
+          `
+        : null;
       rightLabel = route.machine
         ? html`
             <nav class="where" aria-label="Search location">
@@ -5865,7 +5764,10 @@ export function FilesView({
             </nav>
           `
         : null;
-      rightBody = renderMainContent();
+      rightBody = html`
+        <${SearchChips} route=${route} caps=${activeSearchCaps} onMore=${() => filesActions.openSheet({ kind: 'filters' })} />
+        ${renderMainContent()}
+      `;
     } else if (route.view === 'favourites') {
       rightTitle = 'Favourites';
       rightFact =
@@ -6155,14 +6057,7 @@ export function FilesView({
             <${SearchFiltersSheet}
               size=${route.query?.size || ''}
               changed=${route.query?.changed || ''}
-              onApply=${({ size, changed }) => {
-                const href = routeHref({
-                  ...route,
-                  query: { ...(route.query || {}), size, changed },
-                });
-                window.history.replaceState(window.history.state, '', href);
-                window.dispatchEvent(new HashChangeEvent('hashchange'));
-              }}
+              onApply=${(picked) => changeSearch(route, picked)}
               onClose=${filesActions.closeSheet}
             />
           `
@@ -6226,14 +6121,6 @@ export function FilesView({
 
 // ── Files Dock (bottom thumb-reach search, folder tools, selection bar, search chips) ────────
 
-const SEARCH_KIND_CHIPS = [
-  { id: 'image', label: 'Pictures' },
-  { id: 'video', label: 'Videos' },
-  { id: 'audio', label: 'Music' },
-  { id: 'document', label: 'Documents' },
-  { id: 'folder', label: 'Folders' },
-];
-
 function SelectionActions({ machine, caps, sum, filesActions }) {
   const disabled = sum.count === 0 || !machine;
   return html`
@@ -6289,12 +6176,6 @@ function SelectionActions({ machine, caps, sum, filesActions }) {
 
 export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
   const { caps, selecting, selectedPaths, entries, resolvedPath, resolvedViewMode } = filesState;
-  const [searchInput, setSearchInput] = useState(route.query?.q || '');
-
-  useEffect(() => {
-    setSearchInput(route.query?.q || '');
-  }, [route.query?.q, route.view]);
-
   if (selecting) {
     const sum = selectionSummary(entries, selectedPaths);
     const machine = route.machine || filesState.machine;
@@ -6306,77 +6187,20 @@ export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
   }
 
   if (route.view === 'home') {
-    return html`
-      <div class="dock">
-        <input
-          class="input plain"
-          type="search"
-          placeholder="Search all machines"
-          aria-label="Search all machines"
-          onKeyDown=${(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              onNavigateHref(
-                routeHref({
-                  section: 'files',
-                  view: 'search',
-                  query: { q: e.target.value, kinds: [], size: '', changed: '' },
-                }),
-              );
-            }
-          }}
-          onInput=${(e) => {
-            if (e.target.value.trim()) {
-              onNavigateHref(
-                routeHref({
-                  section: 'files',
-                  view: 'search',
-                  query: { q: e.target.value, kinds: [], size: '', changed: '' },
-                }),
-              );
-            }
-          }}
-        />
-      </div>
-    `;
+    return html`<div class="dock"><${SearchField} route=${route} onNavigate=${onNavigateHref} /></div>`;
   }
 
   if (route.view === 'folder') {
-    const label = folderDisplayName(resolvedPath || route.path);
+    const path = resolvedPath || route.path;
     return html`
       <div class="dock tools">
-        <input
-          class="input plain"
-          type="search"
-          placeholder="Search"
-          aria-label=${`Search in ${label}`}
-          onKeyDown=${(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              onNavigateHref(
-                routeHref({
-                  section: 'files',
-                  view: 'search',
-                  machine: route.machine,
-                  path: resolvedPath || route.path,
-                  query: { q: e.target.value, kinds: [], size: '', changed: '' },
-                }),
-              );
-            }
-          }}
-          onInput=${(e) => {
-            if (e.target.value.trim()) {
-              onNavigateHref(
-                routeHref({
-                  section: 'files',
-                  view: 'search',
-                  machine: route.machine,
-                  path: resolvedPath || route.path,
-                  query: { q: e.target.value, kinds: [], size: '', changed: '' },
-                }),
-              );
-            }
-          }}
+        <${SearchField}
+          route=${route}
+          machine=${route.machine}
+          path=${path}
+          name=${folderDisplayName(path)}
+          label="Search"
+          onNavigate=${onNavigateHref}
         />
         <button
           type="button"
@@ -6384,7 +6208,7 @@ export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
           aria-label=${resolvedViewMode === 'grid' ? 'Show as list' : 'Show as grid'}
           onClick=${() => {
             const next = resolvedViewMode === 'grid' ? 'list' : 'grid';
-            writeFolderViewMode(safeStorage(), route.machine, resolvedPath || route.path, next);
+            writeFolderViewMode(safeStorage(), route.machine, path, next);
             filesActions.setViewModeOverride(next);
           }}
         >
@@ -6395,7 +6219,7 @@ export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
           class="btn icon"
           aria-label="More"
           onClick=${() =>
-            filesActions.openSheet({ kind: 'more', machine: route.machine, path: resolvedPath || route.path })}
+            filesActions.openSheet({ kind: 'more', machine: route.machine, path })}
         >
           <${Icon} name="more" />
         </button>
@@ -6404,72 +6228,14 @@ export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
   }
 
   if (route.view === 'search') {
-    const activeKinds = new Set(route.query?.kinds || []);
-    const hasMoreFilters = Boolean(route.query?.size || route.query?.changed);
-    const showMoreFilters = caps ? Boolean(caps.known && caps.hasFindFilters) : true;
-
-    const updateSearchRoute = (patch) => {
-      const nextQuery = {
-        q: route.query?.q || '',
-        kinds: route.query?.kinds || [],
-        size: route.query?.size || '',
-        changed: route.query?.changed || '',
-        ...patch,
-      };
-      const href = routeHref({ ...route, query: nextQuery });
-      window.history.replaceState(window.history.state, '', href);
-      window.dispatchEvent(new HashChangeEvent('hashchange'));
-    };
-
-    const toggleKind = (id) => {
-      const next = new Set(activeKinds);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      updateSearchRoute({ kinds: Array.from(next) });
-    };
-
-    const placeholder = route.machine
-      ? `Search in ${folderDisplayName(route.path)}`
-      : 'Search all machines';
-
     return html`
       <div class="dock">
-        <div class="filters" role="group" aria-label="Kind" data-no-swipe="true">
-          ${SEARCH_KIND_CHIPS.map(
-            (chip) => html`
-              <button
-                key=${chip.id}
-                type="button"
-                aria-pressed=${activeKinds.has(chip.id) ? 'true' : 'false'}
-                onClick=${() => toggleKind(chip.id)}
-              >
-                ${chip.label}
-              </button>
-            `,
-          )}
-          ${showMoreFilters
-            ? html`
-                <button
-                  type="button"
-                  aria-pressed=${hasMoreFilters ? 'true' : 'false'}
-                  onClick=${() => filesActions.openSheet({ kind: 'filters' })}
-                >
-                  More filters
-                </button>
-              `
-            : null}
-        </div>
-        <input
-          class="input plain"
-          type="search"
-          value=${searchInput}
-          placeholder=${placeholder}
-          aria-label=${placeholder}
-          onInput=${(e) => {
-            const val = e.target.value;
-            setSearchInput(val);
-            updateSearchRoute({ q: val });
-          }}
+        <${SearchChips} route=${route} caps=${caps} onMore=${() => filesActions.openSheet({ kind: 'filters' })} />
+        <${SearchField}
+          route=${route}
+          machine=${route.machine || null}
+          name=${folderDisplayName(route.path)}
+          onNavigate=${onNavigateHref}
         />
       </div>
     `;

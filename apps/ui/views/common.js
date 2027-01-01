@@ -3,6 +3,7 @@
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
+import { machineRefused } from '../lib/activity.js';
 import { formatErrorForDisplay } from '../lib/errors.js';
 import { openDialog } from '../lib/history.js';
 import { clampPct, cleanOutput, formatElapsed, meterLevel, tokenizeCode } from '../lib/format.js';
@@ -10,6 +11,7 @@ import { classifyRowSwipe } from '../lib/gestures.js';
 import { qrSvgData } from '../lib/qr.js';
 import { buildTraceGeometry, TRACE_WINDOW_MS } from '../lib/machine-monitor.js';
 import { classifyResult, fanOutEntries, isFanOut } from '../lib/result.js';
+import { routeHref } from '../lib/route.js';
 
 // Renders text with single-backtick spans turned into inline <code> elements (text nodes only).
 export function CodeText({ text }) {
@@ -116,23 +118,86 @@ export function Loading({ label = 'Loading', rows = 4 }) {
   `;
 }
 
-/** An empty screen or list: what belongs here, and the one action that fills it. */
-export function Empty({ title, children = null, action = null }) {
+/** Asking again brings the same answer. */
+const FINAL = ['denied', 'not_found'];
+
+/**
+ * While something could not be read, asks for it again, less and less often, so what was said about
+ * it goes with its cause.
+ */
+export function useAskAgain(error, ask) {
+  const asking = Boolean(error) && !FINAL.includes(error.code);
+  const askRef = useRef(ask);
+  askRef.current = ask;
+  useEffect(() => {
+    if (!asking) return undefined;
+    let wait = 5000;
+    let timer = null;
+    const later = () => {
+      timer = window.setTimeout(() => {
+        if (!document.hidden) askRef.current();
+        wait = Math.min(wait * 2, 60_000);
+        later();
+      }, wait);
+    };
+    later();
+    return () => window.clearTimeout(timer);
+  }, [asking]);
+}
+
+/** Stands for what could not be read. `onAsk` asks without a sign of it, where that differs. */
+export function UnreadNotice({ error, onRetry, onAsk = onRetry, ...rest }) {
+  useAskAgain(error, onAsk);
+  return html`<${Notice} ...${rest} error=${error} onRetry=${FINAL.includes(error.code) ? null : onRetry} />`;
+}
+
+/** An empty screen or list: what belongs here, and what can be done about it, as `{ label, href | onClick, primary }`. */
+export function Empty({ title = null, icon = null, children = null, action = null }) {
+  const actions = [action].flat().filter(Boolean);
   return html`
-    <div class="empty">
-      <strong>${title}</strong>
+    <div class="empty" role="status">
+      ${icon ? html`<span class="empty-icon" aria-hidden="true"><${Icon} name=${icon} /></span>` : null}
+      ${title ? html`<strong>${title}</strong>` : null}
       ${children ? html`<p>${children}</p>` : null}
-      ${action
+      ${actions.length > 0
         ? html`
             <div class="empty-actions">
-              ${action.href
-                ? html`<a class="btn" href=${action.href}>${action.label}</a>`
-                : html`<button type="button" class="btn" onClick=${action.onClick}>${action.label}</button>`}
+              ${actions.map(({ label, href, onClick, primary }) => {
+                const look = primary ? 'btn primary' : 'btn';
+                return href
+                  ? html`<a key=${label} class=${look} href=${href} onClick=${onClick}>${label}</a>`
+                  : html`<button key=${label} type="button" class=${look} onClick=${onClick}>${label}</button>`;
+              })}
             </div>
           `
         : null}
     </div>
   `;
+}
+
+/** What stands in for anything of a machine that does not answer: why, and how to change that. */
+export function MachineAway({ machine, allowedSet, wakePending, technical = false, onEnsureAwake }) {
+  const { name, canWake } = machine;
+  if (machine.status === 'asking' || machine.asking) {
+    return html`<div class="empty late" role="status">Checking ${name}…</div>`;
+  }
+  if (wakePending) return html`<${Empty} title=${`${name} is waking up.`}>This can take a few minutes.<//>`;
+  if (machineRefused(machine)) {
+    return html`
+      <${Empty} title=${`${name} refused this device.`} />
+      ${technical ? html`<${Notice} error=${machine.error} technical=${true} />` : null}
+    `;
+  }
+  const title = `${name} is off.`;
+  if (!canWake) {
+    const setUp = { label: 'Set up waking', href: routeHref({ section: 'actions', action: 'add-machine', item: name }) };
+    return html`<${Empty} title=${title} action=${allowedSet?.has('fleet.add') && setUp}>Waking it from here is not set up.<//>`;
+  }
+  if (!allowedSet?.has('power.wake')) {
+    return html`<${Empty} title=${title}>This device is not allowed to wake machines.<//>`;
+  }
+  const wake = () => onEnsureAwake?.(machine, { kind: 'wake', immediate: true, forgettable: true });
+  return html`<${Empty} title=${title} action=${{ label: `Wake ${name}`, primary: true, onClick: wake }} />`;
 }
 
 /**

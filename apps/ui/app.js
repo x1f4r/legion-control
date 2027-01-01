@@ -2468,9 +2468,7 @@ function App() {
   const folderMachine = isFilesFolder ? machines.find((m) => m.name === route.machine) : null;
   const folderAway =
     isFilesFolder &&
-    (folderMachine
-      ? !folderMachine.reachable && !folderMachine.asking && folderMachine.status !== 'asking'
-      : machines.length > 0 && route.machine !== PENDING_LOCAL_MACHINE_NAME);
+    (folderMachine ? !folderMachine.reachable : machines.length > 0 && route.machine !== PENDING_LOCAL_MACHINE_NAME);
   const hasFilesDock =
     (route.section === 'files' && !folderAway &&
       !wide && (filesSelecting || isFilesRoot || isFilesFolder || isFilesSearch)) ||
@@ -2871,7 +2869,7 @@ function App() {
       });
     }
     if (route.view === 'favourites') return subHeader('Favourites');
-    if (route.view === 'recent') return subHeader('Recent', { fact: `Opened on this ${deviceNoun}` });
+    if (route.view === 'recent') return subHeader('Recent');
     return rootHeader('Files');
   }
 

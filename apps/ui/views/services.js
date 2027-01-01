@@ -1,7 +1,7 @@
 // The Services section: what runs in the background on a machine, and its log.
 
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { Notice } from './common.js';
+import { Loading, Notice, UnreadNotice } from './common.js';
 import { sayLate } from './kept.js';
 import { Menu, MoreButton } from './menu.js';
 
@@ -26,6 +26,8 @@ const FOR_OTHER = ['svc.restart', 'svc.start', 'svc.stop'];
 
 /** The last list of each machine, so coming back to it shows something at once. */
 const seen = new Map();
+/** The log open on each machine: a phone that is turned builds this screen anew. */
+const openLogs = new Map();
 
 const keyOf = (svc) => `${svc.scope}:${svc.name}`;
 
@@ -80,7 +82,11 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
   const [list, setList] = useState(() => seen.get(machine.name) || null);
   const [answer, setAnswer] = useState(null); // what a search brought: { needle, services } or { needle, error }
   const [filter, setFilter] = useState('');
-  const [openKey, setOpenKey] = useState(null);
+  const [openKey, showLog] = useState(openLogs.get(machine.name) || null);
+  const setOpenKey = (key) => {
+    openLogs.set(machine.name, key);
+    showLog(key);
+  };
   const [busy, setBusy] = useState(null);
   // Apart from each other: a list that loaded says nothing about the action that failed on a row.
   const [failure, setFailure] = useState(null);
@@ -191,19 +197,19 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
             />
           `
         : null}
-      ${loadError ? html`<${Notice} error=${loadError} onRetry=${load} />` : null}
+      ${loadError ? html`<${UnreadNotice} error=${loadError} onRetry=${load} />` : null}
       ${list === null
         ? loadError
           ? null
-          : html`<div class="empty late" role="status">Loading services</div>`
+          : html`<${Loading} label="Loading services" />`
         : shown.length === 0
           ? asked && !hits?.services
             ? loadError
               ? null
-              : html`<div class="empty late" role="status">Searching ${machine.name}</div>`
+              : html`<${Loading} label=${`Searching ${machine.name}`} />`
             : html`
               <div class="empty" role="status">
-                ${needle ? 'No service has that name.' : `${machine.name} has no services to show.`}
+                ${needle ? 'Nothing found.' : `${machine.name} has no services to show.`}
               </div>
             `
           : html`
