@@ -461,6 +461,260 @@ fn put_says_where_to_start_verifies_and_renames() {
     ran.refused(ErrorCode::Conflict);
 }
 
+const BLOCK: usize = 64 * 1024;
+
+/// Three blocks and a bit, no two alike.
+fn blocky() -> Vec<u8> {
+    (0..(3 * BLOCK + 100) as u32)
+        .flat_map(|at| (at / 4).to_le_bytes().into_iter().nth(at as usize % 4))
+        .collect()
+}
+
+/// A `put` of `new` over `~/projects/f.bin` that sends just `ranges`.
+fn put_ranges(new: &[u8], ranges: &Value) -> Value {
+    json!({"op": "put", "path": "~/projects/f.bin", "size": new.len(), "hash": hash(new), "ranges": ranges})
+}
+
+#[test]
+fn blocks_hashes_each_block_for_whoever_may_read_the_file() {
+    let node = Node::new();
+    node.policy(CONFINED);
+    let data = blocky();
+    fs::write(node.home().join("projects/f.bin"), &data).unwrap();
+    fs::write(node.home().join("other/f.bin"), &data).unwrap();
+    let ask = |path: &str, block: usize| json!({"op": "blocks", "path": path, "block": block});
+
+    let ran = node.run(Some("agent:x"), &ask("~/projects/f.bin", BLOCK), b"");
+    let (line, rest) = ran.ok().first();
+    assert!(rest.is_empty());
+    let expected: String = data
+        .chunks(BLOCK)
+        .map(|block| hash(block).replace("blake3:", ""))
+        .collect();
+    assert_eq!(line["hashes"], json!(expected));
+    assert_eq!(line["size"], json!(data.len()));
+    assert_eq!(line["block"], json!(BLOCK));
+    assert!(line["mtime"]["secs"].is_i64(), "{line}");
+    let audit = node.last_audit();
+    assert_eq!(audit["tool"], "stream.blocks");
+    assert_eq!(audit["args"]["path"], "~/projects/f.bin");
+
+    // The same walls as for a `get`: the role's paths, Legion's own files, secrets, the role.
+    node.run(Some("agent:x"), &ask("~/other/f.bin", BLOCK), b"")
+        .refused(ErrorCode::Denied);
+    assert_eq!(node.last_audit()["outcome"], "denied");
+    let own = node.config().join("policy.toml");
+    node.run(Some("reader"), &ask(&own.to_string_lossy(), BLOCK), b"")
+        .refused(ErrorCode::Denied);
+    fs::create_dir(node.home().join(".ssh")).unwrap();
+    fs::write(node.home().join(".ssh/id_test"), b"key").unwrap();
+    node.run(Some("reader"), &ask("~/.ssh/id_test", BLOCK), b"")
+        .refused(ErrorCode::Denied);
+    node.policy(WRITE_ONLY);
+    node.run(Some("dropper"), &ask("~/projects/f.bin", BLOCK), b"")
+        .refused(ErrorCode::Denied);
+
+    for block in [0, 1, BLOCK - 1, BLOCK + 1] {
+        node.run(None, &ask("~/projects/f.bin", block), b"")
+            .refused(ErrorCode::InvalidArgs);
+    }
+    node.run(None, &ask("~/projects", BLOCK), b"")
+        .refused(ErrorCode::Conflict);
+    node.run(None, &ask("~/projects/none", BLOCK), b"")
+        .refused(ErrorCode::NotFound);
+}
+
+const WRITE_ONLY: &str = r#"
+[principals.dropper]
+role = "drop"
+
+[roles.drop]
+allow = ["effect:write"]
+"#;
+
+#[test]
+fn get_sends_just_the_ranges_asked_for() {
+    let node = Node::new();
+    let data = blocky();
+    fs::write(node.home().join("projects/f.bin"), &data).unwrap();
+    let get = |ranges: Value| json!({"op": "get", "path": "~/projects/f.bin", "ranges": ranges});
+
+    let ran = node.run(None, &get(json!([[10, 5], [100_000, 70_000]])), b"");
+    let (line, rest) = ran.ok().first();
+    assert_eq!(line["size"], json!(data.len()));
+    assert_eq!(line["length"], json!(70_005));
+    assert_eq!(rest, [&data[10..15], &data[100_000..170_000]].concat());
+    assert_eq!(node.last_audit()["args"]["ranges"], json!(2));
+
+    let ran = node.run(None, &get(json!([])), b"");
+    assert_eq!(ran.ok().first().0["length"], json!(0));
+    assert!(ran.first().1.is_empty());
+
+    for wrong in [
+        json!([[10, 5], [12, 5]]),
+        json!([[0, 0]]),
+        json!([[0, data.len() + 1]]),
+        json!([[u64::MAX, 2]]),
+    ] {
+        node.run(None, &get(wrong), b"")
+            .refused(ErrorCode::Conflict);
+    }
+    let mut kept_open = get(json!([[0, 1]]));
+    kept_open["keep_open"] = json!(true);
+    let ran = node.run(None, &kept_open, b"");
+    assert_eq!(ran.first().0["error"]["code"], "invalid_args");
+}
+
+#[test]
+fn put_with_ranges_keeps_the_rest_of_the_file_it_replaces() {
+    let node = Node::new();
+    let old = blocky();
+    let target = node.home().join("projects/f.bin");
+    let partial = node.home().join("projects/f.bin.legion-part");
+    fs::write(&target, &old).unwrap();
+    let mut new = old.clone();
+    new[BLOCK..BLOCK + 50].fill(7);
+    new.extend_from_slice(b"and more");
+    let end = old.len();
+    let ranges = json!([[BLOCK, 50], [end, 8]]);
+    let body = [&new[BLOCK..BLOCK + 50], &new[end..]].concat();
+
+    // Cut short, it leaves what any other put would: the start of the new file, to continue from.
+    let ran = node.run(None, &put_ranges(&new, &ranges), &body[..20]);
+    assert!(ran.result.is_err());
+    assert_eq!(fs::read(&target).unwrap(), old);
+    assert_eq!(fs::read(&partial).unwrap(), &new[..BLOCK + 20]);
+
+    let ran = node.run(None, &put_ranges(&new, &ranges), &body[20..]);
+    let lines = ran.ok().lines();
+    assert_eq!(lines[0], json!({"offset": BLOCK + 20}));
+    assert_eq!(lines[1]["hash"], json!(hash(&new)), "{}", lines[1]);
+    assert_eq!(fs::read(&target).unwrap(), new);
+    assert!(!partial.exists());
+    let audit = node.last_audit();
+    assert_eq!(audit["args"]["ranges"], json!(2), "{audit}");
+    assert_eq!(audit["args"]["path"], "~/projects/f.bin");
+
+    // What does not add up to the hash is dropped, and the file stays.
+    let ran = node.run(None, &put_ranges(&old, &json!([])), b"");
+    assert_eq!(ran.lines()[1]["error"]["code"], "conflict");
+    assert_eq!(fs::read(&target).unwrap(), new);
+    assert!(!partial.exists());
+}
+
+#[test]
+fn put_with_ranges_is_refused_before_it_writes_anything() {
+    let node = Node::new();
+    let old = blocky();
+    let target = node.home().join("projects/f.bin");
+    fs::write(&target, &old).unwrap();
+    let listing = || fs::read_dir(node.home().join("projects")).unwrap().count();
+    let all = json!([[0, old.len()]]);
+
+    // The hash of the result tells its sender what was in the old file, so writing is not enough.
+    node.policy(WRITE_ONLY);
+    node.run(Some("dropper"), &put_ranges(&old, &json!([])), b"")
+        .refused(ErrorCode::Denied);
+    let mut plain = put_ranges(&old, &all);
+    plain.as_object_mut().unwrap().remove("ranges");
+    node.run(Some("dropper"), &plain, &old).ok();
+
+    for wrong in [json!([[5, 5], [0, 5]]), json!([[0, old.len() + 1]])] {
+        node.run(None, &put_ranges(&old, &wrong), b"")
+            .refused(ErrorCode::InvalidArgs);
+    }
+    for mode in ["fail", "skip", "rename"] {
+        let mut header = put_ranges(&old, &json!([]));
+        header["if_exists"] = json!(mode);
+        let ran = node.run(None, &header, b"");
+        match mode {
+            "fail" => drop(ran.refused(ErrorCode::Exists)),
+            "skip" => assert_eq!(ran.ok().lines()[1]["skipped"], json!(true)),
+            _ => drop(ran.refused(ErrorCode::InvalidArgs)),
+        }
+    }
+    // The old file is too short for what is to be kept of it, a link, or not there.
+    let longer = [old.clone(), old.clone()].concat();
+    node.run(None, &put_ranges(&longer, &all), b"")
+        .refused(ErrorCode::Conflict);
+    assert_eq!(fs::read(&target).unwrap(), old);
+    assert_eq!(listing(), 1);
+    #[cfg(unix)]
+    {
+        let real = node.home().join("other/f.bin");
+        fs::rename(&target, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &target).unwrap();
+        node.run(None, &put_ranges(&old, &json!([])), b"")
+            .refused(ErrorCode::Conflict);
+    }
+    fs::remove_file(&target).unwrap();
+    node.run(None, &put_ranges(&old, &json!([])), b"")
+        .refused(ErrorCode::NotFound);
+    assert_eq!(listing(), 0);
+}
+
+/// Gives `first`, then runs `then`, then gives `rest`.
+struct Interrupted<F> {
+    first: Cursor<Vec<u8>>,
+    then: Option<F>,
+    rest: Cursor<Vec<u8>>,
+}
+
+impl<F: FnOnce()> Read for Interrupted<F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.first.read(buf)?;
+        if read > 0 {
+            return Ok(read);
+        }
+        if let Some(then) = self.then.take() {
+            then();
+        }
+        self.rest.read(buf)
+    }
+}
+
+#[test]
+fn an_old_file_that_changes_during_a_put_with_ranges_fails_its_hash() {
+    for shrinks in [false, true] {
+        let node = Node::new();
+        let old = blocky();
+        let target = node.home().join("projects/f.bin");
+        fs::write(&target, &old).unwrap();
+        let mut new = old.clone();
+        new[0] ^= 1;
+        let mut header = put_ranges(&new, &json!([[0, 10]]));
+        header["protocol"] = json!(STREAM_PROTOCOL);
+        let edited = target.clone();
+        let input = Interrupted {
+            first: Cursor::new(format!("{header}\n").into_bytes()),
+            then: Some(move || {
+                // In place, as a database would: the same file, which is already open.
+                let file = fs::File::options().write(true).open(&edited).unwrap();
+                if shrinks {
+                    file.set_len(BLOCK as u64).unwrap();
+                } else {
+                    let mut file = file;
+                    io::Seek::seek(&mut file, io::SeekFrom::Start(2 * BLOCK as u64)).unwrap();
+                    io::Write::write_all(&mut file, b"somebody else's").unwrap();
+                }
+            }),
+            rest: Cursor::new(new[..10].to_vec()),
+        };
+        let mut output = Vec::new();
+        let error = serve(&node.host, None, input, &mut output).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict, "{error:?}");
+        let kept = fs::read(&target).unwrap();
+        assert!(
+            kept[..BLOCK] == old[..BLOCK],
+            "the old file is left as it is"
+        );
+        assert_eq!(
+            fs::read_dir(node.home().join("projects")).unwrap().count(),
+            1
+        );
+    }
+}
+
 #[test]
 fn manifest_streams_one_line_per_entry_and_ends_with_a_count() {
     let node = Node::new();

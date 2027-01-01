@@ -1128,6 +1128,7 @@ dependencies = [
  "legion-os",
  "legion-testkit",
  "legion-tools",
+ "legion-xfer",
  "qrcode",
  "serde",
  "serde_json",

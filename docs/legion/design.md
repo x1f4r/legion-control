@@ -113,7 +113,7 @@ JSON carries control, never bulk bytes. File content beyond what `fs.read` allow
 (1 MiB) moves over a second pipe, `legion stream`. Its first line on stdin is one JSON object
 carrying `protocol` (starting at 1), `op`, optional `as`, and the operation's fields; raw bytes
 follow in the direction the operation needs. The node's first line on stdout, before any reply or
-refusal, is `{"protocol": 1, "capabilities": ["if_exists", "rename", "stream.relay", "stream.tunnel", "stream.relay.tunnel"]}` (older nodes
+refusal, is `{"protocol": 1, "capabilities": ["blocks", "if_exists", "rename", "stream.relay", "stream.tunnel", "stream.relay.tunnel"]}` (older nodes
 emit `{"protocol": 1}` without `capabilities`) so both ends agree on the protocol version and
 optional stream capabilities before bulk bytes move (waiting up to 60 seconds for the handshake and
 first reply, and 120 seconds between messages or chunks, except active `tunnel` pipes which have no
@@ -124,8 +124,9 @@ it writes `{"busy": true}` every 10 seconds where a reply line is awaited:
 | --- | --- | --- |
 | `manifest` | `{protocol, op, root, checksum?, exclude?}` | one JSON line per entry on stdout, then `{done, entries, skipped}` |
 | `stat` | `{protocol, op, path, checksum?, if_size?}` | one JSON line `{kind, size, mode?, hash?, mtime?, partial?, case_insensitive?}` on stdout |
-| `get` | `{protocol, op, path, offset?, length?, keep_open?}` | one JSON line `{size, offset, length, mtime, keep_open?}` on stdout, then `length` bytes from `offset` (to the end when `length` is absent; followed by `{"done": true}` when `keep_open` is true) |
-| `put` | `{protocol, op, path, size, hash, mode?, mtime?, if_exists?}` | `{offset}` on stdout (what is on disk decides where it starts; `if_exists` accepts `"replace"`, `"fail"`, `"skip"` or `"rename"`, refusing existing files atomically with `exists` under `"fail"`); bytes on stdin; `{ok, size, hash}` when verified and renamed |
+| `blocks` | `{protocol, op, path, block}` | one JSON line `{size, mtime, block, hashes}` on stdout: the BLAKE3 hash of every `block` bytes of a regular file, 64 hex digits each with nothing between them. `block` is a power of two, at least 64 KiB, and large enough that the file has at most 65536 blocks, so the line stays under about 4 MiB (capability `blocks`) |
+| `get` | `{protocol, op, path, offset?, length?, keep_open?, ranges?}` | one JSON line `{size, offset, length, mtime, keep_open?}` on stdout, then `length` bytes from `offset` (to the end when `length` is absent; followed by `{"done": true}` when `keep_open` is true). With `ranges: [[offset, length], …]`, in order and apart from each other, just those bytes, one range after the other (capability `blocks`; not with `keep_open`) |
+| `put` | `{protocol, op, path, size, hash, mode?, mtime?, if_exists?, ranges?}` | `{offset}` on stdout (what is on disk decides where it starts; `if_exists` accepts `"replace"`, `"fail"`, `"skip"` or `"rename"`, refusing existing files atomically with `exists` under `"fail"`); bytes on stdin; `{ok, size, hash}` when verified and renamed. With `ranges`, stdin carries only what they hold from `offset` on, and the rest is read from the file being replaced (capability `blocks`; only when that is a regular file and `if_exists` is `"replace"`) |
 | `pack` | `{protocol, op, root, names: […]}` | `{ready, skipped}` on stdout, then a tar stream of those names |
 | `unpack` | `{protocol, op, root, entries: [{path, kind, size?, hash?, target?}]}` | `{ready}` on stdout; a tar stream on stdin (only the planned `entries` are accepted, verified before replacing the destination); `{ok, files, …}` when done |
 | `delete` | `{protocol, op, root, names: […]}` | `{removed, skipped}` on stdout |
@@ -133,8 +134,10 @@ it writes `{"busy": true}` every 10 seconds where a reply line is awaited:
 | `tunnel` | `{protocol, op, as}` | accepts no destination fields; connects only to this node's own `sshd` (see below), replies `{"tunnel": true}` on stdout, then copies raw bytes bidirectionally with bounded buffers, live revocation checks, and no idle timeout |
 
 The file operations are the same permission-checked operations as the `fs.*` tools (`fs.read` for
-`manifest`, `stat`, `get` and `pack`; `fs.write` for `put` and `unpack`; `fs.remove` for `delete`),
-audited with door `stream`. A `tunnel` grants no access on its own, as everything inside the pipe
+`manifest`, `stat`, `blocks`, `get` and `pack`; `fs.write` for `put` and `unpack`; `fs.remove` for
+`delete`), audited with door `stream`. A `put` with `ranges` needs `fs.read` on its path as well:
+its sender learns whether the old content has the hash they named. The audit log keeps the number of
+ranges, not the list. A `tunnel` grants no access on its own, as everything inside the pipe
 is authenticated by the target's `sshd` against the caller's own key and forced command; the rules
 below decide only who may open one and where it may lead:
 

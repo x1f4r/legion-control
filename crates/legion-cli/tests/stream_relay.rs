@@ -53,6 +53,10 @@ fn main() -> ExitCode {
             relayed_put_cancel_leaves_same_partial_as_direct_and_resumes,
         ),
         (
+            "relayed_blocks_and_ranges_reach_the_target",
+            relayed_blocks_and_ranges_reach_the_target,
+        ),
+        (
             "relayed_stat_manifest_pack_unpack_delete_and_local_self",
             relayed_stat_manifest_pack_unpack_delete_and_local_self,
         ),
@@ -801,6 +805,75 @@ fn relayed_put_cancel_leaves_same_partial_as_direct_and_resumes() {
     }
     assert_eq!(fs::read(&relayed_target).unwrap(), payload);
     assert!(!relayed_part.exists());
+}
+
+fn relayed_blocks_and_ranges_reach_the_target() {
+    const BLOCK: usize = 64 * 1024;
+    let tower = node("tower");
+    let studio = node("studio");
+    tower.write_config("fleet.toml", &fleet_entry_for_node("studio", &studio));
+    for home in [&tower, &studio] {
+        write_device_policy(home, "allow = [\"fs.read\", \"fs.write\"]\n");
+    }
+    // So many blocks that the list of their hashes is longer than any other reply.
+    let big = studio.home().join("big.bin");
+    let size = 20_000 * BLOCK as u64;
+    fs::File::create(&big).unwrap().set_len(size).unwrap();
+    let old = vec![1u8; 3 * BLOCK];
+    write_home_file(&studio, "f.bin", &old);
+
+    let ask = |request: Value, body: &[u8]| -> Vec<u8> {
+        let mut child = spawn_stream(&tower, Some("device"));
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({"protocol": 1, "op": "relay", "on": "studio", "request": request}),
+        );
+        stdin.write_all(body).unwrap();
+        // The input stays open: the relay must know by itself how much of it there is.
+        let mut out = Vec::new();
+        stdout.read_to_end(&mut out).unwrap();
+        assert!(child.wait().unwrap().success());
+        drop(stdin);
+        out
+    };
+    let out = ask(
+        json!({"protocol": 1, "op": "blocks", "path": "~/big.bin", "block": BLOCK}),
+        b"",
+    );
+    let reply: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(reply["size"], size);
+    assert_eq!(reply["hashes"].as_str().unwrap().len(), 20_000 * 64);
+
+    let out = ask(
+        json!({"protocol": 1, "op": "get", "path": "~/f.bin", "ranges": [[0, 3], [BLOCK, 4]]}),
+        b"",
+    );
+    assert!(out.ends_with(&[b'\n', 1, 1, 1, 1, 1, 1, 1]), "{out:?}");
+
+    let mut new = old.clone();
+    new[BLOCK..BLOCK + 4].copy_from_slice(b"four");
+    let out = ask(
+        json!({
+            "protocol": 1, "op": "put", "path": "~/f.bin", "size": new.len(),
+            "hash": legion_xfer::hash::hash_bytes(&new), "ranges": [[BLOCK, 4]],
+        }),
+        b"four",
+    );
+    assert!(
+        String::from_utf8_lossy(&out).contains("\"ok\":true"),
+        "{out:?}"
+    );
+    assert!(fs::read(studio.home().join("f.bin")).unwrap() == new);
+    let audit = audit_entries(&tower);
+    assert!(
+        audit
+            .iter()
+            .any(|line| line["args"]["request"]["ranges"] == json!(1)),
+        "{audit:?}"
+    );
 }
 
 fn relayed_stat_manifest_pack_unpack_delete_and_local_self() {

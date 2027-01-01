@@ -17,6 +17,7 @@ use legion_core::config::ConfigStore;
 use legion_core::policy::{NOBODY, Policy};
 use legion_core::{CancellationToken, Door, Paths};
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
+use legion_xfer::blocks::{ByteRange, MAX_BLOCKS, check_ranges, ranges_from, ranges_len};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 use tokio::process::{ChildStdin, ChildStdout};
@@ -42,6 +43,8 @@ const MAX_NOISE_LINES: usize = 64;
 const MAX_NOISE_BYTES: usize = 64 * 1024;
 /// Maximum reply line length forwarded from downstream (e.g. `manifest` lines, `GetReady`, errors).
 const MAX_REPLY_LINE: usize = 1024 * 1024;
+/// Maximum length of the reply to `blocks`: a hash of 64 digits for each block, and what is around.
+const MAX_BLOCKS_LINE: usize = (MAX_BLOCKS as usize) * 64 + 1024;
 /// Maximum `{"done": true}` trailer line length on a `keep_open` `get`.
 const MAX_DONE_LINE: usize = 1024;
 /// Bounded grace period when tearing down a downstream stream process after normal completion or
@@ -968,8 +971,7 @@ pub(crate) fn serve_relay_remote_spawned<R: Read + Send + 'static, W: Write>(
 
     handle.block_on(async move {
         let res = match &inner_op {
-            Op::Put { size, .. } => {
-                let size = *size;
+            Op::Put { size, ranges, .. } => {
                 relay_write_spawned(
                     host,
                     &config,
@@ -981,7 +983,7 @@ pub(crate) fn serve_relay_remote_spawned<R: Read + Send + 'static, W: Write>(
                     &on,
                     principal,
                     &audit_tool,
-                    Some(size),
+                    Some((*size, ranges.as_deref())),
                     inner_map,
                     next_hops,
                     recorded,
@@ -1307,6 +1309,7 @@ async fn read_downstream_reply_forwarding_busy<W: Write>(
     host: &Host,
     target: &str,
     options: &StreamServeOptions,
+    longest: usize,
     auth_check: &RelayAuthCheck,
     progress: Option<&Notify>,
     external_timeout: Option<&CancellationToken>,
@@ -1316,7 +1319,7 @@ async fn read_downstream_reply_forwarding_busy<W: Write>(
     loop {
         buf.clear();
         let read_res = match wait_downstream(
-            read_bounded_async_line(stdout, &mut buf, MAX_REPLY_LINE),
+            read_bounded_async_line(stdout, &mut buf, longest),
             options.downstream_read_timeout,
             options.shutdown.as_ref(),
             options.client_gone.as_ref(),
@@ -1525,11 +1528,16 @@ async fn relay_read_or_control<W: Write>(
         return Err(error);
     }
 
+    let longest_reply = match inner_op {
+        Op::Blocks { .. } => MAX_BLOCKS_LINE,
+        _ => MAX_REPLY_LINE,
+    };
     let first_reply = read_downstream_reply_forwarding_busy(
         &mut stdout,
         host,
         target,
         options,
+        longest_reply,
         auth_check,
         None,
         None,
@@ -1622,6 +1630,7 @@ async fn relay_read_or_control<W: Write>(
 
     let outcome: Result<(), ErrorBody> = match inner_op {
         Op::Stat { .. }
+        | Op::Blocks { .. }
         | Op::Delete { .. }
         | Op::Rename { .. }
         | Op::ProbeRead { .. }
@@ -2284,6 +2293,7 @@ async fn relay_keep_open_gets<W: Write>(
             host,
             target,
             options,
+            MAX_REPLY_LINE,
             auth_check,
             None,
             None,
@@ -2560,6 +2570,8 @@ async fn relay_keep_open_gets<W: Write>(
 /// Relays a `put` or `unpack` when `input: Read + Send + 'static`: reads client bytes on a
 /// dedicated OS thread into a bounded channel so target death or relay-side revocation mid-upload
 /// closes both sides immediately without blocking on stdin.
+///
+/// `declared` is a `put`'s size and the ranges of it that are sent, when not all of it is.
 #[allow(clippy::too_many_arguments)]
 async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
     host: &Host,
@@ -2572,7 +2584,7 @@ async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
     target: &str,
     principal: String,
     audit_tool: &str,
-    declared_size: Option<u64>,
+    declared: Option<(u64, Option<&[ByteRange]>)>,
     inner_map: Map<String, Value>,
     next_hops: u32,
     recorded: Value,
@@ -2675,6 +2687,7 @@ async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
         host,
         target,
         options,
+        MAX_REPLY_LINE,
         auth_check,
         None,
         None,
@@ -2767,10 +2780,15 @@ async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
         }
     };
 
-    let body_limit = match declared_size {
-        Some(size) => {
+    let body_limit = match declared {
+        Some((size, ranges)) => {
             let ready = match serde_json::from_value::<PutReady>(Value::Object(ready_fields)) {
-                Ok(ready) if ready.offset <= size => ready,
+                Ok(ready)
+                    if ready.offset <= size
+                        && ranges.is_none_or(|ranges| check_ranges(ranges, size).is_ok()) =>
+                {
+                    ready
+                }
                 _ => {
                     drop(stdin);
                     drop(stdout);
@@ -2795,7 +2813,10 @@ async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
                     return Err(error);
                 }
             };
-            Some(size - ready.offset)
+            Some(match ranges {
+                Some(ranges) => ranges_len(&ranges_from(ranges, ready.offset)),
+                None => size - ready.offset,
+            })
         }
         None => None,
     };
@@ -2946,6 +2967,7 @@ async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
         host,
         target,
         options,
+        MAX_REPLY_LINE,
         auth_check,
         Some(write_progress.as_ref()),
         Some(&write_timed_out),
@@ -3180,6 +3202,7 @@ async fn relay_tunnel_spawned<R: Read + Send + 'static, W: Write>(
         host,
         target,
         setup,
+        MAX_REPLY_LINE,
         auth_check,
         None,
         None,

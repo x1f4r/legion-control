@@ -23,14 +23,16 @@
 //! | --- | --- | --- |
 //! | `manifest` | `{root, checksum?, exclude?}` | one line per entry, then `{done, entries, skipped}` |
 //! | `stat` | `{path, checksum?, if_size?}` | `{kind, size, mode?, hash?, mtime?, partial?, …}` |
-//! | `get` | `{path, offset?, length?}` | `{size, offset, length, mtime}`, then `length` bytes starting at `offset` |
-//! | `put` | `{path, size, hash, offset?, mode?, mtime?}` | `{offset}`; reads the rest; `{ok, size, hash}` |
+//! | `blocks` | `{path, block}` | `{size, mtime, block, hashes}`: the hash of every `block` bytes of a file |
+//! | `get` | `{path, offset?, length?, ranges?}` | `{size, offset, length, mtime}`, then `length` bytes starting at `offset`, or just `ranges` |
+//! | `put` | `{path, size, hash, offset?, mode?, mtime?, ranges?}` | `{offset}`; reads the rest, or what `ranges` hold of it; `{ok, size, hash}` |
 //! | `pack` | `{root, names}` | `{ready, skipped}`, then a tar stream of those names |
 //! | `unpack` | `{root, entries}` | `{ready}`; reads a tar stream to its end; `{ok, files, …}` |
 //! | `delete` | `{root, names}` | `{removed, skipped}` |
 //!
-//! Each operation is authorised as the file tool it amounts to would be (`fs.read` for the first
-//! four reads, `fs.write` for `put` and `unpack`, `fs.remove` for `delete`), every path goes through
+//! Each operation is authorised as the file tool it amounts to would be (`fs.read` for what only
+//! reads, `fs.write` for `put` and `unpack`, `fs.remove` for `delete`; a `put` with `ranges`, which
+//! keeps part of the file it replaces, needs `fs.read` too), every path goes through
 //! [`Grant::check_path`], and each is written to the audit log with the door `stream`. The same
 //! code serves the ends of a transfer that are on the node running it, so a local end is held to
 //! exactly what a remote one is.
@@ -62,6 +64,10 @@ use legion_os::atomic::{
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use legion_tools::device::registry::DevicesFile;
 use legion_tools::xfer::{error as xfer_error, manifest, resolve_root};
+use legion_xfer::blocks::{
+    ByteRange, FileBlocks, MIN_BLOCK_LEN, OldFile, PatchedReader, check_ranges, ranges_from,
+    ranges_len,
+};
 pub use legion_xfer::recover_pending_renames;
 use legion_xfer::{
     CaseCollision, Entry, EntryKind, Hash, IfExists, ManifestOptions, PlacedFileMeta, PutSession,
@@ -83,6 +89,9 @@ use serde_json::{Value, json};
 /// The version of this exchange: a header names it, and a node refuses one it does not speak.
 pub const STREAM_PROTOCOL: u32 = 1;
 
+/// Stream capability: node knows `blocks`, and `ranges` in a `get` and a `put`, with which a file
+/// is sent as the blocks that differ from the version the destination holds.
+pub const CAP_BLOCKS: &str = "blocks";
 /// Stream capability: destination honours `if_exists` (`fail`, `skip`, `replace`, `rename`).
 pub const CAP_IF_EXISTS: &str = "if_exists";
 /// Stream capability: node supports `lock` (ordered exclusive move locks in the node's state dir).
@@ -105,7 +114,8 @@ pub const CAP_STREAM_RELAY_TUNNEL: &str = "stream.relay.tunnel";
 
 /// Capabilities advertised in this node's stream greeting line.
 #[cfg(feature = "move-between-places")]
-pub const STREAM_CAPABILITIES: [&str; 8] = [
+pub const STREAM_CAPABILITIES: [&str; 9] = [
+    CAP_BLOCKS,
     CAP_IF_EXISTS,
     CAP_LOCK,
     CAP_MOVE,
@@ -117,7 +127,8 @@ pub const STREAM_CAPABILITIES: [&str; 8] = [
 ];
 /// Capabilities advertised in this node's stream greeting line.
 #[cfg(not(feature = "move-between-places"))]
-pub const STREAM_CAPABILITIES: [&str; 5] = [
+pub const STREAM_CAPABILITIES: [&str; 6] = [
+    CAP_BLOCKS,
     CAP_IF_EXISTS,
     CAP_RENAME,
     CAP_STREAM_RELAY,
@@ -159,9 +170,10 @@ static STREAM_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The operations this node knows, as `unsupported` names them.
 #[cfg(feature = "move-between-places")]
-pub(crate) const OPS: [&str; 13] = [
+pub(crate) const OPS: [&str; 14] = [
     "manifest",
     "stat",
+    "blocks",
     "get",
     "put",
     "pack",
@@ -176,8 +188,9 @@ pub(crate) const OPS: [&str; 13] = [
 ];
 /// The operations this node knows, as `unsupported` names them.
 #[cfg(not(feature = "move-between-places"))]
-pub(crate) const OPS: [&str; 10] = [
-    "manifest", "stat", "get", "put", "pack", "unpack", "delete", "rename", "relay", "tunnel",
+pub(crate) const OPS: [&str; 11] = [
+    "manifest", "stat", "blocks", "get", "put", "pack", "unpack", "delete", "rename", "relay",
+    "tunnel",
 ];
 
 /// The longest header read. A header carries the names a `pack` or `delete` acts on, which a
@@ -284,6 +297,13 @@ pub(crate) enum Op {
         #[serde(default)]
         if_hash: Option<String>,
     },
+    /// The hash of every `block` bytes of a regular file.
+    Blocks {
+        path: String,
+        block: u64,
+    },
+    /// With `ranges`, each `[offset, length]` of them is sent instead of `length` bytes from
+    /// `offset`.
     Get {
         path: String,
         #[serde(default)]
@@ -292,10 +312,16 @@ pub(crate) enum Op {
         length: Option<u64>,
         #[serde(default)]
         keep_open: bool,
+        #[serde(default)]
+        ranges: Option<Vec<ByteRange>>,
     },
     /// A sender's `offset` is not read: what is on disk decides where it starts. `mtime`, the
     /// source's modification time, is given to the file once it is in place, so a tree that holds
     /// it later finds it unchanged.
+    ///
+    /// With `ranges`, each `[offset, length]` of them from the starting offset on is all that is
+    /// sent, and the rest is taken from the file being replaced. The result is verified and put
+    /// in place like any other.
     Put {
         path: String,
         size: u64,
@@ -306,6 +332,8 @@ pub(crate) enum Op {
         mtime: Option<Timestamp>,
         #[serde(default)]
         if_exists: IfExists,
+        #[serde(default)]
+        ranges: Option<Vec<ByteRange>>,
     },
     Pack {
         root: String,
@@ -422,6 +450,7 @@ impl Op {
         match self {
             Op::Manifest { .. } => "manifest",
             Op::Stat { .. } => "stat",
+            Op::Blocks { .. } => "blocks",
             Op::Get { .. } => "get",
             Op::Put { .. } => "put",
             Op::Pack { .. } => "pack",
@@ -445,7 +474,9 @@ impl Op {
 /// Maps a stream header's `op` name to the file tool and effect it corresponds to.
 pub(crate) fn op_tool(op: &str) -> Option<(&'static str, Effect)> {
     match op {
-        "manifest" | "stat" | "get" | "pack" | "probe_read" => Some(("fs.read", Effect::Read)),
+        "manifest" | "stat" | "blocks" | "get" | "pack" | "probe_read" => {
+            Some(("fs.read", Effect::Read))
+        }
         "put" | "unpack" | "probe_write" | "lock" => Some(("fs.write", Effect::Write)),
         "rename" => Some(("fs.move", Effect::Write)),
         "delete" => Some(("fs.remove", Effect::Destroy)),
@@ -530,6 +561,17 @@ pub(crate) struct ManifestDone {
     /// How many entries could not be read, when `skipped` names only the first of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_total: Option<u64>,
+}
+
+/// The line that answers `blocks`.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct BlocksReply {
+    pub size: u64,
+    pub mtime: Timestamp,
+    /// The block length asked for.
+    pub block: u64,
+    /// The BLAKE3 hash of each block in order, 64 hex digits each with nothing between them.
+    pub hashes: String,
 }
 
 /// The line that answers a `get` before its bytes.
@@ -1268,12 +1310,13 @@ fn serve_keep_open_gets_with_source<W: Write>(
             path,
             offset,
             length,
-            ..
+            keep_open: _,
+            ranges: None,
         } = &header.op
         else {
             let err = ErrorBody::new(
                 ErrorCode::InvalidArgs,
-                "A persistent keep_open stream accepts only get operations.",
+                "A persistent keep_open stream accepts only get operations, without ranges.",
             )
             .with_machine(host.name.clone());
             let _ = reply_error(&mut output, &err);
@@ -1333,6 +1376,7 @@ fn serve_keep_open_gets_with_source<W: Write>(
             &path,
             offset,
             length,
+            None,
             true,
             Some(&watchdog),
             &mut output,
@@ -1548,7 +1592,7 @@ fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
             ErrorCode::InvalidArgs,
             format!("The stream's header does not name an operation it can do: {error}."),
         )
-        .with_hint("op is one of manifest, stat, get, put, pack, unpack, delete, relay and tunnel.")
+        .with_hint("op is one of manifest, stat, blocks, get, put, pack, unpack, delete, relay and tunnel.")
     })?;
     validate_op_enabled(&header.op)?;
     let mut recorded = value;
@@ -1558,7 +1602,20 @@ fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
             req.remove("as");
         }
     }
+    shorten_ranges(&mut recorded);
     Ok((header, recorded))
+}
+
+/// Leaves only how many `ranges` a header has, for the audit log: a long list would push out the
+/// path and everything else the line is there to say.
+pub(crate) fn shorten_ranges(recorded: &mut Value) {
+    for place in ["/ranges", "/request/ranges"] {
+        if let Some(ranges) = recorded.pointer_mut(place)
+            && let Some(list) = ranges.as_array()
+        {
+            *ranges = json!(list.len());
+        }
+    }
 }
 
 /// Refuses stream operations or move-only `delete` options disabled in this build (when the
@@ -2113,11 +2170,23 @@ fn run<R: Read + Send + 'static, W: Write>(
             if_hash.as_deref(),
             output,
         ),
+        Op::Blocks { path, block } => blocks(
+            host,
+            config,
+            pinned,
+            as_principal,
+            pairing_id,
+            grant,
+            &path,
+            block,
+            output,
+        ),
         Op::Get {
             path,
             offset,
             length,
             keep_open: _,
+            ranges,
         } => get_range_framed(
             host,
             config,
@@ -2128,6 +2197,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             &path,
             offset,
             length,
+            ranges,
             false,
             None,
             output,
@@ -2140,8 +2210,20 @@ fn run<R: Read + Send + 'static, W: Write>(
             mode,
             mtime,
             if_exists,
+            ranges,
         } => put(
-            host, config, grant, pairing_id, &path, size, &hash, mode, mtime, if_exists, input,
+            host,
+            config,
+            grant,
+            pairing_id,
+            &path,
+            size,
+            &hash,
+            mode,
+            mtime,
+            if_exists,
+            ranges.as_deref(),
+            input,
             output,
         ),
         Op::Pack { root, names } => pack(
@@ -2469,6 +2551,45 @@ fn stat<W: Write>(
     reply(output, &answer)
 }
 
+/// The hash of every block of a file. A hash says something about what the file holds, so this is
+/// held to what a `get` of the whole file is, and checked once more when the answer is ready.
+#[allow(clippy::too_many_arguments)]
+fn blocks<W: Write>(
+    host: &Host,
+    config: &ConfigStore,
+    pinned: Option<&str>,
+    as_principal: Option<&str>,
+    pairing_id: Option<&str>,
+    grant: &Grant,
+    path: &str,
+    block: u64,
+    output: &mut W,
+) -> Result<(), Failure> {
+    let checked = grant.check_path(path, Access::Read)?;
+    if block < MIN_BLOCK_LEN || !block.is_power_of_two() {
+        return Err(Failure::Reply(
+            ErrorBody::new(
+                ErrorCode::InvalidArgs,
+                format!("A file cannot be compared in blocks of {block} bytes."),
+            )
+            .with_hint(format!(
+                "block is a power of two and at least {MIN_BLOCK_LEN}."
+            )),
+        ));
+    }
+    let read = busy(output, || FileBlocks::read(&checked, block))?.map_err(xfer_error)?;
+    recheck_get_access(host, config, pinned, as_principal, pairing_id, path)?;
+    reply(
+        output,
+        &BlocksReply {
+            size: read.size,
+            mtime: read.mtime,
+            block,
+            hashes: read.hashes,
+        },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn get_range_framed<W: Write>(
     host: &Host,
@@ -2480,12 +2601,17 @@ fn get_range_framed<W: Write>(
     raw_path: &str,
     offset: u64,
     length: Option<u64>,
+    ranges: Option<Vec<ByteRange>>,
     keep_open: bool,
     shared_watchdog: Option<&RevokeWatchdog>,
     output: &mut BufWriter<W>,
 ) -> Result<u64, Failure> {
     let checked_path = grant.check_path(raw_path, Access::Read)?;
-    let source = legion_xfer::open_get_range(&checked_path, offset, length).map_err(xfer_error)?;
+    let source = match ranges {
+        Some(ranges) => legion_xfer::open_get_ranges(&checked_path, ranges),
+        None => legion_xfer::open_get_range(&checked_path, offset, length),
+    }
+    .map_err(xfer_error)?;
     reply(
         output,
         &GetReady {
@@ -2610,6 +2736,7 @@ fn put<R: Read + Send + 'static, W: Write>(
     mode: Option<u32>,
     mtime: Option<Timestamp>,
     if_exists: IfExists,
+    ranges: Option<&[ByteRange]>,
     input: &mut Option<BufReader<R>>,
     output: &mut BufWriter<W>,
 ) -> Result<(), Failure> {
@@ -2671,6 +2798,39 @@ fn put<R: Read + Send + 'static, W: Write>(
             ));
         }
     }
+    // What `ranges` leaves out comes from the file being replaced. Whoever sends chooses what that
+    // is, and hears whether the result has the hash they named, so they must be allowed to read it.
+    let patch = match ranges {
+        Some(ranges) => {
+            if if_exists != IfExists::Replace {
+                return Err(Failure::Reply(ErrorBody::new(
+                    ErrorCode::InvalidArgs,
+                    "A put with ranges keeps part of the file it replaces, so it only works with if_exists=\"replace\".",
+                )));
+            }
+            check_ranges(ranges, size).map_err(|reason| {
+                ErrorBody::new(
+                    ErrorCode::InvalidArgs,
+                    format!("The ranges of the put cannot be used: {reason}."),
+                )
+            })?;
+            let may_read = StreamAuthCheck::with_config(
+                host,
+                Arc::clone(config),
+                grant,
+                pairing_id,
+                "fs.read",
+                Effect::Read,
+                target.clone(),
+                Access::Read,
+                None,
+            );
+            may_read.verify_once()?;
+            let old = OldFile::open(&target, ranges, size).map_err(xfer_error)?;
+            Some((ranges, old, may_read))
+        }
+        None => None,
+    };
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -2697,13 +2857,25 @@ fn put<R: Read + Send + 'static, W: Write>(
         Some(CreateKind::File),
     );
     let check_for_feed = check.clone();
+    let expected = match ranges {
+        Some(ranges) => ranges_len(&ranges_from(ranges, offset)),
+        None => size - offset,
+    };
     let outcome = feed(
         input,
-        Some(size - offset),
+        Some(expected),
         output,
         Some(check.clone()),
         move |fed| {
-            let guarded = RecheckingReader::new(fed, check_for_feed.clone());
+            let may_read = patch.as_ref().map(|(_, _, may_read)| may_read.clone());
+            let whole: Box<dyn Read> = match patch {
+                Some((ranges, old, may_read)) => Box::new(RecheckingReader::new(
+                    PatchedReader::new(old, fed, ranges, offset, size),
+                    may_read,
+                )),
+                None => Box::new(fed),
+            };
+            let guarded = RecheckingReader::new(whole, check_for_feed.clone());
             let mut policy_err: Option<ErrorBody> = None;
             let res = session.finish(hash, guarded, mode, |candidate| {
                 if let Err(err) = grant_for_check
@@ -2725,7 +2897,10 @@ fn put<R: Read + Send + 'static, W: Write>(
                 }
                 Ok(())
             });
-            if let Some(denied) = check_for_feed.take_denied() {
+            if let Some(denied) = check_for_feed
+                .take_denied()
+                .or_else(|| may_read.and_then(|check| check.take_denied()))
+            {
                 return Err(denied);
             }
             match (res, policy_err) {
