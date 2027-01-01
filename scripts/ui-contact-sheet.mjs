@@ -497,8 +497,8 @@ function buildButtonsPageHtml(symbols, theme) {
     .cs-cell-dark {
       background: #0d0e10;
       color: #eceef0;
-      --accent: #b6f24a;
-      --accent-ink: #11160a;
+      --accent: #f2f3f5;
+      --accent-ink: #17181b;
       --press-surface: rgb(255 255 255 / 0.16);
     }
     .cs-pair { display: inline-flex; gap: 8px; align-items: center; }
@@ -591,7 +591,7 @@ function buildReviewIndexHtml({ measurements, outDir }) {
       --line: #262a2f;
       --text: #eceef0;
       --dim: #9da4ad;
-      --accent: #b6f24a;
+      --accent: #62d394;
       --warn: #f2b84a;
       --bad: #ff6b5e;
       --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;

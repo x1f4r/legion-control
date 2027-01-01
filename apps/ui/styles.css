@@ -1257,12 +1257,23 @@ button.row:active {
   flex: none;
   display: flex;
   align-items: center;
-  margin-inline-end: 2px;
+  /* The glyph, not its target, ends where the text beside it would. */
+  margin-inline-end: calc(var(--row-px) - 11px);
 }
 
 /* The buttons stay quiet until they are wanted: the names beside them are what is read. */
-.act-ctl .btn.icon:not(:hover, :active, :focus-visible) {
+.act-ctl .btn.icon {
   color: var(--dim);
+}
+
+.act-ctl .btn.icon:is(:hover, :active, :focus-visible) {
+  color: var(--text);
+}
+
+@media (hover: hover) {
+  .act:hover .act-ctl .btn.icon {
+    color: var(--text);
+  }
 }
 
 /* A transfer on its way: its progress runs under the name and the buttons, across the whole row. */
@@ -1935,7 +1946,7 @@ button.row:active {
 }
 
 .btn.danger:active:not([disabled]) {
-  background-color: color-mix(in srgb, var(--bad) 76%, var(--bg));
+  background-color: color-mix(in srgb, var(--bad) 80%, #000);
 }
 
 .btn.quiet {
@@ -2052,6 +2063,8 @@ button.row:active {
     background-color: var(--raised);
     opacity: 1;
     transform: translate(-50%, -50%) scale(1);
+    /* It comes at once and only fades away, so a press right after the pointer arrives is not late. */
+    transition-duration: 0ms;
   }
 }
 
@@ -2154,6 +2167,7 @@ button.row:active {
   border-radius: var(--radius-s);
   background-color: var(--surface);
   font-size: var(--text-base);
+  text-overflow: ellipsis;
   transition: border-color var(--quick) ease;
 }
 

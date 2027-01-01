@@ -341,7 +341,7 @@ filesTabTest(
     // Wake an off machine (`laptop`) right inside Send to via the shared wake sheet: shows
     // "Then: send 2 items to laptop", keeps Send to open underneath, and selects laptop once awake.
     await sendSheet.locator('.row', { hasText: 'laptop' }).getByRole('button', { name: 'Wake' }).click();
-    const wakePrompt = page.locator('.sheet', { hasText: 'laptop is off.' });
+    const wakePrompt = page.locator('.sheet', { hasText: 'laptop is off' });
     await wakePrompt.waitFor();
     await wakePrompt.getByText('Then: send 2 items to laptop').waitFor();
     await wakePrompt.getByRole('button', { name: 'Wake it and continue' }).click();
@@ -551,13 +551,13 @@ filesTabTest(
     await maybeFilesShot(page, '11-activity-transfers', { alsoLight: true });
 
     // Pause then Resume running download, and Resume failed download.
-    const beachRow = page.locator('.row', { hasText: 'Downloading Beach.mp4' });
+    const beachRow = page.locator('.act', { hasText: 'Beach.mp4' });
     await beachRow.getByRole('button', { name: 'Pause' }).click();
     await beachRow.locator('.state', { hasText: 'Paused' }).waitFor();
     await beachRow.getByRole('button', { name: 'Resume' }).click();
     await beachRow.locator('.state.running').waitFor();
 
-    const failedRow = page.locator('.row', { hasText: 'photos-backup.zip' });
+    const failedRow = page.locator('.act', { hasText: 'photos-backup.zip' });
     await failedRow.getByRole('button', { name: 'Resume' }).click();
     await failedRow.locator('.state.running').waitFor();
 
@@ -1055,7 +1055,7 @@ browserTest(
       // Resuming a failed transfer on Activity also shows no started toast.
       tracker.setStep('Case 2b: resume failed transfer on Activity');
       await page.goto(`${server.url}/?mock=transfers#/activity`, { waitUntil: 'domcontentloaded' });
-      const failedRow = page.locator('.row', { hasText: 'photos-backup.zip' });
+      const failedRow = page.locator('.act', { hasText: 'photos-backup.zip' });
       await failedRow.getByRole('button', { name: 'Resume' }).click();
       await failedRow.locator('.state.running').waitFor();
       assert.equal(await page.locator('.toast-banner').count(), 0);
@@ -1489,17 +1489,17 @@ browserTest(
 
       tracker.setStep('Activity: show a finished download in its folder');
       await page.goto(`${server.url}/?mock#/activity`, { waitUntil: 'domcontentloaded' });
-      const doneRow = '.swipe-row:has-text("Tickets.pdf")';
+      const doneRow = '.act:has-text("Tickets.pdf")';
       await page.locator(doneRow).waitFor();
       const showCalls = () => page.evaluate(() => window.__LEGION_MOCK_SHOW_IN_FOLDER_CALLS__ || []);
-      // A visible button at the end of the row, not only the swipe.
+      // A visible button at the end of the row.
       const inlineReveal = page.locator(doneRow).getByRole('button', { name: 'Show in folder', exact: true });
       await inlineReveal.waitFor();
       assert.equal(await inlineReveal.locator('use').getAttribute('href'), '#i-files');
       const geometry = await inlineReveal.evaluate((btn) => {
         const box = btn.getBoundingClientRect();
         const glyph = btn.querySelector('svg').getBoundingClientRect();
-        const row = btn.closest('.swipe-row').getBoundingClientRect();
+        const row = btn.closest('.act').getBoundingClientRect();
         return {
           dx: glyph.left + glyph.width / 2 - (box.left + box.width / 2),
           dy: glyph.top + glyph.height / 2 - (box.top + box.height / 2),
@@ -1531,32 +1531,13 @@ browserTest(
       );
       await page.keyboard.press('Enter');
       assert.deepEqual(await showCalls(), [{ id: 'dt-done-1' }, { id: 'dt-done-1' }]);
-      // The swipe stays as a shortcut. Swiped open, its action stands in for the button, so the
-      // row never shows Show in folder twice, and the row's text keeps its usual inset.
-      await dispatchSwipe(page, doneRow, { startX: 600, startY: 10, endX: 400, endY: 12 });
-      const swipeReveal = page.locator(`${doneRow} .swipe-action`, { hasText: 'Show in folder' });
-      await swipeReveal.waitFor();
-      await page.locator(`${doneRow} > .transfer-reveal`).waitFor({ state: 'hidden' });
-      assert.equal(
-        await page.locator(doneRow).getByRole('button', { name: 'Show in folder', exact: true }).count(),
-        1,
-        'one Show in folder while swiped open',
-      );
-      const swipedInset = await page
-        .locator(doneRow)
-        .locator('button.row')
-        .evaluate((row) => getComputedStyle(row).paddingRight);
-      assert.equal(swipedInset, '14px', 'the swiped row keeps the padding other swiped rows have');
-      await swipeReveal.click();
-      assert.equal((await showCalls()).length, 3);
-      await inlineReveal.waitFor();
       // A download moved or deleted since says so in the same words as opening it.
       await page.evaluate(() => {
         window.__LEGION_MOCK_GONE_DOWNLOADS__ = ['dt-done-1'];
       });
       await inlineReveal.click();
       await page.locator('.toast-banner', { hasText: /^No longer on this computer\./ }).waitFor();
-      assert.equal((await showCalls()).length, 4);
+      assert.equal((await showCalls()).length, 3);
 
       await ctx.close();
       assert.deepEqual(pageErrors, [], `Uncaught page errors (local open): ${pageErrors.join('\n')}`);

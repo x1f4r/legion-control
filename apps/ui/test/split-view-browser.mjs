@@ -416,7 +416,7 @@ const TABS = [
       await page.locator('.split-left .pane-title', { hasText: 'Activity' }).waitFor();
       await page.locator('.split-right .pane-title', { hasText: 'Photo backup' }).waitFor();
       await page.locator('.split-right .split-body .list').first().waitFor();
-      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'RUNNING NOW');
+      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'Running now');
       assert.equal(await page.locator('.split-left .split-label-fact').innerText(), '2');
     },
     expectRightFactAlignedWithList: true,

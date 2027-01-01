@@ -24,6 +24,7 @@ import {
   waitForMediaReady,
 } from './browser-helpers.mjs';
 import { pictureContainerSet } from './picture-containers.mjs';
+import './activity-browser.mjs';
 import './files-browser.mjs';
 import './folder-navigation-browser.mjs';
 import './text-reader-browser.mjs';
@@ -236,7 +237,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
 
   const piCard = page.locator('a.machine', { hasText: 'pi' });
   await piCard.waitFor();
-  await piCard.getByText(/Busy · agents/).waitFor({ timeout: 5_000 });
+  await piCard.getByText(/Busy, agents/).waitFor({ timeout: 5_000 });
   const piCardText = await piCard.innerText();
   assert.ok(!piCardText.includes('[object Object]'), `raw object in pi card: ${piCardText}`);
   assert.ok(!piCardText.includes('1239887'), `raw probe detail leaked into card: ${piCardText}`);
@@ -387,11 +388,9 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await page.locator('.dock button[type="submit"]').click();
   await page.getByRole('button', { name: 'Follow output' }).click();
   await page.getByText('Stream check').first().waitFor({ timeout: 10_000 });
-  // In plain mode, "Show what it printed" starts collapsed and expands on click.
-  const outputDisclosure = page.locator('details.more', { hasText: 'Show what it printed' });
-  await outputDisclosure.waitFor();
-  assert.equal(await outputDisclosure.getAttribute('open'), null);
-  await outputDisclosure.locator('summary').click();
+  // What it prints is on the page at once, and the command behind it only with Technical details.
+  await page.getByRole('region', { name: 'Output' }).waitFor();
+  assert.ok(!(await page.locator('main.main').innerText()).includes('sleep 30'));
   await page.locator('pre.out').getByText('job-live-line').waitFor({ timeout: 10_000 });
   await maybeShot(page, 'real-phone-dark-activity-detail');
   await page.getByRole('button', { name: 'Stop', exact: true }).click();
@@ -550,8 +549,8 @@ for (const [label, viewport] of mockViewports) {
     } else {
       await p.getByText('3 are on, 2 are off').waitFor();
     }
-    await p.locator('a.machine', { hasText: 'tower' }).getByText('Busy · 2 things running').waitFor();
-    await p.locator('a.machine', { hasText: 'studio' }).getByText('Busy · agents').waitFor();
+    await p.locator('a.machine', { hasText: 'tower' }).getByText('Busy, 2 things running').waitFor();
+    await p.locator('a.machine', { hasText: 'studio' }).getByText('Busy, agents').waitFor();
     await p.locator('a.machine', { hasText: 'pi' }).getByText('Idle').waitFor();
     const laptopRow = p.locator('.machine.off', { hasText: 'laptop' });
     await laptopRow.getByText(/Last on 14 days ago/).waitFor();
@@ -577,7 +576,7 @@ for (const [label, viewport] of mockViewports) {
     await assertNoToolNames(p, `mock ${label} wake sheet`);
     await wakeDialog.getByRole('button', { name: 'Stop waiting', exact: true }).click();
     await wakeDialog.waitFor({ state: 'hidden' });
-    await p.locator('.machine.off', { hasText: 'laptop' }).getByText('Wake sent · waiting for it to answer').waitFor();
+    await p.locator('.machine.off', { hasText: 'laptop' }).getByText('Wake sent, waiting for it to answer').waitFor();
     assert.equal(
       await p.locator('.machine.off', { hasText: 'laptop' }).getByRole('button', { name: 'Wake' }).count(),
       0,
@@ -599,7 +598,7 @@ for (const [label, viewport] of mockViewports) {
     await piSleepDialog.getByRole('button', { name: 'Cancel' }).click();
     await piSleepDialog.waitFor({ state: 'hidden' });
 
-    // Activity plain vs technical + row swipe to reveal Stop on running item.
+    // Activity plain vs technical, and Stop on a running row.
     await p.goto(`${server.url}/?mock#/activity`, { waitUntil: 'domcontentloaded' });
     await p.getByText('Photo backup').first().waitFor();
     await p.getByText('Tests for website').first().waitFor();
@@ -616,11 +615,13 @@ for (const [label, viewport] of mockViewports) {
       await setTheme(p, 'dark');
     }
 
-    // Swipe left on a running Activity row reveals Stop button.
-    if (label === 'phone') {
-      await dispatchSwipe(p, '.swipe-row', { startX: 310, startY: 200, endX: 160, endY: 202 });
-      await p.locator('.swipe-action', { hasText: 'Stop' }).waitFor();
-    }
+    // What runs can be stopped from its row on every screen size, and the first press only asks.
+    const backupRow = p.locator('.act', { hasText: 'Photo backup' }).first();
+    await backupRow.getByRole('button', { name: 'Stop', exact: true }).click();
+    await backupRow.getByRole('button', { name: 'Stop, press again' }).waitFor();
+    await p.keyboard.press('Escape');
+    await backupRow.getByRole('button', { name: 'Stop', exact: true }).waitFor();
+    assert.match(await backupRow.locator('.state').innerText(), /^\d+:\d\d$/);
 
     // Mock Actions + Which machine?
     await p.goto(`${server.url}/?mock#/actions`, { waitUntil: 'domcontentloaded' });
@@ -680,9 +681,8 @@ for (const [label, viewport] of mockViewports) {
 
     // Empty Activity state.
     await p.goto(`${server.url}/?mock=empty#/activity`, { waitUntil: 'domcontentloaded' });
-    await p
-      .getByText('Nothing has run yet. Things you start here or on a machine appear in this list.')
-      .waitFor();
+    await p.getByText('Nothing has run yet').waitFor();
+    await p.getByText('Commands, transfers and power actions show up here.').waitFor();
     await assertNoToolNames(p, `mock ${label} activity empty`);
     await maybeShot(p, `mock-${label}-dark-activity-empty`);
 

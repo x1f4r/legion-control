@@ -198,11 +198,18 @@ export function ConfirmButton({ icon, label, confirmLabel = label, onConfirm }) 
 export function Output({ text, label = 'Output', emptyText = 'It printed nothing.', onEarlier = null, earlierBusy = false }) {
   const ref = useRef(null);
   const following = useRef(true);
+  // How the text began and how tall it was, to tell earlier output coming in above from new below.
+  const last = useRef({ head: '', height: 0 });
   const shown = useMemo(() => cleanOutput(text).replace(/\n+$/, ''), [text]);
 
   useLayoutEffect(() => {
     const el = ref.current;
-    if (el && following.current) el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    const { head, height } = last.current;
+    if (following.current) el.scrollTop = el.scrollHeight;
+    // The line being read stays where it is when earlier ones come in above it.
+    else if (!shown.startsWith(head)) el.scrollTop += el.scrollHeight - height;
+    last.current = { head: shown.slice(0, 200), height: el.scrollHeight };
   }, [shown]);
 
   return html`
@@ -858,7 +865,7 @@ export function Sheet({ title, onClose, children, className = '' }) {
 
   // On a phone the sheet hangs on its handle: pull it down and it goes.
   function onGripDown(e) {
-    if (e.button > 0 || e.pointerType === 'mouse') return;
+    if (e.button > 0) return;
     dragRef.current = { y: e.clientY, at: e.timeStamp, id: e.pointerId };
     e.currentTarget.setPointerCapture?.(e.pointerId);
     sheetRef.current.classList.add('dragging');
@@ -938,7 +945,7 @@ export function WakeSheet({ sheet, onConfirm, onRetry, onDismiss }) {
   if (phase === 'timeout') {
     return html`
       <${Sheet} title=${`${machineName} did not answer`} onClose=${onDismiss}>
-        <p>It has had 3 minutes. It may need longer, or waking it may not work.</p>
+        <p>It may need longer than 3 minutes, or waking it may not work.</p>
         <div class="actions">
           <button type="button" class="btn" onClick=${onDismiss}>Not now</button>
           <button type="button" class="btn primary full" onClick=${onRetry}>Try again</button>
