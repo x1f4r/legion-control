@@ -21,6 +21,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Rational
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
@@ -43,6 +44,7 @@ import app.tauri.plugin.PluginManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.ref.WeakReference
+import kotlin.math.roundToInt
 
 class MainActivity : TauriActivity() {
   private var attachedWebView: WebView? = null
@@ -785,7 +787,14 @@ class MainActivity : TauriActivity() {
     if (AudioBridge.currentActivity() === this) {
       AudioBridge.setActiveActivity(null)
     }
+    val webView = attachedWebView
+    attachedWebView = null
+    bridgeReplyProxy = null
     super.onDestroy()
+    // The process outlives the activity while music plays. Without this its page would live on too,
+    // asking every machine for news beside the page of the next activity.
+    (webView?.parent as? ViewGroup)?.removeView(webView)
+    webView?.destroy()
   }
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -799,6 +808,8 @@ class MainActivity : TauriActivity() {
 
   override fun onConfigurationChanged(newConfig: Configuration) {
     super.onConfigurationChanged(newConfig)
+    // The web view reads Android's text size only when it is made.
+    attachedWebView?.settings?.textZoom = (newConfig.fontScale * 100).roundToInt()
     if (isInPictureInPictureMode || pipState.inPip) {
       window.decorView.setBackgroundColor(Color.BLACK)
       attachedWebView?.setBackgroundColor(Color.BLACK)
