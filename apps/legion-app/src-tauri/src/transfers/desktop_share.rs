@@ -5,7 +5,7 @@
 //! The page only ever learns names and sizes. The paths stay here, and in a file beside the queue so
 //! that an unfinished send goes on after a restart.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -18,7 +18,7 @@ use super::{mime_for_file_name, sanitize_file_name};
 use crate::backend::{AppError, ErrorCode};
 
 const FILENAME: &str = "shares.json";
-/// Finished shares are dropped without word, so the oldest make room.
+/// Finished shares are dropped without word, so the oldest make room. One still needed stays.
 const MAX_HELD: usize = 20;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -40,6 +40,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn share_id(number: u64) -> String {
+    format!("desk-{number}")
 }
 
 fn number(share_id: &str) -> Option<u64> {
@@ -75,8 +79,8 @@ impl DesktopShares {
     }
 
     /// Takes `paths` as the share to show next. Folders and what cannot be read are counted, not
-    /// sent. False when there is nothing at all.
-    pub fn offer(&self, paths: &[PathBuf]) -> bool {
+    /// sent. False when there is nothing at all. The shares `in_use` are kept, however many.
+    pub fn offer(&self, paths: &[PathBuf], in_use: &HashSet<String>) -> bool {
         if paths.is_empty() {
             return false;
         }
@@ -111,12 +115,20 @@ impl DesktopShares {
         let id = held.next;
         held.shares.insert(id, kept);
         while held.shares.len() > MAX_HELD {
-            held.shares.pop_first();
+            let Some(oldest) = held
+                .shares
+                .keys()
+                .copied()
+                .find(|old| *old != id && !in_use.contains(&share_id(*old)))
+            else {
+                break;
+            };
+            held.shares.remove(&oldest);
         }
         self.save(&held);
         drop(held);
         *lock(&self.waiting) = Some(NativeShare {
-            share_id: format!("desk-{id}"),
+            share_id: share_id(id),
             kind: ShareKind::Files,
             skipped,
             truncated,
@@ -186,8 +198,11 @@ mod tests {
         std::fs::create_dir(&folder)?;
 
         let shares = DesktopShares::load(dir.path());
-        assert!(!shares.offer(&[]));
-        assert!(shares.offer(&[photo.clone(), folder, dir.path().join("missing")]));
+        assert!(!shares.offer(&[], &HashSet::new()));
+        assert!(shares.offer(
+            &[photo.clone(), folder, dir.path().join("missing")],
+            &HashSet::new()
+        ));
 
         let share = shares.take().ok_or("no share waiting")?;
         assert!(shares.take().is_none(), "a share is handed over once");
@@ -209,12 +224,12 @@ mod tests {
         let file = dir.path().join("a.txt");
         std::fs::write(&file, b"a")?;
         let shares = DesktopShares::load(dir.path());
-        shares.offer(std::slice::from_ref(&file));
+        shares.offer(std::slice::from_ref(&file), &HashSet::new());
         let id = shares.take().ok_or("no share")?.share_id;
 
         let again = DesktopShares::load(dir.path());
         assert_eq!(again.path(&id, 0)?, file);
-        again.offer(std::slice::from_ref(&file));
+        again.offer(std::slice::from_ref(&file), &HashSet::new());
         assert_ne!(again.take().ok_or("no share")?.share_id, id);
 
         std::fs::remove_file(&file)?;
@@ -234,12 +249,34 @@ mod tests {
     }
 
     #[test]
+    fn only_shares_nothing_needs_make_room_for_new_ones() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"a")?;
+        let files = std::slice::from_ref(&file);
+        let shares = DesktopShares::load(dir.path());
+        let paused = HashSet::from([share_id(1)]);
+        for _ in 0..=MAX_HELD {
+            shares.offer(files, &paused);
+        }
+        assert_eq!(shares.path(&share_id(1), 0)?, file, "its upload is paused");
+        assert!(shares.path(&share_id(2), 0).is_err(), "nothing needs it");
+        assert_eq!(lock(&shares.held).shares.len(), MAX_HELD);
+
+        let all: HashSet<_> = (1..100).map(share_id).collect();
+        shares.offer(files, &all);
+        assert!(shares.path(&share_id(1), 0).is_ok());
+        assert!(shares.path(&share_id(3), 0).is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn only_as_many_files_as_a_share_carries_are_taken() -> TestResult {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("a.txt");
         std::fs::write(&file, b"a")?;
         let shares = DesktopShares::load(dir.path());
-        shares.offer(&vec![file; MAX_SHARE_ITEMS + 1]);
+        shares.offer(&vec![file; MAX_SHARE_ITEMS + 1], &HashSet::new());
         let share = shares.take().ok_or("no share")?;
         assert_eq!(share.items.len(), MAX_SHARE_ITEMS);
         assert!(share.truncated);

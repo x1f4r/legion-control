@@ -176,7 +176,12 @@ impl DesktopTransferPlatform {
 
     /// Takes files handed over from outside and tells the page to ask where they go.
     pub fn offer_files(&self, paths: &[PathBuf]) -> bool {
-        let offered = self.shares.offer(paths);
+        let in_use = self
+            .app
+            .try_state::<crate::transfers::SharedTransfers>()
+            .map(|transfers| transfers.0.shares_in_use())
+            .unwrap_or_default();
+        let offered = self.shares.offer(paths, &in_use);
         if offered {
             let _ = self.app.emit("legion://share", json!({}));
         }
