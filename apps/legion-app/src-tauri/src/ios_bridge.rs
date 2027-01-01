@@ -4,7 +4,7 @@
 //! cross in `legion_os::ios_bridge`, which holds the only `unsafe` code this needs.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use serde_json::{Value, json};
@@ -70,6 +70,24 @@ fn error(code: Option<&str>, text: String) -> AppError {
 
 static CALLS: std::sync::LazyLock<Calls> = std::sync::LazyLock::new(Calls::default);
 
+/// Whether the network costs nothing extra, as Swift last said. False on cellular and personal
+/// hotspots, and until Swift has said anything.
+#[derive(Default)]
+pub struct Unmetered(AtomicBool);
+
+impl Unmetered {
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Takes in a `network_changed` event and returns what it says.
+    pub fn hear(&self, event: &Value) -> bool {
+        let unmetered = event["unmetered"] == true;
+        self.0.store(unmetered, Ordering::Release);
+        unmetered
+    }
+}
+
 /// Asks Swift to do `method` and waits for its answer, however long a person takes over it.
 #[cfg(target_os = "ios")]
 pub async fn call(method: &str, params: Value) -> Answer {
@@ -115,6 +133,17 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn a_network_counts_as_metered_until_swift_says_otherwise() {
+        let network = Unmetered::default();
+        assert!(!network.get(), "nothing said yet");
+        assert!(network.hear(&json!({ "event": "network_changed", "unmetered": true })));
+        assert!(network.get());
+        assert!(!network.hear(&json!({ "event": "network_changed", "unmetered": false })));
+        assert!(!network.get());
+        assert!(!network.hear(&json!({ "event": "network_changed" })));
+    }
 
     #[test]
     fn answers_reach_their_call_and_events_pass_through() {

@@ -869,14 +869,25 @@ pub async fn place_file_without_overwrite(
 }
 
 /// Evicts stale or excess files from an `open-externally` cache directory by age, total size, and
-/// file count (oldest files removed first).
+/// file count (oldest files removed first). Files in the folders directly inside it count
+/// together with its own, and a folder left empty goes too.
 pub fn prune_cache_dir(dir: &Path, max_files: usize, max_age: Duration, max_total_bytes: u64) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let mut files: Vec<fs::DirEntry> = Vec::new();
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            files.extend(fs::read_dir(entry.path()).into_iter().flatten().flatten());
+            folders.push(entry.path());
+        } else {
+            files.push(entry);
+        }
+    }
     let now = SystemTime::now();
     let mut live: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in files {
         let path = entry.path();
         let Ok(meta) = entry.metadata() else {
             continue;
@@ -903,6 +914,10 @@ pub fn prune_cache_dir(dir: &Path, max_files: usize, max_age: Duration, max_tota
             kept_count += 1;
             kept_bytes = kept_bytes.saturating_add(size);
         }
+    }
+    for folder in folders {
+        // Only succeeds on an empty one.
+        let _ = fs::remove_dir(folder);
     }
 }
 
@@ -1207,6 +1222,34 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         prune_cache_dir(dir.path(), 10, Duration::ZERO, 10_000);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cache_pruning_counts_a_folder_for_each_file_as_one_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let fill = || {
+            for i in 0..5 {
+                let folder = dir.path().join(format!("tr-{i}"));
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(folder.join("photo.jpg"), vec![b'x'; 1000]).unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let left = || {
+            let mut names: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        fill();
+        prune_cache_dir(dir.path(), 3, Duration::from_secs(3600), 1_000_000);
+        assert_eq!(left(), ["tr-2", "tr-3", "tr-4"], "by count");
+        assert!(dir.path().join("tr-4").join("photo.jpg").is_file());
+        fill();
+        prune_cache_dir(dir.path(), 10, Duration::from_secs(3600), 2500);
+        assert_eq!(left(), ["tr-3", "tr-4"], "by size");
     }
 
     #[test]

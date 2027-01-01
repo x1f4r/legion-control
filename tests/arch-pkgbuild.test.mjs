@@ -33,3 +33,10 @@ test('the Arch app package brings the audio output that WebKitGTK stops without'
   assert.ok(depends.includes('gst-plugins-good'));
   assert.ok(optdepends('packaging/arch/legion-app/PKGBUILD').includes('gst-libav'));
 });
+
+test('the Arch app launcher takes files, as the one of the Debian package does', () => {
+  const exec = (rel) =>
+    fs.readFileSync(path.join(repository, rel), 'utf8').match(/^Exec=\S+(.*?)\r?$/m)?.[1];
+  assert.equal(exec('apps/legion-app/src-tauri/linux/legion-app.desktop'), ' %F');
+  assert.equal(exec('packaging/arch/legion-app/PKGBUILD'), ' %F');
+});

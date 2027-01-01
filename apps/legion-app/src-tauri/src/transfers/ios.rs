@@ -44,8 +44,7 @@ pub struct IosTransferPlatform {
     /// Shared files, as `<share>/<n>/<name>`.
     shares_dir: PathBuf,
     tablet: OnceLock<bool>,
-    /// False on cellular and personal hotspots.
-    unmetered: AtomicBool,
+    unmetered: ios_bridge::Unmetered,
     notifications_asked: AtomicBool,
     /// True from leaving the screen until iOS runs out of patience, the queue is done or the
     /// person returns.
@@ -83,7 +82,7 @@ impl IosTransferPlatform {
             picked_dir: data_dir.join("transfers").join("picked"),
             shares_dir: data_dir.join("transfers").join("shares"),
             tablet: OnceLock::new(),
-            unmetered: AtomicBool::new(true),
+            unmetered: ios_bridge::Unmetered::default(),
             notifications_asked: AtomicBool::new(false),
             in_background: AtomicBool::new(false),
             manager: Mutex::new(Weak::new()),
@@ -109,6 +108,10 @@ impl IosTransferPlatform {
             .manager
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::downgrade(manager);
+        // Swift may have said so while the queue was still loading.
+        if self.unmetered.get() {
+            manager.on_network_changed(true);
+        }
         let (mut picked, mut shares) = (HashSet::new(), HashSet::new());
         for source in manager.upload_sources() {
             if let Some((share, _)) = parse_share_path(&source) {
@@ -168,8 +171,7 @@ impl IosTransferPlatform {
                 }
             }
             "network_changed" => {
-                let unmetered = message["unmetered"] != false;
-                self.unmetered.store(unmetered, Ordering::Release);
+                let unmetered = self.unmetered.hear(message);
                 if let Some(manager) = self.manager() {
                     manager.on_network_changed(unmetered);
                 }
@@ -214,7 +216,7 @@ impl TransferPlatform for IosTransferPlatform {
     }
 
     fn is_unmetered_wifi(&self) -> bool {
-        self.unmetered.load(Ordering::Acquire)
+        self.unmetered.get()
     }
 
     fn pick_upload_files(&self) -> BoxFuture<'_, Result<Vec<PickedUploadFile>, AppError>> {
@@ -331,17 +333,12 @@ impl TransferPlatform for IosTransferPlatform {
             let saved = if open_after_done {
                 // A folder for each, so the other app sees the file's own name.
                 let dir = self.cache_dir.join(sanitize_file_name(id));
-                let others = fs::read_dir(&self.cache_dir).into_iter().flatten();
-                for other in others.flatten() {
-                    prune_cache_dir(
-                        &other.path(),
-                        MAX_OPEN_EXTERNALLY_CACHE_FILES,
-                        MAX_OPEN_EXTERNALLY_CACHE_AGE,
-                        MAX_OPEN_EXTERNALLY_CACHE_BYTES,
-                    );
-                    // Only succeeds on an empty one.
-                    let _ = fs::remove_dir(other.path());
-                }
+                prune_cache_dir(
+                    &self.cache_dir,
+                    MAX_OPEN_EXTERNALLY_CACHE_FILES.saturating_sub(1),
+                    MAX_OPEN_EXTERNALLY_CACHE_AGE,
+                    MAX_OPEN_EXTERNALLY_CACHE_BYTES,
+                );
                 place_file_without_overwrite(part_path, &dir, file_name, true).await?
             } else {
                 place_file_without_overwrite(part_path, &self.downloads_dir, file_name, false)

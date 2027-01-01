@@ -483,6 +483,16 @@ impl TransferManager {
         }
     }
 
+    /// The shares whose files are still needed: one the person has not sent yet, and one with an
+    /// upload that is not done or cancelled, also from before a restart.
+    pub fn shares_in_use(&self) -> HashSet<String> {
+        let sources = self.upload_sources();
+        let queued = sources.iter().filter_map(|source| parse_share_path(source));
+        let mut ids: HashSet<String> = queued.map(|(id, _)| id.to_owned()).collect();
+        ids.extend(lock(&self.shares).shares.iter().map(|s| s.id.clone()));
+        ids
+    }
+
     /// Sends share `id` to `machine:dir`. Allowed while no item of the share is queued, running,
     /// paused or cancelling; queues every item not yet done. Serves Send, Retry and sending
     /// somewhere else: a retry to the same place resumes the failed transfers in the same batch,
@@ -1440,6 +1450,72 @@ mod tests {
             TransferState::Failed,
             "history is left as it was"
         );
+    }
+
+    #[tokio::test]
+    async fn what_failed_or_was_cancelled_stays_counted_without_its_history() {
+        let h = harness();
+        let files = [("a.txt", Some(data(30, 1))), ("b.txt", None)];
+        offer_share(&h, "s-n", &files);
+        h.mgr.share_pending().await.unwrap();
+        let sent = h
+            .mgr
+            .share_send("s-n", "tower".into(), FOLDER.into())
+            .await
+            .unwrap();
+        wait_all_terminal(&h.mgr, &sent.ids).await;
+        let counts = || {
+            let summary = lock(&h.mgr.state).notification_summary();
+            (summary.failed_since_start, summary.cancelled_since_start)
+        };
+        assert_eq!(counts(), (1, 0));
+        h.mgr
+            .control(&sent.ids[1], TransferControlAction::Cancel)
+            .await
+            .unwrap();
+        lock(&h.mgr.state).items.clear();
+        assert_eq!(counts(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_share_is_in_use_until_its_last_upload_ends() {
+        let h = harness();
+        let gate = Arc::new(ReadGate {
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        *h.platform.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        let in_use = HashSet::from(["s-u".to_owned()]);
+        offer_share(&h, "s-u", &[("clip.mp4", Some(data(200_000, 6)))]);
+        assert!(h.mgr.shares_in_use().is_empty());
+        h.mgr.share_pending().await.unwrap();
+        assert_eq!(h.mgr.shares_in_use(), in_use, "not sent yet");
+        let sent = h
+            .mgr
+            .share_send("s-u", "tower".into(), FOLDER.into())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+            .await
+            .unwrap();
+        h.mgr
+            .control(&sent.ids[0], TransferControlAction::Pause)
+            .await
+            .unwrap();
+        assert_eq!(h.mgr.shares_in_use(), in_use, "paused");
+
+        // After a restart only the queue knows about it.
+        let again = TransferManager::load_or_new(
+            &h.dir_path,
+            Arc::new(MockBackend::new(Arc::clone(&h.remote))),
+            Arc::new(PlatformHandle(Arc::clone(&h.platform))),
+        );
+        assert_eq!(again.shares_in_use(), in_use, "paused before a restart");
+        h.mgr
+            .control(&sent.ids[0], TransferControlAction::Cancel)
+            .await
+            .unwrap();
+        assert!(h.mgr.shares_in_use().is_empty());
     }
 
     #[tokio::test]

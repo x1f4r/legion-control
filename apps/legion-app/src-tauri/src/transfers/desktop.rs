@@ -16,8 +16,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -44,13 +44,69 @@ use crate::transfers::{
     TransferDirection, TransferPlatform, UploadByteSource,
 };
 
+/// What became of the transfers that were unfinished when the window was closed.
+#[derive(Default)]
+struct Drain {
+    /// Transfers that failed and that were cancelled since the app started.
+    ended: (usize, usize),
+    /// The same two counts when the window was closed, until the queue is done or the window is
+    /// back.
+    closed_at: Option<(usize, usize)>,
+}
+
+impl Drain {
+    fn close(&mut self) {
+        self.closed_at = Some(self.ended);
+    }
+
+    fn reopen(&mut self) {
+        self.closed_at = None;
+    }
+
+    /// Takes in the queue's latest state. Returns the closing notice, title and text, once nothing
+    /// of a closed app's queue moves any more.
+    fn update(&mut self, summary: &QueueNotificationSummary) -> Option<(&'static str, String)> {
+        self.ended = (
+            self.ended.0.max(summary.failed_since_start),
+            self.ended.1.max(summary.cancelled_since_start),
+        );
+        if summary.active_count > 0 || summary.cancelling_count > 0 {
+            return None;
+        }
+        let (failed_before, cancelled_before) = self.closed_at.take()?;
+        let failed = self.ended.0 - failed_before;
+        let cancelled = self.ended.1 - cancelled_before;
+        let missing = match (failed, cancelled) {
+            (0, 0) => String::new(),
+            (0, _) => format!("{cancelled} cancelled. "),
+            (_, 0) => format!("{failed} failed. "),
+            _ => format!("{failed} failed, {cancelled} cancelled. "),
+        };
+        Some(if summary.paused_count > 0 {
+            (
+                "Transfers paused",
+                format!("{missing}Open Legion to go on."),
+            )
+        } else if failed > 0 {
+            (
+                "Not everything arrived",
+                format!("{missing}Open Legion to see why."),
+            )
+        } else if cancelled > 0 {
+            ("Transfers finished", missing.trim_end().to_owned())
+        } else {
+            ("Transfers finished", "Everything has arrived.".to_owned())
+        })
+    }
+}
+
 /// Desktop implementation of [`TransferPlatform`].
 pub struct DesktopTransferPlatform {
     app: AppHandle,
     downloads_dir: PathBuf,
     cache_dir: PathBuf,
     shares: DesktopShares,
-    hidden_while_draining: Arc<AtomicBool>,
+    drain: Mutex<Drain>,
     /// While the closed app only finishes its queue, one notice at the end stands for all.
     quiet: AtomicBool,
     exit_requested: Arc<AtomicBool>,
@@ -81,7 +137,7 @@ impl DesktopTransferPlatform {
             downloads_dir,
             cache_dir,
             shares: DesktopShares::load(data_dir),
-            hidden_while_draining: Arc::new(AtomicBool::new(false)),
+            drain: Mutex::new(Drain::default()),
             quiet: AtomicBool::new(false),
             exit_requested,
         }
@@ -93,10 +149,16 @@ impl DesktopTransferPlatform {
         &self.cache_dir
     }
 
+    fn drain(&self) -> std::sync::MutexGuard<'_, Drain> {
+        self.drain
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Marks that the user closed the window while transfers are still active so the app hides and
     /// exits automatically once the queue drains.
     pub fn mark_hidden_for_drain(&self) {
-        self.hidden_while_draining.store(true, Ordering::SeqCst);
+        self.drain().close();
         self.quiet.store(true, Ordering::SeqCst);
         notify::post(
             &self.app,
@@ -108,13 +170,18 @@ impl DesktopTransferPlatform {
     /// Clears the hidden-for-drain flag when the user reopens the main window (e.g. second launch
     /// or macOS dock click).
     pub fn clear_hidden_for_drain(&self) {
-        self.hidden_while_draining.store(false, Ordering::SeqCst);
+        self.drain().reopen();
         self.quiet.store(false, Ordering::SeqCst);
     }
 
     /// Takes files handed over from outside and tells the page to ask where they go.
     pub fn offer_files(&self, paths: &[PathBuf]) -> bool {
-        let offered = self.shares.offer(paths);
+        let in_use = self
+            .app
+            .try_state::<crate::transfers::SharedTransfers>()
+            .map(|transfers| transfers.0.shares_in_use())
+            .unwrap_or_default();
+        let offered = self.shares.offer(paths, &in_use);
         if offered {
             let _ = self.app.emit("legion://share", json!({}));
         }
@@ -403,15 +470,9 @@ impl TransferPlatform for DesktopTransferPlatform {
     }
 
     fn on_queue_updated(&self, summary: QueueNotificationSummary) {
-        if summary.active_count == 0
-            && summary.cancelling_count == 0
-            && self.hidden_while_draining.swap(false, Ordering::SeqCst)
-        {
-            if summary.paused_count > 0 {
-                notify::post(&self.app, "Transfers paused", "Open Legion to go on.");
-            } else {
-                notify::post(&self.app, "Transfers finished", "Everything has arrived.");
-            }
+        let notice = self.drain().update(&summary);
+        if let Some((title, text)) = notice {
+            notify::post(&self.app, title, &text);
             let app = self.app.clone();
             let exit_requested = Arc::clone(&self.exit_requested);
             crate::transfers::spawn_bg(async move {
@@ -1075,6 +1136,70 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn a_closed_app_says_what_did_not_arrive() {
+        let queue = |active_count, paused_count, failed, cancelled| QueueNotificationSummary {
+            active_count,
+            running_count: active_count,
+            paused_count,
+            cancelling_count: 0,
+            failed_since_start: failed,
+            cancelled_since_start: cancelled,
+            title: String::new(),
+            detail: String::new(),
+            bytes_done: 0,
+            bytes_total: 0,
+            indeterminate: false,
+            can_pause: false,
+            can_resume: false,
+            primary_transfer_id: None,
+        };
+        // Two failed and one was cancelled while the window was still there.
+        let closing = |paused, failed: usize, cancelled: usize| {
+            let mut drain = Drain::default();
+            assert_eq!(drain.update(&queue(0, 0, 2, 1)), None, "the window is open");
+            drain.close();
+            assert_eq!(drain.update(&queue(1, paused, 2 + failed, 1)), None);
+            let end = queue(0, paused, 2 + failed, 1 + cancelled);
+            let notice = drain.update(&end);
+            assert_eq!(drain.update(&end), None, "said once");
+            notice.unwrap()
+        };
+        let said = |title, text: &str| (title, text.to_owned());
+        assert_eq!(
+            closing(0, 0, 0),
+            said("Transfers finished", "Everything has arrived.")
+        );
+        assert_eq!(
+            closing(0, 1, 0),
+            said(
+                "Not everything arrived",
+                "1 failed. Open Legion to see why."
+            )
+        );
+        assert_eq!(
+            closing(0, 2, 1),
+            said(
+                "Not everything arrived",
+                "2 failed, 1 cancelled. Open Legion to see why."
+            )
+        );
+        assert_eq!(closing(0, 0, 1), said("Transfers finished", "1 cancelled."));
+        assert_eq!(
+            closing(1, 0, 0),
+            said("Transfers paused", "Open Legion to go on.")
+        );
+        assert_eq!(
+            closing(1, 1, 0),
+            said("Transfers paused", "1 failed. Open Legion to go on.")
+        );
+
+        let mut reopened = Drain::default();
+        reopened.close();
+        reopened.reopen();
+        assert_eq!(reopened.update(&queue(0, 0, 1, 0)), None);
+    }
 
     #[test]
     fn linux_launch_is_no_handler_only_when_xdg_mime_says_nobody_handles_the_type() {
