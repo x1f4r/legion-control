@@ -1,0 +1,132 @@
+# The mesh bench
+
+A network of two to four machines inside one Linux machine, made slow, lossy or closed on purpose, to
+measure Legion's mesh and to compare it with ssh. It needs root, and is meant for a virtual machine, a
+CI runner or a test machine that is otherwise idle.
+
+    sudo scripts/mesh-bench/run.sh wan ssh-cold ssh-shared >>results.jsonl   # measure two cases
+    scripts/mesh-bench/compare.py results.jsonl                              # hold them against budgets.json
+    sudo scripts/mesh-bench/selftest.py                                      # is the network what it says?
+    python3 -B -m unittest discover -s scripts/mesh-bench                    # tests without a network or root
+
+To look around in a network by hand:
+
+    sudo scripts/mesh-bench/net.sh up nat
+    sudo scripts/mesh-bench/net.sh exec nat laptop bash
+    sudo scripts/mesh-bench/net.sh down nat
+
+It takes Linux 5.16 or later with cgroup v2, `iproute2`, `nftables`, `util-linux`, `procps`, `ping` and
+Python 3.10; the cases for ssh also take the OpenSSH client and server, `rsync` and `tar`.
+
+## What is in a network
+
+Up to four machines, `tower`, `laptop`, `pi` and `nas`, and `relay`, a place on the internet half way
+between all of them. All but `lan` put each machine behind a router of its own.
+
+| Profile | Mbit/s | Round trip | The way between the machines |
+|---|---|---|---|
+| `lan` | 100 | 1 ms | one switch |
+| `wan` | 50 | 21 ms | public addresses. The line the first figures for ssh were measured on |
+| `dsl` | 10 | 100 ms | public addresses |
+| `far` | 50 | 300 ms | public addresses |
+| `loss` | 50 | 21 ms | public addresses; 2 % of the packets are lost in each direction |
+| `home` | 50 | 21 ms | routers that keep the source port, so that two machines can find a direct way by UDP |
+| `nat` | 50 | 21 ms | routers that take another port for each destination, so that they cannot |
+| `noudp` | 50 | 21 ms | routers that let out nothing but TCP to port 443 |
+| `move` | 50 | 21 ms | `tower` is public, `laptop` has two networks to change between |
+| `sleep` | 50 | 21 ms | public addresses; for cases that freeze a machine |
+
+`profiles.conf` has the numbers. A new line in it is a new profile. A line holds back 100 ms of traffic
+before it drops packets, 200 ms in `dsl` and 20 ms in `lan`, as the queue of a router does. In `home`, `nat` and `move`, TCP port 22 of a router leads to the machine behind it, as
+people set it up for ssh. Names such as `tower` and `relay.example.net` are in `/etc/hosts`.
+
+What a network is not: there is no IPv6 in it, so nothing can take a way the profile does not know. And
+a machine that `sleeps` is silent and its programs stand still, but its clocks go on. On a real laptop
+the monotonic clock stops, so a test of waking up by the clock needs a real one.
+
+## Writing a case
+
+A case is a file in `cases/`, named after the case, with up to four functions. It runs as root inside the
+network and beside the machines, and `on` starts programs on them.
+
+```bash
+# What is measured, and its settings. RUNS=50
+case_profiles() { [[ "$WAY" != web ]]; }   # optional: can it run in this profile?
+case_setup() {                             # optional: what it takes, not measured
+  bring "$LEGION" legion
+  start tower node LEGION_HOME=/run/me/legion legion node run
+  wait_tcp laptop tower 443
+}
+case_run() {                               # the measurement
+  on laptop python3 -I "$B/lib/measure.py" command --runs "${RUNS:-50}" -- legion sys.info on=tower |
+    report open ms open-sent B open-received B
+}
+case_teardown() { :; }                     # optional: for anything outside the network
+```
+
+`sudo run.sh wan mesh-call LEGION=/path/to/legion RUNS=100` runs it. Names after the case are its
+settings; `MACHINES=4` makes a network of four.
+
+- `on <machine> [NAME=value...] <command...>` runs a program as the user `me`, in an empty home of
+  that machine, `/run/me`. `root_on` does it as root.
+- `start <machine> <label> ...` and `start_root` leave it running. Its output is shown if the case fails.
+- `stop <machine>` ends all programs of a machine at once, as a power cut would.
+- `bring <file> [name]` puts a program into the `PATH` of every machine.
+- `wait_tcp <from> <host> <port>` waits until somebody answers.
+- `net_move laptop` changes to the other network, and back the next time, within a few milliseconds.
+  `net_sleep <machine>` and `net_wake <machine>` freeze one and let it go on. They return once it is done.
+- `address_of <machine>` is its own address, `reach_of` the one others find it at.
+- `report <metric> <unit>...` reads rows of numbers, one column for each metric, and prints the results.
+- `lib/measure.py` times a command and counts its bytes, or times Ctrl-C on a terminal.
+- `$PROFILE`, `$RTT` (ms), `$RATE` (Mbit/s), `$LOSS` (%), `$WAY` and `${MACHINES[@]}` describe the network.
+
+Only what goes through `report` reaches the output, and only when the whole case has succeeded. A command
+that fails ends the case. Afterwards its programs are ended, and the homes, the added programs and the
+network are as they were before, so the next case of the same run starts like the first.
+
+## Results and budgets
+
+    {"case": "ssh-cold", "profile": "wan", "metric": "time", "unit": "ms", "n": 20, "p50": 306.6, "p95": 308.5, "max": 308.6}
+
+`p95` is the smallest measured value that 95 % of the runs do not exceed. Bytes named `-sent` and
+`-received` are those of the network device of the machine that measures, with IP headers,
+acknowledgements and repeats, without Ethernet. Bytes named `-out` and `-in` are those of the streams
+alone, as Legion counts them.
+
+`budgets.json` holds the budgets of the mesh. An entry names a case, its profiles and a metric, which
+value of the result counts (`stat`), and the limit: `max`; or `round_trips` of the profile `plus` some
+milliseconds; or `times` the value `of` another case in the same profile. `runs` is the least number of
+runs that says anything. `elsewhere` lists the budgets that take something else than this bench.
+`compare.py` fails on a miss, and on a case that ran without a metric it has a budget for. With `--all`
+it also fails on a budget that was not measured.
+
+The cases the budgets name, for the programs that come with the mesh:
+
+| Case | Metrics |
+|---|---|
+| `mesh-call` | `open`, a call from a new process on an open connection; `first`, the first call |
+| `mesh-terminal` | `echo` of a key; `attach`, the time and `attach-in`, the bytes until the screen is there |
+| `mesh-ctrl-c` | `prompt`, and `prompt-beside-copy` while a file is sent |
+| `mesh-back` | `terminal` and `pipe`: from the network being up again to the first new byte |
+| `mesh-idle` | `closed`, from the end of the last stream to the end of the connection |
+| `mesh-bytes` | `sys-info-in` and `listing-in` |
+| `mesh-copy` | `tiny-out`, `tiny-in`, `tree`, `big` and `video-growth`, with the files of `lib/data.py` |
+
+The base line is ssh as it is: `ssh-cold`, `ssh-shared`, `ssh-ctrl-c`, `rsync` and `tar`, each described
+at the top of its file.
+
+## What it does to the host
+
+Nothing stays and nothing of the host's network changes. The first process of a network, its keeper,
+has network, mount and process namespaces of its own, and everything is built in there: addresses,
+routes, firewalls, homes, even `/etc/passwd`. Should the keeper end, the kernel ends every program in
+there, and the network is gone with them. A run is tied to its keeper, so killing the run does the same.
+
+Outside there are only an empty directory in `/run/legion-probe-bench` and empty control groups of that
+name. They go with the network; if everything was killed at once, the next `net.sh` or `run.sh` removes
+them. The kernel keeps the modules it loaded for this. Programs see the files of the host, apart from
+`/run`, and run with the number of the user who called `sudo`, so that they can read what that user has
+built.
+
+Runs beside each other do not see each other, but they share the processor: for figures, run one at a
+time on a machine that has nothing else to do.
