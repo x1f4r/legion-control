@@ -42,8 +42,8 @@ function collectUsedIcons() {
       record(m[1], rel);
     }
 
-    // Playback rows send their icon name through the Setting component.
-    for (const m of src.matchAll(/<\$\{Setting\}\s+icon="([^"]+)"/g)) {
+    // Components that draw an icon take its name as `icon`, and so do lists of such rows.
+    for (const m of src.matchAll(/\bicon(?:=|: )["']([a-z0-9-]+)["']/g)) {
       record(m[1], rel);
     }
 
@@ -86,7 +86,7 @@ test('Every icon name used across views exists in icons.js and unused icons are 
   const unused = [...defined].filter((name) => !used.has(name)).sort();
   assert.deepEqual(
     unused,
-    ['upload'],
+    ['sync'],
     `Unused icon list changed (${unused.join(', ') || 'none'}); update this inventory if intentional`,
   );
 });
