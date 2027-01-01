@@ -48,7 +48,7 @@ export async function sendWithinMachine({
       done += 1;
       if (isMove) moved.push({ from: item.path, to, kind: item.kind || 'file' });
     } catch (err) {
-      error ||= err;
+      error ||= { ...err, machine: err?.machine || machine };
       if (!isAnswerLost(err)) continue;
       // It may have happened all the same, which the folders then show.
       unsure = true;

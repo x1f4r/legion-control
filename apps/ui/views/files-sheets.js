@@ -469,7 +469,7 @@ export function SendToSheet({
           try {
             res = await startTransfer(capsStore, machine, isMove ? { ...ends, move: true } : ends);
           } catch (error) {
-            errors.push(error);
+            errors.push({ ...error, machine: error?.machine || machine });
             if (neverBegan(error)) continue;
             const id = error?.details?.id;
             if (id) res = { job: { id, machine } };

@@ -46,7 +46,7 @@ test('a lost answer is not told as a failure, and the folders are looked at agai
     },
     folderChanges: { changed: (machine, dir) => changes.push(dir) },
   });
-  assert.match(result.message, /^a\.txt may not have been moved\./);
+  assert.match(result.message, /^a\.txt may not have been moved\. Can't reach tower right now\.$/);
   assert.deepEqual(changes, ['/home/me/Docs', '/home/me']);
 });
 
