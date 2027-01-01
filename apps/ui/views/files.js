@@ -5770,7 +5770,6 @@ export function FilesView({
               link=${link}
               caps=${viewerCaps}
               capsStore=${capsStore}
-              thumbCache=${thumbCache}
               musicController=${musicController}
               musicState=${musicState}
               onRegisterPopState=${onRegisterPopState}
@@ -5795,7 +5794,6 @@ export function FilesView({
               onOpenExternally=${(item) => startOpenExternally(viewer.machine, item)}
               onRename=${(item) => filesActions.openSheet({ kind: 'rename', machine: viewer.machine, entry: item })}
               onDelete=${(items) => requestDelete(viewer.machine, items)}
-              onToast=${onToast}
             />
           `
         : null}
@@ -6133,7 +6131,7 @@ function SelectionActions({ machine, caps, sum, filesActions }) {
 }
 
 export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
-  const { caps, selecting, selectedPaths, entries, resolvedPath, sortPref, kindFilter = '', resolvedViewMode } = filesState;
+  const { caps, selecting, selectedPaths, entries, resolvedPath, resolvedViewMode } = filesState;
   const [searchInput, setSearchInput] = useState(route.query?.q || '');
 
   useEffect(() => {

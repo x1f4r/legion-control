@@ -200,7 +200,6 @@ export function FilesViewer({
   link,
   capsStore = null,
   caps,
-  thumbCache = null,
   musicController = null,
   musicState = null,
   transitionFromRect = null,
@@ -222,7 +221,6 @@ export function FilesViewer({
   onOpenExternally,
   onRename,
   onDelete,
-  onToast,
 }) {
   const name = entry?.name || baseFileName(path);
   const effectiveEntry = entry || { name, path, kind: 'file' };

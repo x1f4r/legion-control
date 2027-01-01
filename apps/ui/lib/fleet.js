@@ -268,7 +268,6 @@ export async function refreshFleetProgressive({
   onUpdate,
   onSettled,
   onLocalNodeResolved = null,
-  onActiveNodeChanged,
   now = () => Date.now(),
   pingTimeoutS = PING_TIMEOUT_S,
   pingClientTimeoutMs = PING_CLIENT_TIMEOUT_MS,

@@ -3402,7 +3402,6 @@ function App() {
               link=${link}
               caps=${musicState.caps}
               capsStore=${capsStore}
-              thumbCache=${thumbCache}
               musicController=${musicController}
               musicState=${musicState}
               transitionFromRect=${musicTransitionFromRect}
@@ -3435,7 +3434,6 @@ function App() {
                       })
                   : null
               }
-              onToast=${showToast}
             />
           `
         : null}

@@ -3,7 +3,7 @@
 import { html, useMemo, useState } from '../../vendor/preact-htm.js';
 import { describeCaller, groupByDay, mergeHistory, timeOfDay } from '../../lib/manage.js';
 import { formatDurationMs } from '../../lib/format.js';
-import { Gaps, SelectField, useFleetRead, Waiting } from './parts.js';
+import { Gaps, useFleetRead, Waiting } from './parts.js';
 
 const SHOWS = [
   { value: 'changes', label: 'Changes' },

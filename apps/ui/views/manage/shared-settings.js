@@ -6,7 +6,7 @@ import { documentTitle, joinNames, summarizeSync, syncArgs, syncConsequence, syn
 import { Notice, Sheet } from '../common.js';
 import { Gaps, Headline, Waiting } from './parts.js';
 
-export function SharedSettingsScreen({ link, nodeInfo, snapshot, allowedSet, onRequestConfirm, onRegisterRefresh, onRefreshFleet }) {
+export function SharedSettingsScreen({ link, nodeInfo, allowedSet, onRequestConfirm, onRegisterRefresh, onRefreshFleet }) {
   const node = nodeInfo?.node;
   const [sum, setSum] = useState(null);
   const [error, setError] = useState(null);
