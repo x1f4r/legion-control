@@ -3,6 +3,8 @@
 The networks themselves are checked by selftest.py, which needs root.
 """
 
+import contextlib
+import io
 import json
 import socket
 import subprocess
@@ -21,6 +23,7 @@ import measure  # noqa: E402
 import probe  # noqa: E402
 import report  # noqa: E402
 import udp  # noqa: E402
+import wakeups  # noqa: E402
 
 PROFILES = (HERE / "profiles.conf").read_text()
 BUDGETS = json.loads((HERE / "budgets.json").read_text())
@@ -118,6 +121,66 @@ class Udp(unittest.TestCase):
                         self.assertTrue(0 < middle <= most < 1000, line)
             finally:
                 server.kill()
+
+
+class Wakeups(unittest.TestCase):
+    """With a /proc of files, as the numbers of a real one are never the same."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.proc = Path(directory.name)
+        (self.proc / "self").symlink_to("1")
+        self.process(1, "python3 -I wakeups.py", 5, {1: (5, 5)})
+
+    def process(self, number, command, ticks, threads):
+        place = self.proc / str(number)
+        (place / "task").mkdir(parents=True, exist_ok=True)
+        (place / "cmdline").write_bytes(b"".join(word.encode() + b"\0" for word in command.split()))
+        (place / "stat").write_text(f"{number} (a) b (c) S 1 1 1 0 -1 0 0 0 0 0 {ticks - 1} 1 0 0 20 0 1 0 5\n")
+        for old in (place / "task").iterdir():
+            (old / "status").unlink()
+            old.rmdir()
+        for thread, (slept, interrupted) in threads.items():
+            (place / "task" / str(thread)).mkdir()
+            (place / "task" / str(thread) / "status").write_text(f"Name:\ta\nvoluntary_ctxt_switches:\t{slept}\nnonvoluntary_ctxt_switches:\t{interrupted}\n")
+
+    def look(self, group, **options):
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            group.look(self.proc, wakeups.running(self.proc), **options)
+        return said.getvalue()
+
+    def test_all_threads_and_processes_of_a_group_count_from_the_first_look_on(self):
+        group = wakeups.Group("legion guard, legion node run")
+        self.process(10, "/usr/local/bin/legion guard", 100, {10: (1000, 10)})
+        self.process(11, "legion node run --under-guard", 200, {11: (2000, 20), 12: (500, 5)})
+        self.process(20, "legion term tower", 900, {20: (9000, 900)})
+        self.process(21, "bash -c legion guard", 900, {21: (9000, 900)})
+        self.look(group, first=True)
+        self.assertEqual(sorted(group.processes), ["10", "11"])
+        self.assertEqual(group.total, [0, 0, 0])
+        # One thread has gone, and two have come, one of them with the old number.
+        self.process(10, "/usr/local/bin/legion guard", 101, {10: (1001, 10)})
+        self.process(11, "legion node run --under-guard", 203, {11: (2010, 21), 12: (7, 1), 13: (30, 2)})
+        self.assertEqual(self.look(group), "")
+        self.assertEqual(group.total, [1 + 10 + 7 + 30, 1 + 1 + 2, 4])
+        # The guard starts another node.
+        self.process(11, "true", 0, {})
+        self.process(30, "legion node run --under-guard", 50, {30: (100, 1)})
+        said = self.look(group)
+        self.assertIn("begun a process: 30 legion node run", said)
+        self.assertIn("ended: 11 legion node run", said)
+        self.assertEqual(group.total, [48 + 100, 4 + 1, 4 + 50])
+        ticks = wakeups.os.sysconf("SC_CLK_TCK")
+        self.assertEqual(group.row(30), f"296.000 10.000 {100 * 54 / ticks / 30:.4f}")
+
+    def test_it_says_so_if_a_program_does_not_run(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(SystemExit, "no process runs 'tailscaled'"):
+            wakeups.watch(self.proc, ["tailscaled"], 0)
+        with self.assertRaisesRegex(SystemExit, "no process runs 'python3'"):
+            wakeups.watch(self.proc, ["python3"], 0)  # It does not count itself.
+        with self.assertRaisesRegex(SystemExit, "names no program"):
+            wakeups.Group(" , ")
 
 
 class Files(unittest.TestCase):
@@ -229,6 +292,7 @@ class Settings(unittest.TestCase):
         for case, metric, profile, other, most in (
             ("mesh-udp", "down-lost", "loss", ("udp", "down-lost"), 105),
             ("mesh-udp", "up-delay-p99", "lan", ("udp", "up-delay-p99"), 110),
+            ("wakeups", "mesh-voluntary", "wan", ("wakeups", "tailscaled-voluntary"), 100),
             ("mesh-copy", "big", "wan", ("tar", "big"), 102),
         ):
             budget = limits[case, metric]

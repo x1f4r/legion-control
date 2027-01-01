@@ -131,6 +131,15 @@ The base line is what there is without the mesh, each described at the top of it
 direction. Of that, `down-delay` and `down-delay-p99` are the median and the 99th percentile of the delay
 of all packets of a run, one way, and `down-disordered` counts those that a later one overtook.
 
+`wakeups` compares programs that run anyway. It looks at the processes of the host, so the node can be the
+one that is installed there, next to Tailscale, or one that somebody runs in a network of the bench:
+
+    sudo scripts/mesh-bench/run.sh wan wakeups WATCH_mesh="legion guard,legion node run" WATCH_tailscaled=tailscaled
+
+It watches for ten minutes, and prints for both how often a minute they went to sleep and so had to be
+woken (`mesh-voluntary`), how often they were interrupted at work (`-involuntary`), and the percent of one
+CPU they took (`-cpu`). Watch both in one run, so that they have the same ten minutes, and use neither.
+
 ## What it does to the host
 
 Nothing stays and nothing of the host's network changes. The first process of a network, its keeper,
@@ -141,8 +150,8 @@ there, and the network is gone with them. A run is tied to its keeper, so killin
 Outside there are only an empty directory in `/run/legion-probe-bench` and empty control groups of that
 name. They go with the network; if everything was killed at once, the next `net.sh` or `run.sh` removes
 them. The kernel keeps the modules it loaded for this. Programs see the files of the host, apart from
-`/run`, and run with the number of the user who called `sudo`, so that they can read what that user has
-built.
+`/run`, but not its processes; those are in `$B/host/proc`, for root alone. They run with the number of the
+user who called `sudo`, so that they can read what that user has built.
 
 Runs beside each other do not see each other, but they share the processor: for figures, run one at a
 time on a machine that has nothing else to do.

@@ -13,8 +13,9 @@ probe.py punch <relay> <port> <other port> <name> <peer>
 probe.py tick <host> <port> <label>    send a UDP packet every 20 ms until killed
 probe.py ticks <host> <port> <label>   when those arrived there, and from which address
 probe.py beat <file>                   write the time into a file every 20 ms until killed
+probe.py wake <times> <ms>             wake up so many times each second, and work for so long each time
 
-All but `serve`, `tick` and `beat` print one line of JSON. Times are those of the monotonic clock, which all
+All but `serve`, `tick`, `beat` and `wake` print one line of JSON. Times are those of the monotonic clock, which all
 machines of a network share with the host.
 """
 
@@ -360,12 +361,30 @@ def beat(path):
             time.sleep(0.02)
 
 
+def wake(times, work):
+    """Two threads that take turns, beside a first one that never wakes up."""
+    pause, work = 2 / float(times), float(work) / 1000
+    start = time.monotonic()
+
+    def turns(at):
+        while True:
+            time.sleep(max(0, at - time.monotonic()))
+            at += pause
+            end = time.thread_time() + work
+            while time.thread_time() < end:
+                pass
+
+    for first in (start + pause, start + pause * 1.5):
+        threading.Thread(target=turns, args=(first,), daemon=True).start()
+    threading.Event().wait()
+
+
 def main(command, *arguments):
     if command == "serve":
         Server([int(port) for port in arguments])
         threading.Event().wait()
-    elif command in ("tick", "beat"):
-        {"tick": tick, "beat": beat}[command](*arguments)
+    elif command in ("tick", "beat", "wake"):
+        {"tick": tick, "beat": beat, "wake": wake}[command](*arguments)
     elif command == "ticks":
         host, port, label = arguments
         print(json.dumps(simple_request(host, int(port), {"do": "ticks", "label": label})))

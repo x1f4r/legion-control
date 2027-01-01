@@ -4,7 +4,7 @@
     sudo scripts/mesh-bench/selftest.py [profile...]      these profiles, or all of them
     sudo scripts/mesh-bench/selftest.py sizes cases       four machines; what a case can rely on
     sudo scripts/mesh-bench/selftest.py first             the first packets through a new network
-    sudo scripts/mesh-bench/selftest.py udp               the case that measures without ssh
+    sudo scripts/mesh-bench/selftest.py udp wakeups       the cases that measure without ssh
     sudo scripts/mesh-bench/selftest.py kill              ends of runs and networks by force
     sudo scripts/mesh-bench/selftest.py together refused  several at the same time; a host that says no
     sudo scripts/mesh-bench/selftest.py baseline          ssh, for comparison with the mesh
@@ -556,6 +556,25 @@ def check_udp():
     check(result.returncode == 3, "udp: it does not run where 20 Mbit/s do not fit")
 
 
+def check_wakeups():
+    """Three times the same, for a program of the host that wakes up 50 times a second for 2 ms."""
+    with subprocess.Popen([sys.executable, "-I", str(HERE / "lib/probe.py"), "wake", "50", "2"]) as known:
+        try:
+            programs = f"{Path(sys.executable).name} -I {HERE}/lib/probe.py wake"
+            result = run(RUN, "wan", "wakeups", "wakeups", "wakeups", "TIME=15", f"WATCH_known={programs}")
+        finally:
+            known.kill()
+    rows = [(row["metric"], row["max"]) for row in map(json.loads, result.stdout.splitlines())]
+    for metric, wanted, unit in (("known-voluntary", 3000, "times a minute"), ("known-cpu", 10, "%")):
+        found = [value for name, value in rows if name == metric]
+        check(len(found) == 3, f"wakeups: three runs{'' if len(found) == 3 else ': ' + result.stderr}")
+        for value in found:
+            near(value, wanted, f"wakeups: {metric}", unit)
+    for wrong, text in (([], "say what to watch"), (["WATCH_x=no-such-program"], "no process runs 'no-such-program'")):
+        result = run(RUN, "wan", "wakeups", "TIME=1", *wrong)
+        check(result.returncode == 1 and not result.stdout and text in result.stderr, f"wakeups: without a program there is no result, but: {text}")
+
+
 # --- Several at the same time, and a host that says no -----------------------------------------------
 
 
@@ -747,6 +766,7 @@ def main(names):
         "first": check_first,
         "cases": check_cases,
         "udp": check_udp,
+        "wakeups": check_wakeups,
         "together": check_together,
         "refused": check_refused,
         "kill": check_kills,

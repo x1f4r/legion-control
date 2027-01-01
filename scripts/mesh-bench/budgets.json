@@ -14,6 +14,7 @@
     {"case": "mesh-udp", "profile": ["lan", "wan", "loss"], "metric": "up-lost", "unit": "%", "stat": "max", "times": 1.05, "of": {"case": "udp", "metric": "up-lost"}, "why": "the same the other way"},
     {"case": "mesh-udp", "profile": ["lan", "wan", "loss"], "metric": "down-delay-p99", "unit": "ms", "stat": "max", "times": 1, "plus": 10, "of": {"case": "udp", "metric": "down-delay-p99"}, "why": "99 % of the packets are at most 10 ms later than plain ones"},
     {"case": "mesh-udp", "profile": ["lan", "wan", "loss"], "metric": "up-delay-p99", "unit": "ms", "stat": "max", "times": 1, "plus": 10, "of": {"case": "udp", "metric": "up-delay-p99"}, "why": "the same the other way"},
+    {"case": "wakeups", "profile": "wan", "metric": "mesh-voluntary", "unit": "1/min", "stat": "p50", "times": 1, "of": {"case": "wakeups", "metric": "tailscaled-voluntary"}, "why": "guard and node wake up less often than Tailscale on the same host at the same time"},
     {"case": "mesh-idle", "profile": "wan", "metric": "closed", "unit": "s", "stat": "max", "max": 121, "why": "no connection to a machine after two minutes without use; a second for the goodbye"},
     {"case": "mesh-bytes", "profile": "lan", "metric": "sys-info-in", "unit": "B", "stat": "p50", "max": 600, "why": "the reply of sys.info"},
     {"case": "mesh-bytes", "profile": "lan", "metric": "listing-in", "unit": "B", "stat": "p50", "max": 40000, "why": "a folder of 2,000 entries"},
@@ -26,7 +27,7 @@
   "elsewhere": [
     {"budget": "a restart of the node takes less than 2 s on a local network", "measured_by": "acceptance on real machines"},
     {"budget": "guard and node use at most 30 MB when idle, a holder 5 MB and 4 MB of scrollback", "measured_by": "legion node status"},
-    {"budget": "at most 0.1 % of a CPU when idle", "measured_by": "a sample of one hour"},
+    {"budget": "at most 0.1 % of a CPU when idle", "measured_by": "the case wakeups with TIME=3600, as mesh-cpu"},
     {"budget": "at most 2 MB a day for the link to the relay", "measured_by": "a sample of 24 hours"},
     {"budget": "a request of 100 bytes grows by at most 5", "measured_by": "unit test"},
     {"budget": "the list of tools once for each version", "measured_by": "unit test"},

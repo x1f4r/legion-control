@@ -202,7 +202,7 @@ supervise() {
   # shellcheck disable=SC2016
   setpriv --pdeathsig KILL bash -c '[[ "$PPID" == "$1" ]] && echo 0 >"$2/cgroup.procs" && shift 2 && exec "$@"' - \
     "$$" "$groups/keeper" \
-    unshare --net --mount --uts --pid --fork --kill-child=KILL --mount-proc --propagation private \
+    unshare --net --mount --uts --pid --fork --kill-child=KILL --propagation private \
     bash "$HERE/net.sh" __keep "$groups" "$profile" "$machines" "$outside" 8<&- 7>"$directory/ready" &
   parent=$!
   until pgrep -P "$parent" -f -- __keep >"$directory/keeper.new"; do
@@ -347,6 +347,11 @@ keep() {
   mkdir -p "$B"/{ns,etc,home,bin,ssh} /run/{me,sshd,netns,lock}
   cp -r "$HERE/lib" "$HERE/cases" "$B/"
   chmod -R a+rX "$B/lib" "$B/cases"
+  # /proc is still that of the host. The case `wakeups` looks at programs there, and nobody else does.
+  mkdir -m 700 "$B/host"
+  mkdir "$B/host/proc"
+  mount --bind -o ro /proc "$B/host/proc"
+  mount -t proc proc /proc
 
   BENCH_UID="${SUDO_UID:-1000}" BENCH_GID="${SUDO_GID:-1000}"
   if [[ "$BENCH_UID" == 0 ]]; then BENCH_UID=1000 BENCH_GID=1000; fi
