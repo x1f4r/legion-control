@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 /// What a tool can do to the machine, which is what policy rules and MCP annotations are written
@@ -21,10 +21,17 @@ pub enum Effect {
     Power,
     /// Changes Legion itself: its tools, its policy, its fleet.
     Admin,
+    /// An effect this version has no name for, which a tool of a newer version can have.
+    ///
+    /// It sorts after the others because nothing is known about how far it reaches, and no rule
+    /// allows it. Only [`Effect::from_wire`] makes it: a policy, an extension or an argument that
+    /// names an effect wrongly is a mistake, and is still refused as one.
+    #[serde(skip_deserializing)]
+    Unknown,
 }
 
 impl Effect {
-    /// Every effect, from the mildest to the widest.
+    /// Every effect this version knows, from the mildest to the widest.
     pub const ALL: [Effect; 6] = [
         Effect::Read,
         Effect::Write,
@@ -43,8 +50,19 @@ impl Effect {
             Effect::Destroy => "destroy",
             Effect::Power => "power",
             Effect::Admin => "admin",
+            Effect::Unknown => "unknown",
         }
     }
+
+    /// The effect another machine calls `text`: [`Effect::Unknown`] when this version has no such
+    /// effect, so one new tool there does not make its whole tool list unreadable here.
+    pub fn from_wire(text: &str) -> Effect {
+        text.parse().unwrap_or(Effect::Unknown)
+    }
+}
+
+fn effect_from_wire<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Effect, D::Error> {
+    String::deserialize(deserializer).map(|text| Effect::from_wire(&text))
 }
 
 impl fmt::Display for Effect {
@@ -77,7 +95,9 @@ pub struct ToolSpec {
     pub name: String,
     /// What the tool does and when to reach for it, for a person or an agent choosing a tool.
     pub description: String,
-    /// What the tool can do to the machine.
+    /// What the tool can do to the machine, [`Effect::Unknown`] when it comes from a machine whose
+    /// version knows an effect this one does not.
+    #[serde(deserialize_with = "effect_from_wire")]
     pub effect: Effect,
     /// A JSON Schema for the one object the tool takes.
     pub input_schema: Value,

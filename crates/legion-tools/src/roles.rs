@@ -4,7 +4,7 @@
 
 use legion_core::policy::{OWNER, Policy, Role, Rule};
 use legion_core::proto::{Effect, ToolSpec};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Plain-English explanation used whenever a credential tool or `legion pair` refuses or warns
 /// about an owner-strength role (any role that allows an `admin` tool, or built-in `owner`).
@@ -20,11 +20,20 @@ pub struct RoleSummary {
     pub description: String,
     /// Strongest known effect allowed by this role, or `null` when no known effect can be stated
     /// (empty allow list, or an allow rule matching no live tool on this node without a stronger
-    /// known effect).
+    /// known effect). [`Effect::Unknown`] when a machine of a newer version names one this version
+    /// does not have.
+    #[serde(default, deserialize_with = "strongest_from_wire")]
     pub strongest_effect: Option<Effect>,
     /// `true` when this role is `owner` or allows any `admin` tool (making it as strong as
     /// `owner`).
     pub owner_strength: bool,
+}
+
+fn strongest_from_wire<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Effect>, D::Error> {
+    let name = Option::<String>::deserialize(deserializer)?;
+    Ok(name.map(|name| Effect::from_wire(&name)))
 }
 
 struct RoleEffects {
@@ -51,7 +60,9 @@ fn analyze_role(role: &Role, specs: &[ToolSpec]) -> RoleEffects {
     };
 
     let spec_allowed = |spec: &ToolSpec| -> bool {
-        !role.deny.iter().any(|rule| rule.matches(spec))
+        // No rule allows a tool of an unknown effect, see `Policy::authorize_name`.
+        spec.effect != Effect::Unknown
+            && !role.deny.iter().any(|rule| rule.matches(spec))
             && role.allow.iter().any(|rule| rule.matches(spec))
     };
 
@@ -88,7 +99,9 @@ fn analyze_role(role: &Role, specs: &[ToolSpec]) -> RoleEffects {
             if explicitly_denied {
                 return false;
             }
-            !specs.iter().any(|spec| rule.matches(spec))
+            !specs
+                .iter()
+                .any(|spec| spec.effect != Effect::Unknown && rule.matches(spec))
         }
     });
 
@@ -279,4 +292,65 @@ pub fn role_choices(policy: &Policy, specs: &[ToolSpec]) -> Vec<(String, String)
         .into_iter()
         .map(|summary| (summary.name, summary.description))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use legion_core::config::parse;
+    use serde_json::json;
+
+    use super::*;
+
+    fn specs() -> Vec<ToolSpec> {
+        [
+            ("fs.read", Effect::Read),
+            ("fs.write", Effect::Write),
+            ("fleet.add", Effect::Admin),
+            ("moon.shine", Effect::Unknown),
+        ]
+        .into_iter()
+        .map(|(name, effect)| ToolSpec {
+            name: name.to_owned(),
+            description: String::new(),
+            effect,
+            input_schema: json!({"type": "object"}),
+        })
+        .collect()
+    }
+
+    #[test]
+    fn a_rule_that_only_names_a_tool_of_an_unknown_effect_promises_nothing() {
+        let text = b"[roles.lunar]\nallow = [\"effect:read\", \"moon.*\"]\n";
+        let policy: Policy = parse(Path::new("policy.toml"), text).unwrap();
+        let summaries = role_summaries(&policy, &specs());
+        let lunar = summaries.iter().find(|role| role.name == "lunar").unwrap();
+        assert_eq!(lunar.strongest_effect, None);
+        assert_eq!(
+            lunar.description,
+            "custom (unknown tool effect: effect:read, moon.*)"
+        );
+    }
+
+    #[test]
+    fn a_role_summary_from_a_newer_machine_is_read() {
+        let summary = |strongest: serde_json::Value| {
+            serde_json::from_value::<RoleSummary>(json!({
+                "name": "operator",
+                "description": "",
+                "strongest_effect": strongest,
+                "owner_strength": false,
+            }))
+        };
+        assert_eq!(
+            summary(json!("exec")).unwrap().strongest_effect,
+            Some(Effect::Exec)
+        );
+        assert_eq!(
+            summary(json!("future")).unwrap().strongest_effect,
+            Some(Effect::Unknown)
+        );
+        assert_eq!(summary(json!(null)).unwrap().strongest_effect, None);
+    }
 }

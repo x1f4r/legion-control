@@ -134,6 +134,54 @@ fn effects_are_lower_case_words() {
 }
 
 #[test]
+fn a_tool_of_an_effect_from_a_newer_version_does_not_spoil_the_tool_list() {
+    let list: ToolList<ToolSpec> = serde_json::from_value(json!({"tools": [
+        {"name": "fs.read", "description": "", "effect": "read", "input_schema": {}},
+        {"name": "moon.shine", "description": "", "effect": "future", "input_schema": {}},
+        {"name": "meta.init", "description": "", "effect": "admin", "input_schema": {}},
+    ]}))
+    .unwrap();
+    let effects: Vec<Effect> = list.tools.iter().map(|tool| tool.effect).collect();
+    assert_eq!(effects, [Effect::Read, Effect::Unknown, Effect::Admin]);
+
+    // Passed on, it is spelled one way, which the next machine reads as unknown again.
+    let passed_on = serde_json::to_value(&list).unwrap();
+    assert_eq!(passed_on["tools"][1]["effect"], json!("unknown"));
+    assert_eq!(
+        serde_json::from_value::<ToolList<ToolSpec>>(passed_on).unwrap(),
+        list
+    );
+
+    // An effect that is not a name at all is a broken reply, not a newer one.
+    let broken = json!({"tools": [
+        {"name": "fs.read", "description": "", "effect": 7, "input_schema": {}},
+    ]});
+    assert!(serde_json::from_value::<ToolList<ToolSpec>>(broken).is_err());
+}
+
+#[test]
+fn an_unknown_effect_sorts_last_and_nobody_can_ask_for_it_by_name() {
+    assert!(
+        Effect::ALL.iter().all(
+            |effect| *effect < Effect::Unknown && Effect::from_wire(effect.as_str()) == *effect
+        )
+    );
+    assert_eq!(Effect::Unknown.to_string(), "unknown");
+    for name in ["unknown", "future", "", "Read"] {
+        assert_eq!(Effect::from_wire(name), Effect::Unknown, "{name:?}");
+        assert!(name.parse::<Effect>().is_err(), "{name:?}");
+        assert!(
+            serde_json::from_value::<Effect>(json!(name)).is_err(),
+            "{name:?}"
+        );
+        assert!(
+            serde_json::from_value::<ToolFilter>(json!({"effect": name})).is_err(),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
 fn a_tool_spec_carries_its_schema_as_json() {
     pin(
         ToolSpec {

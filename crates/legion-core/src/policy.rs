@@ -534,6 +534,10 @@ impl Policy {
     /// is `None` (a tool that exists only on another node whose effect could not be determined),
     /// any matching `deny` rule or any `deny` rule over an effect refuses the call, and only a
     /// wildcard `*` rule in `allow` permits it.
+    ///
+    /// A tool whose effect is [`Effect::Unknown`] is refused to everybody, `*` or not: no rule was
+    /// written with it in mind. The owner, who is denied nothing, is told that this version is too
+    /// old for it.
     pub fn authorize_name(
         &self,
         principal: &str,
@@ -543,6 +547,30 @@ impl Policy {
     ) -> Result<Grant, ErrorBody> {
         let grant = self.grant(principal, paths);
         let role = &grant.role;
+        let denied = |message: String, hint: &str| {
+            ErrorBody::new(ErrorCode::Denied, message)
+                .with_hint(hint)
+                .with_details(json!({"principal": principal, "role": role, "tool": tool}))
+        };
+        if effect == Some(Effect::Unknown) {
+            return Err(if role == OWNER {
+                ErrorBody::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "{tool} is a tool of a newer version of legion: what it can do is not known to this one, so it cannot be called from here."
+                    ),
+                )
+                .with_hint("Update legion on this machine, or run the tool on the machine that has it.")
+                .with_details(json!({"tool": tool}))
+            } else {
+                denied(
+                    format!(
+                        "{principal} may not use {tool}: what it can do is not known to this version of legion, so no rule of the role {role} can allow it."
+                    ),
+                    "Ask the owner of this machine to update legion on it.",
+                )
+            });
+        }
         if let Some(effect) = effect {
             let matches_rule = |rule: &Rule| rule.matches_tool(tool, effect);
             if let Some(rule) = grant.rules.deny.iter().find(|rule| matches_rule(rule)) {
@@ -781,6 +809,10 @@ impl Grant {
     }
 
     pub(crate) fn allows_tool(&self, name: &str, effect: Effect) -> bool {
+        // The owner sees such a tool, and hears from its call that this version is too old for it.
+        if effect == Effect::Unknown && self.role != OWNER {
+            return false;
+        }
         let matches = |rule: &Rule| rule.matches_tool(name, effect);
         !self.rules.deny.iter().any(matches) && self.rules.allow.iter().any(matches)
     }
@@ -789,6 +821,9 @@ impl Grant {
     /// decides: a rule for the effect, or `*`, which covers every tool, allows it, and the same in
     /// `deny` forbids it. A rule that names some tools says nothing about the effect as a whole.
     pub fn allows_effect(&self, effect: Effect) -> bool {
+        if effect == Effect::Unknown && self.role != OWNER {
+            return false;
+        }
         let covers = |rule: &Rule| match rule {
             Rule::Effect(of) => *of == effect,
             Rule::Tools(pattern) => pattern.chars().all(|c| c == '*'),
@@ -3203,6 +3238,32 @@ paths = ["~/projects/**"]
         assert!(error("[roles.owner]\nallow = []\n").contains("built-in"));
         assert!(error("[principals.owner]\nrole = \"nobody\"\n").contains("built in"));
         assert!(error("default = \"phone\"\n").contains("phone"));
+    }
+
+    #[test]
+    fn a_tool_of_an_unknown_effect_is_denied_to_all_and_unsupported_for_the_owner() {
+        let policy = policy(
+            "[principals.laptop]\nrole = \"owner\"\n\
+             [principals.phone]\nrole = \"everything\"\n\
+             [principals.tv]\nrole = \"named\"\n\
+             [roles.everything]\nallow = [\"*\"]\n\
+             [roles.named]\nallow = [\"moon.shine\"]\n",
+        );
+        let shine = spec("moon.shine", Effect::from_wire("future"));
+        for who in ["owner", "laptop"] {
+            let error = policy.authorize(who, &shine, &nowhere()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unsupported, "{who}");
+            assert!(error.message.contains("moon.shine"), "{}", error.message);
+            assert!(error.hint.unwrap().contains("Update legion"));
+            assert!(policy.grant(who, &nowhere()).allows(&shine), "{who}");
+        }
+        for who in ["phone", "tv", "stranger", "nobody"] {
+            let error = policy.authorize(who, &shine, &nowhere()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Denied, "{who}");
+            let grant = policy.grant(who, &nowhere());
+            assert!(!grant.allows(&shine), "{who}");
+            assert!(!grant.allows_effect(Effect::Unknown), "{who}");
+        }
     }
 
     #[test]
