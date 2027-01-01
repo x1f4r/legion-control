@@ -628,6 +628,8 @@ filesTabTest(
   },
 );
 
+const names = (page) =>
+  page.locator('.split-right a[data-entry-path]').evaluateAll((rows) => rows.map((row) => row.getAttribute('aria-label')));
 const places = (page) =>
   page
     .locator('.split a.row, .split a.tile')
@@ -683,6 +685,48 @@ filesTabTest(
     await page.locator('.folder-select').click();
     await page.locator('.selection-tools').waitFor();
     assert.equal(await places(page), before, 'choosing files must not move them');
+  },
+);
+
+filesTabTest(
+  'wide window: files dragged onto a folder move there, can come back, and go to another machine',
+  { width: 1180, height: 760 },
+  async ({ server, page }) => {
+    await page.goto(`${server.url}/?mock#/files/tower//home/me/Documents`, { waitUntil: 'domcontentloaded' });
+    await page.locator('a.row', { hasText: 'README.md' }).waitFor();
+    const centre = async (selector) => {
+      const box = await page.locator(selector).first().boundingBox();
+      return [box.x + box.width / 2, box.y + box.height / 2];
+    };
+    const drag = async (name, target) => {
+      await page.mouse.move(...(await centre(`a.row[aria-label="${name}"]`)));
+      await page.mouse.down();
+      await page.mouse.move(...(await centre(target)), { steps: 10 });
+      await page.locator('.drop-target').waitFor();
+      assert.equal((await page.locator('.file-drag').innerText()).trim(), name);
+    };
+    const folder = 'a.row[data-kind="folder"]';
+
+    // Escape gives up: nothing moves and nothing opens.
+    await drag('README.md', folder);
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    assert.equal(await page.locator('.file-drag, .drop-target').count(), 0);
+    assert.ok((await names(page)).includes('README.md'));
+    assert.match(page.url(), /Documents$/);
+
+    await drag('README.md', folder);
+    await page.mouse.up();
+    await page.getByText('Moved README.md to Empty.').waitFor();
+    await page.locator('a.row[aria-label="README.md"]').waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: 'Undo' }).click();
+    await page.locator('a.row[aria-label="README.md"]').waitFor();
+
+    // Another machine needs a choice of folder, so it opens Send to with that machine chosen.
+    await drag('README.md', '.split-left [data-drop-machine="pi"]');
+    await page.mouse.up();
+    await page.locator('.sheet h2', { hasText: 'Send README.md' }).waitFor();
+    await page.locator('.sheet [aria-checked="true"]', { hasText: 'pi' }).waitFor();
   },
 );
 

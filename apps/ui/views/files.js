@@ -73,7 +73,8 @@ import {
 } from './files-sheets.js';
 import { FileName, FileNameList } from './file-name.js';
 import { FilesViewer } from './files-viewer.js';
-import { sendWithinMachine } from '../lib/files-local.js';
+import { canDropInto, sendWithinMachine } from '../lib/files-local.js';
+import { useFileDrag } from './files-drag.js';
 import { FolderPath, SelectSlot, folderOrder, nextAfterDelete, useFolderNavigation } from './folder-navigation.js';
 import { SplitView } from './split-view.js';
 
@@ -1944,6 +1945,8 @@ export function FilesHome({
                     class=${missing ? 'tile missing' : 'tile'}
                     href=${href}
                     draggable=${false}
+                    data-drop-machine=${item.machine}
+                    data-drop-path=${item.kind === 'dir' && !missing ? item.path : undefined}
                     aria-label=${label}
                     title=${label}
                     onPointerDown=${(e) => pinnedLongPress.start(e, item)}
@@ -2049,6 +2052,8 @@ export function FilesHome({
               class=${cls}
               href=${href}
               draggable=${false}
+              data-drop-machine=${m.name}
+              data-drop-path=${m.reachable ? '~' : undefined}
               onClick=${(e) => {
                 e.preventDefault();
                 onNavigate(href);
@@ -5244,6 +5249,47 @@ export function FilesView({
       finishLocalSend(machine, result, { undone: true });
     }
   }
+
+  const resolveDrop = (target) => {
+    const machine = target.machine || activeFolderMachine;
+    return { machine, path: target.path === '~' ? folderChanges?.getHome?.(machine) || '~' : target.path };
+  };
+
+  // Drag onto a folder of this machine to move it there, with Ctrl or Option to copy. Onto another
+  // machine it opens Send to with that place filled in, because a transfer takes time and space.
+  useFileDrag({
+    enabled: Boolean(
+      activeFolderMachine && (folderCaps?.hasMove || folderCaps?.hasCopy || folderCaps?.hasTransfer),
+    ),
+    getItems(path) {
+      const entry = folderEntries.find((e) => e.path === path);
+      if (!entry) return null;
+      if (filesState.selecting && filesState.selectedPaths.has(path)) {
+        return folderEntries.filter((e) => filesState.selectedPaths.has(e.path));
+      }
+      return [entry];
+    },
+    canDrop(target, items) {
+      const to = resolveDrop(target);
+      if (to.machine !== activeFolderMachine) return Boolean(folderCaps?.hasTransfer);
+      return Boolean(folderCaps?.hasMove || folderCaps?.hasCopy) && canDropInto(to.path, items);
+    },
+    async onDrop(target, items, { copy }) {
+      const to = resolveDrop(target);
+      if (to.machine !== activeFolderMachine) {
+        filesActions.openSheet({
+          kind: 'send', sourceMachine: activeFolderMachine, items, dest: to.machine, dir: to.path === '~' ? null : to.path,
+        });
+        return;
+      }
+      const isMove = folderCaps.hasMove && !(copy && folderCaps.hasCopy);
+      if (filesState.selecting) filesActions.endSelect();
+      const result = await sendWithinMachine({
+        machine: to.machine, items, targetDir: to.path, isMove, link, capsStore, folderChanges, technical, deviceNoun,
+      });
+      finishLocalSend(to.machine, result);
+    },
+  });
 
   const openItemSheet = useCallback(
     (machine, entry, { canSelect = false } = {}) => {

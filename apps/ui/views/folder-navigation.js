@@ -40,6 +40,7 @@ export function FolderPath({ machine, path, crumbs, onNavigate, onSelect = null,
     <nav class="where folder-path" aria-label="Where this folder is">
       ${parent && html`
         <button type="button" class="folder-up" disabled=${selecting} aria-label="Up one folder" title="Up one folder"
+          data-drop-path=${parent}
           aria-keyshortcuts="Alt+ArrowUp Meta+ArrowUp"
           onClick=${() => onNavigate(machine, parent)}>
           <${Icon} name="up" />
@@ -53,6 +54,7 @@ export function FolderPath({ machine, path, crumbs, onNavigate, onSelect = null,
             : html`
                 <a
                   href=${routeHref({ section: 'files', view: 'folder', machine, path: crumb.path })}
+                  data-drop-path=${crumb.path}
                   onClick=${(e) => {
                     e.preventDefault();
                     onNavigate(machine, crumb.path);
