@@ -272,6 +272,10 @@ fn main() -> ExitCode {
     legion_testkit::main(tests, |test| test())
 }
 
+/// Before any mode of [`helper`]: the machine reports another boot than this one, so it counts as
+/// another machine, although it has the same files.
+const OTHER_BOOT: &str = "other-boot:";
+
 /// The connector the nodes' `fleet.toml` names: `<mode> <legion> <legion_home> <home> [extra…]
 /// <subcommand>`, the last word being `rpc` or, for a stream pipe, `stream`.
 fn helper(args: &[String]) -> ExitCode {
@@ -287,7 +291,17 @@ fn helper(args: &[String]) -> ExitCode {
         .env("USERPROFILE", home)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME");
-    match mode.as_str() {
+    let mode = match mode.strip_prefix(OTHER_BOOT) {
+        Some(mode) => {
+            if subcommand == "rpc" {
+                let boot = Path::new(home).join("other-boot");
+                command.env("LEGION_TEST_BOOT_ID_FILE", boot);
+            }
+            mode
+        }
+        None => mode,
+    };
+    match mode {
         "node" => exit_of(command.status().unwrap()),
         // A node that reads its boot id from this file, and knows none when there is no such file.
         "boot" => exit_of(
@@ -1203,6 +1217,9 @@ fn config_of(home: &Home) -> PathBuf {
 fn fleet(from: &Home, machines: &[(&str, &Home, &str, Vec<String>)]) {
     let mut text = String::new();
     for (name, target, mode, extra) in machines {
+        if mode.starts_with(OTHER_BOOT) {
+            fs::write(target.home().join("other-boot"), "another boot").unwrap();
+        }
         let mut argv = vec![
             std::env::current_exe()
                 .unwrap()
@@ -5811,18 +5828,31 @@ fn a_move_into_its_own_source_under_another_name_changes_nothing() {
     let (named, twin) = ("~/src", "twin:~/src");
     let same = "refer to the same";
     let unknown = "could not be checked whether the destination is a part of the source";
+    let one = "are one machine, and the destination is the source or inside it";
     for (mode, extra, folders, from, to, said) in [
-        ("node", None, 1, twin, named, same),
-        ("node", None, 1, named, twin, same),
+        // The boot they report tells, and no marker is needed.
+        ("node", None, 1, twin, named, one),
+        ("node", None, 1, named, twin, one),
+        ("few-probed", Some(0), 1, twin, named, one),
+        // Without that, as where a folder is shared, the marker does.
+        ("other-boot:node", None, 1, twin, named, same),
+        ("other-boot:node", None, 1, named, twin, same),
         // It could not be asked, or was no answer.
-        ("few-probed", Some(0), 1, twin, named, unknown),
-        ("inconclusive-probe", None, 1, named, twin, unknown),
+        ("other-boot:few-probed", Some(0), 1, twin, named, unknown),
+        (
+            "other-boot:inconclusive-probe",
+            None,
+            1,
+            named,
+            twin,
+            unknown,
+        ),
         // It was seen, which is an answer wherever it was.
-        ("network-fs-peer", None, 1, named, twin, same),
-        ("unknown-fs-peer", None, 1, named, twin, same),
+        ("other-boot:network-fs-peer", None, 1, named, twin, same),
+        ("other-boot:unknown-fs-peer", None, 1, named, twin, same),
         // It is gone by the time it is looked for, or just not yet.
         (
-            "unconfirmed-probe-peer",
+            "other-boot:unconfirmed-probe-peer",
             None,
             1,
             named,
@@ -5830,7 +5860,14 @@ fn a_move_into_its_own_source_under_another_name_changes_nothing() {
             "Cannot move",
         ),
         // It is in the last of more folders than are asked about at once.
-        ("few-probed", Some(20_000), 20_001, twin, named, same),
+        (
+            "other-boot:few-probed",
+            Some(20_000),
+            20_001,
+            twin,
+            named,
+            same,
+        ),
     ] {
         let extra = extra.iter().map(i32::to_string).collect();
         fleet(&laptop, &[("twin", &laptop, mode, extra)]);
@@ -5859,7 +5896,7 @@ fn a_move_into_its_own_source_under_another_name_changes_nothing() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fleet(&laptop, &[("twin", &laptop, "node", vec![])]);
+        fleet(&laptop, &[("twin", &laptop, "other-boot:node", vec![])]);
         let src = laptop.home().join("closed");
         fs::create_dir_all(src.join("a")).unwrap();
         fs::write(src.join("a/file"), b"x").unwrap();
@@ -5895,7 +5932,12 @@ fn a_move_that_cannot_be_told_from_its_source_keeps_all_of_it() {
     let laptop = node("laptop");
     fleet(
         &laptop,
-        &[("twin", &laptop, "few-probed", vec!["0".to_owned()])],
+        &[(
+            "twin",
+            &laptop,
+            "other-boot:few-probed",
+            vec!["0".to_owned()],
+        )],
     );
     let src = laptop.home().join("src");
     fs::create_dir_all(src.join("a")).unwrap();
