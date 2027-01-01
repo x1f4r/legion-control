@@ -13,9 +13,12 @@
 //!   the way, a forwarded agent, screen or port, delegated credentials, a command to run locally.
 //! - **The user's own setting wins.** If their configuration sets `ControlMaster` or `ControlPath`,
 //!   nothing is added.
-//! - **A connection is not used for long.** It ends [`IDLE`] after its last session, and takes no
+//! - **A connection is not used for long.** It ends [`IDLE`] after its last session, and gets no
 //!   new ones after [`AGE`], so a key, an `authorized_keys` line or a host key that changed is
 //!   looked at again by then however busy the connection is.
+//! - **Giving one up is removing its socket.** Sessions that run over it go on, and it ends when
+//!   they do. Since every connection has a socket of its own, whoever does that can neither hit the
+//!   one that replaces it nor has to wait for anybody.
 //! - **A dead connection costs a moment, not the call, and a slow machine costs nothing.** What is
 //!   opened over a connection that was already there has to answer before anything is asked of it.
 //!   If that takes long, a new connection is tried beside it and the first to answer is used (see
@@ -39,73 +42,98 @@ const IDLE: Duration = Duration::from_secs(120);
 /// For how long new sessions join a connection.
 const AGE: Duration = Duration::from_secs(600);
 
-/// The longest `ssh -G`, `ssh -O stop` or waiting for another process that does the latter may
-/// take. All are local.
+/// The longest `ssh -G` may take. It connects to nothing.
 const LOCAL_LIMIT: Duration = Duration::from_secs(2);
 
 /// The longest socket path: macOS takes 103 bytes, and ssh first binds the path with 17 more.
 const LONGEST_SOCKET: usize = 103 - 17;
 
-/// Held while a connection is taken out of use.
-const LOCK: &str = "lock";
+/// How long after [`AGE`] the socket of a connection is removed, so that whoever chose it just
+/// before still finds it.
+const GRACE: Duration = Duration::from_secs(60);
 
-/// What the lock file of a transfer's connection adds to the name of its socket.
-const LANE: &str = ".use";
-
-/// Where the connection for one `ssh` is, and which one was there already.
+/// Where the connection for one `ssh` is, and whether it was there already.
 #[derive(Debug)]
 pub(crate) struct Shared {
-    socket: PathBuf,
-    found: Option<Found>,
+    socket: Socket,
+    found: bool,
     /// Held for as long as a transfer uses the connection.
     lane: Option<FileLock>,
 }
 
-/// What tells the socket of one connection from that of a later one with the same name. A file
-/// system may give the number of a removed file to the next one, so the time is part of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Found {
-    file: (u64, u64),
-    made: SystemTime,
+/// The socket of one connection: what it is for, and a number that grows with each that replaces
+/// another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Socket {
+    dir: PathBuf,
+    stem: String,
+    number: u64,
 }
 
-impl Found {
-    fn at(socket: &Path) -> Option<Found> {
-        let meta = std::fs::symlink_metadata(socket).ok()?;
-        Some(Found {
-            file: file_id(&meta),
-            made: meta.modified().ok()?,
+impl Socket {
+    fn path(&self) -> PathBuf {
+        self.dir.join(format!("{}-{:09x}", self.stem, self.number))
+    }
+
+    /// The one in `dir` whose name is `name`.
+    fn named(dir: &Path, name: &str) -> Option<Socket> {
+        let (stem, number) = name.split_once('-')?;
+        let hash = stem.strip_prefix(['r', 's'])?;
+        let is_hex = |text: &str| text.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if hash.len() != STEM_DIGITS || !is_hex(hash) || number.len() != 9 || !is_hex(number) {
+            return None;
+        }
+        Some(Socket {
+            dir: dir.to_path_buf(),
+            stem: stem.to_owned(),
+            number: u64::from_str_radix(number, 16).ok()?,
         })
     }
 
-    /// Whether the connection may take new sessions. A time in the future says nothing about that.
-    fn is_young(&self) -> bool {
-        self.made.elapsed().is_ok_and(|age| age < AGE)
+    /// The next one after `last`. Processes that start at about the same time give the same answer,
+    /// so that one connection is left behind and not one for each.
+    fn next(dir: &Path, stem: &str, last: Option<u64>) -> Socket {
+        let seconds = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |now| now.as_secs());
+        Socket {
+            dir: dir.to_path_buf(),
+            stem: stem.to_owned(),
+            number: (seconds / 10).max(last.map_or(0, |last| last + 1)),
+        }
+    }
+
+    /// How old the connection is. `None` if its socket is gone or its time lies in the future.
+    fn age(&self) -> Option<Duration> {
+        let made = std::fs::symlink_metadata(self.path())
+            .ok()?
+            .modified()
+            .ok()?;
+        made.elapsed().ok()
     }
 }
 
-#[cfg(unix)]
-fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
-    use std::os::unix::fs::MetadataExt as _;
-    (meta.dev(), meta.ino())
-}
-
-#[cfg(not(unix))]
-fn file_id(_meta: &std::fs::Metadata) -> (u64, u64) {
-    (0, 0)
+/// Every socket in `dir`.
+fn sockets(dir: &Path) -> Vec<Socket> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| Socket::named(dir, entry.file_name().to_str()?))
+        .collect()
 }
 
 impl Shared {
     /// Whether the connection was there before this `ssh`, so it may be dead.
     pub(crate) fn was_there(&self) -> bool {
-        self.found.is_some()
+        self.found
     }
 
     /// The options that make `ssh` use this connection, or make it if it is not there.
     pub(crate) fn args(&self) -> Vec<String> {
         vec![
             "-S".to_owned(),
-            self.socket.to_string_lossy().into_owned(),
+            self.socket.path().to_string_lossy().into_owned(),
             "-o".to_owned(),
             "ControlMaster=auto".to_owned(),
             "-o".to_owned(),
@@ -118,41 +146,20 @@ impl Shared {
         self.lane.take()
     }
 
-    /// Takes the connection that was there out of use, unless another process already did.
-    /// Sessions that still run over it go on. What comes back is where to make the next one, or
-    /// `None` if this one is still in the way.
-    pub(crate) async fn retire(self, target: &str) -> Option<Shared> {
-        let Some(found) = self.found else {
-            return Some(self);
-        };
-        let lock = self.socket.with_file_name(LOCK);
-        let _lock = tokio::task::spawn_blocking(move || {
-            FileLock::acquire_private_timeout(lock, LockMode::Exclusive, LOCAL_LIMIT)
-        })
-        .await
-        .ok()?
-        .ok()?;
-        // Whoever held the lock before may have made room for a new connection, which is fine.
-        if Found::at(&self.socket) == Some(found) {
-            let args = [
-                "-O",
-                "stop",
-                "-S",
-                &self.socket.to_string_lossy(),
-                "--",
-                target,
-            ]
-            .map(str::to_owned);
-            let options = RunOptions::new(CommandSpec::argv("ssh", args)).timeout(LOCAL_LIMIT);
-            let _ = run(options).await;
-            // ssh removes the socket itself, unless nobody answers on it any more.
-            if Found::at(&self.socket) == Some(found) {
-                std::fs::remove_file(&self.socket).ok()?;
-            }
+    /// Gives up the connection that was there. What comes back is where to make the next one, or
+    /// `None` if this one cannot be given up, and would be found again.
+    pub(crate) fn retire(self) -> Option<Shared> {
+        match std::fs::remove_file(self.socket.path()) {
+            Ok(()) => {}
+            // Somebody else was faster.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
         }
+        let Socket { dir, stem, number } = self.socket;
         Some(Shared {
-            found: None,
-            ..self
+            socket: Socket::next(&dir, &stem, Some(number)),
+            found: false,
+            lane: self.lane,
         })
     }
 }
@@ -213,24 +220,27 @@ pub(crate) async fn first<T>(
 }
 
 /// The connection to share for `subcommand` on `target`, or `None` to connect as before. `args` are
-/// those of the `ssh` that will run, since a configuration can depend on them.
+/// those of the `ssh` that will run, since a configuration can depend on them, and `timeout` is for
+/// reaching the machine, of which this takes a part.
 pub(crate) async fn plan(
     config: &ConfigStore,
     state_dir: &Path,
     target: &str,
     args: &[String],
     subcommand: Subcommand,
+    timeout: Duration,
 ) -> Option<Shared> {
     if !cfg!(unix) || !config.get::<NodeFile>().is_ok_and(|node| node.ssh.reuse) {
         return None;
     }
     let dir = state_dir.join("ssh");
     // Before anything is run, since a directory that is too deep never changes.
-    if !fits_ssh(&socket_path(&dir, &[], subcommand)) {
+    if !fits_ssh(&Socket::next(&dir, &stem(&[], subcommand), None).path()) {
         return None;
     }
     let args = std::iter::once("-G".to_owned()).chain(args.iter().cloned());
-    let output = run(RunOptions::new(CommandSpec::argv("ssh", args)).timeout(LOCAL_LIMIT))
+    let limit = head_start(timeout).min(LOCAL_LIMIT);
+    let output = run(RunOptions::new(CommandSpec::argv("ssh", args)).timeout(limit))
         .await
         .ok()?;
     let resolved = &output.stdout.text;
@@ -253,33 +263,40 @@ pub(crate) async fn plan(
             .join("\n")
             .into_bytes(),
     ];
-    let socket = socket_path(&dir, &identity, subcommand);
+    let stem = stem(&identity, subcommand);
     let lane = match subcommand {
         Subcommand::Rpc => None,
-        Subcommand::Stream => Some(lane(&socket)?),
+        Subcommand::Stream => Some(lane(&dir, &stem)?),
     };
-    let found = Found::at(&socket);
-    let shared = Shared {
-        socket,
-        found,
-        lane,
-    };
-    match found {
-        Some(found) if found.is_young() => Some(shared),
-        Some(_) => shared.retire(target).await,
-        None => {
-            sweep(&dir);
-            takes_sockets(&shared.socket).then_some(shared)
-        }
+    let there = sockets(&dir);
+    let newest = there.iter().filter(|socket| socket.stem == stem);
+    if let Some(socket) = newest.max_by_key(|socket| socket.number) {
+        let found = Shared {
+            socket: socket.clone(),
+            found: true,
+            lane,
+        };
+        return match socket.age() {
+            Some(age) if age < AGE => Some(found),
+            _ => found.retire(),
+        };
     }
+    sweep(&there);
+    let socket = Socket::next(&dir, &stem, None);
+    takes_sockets(&socket.path()).then_some(Shared {
+        socket,
+        found: false,
+        lane,
+    })
 }
 
-/// The right to send a transfer over the connection at `socket`, or `None` while another has it:
-/// two at once over one connection take longer than each over its own.
-fn lane(socket: &Path) -> Option<FileLock> {
-    let mut path = socket.as_os_str().to_owned();
-    path.push(LANE);
-    FileLock::try_acquire(PathBuf::from(path), LockMode::Exclusive).ok()
+/// The right to send a transfer over the connections called `stem`, or `None` while another has it:
+/// two at once over one connection take longer than each over its own. The files are never removed,
+/// since a lock on a removed one keeps nobody out, so there is a fixed number of them, and now and
+/// then two that have nothing to do with each other use the same.
+fn lane(dir: &Path, stem: &str) -> Option<FileLock> {
+    let digits = stem.get(1..3)?;
+    FileLock::try_acquire(dir.join(format!("lane-{digits}")), LockMode::Exclusive).ok()
 }
 
 /// Where this process runs, as far as a connection depends on it. The `ssh` that holds one ends
@@ -350,14 +367,33 @@ fn may_share(resolved: &str) -> bool {
                 return false;
             }
             "localforward" | "remoteforward" | "dynamicforward" => return false,
+            "identityfile"
+            | "certificatefile"
+            | "identityagent"
+            | "userknownhostsfile"
+            | "globalknownhostsfile"
+            | "revokedhostkeys"
+                if !value.split_whitespace().all(is_same_for_everybody) =>
+            {
+                return false;
+            }
             _ => {}
         }
     }
     is_config
 }
 
-/// Names the socket after every part of `identity`.
-fn socket_path(dir: &Path, identity: &[&[u8]], subcommand: Subcommand) -> PathBuf {
+/// Whether a path in the configuration names one file whoever asks. `ssh -G` prints a variable of
+/// the environment as it is written, and a relative path depends on the current directory.
+fn is_same_for_everybody(path: &str) -> bool {
+    path == "none"
+        || path == "SSH_AUTH_SOCK"
+        || (path.starts_with(['/', '~']) && !path.contains('$'))
+}
+
+/// What the sockets of connections for `subcommand` with this `identity` are called, before the
+/// number. Every part of `identity` counts.
+fn stem(identity: &[&[u8]], subcommand: Subcommand) -> String {
     let kind = match subcommand {
         Subcommand::Rpc => 'r',
         Subcommand::Stream => 's',
@@ -367,19 +403,11 @@ fn socket_path(dir: &Path, identity: &[&[u8]], subcommand: Subcommand) -> PathBu
         hasher.update(&(part.len() as u64).to_le_bytes());
         hasher.update(part);
     }
-    let name = &hasher.finalize().to_hex()[..SOCKET_DIGITS];
-    dir.join(format!("{kind}{name}"))
+    format!("{kind}{}", &hasher.finalize().to_hex()[..STEM_DIGITS])
 }
 
 /// How much of the hash a socket's name has.
-const SOCKET_DIGITS: usize = 24;
-
-/// Whether `name` is one that [`socket_path`] gives.
-fn is_socket_name(name: &str) -> bool {
-    name.strip_prefix(['r', 's']).is_some_and(|hash| {
-        hash.len() == SOCKET_DIGITS && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-    })
-}
+const STEM_DIGITS: usize = 20;
 
 /// Whether `ssh` takes `socket` as it is written: it expands `%`, `$` and `~` in the path, and the
 /// system limits how long it may be.
@@ -393,27 +421,12 @@ fn fits_ssh(socket: &Path) -> bool {
     })
 }
 
-/// Removes the sockets of connections nobody may join any more, such as those of a configuration
-/// that changed, or left behind by an `ssh` that was killed. One that still listens only loses its
-/// name.
-fn sweep(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let (path, name) = (entry.path(), entry.file_name());
-        let name = name.to_str().unwrap_or_default();
-        if Found::at(&path).is_none_or(|found| found.is_young()) {
-            continue;
-        }
-        let unused = match name.strip_suffix(LANE) {
-            Some(name) => {
-                is_socket_name(name) && FileLock::try_acquire(&path, LockMode::Exclusive).is_ok()
-            }
-            None => is_socket_name(name),
-        };
-        if unused {
-            let _ = std::fs::remove_file(path);
+/// Gives up the connections among `there` that nobody may join any more, such as those of a
+/// configuration that changed, or whose `ssh` was killed.
+fn sweep(there: &[Socket]) {
+    for socket in there {
+        if socket.age().is_none_or(|age| age > AGE + GRACE) {
+            let _ = std::fs::remove_file(socket.path());
         }
     }
 }
@@ -453,7 +466,14 @@ mod tests {
     #[test]
     fn a_configuration_that_shares_or_belongs_to_one_login_is_left_alone() {
         assert!(may_share(PLAIN));
-        assert!(may_share(&format!("{PLAIN}controlpath none\n")));
+        for usual in [
+            "controlpath none",
+            "identityfile ~/.ssh/id_ed25519",
+            "identityagent SSH_AUTH_SOCK",
+            "userknownhostsfile /home/me/.ssh/known_hosts /home/me/.ssh/known_hosts2",
+        ] {
+            assert!(may_share(&format!("{PLAIN}{usual}\n")), "{usual}");
+        }
         for own in [
             "controlmaster auto",
             "controlmaster true",
@@ -469,6 +489,11 @@ mod tests {
             "forwardx11 yes",
             "gssapidelegatecredentials yes",
             "permitlocalcommand yes",
+            "identityfile ${KEY}",
+            "identityfile keys/mine",
+            "certificatefile ~/.ssh/${USER}-cert.pub",
+            "identityagent $AGENT",
+            "userknownhostsfile /home/me/known known",
         ] {
             let plain: String = PLAIN
                 .lines()
@@ -484,74 +509,70 @@ mod tests {
 
     #[test]
     fn a_socket_belongs_to_one_purpose_and_everything_it_is_named_after() {
-        let dir = Path::new("/home/me/.local/state/legion/ssh");
-        let path = |identity: &[&[u8]], subcommand| socket_path(dir, identity, subcommand);
-        let first = path(&[b"pi", b"agent"], Subcommand::Rpc);
-        assert_eq!(first, path(&[b"pi", b"agent"], Subcommand::Rpc));
-        assert!(fits_ssh(&first), "{}", first.display());
-        assert!(is_socket_name(first.file_name().unwrap().to_str().unwrap()));
+        let first = stem(&[b"pi", b"agent"], Subcommand::Rpc);
+        assert_eq!(first, stem(&[b"pi", b"agent"], Subcommand::Rpc));
         for other in [
-            path(&[b"pi", b"other"], Subcommand::Rpc),
-            path(&[b"pia", b"gent"], Subcommand::Rpc),
-            path(&[b"pi", b"agent"], Subcommand::Stream),
+            stem(&[b"pi", b"other"], Subcommand::Rpc),
+            stem(&[b"pia", b"gent"], Subcommand::Rpc),
+            stem(&[b"pi", b"agent"], Subcommand::Stream),
         ] {
             assert_ne!(first, other);
         }
+        let dir = Path::new("/home/me/.local/state/legion/ssh");
+        let socket = Socket::next(dir, &first, None);
+        assert!(fits_ssh(&socket.path()), "{}", socket.path().display());
+        let name = socket.path().file_name().unwrap().to_owned();
+        assert_eq!(Socket::named(dir, name.to_str().unwrap()), Some(socket));
+        for other in ["lane-0a", "notes", &first, &format!("{first}-12")] {
+            assert_eq!(Socket::named(dir, other), None, "{other}");
+        }
     }
 
-    fn at_age(path: &Path, age: Duration) -> std::io::Result<()> {
-        std::fs::File::create(path)?.set_modified(SystemTime::now() - age)
+    fn at_age(socket: &Socket, age: Duration) -> std::io::Result<()> {
+        std::fs::File::create(socket.path())?.set_modified(SystemTime::now() - age)
     }
 
-    #[tokio::test]
-    async fn only_the_connection_that_was_seen_is_retired() {
+    #[test]
+    fn giving_up_a_connection_leaves_the_one_that_replaced_it() {
         let home = tempfile::tempdir().unwrap();
-        let socket = home.path().join("socket");
-        at_age(&socket, Duration::from_secs(60)).unwrap();
-        let found = Found::at(&socket);
+        let old = Socket::next(home.path(), &stem(&[], Subcommand::Rpc), None);
+        at_age(&old, Duration::ZERO).unwrap();
+        // Two processes find the same dead connection.
         let seen = || Shared {
-            socket: socket.clone(),
-            found,
+            socket: old.clone(),
+            found: true,
             lane: None,
         };
-        assert!(seen().was_there());
-        // Another process was faster and made a new one.
-        std::fs::remove_file(&socket).unwrap();
-        at_age(&socket, Duration::ZERO).unwrap();
-        let replacement = Found::at(&socket);
-        let next = seen().retire("pi").await.unwrap();
+        let (one, other) = (seen(), seen());
+        let next = one.retire().unwrap();
         assert!(!next.was_there());
-        assert_eq!(Found::at(&socket), replacement);
-
-        // Nobody else may be at it at the same time.
-        let held = FileLock::acquire(home.path().join(LOCK), LockMode::Exclusive).unwrap();
-        assert!(seen().retire("pi").await.is_none());
-        drop(held);
+        assert!(!old.path().exists());
+        assert!(next.socket.number > old.number);
+        at_age(&next.socket, Duration::ZERO).unwrap();
+        assert_eq!(other.retire().unwrap().socket, next.socket);
+        assert!(next.socket.path().exists());
     }
 
     #[test]
     fn only_old_sockets_are_swept() {
         let home = tempfile::tempdir().unwrap();
-        let name = |letter: &str| format!("r{}", letter.repeat(SOCKET_DIGITS));
-        let old = AGE + Duration::from_secs(1);
-        for (name, age) in [
-            (name("a"), old),
-            (name("b"), Duration::ZERO),
-            (name("c") + LANE, old),
-            (name("d") + LANE, old),
-            (LOCK.to_owned(), old),
-            ("notes".to_owned(), old),
-        ] {
-            at_age(&home.path().join(name), age).unwrap();
+        let old = AGE + GRACE + Duration::from_secs(1);
+        let mut made = Vec::new();
+        for (name, age) in [("a", old), ("b", AGE), ("c", Duration::ZERO)] {
+            let socket = Socket::next(
+                home.path(),
+                &stem(&[name.as_bytes()], Subcommand::Rpc),
+                None,
+            );
+            at_age(&socket, age).unwrap();
+            made.push(socket.path());
         }
-        let _used = lane(&home.path().join(name("d"))).unwrap();
-        sweep(home.path());
-        for gone in [name("a"), name("c") + LANE] {
-            assert!(!home.path().join(&gone).exists(), "{gone}");
-        }
-        for kept in [&name("b"), &(name("d") + LANE), LOCK, "notes"] {
-            assert!(home.path().join(kept).exists(), "{kept}");
-        }
+        std::fs::write(home.path().join("lane-00"), "").unwrap();
+        let there = sockets(home.path());
+        assert_eq!(there.len(), 3);
+        sweep(&there);
+        let left: Vec<bool> = made.iter().map(|path| path.exists()).collect();
+        assert_eq!(left, [false, true, true]);
     }
 
     #[test]
@@ -612,11 +633,11 @@ mod tests {
     #[test]
     fn a_transfer_has_its_connection_to_itself() {
         let home = tempfile::tempdir().unwrap();
-        let socket = home.path().join("socket");
-        let held = lane(&socket).unwrap();
-        assert!(lane(&socket).is_none());
+        let stem = stem(&[], Subcommand::Stream);
+        let held = lane(home.path(), &stem).unwrap();
+        assert!(lane(home.path(), &stem).is_none());
         drop(held);
-        assert!(lane(&socket).is_some());
+        assert!(lane(home.path(), &stem).is_some());
     }
 
     #[test]

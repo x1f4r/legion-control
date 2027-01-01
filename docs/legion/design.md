@@ -397,13 +397,15 @@ last use and takes no new sessions after ten.
 - One that was already there is waited for alone for a quarter of the connect timeout, at most 2.5 s.
   Then a new connection is tried beside it, and the first that answers is used. So a dead one costs
   that moment once, and a machine that is slow to start `legion` keeps its connection and loses no
-  time. Nothing is asked before one has answered, so no call runs twice, and all of it has to fit the
+  time. The one that lost is given up by removing its socket: sessions over it go on, and it ends after
+  them. Nothing is asked before one has answered, so no call runs twice, and all of it has to fit the
   connect timeout.
 - Nothing is added where the SSH configuration for the target sets `ControlMaster` or `ControlPath`,
   goes through a `ProxyJump` or `ProxyCommand`, or asks for something that belongs to one login:
-  forwarding of ports, the agent, X11 or credentials, or a `LocalCommand`. Neither is it where the
-  state directory takes no sockets. `ssh -G` evaluates the configuration, so a `Match exec` in it runs
-  once more per call.
+  forwarding of ports, the agent, X11 or credentials, or a `LocalCommand`. The same goes for a key,
+  certificate, agent or known hosts file named by a variable or a relative path, which can be another
+  one for the next caller, and for a state directory that takes no sockets. `ssh -G` evaluates the
+  configuration, so a `Match exec` in it runs once more per call.
 - What a node relays for paired devices over `legion stream`, and the HTTP door's reads from other
   machines, keep connections of their own.
 

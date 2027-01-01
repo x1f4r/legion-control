@@ -348,8 +348,15 @@ fn calls_go_through_where_no_socket_can_be_made() {
     let dir = pair.tower.state().join("ssh");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Root can write anywhere.
+    let can_write = std::fs::write(dir.join("probe"), "").is_ok();
     pair.ask();
     pair.copy("hello");
+    let calls = std::fs::read_to_string(&pair.calls).unwrap();
+    assert!(
+        can_write || !calls.contains("ControlMaster"),
+        "asked for a connection that cannot be shared: {calls}"
+    );
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
@@ -428,6 +435,7 @@ fn nothing_is_shared_where_it_was_switched_off_or_set_up_already() {
         "ControlMaster auto\n  ControlPath none",
         "LocalForward 127.0.0.1:1 127.0.0.1:1",
         "ForwardAgent yes",
+        "IdentityFile ${HOME}/another",
         "PermitLocalCommand yes\n  LocalCommand true",
     ] {
         std::fs::write(&pair.ssh_config, format!("{config}  {own}\n")).unwrap();

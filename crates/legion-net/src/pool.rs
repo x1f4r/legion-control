@@ -914,8 +914,7 @@ impl Fleet {
             ))
             .with_machine(here));
         }
-        self.spawn_direct_pipe(machine, entry, subcommand, true, cancel)
-            .await
+        Box::pin(self.spawn_direct_pipe(machine, entry, subcommand, true, cancel)).await
     }
 
     /// Opens a downstream `legion stream` pipe for relaying a stream operation toward `target`,
@@ -939,15 +938,14 @@ impl Fleet {
             .with_machine(here));
         }
         // What is relayed for a device keeps a connection of its own, which ends with it.
-        let pipe = self
-            .spawn_direct_pipe(
-                direct_machine,
-                direct_entry,
-                Subcommand::Stream,
-                false,
-                cancel,
-            )
-            .await?;
+        let pipe = Box::pin(self.spawn_direct_pipe(
+            direct_machine,
+            direct_entry,
+            Subcommand::Stream,
+            false,
+            cancel,
+        ))
+        .await?;
         Ok(RelayPipe {
             pipe,
             next_hop: direct_machine.to_owned(),
@@ -955,6 +953,8 @@ impl Fleet {
         })
     }
 
+    /// Its callers keep this on the heap, since it may hold two pipes that are opening at once, and
+    /// the main thread has 1 MiB of stack on Windows.
     async fn spawn_direct_pipe(
         &self,
         machine: &str,
@@ -1023,7 +1023,7 @@ impl Fleet {
                 if reuse && subcommand == Subcommand::Stream {
                     let args = ssh_args_for(target, os, subcommand, program, left())
                         .map_err(|err| err.with_machine(machine))?;
-                    let plan = self.shared(target, &args, subcommand);
+                    let plan = self.shared(target, &args, subcommand, SINGLE_SYSTEM_TIMEOUT);
                     shared = unless_cancelled(&cancel, machine, plan).await?;
                 }
                 if let Some(mut found) = shared.take_if(|shared| shared.was_there()) {
@@ -1048,14 +1048,13 @@ impl Fleet {
                             );
                         }
                         First::Fresh(opened) => {
-                            unless_cancelled(&cancel, machine, found.retire(target)).await?;
+                            found.retire();
                             return opened
                                 .map(|(pipe, _)| pipe)
                                 .map_err(|err| err.with_machine(machine));
                         }
                         First::Dead => {
-                            shared =
-                                unless_cancelled(&cancel, machine, found.retire(target)).await?;
+                            shared = found.retire();
                         }
                     }
                 }
@@ -2353,7 +2352,7 @@ impl Fleet {
         };
         let mut shared = match ssh_args_for(target, os, Subcommand::Rpc, program, timeout) {
             Ok(args) => {
-                let plan = self.shared(target, &args, Subcommand::Rpc);
+                let plan = self.shared(target, &args, Subcommand::Rpc, timeout);
                 unless_cancelled(cancel, machine, plan)
                     .await
                     .map_err(OpenError::Cancelled)?
@@ -2375,9 +2374,7 @@ impl Fleet {
             };
             // The connection is dead, or older than what was installed or changed on the machine
             // since. Nothing but a greeting was sent over it, so a new one may be asked.
-            shared = unless_cancelled(cancel, machine, found.retire(target))
-                .await
-                .map_err(OpenError::Cancelled)?;
+            shared = found.retire();
             if let Some(opened) = opened {
                 return opened;
             }
@@ -2391,6 +2388,7 @@ impl Fleet {
         target: &str,
         args: &[String],
         subcommand: Subcommand,
+        timeout: Duration,
     ) -> Option<Shared> {
         reuse::plan(
             &self.inner.config,
@@ -2398,6 +2396,7 @@ impl Fleet {
             target,
             args,
             subcommand,
+            timeout,
         )
         .await
     }
