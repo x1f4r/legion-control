@@ -545,6 +545,11 @@ fn nothing_is_shared_where_it_was_switched_off_or_set_up_already() {
     pair.tower.write_config("node.toml", "name = \"tower\"\n");
 
     let config = std::fs::read_to_string(&pair.ssh_config).unwrap();
+    // `ssh` does not say all of this one.
+    let long = format!(
+        "Match user \"*\" host pi,{} LocalNetwork 192.0.2.0/24\n  Port 1",
+        "a,".repeat(490) + "a"
+    );
     for own in [
         "ControlPath ~/mine-%C",
         "ControlMaster auto\n  ControlPath none",
@@ -555,10 +560,12 @@ fn nothing_is_shared_where_it_was_switched_off_or_set_up_already() {
         // What it says can be another thing by the time of the connection.
         "Match exec true\n  Port 1",
         "Match LocalNetwork 192.0.2.0/24\n  Port 1",
+        "Match Local\"Network\" 192.0.2.0/24\n  Port 1",
+        &long,
     ] {
         std::fs::write(&pair.ssh_config, format!("{config}  {own}\n")).unwrap();
-        // An `ssh` from before 2023 does not know this one and refuses to connect at all.
-        if own.contains("LocalNetwork") && !pair.reads_config() {
+        // An `ssh` from before 2023 does not know `LocalNetwork` and refuses to connect at all.
+        if own.contains("192.0.2.0/24") && !pair.reads_config() {
             continue;
         }
         std::fs::write(&pair.calls, "").unwrap();

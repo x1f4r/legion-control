@@ -527,16 +527,20 @@ fn is_one_list(files: &str, home: Option<&Path>) -> bool {
 
 /// Whether the `ssh` that connects can come to another configuration than the one that was asked a
 /// moment before, and so to another machine: a command in it decides, or the network this one is
-/// in. `notes` is what `ssh -vv -G` says about how it read the configuration, which it repeats as
-/// it was written, in capitals or not.
+/// in. `notes` is what `ssh -vv -G` says about how it read the configuration. It repeats a `Match`
+/// as it was written, so with capitals and quotes wherever they were, and cuts a long one off,
+/// whose end is then not known.
 fn can_change(notes: &str) -> bool {
-    notes.to_lowercase().lines().any(|line| {
-        line.contains("executing command:")
-            || (line.contains("checking match for")
-                // The end is missing when the line was too long for `ssh` to say all of it.
-                && (line.contains("localnetwork") || !line.contains("' host ")))
+    notes.lines().any(|line| {
+        let plain = line.replace(['"', '\'', '\\'], "").to_lowercase();
+        plain.contains("executing command:")
+            || (plain.contains("checking match for")
+                && (plain.contains("localnetwork") || line.len() >= LONGEST_NOTE))
     })
 }
+
+/// How long a line in the notes of `ssh` may be for it to be all of it. It cuts them at 1 KiB.
+const LONGEST_NOTE: usize = 900;
 
 /// Whether `path` is another one in another directory.
 fn is_relative(path: &OsStr) -> bool {
@@ -705,7 +709,11 @@ mod tests {
             "debug1: Executing command: 'at-home'",
             "debug2: checking match for 'localnetwork 192.0.2.0/24' host pi originally pi",
             "debug2: checking match for 'LocalNetwork 192.0.2.0/24' host pi originally pi",
-            "debug2: checking match for 'host pi,one,two,thr",
+            "debug2: checking match for 'Local\"Network\" 192.0.2.0/24' host pi originally pi",
+            &format!(
+                "debug2: checking match for 'user '*' host {}",
+                "a".repeat(1000)
+            ),
         ] {
             assert!(can_change(&format!("{plain}{more}\n")), "{more}");
         }
