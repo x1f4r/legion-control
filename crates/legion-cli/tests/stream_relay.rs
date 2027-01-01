@@ -105,6 +105,10 @@ fn main() -> ExitCode {
             heartbeats_and_data_reset_the_deadline_between_messages,
         ),
         (
+            "a_relay_gives_up_on_a_target_that_is_only_ever_busy",
+            a_relay_gives_up_on_a_target_that_is_only_ever_busy,
+        ),
+        (
             "relay_shutdown_is_labelled_with_relay_machine",
             relay_shutdown_is_labelled_with_relay_machine,
         ),
@@ -296,6 +300,33 @@ fn helper(args: &[String]) -> ExitCode {
             }
             let taken = std::io::copy(&mut stdin.take(length), &mut std::io::sink()).unwrap();
             say(json!({ "ok": taken == length, "size": length, "hash": "" }));
+            ExitCode::SUCCESS
+        }
+        Some("always-busy") => {
+            // Args: always-busy <how many bytes it takes slowly> <whether it then answers>
+            // Says that it is busy all the time: for a stat, while it takes a put, and after that.
+            let (length, answers) = (args[1].parse::<usize>().unwrap(), args[2] == "answers");
+            let mut out = std::io::stdout().lock();
+            let mut say = |line: Value| writeln!(out, "{line}").and_then(|()| out.flush());
+            say(json!({ "protocol": 1, "capabilities": ["stream.relay"] })).unwrap();
+            let mut stdin = BufReader::with_capacity(1024, std::io::stdin());
+            let mut header = String::new();
+            stdin.read_line(&mut header).unwrap();
+            if header.contains("\"put\"") {
+                say(json!({ "offset": 0 })).unwrap();
+                for _ in 0..16 {
+                    std::thread::sleep(Duration::from_millis(200));
+                    stdin.read_exact(&mut vec![0; length / 16]).unwrap();
+                    say(json!({ "busy": true })).unwrap();
+                }
+            }
+            if answers {
+                let _ = say(json!({ "ok": true }));
+                return ExitCode::SUCCESS;
+            }
+            while say(json!({ "busy": true })).is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             ExitCode::SUCCESS
         }
         Some("paced-get") => {
@@ -2360,6 +2391,79 @@ fn heartbeats_and_data_reset_the_deadline_between_messages() {
             stdout.read_exact(&mut got).unwrap();
             assert!(got.iter().all(|&b| b == 0x42));
             assert!(child.wait().unwrap().success());
+        });
+    });
+}
+
+fn a_relay_gives_up_on_a_target_that_is_only_ever_busy() {
+    // More than the pipes on the way hold, so that the relay sees it being taken bit by bit.
+    let length = 1024 * 1024;
+    let tower = node("tower");
+    let entry = |alias: &str, answers: &str| {
+        fleet_entry_for_helper(alias, "always-busy", &[&length.to_string(), answers])
+    };
+    tower.write_config(
+        "fleet.toml",
+        &format!("{}{}", entry("studio", "answers"), entry("attic", "never")),
+    );
+    write_device_policy(&tower, "allow = [\"fs.read\", \"fs.write\"]\n");
+    let ask = |on: &str, request: Value, body: &[u8]| -> Value {
+        let mut command = Command::new(LEGION_BIN);
+        command
+            .args(["stream", "--as", "device"])
+            .env("LEGION_HOME", legion_home_of(&tower))
+            .env("HOME", tower.home())
+            .env("USERPROFILE", tower.home())
+            .env("LEGION_TEST_RELAY_MOST_BUSY_MS", "1500")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({"protocol": 1, "op": "relay", "on": on, "request": request}),
+        );
+        let _ = stdin.write_all(body);
+        let mut said = read_answer(&mut stdout);
+        if said.get("offset").is_some() {
+            said = read_answer(&mut stdout);
+        }
+        drop(stdin);
+        child.wait().unwrap();
+        said
+    };
+    let body = vec![7; length];
+    let put = json!({
+        "protocol": 1, "op": "put", "path": "~/f.bin", "size": length,
+        "hash": legion_xfer::hash::hash_bytes(&body),
+    });
+    let stat = json!({"protocol": 1, "op": "stat", "path": "~/f.bin"});
+    std::thread::scope(|scope| {
+        let ask = &ask;
+        for (request, body) in [(&put, &body[..]), (&stat, b"")] {
+            scope.spawn(move || {
+                let refused = ask("attic", request.clone(), body);
+                assert_eq!(refused["error"]["code"], "timeout", "{refused}");
+                assert_eq!(refused["error"]["machine"], "attic", "{refused}");
+                let said = refused["error"]["message"].as_str().unwrap();
+                assert!(said.contains("it was busy for"), "{said}");
+            });
+        }
+        // As long as it takes bytes it may be busy for longer. A slow machine may take none for
+        // that long, and is asked again.
+        scope.spawn(|| {
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                let said = ask("studio", put.clone(), &body);
+                if said["ok"] == json!(true) {
+                    break;
+                }
+                assert_eq!(said["error"]["code"], "timeout", "{said}");
+                assert!(Instant::now() < deadline, "{said}");
+            }
         });
     });
 }

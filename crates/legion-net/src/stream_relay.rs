@@ -34,7 +34,6 @@ use crate::stream::{
     record_for_target, refuse_stray_ranges, reply_error, unsupported, validate_op_enabled,
 };
 use crate::stream_tunnel::{authorise_tunnel_relay, validate_tunnel_fields};
-use crate::transfer::MOST_BUSY;
 
 /// Maximum time to wait for a downstream node's opening `{"protocol": 1}` greeting line.
 const DOWNSTREAM_GREETING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -85,6 +84,36 @@ fn downstream_timeout_error(target: &str, timeout: Duration) -> ErrorBody {
         ),
     )
     .with_machine(target)
+}
+
+fn busy_too_long_error(target: &str, limit: Duration) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Timeout,
+        format!(
+            "{target} said on the relayed stream that it was busy for {}, and nothing came of it.",
+            format_timeout(limit)
+        ),
+    )
+    .with_machine(target)
+}
+
+/// What the task that writes to a target tells the one that waits for its answer: that bytes were
+/// taken, and when that last was.
+#[derive(Default)]
+struct Progress {
+    made: Notify,
+    last: Mutex<Option<Instant>>,
+}
+
+impl Progress {
+    fn note(&self) {
+        *self.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        self.made.notify_one();
+    }
+
+    fn last(&self) -> Option<Instant> {
+        *self.last.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 pub(crate) fn client_gone_error(relay: &str) -> ErrorBody {
@@ -1292,7 +1321,8 @@ enum ReplyLine {
 }
 
 /// Reads downstream JSON lines, forwarding any `{"busy": true}` heartbeats verbatim to `output`
-/// until the first non-busy reply line, remote error, or EOF arrives.
+/// until the first non-busy reply line, remote error, or EOF arrives. A target that says nothing else
+/// for [`StreamServeOptions::most_busy`], while nothing is written to it either, is given up on.
 #[allow(clippy::too_many_arguments)]
 async fn read_downstream_reply_forwarding_busy<W: Write>(
     stdout: &mut AsyncBufReader<ChildStdout>,
@@ -1301,11 +1331,12 @@ async fn read_downstream_reply_forwarding_busy<W: Write>(
     options: &StreamServeOptions,
     longest: usize,
     auth_check: &RelayAuthCheck,
-    progress: Option<&Notify>,
+    progress: Option<&Progress>,
     external_timeout: Option<&CancellationToken>,
     heartbeat: Option<&Notify>,
     output: &mut BufWriter<W>,
 ) -> Result<ReplyLine, ErrorBody> {
+    let started = Instant::now();
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -1315,7 +1346,7 @@ async fn read_downstream_reply_forwarding_busy<W: Write>(
             options.shutdown.as_ref(),
             options.client_gone.as_ref(),
             Some(auth_check.revoke_token()),
-            progress,
+            progress.map(|progress| &progress.made),
             external_timeout,
         )
         .await
@@ -1362,6 +1393,10 @@ async fn read_downstream_reply_forwarding_busy<W: Write>(
             .with_machine(target));
         };
         if fields.len() == 1 && fields.get("busy") == Some(&Value::Bool(true)) {
+            let moved = progress.and_then(Progress::last).unwrap_or(started);
+            if moved.elapsed() > options.most_busy {
+                return Err(busy_too_long_error(target, options.most_busy));
+            }
             if let Some(heartbeat) = heartbeat {
                 heartbeat.notify_one();
             }
@@ -2855,7 +2890,8 @@ async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
     let writer_auth = auth_check.clone();
     let writer_revoke = auth_check.revoke_token().clone();
     let write_timeout = options.downstream_read_timeout;
-    let write_progress = Arc::new(Notify::new());
+    let most_busy = options.most_busy;
+    let write_progress = Arc::new(Progress::default());
     let writer_progress = Arc::clone(&write_progress);
     // Between two ranges the target may copy any amount of its old file, and takes nothing then.
     // As long as it says it is busy, that is no stall, as for a transfer without a relay.
@@ -2926,7 +2962,7 @@ async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
                     }
                     let chunk_len = bytes.len() as u64;
                     let written = tokio::time::timeout(
-                        MOST_BUSY,
+                        most_busy,
                         wait_downstream(
                             stdin.write_all(&bytes),
                             write_timeout,
@@ -2941,7 +2977,7 @@ async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
                     .unwrap_or(DownstreamWait::TimedOut);
                     match written {
                         DownstreamWait::Ready(Ok(())) => {
-                            writer_progress.notify_one();
+                            writer_progress.note();
                             since_check = since_check.saturating_add(chunk_len);
                             if writer_auth
                                 .maybe_recheck_async(&mut since_check, Some(&writer_stop))

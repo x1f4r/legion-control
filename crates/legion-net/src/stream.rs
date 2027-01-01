@@ -887,6 +887,8 @@ pub struct StreamServeOptions {
     /// Maximum time a relayed stream waits between messages or data chunks from its downstream
     /// target before failing both sides with `timeout`.
     pub downstream_read_timeout: Duration,
+    /// How long that target may say that it is busy, and do nothing else, before it is given up on.
+    pub most_busy: Duration,
     /// Optional fleet session pool reused when serving `op: "relay"` requests. When absent,
     /// relayed requests construct a short-lived fleet handle over `host.paths()`.
     pub fleet: Option<crate::Fleet>,
@@ -907,6 +909,7 @@ impl Default for StreamServeOptions {
             shutdown: None,
             client_gone: None,
             downstream_read_timeout: DEFAULT_RELAY_READ_TIMEOUT,
+            most_busy: crate::transfer::MOST_BUSY,
             fleet: None,
             runtime: None,
         }

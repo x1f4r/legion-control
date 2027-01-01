@@ -119,7 +119,8 @@ optional stream capabilities before bulk bytes move (waiting up to 60 seconds fo
 first reply, and 120 seconds between messages or chunks, except active `tunnel` pipes which have no
 idle timeout). While an operation works on something long
 it writes `{"busy": true}` every 10 seconds (every second during a `patch`) where a
-reply line is awaited:
+reply line is awaited. A transfer and a relay give up on a node that said nothing but that for 6
+hours, a relay counting from the last byte that node took:
 
 | `op` | Header | Then |
 | --- | --- | --- |

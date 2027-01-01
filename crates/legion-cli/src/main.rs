@@ -406,6 +406,8 @@ async fn serve_stream(
         .unwrap_or(legion_net::stream::DEFAULT_RELAY_READ_TIMEOUT);
     let revocation_reply_time = test_time("LEGION_TEST_REVOCATION_REPLY_MS")
         .unwrap_or(legion_net::stream::REVOCATION_REPLY_TIME);
+    let most_busy = test_time("LEGION_TEST_RELAY_MOST_BUSY_MS")
+        .unwrap_or(legion_net::stream::StreamServeOptions::default().most_busy);
     // Keep the normal startup budget when shortening inactivity checks for tests.
     #[cfg(debug_assertions)]
     let host = host.with_relay_startup_timeout(legion_net::stream::DEFAULT_RELAY_READ_TIMEOUT);
@@ -415,6 +417,7 @@ async fn serve_stream(
         shutdown: Some(shutdown.clone()),
         client_gone: Some(client_gone),
         downstream_read_timeout,
+        most_busy,
         fleet: Some(fleet),
         runtime: Some(tokio::runtime::Handle::current()),
         ..legion_net::stream::StreamServeOptions::default()
