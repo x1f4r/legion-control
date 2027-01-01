@@ -1,7 +1,7 @@
 // One machine's screen: its sections, and the strip that switches between them.
 
 import { machineRefused } from '../lib/activity.js';
-import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
+import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Notice } from './common.js';
 import { ActivityDetail, ActivityGroups, notStopped, useAction, useLiveTransferPolling } from './activity.js';
 import { leaveOverlay } from './menu.js';
