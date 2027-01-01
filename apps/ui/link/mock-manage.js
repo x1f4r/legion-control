@@ -1,5 +1,6 @@
 // Mock answers for the screens in views/manage, shaped like the real tools' results.
 //   calm   - nothing to settle: every check passes, settings are the same, every version is newest
+//   spread - studio has newer roles and devices, pi other favourites and a name of its own
 //   slowly - these tools answer after a second and a half, to see the first load
 
 const isoAgo = (sec) => new Date(Date.now() - sec * 1000).toISOString();
@@ -116,6 +117,30 @@ export function withManageTools(list) {
   return [...replaced, ...MANAGE_TOOLS.filter((t) => !have.has(t.name))].sort((a, b) => (a.name < b.name ? -1 : 1));
 }
 
+/** What policy.toml says on every machine until something is written to it. */
+export const MOCK_POLICY = [
+  'default = "nobody"',
+  '',
+  '[principals.phone]',
+  'role = "operator"',
+  '',
+  '[principals."token:work-laptop"]',
+  'role = "operator"',
+  '',
+  '[principals."agent:codex"]',
+  'role = "observer"',
+  '',
+  '[roles.observer]',
+  'allow = ["effect:read"]',
+  '',
+  '[roles.editor]',
+  'allow = ["effect:read", "effect:write"]',
+  '',
+  '[roles.operator]',
+  'allow = ["effect:read", "effect:write", "effect:exec", "effect:power"]',
+  '',
+].join('\n');
+
 const check = (id, group, name, detail, extra = {}) => ({ id, group, name, ok: true, detail, ...extra });
 
 const FILES = {
@@ -167,6 +192,14 @@ export function createMockManage({ machines, flags, activeNodeRef }) {
   if (!calm) {
     sync.set('pi', { 'projects.toml': 'changed_here', 'devices.toml': 'only_here' });
     sync.set('studio', { 'policy.toml': 'both', 'tools.d/custom.free_the_gpu.toml': 'only_here', 'fleet.toml': 'changed_there' });
+  }
+  // By machine, the name it got from its computer. Any push gives it the name of the list instead.
+  const unnamed = new Map();
+  if (flags.has('spread')) {
+    sync.clear();
+    sync.set('pi', { 'favorites.toml': 'both' });
+    sync.set('studio', { 'policy.toml': 'changed_there', 'devices.toml': 'changed_there' });
+    unnamed.set('pi', 'raspberrypi');
   }
   const DOCS = ['devices.toml', 'favorites.toml', 'fleet.toml', 'policy.toml', 'projects.toml'];
   const silent = (machine) => ({
@@ -275,6 +308,51 @@ export function createMockManage({ machines, flags, activeNodeRef }) {
     throw { code, message, hint, machine };
   };
 
+  const policyOf = (name) => policies.get(name) ?? MOCK_POLICY;
+  const hashOf = (text) => `blake3:mock${text.length}-${[...text].reduce((sum, c) => (sum * 31 + c.charCodeAt(0)) % 1e9, 7)}`;
+  function mustKnow(name, principal) {
+    if (principal === 'owner' || policyOf(name).includes(`[principals."${principal}"]`) || policyOf(name).includes(`[principals.${principal}]`)) return;
+    fail('not_found', `policy.toml does not name ${principal}, so a token for it could do nothing.`, name);
+  }
+
+  /** Copies documents one way as a real node does: what came in differs from every other machine next. */
+  function copy(results, peers, { direction, documents, force, dry_run: dry }) {
+    const merged = ['devices.toml', 'favorites.toml'];
+    for (const m of peers) {
+      for (const d of Object.keys(results[m])) {
+        const was = results[m][d].status;
+        if (documents && !documents.includes(d)) delete results[m][d];
+        else if (was === 'both' && !force && !merged.includes(d)) results[m][d] = { status: 'conflict', detail: 'Changed on both machines.' };
+        else if (was === 'changed_there' && direction === 'push' && !force && !merged.includes(d)) results[m][d] = { status: 'conflict', detail: 'Changed there.' };
+        else if (!['same', 'error'].includes(was)) {
+          results[m][d] = { status: direction === 'push' ? 'pushed' : 'pulled' };
+          if (dry) continue;
+          const left = { ...sync.get(m) };
+          delete left[d];
+          // A push of the device list does not bring the other one's devices here, nor does a pull send any.
+          if (d === 'devices.toml' && direction === 'push' && ['both', 'changed_there'].includes(was)) left[d] = 'changed_there';
+          if (merged.includes(d) && direction === 'pull' && was === 'both') left[d] = 'changed_here';
+          sync.set(m, left);
+          if (direction !== 'pull') continue;
+          for (const other of Object.keys(machines)) {
+            if (other !== m && other !== activeNodeRef() && !sync.get(other)?.[d]) sync.set(other, { ...sync.get(other), [d]: 'changed_here' });
+          }
+        }
+      }
+    }
+  }
+
+  function nodeNames(peers, { direction, dry_run: dry }) {
+    const names = {};
+    for (const m of peers) {
+      const reported = unnamed.get(m);
+      if (!reported || !machines[m]?.reachable) continue;
+      names[m] = { status: direction === 'push' ? 'set' : 'name_mismatch', expected: m, reported, source: 'host' };
+      if (direction === 'push' && !dry) unnamed.delete(m);
+    }
+    return Object.keys(names).length ? { node_names: names } : {};
+  }
+
   /** `undefined` leaves the call to the rest of the mock. */
   function answer(name, toolName, args = {}) {
     switch (toolName) {
@@ -317,11 +395,13 @@ export function createMockManage({ machines, flags, activeNodeRef }) {
         };
       case 'agent.add':
       case 'agent.remove':
+        if (toolName === 'agent.add') mustKnow(name, args.as);
         agents[name] = { ...agents[name], [args.agent]: toolName === 'agent.add' ? 'yes' : 'no' };
         return { agent: args.agent, command: [args.agent, 'mcp', toolName === 'agent.add' ? 'add' : 'remove', 'legion'], registered: toolName === 'agent.add' };
       case 'token.list':
         return { tokens: tokens[name] || [] };
       case 'token.add':
+        mustKnow(name, args.principal);
         if ((tokens[name] || []).some((t) => t.name === args.name)) fail('exists', `There is already a token called ${args.name}.`, name);
         tokens[name] = [...(tokens[name] || []), { name: args.name, principal: args.principal, created: isoAgo(0), ...(args.expires_days ? { expires: isoIn(86400 * args.expires_days) } : {}), expired: false }];
         return { name: args.name, principal: args.principal, token: 'lgn_mock_8f3k2m9x7q4w1z6c5v0b' };
@@ -343,13 +423,16 @@ export function createMockManage({ machines, flags, activeNodeRef }) {
         custom[name] = (custom[name] || []).filter((t) => t.name !== args.name);
         return { name: args.name, removed: true };
       case 'config.read': {
-        if (args.document === 'policy.toml' && policies.has(name)) return { document: args.document, exists: true, hash: 'blake3:mock2', content: policies.get(name) };
+        if (args.document === 'policy.toml' && !flags.has('denyread')) return { document: args.document, exists: true, hash: hashOf(policyOf(name)), content: policyOf(name) };
         if (args.document !== 'fleet.toml') return undefined;
         return { document: 'fleet.toml', exists: true, hash: 'blake3:mock', content: ['tower', 'pi', 'studio', 'laptop', 'nas'].map((m) => `[machines.${m}]\nssh = "${m}.example"\n`).join('\n') };
       }
       case 'config.write':
-        if (args.document === 'policy.toml') policies.set(name, args.content);
-        return { document: args.document, hash: 'blake3:mock2' };
+        if (args.document === 'policy.toml') {
+          if (args.expect_hash && args.expect_hash !== hashOf(policyOf(name))) fail('conflict', 'policy.toml changed since it was read.', name);
+          policies.set(name, args.content);
+        }
+        return { document: args.document, hash: hashOf(String(args.content)) };
       case 'fleet.discover': {
         const list = [
           { name: 'desk', ssh: 'desk.example.ts.net', os: 'windows', online: true },
@@ -382,20 +465,8 @@ export function createMockManage({ machines, flags, activeNodeRef }) {
       case 'fleet.sync': {
         const peers = (args.machines || (args.from ? [args.from] : Object.keys(machines))).filter((m) => m !== activeNodeRef() && !machines[m]?.neverSeen);
         const results = syncStatus(peers);
-        if (args.direction && args.direction !== 'status') {
-          for (const m of peers) {
-            const mine = results[m];
-            for (const d of Object.keys(mine)) {
-              if (args.documents && !args.documents.includes(d)) delete mine[d];
-              else if (mine[d].status === 'both' && !args.force) mine[d] = { status: 'conflict', detail: 'Changed on both machines.' };
-              else if (!['same', 'error'].includes(mine[d].status)) {
-                mine[d] = { status: args.direction === 'push' ? 'pushed' : 'pulled' };
-                if (!args.dry_run && sync.has(m)) delete sync.get(m)[d];
-              }
-            }
-          }
-        }
-        return { node: name, direction: args.direction || 'status', dry_run: Boolean(args.dry_run), results };
+        if (args.direction && args.direction !== 'status') copy(results, peers, args);
+        return { node: name, direction: args.direction || 'status', dry_run: Boolean(args.dry_run), results, ...nodeNames(peers, args) };
       }
       case 'proj.discover': {
         const listed = new Set((machines[name].projects || []).map((p) => p.path));
