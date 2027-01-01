@@ -756,17 +756,13 @@ pub fn format_sshd_expiry(time: Timestamp) -> String {
 
 /// Validates an OS account name pinned via `--account` on `legion gate`.
 pub fn validate_account_name(raw: &str) -> Result<(), ErrorBody> {
-    if raw.is_empty()
-        || raw.len() > 128
-        || raw.starts_with('-')
-        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
+    if !legion_proto::account::valid_account(raw) {
         return Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
             format!("{raw:?} is not a valid OS account name."),
         )
         .with_hint(
-            "Pass a non-empty OS account name without a leading '-', spaces, or control characters.",
+            "Pass a non-empty OS account name without a leading '-', spaces, quotes, or control characters.",
         ));
     }
     Ok(())

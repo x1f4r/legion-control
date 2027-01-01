@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+pub mod account;
 mod error;
 mod events;
 mod methods;
