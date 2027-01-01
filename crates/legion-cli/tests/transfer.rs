@@ -1914,6 +1914,26 @@ fn a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost() {
         }
     }
 
+    #[cfg(unix)]
+    {
+        // The destination is named by a link that gives way to one that leads to another folder.
+        write_all(
+            &tower.home(),
+            &[
+                ("self/other/extra", "only here"),
+                ("self/p/extra", "extra"),
+                ("self/s/new", "new"),
+            ],
+        );
+        let root = tower.home().join("self");
+        std::os::unix::fs::symlink(".", root.join("p/self")).unwrap();
+        std::os::unix::fs::symlink("../other", root.join("s/self")).unwrap();
+        let args = json!({"from": "~/self/s", "to": "~/self/p/self", "delete": true});
+        let done = ok(&rpc.transfer(args));
+        assert!(root.join("other/extra").exists(), "{done}");
+        assert_eq!(names_in(&root.join("p")), ["new", "self"], "{done}");
+    }
+
     // Into a new folder inside itself, where nothing is that a pattern in other letters could hide,
     // and into one that is excluded from the source.
     ok(&rpc.transfer(
@@ -2259,11 +2279,90 @@ fn a_move_by_a_link_that_gives_way_takes_only_its_source() {
             "p",
             false,
             &[
+                ("L", "-> p/link"),
                 ("data/", ""),
                 ("other/a", "same"),
                 ("p/a", "same"),
                 ("p/link", "-> ../other"),
             ],
+        ),
+        // The way to the link leads to another folder by then, which has one of its name.
+        (
+            &[
+                ("data/a", "a"),
+                ("data/d", "-> ../other"),
+                ("deep/link", "-> ../data"),
+                ("other/link", "only here"),
+                ("p/d", "-> ../deep"),
+            ],
+            "p/d/link",
+            "p",
+            false,
+            &[
+                ("data/", ""),
+                ("deep/", ""),
+                ("other/link", "only here"),
+                ("p/a", "a"),
+                ("p/d", "-> ../other"),
+            ],
+        ),
+        (
+            &[
+                ("data/a", "a"),
+                ("data/d", "-> ../other"),
+                ("deep/link", "-> ../data"),
+                ("other/link", "-> ../elsewhere"),
+                ("p/d", "-> ../deep"),
+                ("p/extra", "extra"),
+            ],
+            "p/d/link",
+            "p",
+            true,
+            &[
+                ("data/", ""),
+                ("deep/", ""),
+                ("other/link", "-> ../elsewhere"),
+                ("p/a", "a"),
+                ("p/d", "-> ../other"),
+            ],
+        ),
+        // Or to none, as a file is in the way.
+        (
+            &[
+                ("data/a", "a"),
+                ("data/d", "file"),
+                ("deep/link", "-> ../data"),
+                ("p/d", "-> ../deep"),
+            ],
+            "p/d/link",
+            "p",
+            false,
+            &[("data/", ""), ("deep/", ""), ("p/a", "a"), ("p/d", "file")],
+        ),
+        // The destination is named by a link that is replaced there, or moved with the source.
+        (
+            &[
+                ("other/extra", "only here"),
+                ("p/extra", "extra"),
+                ("p/self", "-> ."),
+                ("s/a", "a"),
+                ("s/self", "-> ../other"),
+            ],
+            "s",
+            "p/self",
+            true,
+            &[
+                ("other/extra", "only here"),
+                ("p/a", "a"),
+                ("p/self", "-> ../other"),
+            ],
+        ),
+        (
+            &[("out/b", "b"), ("s/a", "a"), ("s/out", "-> ../out")],
+            "s",
+            "s/out",
+            true,
+            &[("out/a", "a"), ("out/out", "-> ../out")],
         ),
     ];
     let tower = node("tower");
@@ -2280,20 +2379,23 @@ fn a_move_by_a_link_that_gives_way_takes_only_its_source() {
         places(&t, &t, &mut out);
         out
     };
+    let put = |places: Places| {
+        let _ = fs::remove_dir_all(&t);
+        for (path, what) in places {
+            let path = t.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            match what.strip_prefix("-> ") {
+                Some(target) => std::os::unix::fs::symlink(target, path).unwrap(),
+                None => fs::write(path, what).unwrap(),
+            }
+        }
+    };
     for (before, from, to, delete, after) in cases {
         for from in [
             format!("~/t/{from}"),
             format!("twin:{}/{from}", t.display()),
         ] {
-            let _ = fs::remove_dir_all(&t);
-            for (path, what) in *before {
-                let path = t.join(path);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                match what.strip_prefix("-> ") {
-                    Some(target) => std::os::unix::fs::symlink(target, path).unwrap(),
-                    None => fs::write(path, what).unwrap(),
-                }
-            }
+            put(before);
             for dry_run in [true, false] {
                 let args = json!({
                     "from": from, "to": format!("~/t/{to}"), "move": true, "delete": delete,
@@ -2302,9 +2404,24 @@ fn a_move_by_a_link_that_gives_way_takes_only_its_source() {
                 let moved = ok(&transfer(&tower, args, &[]));
                 let want = owned(if dry_run { before } else { after });
                 assert_eq!(there(), want, "{from}: {moved}");
+                // A link that is kept since it leads elsewhere now is named.
+                let kept = !dry_run && after.iter().any(|(path, _)| *path == "L");
+                let said = moved["skipped"].to_string().contains("kept the link");
+                assert_eq!(said, kept, "{from}: {moved}");
             }
         }
     }
+
+    // What arrives beside the link under another name does not take its place.
+    put(&[
+        ("data/b", "b"),
+        ("data/link", "file"),
+        ("p/link", "-> ../data"),
+    ]);
+    let args = json!({"from": "~/t/p/link", "to": "~/t/p", "move": true, "if_exists": "rename"});
+    let moved = ok(&transfer(&tower, args, &[]));
+    let want = owned(&[("data/", ""), ("p/b", "b"), ("p/link (2)", "file")]);
+    assert_eq!(there(), want, "{moved}");
 
     // A link that a pattern in other letters hides from the listing, where case is ignored.
     let _ = fs::remove_dir_all(&t);

@@ -3033,33 +3033,42 @@ impl Transfer<'_> {
             args,
         )
         .await?;
-        // The way the caller named may lead through a link at the destination that gives way to an
-        // entry of its name, and then lead to another folder. So where a link may be there, also one
-        // that is not listed, the source is read, and removed by a move, where it really is.
-        let direct = if dest
-            .entries
-            .iter()
-            .any(|entry| entry.kind == EntryKind::Symlink)
+        // The ways the caller named may lead through a link that gives way to an entry of its name
+        // at the destination, or that a move takes from the source, and then lead to another folder.
+        // So where there may be one, also one that is not listed, both folders are gone by where they
+        // really are.
+        let has_link = |listing: &Manifest| {
+            let mut entries = listing.entries.iter();
+            entries.any(|entry| entry.kind == EntryKind::Symlink)
+        };
+        let ways_may_change = has_link(&dest)
             || !dest.skipped.is_empty()
             || (!missing && !args.exclude.is_empty())
-        {
-            let real = source_stat.resolved_path.as_ref();
+            || (args.move_source && has_link(&source));
+        let really = |end: &End, stat: &StatReply| {
+            let real = stat.resolved_path.as_ref().filter(|_| ways_may_change);
             let real = real.filter(|path| !path.contains(char::REPLACEMENT_CHARACTER));
-            if real.is_none() && args.move_source {
-                return Err(ErrorBody::new(
-                    ErrorCode::InvalidArgs,
-                    format!(
-                        "Cannot move {}: where it really is cannot be written as text, and a link on the way there may be replaced.",
-                        from.named()
-                    ),
-                )
-                .with_hint("Nothing was changed. Copy it instead.")
-                .with_machine(from.machine.clone()));
-            }
-            real.map(|path| from.with_path(path.clone()))
-        } else {
-            None
+            real.map(|path| end.with_path(path.clone()))
         };
+        let (real_from, real_to) = (really(from, source_stat), really(to, &there));
+        if args.move_source
+            && ways_may_change
+            && let Some(end) = [(from, &real_from), (to, &real_to)]
+                .iter()
+                .find_map(|(end, real)| real.is_none().then_some(end))
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::InvalidArgs,
+                format!(
+                    "Cannot move {} to {}: where {} really is cannot be written as text, and a link on the way there may be replaced.",
+                    from.named(),
+                    to.named(),
+                    end.path
+                ),
+            )
+            .with_hint("Nothing was changed. Copy it instead.")
+            .with_machine(end.machine.clone()));
+        }
         let mut report = TransferReport {
             from: from.named(),
             to: to.named(),
@@ -3122,7 +3131,20 @@ impl Transfer<'_> {
             report.skipped = report.list(skipped);
             return Ok(report);
         }
-        let (named, from) = (from, direct.as_ref().unwrap_or(from));
+        // Of a source named by a link, a move removes the link and leaves the emptied folder.
+        let by_link = real_from.is_some() && args.move_source && source_stat.is_symlink;
+        let link = if by_link {
+            let arriving = match if_exists {
+                IfExists::Replace => &source.entries[..],
+                _ => &[],
+            };
+            self.link_to_remove(from, to, &there, arriving).await?
+        } else {
+            None
+        };
+        let named = from;
+        let from = real_from.as_ref().unwrap_or(from);
+        let to = real_to.as_ref().unwrap_or(to);
         // Removals that make room for an entry about to be sent as another kind go first; what
         // the destination has and the source does not goes only once everything new has arrived,
         // so a transfer that fails half way never leaves a destination with less than it had.
@@ -3411,8 +3433,6 @@ impl Transfer<'_> {
                 && unsafe_dirs.is_empty();
             if !dirs.is_empty() || remove_root {
                 let mut dir_skipped = Vec::new();
-                // Of a source named by a link, the link goes and the emptied folder stays.
-                let by_link = direct.is_some() && source_stat.is_symlink;
                 report.source_removed += self
                     .delete_verified(
                         from,
@@ -3423,12 +3443,9 @@ impl Transfer<'_> {
                         &mut dir_skipped,
                     )
                     .await?;
-                if remove_root
-                    && by_link
-                    && !self.arrived_at(named, to, &there, &source.entries).await?
-                {
+                if remove_root && let Some(link) = &link {
                     report.source_removed += self
-                        .delete_verified(named, &[], &HashMap::new(), true, None, &mut dir_skipped)
+                        .remove_link(named, link, source_stat, &mut dir_skipped)
                         .await?;
                 }
                 // Leaving a directory that still holds excluded/skipped entries is expected; only
@@ -3535,14 +3552,15 @@ impl Transfer<'_> {
         .with_machine(from.machine.clone()))
     }
 
-    /// Whether one of `entries` has its place at the destination where the link `named` was.
-    async fn arrived_at(
+    /// Where the link `named` really is, asked before anything changes the way to it. None when it is
+    /// at the destination where one of `arriving` has its place, so it is not the caller's any more.
+    async fn link_to_remove(
         &self,
         named: &End,
         to: &End,
         there: &StatReply,
-        entries: &[Entry],
-    ) -> Result<bool, ErrorBody> {
+        arriving: &[Entry],
+    ) -> Result<Option<End>, ErrorBody> {
         let path = named.path.trim_end_matches(['/', '\\']);
         let name = file_name(path);
         let above = named.with_path(path[..path.len() - name.len()].to_owned());
@@ -3550,16 +3568,53 @@ impl Transfer<'_> {
             .request(&above, json!({"op": "stat", "path": above.path}))
             .await?;
         let place = match way_down((to, there), (&above, &stat)) {
-            None => return Ok(false),
-            Some(None) => return Ok(true),
-            Some(Some(way)) if way.is_empty() => name.to_owned(),
-            Some(Some(way)) => format!("{way}/{name}"),
+            None => None,
+            Some(None) => return Ok(None),
+            Some(Some(way)) if way.is_empty() => Some(name.to_owned()),
+            Some(Some(way)) => Some(format!("{way}/{name}")),
         };
         let names = names_at([stat.case_insensitive], [stat.unicode_normalizing]);
-        let place = fold_names(&place, names);
-        Ok(entries
+        let place = place.map(|place| fold_names(&place, names));
+        if arriving
             .iter()
-            .any(|entry| fold_names(&entry.path, names) == place))
+            .any(|entry| place.as_ref() == Some(&fold_names(&entry.path, names)))
+        {
+            return Ok(None);
+        }
+        let real = stat.resolved_path.as_ref().unwrap_or(&above.path);
+        Ok(Some(named.with_path(join(real, name))))
+    }
+
+    /// Removes `link`, by which the caller named a source that has been moved, and says how many
+    /// went. One that does not lead to the source any more is kept.
+    async fn remove_link(
+        &self,
+        named: &End,
+        link: &End,
+        source: &StatReply,
+        skipped: &mut Vec<SkippedEntry>,
+    ) -> Result<u64, ErrorBody> {
+        if !link.path.contains(char::REPLACEMENT_CHARACTER) {
+            let now: StatReply = self
+                .request(link, json!({"op": "stat", "path": link.path}))
+                .await?;
+            if now.kind == "missing" {
+                return Ok(0);
+            }
+            if now.is_symlink && now.resolved_path == source.resolved_path {
+                return self
+                    .delete_verified(link, &[], &HashMap::new(), true, None, skipped)
+                    .await;
+            }
+        }
+        skipped.extend(on(
+            &named.machine,
+            vec![SkippedEntry {
+                path: named.path.clone(),
+                reason: "kept the link, since it could not be made sure that it still leads to the source, which was moved".to_owned(),
+            }],
+        ));
+        Ok(0)
     }
 
     /// What to say of two names that may lead to one running system: nothing of one and the same
