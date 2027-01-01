@@ -8,6 +8,7 @@ import { SAMPLE_PNG_BASE64, SAMPLE_VIDEO_WEBM_BASE64 } from '../link/mock-media.
 import {
   browserTest,
   launchBrowser,
+  letAnswer,
   seekAndWait,
   setTheme,
   startStaticUiServer,
@@ -2295,5 +2296,120 @@ browserTest(
   } finally {
     await browser.close();
     await mediaServer.stop();
+  }
+});
+
+const findCalls = (page) =>
+  page.evaluate(() => (window.__LEGION_MOCK_CALLS__ || []).filter((c) => c.tool === 'fs.find' && c.on === 'tower').map((c) => c.args));
+
+/** Draws the list down as a finger does, until it loads again. */
+async function pullDown(page) {
+  const finger = await page.context().newCDPSession(page);
+  const touch = (type, y) => finger.send('Input.dispatchTouchEvent', { type, touchPoints: y ? [{ x: 195, y }] : [] });
+  await touch('touchStart', 240);
+  for (let y = 252; y <= 396; y += 12) {
+    await touch('touchMove', y);
+    await page.waitForTimeout(16);
+  }
+  await touch('touchEnd');
+  await page.locator('main[data-pull-state="refreshing"]').waitFor();
+}
+
+filesTabTest('a search finds folders beside pictures, and hidden files when they are shown', PHONE, async ({ server, page }) => {
+  await page.goto(`${server.url}/?mock#/files/@search?q=holiday&kinds=folder,image`, { waitUntil: 'domcontentloaded' });
+  await page.locator('a.row', { hasText: 'Holiday' }).first().waitFor();
+
+  await page.goto(`${server.url}/?mock#/files/tower/~`, { waitUntil: 'domcontentloaded' });
+  await page.locator('.dock button[aria-label="More"]').click();
+  await page.locator('.sheet label', { hasText: 'hidden' }).click();
+  await page.keyboard.press('Escape');
+  await page.locator('a.row', { hasText: '.profile' }).waitFor();
+  await page.locator('.dock input').fill('profile');
+  await page.locator('a.row', { hasText: '.profile' }).waitFor();
+  await page.getByText('Searching…').waitFor({ state: 'detached' });
+  // What Git ignores and other drives come last, so that they do not crowd out the rest.
+  const calls = (await findCalls(page)).slice(-2);
+  assert.deepEqual(calls.map((c) => [c.hidden, c.ignore, c.cross_filesystems]), [[true, undefined, undefined], [true, false, true]]);
+});
+
+filesTabTest('a star for a folder on another machine says that it is a folder', PHONE, async ({ server, page }) => {
+  await page.goto(`${server.url}/?mock#/files/pi/~`, { waitUntil: 'domcontentloaded' });
+  await page.locator('.dock button[aria-label="More"]').click();
+  await page.locator('.sheet button', { hasText: 'Star this folder' }).click();
+  await page.getByText(/^Starred/).waitFor();
+  const sent = await page.evaluate(() => window.__LEGION_MOCK_CALLS__.find((c) => c.tool === 'fav.add').args.kind);
+  assert.equal(sent, 'dir');
+});
+
+browserTest('Files tab: a refresh waits for the new answers, and what failed is not "nothing found"', async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    const ctx = await browser.newContext({ viewport: PHONE, hasTouch: true, isMobile: true });
+    const page = tracker.attach(await ctx.newPage());
+    await page.goto(`${server.url}/?mock#/files/@search?q=zzznothing`, { waitUntil: 'domcontentloaded' });
+    await page.getByText('Nothing found.').waitFor();
+
+    await page.evaluate(() => {
+      const held = new Promise((done) => {
+        window.letAnswer = done;
+      });
+      window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) => (tool === 'fs.find' ? held : null);
+    });
+    await pullDown(page);
+    await page.waitForTimeout(600);
+    assert.equal(await page.locator('main[data-pull-state="refreshing"]').count(), 1, 'the refresh ended before the answers');
+    await letAnswer(page);
+    await page.locator('main[data-pull-state="idle"]').waitFor();
+    await page.evaluate(() => {
+      window.__LEGION_MOCK_FAIL_TOOLS__ = ['fs.find'];
+    });
+    await pullDown(page);
+    await page.getByText(/^Could not search/).waitFor();
+    assert.equal(await page.getByText('Nothing found').count(), 0);
+
+    // An answer from before the switch does not set it back.
+    await page.goto(`${server.url}/?mock#/files/@sync/sync-documents`, { waitUntil: 'domcontentloaded' });
+    await page.reload();
+    const pause = page.locator('.sync-folder input[type="checkbox"]');
+    await pause.waitFor();
+    await page.evaluate(() => {
+      window.__LEGION_MOCK_CALL_GATE__ = ({ tool, args }) =>
+        tool === 'sync.status' && !window.heldStatus
+          ? new Promise((done) => {
+              window.heldStatus = { args, done };
+            })
+          : null;
+    });
+    await pullDown(page);
+    await page.locator('.sync-folder .switch').click();
+    await page.getByText('Paused').first().waitFor();
+    await page.evaluate(() => {
+      // Another folder that is not paused stands for what was true before.
+      window.heldStatus.args.id = 'sync-camera';
+      window.heldStatus.done();
+    });
+    await page.locator('main[data-pull-state="idle"]').waitFor();
+    assert.ok(await pause.isChecked());
+
+    // Nobody sees the switch any more when its machine refuses.
+    await page.evaluate(() => {
+      window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) =>
+        tool === 'sync.resume'
+          ? new Promise((_, refuse) => {
+              window.refuse = () => refuse({ code: 'failed', message: 'The disk is full.' });
+            })
+          : null;
+    });
+    await page.locator('.sync-folder .switch').click();
+    await page.evaluate(() => {
+      window.location.hash = '#/files';
+    });
+    await pause.waitFor({ state: 'detached' });
+    await page.evaluate(() => window.refuse());
+    await page.getByText('Documents was not resumed.').waitFor();
+  } finally {
+    await browser.close();
+    await server.stop();
   }
 });
