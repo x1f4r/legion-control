@@ -454,17 +454,19 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
   all.
   Without `checksum` listing reads no file, so here the comparison reads what was not read before:
   the source its file once more than for an archive, and the destination its old one, both at the same
-  time and up to four files at once, unless they are big (64 MiB in all). Each comparison is a
+  time and up to four files at once, unless they are big (256 MiB in all). Each comparison is a
   connection to both ends, too, and sending the file another one. Where little is shared that gains
-  nothing, so after eight files in a row with little in common (or up to three more, as four are
-  compared at once) the rest is packed without comparing. None of the rest is bigger than those, so a
-  folder in which some files share much can lose what the smaller of them would have saved, and not
-  the biggest.
+  nothing, so after eight files in a row with little in common the rest is packed without comparing.
+  A file that shares much makes up for two that do not, so comparing goes on in a folder in which at
+  least every third file does, and ends soon in one with fewer. As four files are compared at once, it
+  can be up to three more. None of the rest is bigger than the files compared before, so what is lost
+  then is what smaller files would have saved.
   Over a link of 50 MB/s, a folder with a file of 1 GiB took 1.4 s instead of 21.9 s when 4 MiB of it
   had changed, and 3.3 s instead of 23.0 s when every connection took 0.4 s to open. 60 files of 10 MiB
-  with nothing in common took 14.8 s instead of 13.9 s with those 0.4 s, and 2.7 s instead of 1.9 s on a
-  link without a limit. A disk slower than the link costs more: each of the two reads takes as long as
-  that disk needs for the file.
+  with nothing in common took 14.8 s instead of 13.9 s with those 0.4 s, and 2.8 s instead of 1.9 s on a
+  link without a limit. With every fifth of 60 files sharing much, 2 GiB in all, it was 15.8 s instead of
+  12.2 s over 200 MB/s with the 0.4 s. A disk slower than the link costs more: each of the two reads
+  takes as long as that disk needs for the file.
   A dry run only lists, so its `bytes_sent` counts these files whole.
 - The bytes are relayed through the calling node, which can reach both ends directly. A machine
   reached `via` a relay cannot be an end of a transfer started elsewhere; run the transfer on the

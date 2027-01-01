@@ -142,11 +142,12 @@ const LEAST_COMPARED: u64 = 8 * 1024 * 1024;
 /// not each has to wait for an answer from both ends, and not big ones, as a disk reads those faster
 /// one after the other.
 const MOST_COMPARED_FILES: usize = 4;
-const MOST_COMPARED_BYTES: u64 = 64 * 1024 * 1024;
+const MOST_COMPARED_BYTES: u64 = 256 * 1024 * 1024;
 /// After this many files of a tree in a row with too little in common with their older versions, the
 /// rest is packed without comparing. Each costs a connection to both ends and reads both versions, and
 /// a tree of files that are written anew, such as encrypted ones, would pay that for every one. The
-/// biggest come first, so none of the rest could have saved more than one of these.
+/// biggest come first, so none of the rest could have saved more than one of these. See
+/// [`left_to_compare_in_vain`] for a tree in which some have much in common.
 const MOST_COMPARED_IN_VAIN: usize = 8;
 
 /// Message returned when `fs.transfer` is called with `move: true` while moving between places is
@@ -2857,9 +2858,9 @@ impl Transfer<'_> {
         let mut done = UnpackDone::default();
         let mut left = Vec::new();
         let sent_before = self.sent.bytes.load(Ordering::Relaxed);
-        let mut in_vain = 0;
+        let mut in_vain = MOST_COMPARED_IN_VAIN;
         while !files.is_empty() {
-            if in_vain >= MOST_COMPARED_IN_VAIN {
+            if in_vain == 0 {
                 left.extend(files.iter().map(|file| file.path.clone()));
                 break;
             }
@@ -2877,7 +2878,7 @@ impl Transfer<'_> {
                 let found = match compared {
                     Ok(Some(found)) => found,
                     Ok(None) => {
-                        in_vain += 1;
+                        in_vain = left_to_compare_in_vain(in_vain, false);
                         left.push(name.clone());
                         continue;
                     }
@@ -2888,7 +2889,7 @@ impl Transfer<'_> {
                         continue;
                     }
                 };
-                in_vain = 0;
+                in_vain = left_to_compare_in_vain(in_vain, true);
                 let (base, bytes) = (meter.bytes_base, meter.attempt_bytes);
                 meter.current = Some(name.clone());
                 let mut accepted = false;
@@ -4157,6 +4158,16 @@ fn compared_at_once(files: &[&Entry]) -> usize {
         })
         .count()
         .max(1)
+}
+
+/// How many more files of a tree may be compared in vain after one that was or was not `worth` it, when
+/// it was `left` before. One that was makes up for two that were not, so comparing goes on where at
+/// least every third is.
+fn left_to_compare_in_vain(left: usize, worth: bool) -> usize {
+    match worth {
+        true => (left + 2).min(MOST_COMPARED_IN_VAIN),
+        false => left.saturating_sub(1),
+    }
 }
 
 /// Whether enough of a file of `size` is left to send from `offset` on, and its older version is
@@ -6263,7 +6274,7 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
         for (sizes, together) in [
             (&[10, 10, 10, 10, 10][..], 4),
-            (&[40, 20, 10], 2),
+            (&[200, 56, 10], 2),
             (&[4096, 10], 1),
             (&[10], 1),
         ] {
@@ -6281,6 +6292,19 @@ mod tests {
                 .collect();
             let files: Vec<&Entry> = files.iter().collect();
             assert_eq!(compared_at_once(&files), together, "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn a_tree_is_compared_on_while_every_third_file_is_worth_it() {
+        // How many files are compared when one of every so many is worth it, the first among them.
+        for (every, compared) in [(1, 1000), (3, 1000), (4, 24), (5, 15), (1000, 9)] {
+            let mut left = MOST_COMPARED_IN_VAIN;
+            let stopped = (0..1000).find(|at| {
+                left = left_to_compare_in_vain(left, at % every == 0);
+                left == 0
+            });
+            assert_eq!(stopped.map_or(1000, |at| at + 1), compared, "{every}");
         }
     }
 
