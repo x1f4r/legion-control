@@ -143,6 +143,11 @@ the last byte that node took:
 | `relay` | `{protocol, op, on, request, as?, hops?}` | forwards the inner direct stream `request` to fleet machine `on` (serving locally when `on` names this node); the relay checks the caller's principal against its own policy without checking paths, then passes that principal on so the target enforces its own policy and path confinement; bounded buffers, hop cap, heartbeat pass-through, and audit logs on both nodes |
 | `tunnel` | `{protocol, op, as}` | accepts no destination fields; connects only to this node's own `sshd` (see below), replies `{"tunnel": true}` on stdout, then copies raw bytes bidirectionally with bounded buffers, live revocation checks, and no idle timeout |
 
+A header is at most 64 MiB long and holds at most 262144 values, the names of its fields counted
+too, because a short value takes some hundred times the memory of its text. A node and a relay stop
+reading at the first value too many and answer `invalid_args`. A transfer stays below both: it sends
+at most 20000 names or entries at once, of about 4 MiB of names.
+
 A `put` or `patch` replaces nothing once its sender has gone away, which can be long after the last
 byte arrived: what is left is to copy the rest of an old file, to sync and to hash. The node stops
 when it sees its output closed or cannot write a `busy` line, and asks once more right before it

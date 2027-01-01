@@ -49,7 +49,7 @@
 //! ends and the reason goes to stderr. A receiver that refuses replies and returns at once, which
 //! closes its input, so a sender writing to it is never left blocked.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, FileTimes};
@@ -91,6 +91,7 @@ pub(crate) use legion_xfer::{
 };
 #[cfg(test)]
 use legion_xfer::{PendingRenameRecovery, decide_pending_rename_recovery};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -229,6 +230,11 @@ pub(crate) const OPS: [&str; 14] = [
 /// The longest header read. A header carries the names a `pack` or `delete` acts on, which a
 /// transfer sends in batches well below this; anything longer is a client gone wrong.
 pub const LONGEST_HEADER: usize = 64 * 1024 * 1024;
+
+/// The most values a header holds, the names of fields among them. Each takes far more memory than
+/// its text, up to some hundred bytes for two characters. A header with [`MAX_BLOCKS`] ranges has
+/// three for each, and an `unpack` of the 20,000 entries that a transfer sends at once eleven.
+const MOST_VALUES: usize = 4 * MAX_BLOCKS as usize;
 
 /// How much output is gathered before it is written: a file's bytes go out in large writes, and
 /// a listing's lines are not written one by one.
@@ -1613,6 +1619,100 @@ fn read_header<R: BufRead>(input: &mut R) -> Result<(Header, Value), ErrorBody> 
     parse_header_bytes(&line)
 }
 
+/// Reads any JSON value as [`Value`] does, and stops at the first one past as many as are left.
+struct Counted<'a> {
+    left: &'a Cell<usize>,
+}
+
+impl Counted<'_> {
+    fn count<E: serde::de::Error>(&self) -> Result<(), E> {
+        let left = self.left.get().checked_sub(1);
+        self.left
+            .set(left.ok_or_else(|| E::custom("too many values"))?);
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Counted<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        self.count()?;
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Counted<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(Counted { left: self.left })? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut fields = serde_json::Map::new();
+        while let Some(name) = map.next_key::<String>()? {
+            self.count()?;
+            fields.insert(name, map.next_value_seed(Counted { left: self.left })?);
+        }
+        Ok(Value::Object(fields))
+    }
+}
+
+/// Reads the JSON of a header, refusing one of too many values where the first of them is.
+fn header_value(line: &[u8]) -> Result<Value, ErrorBody> {
+    let left = Cell::new(MOST_VALUES);
+    let mut json = serde_json::Deserializer::from_slice(line);
+    Counted { left: &left }
+        .deserialize(&mut json)
+        .and_then(|value| json.end().map(|()| value))
+        .map_err(|error| {
+            if error.is_data() {
+                return ErrorBody::new(
+                    ErrorCode::InvalidArgs,
+                    format!("The stream's header has more than {MOST_VALUES} values."),
+                )
+                .with_hint("Send the names of a big tree in several operations.");
+            }
+            ErrorBody::new(
+                ErrorCode::InvalidArgs,
+                format!("The stream's header is not JSON: {error}."),
+            )
+        })
+}
+
 fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
     if line.len() > LONGEST_HEADER {
         return Err(ErrorBody::new(
@@ -1621,12 +1721,7 @@ fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
         )
         .with_hint("Send the names of a big tree in several operations."));
     }
-    let value: Value = serde_json::from_slice(line).map_err(|error| {
-        ErrorBody::new(
-            ErrorCode::InvalidArgs,
-            format!("The stream's header is not JSON: {error}."),
-        )
-    })?;
+    let value = header_value(line)?;
     let Value::Object(fields) = &value else {
         return Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
@@ -5577,6 +5672,107 @@ mod tests {
         case_insensitive: true,
         unicode_normalizing: true,
     };
+
+    fn parsed(header: &str) -> Result<(Header, Value), ErrorBody> {
+        read_header(&mut header.as_bytes())
+    }
+
+    /// What a header says must not depend on how its values are counted: a field given twice, say,
+    /// would otherwise be one thing to this node and another to one that it is passed on to.
+    #[test]
+    fn a_header_is_read_as_any_other_json_is() {
+        for text in [
+            r#"{"op":"stat","path":"a","op":"get","path":"b","x":{"y":1,"y":[2]}}"#,
+            r#"{"\u006fp":"\ud83d\ude00\n\"","":null," ":[true,false,[],{}]}"#,
+            "[0,-0,-1,1.0,1e2,-0.0,18446744073709551615,18446744073709551616,-9223372036854775808]",
+            " [ ] \r\n",
+            "\"text\"",
+        ] {
+            let plain: Value = serde_json::from_str(text).unwrap();
+            let counted = header_value(text.as_bytes()).unwrap();
+            assert_eq!(counted.to_string(), plain.to_string());
+        }
+        let deep = "[".repeat(200);
+        for text in [
+            "",
+            "{",
+            "[1,]",
+            "{} {}",
+            "1e999",
+            r#"{"a":"\ud800"}"#,
+            &deep,
+        ] {
+            let plain = serde_json::from_str::<Value>(text).unwrap_err();
+            let refused = header_value(text.as_bytes()).unwrap_err();
+            let said = format!("The stream's header is not JSON: {plain}.");
+            assert_eq!(refused.message, said);
+        }
+    }
+
+    /// The most that a transfer of any version sends: [`MAX_BLOCKS`] ranges, and 20,000 entries or
+    /// names at once.
+    #[test]
+    fn the_longest_headers_a_transfer_sends_are_read() {
+        let name = |at: usize| format!("{at:05}/{}", "n".repeat(200));
+        let names: Vec<String> = (0..20_000).map(name).collect();
+        let hash = legion_xfer::hash::hash_bytes(b"x");
+        // No kind of entry has a size and a target, and one day one may.
+        let entries: Vec<Value> = names
+            .iter()
+            .map(|n| json!({"path": n, "kind": "file", "size": 1, "hash": hash, "target": n}))
+            .collect();
+        let ranges: Vec<ByteRange> = (0..MAX_BLOCKS).map(|at| (at << 40, 1 << 39)).collect();
+        for request in [
+            json!({"op": "pack", "root": "~/a", "names": names}),
+            json!({"op": "delete", "root": "~/a", "names": names}),
+            json!({"op": "unpack", "root": "~/a", "entries": entries, "if_exists": "skip"}),
+            json!({"op": "get_ranges", "path": "~/a", "ranges": ranges}),
+            json!({
+                "op": "patch", "path": "~/a", "size": 1, "hash": hash, "ranges": ranges,
+                "mode": 1, "mtime": {"secs": 1, "nanos": 1}, "if_exists": "replace",
+            }),
+        ] {
+            let mut request = request;
+            request["protocol"] = json!(1);
+            request["as"] = json!("owner");
+            let relayed = json!({
+                "op": "relay", "protocol": 1, "on": "studio", "hops": 1, "as": "owner",
+                "request": request,
+            });
+            let (direct, _) = parsed(&request.to_string()).unwrap();
+            assert_eq!(direct.op.name(), request["op"]);
+            let (relay, _) = parsed(&relayed.to_string()).unwrap();
+            let Op::Relay { request: inner, .. } = relay.op else {
+                panic!("{relayed}");
+            };
+            assert!(inner == request);
+        }
+    }
+
+    /// Each of these takes some hundred times the memory of its text. What comes after the value too
+    /// many is no JSON, so a node that says so has read on.
+    #[test]
+    fn a_header_of_too_many_values_is_refused_where_they_are_too_many() {
+        for (item, values) in [("[0]", 2), ("[[]]", 2), (r#"{"":0}"#, 3), (r#""""#, 1)] {
+            let list = |values: usize| [item].repeat(values).join(",");
+            let most = MOST_VALUES / values;
+            for (before, after) in [
+                (r#"{"op":"pack","protocol":1,"root":"a","names":["#, "]}"),
+                (r#"{"op":"stat","protocol":1,"path":"a","x":["#, "]}"),
+                (
+                    r#"{"op":"relay","protocol":1,"on":"b","request":{"op":"stat","x":["#,
+                    "]}}",
+                ),
+            ] {
+                let refused = parsed(&format!("{before}{},?{after}", list(most))).unwrap_err();
+                assert_eq!(refused.code, ErrorCode::InvalidArgs);
+                let said = "The stream's header has more than 262144 values.";
+                assert_eq!(refused.message, said, "{before}{item}");
+                let fewer = header_value(format!("{before}{}{after}", list(most - 20)).as_bytes());
+                assert!(fewer.is_ok(), "{before}{item}");
+            }
+        }
+    }
 
     /// Released apps count these lines over all of a `put`, its upload included, and give up at the
     /// 61st. A node that wrote one every 10 seconds, and did not ask, set the measure.
