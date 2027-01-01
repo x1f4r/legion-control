@@ -41,6 +41,11 @@ use crate::session::{CallError, Session};
 /// Default idle duration after which unused sessions are closed (matches `legion serve`).
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// A failed open this slow answers every request that waited for it. Each would otherwise wait out
+/// the same timeout again in its turn, so four requests to a machine that is off took four timeouts.
+/// A quick failure costs little to repeat and may have been a passing one, so it is not shared.
+const SLOW_OPEN: Duration = Duration::from_secs(1);
+
 /// Default duration to remember that a learned node has not received this device yet (falling back
 /// to a relay without retrying direct SSH auth on every call).
 pub const DEFAULT_UNSYNCED_BACKOFF: Duration = Duration::from_secs(5 * 60);
@@ -744,6 +749,8 @@ struct LinkInner {
     /// Counts [`Link::note_resumed`] calls, so an open that straddles one can tell its session
     /// may predate the suspend.
     resume_epoch: std::sync::atomic::AtomicU64,
+    /// Ends an open nobody has asked for yet ([`Link::warm`]).
+    warming: Mutex<CancellationToken>,
     active_calls: Mutex<HashMap<String, CancellationToken>>,
     /// Learned nodes that rejected our device key with `device_removed_or_unknown`; bypassed in
     /// favour of a relay until the recorded deadline.
@@ -761,6 +768,38 @@ struct LinkInner {
 struct NodeSlot {
     open_lock: tokio::sync::Mutex<()>,
     current: Mutex<Option<LiveSession>>,
+    /// The last direct open that failed slowly, for the requests that waited for it.
+    last_failure: Mutex<Option<FailedOpen>>,
+}
+
+/// A direct open that found nobody at the machine's endpoint and took [`SLOW_OPEN`] to do so.
+struct FailedOpen {
+    at: tokio::time::Instant,
+    entry: NodeLink,
+    resume_epoch: u64,
+    error: ErrorBody,
+}
+
+impl NodeSlot {
+    /// The error of an open of `entry` that ended after this request asked at `asked_at`, unless
+    /// the device was resumed since that open began.
+    fn failed_since(
+        &self,
+        asked_at: tokio::time::Instant,
+        entry: &NodeLink,
+        resume_epoch: u64,
+    ) -> Option<ErrorBody> {
+        self.last_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|failure| {
+                failure.at > asked_at
+                    && failure.resume_epoch == resume_epoch
+                    && failure.entry.same_transport(entry)
+            })
+            .map(|failure| failure.error.clone())
+    }
 }
 
 #[derive(Clone)]
@@ -1002,6 +1041,7 @@ impl Link {
                 slots: Mutex::new(HashMap::new()),
                 retired: Mutex::new(Vec::new()),
                 resume_epoch: std::sync::atomic::AtomicU64::new(0),
+                warming: Mutex::new(CancellationToken::new()),
                 active_calls: Mutex::new(HashMap::new()),
                 unsynced_until: Mutex::new(HashMap::new()),
                 routes: Mutex::new(HashMap::new()),
@@ -5865,6 +5905,20 @@ impl Link {
         outcome
     }
 
+    /// Opens `node`'s direct session before anything asks for it, so the first request finds it open
+    /// or on its way. A failure is left for that request to meet, and a resume
+    /// ([`Link::note_resumed`]) ends the attempt.
+    pub async fn warm(&self, node: &str) {
+        self.ensure_reaper();
+        let cancel = CancellationToken::new();
+        *self
+            .inner
+            .warming
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = cancel.clone();
+        let _ = self.get_or_open(node, cancel).await;
+    }
+
     /// Closes any open session that has had no active calls for at least `idle_timeout`.
     pub async fn close_idle(&self) {
         close_idle_inner(&self.inner).await;
@@ -5935,6 +5989,11 @@ impl Link {
     pub fn note_resumed(&self) {
         // Counted before the pooled sessions are taken: see `install_or_retire`.
         self.inner.resume_epoch.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .warming
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cancel();
         let slots: Vec<Arc<NodeSlot>> = self
             .inner
             .slots
@@ -6276,6 +6335,7 @@ impl Link {
             }
         }
 
+        let asked_at = tokio::time::Instant::now();
         let _open_guard = tokio::select! {
             biased;
             () = cancel.cancelled() => {
@@ -6325,9 +6385,30 @@ impl Link {
         // here predates the open and does not concern it, and one counted after is caught by
         // `install_or_retire`.
         let open_epoch = self.inner.resume_epoch.load(Ordering::SeqCst);
-        let session = (self.inner.opener)(entry.clone(), device_key, cancel)
-            .await
-            .map_err(|err| mark_not_sent(classify_open_error(node, err)))?;
+        if let Some(err) = slot.failed_since(asked_at, &entry, open_epoch) {
+            return Err(err);
+        }
+        let open_started = tokio::time::Instant::now();
+        let session = match (self.inner.opener)(entry.clone(), device_key, cancel).await {
+            Ok(session) => session,
+            Err(err) => {
+                let error = mark_not_sent(classify_open_error(node, err));
+                if open_started.elapsed() >= SLOW_OPEN
+                    && matches!(error.code, ErrorCode::Timeout | ErrorCode::Unreachable)
+                {
+                    *slot
+                        .last_failure
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(FailedOpen {
+                        at: tokio::time::Instant::now(),
+                        entry,
+                        resume_epoch: open_epoch,
+                        error: error.clone(),
+                    });
+                }
+                return Err(error);
+            }
+        };
         if entry.target.is_some() {
             let actual = session.info().hello.node.clone();
             if actual != entry.node {
@@ -6761,6 +6842,7 @@ impl Link {
             Arc::new(NodeSlot {
                 open_lock: tokio::sync::Mutex::new(()),
                 current: Mutex::new(None),
+                last_failure: Mutex::new(None),
             })
         }))
     }

@@ -96,3 +96,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# ring builds its C with this level too. At "z" that C takes half of all the time a picture, a video
+# or a download costs the app on x86_64; at 3 the program grows by 2 KB.
+[profile.release.package.ring]
+opt-level = 3

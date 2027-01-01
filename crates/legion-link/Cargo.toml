@@ -43,6 +43,10 @@ path = "examples/link.rs"
 required-features = ["ssh"]
 
 [[test]]
+name = "opens"
+path = "tests/opens.rs"
+
+[[test]]
 name = "resume"
 path = "tests/resume.rs"
 
