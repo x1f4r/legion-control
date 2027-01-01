@@ -6886,6 +6886,59 @@ mod tests {
         assert!(!target_lock_path.exists());
     }
 
+    /// `fs.read` can go while the file is hashed, and while the list is sent.
+    #[test]
+    fn a_list_of_blocks_needs_the_right_to_read_until_its_end() {
+        const REVOKED: &str = "default = \"reader\"\n\n[principals.reader]\nrole = \"none\"\n\n[roles.none]\nallow = []\n";
+        struct Caller {
+            policy: PathBuf,
+            taken: usize,
+        }
+        impl Write for Caller {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.taken += buf.len();
+                fs::write(&self.policy, REVOKED)?;
+                // From then on the next look is due.
+                std::thread::sleep(RECHECK_INTERVAL_TIME);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path().join("legion"));
+        fs::create_dir_all(paths.config_dir()).unwrap();
+        let policy = paths.config_dir().join("policy.toml");
+        let host = Host::new(paths.clone(), "box");
+        let file = dir.path().join("f.bin");
+        fs::write(&file, "x").unwrap();
+        let answer = json!({ "hashes": "0".repeat(4 * OUTPUT_BUFFER) });
+        for (before, taken) in [
+            (REVOKED, 0),
+            (&REVOKED.replace("[]", "[\"fs.read\"]"), OUTPUT_BUFFER),
+        ] {
+            fs::write(&policy, before).unwrap();
+            let mut caller = Caller {
+                policy: policy.clone(),
+                taken: 0,
+            };
+            let refused = reply_with_blocks(
+                &host,
+                &Arc::new(ConfigStore::new(paths.config_dir())),
+                &ActsAs::new(Some("reader"), None, "reader"),
+                &StreamServeOptions::default(),
+                file.to_str().unwrap(),
+                file.clone(),
+                &mut caller,
+                &answer,
+            );
+            let (Failure::Raw(error) | Failure::Reply(error)) = refused.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Denied, "{error:?}");
+            assert_eq!(caller.taken, taken);
+        }
+    }
+
     #[test]
     fn revoke_watchdog_drops_promptly_and_still_aborts_on_revocation() {
         let dir = tempfile::tempdir().unwrap();
