@@ -327,6 +327,15 @@ test('trying a folder again sends what has gone from the machine since', async (
   }
 });
 
+test('a file of a folder that can no longer be read is named', async () => {
+  const { uploads, settled } = start(fakeMachine());
+  const locked = fileOf('locked.raw', bytesOf(3));
+  locked.arrayBuffer = () => Promise.reject(new Error('gone'));
+  const files = [{ file: fileOf('a', bytesOf(1)), path: 'trip/a' }, { file: locked, path: 'trip/locked.raw' }];
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
+  assert.match((await settled(id)).error.message, /^locked\.raw can no longer be read/);
+});
+
 test('a file that was saved while it was being cancelled is done', async () => {
   let release;
   const held = new Promise((resolve) => (release = resolve));

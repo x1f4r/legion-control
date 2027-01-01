@@ -156,6 +156,7 @@
 }
 
 .share-note {
+  overflow-wrap: anywhere;
   margin: 0 0 8px;
   padding: 0 var(--row-px);
   color: var(--dim);

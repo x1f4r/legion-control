@@ -248,13 +248,14 @@ export function createUploads({
     return true;
   }
 
-  async function read(blob) {
+  /** `file` is the whole of `blob`. In a folder of many, its name says which one to look at. */
+  async function read(file, blob = file) {
     try {
       return await toBase64(blob);
     } catch {
       throw {
         code: 'failed',
-        message: 'This file can no longer be read. It was moved, changed or removed.',
+        message: `${file.name || 'This file'} can no longer be read. It was moved, changed or removed.`,
         hint: 'Choose it again.',
       };
     }
@@ -377,7 +378,7 @@ export function createUploads({
     for (let attempt = 0; offset < file.size; ) {
       checkpoint(job);
       const length = Math.min(chunkBytes, file.size - offset);
-      const content = await read(file.slice(offset, offset + length));
+      const content = await read(file, file.slice(offset, offset + length));
       const startedAt = now();
       try {
         if ((await append(job, entry, offset, content)) !== offset + length) throw notWhole();

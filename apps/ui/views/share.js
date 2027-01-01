@@ -244,6 +244,13 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
   const dir = send && !choosing ? send.dir : openDir || defaultShareFolder({ machine: selected, memory, whoami: targetWhoami });
   const targetRow = rows.find((r) => r.name === target) || null;
 
+  // What could not go on is still paused, so Retry resumes it instead of sending anew. Once it goes
+  // on in another way, as from a notification, the refusal no longer counts.
+  const resumable = Boolean(send) && transfers.some((t) => t.state === 'paused' && send.ids.includes(t.id));
+  useEffect(() => {
+    if (sendError && send?.ids.length > 0 && !resumable) setSendError(null);
+  }, [sendError, send, resumable]);
+
   // Which screen state applies.
   let screen;
   if (!summary) {
@@ -253,8 +260,6 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
   } else if (send && !choosing) {
     if (sendError) {
       const code = String(sendError.code || '').toLowerCase();
-      // What could not go on is still paused, so Retry resumes it instead of sending anew.
-      const resumable = transfers.some((t) => t.state === 'paused' && send.ids.includes(t.id));
       screen = code === 'not_found' ? { kind: 'gone' } : { kind: 'failed', error: sendError, n: summary.count, k: 0, resumable };
     } else {
       const caps = capsFor(send.machine);
@@ -381,10 +386,15 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
           doSend(selected, dir);
           return;
         case 'cancel': {
-          const k = screen.k || 0;
+          const stays = isSendingKind(screen.kind) && screen.k > 0;
           // Otherwise files still go to the machine while the person believes they do not.
-          discard((err) => isSendingKind(screen.kind) && sayLate(`Sending to ${send.machine} was not cancelled.`, err));
-          if (send && !choosing && isSendingKind(screen.kind) && k > 0) return;
+          discard((err) => {
+            if (!busy && !isSendingKind(screen.kind)) return;
+            // The message would lie behind this screen, if it is still there.
+            if (stays && rootRef.current) finish({ hiddenAs: 'sending' });
+            sayLate(`Sending to ${target} was not cancelled.`, err);
+          });
+          if (stays) return;
           finish({ leaveApp: true });
           return;
         }
@@ -425,7 +435,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
         default:
       }
     },
-    [doSend, selected, dir, screen, discard, send, choosing, finish, resumePaused],
+    [doSend, selected, target, dir, screen, discard, send, busy, finish, resumePaused],
   );
 
   backRef.current = () => runAction(view.back);
