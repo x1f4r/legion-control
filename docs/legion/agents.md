@@ -67,7 +67,7 @@ read it:
 
 ```json
 {
-  "tables": "A long list is a table in this answer, with nothing left out. …",
+  "tables": "An object with `columns` and `rows` is a table of entries, with nothing left out. …",
   "path": "/usr/bin",
   "entries": {
     "columns": ["path", "size", "mtime", "kind", "mode", "target"],
@@ -93,7 +93,8 @@ read it:
 `prefix`, `also` and `usual` are there only when the table uses them. The rule is the same for every
 tool, extension tools included, and for each machine of a fan-out. A list stays a plain list of
 objects when a table would save less than 500 bytes or less than a fifth, or when one of its entries
-has a field that is `null`. A program that reads answers over MCP therefore has to look whether
+has a field that is `null`. An answer in which the tool has `tables` or an object with `rows` of its
+own, such as an extension that asks a database, has no tables at all. A program that reads answers over MCP therefore has to look whether
 `tables` is there. The command line (`--json`) and the HTTP API always give the plain form, which is
 what the rest of this documentation shows.
 

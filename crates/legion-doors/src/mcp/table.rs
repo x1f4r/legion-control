@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 /// The key, first in an answer that has tables, whose text says how to read them.
 const KEY: &str = "tables";
 
-const NOTE: &str = "A long list is a table in this answer, with nothing left out. Each row has the values of `columns`, in that order. A row that ends early has the `usual` values in the columns it leaves out. null means that the entry has no such field. Put the `prefix` of a column before each of its values. `also` says how to get a field that has no column.";
+const NOTE: &str = "An object with `columns` and `rows` is a table of entries, with nothing left out. Each row has the values of `columns`, in that order. A row that ends early has the `usual` values in the columns it leaves out. null means that the entry has no such field. Put the `prefix` of a column before each of its values. `also` says how to get a field that has no column.";
 
 /// The least a table has to save, in bytes: more than the note costs.
 const LEAST_SAVED: usize = 500;
@@ -23,7 +23,8 @@ const MOST_COLUMNS: usize = 64;
 
 /// An answer as one line of JSON, its long lists as tables.
 pub(super) fn text(mut answer: Value) -> String {
-    if let Value::Object(fields) = &mut answer
+    if !has_rows(&answer)
+        && let Value::Object(fields) = &mut answer
         // A tool with a field of this name keeps it, and its own form.
         && !fields.contains_key(KEY)
     {
@@ -36,6 +37,16 @@ pub(super) fn text(mut answer: Value) -> String {
         }
     }
     answer.to_string()
+}
+
+/// Whether a tool's own data has an object with `rows`, as the answer of a database has. Next to a
+/// table nobody could tell the two apart, so such an answer keeps the tool's form as a whole.
+fn has_rows(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.contains_key("rows") || fields.values().any(has_rows),
+        Value::Array(list) => list.iter().any(has_rows),
+        _ => false,
+    }
 }
 
 /// Turns the long lists in a value into tables, and says whether there was one.
@@ -220,7 +231,8 @@ fn prefix<'a>(entries: &[&'a Map<String, Value>], column: &str) -> &'a str {
 mod tests {
     use super::*;
 
-    /// Reads an answer the way its note says, and gives back what the tool answered.
+    /// Reads an answer the way its note says, and gives back what the tool answered. It takes
+    /// nothing for a table that is not exactly one.
     fn read(text: &str) -> Value {
         let mut answer: Value = serde_json::from_str(text).unwrap();
         if answer.get(KEY) == Some(&json!(NOTE)) {
@@ -232,12 +244,7 @@ mod tests {
 
     fn plain(value: Value) -> Value {
         match value {
-            Value::Object(mut table) if table.contains_key("rows") => {
-                let Some(Value::Array(rows)) = table.remove("rows") else {
-                    panic!("rows is no list");
-                };
-                rows.into_iter().map(|row| entry(&table, row)).collect()
-            }
+            Value::Object(table) if table.contains_key("rows") => entries(&table),
             Value::Object(fields) => Value::Object(
                 fields
                     .into_iter()
@@ -249,34 +256,74 @@ mod tests {
         }
     }
 
-    fn entry(table: &Map<String, Value>, row: Value) -> Value {
-        let Value::Array(row) = row else {
-            panic!("a row is no list");
-        };
-        let mut entry = Map::new();
-        for (at, column) in table["columns"].as_array().unwrap().iter().enumerate() {
-            let column = column.as_str().unwrap();
-            let value = match row.get(at) {
-                Some(Value::String(text)) => {
-                    let prefix = table
-                        .get("prefix")
-                        .and_then(|prefixes| prefixes.get(column)?.as_str())
-                        .unwrap_or_default();
-                    json!(format!("{prefix}{text}"))
+    fn entries(table: &Map<String, Value>) -> Value {
+        let none = Map::new();
+        let explained = |key: &str| table.get(key).map_or(&none, |it| it.as_object().unwrap());
+        let (prefix, also, usual) = (explained("prefix"), explained("also"), explained("usual"));
+        for key in table.keys() {
+            assert!(
+                ["columns", "prefix", "also", "usual", "rows"].contains(&key.as_str()),
+                "{key}"
+            );
+        }
+        let columns: Vec<&str> = table["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|column| column.as_str().unwrap())
+            .collect();
+        // The usual values are those of the last columns, in order, and no other column's.
+        let plain_columns = columns.len() - usual.len();
+        assert!(columns[plain_columns..].iter().copied().eq(usual.keys()));
+        for column in prefix.keys() {
+            assert!(
+                columns[..plain_columns].contains(&column.as_str()),
+                "{column}"
+            );
+        }
+        for row in table["rows"].as_array().unwrap() {
+            let cells = row.as_array().unwrap().len();
+            assert!((plain_columns..=columns.len()).contains(&cells), "{row}");
+        }
+        let entry = |row: &Value| {
+            let mut entry = Map::new();
+            for (at, column) in columns.iter().enumerate() {
+                let value = match (row.get(at), prefix.get(*column)) {
+                    (Some(Value::Null), _) => Value::Null,
+                    (Some(text), Some(prefix)) => {
+                        json!(format!(
+                            "{}{}",
+                            prefix.as_str().unwrap(),
+                            text.as_str().unwrap()
+                        ))
+                    }
+                    (Some(value), None) => value.clone(),
+                    (None, _) => usual[*column].clone(),
+                };
+                if !value.is_null() {
+                    let twice = entry.insert((*column).to_owned(), plain(value));
+                    assert_eq!(twice, None, "{column}");
                 }
-                Some(value) => value.clone(),
-                None => table["usual"][column].clone(),
-            };
-            if !value.is_null() {
-                entry.insert(column.to_owned(), plain(value));
             }
-        }
-        if table.contains_key("also") {
-            let path = entry["path"].as_str().unwrap();
-            let name = path.rsplit(['/', '\\']).next().unwrap().to_owned();
-            entry.insert("name".to_owned(), json!(name));
-        }
-        Value::Object(entry)
+            if !also.is_empty() {
+                assert_eq!(
+                    *also,
+                    *json!({"name": "the last part of path"})
+                        .as_object()
+                        .unwrap()
+                );
+                let path = entry["path"].as_str().unwrap();
+                let name = path.rsplit(['/', '\\']).next().unwrap().to_owned();
+                assert_eq!(entry.insert("name".to_owned(), json!(name)), None);
+            }
+            Value::Object(entry)
+        };
+        table["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(entry)
+            .collect()
     }
 
     /// A directory as `fs.list` gives it: mostly programs, every fifth a link.
@@ -302,7 +349,7 @@ mod tests {
         let text = text(listing.clone());
         assert!(text.len() * 3 < listing.to_string().len(), "{text}");
         assert!(!text.contains('\n'));
-        assert!(text.starts_with(r#"{"tables":"A long list is a table"#));
+        assert!(text.starts_with(r#"{"tables":"An object with `columns`"#));
         let answer: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(answer["total"], json!(100));
         let table = &answer["entries"];
@@ -349,6 +396,21 @@ mod tests {
             let text = text(answer.clone());
             assert!(text.contains("\"columns\""), "{text}");
             assert_eq!(read(&text), answer);
+        }
+    }
+
+    #[test]
+    fn a_tool_that_has_rows_of_its_own_keeps_its_form() {
+        let query = json!({"columns": ["path"], "rows": [["/srv/a"], ["/srv/b"]]});
+        let mut inside = listing("/usr/bin/", 50);
+        inside["entries"][7]["found"] = json!({"rows": 2});
+        for answer in [
+            json!({"query": query, "entries": listing("/usr/bin/", 50)["entries"]}),
+            json!({"columns": ["path"], "rows": listing("/usr/bin/", 50)["entries"]}),
+            json!({"results": {"tower": {"ok": listing("/usr/bin/", 50)}, "pi": {"ok": query}}}),
+            inside,
+        ] {
+            assert_eq!(text(answer.clone()), answer.to_string());
         }
     }
 
