@@ -146,22 +146,32 @@ identical to a working control:
 
 ## Traces and bars
 
-A row on a machine's Overview shows activity as a trace and capacity as a bar: processor and
-graphics load move, and the movement is the information; memory, graphics memory, storage and
-battery are how full something is.
+A machine shows activity as a trace and capacity as a bar: processor and graphics load move, and
+the movement is the information; memory, graphics memory, storage and battery are how full
+something is. On the Overview each activity is a large figure over its trace, side by side, and
+each capacity is one line of name, bar and value in three shared columns. In the machine list the
+processor's trace is the floor of the row, so a machine that is on is one with a line under it: the
+row needs no status dot, and a list no rules between rows.
 
-- **Trace:** inline SVG, 28 px tall, the row's full width, the vertical axis fixed at 0 to 100
-  percent, no axes or labels. The line is 1.5 px in the text colour at 70 percent opacity, with
-  the area under it at 8 percent once there are three samples. The newest sample sits at the right
-  edge with a 5 px dot; on a new sample the path is redrawn (it never slides) and only the dot
-  eases to its new height over 400 ms. A sample with no neighbour, such as the first one, is drawn
-  as a level stroke one refresh wide ending in the dot, and a hairline baseline at 20 percent runs
-  the full width under every trace, always, so a trace that has only just started is never a lone
-  dot. A pause longer than three refresh intervals is drawn as a gap, never bridged. The trace is
-  amber with its row and `aria-hidden`; the row carries `role="img"` and a label such as
-  "Processor, 34 percent, 64 degrees".
-- **Bar:** 5 px. Its width eases over 400 ms when a value changes, never on first paint.
-- **Values** are mono with tabular digits, so a changing number never moves its neighbours.
+- **Trace:** inline SVG, 44 px tall on the Overview, 22 px in the list (15 px when compact), the
+  full width, the vertical axis fixed at 0 to 100 percent, no axes or labels. The line is 1.25 px
+  in the text colour at 72 percent opacity, with the area under it at 7 percent once there are
+  three samples. The newest sample is a 5 px dot at the right edge, green in the list because the
+  machine is on; on a new sample the path is redrawn (it never slides) and only the dot eases to
+  its new height. A stretch shorter than one refresh starts with a level stroke, so a trace that
+  has only just started is never a lone dot.
+- **Time nobody saw** is a dotted line along the floor: before the first sample, between two that
+  are more than three refresh intervals apart, and after the last one once it is that old. A line
+  never bridges it, and an old dot turns grey and stays where it was.
+- **The same stretch of time** is shown by every trace on a screen: two minutes at first, growing
+  to ten as samples arrive. The list and the Overview share one history, so a trace is already
+  there when a machine opens. It lives in memory only.
+- A trace is amber with its reading and `aria-hidden`; the reading carries `role="img"` and a label
+  such as "Processor, 34 percent, 64 degrees".
+- **Bar:** 4 px. Its width eases when a value changes, never on first paint.
+- **Values** are the interface's sans with tabular digits, so a changing number never moves its
+  neighbours. In the list the three figures keep their columns from row to row, and one legend
+  above them says what they are; each figure still names itself to a screen reader.
 - Reduced motion turns the easing, the attention strip's fade and the row pulse off.
 
 ## Checks
