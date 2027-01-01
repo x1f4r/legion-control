@@ -45,7 +45,7 @@ use serde::Deserialize;
 use serde_json::json;
 use unicode_normalization::UnicodeNormalization as _;
 
-use crate::config::Document;
+use crate::config::{ConfigStore, Document};
 use crate::glob;
 use crate::paths::Paths;
 
@@ -189,6 +189,9 @@ pub struct Policy {
     /// The roles principals can be given, besides the built-in `owner` and `nobody`.
     #[serde(default)]
     pub roles: BTreeMap<String, Role>,
+    /// Whether this stands in for a file that cannot be read, see [`Policy::owner_only`].
+    #[serde(skip)]
+    stands_in: bool,
 }
 
 /// What the policy says about one principal.
@@ -521,6 +524,34 @@ impl Document for Policy {
 }
 
 impl Policy {
+    /// The policy that stands in for a `policy.toml` that cannot be read: a caller whose door
+    /// pinned it as `owner` may do everything, and nobody else anything. A caller no door pinned
+    /// is not the owner here, since the file that says who it is instead is the one that is broken.
+    pub fn owner_only() -> Policy {
+        let nobody = Principal(NOBODY.to_owned());
+        Policy {
+            default: Some(nobody.clone()),
+            principals: BTreeMap::from([(
+                nobody,
+                PrincipalEntry {
+                    role: NOBODY.to_owned(),
+                    device: None,
+                },
+            )]),
+            stands_in: true,
+            ..Policy::default()
+        }
+    }
+
+    /// The policy of `store`, or [`Policy::owner_only`] and what is wrong with the file, so that the
+    /// owner can still reach a machine to repair it. Only for a door that pins its callers.
+    pub fn load_or_owner_only(store: &ConfigStore) -> (Arc<Policy>, Option<ErrorBody>) {
+        match store.get::<Policy>() {
+            Ok(policy) => (policy, None),
+            Err(error) => (Arc::new(Policy::owner_only()), Some(error)),
+        }
+    }
+
     /// Every rule of every role that this version cannot read, as `(role, list, rule)` with `list`
     /// being `allow` or `deny`.
     pub fn unread_rules(&self) -> Vec<(&str, &'static str, &UnreadRule)> {
@@ -667,6 +698,14 @@ impl Policy {
                 .with_hint(hint)
                 .with_details(json!({"principal": principal, "role": role, "tool": tool}))
         };
+        if self.stands_in && role != OWNER {
+            return Err(denied(
+                format!(
+                    "{principal} may not use {tool}: policy.toml on this machine cannot be read, and until it is repaired only the owner may do anything."
+                ),
+                "Ask the owner of this machine to repair policy.toml.",
+            ));
+        }
         if let Some(UnreadRule { rule, reason }) = grant.rules.unread_deny.first() {
             return Err(denied(
                 format!(
@@ -3582,6 +3621,52 @@ paths = ["~/projects/**"]
             assert!(!grant.allows(&shine), "{who}");
             assert!(!grant.allows_effect(Effect::Unknown), "{who}");
         }
+    }
+
+    #[test]
+    fn a_damaged_policy_leaves_the_pinned_owner_and_nobody_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        let file = dir.path().join(Policy::FILE);
+        let read = spec("fs.read", Effect::Read);
+
+        // A file that parses, or none at all, is used as it is.
+        let (policy, error) = Policy::load_or_owner_only(&store);
+        assert!(error.is_none());
+        assert_eq!(policy.default_principal(), "owner");
+        std::fs::write(&file, DESIGN_EXAMPLE).unwrap();
+        let (policy, error) = Policy::load_or_owner_only(&store);
+        assert!(error.is_none());
+        assert!(policy.authorize("phone", &read, &nowhere()).is_ok());
+
+        for damaged in [
+            "[principals.phone\nrole = \"observer\"\n",
+            "[principals.phone]\nrole = \"gone\"\n",
+            "default = \"owner\"\nsurprise = true\n",
+            "",
+        ] {
+            std::fs::write(&file, damaged).unwrap();
+            let (policy, error) = Policy::load_or_owner_only(&store);
+            assert_eq!(error.unwrap().code, ErrorCode::Failed, "{damaged:?}");
+
+            let pinned = policy.resolve(None, Some("owner")).unwrap();
+            assert_eq!(may_call(&policy, &pinned).len(), 6, "{damaged:?}");
+            // Acting as another principal gives the owner that one's rights, which are none.
+            let phone = policy.resolve(Some("phone"), Some("owner")).unwrap();
+            // Nobody pinned this caller, so nobody vouches for it being the owner.
+            let unpinned = policy.resolve(None, None).unwrap();
+            assert!(policy.resolve(Some("owner"), None).is_err());
+            for who in [phone.as_str(), unpinned.as_str(), "agent:claude"] {
+                assert!(may_call(&policy, who).is_empty(), "{damaged:?}: {who}");
+                let error = policy.authorize(who, &read, &nowhere()).unwrap_err();
+                assert_eq!(error.code, ErrorCode::Denied);
+                assert!(error.message.contains("cannot be read"), "{error:?}");
+                assert!(policy.refused_role(who).is_some());
+            }
+        }
+
+        // It is a policy a file could say, apart from why it is there.
+        assert_eq!(Policy::owner_only().validate(), Ok(()));
     }
 
     #[test]
