@@ -8,4 +8,5 @@
     <color name="mark_ground">#FF1E2023</color>
     <color name="mark_ink">#FFF1F2F4</color>
     <color name="mark_live">#FF4FC78D</color>
+    <bool name="legion_light">true</bool>
 </resources>
