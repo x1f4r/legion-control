@@ -113,6 +113,7 @@
 
 .jump-search input::placeholder {
   color: var(--faint);
+  letter-spacing: -0.015em;
 }
 
 .jump-none {

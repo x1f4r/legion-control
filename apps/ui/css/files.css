@@ -503,11 +503,15 @@
   .range-hint { display: block; }
   .file-heads .range-hint { visibility: visible; }
 
-  /* A full target that reaches over the space around the words, so the line keeps its height. */
+  /* A full target that reaches over the space around the words, most of it above them, so the line
+     keeps its height and the first row its own. */
   .file-heads button {
+    position: relative;
+    z-index: 1;
     min-width: var(--tap);
     min-height: var(--tap);
-    margin-block: -12px;
+    margin-block: -15px -9px;
+    padding-top: 6px;
   }
 
   .folder-trail a {
@@ -575,6 +579,23 @@ a[data-entry-path] {
   cursor: pointer;
 }
 
+/* A square with words in it: a name that takes more lines makes it taller. */
+.grid .cell.folder,
+.grid .cell:has(> .cell-icon) {
+  aspect-ratio: auto;
+}
+
+.grid .cell.folder::before,
+.grid .cell-icon::before {
+  content: "";
+  grid-area: 1 / 1 / -1 / -1;
+  width: 100%;
+  padding-bottom: 100%;
+}
+
+.grid :is(.cell.folder, .cell-icon) > :first-child { grid-area: 2 / 1; }
+.grid .cell-name { grid-area: 3 / 1; }
+
 .grid .cell > img {
   display: block;
   width: 100%;
@@ -585,9 +606,8 @@ a[data-entry-path] {
 .grid .cell-icon,
 .grid .cell.folder {
   display: grid;
+  grid-template: 1fr auto auto 1fr / minmax(0, 1fr);
   place-items: center;
-  align-content: center;
-  gap: 8px;
   min-width: 0;
   padding: 8px;
   font-size: var(--text-small);
@@ -596,8 +616,6 @@ a[data-entry-path] {
 
 .grid .cell-icon {
   width: 100%;
-  height: 100%;
-  overflow: hidden;
 }
 
 .grid .cell-icon svg {
@@ -625,8 +643,10 @@ a[data-entry-path] {
 
 .grid .cell-name {
   display: block;
+  overflow: visible;
   width: 100%;
   min-width: 0;
+  margin-top: 8px;
   line-height: 1.3;
   font-weight: 500;
   color: var(--text);
