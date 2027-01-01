@@ -63,6 +63,12 @@ into the app exactly as it sits in the repository. It may vendor small, pinned, 
 modules with their licences; it fetches nothing at run time and sets a strict content security
 policy. Everything a node returns is shown as text, never as markup.
 
+It starts with the modules the Machines screen needs, which `index.html` lists so that a browser
+asks for them together (`node scripts/ui-preloads.mjs --write` after an import changed). `lazy.js`
+loads the large views afterwards. `legion serve` sends text compressed and points the page at
+`/ui-<build>/`, whose files a browser keeps until the next build. `node scripts/bench/run.mjs --suite
+ui-start --compare <older legion>` measures the start.
+
 `apps/legion-app` is its own Cargo workspace, so the node's workspace never builds a web view. Its
 Rust side is thin: commands that open links and pass calls through `legion-link`.
 
