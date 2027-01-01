@@ -33,6 +33,7 @@ final class LegionNativeBridge: NSObject {
   private let webViews = NSHashTable<WKWebView>.weakObjects()
   private let network = NWPathMonitor()
   private var textSizeWatched = false
+  private var contentSize: NSKeyValueObservation?
 
   func install(_ receive: @escaping Receive) {
     self.receive = receive
@@ -122,6 +123,13 @@ final class LegionNativeBridge: NSObject {
     webView.configuration.userContentController.addUserScript(
       WKUserScript(source: textSizeScript(), injectionTime: .atDocumentStart, forMainFrameOnly: true)
     )
+    // The page reaches under the home indicator, which WebKit learns from the page but takes up
+    // only when the view is laid out again. Until then a strip below the page stays empty.
+    contentSize = webView.scrollView.observe(\.contentSize) { [weak webView] scrollView, _ in
+      if scrollView.contentSize.height < scrollView.bounds.height {
+        webView?.setNeedsLayout()
+      }
+    }
     if !textSizeWatched {
       textSizeWatched = true
       NotificationCenter.default.addObserver(
