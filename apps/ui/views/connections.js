@@ -730,10 +730,15 @@ export function ConnectionsPage({
     return onRegisterRefresh(() => loadIncoming());
   }, [onRegisterRefresh, route.sub, canList, node]);
 
-  // A reason belongs to the page it was said on.
+  // A reason belongs to the page it was said on. What was done is said on the list.
   useEffect(() => {
     setError(null);
+    if (route.sub) setNotice(null);
   }, [here]);
+
+  /** Reads the connections again after a change, which a failure here does not undo. */
+  const readAgain = () =>
+    onDisconnected().catch((err) => sayLate('Your connections could not be read again.', err));
 
   /** `late` says what did not happen when its page is gone by then. */
   async function attempt(late, work) {
@@ -768,7 +773,7 @@ export function ConnectionsPage({
             await link.forget();
           }
           forgotten = true;
-          await onDisconnected();
+          await readAgain();
         });
         return forgotten && route.item ? goToList : null;
       },
@@ -795,7 +800,7 @@ export function ConnectionsPage({
       setNotice(`${from} shared its device list with ${to}.`);
       if (hereRef.current === here) goToList();
       if (typeof link.learn === 'function') await link.learn().catch(() => {});
-      await onDisconnected();
+      await readAgain();
     });
   }
 
@@ -890,7 +895,9 @@ export function ConnectionsPage({
             ? listFailed
             : tools?.length && !canList
               ? html`<div class="empty">This device may not see who can use ${node}.</div>`
-              : null}
+              : machineReach({ node }, snapshot, nodeInfo) === 'off'
+                ? html`<div class="empty">${node} must be on to show this.</div>`
+                : html`<div class="list-wait" aria-hidden="true"></div>`}
         node=${node}
         tools=${tools}
         allowedSet=${allowedSet}

@@ -47,6 +47,7 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
     return ask({ needle, where: folder.trim() || '~', machine, reads: new Map() }, names);
   }
 
+  /** Stops what is being asked, so `names` has everyone whose answer is still wanted. */
   async function ask(from, names) {
     const { needle, where } = from;
     stop.current?.abort();
@@ -137,7 +138,7 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
         : null}
       ${!results ? html`<div class="empty manage-empty"><${Icon} name="search" />Looks inside text files, not at their names.</div>` : null}
       ${results ? html`<${Gaps} machines=${results.machine ? machines.filter((m) => m.name === results.machine) : machines} reads=${reads}
-            onRetry=${(names) => ask(results, names)} />` : null}
+            onRetry=${(names) => ask(results, [...new Set([...last.left, ...names])])} />` : null}
     </div>
   `;
 }

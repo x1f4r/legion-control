@@ -258,6 +258,7 @@ export function ChoiceList({ label, options, value, onChange }) {
 /** The roles this device may hand out on `machine`, weakest first as the node lists them. */
 export function useRoles({ link, machine, tools }) {
   const [state, setState] = useState({ machine: null, roles: null, error: null });
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let live = true;
     (async () => {
@@ -278,11 +279,12 @@ export function useRoles({ link, machine, tools }) {
     return () => {
       live = false;
     };
-  }, [link, machine]);
+  }, [link, machine, attempt]);
   const current = state.machine === machine ? state : { roles: null, error: null };
   return {
     error: current.error,
     roles: current.roles,
+    readRoles: () => setAttempt((n) => n + 1),
     // The same words as where a paired device gets its access.
     options: (current.roles || []).map((r) => {
       const { title, detail } = splitRoleDescription(r.description, r.name);

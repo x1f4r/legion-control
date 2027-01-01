@@ -83,7 +83,7 @@ export function AgentsScreen(props) {
 }
 
 function ConnectSheet({ machine, agent, link, tools, onClose, onDone }) {
-  const { roles, options, error } = useRoles({ link, machine, tools });
+  const { roles, options, error, readRoles } = useRoles({ link, machine, tools });
   const [role, setRole] = useState(null);
   const chosen = role || roles?.[0]?.name || null;
   return html`
@@ -100,7 +100,7 @@ function ConnectSheet({ machine, agent, link, tools, onClose, onDone }) {
       }}
     >
       ${error
-        ? html`<${Notice} error=${error} />`
+        ? html`<${Notice} error=${error} onRetry=${readRoles} />`
         : roles && roles.length === 0
           ? html`<p>Only an owner can connect an agent.</p>`
           : roles

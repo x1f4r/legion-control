@@ -56,8 +56,10 @@ export function AddProjectScreen(props) {
       place.current += 1;
     };
   }, [machine, isOn]);
-  const refresh = () => (isOn ? Promise.all([look(), reload([machine])]) : null);
-  useEffect(() => onRegisterRefresh?.(refresh), [onRegisterRefresh, machine, isOn, folder]);
+  // Adding looks again by itself, and a look before that would free its button too early.
+  const adding = busy !== null && busy !== 'look';
+  const refresh = () => (isOn && !adding ? Promise.all([look(), reload([machine])]) : null);
+  useEffect(() => onRegisterRefresh?.(refresh), [onRegisterRefresh, machine, isOn, folder, adding]);
 
   /** Reads again what changed on the machine that was shown when `here` was taken. */
   const again = (here) => Promise.all([here === place.current ? look() : null, reload([machine])]);

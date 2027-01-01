@@ -399,4 +399,5 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   scroll-padding-block: 8px;
+  overflow-wrap: anywhere;
 }

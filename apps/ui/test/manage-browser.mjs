@@ -404,3 +404,31 @@ manageTest('a failed save is said where the person is, not a screen above', {}, 
   const { top, bottom } = await reason.evaluate((el) => el.getBoundingClientRect().toJSON());
   assert.ok(top >= 0 && bottom <= 568, `the reason is at ${top} to ${bottom}`);
 });
+
+manageTest('asking one machine again does not drop one that has not answered yet', {}, async ({ page, open, button }) => {
+  await open('text-search');
+  await fail(page, 'pi:fs.grep');
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool, on }) => (tool === 'fs.grep' && on === 'studio' ? new Promise(() => {}) : null);
+  });
+  await page.getByPlaceholder('Words in a file').fill('menu');
+  await button('Search', page.locator('.manage')).click();
+  await page.locator('.manage .notice').waitFor();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = null;
+  });
+  await button('Try again').click();
+  await page.locator('.manage section .label', { hasText: 'studio' }).waitFor();
+});
+
+manageTest('no token is made before the names a machine has are known', {}, async ({ page, open, button }) => {
+  await open('checkup');
+  await fail(page, 'token.list');
+  await go(page, '#/settings/tokens');
+  // A name that is taken would change what the token with that name may do.
+  await page.locator('.manage .notice').waitFor();
+  assert.equal(await button('Make a token').count(), 0);
+  await fail(page);
+  await button('Try again').click();
+  await button('Make a token').waitFor();
+});

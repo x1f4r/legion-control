@@ -23,7 +23,9 @@ export function CheckupScreen(props) {
   });
   const { fixing = null, failed = null } = repairs.use(HERE, (state) => Boolean(state.fixing));
   // Once a repair is over its machine is checked again, also when the screen was left meanwhile.
-  useEffect(() => fixing && (() => reload([fixing.machine])), [fixing]);
+  useEffect(() => fixing && (() => {
+    if (!repairs.get(HERE).fixing) reload([fixing.machine]);
+  }), [fixing]);
   const sum = summarizeCheckups(reads);
   const busy = [...reads.values()].some((r) => r.busy);
 

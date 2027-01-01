@@ -135,9 +135,11 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
                 )}
               </div>
             `
-          : html`<p class="manage-gaps">${findError
-              ? 'Tailscale does not answer here, so machines cannot be found by themselves.'
-              : 'Every machine on your tailnet is already in the fleet.'}</p>`}
+          : error
+            ? null
+            : html`<p class="manage-gaps">${findError
+                ? 'Tailscale does not answer here, so machines cannot be found by themselves.'
+                : 'Every machine on your tailnet is already in the fleet.'}</p>`}
       ${mayAdd
         ? html`<div class="manage-actions">
             <button type="button" class=${nearby.length ? 'btn' : 'btn primary'}

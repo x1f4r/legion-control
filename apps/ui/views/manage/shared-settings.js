@@ -11,6 +11,8 @@ import { Gaps, Headline, Waiting } from './parts.js';
 
 /** By machine, how it stands and what runs: `{ sum, error, failures, busy }`. */
 const works = keepState();
+/** Counts the looks: an answer that a later one overtook is from before the last change. */
+let looks = 0;
 
 export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, onRequestConfirm, onRegisterRefresh, onRefreshFleet }) {
   const node = nodeInfo?.node;
@@ -19,9 +21,10 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
   const [choosing, setChoosing] = useState(null);
 
   async function look() {
+    const mine = ++looks;
     const result = await link.call('fleet.sync', { direction: 'status' }, { on: node });
     const next = summarizeSync(result);
-    put({ sum: next });
+    if (mine === looks) put({ sum: next });
     return next;
   }
   /** Does `work`, which returns the copies that failed, and looks again. One thing at a time. */
