@@ -712,7 +712,7 @@ List background jobs recorded on this node, newest first, with their id, name, c
 
 | Argument | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `state` | `string` | no | - | Keep only jobs currently in this derived state. `starting`: The job record is written and the detached supervisor is starting up. `running`: The supervisor holds the job's kernel lock and is running the command. `succeeded`: The command exited with code 0. `failed`: The command exited with a non-zero code, ended on a signal, or failed to start. `cancelled`: The job was stopped via `job.cancel`. `interrupted`: No exit record exists and the supervisor's lock is free (the supervisor died or the machine rebooted). Allowed values: `starting`, `running`, `succeeded`, `failed`, `cancelled`, `interrupted`. |
+| `state` | `string` | no | - | Keep only jobs currently in this derived state. `starting`: The job is recorded, and its supervisor has not run it yet but still may. `running`: The supervisor holds the job's kernel lock and is running the command. `succeeded`: The command exited with code 0. `failed`: The command exited with a non-zero code, ended on a signal, or failed to start. `cancelled`: The job was stopped via `job.cancel`. `interrupted`: The job ran and has no exit record, and its supervisor's lock is free (the supervisor died), or the machine rebooted. Allowed values: `starting`, `running`, `succeeded`, `failed`, `cancelled`, `interrupted`. |
 | `limit` | `integer` | no | - | Maximum number of jobs to return, 1 to 500; 50 when absent. Range: 1 to 500. |
 
 ### `job.logs`

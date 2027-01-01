@@ -744,7 +744,7 @@ where
     }
     let supervisor_cmd = CommandSpec::argv(exe, argv);
     let launched = launch(DetachOptions::new(supervisor_cmd).name(&created.id)).await;
-    let warnings = transfer_job::finish_transfer_start(&state_dir, &created.id, launched).await?;
+    let warnings = transfer_job::finish_transfer_start(&created, launched).await?;
 
     Ok(json!({
         "job": {
@@ -915,14 +915,14 @@ async fn supervise_transfer(paths: Paths, id: &str) -> Result<(), String> {
         return Ok(());
     };
 
-    if transfer_job::transfer_is_decided(&dir) {
+    if transfer_job::transfer_is_decided(&dir)? {
         let _ = std::fs::remove_file(dir.join(TRANSFER_REQUEST_FILE));
         transfer_job::remove_transfer_exit_reserve(&dir);
         let _ = lock.unlock();
         return Ok(());
     }
 
-    if transfer_job::transfer_cancel_requested(&dir) {
+    if transfer_job::transfer_cancel_requested(&dir)? {
         let _ = std::fs::remove_file(dir.join(TRANSFER_REQUEST_FILE));
         let _ = transfer_job::finish_transfer_job_cancelled(
             &dir,
@@ -1008,7 +1008,7 @@ async fn supervise_transfer(paths: Paths, id: &str) -> Result<(), String> {
         async move {
             let mut ticks: u32 = 0;
             loop {
-                if transfer_job::transfer_cancel_requested(&dir_for_watcher) {
+                if transfer_job::transfer_cancel_requested(&dir_for_watcher) == Ok(true) {
                     cancel_token.cancel();
                     break;
                 }
@@ -6610,8 +6610,20 @@ mod tests {
         supervise_transfer(paths, "job-1").await.unwrap();
         assert!(!dir.join("exit.json").exists());
 
+        // Nor does one that cannot tell whether it may.
+        #[cfg(unix)]
+        for name in ["exit.json", "cancel"] {
+            let _ = std::fs::remove_file(dir.join("started"));
+            std::os::unix::fs::symlink(name, dir.join(name)).unwrap();
+            supervise_transfer(Paths::under(tmp.path()), "job-1")
+                .await
+                .unwrap_err();
+            assert!(!dir.join("started").exists());
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+
         // The first one marks it, whatever comes of it: here there is no request to read.
-        std::fs::remove_file(dir.join("started")).unwrap();
+        let _ = std::fs::remove_file(dir.join("started"));
         supervise_transfer(Paths::under(tmp.path()), "job-1")
             .await
             .unwrap();

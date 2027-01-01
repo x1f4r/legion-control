@@ -392,8 +392,9 @@ recover:
 1. Look at the answer first. If Windows did start the job although the launch reported an error,
    `job.start` returns it as started, with the error as a warning. An error whose details say
    `started: false` means that the job never ran and never will, even if Windows gets to it after
-   all. With `started: null` that could not be found out: check `job.status` with the `id` in the
-   details before you start the job again.
+   all. With `started: null` that could not be found out: the job stays `starting` until it runs.
+   Check `job.status` with the `id` in the details before you start the job again, or end it with
+   `job.cancel`, after which it never runs.
 2. On the Windows machine, check the WMI service from an elevated PowerShell prompt and start it if
    stopped:
 

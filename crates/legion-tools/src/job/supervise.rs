@@ -22,9 +22,9 @@ use legion_os::shell::CommandSpec;
 use super::platform;
 use super::store::{
     self, CANCEL_FILE, ExitOutcome, ExitRecord, JobRecord, LOCK_FILE, LOG_FILE, LOG_ROTATED_FILE,
-    MAX_LOG_FILE_BYTES, create_exit_reserve, is_decided, job_dir, mark_started, now_rfc3339,
-    read_env_file, read_job_record, read_log_meta, remove_env_file, remove_exit_reserve,
-    validate_job_id, write_exit_record, write_log_meta,
+    MAX_LOG_FILE_BYTES, cancel_requested, create_exit_reserve, is_decided, job_dir, mark_started,
+    now_rfc3339, read_env_file, read_job_record, read_log_meta, remove_env_file,
+    remove_exit_reserve, validate_job_id, write_exit_record, write_log_meta,
 };
 
 /// Hidden CLI subcommand name used when `job.start` re-executes the current binary.
@@ -338,14 +338,14 @@ async fn supervise_with_cap(state_dir: &Path, id: &str, max_log_bytes: u64) -> R
 
     // If a forced cancel or a failed start already finalized the job before the supervisor acquired
     // the lock, or another supervisor ran it, do not run the command.
-    if is_decided(&dir) {
+    if is_decided(&dir)? {
         remove_env_file(&dir);
         remove_exit_reserve(&dir);
         let _ = lock.unlock();
         return Ok(());
     }
 
-    if dir.join(CANCEL_FILE).exists() {
+    if cancel_requested(&dir)? {
         remove_env_file(&dir);
         let exit = ExitRecord {
             outcome: ExitOutcome::Cancelled,
@@ -915,6 +915,15 @@ mod tests {
         supervise(tmp.path(), "job-1").await.unwrap();
         assert!(!sentinel.exists(), "the job ran twice");
         fs::remove_file(dir.join(store::STARTED_FILE)).unwrap();
+
+        // Whether there is a record that forbids it, a mark or a cancel request cannot be told.
+        #[cfg(unix)]
+        for name in [store::EXIT_FILE, store::STARTED_FILE, CANCEL_FILE] {
+            std::os::unix::fs::symlink(name, dir.join(name)).unwrap();
+            supervise(tmp.path(), "job-1").await.unwrap_err();
+            assert!(!sentinel.exists(), "the job ran in spite of {name}");
+            fs::remove_file(dir.join(name)).unwrap();
+        }
 
         // Nothing can be written. Root may write all the same.
         #[cfg(unix)]
