@@ -192,6 +192,8 @@ pub(super) struct ShareRegistry {
     open_batches: HashSet<String>,
     /// Shares let go of in this process, so ones still cancelling are not rebuilt as orphans.
     discarded: HashSet<String>,
+    /// Held while a share is taken over from the system, which hands it out only once.
+    taking: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct HeldShare {
@@ -388,6 +390,10 @@ impl TransferManager {
     /// older one that was never sent.
     pub async fn share_pending(self: &Arc<Self>) -> Result<Option<ShareSummary>, AppError> {
         self.recover_orphaned_shares();
+        // The page asks when a share arrives and again when it comes to the front, often at once.
+        // Without this the second answer would say there is none while the first still takes it.
+        let taking = lock(&self.shares).taking.clone();
+        let _turn = taking.lock().await;
         let native = self.platform.take_pending_share(true).await?;
         let mut replaced = Vec::new();
         if let Some(native) = native {
@@ -1030,7 +1036,10 @@ mod tests {
             _wait: bool,
         ) -> BoxFuture<'_, Result<Option<NativeShare>, AppError>> {
             let taken = self.0.pending.lock().unwrap().take();
-            Box::pin(async move { Ok(taken) })
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                Ok(taken)
+            })
         }
 
         fn release_share<'a>(&'a self, share_id: &'a str) -> BoxFuture<'a, ()> {
@@ -1167,6 +1176,15 @@ mod tests {
         assert_eq!(h.mgr.share_pending().await.unwrap(), None);
         // Discarding again is harmless.
         h.mgr.share_discard("s-b").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn asking_twice_at_once_gives_the_new_share_to_both() {
+        let h = harness();
+        offer_share(&h, "s-a", &[("a.jpg", Some(data(10, 1)))]);
+        let (first, second) = tokio::join!(h.mgr.share_pending(), h.mgr.share_pending());
+        assert_eq!(first.unwrap().unwrap().id, "s-a");
+        assert_eq!(second.unwrap().unwrap().id, "s-a");
     }
 
     #[tokio::test]
