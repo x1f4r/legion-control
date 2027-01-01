@@ -218,6 +218,7 @@ mod tests {
         let files: Vec<&str> = files.split('"').filter(|p| p.starts_with('/')).collect();
         assert!(files.contains(&"/") && files.contains(&"/manifest.webmanifest"));
         assert!(files.len() > 50 && !files.contains(&"/sw.js"));
+        assert!(!files.iter().any(|file| file.contains("/link/mock")));
         for file in files {
             let reply = serve(file, &none, false).unwrap();
             assert_eq!(reply.status(), StatusCode::OK, "{file}");

@@ -123,11 +123,12 @@ fn is_pinned(web_path: &str) -> bool {
         .any(|end| web_path.ends_with(end))
 }
 
-/// The line in front of the worker: its build, and the addresses the page asks for.
+/// The line in front of the worker: its build, and the addresses the page asks for. The modules of
+/// the mock fleet are left out, as only `?mock` asks for them.
 fn worker_head(build: &str, pinned: &str, entries: &[(String, PathBuf)]) -> String {
     let files: Vec<String> = entries
         .iter()
-        .filter(|(web_path, _)| web_path != WORKER)
+        .filter(|(web_path, _)| web_path != WORKER && !web_path.starts_with("/link/mock"))
         .map(|(web_path, _)| match web_path.as_str() {
             "/index.html" => "/".to_owned(),
             path if is_pinned(path) => format!("{pinned}{path}"),
