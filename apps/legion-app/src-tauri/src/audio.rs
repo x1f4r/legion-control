@@ -530,8 +530,8 @@ mod platform {
                 .clone()
         }
 
-        /// Asks for Android 13+ notification permission once when music starts for the first time,
-        /// showing a single-sentence rationale before the system prompt. Never blocks playback if
+        /// Asks for Android 13+ notification permission once when music starts for the first time.
+        /// Never blocks playback if
         /// refused.
         pub async fn request_notification_permission(&self) -> bool {
             if self

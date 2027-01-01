@@ -545,8 +545,7 @@ impl UploadByteSource for FileUploadSource {
 
 /// Platform hook implemented for Android, Desktop, iOS, and unit tests.
 pub trait TransferPlatform: Send + Sync + 'static {
-    /// Runs before the first user-initiated transfer (on Android, requests `POST_NOTIFICATIONS`
-    /// with a one-sentence rationale).
+    /// Runs before the first user-initiated transfer (on Android, requests `POST_NOTIFICATIONS`).
     fn before_user_transfer(&self) -> BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async { Ok(()) })
     }

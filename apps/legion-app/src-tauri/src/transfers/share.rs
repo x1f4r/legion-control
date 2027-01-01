@@ -499,7 +499,7 @@ impl TransferManager {
                 ));
             }
         }
-        // Ask for notification permission (with its one-sentence rationale) the first time.
+        // Ask for notification permission the first time.
         let _ = self.platform.before_user_transfer().await;
 
         let created = now_rfc3339_utc();

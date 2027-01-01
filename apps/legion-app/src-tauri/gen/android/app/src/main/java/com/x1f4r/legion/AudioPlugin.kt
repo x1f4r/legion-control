@@ -2,7 +2,6 @@ package com.x1f4r.legion
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
@@ -65,22 +64,10 @@ class AudioPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(JSObject().put("granted", false))
         return@runOnUiThread
       }
-      AlertDialog.Builder(hostActivity)
-        .setTitle("Playback controls")
-        .setMessage("Legion uses a notification to show playback controls and keep music playing while you use other apps.")
-        .setCancelable(true)
-        .setPositiveButton("Continue") { _, _ ->
-          hostActivity.requestNotificationPermission { granted ->
-            invoke.resolve(JSObject().put("granted", granted))
-          }
-        }
-        .setNegativeButton("Not now") { _, _ ->
-          invoke.resolve(JSObject().put("granted", false))
-        }
-        .setOnCancelListener {
-          invoke.resolve(JSObject().put("granted", false))
-        }
-        .show()
+      // Android's own question follows the tap that needs it, so it needs no introduction.
+      hostActivity.requestNotificationPermission { granted ->
+        invoke.resolve(JSObject().put("granted", granted))
+      }
     }
   }
 }
