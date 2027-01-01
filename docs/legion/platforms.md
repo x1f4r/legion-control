@@ -93,17 +93,26 @@ and any alternative here. An implementation gap stays open until it has an equiv
 | Background music and system controls | Native session | Native Now Playing | Media Session | Media Session | Media Session | Media Session |
 | Keep screen awake during video | Window flag | Idle timer | caffeinate | Display request | Portal or ScreenSaver | Screen Wake Lock |
 | Picture in picture | Native | WebKit | Web view | Web view | Web view | Browser API |
+| Launch and system bars in the chosen theme | All | Bars, keyboard and sheets | Window | Window | Window | Installed page |
+| Touch feedback | Vibration | Taptic Engine | None | None | None | None |
 | Automatic app updates | APK when permitted | Apple distribution | App bundle | Per-user installer | AppImage only | Reload from node |
 
 - **Local control and pairing.** Mobile apps run in a sandbox without the node's system access.
   A browser connects over HTTPS with a token and has no local process or SSH pipe. Desktop apps
-  can import an invite image without a camera. Live camera capture is still mobile-only.
+  can import an invite image without a camera. Live camera capture is still mobile-only, and phones
+  read a picture of an invite only through the camera.
 - **[Playback](player.md).** Desktop and browser music continues across views. Hiding or closing
   the desktop window pauses it. Browsers can suspend a tab. System controls and floating video
   depend on the actions and APIs exposed by the browser or embedded web view. Android also
   supports automatic picture in picture when leaving during playback.
 - **Screen wake.** A browser needs a visible, secure page and may deny the request to save power.
   Linux needs a session service that supports idle inhibition. Playback still works without it.
+- **Theme outside the page.** Android draws its splash screen, its bars and the text in them from
+  the theme chosen in Appearance, or from the picture that lies under the bars. iOS and iPadOS do
+  the same once the app runs, but their launch screen is a fixed file that knows only the system's
+  theme.
+- **Touch feedback** needs a device that is held. Desktops have none, and a browser offers no short
+  tick on every system.
 - **[Updates](updates.md).** Supported desktop installs can apply verified updates at startup or
   when the last window closes. Linux packages stay under package manager control. Android may
   require installer confirmation. Apple controls iOS and iPadOS installation, and the browser
