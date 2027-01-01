@@ -114,28 +114,15 @@ const signIn = async (page, url, token) => {
   await page.locator('a.machine', { hasText: 'tower' }).waitFor();
 };
 
-/**
- * Waits until the worker of `build` has kept all its files and answers for the page. Chromium lets
- * a new worker take over once the old one is idle, which one with Playwright's debugger attached
- * sometimes never is. So the old one is stopped here, as Chromium stops it without a debugger.
- */
+/** Waits until the worker of `build` has kept all its files and answers for the page. */
 async function workerReady(page, build) {
-  const began = Date.now();
-  let stopped = ENGINE !== 'chromium';
-  while (Date.now() < began + 20_000) {
-    const [ready, waits] = await page.evaluate(async (name) => {
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    const ready = await page.evaluate(async (name) => {
       const registration = await navigator.serviceWorker.getRegistration('/');
-      const alone = registration?.active?.state === 'activated' && !registration.installing && !registration.waiting;
-      return [Boolean(alone && (await caches.has(name))), Boolean(registration?.waiting)];
+      return Boolean(registration?.active?.state === 'activated' && !registration.installing && !registration.waiting && (await caches.has(name)));
     }, `legion-ui-${build}`);
     if (ready) return;
-    if (waits && !stopped && Date.now() > began + 5_000) {
-      stopped = true;
-      const cdp = await page.context().newCDPSession(page);
-      await cdp.send('ServiceWorker.enable');
-      await cdp.send('ServiceWorker.stopAllWorkers');
-      await cdp.detach();
-    }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new Error(`The worker of build ${build} did not get ready`);
