@@ -74,6 +74,7 @@ import {
 } from './files-sheets.js';
 import { FileName, FileNameList } from './file-name.js';
 import { FilesViewer } from './files-viewer.js';
+import { sayLate } from './kept.js';
 import { canDropInto, sendWithinMachine } from '../lib/files-local.js';
 import { useFileDrag } from './files-drag.js';
 import { FolderPath, SelectSlot, folderOrder, nextAfterDelete, useFolderNavigation } from './folder-navigation.js';
@@ -4140,20 +4141,35 @@ function SyncFolderView({
 }) {
   const [detail, setDetail] = useState(null);
   const [error, setError] = useState(null);
-  const [busyPause, setBusyPause] = useState(false);
+  // What the switch was just set to, until the machine has answered.
+  const [wantedPause, setWantedPause] = useState(null);
   const [pauseError, setPauseError] = useState(null);
+  const seqRef = useRef(0);
+  const shownRef = useRef(true);
 
   const load = useCallback(() => {
+    const seq = ++seqRef.current;
     setError(null);
-    return link
-      .call('sync.status', { id: syncId }, { on: localNode })
-      .then((res) => setDetail(res))
-      .catch((err) => setError(err));
+    return link.call('sync.status', { id: syncId }, { on: localNode }).then(
+      (res) => {
+        if (seq === seqRef.current) setDetail(res);
+      },
+      (err) => {
+        if (seq === seqRef.current) setError(err);
+      },
+    );
   }, [link, syncId, localNode]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    shownRef.current = true;
+    return () => {
+      shownRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function') return undefined;
@@ -4179,16 +4195,20 @@ function SyncFolderView({
   }
 
   async function togglePause(checked) {
-    setBusyPause(true);
+    setWantedPause(checked);
     setPauseError(null);
     try {
       await link.call(checked ? 'sync.pause' : 'sync.resume', { id: detail.id }, { on: localNode });
-      await load();
+      // What was asked before the switch does not know of it.
+      seqRef.current += 1;
+      setDetail((prev) => ({ ...prev, paused: checked }));
+      load();
       if (onSyncChanged) onSyncChanged();
     } catch (err) {
-      setPauseError(err);
+      if (shownRef.current) setPauseError(err);
+      else sayLate(`${detail.name} was not ${checked ? 'paused' : 'resumed'}.`, err);
     } finally {
-      setBusyPause(false);
+      setWantedPause(null);
     }
   }
 
@@ -4299,8 +4319,8 @@ function SyncFolderView({
           <span class="body"><span class="title">Pause syncing</span></span>
           <input
             type="checkbox"
-            disabled=${busyPause}
-            checked=${Boolean(detail.paused)}
+            disabled=${wantedPause !== null}
+            checked=${wantedPause ?? Boolean(detail.paused)}
             onChange=${(e) => togglePause(e.target.checked)}
           />
         </label>
@@ -4448,6 +4468,7 @@ export function FilesView({
   const peerFavCacheRef = useRef(new Map());
   const favLoadSeqRef = useRef(0);
   const favBusyRef = useRef(new Set());
+  const syncLoadSeqRef = useRef(0);
   const recentStatCacheRef = useRef(new Map());
   const machinesRef = useRef(machines);
   machinesRef.current = machines;
@@ -4700,6 +4721,7 @@ export function FilesView({
   const loadSyncFolders = useCallback(() => {
     if (!localNode) return Promise.resolve();
     if (!localCaps.known) return learnLocalNode();
+    const seq = ++syncLoadSeqRef.current;
     setReadError('sync', null);
     if (!localCaps.hasSync) {
       setSyncFolders([]);
@@ -4708,9 +4730,14 @@ export function FilesView({
     const req = capsStore
       ? capsStore.call('sync.list', {}, { on: localNode }).then((r) => r.value)
       : link.call('sync.list', {}, { on: localNode });
-    return req
-      .then((res) => setSyncFolders(Array.isArray(res?.folders) ? res.folders : []))
-      .catch((err) => setReadError('sync', err));
+    return req.then(
+      (res) => {
+        if (seq === syncLoadSeqRef.current) setSyncFolders(Array.isArray(res?.folders) ? res.folders : []);
+      },
+      (err) => {
+        if (seq === syncLoadSeqRef.current) setReadError('sync', err);
+      },
+    );
   }, [learnLocalNode, localCaps.known, localCaps.hasSync, capsStore, link, localNode]);
 
   useEffect(() => {
