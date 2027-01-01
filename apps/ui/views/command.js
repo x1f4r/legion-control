@@ -44,7 +44,9 @@ export function CommandComposer({
 
   useEffect(() => {
     historyRef.current = { at: 0, typed: '' };
-    if (autoFocus) inputRef.current?.focus({ preventScroll: true });
+    // Arrow keys on the sections pass by here, so they keep the focus.
+    const passing = document.activeElement?.matches('[role="tab"]:focus-visible');
+    if (autoFocus && !passing) inputRef.current?.focus({ preventScroll: true });
     return () => abortRef.current?.abort();
   }, [machine.name]);
 

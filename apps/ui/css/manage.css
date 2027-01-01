@@ -227,7 +227,7 @@
 }
 
 .manage-filter > .seg {
-  flex-grow: 2;
+  flex: 2 1 max-content;
 }
 
 .manage .seg button {
@@ -262,6 +262,20 @@
 .manage-count {
   color: var(--dim);
   font-weight: 400;
+}
+
+/* Larger text moves the outcome and the time under what was done. */
+.manage-entry > .row {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+.manage-entry > .row > .body {
+  flex: 1 1 150px;
+}
+
+.manage-entry > .row .title {
+  white-space: normal;
 }
 
 .manage-entry.open {

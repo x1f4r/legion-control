@@ -15,7 +15,7 @@ import {
   osLabel,
   realDisks,
 } from './format.js';
-import { formatFriendlyUptime } from './activity.js';
+import { formatFriendlyUptime, machineRefused } from './activity.js';
 
 export const OVERVIEW_POLL_MS = 5_000;
 export const OVERVIEW_RELAXED_MS = 30_000;
@@ -45,6 +45,8 @@ export const BATTERY_AMBER_PCT = 15;
 export const MEMORY_SHORT_PCT = 5;
 export const PROC_MIN_CPU_PCT = 5;
 export const PROC_MIN_MEM_PCT = 5;
+/** The same bar where the machine did not say how much memory it has. */
+export const PROC_MIN_MEM_BYTES = 1e9;
 export const PROC_MIN_GPU_BYTES = 256 * 1000 * 1000;
 export const MAX_USING_NOW_ROWS = 5;
 export const MAX_STORAGE_ROWS = 3;
@@ -156,11 +158,6 @@ export function formatOverviewStateLine(sysInfo, { busy = false } = {}) {
 
 function isAsking(machine) {
   return machine.status === 'asking' || Boolean(machine.asking);
-}
-
-/** The machine answered, and said no: this device lost its access or was never given any. */
-export function machineRefused(machine) {
-  return !machine?.reachable && machine?.error?.code === 'denied';
 }
 
 function formatMachineWork(machine) {
@@ -987,7 +984,7 @@ function totalGpuMemory(sysInfo) {
 
 /** Adds the whole-machine shares a person is shown to one grouped `sys.procs` row. */
 export function describeProgram(row, sysInfo) {
-  const cores = Number.isFinite(sysInfo?.cpu?.cores) && sysInfo.cpu.cores > 0 ? sysInfo.cpu.cores : 1;
+  const cores = Number.isFinite(sysInfo?.cpu?.cores) && sysInfo.cpu.cores > 0 ? sysInfo.cpu.cores : null;
   const memTotal = Number.isFinite(sysInfo?.memory?.total) && sysInfo.memory.total > 0 ? sysInfo.memory.total : 0;
   const gpuMemTotal = totalGpuMemory(sysInfo);
   const rawCpu = Number.isFinite(row.cpu_pct) ? Math.max(0, row.cpu_pct) : 0;
@@ -996,8 +993,9 @@ export function describeProgram(row, sysInfo) {
   return {
     ...row,
     count: Number.isFinite(row.count) && row.count > 0 ? row.count : 1,
-    wholeCpuPct: rawCpu / cores,
-    memPct: memTotal > 0 ? (memBytes / memTotal) * 100 : 0,
+    // A share of the whole processor needs the number of cores.
+    wholeCpuPct: cores ? rawCpu / cores : null,
+    memPct: memTotal > 0 ? (memBytes / memTotal) * 100 : null,
     gpuMemBytes: gpuBytes > 0 ? gpuBytes : null,
     gpuPct: gpuMemTotal > 0 ? (gpuBytes / gpuMemTotal) * 100 : gpuBytes >= PROC_MIN_GPU_BYTES ? 50 : 0,
     protection: programProtection(row),
@@ -1022,8 +1020,8 @@ export function selectBusyPrograms(rows, sysInfo, { order = 'figure' } = {}) {
     if (!row || typeof row !== 'object' || !row.name) continue;
     const prog = describeProgram(row, sysInfo);
     const gpuBytes = prog.gpuMemBytes || 0;
-    const passesCpu = prog.wholeCpuPct >= PROC_MIN_CPU_PCT;
-    const passesMem = prog.memPct >= PROC_MIN_MEM_PCT;
+    const passesCpu = prog.wholeCpuPct !== null && prog.wholeCpuPct >= PROC_MIN_CPU_PCT;
+    const passesMem = prog.memPct === null ? row.memory >= PROC_MIN_MEM_BYTES : prog.memPct >= PROC_MIN_MEM_PCT;
     const passesGpu = gpuBytes >= PROC_MIN_GPU_BYTES;
     if (!passesCpu && !passesMem && !passesGpu) continue;
 
@@ -1036,7 +1034,7 @@ export function selectBusyPrograms(rows, sysInfo, { order = 'figure' } = {}) {
       });
     }
     if (passesMem) {
-      candidates.push({ kind: 'memory', score: prog.memPct, text: `${formatBytes(row.memory)} of memory` });
+      candidates.push({ kind: 'memory', score: prog.memPct ?? row.memory / PROC_MIN_MEM_BYTES, text: `${formatBytes(row.memory)} of memory` });
     }
     if (passesGpu) {
       candidates.push({ kind: 'gpu', score: prog.gpuPct, text: `${formatBytes(gpuBytes)} of graphics memory` });
@@ -1060,13 +1058,13 @@ export function programFigure(prog, sort) {
   if (sort === 'gpu_memory') {
     return prog.gpuMemBytes ? `${formatBytes(prog.gpuMemBytes)} of graphics memory` : 'No graphics memory';
   }
-  return `${Math.round(prog.wholeCpuPct)}% of the processor`;
+  return prog.wholeCpuPct === null ? '' : `${Math.round(prog.wholeCpuPct)}% of the processor`;
 }
 
 /** Wide table cells: processor share, memory, graphics memory; null where the row has none. */
 export function programCells(prog) {
   return {
-    cpu: `${Math.round(prog.wholeCpuPct)}%`,
+    cpu: prog.wholeCpuPct === null ? null : `${Math.round(prog.wholeCpuPct)}%`,
     memory: Number.isFinite(prog.memory) ? formatBytes(prog.memory) : null,
     gpu_memory: prog.gpuMemBytes ? formatBytes(prog.gpuMemBytes) : null,
   };

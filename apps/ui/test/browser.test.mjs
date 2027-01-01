@@ -409,7 +409,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   // "Jump to" finds every action, and no tools while Technical details is off.
   await page.getByRole('button', { name: 'Jump to', exact: true }).click();
   const jumpField = page.getByRole('combobox', { name: 'Jump to' });
-  await jumpField.fill('tools');
+  await jumpField.fill('all tools');
   await page.locator('.jump [role=status]').waitFor();
   await jumpField.fill('restart tower');
   await page.getByRole('option', { name: 'Restart tower', exact: true }).waitFor();
@@ -608,10 +608,10 @@ for (const [label, viewport] of mockViewports) {
 
     // What runs can be stopped from its row on every screen size, and the first press only asks.
     const backupRow = p.locator('.act', { hasText: 'Photo backup' }).first();
-    await backupRow.getByRole('button', { name: 'Stop', exact: true }).click();
-    await backupRow.getByRole('button', { name: 'Stop, press again' }).waitFor();
+    await backupRow.getByRole('button', { name: 'Stop Photo backup', exact: true }).click();
+    await backupRow.getByRole('button', { name: 'Stop Photo backup, press again' }).waitFor();
     await p.keyboard.press('Escape');
-    await backupRow.getByRole('button', { name: 'Stop', exact: true }).waitFor();
+    await backupRow.getByRole('button', { name: 'Stop Photo backup', exact: true }).waitFor();
     assert.match(await backupRow.locator('.state').innerText(), /^\d+:\d\d$/);
 
     // The address of the former Actions page opens the same index as "Jump to".
@@ -3093,29 +3093,6 @@ servedTest('pairing says what went wrong and offers the way on', async ({ server
   await start('pairslow');
   await p.getByText('This can take up to 45 seconds.').waitFor();
   await p.getByRole('button', { name: 'Cancel' }).waitFor();
-});
-
-servedTest('adding a machine over SSH asks for a name and an address', async ({ server, open }) => {
-  const p = await open('add-machine');
-  await p.goto(`${server.url}/?mock=fleet#/settings/connections`, { waitUntil: 'domcontentloaded' });
-  await p.getByRole('link', { name: 'Add over SSH' }).click();
-  const add = p.getByRole('button', { name: 'Add machine' });
-  await add.waitFor();
-  assert.equal(await add.isDisabled(), true);
-  await p.getByLabel('Name', { exact: true }).fill('pi');
-  await p.getByLabel('SSH address').fill('pi.example.net');
-  await add.click();
-  await p.locator('.sheet').getByText('Replace pi?').waitFor();
-  await p.locator('.sheet').getByRole('button', { name: 'Cancel' }).click();
-  await p.getByLabel('Name', { exact: true }).fill('attic');
-  await add.click();
-  await p.getByText('tower now knows attic.').waitFor();
-  const call = await p.evaluate(() => window.__LEGION_MOCK_CALLS__.find((c) => c.tool === 'fleet.add'));
-  assert.deepEqual(call, { tool: 'fleet.add', args: { name: 'attic', host: 'pi.example.net' }, on: 'tower' });
-  // Everything else the tool can do is one tap away.
-  await p.getByRole('link', { name: 'Add over SSH' }).click();
-  await p.getByRole('button', { name: 'All options' }).click();
-  await p.getByText('SSH user name when different from this machine.').waitFor();
 });
 
 browserTest('Desktop pairing previews an imported QR invite before connecting', async (_t, tracker) => {

@@ -209,6 +209,8 @@
 
   .terminal .composer .prompt {
     flex: 1 1 320px;
+    padding-inline: 14px 5px;
+    background: var(--surface);
   }
 
   .terminal .composer .prompt input {

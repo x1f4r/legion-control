@@ -340,6 +340,11 @@
   text-align: center;
 }
 
+/* Without columns below them, only the head the list is sorted by says something. */
+@container shell (max-width: 999.9px) {
+  .columns .file-head[aria-pressed="false"] { display: none; }
+}
+
 @container shell (min-width: 1000px) {
   .file-heads.columns { gap: 12px; }
   .inline-heads .columns { padding-inline-end: calc(var(--file-slot) + 4px); }

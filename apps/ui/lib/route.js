@@ -4,7 +4,9 @@ export const ROOT_SECTIONS = ['machines', 'files', 'activity'];
 /** A machine's sections, the same on every size. Power is a menu in its header, not a section. */
 export const MACHINE_TABS = ['overview', 'files', 'command', 'services', 'projects', 'activity'];
 /** Pages of Settings that look after every machine. They are actions too, so either address opens them. */
-export const FLEET_PAGES = ['checkup', 'sync', 'agents', 'tokens', 'custom-tools', 'history'];
+export const FLEET_PAGES = ['checkup', 'sync', 'agents', 'tokens', 'custom-tools', 'history', 'update', 'add-machine'];
+/** Fleet pages that are opened from another page of Settings, which is where Back leads. */
+export const PAGE_PARENTS = { update: 'about', 'add-machine': 'connections' };
 export const SETTINGS_PAGES = ['device', 'connections', 'appearance', 'refreshing', 'about', ...FLEET_PAGES];
 
 function safeDecode(value) {

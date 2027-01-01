@@ -9,7 +9,7 @@ import { ConnectionsPage } from './connections.js';
 import { ManageScreen } from '../lazy.js';
 import { SplitView } from './split-view.js';
 import { findActionById, hasManageScreen } from '../lib/actions.js';
-import { FLEET_PAGES, routeHref } from '../lib/route.js';
+import { FLEET_PAGES, PAGE_PARENTS, routeHref } from '../lib/route.js';
 import {
   ACCENT_SWATCHES,
   describeRefreshing,
@@ -264,7 +264,7 @@ function UpdateSettings({
             />
           `
         : null}
-      ${canUpdateNodes ? html`<${ValueRow} href="#/actions/update" title="Update your machines" />` : null}
+      ${canUpdateNodes ? html`<${ValueRow} href="#/settings/update" title="Update your machines" />` : null}
     </div>
 
     ${summary.notes
@@ -327,6 +327,7 @@ export function SettingsView(props) {
   const fleetPages = FLEET_PAGES.filter((id) =>
     hasManageScreen(findActionById(id, props.tools, props.allowedSet, nodeInfo?.whoami), props.snapshot?.machines),
   );
+  const indexPages = fleetPages.filter((id) => !PAGE_PARENTS[id]);
   const canUpdateNodes = hasManageScreen(
     findActionById('update', props.tools, props.allowedSet, nodeInfo?.whoami),
     props.snapshot?.machines,
@@ -390,7 +391,7 @@ export function SettingsView(props) {
       title=${PAGE_TITLES[which]}
       value=${value}
       warn=${warn}
-      selected=${wide && page === which}
+      selected=${wide && (PAGE_PARENTS[page] || page) === which}
     />
   `;
 
@@ -405,7 +406,7 @@ export function SettingsView(props) {
             ${row('refreshing', describeRefreshing(settings))}
             ${row('about', updatesValue(link, updateState))}
             ${fleetPages.length > 0
-              ? html`<h2 class="label">All machines</h2>${fleetPages.map((id) => row(id))}`
+              ? html`<h2 class="label">All machines</h2>${indexPages.map((id) => row(id))}`
               : null}
           </nav>
         `}
@@ -449,7 +450,7 @@ export function SettingsView(props) {
         ? html`
             <section>
               <h2 class="label">All machines</h2>
-              <nav class="list" aria-label="All machines">${fleetPages.map((id) => row(id))}</nav>
+              <nav class="list" aria-label="All machines">${indexPages.map((id) => row(id))}</nav>
             </section>
           `
         : null}

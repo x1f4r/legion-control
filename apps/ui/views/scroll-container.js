@@ -11,6 +11,8 @@ const REFRESHING_HEIGHT_PX = 44;
 /** Where each place was last scrolled to, so coming back to it does not start at the top. */
 const positions = new Map();
 const MAX_POSITIONS = 80;
+/** The link each place was last left by, to put the keyboard back on it. */
+const leftBy = new Map();
 /** How long a place may take to grow back to the height it was left at. */
 const RESTORE_MS = 4000;
 
@@ -27,6 +29,18 @@ function useScrollPlace(ref, place) {
     if (!el || !place) return undefined;
     let target = positions.get(place) || 0;
     el.scrollTop = target;
+    const link = leftBy.get(place);
+    leftBy.delete(place);
+    // Only after Back: a tab bar or a screen that placed the focus itself keeps it.
+    const focused = document.activeElement;
+    if (link && (focused === document.body || focused?.matches('.top .back'))) {
+      el.querySelector(`a[href="${CSS.escape(link)}"]`)?.focus({ preventScroll: true });
+    }
+    function onClick(e) {
+      const href = e.target.closest?.('a[href^="#/"]')?.getAttribute('href');
+      if (href) leftBy.set(place, href);
+    }
+    el.addEventListener('click', onClick);
     let observer = null;
     let timer = null;
     function settle() {
@@ -55,6 +69,7 @@ function useScrollPlace(ref, place) {
     for (const type of gestures) el.addEventListener(type, settle, { passive: true });
     return () => {
       settle();
+      el.removeEventListener('click', onClick);
       el.removeEventListener('scroll', onScroll);
       for (const type of gestures) el.removeEventListener(type, settle);
     };

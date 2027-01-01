@@ -5218,8 +5218,16 @@ export function FilesView({
   }, [filesActions, startDownload, toggleStar, requestDelete, folderEntries, filesState.resolvedViewMode]);
 
   // After a move or copy within one machine: everything that points at a moved file follows it.
-  function finishLocalSend(machine, result, { undone = false } = {}) {
+  function finishLocalSend(machine, result, { undone = false, focusNext = false } = {}) {
     if (result.isMove && result.moved.length > 0) {
+      if (focusNext) {
+        const { ordered } = folderOrder(folderEntries, filesState.resolvedViewMode);
+        const next = nextAfterDelete(ordered, result.moved.map((item) => ({ path: item.from })));
+        if (next) {
+          focusedFile.current = next;
+          setReturnTarget({ machine, path: next, focus: true, token: ++returnTokenRef.current });
+        }
+      }
       const storage = safeStorage();
       for (const moved of result.moved) {
         applyPathChange(machine, moved.from, moved.to, moved.kind || 'file', {
@@ -5817,7 +5825,7 @@ export function FilesView({
               onRefreshFleet=${onRefreshFleet}
               initialDest=${sheet.dest || null}
               initialDir=${sheet.dir || null}
-              onLocalDone=${(result) => finishLocalSend(sheet.sourceMachine, result)}
+              onLocalDone=${(result) => finishLocalSend(sheet.sourceMachine, result, { focusNext: true })}
               onStarted=${(info) => {
                 filesActions.finishBulkAction();
                 if (onToast && info.message) {

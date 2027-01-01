@@ -1,6 +1,7 @@
 // What a person can do and where they can go: the actions behind `#/actions/<id>`, a machine's
 // power choices, and the index "Jump to" searches.
 
+import { osLabel } from './format.js';
 import { FLEET_PAGES, routeHref } from './route.js';
 import { unavailableReason } from './schema.js';
 
@@ -111,7 +112,7 @@ export function powerChoices(machine, { allowedSet = null, whoami = null, techni
       choice('power.restart', 'Restart'),
       ...targets
         .filter((t) => t?.name)
-        .map((t) => choice('power.restart', `Restart into ${t.name}`, { into: t.name })),
+        .map((t) => choice('power.restart', `Restart into ${osLabel(t.name)}`, { into: t.name })),
       choice('power.shutdown', 'Shut down'),
     ],
   };

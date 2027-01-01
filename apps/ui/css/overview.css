@@ -63,10 +63,7 @@
 }
 
 .ov-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: break-word;
 }
 
 .ov-aside {
@@ -135,7 +132,6 @@
   grid-column: 3;
   color: var(--dim);
   text-align: right;
-  white-space: nowrap;
 }
 
 .ov-full .meter {
@@ -469,14 +465,12 @@
 }
 
 .ov-figure {
-  flex: none;
+  flex: 0 1 auto;
   max-width: 62%;
-  overflow: hidden;
   color: var(--dim);
   font-size: var(--text-sub);
   font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  text-align: right;
 }
 
 .ov-prog.leaving {

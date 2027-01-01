@@ -168,6 +168,17 @@ function ConfirmSheet({ request, technical, onClose }) {
     }
   }
 
+  const refusalRef = useRef(null);
+  const [forceReady, setForceReady] = useState(false);
+  useLayoutEffect(() => {
+    if (!realError) return undefined;
+    // The button under the finger now forces. A double tap or a held Enter must not reach it.
+    refusalRef.current?.focus();
+    setForceReady(false);
+    const timer = window.setTimeout(() => setForceReady(true), 800);
+    return () => window.clearTimeout(timer);
+  }, [realError]);
+
   async function runReal(run) {
     setBusy(true);
     setRealError(null);
@@ -214,7 +225,9 @@ function ConfirmSheet({ request, technical, onClose }) {
         : null}
 
       ${dryError ? html`<${Notice} error=${dryError} technical=${technical} />` : null}
-      ${realError ? html`<${Notice} error=${realError} technical=${technical} />` : null}
+      ${realError
+        ? html`<div ref=${refusalRef} tabIndex="-1"><${Notice} error=${realError} technical=${technical} /></div>`
+        : null}
 
       ${dryResult
         ? html`
@@ -254,7 +267,7 @@ function ConfirmSheet({ request, technical, onClose }) {
         <button
           type="button"
           class=${request.danger === false ? 'btn primary full' : 'btn danger full'}
-          disabled=${busy}
+          disabled=${busy || (force && !forceReady)}
           onClick=${() => runReal(force || request.onConfirm)}
         >
           ${busy ? 'Running…' : force ? request.forceLabel : request.confirmLabel || 'Confirm'}
@@ -2401,6 +2414,14 @@ function App() {
     inMachinePhone ||
     (route.section === 'files' && !filesSelecting);
 
+  /** One level up. A parent the person came from is gone back to, so Back never leads down again. */
+  function goUp(href) {
+    const nav = window.navigation;
+    const before = nav?.entries?.()[nav.currentEntry?.index - 1];
+    if (before?.url && new URL(before.url).hash === href) window.history.back();
+    else window.location.replace(href);
+  }
+
   function goBack() {
     // Opened from Jump to: back is where the person came from, not one level up.
     if (window.history.state?.legionFromJump && !filesSheet && !filesSelecting) {
@@ -2434,19 +2455,19 @@ function App() {
     }
     if (route.section === 'machines' && route.machine) {
       if (route.jobId) {
-        window.location.hash = routeHref({ section: 'machines', machine: route.machine, tab: 'activity' });
+        goUp(routeHref({ section: 'machines', machine: route.machine, tab: 'activity' }));
         return;
       }
-      window.location.hash = '#/machines';
+      goUp('#/machines');
       return;
     }
     if (route.section === 'activity' && route.jobId) {
-      window.location.hash = '#/activity';
+      goUp('#/activity');
       return;
     }
     if (route.section === 'actions') {
       if (route.allTools && route.tool) {
-        window.location.hash = '#/actions/all';
+        goUp('#/actions/all');
         return;
       }
       // Opened from Settings, a machine or "Jump to": that is where Back leads.
@@ -2456,14 +2477,14 @@ function App() {
     }
     if (route.section === 'settings') {
       if (route.sub) {
-        window.location.hash = routeHref({ section: 'settings', page: route.page });
+        goUp(routeHref({ section: 'settings', page: route.page }));
         return;
       }
       if (route.page) {
-        window.location.hash = '#/settings';
+        goUp('#/settings');
         return;
       }
-      window.location.hash = '#/machines';
+      goUp('#/machines');
       return;
     }
     if (window.history.length > 1) {

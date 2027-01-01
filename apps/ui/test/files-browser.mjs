@@ -1513,9 +1513,8 @@ browserTest(
       const widthBefore = await cardOpen.evaluate((el) => el.offsetWidth);
 
       // Pressing twice opens once; the label reads "Opening…" with no progress card or banner.
-      await cardActions.locator('button').first().dblclick();
       const opening = cardActions.getByRole('button', { name: 'Opening…' });
-      await opening.waitFor();
+      await Promise.all([opening.waitFor(), cardActions.locator('button').first().dblclick()]);
       assert.equal(await opening.evaluate((el) => el.offsetWidth), widthBefore, 'the busy label keeps the button size');
       assert.equal(await page.locator('.viewer-track, .viewer-open-banner').count(), 0);
       await cardOpen.waitFor();

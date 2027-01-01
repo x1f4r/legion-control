@@ -80,7 +80,7 @@ browserTest('the machines known last are shown before the door answers', async (
     await page.goto(start.url, { waitUntil: 'commit' });
     await waitForState(page.locator('main', { hasText: 'tower' }));
     await waitForState(page.locator('main', { hasText: 'laptop' }));
-    assert.equal(await page.getByText('Connecting…').count(), 0);
+    assert.equal(await page.getByText('Connecting', { exact: true }).count(), 0);
     // Health and who this is are asked for together, not one after the other.
     for (let i = 0; i < 100 && start.waiting.length < 3; i += 1) await page.waitForTimeout(20);
     assert.deepEqual(start.waiting.map(({ tool }) => tool).sort(), ['/v1/health', 'meta.version', 'meta.whoami']);
@@ -97,7 +97,7 @@ browserTest('a browser that knows no machines says that it connects', async (_t,
   const start = await startPage(tracker, { known: null });
   try {
     await start.page.goto(start.url, { waitUntil: 'commit' });
-    await waitForState(start.page.getByText('Connecting…'));
+    await waitForState(start.page.getByText('Connecting', { exact: true }));
     start.answer(door);
     await waitForState(start.page.locator('main', { hasText: 'tower' }));
   } finally {

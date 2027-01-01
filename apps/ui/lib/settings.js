@@ -1311,6 +1311,8 @@ export const PAGE_TITLES = {
   tokens: 'Access tokens',
   'custom-tools': 'Your tools',
   history: 'History',
+  update: 'Update your machines',
+  'add-machine': 'Add a machine',
 };
 
 /** The title of a settings page; `#/settings/device` is where Connections begins. */

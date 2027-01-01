@@ -139,10 +139,11 @@ export function Empty({ title, children = null, action = null }) {
  * The first press turns it into its own confirmation, a red button with the word on it; the second
  * does it. Pressing anything else, Escape, or four seconds turn it back.
  */
-export function ConfirmButton({ icon, label, confirmLabel = label, onConfirm }) {
+export function ConfirmButton({ icon, label, of = '', confirmLabel = label, onConfirm }) {
   const [armedAt, setArmedAt] = useState(0);
   const ref = useRef(null);
   const armed = armedAt > 0;
+  const name = of ? `${label} ${of}` : label;
 
   useEffect(() => {
     if (!armed) return undefined;
@@ -184,7 +185,7 @@ export function ConfirmButton({ icon, label, confirmLabel = label, onConfirm }) 
       ref=${ref}
       type="button"
       class=${armed ? 'btn small danger confirm' : 'btn icon'}
-      aria-label=${armed ? `${label}, press again` : label}
+      aria-label=${armed ? `${name}, press again` : name}
       title=${armed ? undefined : label}
       onClick=${onClick}
     >
@@ -558,6 +559,8 @@ export function SwipeRow({ actionLabel, onAction, actions = null, disabled = fal
 // Keep the distinguishing suffix visible when a host name needs an ellipsis.
 export function MachineName({ name }) {
   const chars = Array.from(name);
+  // Letters that join cannot be split in two boxes.
+  if (/[\u0590-\u08ff\ufb1d-\ufefc]/.test(name)) return html`<bdi title=${name}>${name}</bdi>`;
   if (chars.length <= 10) return name;
   return html`
     <bdi class="host-name" title=${name}><span>${chars.slice(0, -5).join('')}</span>${chars.slice(-5).join('')}</bdi>

@@ -75,7 +75,11 @@
 }
 
 /* A row whose end says what is behind it already reads as a link. */
-.settings-index .chev,
+/* In the split view the page beside the list shows what a row opens. */
+.settings-index .chev {
+  display: none;
+}
+
 .value-row .value + .chev {
   margin-left: -4px;
 }
@@ -103,10 +107,10 @@
 
 .setting .seg {
   flex: 0 1 auto;
-  grid-auto-columns: auto;
 }
 
 .setting .seg button {
+  flex: 1 0 auto;
   min-width: 52px;
   padding: 0 11px;
 }
@@ -154,12 +158,12 @@
 
 .swatches {
   display: flex;
-  margin-right: -10px;
+  margin-right: -11px;
 }
 
 .swatch {
   position: relative;
-  width: 40px;
+  width: 44px;
   height: var(--tap);
   padding: 0;
   border: 0;

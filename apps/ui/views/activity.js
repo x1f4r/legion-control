@@ -300,7 +300,7 @@ export function ActivityDetail({
   const state = active
     ? { label: status.state === 'starting' ? 'Starting' : 'Running', cls: 'running' }
     : isTransfer && status.state === 'failed' && !technical
-      ? { label: 'Stopped', cls: 'failed' }
+      ? { label: 'Failed', cls: 'failed' }
       : friendlyJobState(job, technical);
   const output = html`
     <${Output}
@@ -413,7 +413,7 @@ function JobFacts({ job, machine }) {
 function jobWord(job, technical) {
   if (job.kind === 'transfer') {
     if (isActiveJob(job)) return { label: transferProgressWord(job.progress) || 'Starting', cls: 'running' };
-    if (job.state === 'failed' && !technical) return { label: 'Stopped', cls: 'failed' };
+    if (job.state === 'failed' && !technical) return { label: 'Failed', cls: 'failed' };
   }
   const state = friendlyJobState(job, technical);
   return !technical && state.cls === 'done' ? { label: '', cls: 'done' } : state;
@@ -497,7 +497,7 @@ export function ActivityRow({
       </a>
       ${active && canCancel && onStop
         ? html`
-            <span class="act-ctl"><${ConfirmButton} icon="stop" label="Stop" onConfirm=${() => onStop(job)} /></span>
+            <span class="act-ctl"><${ConfirmButton} icon="stop" label="Stop" of=${title} onConfirm=${() => onStop(job)} /></span>
           `
         : null}
     </div>
@@ -588,13 +588,13 @@ export function DeviceTransferRow({
               <button
                 type="button"
                 class="btn icon"
-                aria-label=${moving ? 'Pause' : 'Resume'}
+                aria-label=${`${moving ? 'Pause' : 'Resume'} ${title}`}
                 title=${moving ? 'Pause' : 'Resume'}
                 onClick=${() => onControl(transfer.id, moving ? 'pause' : 'resume')}
               >
                 <${Icon} name=${moving ? 'pause' : st === 'failed' ? 'refresh' : 'play'} />
               </button>
-              <${ConfirmButton} icon="close" label="Cancel" onConfirm=${() => onControl(transfer.id, 'cancel')} />
+              <${ConfirmButton} icon="close" label="Cancel" of=${title} onConfirm=${() => onControl(transfer.id, 'cancel')} />
             </span>
           `
         : null}

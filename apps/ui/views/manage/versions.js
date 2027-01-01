@@ -86,9 +86,7 @@ function VersionRow({ row, can, locked, only, technical, onUpdate }) {
       ? `Updated to ${run.version || next}`
       : run?.state === 'busy'
         ? `Updating to ${next}…`
-        : state === 'new'
-          ? `${current}, can become ${next}`
-          : state === 'package'
+        : state === 'package'
             ? `${current}, updated by ${row.manager}`
             : current;
   return html`

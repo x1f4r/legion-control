@@ -910,7 +910,7 @@ export function ConnectionsPage({
                 : null}
               <div class="page-actions">
                 <a class="btn" href=${subHref('pair')}>Pair a machine</a>
-                ${canAdd ? html`<a class="btn" href="#/actions/add-machine">Add over SSH</a>` : null}
+                ${canAdd ? html`<a class="btn" href="#/settings/add-machine">Add over SSH</a>` : null}
               </div>
             </section>
           `
@@ -937,7 +937,7 @@ export function ConnectionsPage({
                 <button type="button" class="btn" disabled=${busy} onClick=${() => forget(node)}>
                   Forget this ${deviceNoun}
                 </button>
-                ${canAdd ? html`<a class="btn" href="#/actions/add-machine">Add a machine</a>` : null}
+                ${canAdd ? html`<a class="btn" href="#/settings/add-machine">Add a machine</a>` : null}
               </div>
             </section>
           `}

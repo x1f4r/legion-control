@@ -390,6 +390,11 @@ export function formatFriendlyUptime(seconds) {
   return `${mins} ${mins === 1 ? 'minute' : 'minutes'}`;
 }
 
+/** The machine answered, and said no: this device lost its access or was never given any. */
+export function machineRefused(machine) {
+  return !machine?.reachable && machine?.error?.code === 'denied';
+}
+
 /**
  * Plain subtitle for the Machines screen header ("3 are on, 1 is off").
  */
@@ -398,11 +403,13 @@ export function formatMachinesHeaderSubtitle(machines, { cachedAt = null, nowMs 
   if (list.length === 0) return '';
   const on = list.filter((m) => m.reachable).length;
   const asking = list.filter((m) => m.status === 'asking' || m.asking).length;
-  const off = list.length - on - asking;
+  const refused = list.filter(machineRefused).length;
+  const off = list.length - on - asking - refused;
 
   const parts = [];
   if (on > 0) parts.push(`${on} ${on === 1 ? 'is' : 'are'} on`);
   if (off > 0) parts.push(`${off} ${off === 1 ? 'is' : 'are'} off`);
+  if (refused > 0) parts.push(`${refused} without access`);
   if (asking > 0) parts.push(on === 0 && off === 0 ? 'Checking machines…' : `checking ${asking}`);
 
   let text = parts.join(', ');
@@ -598,7 +605,7 @@ export function friendlyDeviceTransferState(transfer, technical = false) {
   if (st === 'queued') return { label: 'Waiting', cls: '' };
   if (st === 'paused') return { label: 'Paused', cls: '' };
   if (st === 'cancelling') return { label: 'Cancelling', cls: transfer?.error ? 'failed' : '' };
-  if (st === 'failed') return { label: technical ? 'Failed' : 'Stopped', cls: 'failed' };
+  if (st === 'failed') return { label: 'Failed', cls: 'failed' };
   if (st === 'cancelled') return { label: 'Cancelled', cls: '' };
   return { label: '', cls: 'done' };
 }

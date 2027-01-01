@@ -9,7 +9,8 @@ import { ActivityRow } from './activity.js';
 import { formatFriendlyRelativeTime } from '../lib/activity.js';
 import { createAttentionTracker } from '../lib/attention.js';
 import { isSealRefusal } from '../lib/errors.js';
-import { formatBusyReasonLine, formatBytes, osLabel } from '../lib/format.js';
+import { machineRefused } from '../lib/activity.js';
+import { busyReasonLabel, formatBusyReasonLine, formatBytes, osLabel } from '../lib/format.js';
 import {
   ALL_PROGRAMS_LIMIT,
   OVERVIEW_POLL_MS,
@@ -28,7 +29,6 @@ import {
   formatPendingPower,
   formatStaleLine,
   loadHistory,
-  machineRefused,
   mergeSysInfo,
   nextTimedOutStreaks,
   transientParts,
@@ -346,12 +346,16 @@ function ProgramSheet({
   return html`
     <${Sheet} title=${title} onClose=${sending ? () => {} : onClose}>
         <dl class=${technical ? 'ov-facts mono' : 'ov-facts'}>
-          <dt>${technical ? 'cpu' : 'Processor'}</dt>
-          <dd>
-            ${technical
-              ? `${Math.round(program.wholeCpuPct)}% (${Math.round(program.cpu_pct)}% across cores)`
-              : `${Math.round(program.wholeCpuPct)}%`}
-          </dd>
+          ${program.wholeCpuPct !== null
+            ? html`
+                <dt>${technical ? 'cpu' : 'Processor'}</dt>
+                <dd>
+                  ${technical
+                    ? `${Math.round(program.wholeCpuPct)}% (${Math.round(program.cpu_pct)}% across cores)`
+                    : `${Math.round(program.wholeCpuPct)}%`}
+                </dd>
+              `
+            : null}
           <dt>${technical ? 'memory' : 'Memory'}</dt>
           <dd>
             ${formatBytes(program.memory)}
@@ -486,7 +490,7 @@ function ProgramSheet({
 // ── Sheets: all programs, every disk, what is not reported ──────────────────────────────────
 
 const SORT_KEYS = {
-  cpu: (p) => p.wholeCpuPct,
+  cpu: (p) => p.wholeCpuPct ?? p.cpu_pct ?? 0,
   memory: (p) => p.memory || 0,
   gpu_memory: (p) => p.gpuMemBytes || 0,
 };
@@ -1191,7 +1195,7 @@ export function OverviewTab({
   // Jobs have their own list; what else keeps the machine busy is a fact about it.
   const busyWith = (Array.isArray(machine.busyReasons) ? machine.busyReasons : [])
     .filter((reason) => reason?.source !== 'job' || jobsSource.length === 0)
-    .map(formatBusyReasonLine)
+    .map(technical ? formatBusyReasonLine : busyReasonLabel)
     .filter(Boolean);
   const statusLine = paused ? pausedWords() : showStale ? formatStaleLine(lastFreshAt || null, statusNow) : null;
 
@@ -1270,7 +1274,7 @@ export function OverviewTab({
         : sys
           ? null
           : infoError || capsError
-            ? html`<${Notice} error=${infoError || capsError} technical=${technical} />`
+            ? html`<${Notice} error=${infoError || capsError} technical=${technical} onRetry=${() => pollerRef.current?.refreshNow({ full: true })} />`
             : html`<${ReadingsPlaceholder} machineName=${machine.name} />`}
   `;
 

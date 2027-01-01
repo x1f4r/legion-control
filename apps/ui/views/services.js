@@ -180,7 +180,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
             />
           `
         : null}
-      ${failure && failure.key === null ? html`<${Notice} error=${failure.error} />` : null}
+      ${failure && failure.key === null ? html`<${Notice} error=${failure.error} onRetry=${list === null ? load : null} />` : null}
       ${list === null
         ? failure
           ? null

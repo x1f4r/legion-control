@@ -363,7 +363,7 @@ textarea {
   flex: 1;
   min-width: 0;
   margin: 0;
-  font: 600 var(--text-title)/30px var(--sans);
+  font: 600 var(--text-title)/max(30px, 1.25em) var(--sans);
   letter-spacing: -0.025em;
   white-space: nowrap;
   overflow: hidden;
@@ -399,7 +399,7 @@ textarea {
 }
 
 .top.sub h1 {
-  font: 600 var(--text-heading)/24px var(--sans);
+  font: 600 var(--text-heading)/max(24px, 1.3em) var(--sans);
   letter-spacing: -0.015em;
 }
 
@@ -1539,9 +1539,8 @@ button.row:active {
 
 .seg {
   --seg-on: var(--press-surface);
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: 1fr;
+  display: flex;
+  flex-wrap: wrap;
   gap: 2px;
   padding: 3px;
   border-radius: 11px;
@@ -1560,8 +1559,10 @@ button.row:active {
   }
 }
 
+/* Equal widths while every word fits; larger text takes another line. */
 .seg button {
-  min-width: 0;
+  flex: 1 1 0;
+  min-width: max-content;
   min-height: 34px;
   padding: 0 12px;
   border: 0;

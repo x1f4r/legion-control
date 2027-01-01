@@ -293,7 +293,7 @@ export function describeUpdateSummary(updateState, { doorKind = 'app', nodeName 
         : 'Could not finish the update.');
     return {
       line,
-      detail: avail ? `Version ${avail.version}` : '',
+      detail: '',
       actionLabel,
       canAction: Boolean(actionLabel),
       showCheck: true,

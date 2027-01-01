@@ -154,7 +154,7 @@ browserTest('Stop on a row asks once, and only the second press stops it', async
   const page = await openFixture(t, DESK);
   const build = page.locator('.act', { hasText: 'Nightly build' });
   await build.getByRole('button', { name: 'Stop' }).click();
-  const sure = build.getByRole('button', { name: 'Stop, press again' });
+  const sure = build.getByRole('button', { name: 'Stop Nightly build, press again' });
   await sure.waitFor();
   assert.deepEqual(await callsOf(page, 'job.cancel'), []);
 
@@ -266,7 +266,7 @@ browserTest('a job shows its newest output first, earlier output on request, and
   await page.waitForFunction(() => document.querySelector('pre.out').textContent.endsWith('late line'));
   assert.equal(await out.evaluate((el) => el.scrollTop), 100);
 
-  await page.getByRole('button', { name: 'Stop', exact: true }).click();
+  await page.getByRole('button', { name: /^Stop/ }).click();
   await page.locator('.job-head .state', { hasText: 'Stopped' }).waitFor();
 });
 

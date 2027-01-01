@@ -12,6 +12,7 @@ import {
   machineLook,
   traceSpan,
 } from '../lib/machine-monitor.js';
+import { machineRefused } from '../lib/activity.js';
 import { routeHref } from '../lib/route.js';
 import { formatPairSyncNotice } from '../lib/settings.js';
 import { MachineDetail, MachineTabs } from './machine.js';
@@ -136,6 +137,7 @@ function FiguresLegend() {
 function FleetRows({
   on,
   off,
+  refused,
   onLabel,
   offLabel,
   selectedName,
@@ -173,26 +175,31 @@ function FleetRows({
           </div>
         `
       : null}
-    ${off.length > 0
-      ? html`
-          ${offLabel}
-          <div class="list fleet">
-            ${off.map(
-              (m) => html`
-                <${OffRow}
-                  key=${m.name}
-                  machine=${m}
-                  selected=${m.name === selectedName}
-                  canWake=${canWake}
-                  wakePending=${Boolean(wakePendingSet?.has(m.name))}
-                  now=${now}
-                  onEnsureAwake=${onEnsureAwake}
-                />
-              `,
-            )}
-          </div>
-        `
-      : null}
+    ${[
+      [offLabel, off],
+      [html`<p class="label">No access</p>`, refused],
+    ].map(([label, rows], i) =>
+      rows.length > 0
+        ? html`
+            ${label}
+            <div class="list fleet" key=${i}>
+              ${rows.map(
+                (m) => html`
+                  <${OffRow}
+                    key=${m.name}
+                    machine=${m}
+                    selected=${m.name === selectedName}
+                    canWake=${canWake}
+                    wakePending=${Boolean(wakePendingSet?.has(m.name))}
+                    now=${now}
+                    onEnsureAwake=${onEnsureAwake}
+                  />
+                `,
+              )}
+            </div>
+          `
+        : null,
+    )}
   `;
 }
 
@@ -261,7 +268,9 @@ export function MachinesView({
   const onMachines = shown.filter((m) => m.reachable || isAskingMachine(m)).sort(byNodeThenName);
   const offMachines = shown.filter((m) => !m.reachable && !isAskingMachine(m));
   const answering = onMachines.filter((m) => m.reachable).length;
-  const shownOff = showOffline ? offMachines : [];
+  const refused = offMachines.filter(machineRefused);
+  const away = offMachines.filter((m) => !machineRefused(m));
+  const shownOff = showOffline ? away : [];
 
   const selectedName = wide
     ? route.machine || machines.find((m) => m.reachable)?.name || machines[0]?.name || null
@@ -270,7 +279,7 @@ export function MachinesView({
   const hasTopBanner = Boolean(error || rolledBack || justUpdated || syncBanner);
 
   const onWords = answering > 0 ? `${answering} on` : 'Checking';
-  const offWords = `${offMachines.length} off`;
+  const offWords = `${away.length} off`;
   const legend = showMetrics && onMachines.length > 0 ? html`<${FiguresLegend} />` : null;
   // In the split view the first section's label sits in the pane's own label row.
   const labelInPane = wide && !hasTopBanner;
@@ -338,12 +347,13 @@ export function MachinesView({
                 <a class="btn" href=${routeHref({ section: 'settings', page: 'connections' })}>Add a machine</a>
               </div>
             `
-        : onMachines.length + shownOff.length === 0
+        : onMachines.length + shownOff.length + refused.length === 0
           ? html`<div class="empty" role="status">${needle ? 'No machine has that name.' : 'Every machine is off.'}</div>`
           : html`
               <${FleetRows}
                 on=${onMachines}
                 off=${shownOff}
+                refused=${refused}
                 onLabel=${onLabel}
                 offLabel=${offLabel}
                 selectedName=${wide ? selectedName : null}
@@ -477,6 +487,15 @@ export function MachinesView({
         commandRuns=${commandRuns}
         onCommandRunsChange=${onCommandRunsChange}
       />
+    `;
+  }
+
+  if (route.machine && !loading && machines.length > 0) {
+    return html`
+      <div class="empty" role="status">
+        <span>There is no machine called ${route.machine}.</span>
+        <a class="btn" href="#/machines">All machines</a>
+      </div>
     `;
   }
 

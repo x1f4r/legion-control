@@ -154,7 +154,9 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
 
   return html`
     <div class="section">
-      ${failure && failure.name === null ? html`<${Notice} error=${failure.error} />` : null}
+      ${failure && failure.name === null
+        ? html`<${Notice} error=${failure.error} onRetry=${projects === null ? load : null} />`
+        : null}
       ${projects === null
         ? failure
           ? null
@@ -171,7 +173,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                   const said = output?.name === p.name ? output : null;
                   return html`
                     <div class="item" key=${p.name}>
-                      <div class="row item-row item-wrap">
+                      <div class=${working || front.length > 0 ? 'row item-row item-wrap' : 'row item-row'}>
                         <span class="body">
                           <span class="title">${p.name}</span>
                           <span class="sub">${working ? busy.doing : projectFacts(p)}</span>
@@ -235,7 +237,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                 })}
               </div>
             `}
-      ${projects !== null && may('proj.discover')
+      ${projects !== null && may('proj.discover') && may('proj.add')
         ? html`
             <div class="page-actions">
               <a class="btn" href=${routeHref({ section: 'actions', action: 'add-project', item: on })}>Add a project</a>
