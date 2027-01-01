@@ -112,13 +112,13 @@ impl Pair {
         command
     }
 
-    /// Lets `legion` on `pi` start only after so many seconds.
+    /// Lets `legion` on `pi` start only after a banner and so many seconds.
     fn start_slowly(&self, seconds: u32) {
         let slow = self.pi.home().join("slow");
         let program = env!("CARGO_BIN_EXE_legion");
         std::fs::write(
             &slow,
-            format!("#!/bin/sh\nsleep {seconds}\nexec '{program}' \"$@\"\n"),
+            format!("#!/bin/sh\necho Welcome\nsleep {seconds}\nexec '{program}' \"$@\"\n"),
         )
         .unwrap();
         std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -177,9 +177,18 @@ impl Pair {
             .unwrap_or_default()
     }
 
-    /// Makes the connections look as old as the century.
+    /// The names of connections that were given up.
+    fn given_up(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.tower.state().join("ssh"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .collect()
+    }
+
+    /// Makes the connections look as old as the century, and so the names that were given up.
     fn age(&self) {
-        for socket in self.sockets() {
+        for socket in self.sockets().into_iter().chain(self.given_up()) {
             let touched = Command::new("touch")
                 .args(["-t", "200001010000"])
                 .arg(&socket)
@@ -464,12 +473,16 @@ fn a_key_that_was_removed_is_noticed_once_the_connection_is_old() {
     pair.age();
     pair.ask();
     assert_eq!(pair.connections(), 2, "{}", pair.sshd.logs());
+    let given_up = pair.given_up();
+    assert_eq!(given_up.len(), 1);
 
     std::fs::write(pair.pi.home().join("authorized_keys"), "").unwrap();
     pair.age();
     let run = pair.legion(&["meta.whoami", "--on", "pi", "--json"]);
     assert_ne!(run.code, 0, "{}", run.stdout);
     assert_eq!(pair.connections(), 2, "{}", pair.sshd.logs());
+    // Names do not pile up, even if there is always a connection when somebody looks.
+    assert!(!given_up[0].exists() && !pair.given_up().is_empty());
 }
 
 /// The children of `parent` and theirs.

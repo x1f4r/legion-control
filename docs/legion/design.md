@@ -410,9 +410,10 @@ last use and takes no new sessions after ten.
   goes through a `ProxyJump` or `ProxyCommand`, or asks for something that belongs to one login:
   forwarding of ports, the agent, X11 or credentials, or a `LocalCommand`. The same goes for a key,
   certificate, agent, ticket cache or known hosts file named by a variable or a relative path, which
-  can be another one for the next caller, for a `KnownHostsCommand` or `PKCS11Provider`, and for a
-  state directory that takes no sockets. `ssh -G` evaluates the configuration, so a `Match exec` in
-  it runs once more per call.
+  can be another one for the next caller, for several known hosts files other than the usual two,
+  which `ssh -G` prints like one with a space in its name, for a `KnownHostsCommand` or
+  `PKCS11Provider`, and for a state directory that takes no sockets. `ssh -G` evaluates the
+  configuration, so a `Match exec` in it runs once more per call.
 - What a node relays for paired devices over `legion stream`, and the HTTP door's reads from other
   machines, keep connections of their own.
 

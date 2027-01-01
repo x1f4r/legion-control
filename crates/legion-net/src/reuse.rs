@@ -335,6 +335,10 @@ pub(crate) async fn plan(
         .await
         .ok()?;
     let resolved = &output.stdout.text;
+    // Two names that are not text read the same here.
+    if resolved.contains(char::REPLACEMENT_CHARACTER) {
+        return None;
+    }
     if !output.success() || output.stdout.truncated || !may_share(resolved) {
         return None;
     }
@@ -369,18 +373,26 @@ pub(crate) async fn plan(
         .iter()
         .filter(|socket| socket.stem == stem)
         .max_by_key(|socket| socket.number);
-    if let Some(socket) = newest.filter(|socket| !socket.is_given_up()) {
+    let newest_lives = newest.filter(|socket| !socket.is_given_up());
+    if let Some(socket) = newest_lives
+        && socket.age().is_some_and(|age| age < AGE)
+    {
+        return Some(Shared {
+            socket: socket.clone(),
+            found: true,
+            lane,
+        });
+    }
+    // At the latest when a connection that is always in use is too old.
+    sweep(&there);
+    if let Some(socket) = newest_lives {
         let found = Shared {
             socket: socket.clone(),
             found: true,
             lane,
         };
-        return match socket.age() {
-            Some(age) if age < AGE => Some(found),
-            _ => found.retire(),
-        };
+        return found.retire();
     }
-    sweep(&there);
     let socket = Socket::next(&dir, &stem, newest.map(|socket| socket.number));
     takes_sockets(&socket.path()).then_some(Shared {
         socket,
@@ -449,40 +461,34 @@ fn may_share(resolved: &str) -> bool {
     let mut is_config = false;
     for line in resolved.lines() {
         let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-        let on = !matches!(value, "no" | "false" | "none" | "");
-        match key {
-            "hostname" => is_config = true,
+        let leaves_it = match key {
+            "hostname" => {
+                is_config = true;
+                true
+            }
             "controlmaster"
-            | "controlpath"
             | "tunnel"
-            | "proxyjump"
-            | "proxycommand"
             | "forwardagent"
             | "forwardx11"
             | "gssapidelegatecredentials"
-            | "permitlocalcommand"
-            | "knownhostscommand"
-            | "pkcs11provider"
-                if on =>
-            {
-                return false;
-            }
-            "localforward" | "remoteforward" | "dynamicforward" => return false,
+            | "permitlocalcommand" => matches!(value, "no" | "false"),
+            // `no` is the name of a file or a command here.
+            "controlpath" | "proxyjump" | "proxycommand" | "knownhostscommand"
+            | "pkcs11provider" => value == "none",
+            "localforward" | "remoteforward" | "dynamicforward" => false,
             // What the environment names here is part of the socket's name.
-            "identityagent" if value == "SSH_AUTH_SOCK" => {}
-            "securitykeyprovider" if matches!(value, "internal" | "$SSH_SK_PROVIDER") => {}
+            "identityagent" if value == "SSH_AUTH_SOCK" => true,
+            "securitykeyprovider" if matches!(value, "internal" | "$SSH_SK_PROVIDER") => true,
             "identityfile"
             | "certificatefile"
             | "identityagent"
             | "securitykeyprovider"
-            | "userknownhostsfile"
-            | "globalknownhostsfile"
-            | "revokedhostkeys"
-                if !value.split_whitespace().all(is_same_for_everybody) =>
-            {
-                return false;
-            }
-            _ => {}
+            | "revokedhostkeys" => is_same_for_everybody(value),
+            "userknownhostsfile" | "globalknownhostsfile" => is_one_list(value),
+            _ => true,
+        };
+        if !leaves_it {
+            return false;
         }
     }
     is_config
@@ -492,6 +498,15 @@ fn may_share(resolved: &str) -> bool {
 /// the environment as it is written, and a relative path depends on the current directory.
 fn is_same_for_everybody(path: &str) -> bool {
     path == "none" || (path.starts_with(['/', '~']) && !path.contains('$'))
+}
+
+/// Whether `files` can only mean one list of files. `ssh -G` prints one file with a space in its
+/// name like two, so more than one are only taken if they are what `ssh` uses when nobody says.
+fn is_one_list(files: &str) -> bool {
+    let first = files.split(' ').next().unwrap_or_default();
+    let usual = first.ends_with("/known_hosts") || first == "/etc/ssh/ssh_known_hosts";
+    is_same_for_everybody(first)
+        && (files == first || (usual && files == format!("{first} {first}2")))
 }
 
 /// Whether `path` is another one in another directory.
@@ -599,6 +614,9 @@ mod tests {
             "identityagent SSH_AUTH_SOCK",
             "securitykeyprovider $SSH_SK_PROVIDER",
             "userknownhostsfile /home/me/.ssh/known_hosts /home/me/.ssh/known_hosts2",
+            "userknownhostsfile /home/me/known",
+            "globalknownhostsfile /etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2",
+            "globalknownhostsfile none",
         ] {
             assert!(may_share(&format!("{PLAIN}{usual}\n")), "{usual}");
         }
@@ -627,6 +645,10 @@ mod tests {
             "pkcs11provider /usr/lib/token.so",
             "knownhostscommand /usr/bin/keys %H",
             "userknownhostsfile /home/me/known known",
+            "userknownhostsfile /home/me/known /home/me/others",
+            "globalknownhostsfile /home/me/known  /home/me/known2",
+            "controlpath no",
+            "proxycommand false",
         ] {
             let plain: String = PLAIN
                 .lines()

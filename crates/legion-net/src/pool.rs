@@ -86,7 +86,7 @@ impl Default for FleetOptions {
 /// Default connect timeout for a single-system machine.
 const SINGLE_SYSTEM_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a stream may take to speak when a connection that was there and a new one are tried
+/// How long a stream may take to greet when a connection that was there and a new one are tried
 /// beside each other: as long as a transfer waits for a first reply, since a machine can be slow to
 /// start `legion` however quickly it connects.
 const STREAM_GREETING_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1022,7 +1022,7 @@ impl Fleet {
                     let args = ssh_args_for(target, os, subcommand, program, left())?;
                     Pipe::spawn_ssh_over(args, shared)
                 };
-                // `legion stream` speaks before it is asked; `legion rpc` does not, so a raw pipe
+                // `legion stream` greets before it is asked; `legion rpc` does not, so a raw pipe
                 // to it could not tell a dead connection from a live one.
                 let mut shared = None;
                 if reuse && subcommand == Subcommand::Stream {
@@ -1033,15 +1033,15 @@ impl Fleet {
                 }
                 if let Some(mut found) = shared.take_if(|shared| shared.was_there()) {
                     let silent_at = Instant::now() + STREAM_GREETING_TIMEOUT;
-                    let speaks = async |shared: Option<&Shared>| {
+                    let greets = async |shared: Option<&Shared>| {
                         let mut pipe = spawn(shared)?;
                         let limit = silent_at.saturating_duration_since(Instant::now());
-                        let speaks = pipe.speaks_within(limit).await;
-                        Ok::<_, ErrorBody>((pipe, speaks))
+                        let greets = pipe.greets_within(limit).await;
+                        Ok::<_, ErrorBody>((pipe, greets))
                     };
                     let first = found.first(
-                        Box::pin(speaks(Some(&found))),
-                        Box::pin(speaks(None)),
+                        Box::pin(greets(Some(&found))),
+                        Box::pin(greets(None)),
                         SINGLE_SYSTEM_TIMEOUT,
                         |opened| matches!(opened, Ok((_, true))),
                     );
@@ -1056,9 +1056,9 @@ impl Fleet {
                         }
                         First::Fresh(opened) => {
                             found.retire();
-                            let (pipe, speaks) = opened.map_err(|err| err.with_machine(machine))?;
+                            let (pipe, greets) = opened.map_err(|err| err.with_machine(machine))?;
                             // One that ended says why to whoever reads it.
-                            if !speaks && Instant::now() >= silent_at {
+                            if !greets && Instant::now() >= silent_at {
                                 return Err(ErrorBody::new(
                                     ErrorCode::Timeout,
                                     format!(

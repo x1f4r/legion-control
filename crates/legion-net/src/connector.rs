@@ -6,6 +6,7 @@
 //! name or path.
 
 use std::future::Future;
+use std::io::Cursor;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -14,19 +15,18 @@ use std::time::Duration;
 pub use legion_link::{RemoteOs, StderrTail, Subcommand, TransportHandle, remote_command};
 use legion_os::lock::FileLock;
 use legion_proto::{ErrorBody, ErrorCode};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, Chain};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
 use crate::config::validate_ssh_target;
 use crate::reuse::Shared;
 
-/// The output of a connector process. It is buffered so that its first word can be waited for
-/// without taking it from whoever reads the pipe.
-pub type PipeReader = BufReader<ChildStdout>;
+/// The output of a connector process, after what was read of it to see whether it greets.
+pub type PipeReader = Chain<Cursor<Vec<u8>>, ChildStdout>;
 
-/// Small, since a reader with a buffer of its own reads past this one.
-const PIPE_BUFFER: usize = 4 * 1024;
+/// The most that is read while a greeting is waited for, as in a transfer.
+const MOST_BEFORE_GREETING: usize = 64 * 1024;
 
 /// Builds the exact argument vector passed to `ssh` (excluding `"ssh"` itself).
 pub fn ssh_args(
@@ -108,7 +108,9 @@ pub(crate) fn command_argv_for_subcommand(
 /// A live connector process whose stdin and stdout are piped to a remote Legion subcommand.
 pub struct Pipe {
     stdin: ChildStdin,
-    stdout: PipeReader,
+    stdout: ChildStdout,
+    /// What was read of `stdout` already.
+    said: Vec<u8>,
     handle: PipeHandle,
 }
 
@@ -152,16 +154,17 @@ impl Pipe {
         self.handle.lane = lane;
     }
 
-    /// Waits up to `limit` for the other end to say something, which stays in the pipe to be read.
-    /// `false` when it does not, or ends first.
-    pub(crate) async fn speaks_within(&mut self, limit: Duration) -> bool {
-        let first = tokio::time::timeout(limit, self.stdout.fill_buf()).await;
-        matches!(first, Ok(Ok(bytes)) if !bytes.is_empty())
+    /// Waits up to `limit` for `legion stream` at the other end to greet, which stays in the pipe
+    /// to be read with whatever came before it. `false` when it does not, or ends first.
+    pub(crate) async fn greets_within(&mut self, limit: Duration) -> bool {
+        let greeting = reads_greeting(&mut self.stdout, &mut self.said);
+        tokio::time::timeout(limit, greeting).await == Ok(true)
     }
 
     /// Splits the pipe into its raw stdin, stdout, and process lifecycle handle.
     pub fn into_parts(self) -> (ChildStdin, PipeReader, PipeHandle) {
-        (self.stdin, self.stdout, self.handle)
+        let stdout = Cursor::new(self.said).chain(self.stdout);
+        (self.stdin, stdout, self.handle)
     }
 
     /// Borrowed access to the bounded stderr collector.
@@ -175,6 +178,28 @@ impl Pipe {
         drop(self.stdout);
         self.handle.close(grace).await;
     }
+}
+
+/// Reads `from` into `said` until there is a line that says which stream protocol is spoken. A login
+/// script can print other lines before it, which say nothing about the node behind it.
+async fn reads_greeting(from: &mut (impl AsyncRead + Unpin), said: &mut Vec<u8>) -> bool {
+    let mut line = 0;
+    while said.len() < MOST_BEFORE_GREETING {
+        let new = said.len();
+        if !matches!(from.read_buf(said).await, Ok(1..)) {
+            return false;
+        }
+        for end in new..said.len() {
+            if said[end] == b'\n' {
+                let value = serde_json::from_slice::<serde_json::Value>(&said[line..end]);
+                if value.is_ok_and(|value| value.get("protocol").is_some()) {
+                    return true;
+                }
+                line = end + 1;
+            }
+        }
+    }
+    false
 }
 
 /// Owns the connector child process and its background stderr drain task after stdin/stdout have
@@ -319,7 +344,8 @@ fn spawn(cmd: &mut Command, program: &str) -> Result<Pipe, ErrorBody> {
     let stderr_task = tokio::spawn(drain_stderr(stderr_pipe, Arc::clone(&stderr)));
     Ok(Pipe {
         stdin,
-        stdout: BufReader::with_capacity(PIPE_BUFFER, stdout),
+        stdout,
+        said: Vec::new(),
         handle: PipeHandle {
             child,
             stderr,
@@ -347,7 +373,42 @@ async fn drain_stderr(stderr: ChildStderr, tail: Arc<StderrTail>) {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt as _;
+
     use super::*;
+
+    #[tokio::test]
+    async fn only_a_greeting_counts_as_one_and_nothing_that_was_read_is_lost() {
+        let greeting = "{\"protocol\": 1, \"capabilities\": []}\n";
+        let banner = "Welcome\n{\"motd\": 1}\n\n";
+        for (parts, greets) in [
+            (vec![greeting], true),
+            (vec![banner, greeting, "\0more"], true),
+            (vec!["Wel", "come\n{\"proto", "col\": 1}\n"], true),
+            (vec![banner], false),
+            (vec!["{\"protocol\": 1"], false),
+            (vec![], false),
+        ] {
+            let (mut to, mut from) = tokio::io::duplex(1024);
+            let sent = parts.clone();
+            tokio::spawn(async move {
+                for part in sent {
+                    to.write_all(part.as_bytes()).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+            });
+            let mut said = Vec::new();
+            assert_eq!(
+                reads_greeting(&mut from, &mut said).await,
+                greets,
+                "{parts:?}"
+            );
+            from.read_to_end(&mut said).await.unwrap();
+            assert_eq!(said, parts.concat().into_bytes());
+        }
+        let mut endless = tokio::io::repeat(b'x');
+        assert!(!reads_greeting(&mut endless, &mut Vec::new()).await);
+    }
 
     #[test]
     fn ssh_gets_the_whole_seconds_that_are_left_to_connect() {
