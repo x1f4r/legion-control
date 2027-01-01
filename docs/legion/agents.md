@@ -91,18 +91,26 @@ that says how to read it:
 - `also` says how to get a field that has no column.
 
 `prefix`, `also` and `usual` are there only when the table uses them. The rule is the same for every
-tool, extension tools included. Either all lists of entries in an answer are tables, for every
-machine of a fan-out, or none is. A list inside an entry always stays a list. The whole answer keeps
-the tool's own form when
+tool, extension tools included. Only a list that has entries, all of them objects, becomes a table.
+Either all such lists in an answer are tables, for every machine of a fan-out, or none is. An empty
+list stays `[]` next to tables, for example for a machine where nothing matched, and a list inside an
+entry always stays a list. The whole answer keeps the tool's own form when
 
 - the tables would not make it shorter by at least a fifth,
 - an entry has a field that is `null`, or the entries of a list share few of their fields, or
 - the tool's own data has an object with `rows`, as the answer of a database has, or a field called
-  `tables`. So wherever the text in `tables` is, an object with `rows` is a table of this kind.
+  `tables`. So in an answer with tables, every object with `rows` is a table of this kind.
 
-A program that reads answers over MCP therefore has to look whether `tables` is there. The command
-line (`--json`) and the HTTP API always give the plain form, which is what the rest of this
-documentation shows.
+**Programs look at `_meta`, not at `tables`.** The text is the tool's, and an extension may return a
+stored answer that had tables, note and all. Only when this door itself made the tables does the
+result of `tools/call` have
+
+```json
+"_meta": {"com.x1f4r.legion/tables": true}
+```
+
+Without it, the text is what the tool answered, whatever it looks like. The command line (`--json`)
+and the HTTP API always give the plain form, which is what the rest of this documentation shows.
 
 A table makes each entry smaller, not the number of entries. For a directory of thousands, ask for
 less: `limit` and `offset` of `fs.list` page through it, and `fs.find` with `name`, `glob` or

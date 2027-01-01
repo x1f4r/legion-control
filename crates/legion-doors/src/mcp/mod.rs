@@ -27,7 +27,7 @@ use legion_core::{
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListToolsResult, PaginatedRequestParams, ServerConfig, Tool,
+    JsonObject, ListToolsResult, MetaObject, PaginatedRequestParams, ServerConfig, Tool,
 };
 use rmcp::service::{NotificationContext, RequestContext, ServerInitializeError};
 use rmcp::{ErrorData, Peer, RoleServer, ServerHandler};
@@ -671,23 +671,36 @@ impl McpDoor {
 }
 
 /// A tool's outcome as an MCP result: the JSON object as one line of text, which every client
-/// shows the model, its long lists as tables when `tables` is set. It is not sent as structured
+/// shows the model, its long lists as tables when `tables` is set, which the result's `_meta` then
+/// says for programs. It is not sent as structured
 /// content as well: no tool declares an output schema to check that against, and a client that
 /// passes on both would cost the model every byte twice. A failure (or a fan-out where every
 /// machine failed) is marked as an error.
 fn tool_result(outcome: RouteOutcome, tables: bool) -> CallToolResult {
     let failed = outcome.all_failed();
-    let text = match outcome.into_wire() {
+    let (text, tables) = match outcome.into_wire() {
         Ok(value) if tables => table::text(value),
-        Ok(value) => value.to_string(),
-        Err(error) => serde_json::to_string(&error)
-            .unwrap_or_else(|_| json!({"code": "internal", "message": error.message}).to_string()),
+        Ok(value) => (value.to_string(), false),
+        Err(error) => (
+            serde_json::to_string(&error).unwrap_or_else(|_| {
+                json!({"code": "internal", "message": error.message}).to_string()
+            }),
+            false,
+        ),
     };
-    if failed {
-        CallToolResult::error(vec![ContentBlock::text(text)])
+    let content = vec![ContentBlock::text(text)];
+    let result = if failed {
+        CallToolResult::error(content)
     } else {
-        CallToolResult::success(vec![ContentBlock::text(text)])
-    }
+        CallToolResult::success(content)
+    };
+    let sign = || {
+        MetaObject(JsonObject::from_iter([(
+            table::SIGN.to_owned(),
+            json!(true),
+        )]))
+    };
+    result.with_meta(tables.then(sign))
 }
 
 fn to_object<T: Serialize>(value: &T) -> Result<Value, ErrorBody> {

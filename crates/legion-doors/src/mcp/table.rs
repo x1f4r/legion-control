@@ -13,11 +13,15 @@ use serde_json::{Map, Value, json};
 /// The key, first in an answer that has tables, whose text says how to read them.
 const KEY: &str = "tables";
 
+/// The key in a result's `_meta` that is there, and true, only when this door made tables. The text
+/// is a tool's to choose, and may be an answer that had tables once, so a program goes by this.
+pub(super) const SIGN: &str = "com.x1f4r.legion/tables";
+
 const NOTE: &str = "An object with `columns` and `rows` is a table of entries, with nothing left out. Each row has the values of `columns`, in that order. A row that ends early has the `usual` values in the columns it leaves out. null means that the entry has no such field. Put the `prefix` of a column before each of its values. `also` says how to get a field that has no column.";
 
 /// An answer as one line of JSON, with its lists of entries as tables when that makes it shorter by
-/// at least a fifth, the note included.
-pub(super) fn text(mut answer: Value) -> String {
+/// at least a fifth, the note included. Also says whether it has tables.
+pub(super) fn text(mut answer: Value) -> (String, bool) {
     let plain = answer.to_string();
     // The note needs an object to go into, and a tool with a field called as the note keeps it.
     if !answer.is_object()
@@ -25,16 +29,16 @@ pub(super) fn text(mut answer: Value) -> String {
         || has_rows(&answer)
         || shorten(&mut answer) != Some(true)
     {
-        return plain;
+        return (plain, false);
     }
     if let Value::Object(fields) = &mut answer {
         fields.shift_insert(0, KEY.to_owned(), json!(NOTE));
     }
     let tables = answer.to_string();
     if tables.len() * 5 <= plain.len() * 4 {
-        tables
+        (tables, true)
     } else {
-        plain
+        (plain, false)
     }
 }
 
@@ -244,6 +248,14 @@ fn prefix<'a>(entries: &[&'a Map<String, Value>], column: &str) -> &'a str {
 mod tests {
     use super::*;
 
+    /// The answer as it is sent, whose sign has to be right.
+    fn text(answer: Value) -> String {
+        let plain = answer.to_string();
+        let (text, tables) = super::text(answer);
+        assert_eq!(tables, text != plain, "{text}");
+        text
+    }
+
     /// Reads an answer the way its note says, and gives back what the tool answered. It takes
     /// nothing for a table that is not exactly one.
     fn read(text: &str) -> Value {
@@ -437,6 +449,7 @@ mod tests {
             ("-9223372036854775808", "-9223372036854775808.0"),
             ("[0.0]", "[-0.0]"),
             (r#"{"a":1,"b":2}"#, r#"{"b":2,"a":1}"#),
+            (r#"{"a":1}"#, r#"{"b":1}"#),
             (r#"{"a":{"b":0.0}}"#, r#"{"a":{"b":-0.0}}"#),
             (r#""1""#, "1"),
             ("false", "0"),
@@ -452,6 +465,14 @@ mod tests {
                 assert_eq!(read["at"].to_string(), plain["at"].to_string());
             }
         }
+    }
+
+    #[test]
+    fn an_answer_that_had_tables_once_is_passed_on_without_the_sign() {
+        let (encoded, tables) = super::text(listing("/usr/bin/", 50));
+        assert!(tables);
+        let stored: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(super::text(stored), (encoded, false));
     }
 
     #[test]
@@ -522,7 +543,7 @@ mod tests {
         let mut answer =
             json!({"here": listing("/usr/bin/", 60), "there": listing("/usr/bin/", 60)});
         answer["there"]["entries"][3]["target"] = Value::Null;
-        assert_eq!(super::text(answer.clone()), answer.to_string());
+        assert_eq!(super::text(answer.clone()), (answer.to_string(), false));
     }
 
     #[test]
