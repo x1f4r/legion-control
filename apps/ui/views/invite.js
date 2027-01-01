@@ -35,6 +35,9 @@ export function InvitePage({
   technical,
   onDevicePaired,
 }) {
+  // A new function with every render of the app, which must not start the wait again.
+  const onDevicePairedRef = useRef(onDevicePaired);
+  onDevicePairedRef.current = onDevicePaired;
   const availableNodes = useMemo(
     () => (linkState?.nodes || []).map((n) => n?.node).filter(Boolean),
     [linkState],
@@ -314,7 +317,7 @@ export function InvitePage({
           deviceName: added.name || inviteRes.requestedLabel || 'New device',
           summary: summary || { received: inviteNode ? [inviteNode] : [], pending: [] },
         });
-        if (typeof onDevicePaired === 'function') onDevicePaired();
+        onDevicePairedRef.current?.();
       } catch {
         // Ignore transient poll failures while waiting for the other device to pair.
       } finally {
@@ -356,7 +359,7 @@ export function InvitePage({
       unsubVis();
       stopTimer();
     };
-  }, [inviteRes, canListDevices, targetNode, pairedDelivery, link, onDevicePaired]);
+  }, [inviteRes, canListDevices, targetNode, pairedDelivery, link]);
 
   useEffect(() => {
     setExpired(false);

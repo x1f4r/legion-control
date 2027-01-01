@@ -172,7 +172,7 @@ export function jumpIndex({
     go('copy', action('copy').title, 'copy', { section: 'actions', action: 'copy' }, { group: 'Actions', home: true, aliases: action('copy').aliases });
   }
   for (const a of actions) {
-    if (a.kind !== 'screen' || !a.allowed) continue;
+    if (!hasManageScreen(a, listed)) continue;
     go(a.id, a.title, a.icon, FLEET_PAGES.includes(a.id) ? { section: 'settings', page: a.id } : { section: 'actions', action: a.id }, { group: 'Actions', home: Boolean(a.home), aliases: a.aliases });
   }
   if (technical) {

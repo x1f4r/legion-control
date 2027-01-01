@@ -26,8 +26,8 @@ export function CommandComposer({
   link,
   allowedSet,
   runs = [],
-  state,
-  onStateChange,
+  state = null,
+  onStateChange: setDraft,
   onAppendRun,
   onUpdateRun,
   onClearRuns,
@@ -38,6 +38,7 @@ export function CommandComposer({
   const inputRef = useRef(null);
   // How far back in this machine's history the line is, and what was typed before going there.
   const historyRef = useRef({ at: 0, typed: '' });
+  const onStateChange = (patch) => setDraft(machine.name, patch);
   const canExec = allowedSet ? allowedSet.has('exec.run') : true;
   const canJob = allowedSet ? allowedSet.has('job.start') : true;
   const on = machine.name;
@@ -52,10 +53,10 @@ export function CommandComposer({
 
   if (!canExec && !canJob) return null;
 
-  const cmd = state.cmd || '';
-  const asJob = Boolean(state.asJob) || !canExec;
-  const jobName = state.jobName || '';
-  const running = Boolean(state.running);
+  const cmd = state?.cmd || '';
+  const asJob = Boolean(state?.asJob) || !canExec;
+  const jobName = state?.jobName || '';
+  const running = Boolean(state?.running);
 
   async function startJob(trimmed, name) {
     onStateChange({ running: true, error: null });
@@ -196,7 +197,7 @@ export function CommandComposer({
 
   return html`
     <div class="composer">
-      ${state.error ? html`<${Notice} error=${state.error} />` : null}
+      ${state?.error ? html`<${Notice} error=${state?.error} />` : null}
       <form class="prompt" onSubmit=${submit}>
         <input
           ref=${inputRef}

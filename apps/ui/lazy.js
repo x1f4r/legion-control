@@ -5,8 +5,8 @@ import { html, useEffect, useState } from './vendor/preact-htm.js';
 
 const SAY_LOADING_AFTER_MS = 400;
 
-/** A component that stands for `name` in the module `load` imports. */
-export function lazy(load, name) {
+/** A component that stands for `name` in the module `load` imports. `quiet` says nothing meanwhile. */
+export function lazy(load, name, { quiet = false } = {}) {
   let View = null;
   let loading = null;
 
@@ -41,6 +41,7 @@ export function lazy(load, name) {
     }, []);
 
     if (View) return html`<${View} ...${props} />`;
+    if (quiet) return null;
     if (phase === 'slow') return html`<div class="empty" role="status">Loading…</div>`;
     if (phase === 'failed') {
       // The node was updated or is out of reach. The page that loads next names the files it has.
@@ -60,7 +61,8 @@ export function lazy(load, name) {
 const files = () => import('./views/files.js');
 
 export const FilesView = lazy(files, 'FilesView');
-export const FilesDock = lazy(files, 'FilesDock');
+// The screen above it already says that it could not be loaded.
+export const FilesDock = lazy(files, 'FilesDock', { quiet: true });
 export const MachineFilesBrowser = lazy(files, 'MachineFilesBrowser');
 export const FilesViewer = lazy(() => import('./views/files-viewer.js'), 'FilesViewer');
 export const SettingsView = lazy(() => import('./views/settings.js'), 'SettingsView');

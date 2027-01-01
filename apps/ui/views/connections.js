@@ -18,6 +18,7 @@ import { PairFlow, usePairing } from './pair-flow.js';
 import { PairingAccess } from './start.js';
 import { describePlainPermissions } from '../lib/activity.js';
 import { formatRelativeTime } from '../lib/format.js';
+import { goUp } from '../lib/history.js';
 import { describeRoleAccess } from '../lib/schema.js';
 import {
   buildDeviceRemoveArgs,
@@ -163,7 +164,7 @@ function MachinePage({
 }) {
   const [live, setLive] = useState({ whoami: null, tools: null });
   const name = entry?.node;
-  const ownWhoami = entry?.whoami?.node === name ? entry.whoami : null;
+  const ownWhoami = entry && entry.whoami?.node === name ? entry.whoami : null;
 
   useEffect(() => {
     setLive({ whoami: null, tools: null });
@@ -431,9 +432,10 @@ function DevicePage({
           const res = await link.call('device.remove', buildDeviceRemoveArgs(device), {
             on: node || undefined,
           });
-          onRemoved(formatDeviceRemovedNotice(device, res));
+          return onRemoved(formatDeviceRemovedNotice(device, res));
         } catch (err) {
           setError(err);
+          return null;
         } finally {
           setBusy('');
         }
@@ -613,11 +615,8 @@ function MachineRow({ entry, first, reach, disagreement, technical, busy, onForg
   `;
 }
 
-/** Back to the list, once the app has taken the new address in. */
-function goToList() {
-  window.location.hash = LIST_HREF;
-  return new Promise((resolve) => window.setTimeout(resolve, 0));
-}
+/** Back to the list. The page of something that is gone is not left behind in the history. */
+const goToList = () => goUp(LIST_HREF);
 
 function inviteName(invite) {
   return invite?.name || String(invite?.principal || '').replace(/^device:/, '') || 'a device';
@@ -711,17 +710,20 @@ export function ConnectionsPage({
         : `This ${deviceNoun} will need a token again to connect.`,
       confirmLabel: isApp ? 'Forget connection' : `Forget this ${deviceNoun}`,
       danger: isApp,
-      onConfirm: () =>
-        attempt(async () => {
+      async onConfirm() {
+        let forgotten = false;
+        await attempt(async () => {
           if (isApp && typeof link.unpair === 'function') {
             const res = await link.unpair(name);
             if (res?.message) setNotice(res.message);
           } else if (typeof link.forget === 'function') {
             await link.forget();
           }
-          await goToList();
+          forgotten = true;
           await onDisconnected();
-        }),
+        });
+        return forgotten && route.item ? goToList : null;
+      },
     });
   }
 
@@ -743,7 +745,7 @@ export function ConnectionsPage({
         };
       }
       setNotice(`${from} shared its device list with ${to}.`);
-      await goToList();
+      goToList();
       if (typeof link.learn === 'function') await link.learn().catch(() => {});
       await onDisconnected();
     });
@@ -812,7 +814,7 @@ export function ConnectionsPage({
           ? (name) =>
               attempt(async () => {
                 await onSelectNode(name);
-                window.location.hash = LIST_HREF;
+                goToList();
               })
           : null}
         onAccept=${onAcceptIdentityChange
@@ -846,7 +848,7 @@ export function ConnectionsPage({
         onRemoved=${(text) => {
           setNotice(text || null);
           loadIncoming();
-          window.location.hash = LIST_HREF;
+          return goToList;
         }}
       />
     `;

@@ -14,7 +14,7 @@ function accessTest(name, size, run) {
     try {
       const page = tracker.attach(await (await browser.newContext(size)).newPage());
       page.setDefaultTimeout(8000);
-      await run(page, (hash) => page.goto(`${server.url}/?mock=1${hash}`), tracker);
+      await run(page, (hash, mock = '1') => page.goto(`${server.url}/?mock=${mock}${hash}`), tracker);
     } finally {
       await browser.close();
       await server.stop();
@@ -94,10 +94,77 @@ accessTest('moving the focused file hands the focus to its neighbour', DESK, asy
   const sheet = page.locator('.sheet');
   await sheet.getByText('Another folder on this machine').click();
   await sheet.getByRole('button', { name: 'Move', exact: true }).click();
-  await sheet.locator('.actions .btn.primary').click();
+  await sheet.getByRole('button', { name: 'Move here' }).click();
   await sheet.waitFor({ state: 'detached' });
   await file.waitFor({ state: 'detached' });
   await page.waitForFunction(() => document.activeElement?.dataset.entryPath);
+});
+
+accessTest('Back closes a sheet and keeps the screen', PHONE, async (page, open, tracker) => {
+  const sheet = page.locator('.sheet');
+  await open('#/settings');
+  await page.locator('a[href="#/settings/tokens"]').click();
+  const make = page.getByRole('button', { name: 'Make a token' });
+  await make.click();
+  await sheet.waitFor();
+  await page.goBack();
+  await sheet.waitFor({ state: 'detached' });
+  await settled(page, '#/settings/tokens');
+
+  tracker.setStep('a token that is shown once stays until Done');
+  await make.click();
+  await sheet.getByLabel('Name').fill('night-laptop');
+  await sheet.getByRole('button', { name: 'Make it' }).click();
+  await sheet.locator('.manage-secret').waitFor();
+  for (let i = 0; i < 2; i += 1) {
+    await page.goBack();
+    await page.waitForTimeout(150);
+    assert.ok(await sheet.locator('.manage-secret').isVisible());
+  }
+  await page.keyboard.press('Escape');
+  await sheet.getByRole('button', { name: 'Done' }).click();
+  await sheet.waitFor({ state: 'detached' });
+  await settled(page, '#/settings/tokens');
+  await page.waitForTimeout(100);
+  await page.goBack();
+  await settled(page, '#/settings');
+});
+
+accessTest('one Back leaves the page of a device that was removed', PHONE, async (page, open) => {
+  await open('#/settings', 'multi');
+  await page.locator('a[href="#/settings/connections"]').click();
+  await page.locator('a[href*="/incoming/"]').first().click();
+  await page.getByRole('button', { name: /^Remove/ }).first().click();
+  await page.locator('.sheet .btn.danger').click();
+  await settled(page, '#/settings/connections');
+  await page.goBack();
+  await settled(page, '#/settings');
+});
+
+accessTest('the page of a machine that is not connected says so', PHONE, async (page, open) => {
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  await open('#/settings/connections/node/nobody');
+  await page.getByText('This machine is no longer in your connections.').waitFor();
+  await page.locator('.top .back').click();
+  await settled(page, '#/settings/connections');
+  await open('#/machines/ghost');
+  await page.getByText('There is no machine called ghost.').waitFor();
+  assert.deepEqual(errors, []);
+});
+
+accessTest('a command stays with the machine it was typed for', DESK, async (page, open) => {
+  await open('#/machines/tower/command');
+  const line = page.getByLabel('Command', { exact: true });
+  await line.fill('rm -rf build');
+  await page.locator('a.machine', { hasText: 'pi' }).click();
+  await page.locator('.pane-title', { hasText: 'pi' }).waitFor();
+  await page.getByRole('tab', { name: 'Command' }).click();
+  await line.waitFor();
+  assert.equal(await line.inputValue(), '');
+  await page.locator('a.machine', { hasText: 'tower' }).click();
+  await page.getByRole('tab', { name: 'Command' }).click();
+  await page.waitForFunction(() => document.querySelector('.prompt input')?.value === 'rm -rf build');
 });
 
 accessTest('text at twice the size keeps its words', PHONE, async (page, open, tracker) => {

@@ -111,7 +111,7 @@ export function VideoSettings({
   const captions = tracks.map((t, i) => [i, t.label || t.language || `Track ${i + 1}`, t.mode === 'showing']);
   const shownCaptions = captions.find(([, , showing]) => showing);
   return html`
-    <${Sheet} title=${titles[page]} className=${page === 'settings' ? 'video-settings' : 'video-settings subpage'} onClose=${onClose}>
+    <${Sheet} title=${titles[page]} className=${page === 'settings' ? 'video-settings' : 'video-settings subpage'} entry=${false} onClose=${onClose}>
       <div ref=${content}>
         ${page !== 'settings' && html`
           <button type="button" class="btn icon video-settings-close back" aria-label="Back to playback settings"

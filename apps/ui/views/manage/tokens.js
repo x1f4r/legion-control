@@ -133,11 +133,11 @@ function TokenForm({ link, tools, places, node, taken, onClose, onDone }) {
   `;
 }
 
-// The only time the token is ever shown.
+// The only time the token is ever shown, so nothing but Done puts it away.
 function TokenSheet({ made, here, onClose }) {
   const address = here ? `${window.location.origin}/#token=${encodeURIComponent(made.token)}` : null;
   return html`
-    <${Sheet} title=${`${made.name} is made`} onClose=${onClose} className="manage-sheet">
+    <${Sheet} title=${`${made.name} is made`} onClose=${() => {}} className="manage-sheet">
       <p>Copy it now. It is not shown again, and whoever has it gets in.</p>
       ${address ? html`<${QrCode} text=${address} label="Opens Legion signed in" />` : null}
       <pre class="out wrap manage-secret">${made.token}</pre>

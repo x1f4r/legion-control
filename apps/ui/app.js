@@ -81,6 +81,7 @@ import { ActivityView } from './views/activity.js';
 import { MachineName, Notice, Sheet, WakeSheet } from './views/common.js';
 import { CommandComposer, mayCommand } from './views/command.js';
 import { MachineTabs, openTab } from './views/machine.js';
+import { goUp, watchDialogHistory } from './lib/history.js';
 import { MachinesView } from './views/machines.js';
 import { leaveOverlay } from './views/menu.js';
 import { MiniPlayer } from './views/music-mini.js';
@@ -183,8 +184,8 @@ function ConfirmSheet({ request, technical, onClose }) {
     setBusy(true);
     setRealError(null);
     try {
-      await run();
-      onClose();
+      const then = await run();
+      onClose(typeof then === 'function' ? then : null);
     } catch (err) {
       setRealError(err);
     } finally {
@@ -201,7 +202,7 @@ function ConfirmSheet({ request, technical, onClose }) {
   const force = realError?.code === 'busy' && request.onForce ? request.onForce : null;
 
   return html`
-    <${Sheet} title=${request.title} onClose=${onClose}>
+    <${Sheet} title=${request.title} onClose=${onClose} entry=${false}>
       <p>${request.summary}</p>
       ${request.jobs?.length > 0
         ? html`
@@ -384,13 +385,8 @@ function App() {
   // The machine whose power menu is open.
   const [powerFor, setPowerFor] = useState(null);
   const [commandRunsByMachine, setCommandRunsByMachine] = useState({});
-  const [commandDraft, setCommandDraft] = useState({
-    cmd: '',
-    asJob: false,
-    jobName: '',
-    running: false,
-    error: null,
-  });
+  // What is typed on a machine's command line stays with that machine.
+  const [commandDrafts, setCommandDrafts] = useState({});
   const [pairingOpen, setPairingOpen] = useState(false);
   const [pairNotice, setPairNotice] = useState(null);
   const [updateState, setUpdateState] = useState(null);
@@ -422,8 +418,9 @@ function App() {
   confirmRequestRef.current = confirmRequest;
   const whatIsNewOpenRef = useRef(whatIsNewOpen);
   whatIsNewOpenRef.current = whatIsNewOpen;
-  const commandDraftRef = useRef(commandDraft);
-  commandDraftRef.current = commandDraft;
+  const commandDraftsRef = useRef(commandDrafts);
+  commandDraftsRef.current = commandDrafts;
+  const anyDraft = (test) => Object.values(commandDraftsRef.current).some(test);
   const pairingOpenRef = useRef(pairingOpen);
   pairingOpenRef.current = pairingOpen;
   const filesSheetRef = useRef(filesSheet);
@@ -949,6 +946,7 @@ function App() {
         syncRoute();
       }
     }
+    watchDialogHistory();
     window.addEventListener('hashchange', syncRoute);
     window.addEventListener('popstate', onPopState);
     return () => {
@@ -1069,7 +1067,7 @@ function App() {
       });
     };
     if (
-      commandDraftRef.current.running ||
+      anyDraft((d) => d.running) ||
       activeCallsRef.current > 0 ||
       activeTransfersCountRef.current > 0 ||
       resumingRef.current
@@ -1643,8 +1641,8 @@ function App() {
                     filesSheetRef.current ||
                     wakeSheetOpenRef.current,
                 ),
-                hasCommandDraft: Boolean(commandDraftRef.current.cmd?.trim()),
-                isRunningCommand: Boolean(commandDraftRef.current.running),
+                hasCommandDraft: anyDraft((d) => d.cmd?.trim()),
+                isRunningCommand: anyDraft((d) => d.running),
                 activeCalls: activeCallsRef.current + activeTransfersCountRef.current,
                 isPairingOpen: Boolean(pairingOpenRef.current),
                 isResuming: resumingRef.current,
@@ -1757,8 +1755,8 @@ function App() {
                 filesSheetRef.current ||
                 wakeSheetOpenRef.current,
             ),
-            hasCommandDraft: Boolean(commandDraftRef.current.cmd?.trim()),
-            isRunningCommand: Boolean(commandDraftRef.current.running),
+            hasCommandDraft: anyDraft((d) => d.cmd?.trim()),
+            isRunningCommand: anyDraft((d) => d.running),
             activeCalls: activeCallsRef.current + activeTransfersCountRef.current,
             isPairingOpen: Boolean(pairingOpenRef.current),
             isResuming: resumingRef.current,
@@ -1772,6 +1770,8 @@ function App() {
       },
       onRefresh: () => {
         refreshFleet(nodeInfo, { background: true });
+        // A machine's lists are read once when they open, so coming back reads them again.
+        if (routeRef.current?.section === 'machines') screenRefreshRef.current?.();
         restartPollTimer();
       },
       onCheckUpdates: () => {
@@ -1851,18 +1851,22 @@ function App() {
     setConfirmRequest(req);
   }, []);
 
-  const closeConfirm = useCallback(() => {
+  /** `then` may go to another screen, which has to wait until the sheet's entry is gone. */
+  const closeConfirm = useCallback((then = null) => {
     setConfirmRequest(null);
     if (sheetHistoryRef.current) {
       sheetHistoryRef.current = false;
+      if (then) window.addEventListener('popstate', () => window.setTimeout(then), { once: true });
       popOverlay();
+    } else {
+      then?.();
     }
   }, []);
 
   const commandRunsApi = useMemo(
     () => ({
-      setDraft(patch) {
-        setCommandDraft((prev) => ({ ...prev, ...patch }));
+      setDraft(machineName, patch) {
+        setCommandDrafts((prev) => ({ ...prev, [machineName]: { ...prev[machineName], ...patch } }));
       },
       appendRun(machineName, entry) {
         setCommandRunsByMachine((prev) => ({
@@ -2414,14 +2418,6 @@ function App() {
     inMachinePhone ||
     (route.section === 'files' && !filesSelecting);
 
-  /** One level up. A parent the person came from is gone back to, so Back never leads down again. */
-  function goUp(href) {
-    const nav = window.navigation;
-    const before = nav?.entries?.()[nav.currentEntry?.index - 1];
-    if (before?.url && new URL(before.url).hash === href) window.history.back();
-    else window.location.replace(href);
-  }
-
   function goBack() {
     // Opened from Jump to: back is where the person came from, not one level up.
     if (window.history.state?.legionFromJump && !filesSheet && !filesSelecting) {
@@ -2680,6 +2676,7 @@ function App() {
 
   function runJump(entry) {
     if (entry.run === 'check') {
+      screenRefreshRef.current?.();
       checkMachines();
       return;
     }
@@ -2883,7 +2880,7 @@ function App() {
             link=${link}
             allowedSet=${allowedSet}
             runs=${commandRunsByMachine[selectedMachine.name]}
-            state=${commandDraft}
+            state=${commandDrafts[selectedMachine.name]}
             onStateChange=${commandRunsApi.setDraft}
             onAppendRun=${commandRunsApi.appendRun}
             onUpdateRun=${commandRunsApi.updateRun}
@@ -3173,7 +3170,7 @@ function App() {
                             return p;
                           }}
                           onUpdateMachineSys=${handleUpdateMachineSys}
-                          commandRuns=${{ byMachine: commandRunsByMachine, draft: commandDraft }}
+                          commandRuns=${{ byMachine: commandRunsByMachine, drafts: commandDrafts }}
                           onCommandRunsChange=${commandRunsApi}
                         />
                       `
@@ -3489,7 +3486,7 @@ function App() {
             <${ConfirmSheet}
               request=${confirmRequest}
               technical=${Boolean(settings.technical)}
-              onClose=${() => { if (confirmRequestRef.current === confirmRequest) closeConfirm(); }}
+              onClose=${(then) => { if (confirmRequestRef.current === confirmRequest) closeConfirm(then); }}
             />
           `
         : null}

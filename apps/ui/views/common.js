@@ -4,6 +4,7 @@
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import { formatErrorForDisplay } from '../lib/errors.js';
+import { openDialog } from '../lib/history.js';
 import { clampPct, cleanOutput, formatElapsed, meterLevel, tokenizeCode } from '../lib/format.js';
 import { classifyRowSwipe } from '../lib/gestures.js';
 import { qrSvgData } from '../lib/qr.js';
@@ -569,13 +570,16 @@ export function MachineName({ name }) {
 
 let sheetSequence = 0;
 
-export function Sheet({ title, onClose, children, className = '' }) {
+/** `entry`: whether Back closes it. False where who opens it keeps the history itself. */
+export function Sheet({ title, onClose, children, className = '', entry = true }) {
   const sheetRef = useRef(null);
   const [titleId] = useState(() => `sheet-title-${++sheetSequence}`);
   // The latest onClose, so a parent that re-renders (a screen refreshing underneath) never moves
   // focus back to the sheet.
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+
+  useLayoutEffect(() => (entry ? openDialog(() => onCloseRef.current()) : undefined), []);
 
   useLayoutEffect(() => {
     const prev = document.activeElement;

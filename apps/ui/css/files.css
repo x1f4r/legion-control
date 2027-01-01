@@ -51,8 +51,6 @@
 
 .thumb.folder > svg,
 .cell-folder svg {
-  width: 84%;
-  height: 84%;
   fill: currentColor;
   stroke: currentColor;
 }
@@ -790,12 +788,6 @@ a[data-entry-path] {
 .files-retry .btn { flex: none; }
 
 /* A short wait says nothing. */
-.late { animation: late 1ms linear 400ms both; }
-
-@keyframes late {
-  from { opacity: 0; }
-}
-
 .search-note,
 .sheet-note,
 .folder-limit-note {

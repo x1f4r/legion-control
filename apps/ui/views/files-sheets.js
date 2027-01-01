@@ -434,7 +434,7 @@ export function SendToSheet({
   }
 
   return html`
-    <${Sheet} className="files-sheet" title=${title} onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title=${title} onClose=${onClose}>
       <p class="sheet-sub">${allSizesKnown ? `${formatBytes(totalBytes)} from ${sourceMachine}` : `From ${sourceMachine}`}</p>
 
       ${!isDeviceDest && canMove
@@ -729,7 +729,7 @@ export function SortSheet({ sortPref, kindFilter = '', onChange, onChangeKind = 
   ];
 
   return html`
-    <${Sheet} className="files-sheet" title=${onChangeKind ? 'Sort and filter' : 'Sort'} onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title=${onChangeKind ? 'Sort and filter' : 'Sort'} onClose=${onClose}>
       <div class="list" role="radiogroup" aria-label="Sort order">
         ${options.map((opt) => {
           const picked = sortPref.sort === opt.sort && sortPref.order === opt.order;
@@ -818,7 +818,7 @@ export function ItemSheet({
   };
 
   return html`
-    <${Sheet} className="files-sheet files-menu" title=${fullName} onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet files-menu" title=${fullName} onClose=${onClose}>
       <p class="sheet-sub">
         ${facts}
         ${showWhere && !technical && machine && where
@@ -901,7 +901,7 @@ export function FolderMoreSheet({
     action?.();
   };
   return html`
-    <${Sheet} className="files-sheet files-menu of-folder" title=${folderName} onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet files-menu of-folder" title=${folderName} onClose=${onClose}>
       <div class="list">
         ${caps?.hasMkdir
           ? html`<${SheetAction} icon="folder-add" label="New folder" shortcuts="Control+Shift+N Meta+Shift+N" onClick=${onNewFolder || onClose} />`
@@ -965,7 +965,7 @@ export function GoToFolderSheet({ machine, path, onGo, onClose }) {
   const [target, setTarget] = useState(path);
   const field = useNameField();
   return html`
-    <${Sheet} className="files-sheet" title="Go to folder" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="Go to folder" onClose=${onClose}>
       <form onSubmit=${(e) => {
         e.preventDefault();
         if (target.trim()) onGo(target.trim());
@@ -1019,7 +1019,7 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
   }
 
   return html`
-    <${Sheet} className="files-sheet" title="New folder" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="New folder" onClose=${onClose}>
       <form onSubmit=${submit}>
         <label class="field">
           <span>Folder name</span>
@@ -1088,7 +1088,7 @@ export function RenameSheet({ machine, entry, link, capsStore = null, folderChan
   }
 
   return html`
-    <${Sheet} className="files-sheet" title="Rename" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="Rename" onClose=${onClose}>
       <form onSubmit=${submit}>
         <label class="field">
           <span>New name</span>
@@ -1134,7 +1134,7 @@ export function SearchFiltersSheet({ size, changed, onApply, onClose }) {
   ];
 
   return html`
-    <${Sheet} className="files-sheet" title="More filters" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="More filters" onClose=${onClose}>
       <p class="label">Size</p>
       <div class="chips file-chips" role="group" aria-label="File size">
         ${sizeOptions.map(
@@ -1237,7 +1237,7 @@ export function SyncConflictsSheet({ syncFolder, link, folderChanges = null, onC
   }
 
   return html`
-    <${Sheet} className="files-sheet" title="Files with two versions" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="Files with two versions" onClose=${onClose}>
       ${error ? html`<${Notice} error=${error} />` : null}
       ${conflicts.length === 0
         ? html`<div class="empty">No files have two versions right now.</div>`
@@ -1323,7 +1323,7 @@ export function SyncBinSheet({ syncFolder, link, folderChanges = null, onChanged
   }
 
   return html`
-    <${Sheet} className="files-sheet" title="Bin" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="Bin" onClose=${onClose}>
       <p class="sheet-sub">Deleted files stay here for 30 days.</p>
       ${error ? html`<${Notice} error=${error} />` : null}
       ${entries.length === 0
@@ -1386,7 +1386,7 @@ export function SyncAddMachineSheet({ syncFolder, machines, link, onChanged, onC
   }
 
   return html`
-    <${Sheet} className="files-sheet" title="Add a machine" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="Add a machine" onClose=${onClose}>
       ${candidates.length === 0
         ? html`<div class="empty">Every machine in your fleet is already in ${syncFolder?.name}.</div>`
         : html`
@@ -1429,7 +1429,7 @@ export function MissingItemSheet({
   onClose,
 }) {
   return html`
-    <${Sheet} className="files-sheet" title=${title} onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title=${title} onClose=${onClose}>
       ${subtitle ? html`<p class="sheet-sub">${subtitle}</p>` : null}
       <div class="list">
         ${showFindIt && onFindIt

@@ -332,7 +332,7 @@ export function MachineDetail({
                 link=${link}
                 allowedSet=${allowedSet}
                 runs=${runs}
-                state=${commandRuns.draft}
+                state=${commandRuns.drafts[machine.name]}
                 onStateChange=${onCommandRunsChange.setDraft}
                 onAppendRun=${onCommandRunsChange.appendRun}
                 onUpdateRun=${onCommandRunsChange.updateRun}

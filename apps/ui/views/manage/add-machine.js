@@ -3,6 +3,7 @@
 
 import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { canJoinFleet, machineProblems, nameFromAddress, readMachineEntry, toMachineName } from '../../lib/manage.js';
+import { goUp } from '../../lib/history.js';
 import { routeHref } from '../../lib/route.js';
 import { Notice, Sheet } from '../common.js';
 import { FormSheet, TextField, Waiting } from './parts.js';
@@ -67,7 +68,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
 
   function closeForm() {
     setForm(null);
-    if (item) window.location.hash = routeHref({ section: 'actions', action: MACHINE_ACTION });
+    if (item) goUp(routeHref({ section: 'settings', page: MACHINE_ACTION }));
   }
 
   function remove(name) {
@@ -152,7 +153,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
         ? html`<${JoinSheet} key=${joining} name=${joining} link=${link} node=${node} mayInstall=${may('fleet.install')} maySync=${may('fleet.sync')}
             onClose=${() => {
               setJoining(null);
-              if (item) window.location.hash = routeHref({ section: 'actions', action: MACHINE_ACTION });
+              if (item) goUp(routeHref({ section: 'settings', page: MACHINE_ACTION }));
               onRefreshFleet?.();
             }} />`
         : null}

@@ -2791,7 +2791,7 @@ export function FilesViewer({
 
       ${moreOpen
         ? html`
-            <${Sheet} title=${name} className="viewer-menu" onClose=${() => setMoreOpen(false)}>
+            <${Sheet} title=${name} className="viewer-menu" entry=${false} onClose=${() => setMoreOpen(false)}>
               ${technical
                 ? html`
                     <dl class="kv">

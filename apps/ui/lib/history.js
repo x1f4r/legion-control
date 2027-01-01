@@ -5,6 +5,7 @@
 const open = [];
 // Never the number of an entry an earlier load of the page left behind.
 let lastId = Date.now();
+let leaving = false;
 
 const shownId = () => window.history.state?.legionDialog || 0;
 const isOpen = (id) => open.some((d) => d.id === id);
@@ -17,16 +18,19 @@ function enter(dialog) {
   dialog.hash = window.location.hash;
 }
 
+/** Steps over the entry of a sheet that is gone. Going back takes a moment, so only once at a time. */
 function leaveStale() {
-  if (shownId() && !isOpen(shownId())) window.history.back();
+  if (leaving || !shownId() || isOpen(shownId())) return;
+  leaving = true;
+  window.history.back();
 }
 
 function onPop(event) {
   const id = shownId();
+  leaving = false;
   if (id && !isOpen(id)) {
-    // The entry of a sheet that is gone is not a place to stop at.
     event.stopImmediatePropagation();
-    window.history.back();
+    leaveStale();
     return;
   }
   const above = open.filter((d) => d.id > id && d.hash === window.location.hash);

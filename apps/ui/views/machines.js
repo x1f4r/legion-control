@@ -437,7 +437,7 @@ export function MachinesView({
                 folderChanges=${folderChanges}
                 onObserveTransferJobs=${onObserveTransferJobs}
                 transferStartSeq=${transferStartSeq}
-                onRegisterRefresh=${null}
+                onRegisterRefresh=${onRegisterRefresh}
                 nodeInfo=${nodeInfo}
                 tools=${tools}
                 allowedSet=${allowedSet}
