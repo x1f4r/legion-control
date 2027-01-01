@@ -21,6 +21,7 @@ legion-pixels = { path = "crates/legion-pixels" }
 legion-testkit = { path = "crates/legion-testkit" }
 legion-tools = { path = "crates/legion-tools" }
 legion-update = { path = "crates/legion-update" }
+legion-wire = { path = "crates/legion-wire" }
 legion-xfer = { path = "crates/legion-xfer" }
 bytes = "1.12.2"
 http = "1.5.0"
@@ -61,6 +62,9 @@ windows = { version = "0.101.0", default-features = false }
 # The same API without the types that make `windows` slow to compile; it is in the tree anyway.
 windows-sys = "0.61.2"
 zeroize = "1.9.2"
+# Compresses single frames between machines at level 1. Without the reader of old zstd formats and
+# the dictionary builder, which nothing here needs.
+zstd = { version = "0.14.6", default-features = false }
 legion-os = { path = "crates/legion-os" }
 nix = { version = "0.32.0", default-features = false, features = ["signal"] }
 # Only what sys.info and sys.procs read: CPUs, memory and processes, disks, and user names.
