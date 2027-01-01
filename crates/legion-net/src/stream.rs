@@ -2337,7 +2337,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             host,
             config,
             acts_as,
-            pairing_id,
+            options,
             grant,
             &path,
             checksum,
@@ -2354,7 +2354,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             host,
             config,
             acts_as,
-            pairing_id,
+            options,
             grant,
             &path,
             true,
@@ -2368,7 +2368,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             block,
             length,
         } => blocks(
-            host, config, acts_as, pairing_id, grant, &path, block, length, output,
+            host, config, acts_as, options, grant, &path, block, length, output,
         ),
         Op::Get {
             path,
@@ -2631,9 +2631,9 @@ fn write_listing<W: Write>(
 #[allow(clippy::too_many_arguments)]
 fn stat<W: Write>(
     host: &Host,
-    config: &ConfigStore,
+    config: &Arc<ConfigStore>,
     acts_as: &ActsAs,
-    pairing_id: Option<&str>,
+    options: &StreamServeOptions,
     grant: &Grant,
     path: &str,
     checksum: bool,
@@ -2750,9 +2750,6 @@ fn stat<W: Write>(
             })
             .unzip();
         let blocks = blocks.filter(|_| whole != expected_hash);
-        if blocks.is_some() {
-            recheck_get_access(host, config, acts_as, pairing_id, asked_for)?;
-        }
         StatReply {
             kind: "file".to_owned(),
             size: entry.as_ref().map_or(found.len(), |entry| entry.size),
@@ -2789,7 +2786,13 @@ fn stat<W: Write>(
             ..StatReply::default()
         }
     };
-    reply(output, &answer)
+    if answer.blocks.is_some() {
+        reply_with_blocks(
+            host, config, acts_as, options, asked_for, path, output, &answer,
+        )
+    } else {
+        reply(output, &answer)
+    }
 }
 
 /// Refuses a block length that no list of hashes is made for.
@@ -2807,13 +2810,13 @@ fn check_block_len(block: u64) -> Result<(), ErrorBody> {
 }
 
 /// The hash of every block of a file. A hash says something about what the file holds, so this is
-/// held to what a `get` of the whole file is, and checked once more when the answer is ready.
+/// held to what a `get` of the whole file is.
 #[allow(clippy::too_many_arguments)]
 fn blocks<W: Write>(
     host: &Host,
-    config: &ConfigStore,
+    config: &Arc<ConfigStore>,
     acts_as: &ActsAs,
-    pairing_id: Option<&str>,
+    options: &StreamServeOptions,
     grant: &Grant,
     path: &str,
     block: u64,
@@ -2824,16 +2827,57 @@ fn blocks<W: Write>(
     check_block_len(block)?;
     let length = length.unwrap_or(u64::MAX);
     let read = busy(output, || FileBlocks::read(&checked, block, length))?.map_err(xfer_error)?;
-    recheck_get_access(host, config, acts_as, pairing_id, path)?;
-    reply(
-        output,
-        &BlocksReply {
-            size: read.size,
-            mtime: read.mtime,
-            block,
-            hashes: read.hashes,
-        },
+    let answer = BlocksReply {
+        size: read.size,
+        mtime: read.mtime,
+        block,
+        hashes: read.hashes,
+    };
+    reply_with_blocks(
+        host, config, acts_as, options, path, checked, output, &answer,
     )
+}
+
+/// Answers with the hashes of blocks of `path`, which `raw_path` was resolved to. That can be some
+/// megabytes, so as with the bytes of a `get` the right to read is looked at again first, and for as
+/// long as it takes to send them.
+#[allow(clippy::too_many_arguments)]
+fn reply_with_blocks<W: Write>(
+    host: &Host,
+    config: &Arc<ConfigStore>,
+    acts_as: &ActsAs,
+    options: &StreamServeOptions,
+    raw_path: &str,
+    path: PathBuf,
+    output: &mut W,
+    answer: &impl Serialize,
+) -> Result<(), Failure> {
+    let pairing_id = options.pairing_id.as_deref();
+    recheck_get_access(host, config, acts_as, pairing_id, raw_path)?;
+    let check = StreamAuthCheck::with_config(
+        host,
+        Arc::clone(config),
+        acts_as,
+        pairing_id,
+        "fs.read",
+        Effect::Read,
+        path,
+        Access::Read,
+        None,
+    );
+    // The one that stops it while nothing is taken, which the writer does not notice.
+    let _watchdog = RevokeWatchdog::start(
+        check.clone(),
+        options.abort_on_revoke.clone(),
+        options.watchdog_poll,
+    );
+    let mut text = Vec::new();
+    line(&mut text, answer).map_err(|error| Failure::Raw(gone(&error)))?;
+    let mut guarded = RecheckingWriter::new(output, check.clone());
+    text.chunks(OUTPUT_BUFFER)
+        .try_for_each(|chunk| guarded.write_all(chunk))
+        .and_then(|()| flush_retry(&mut guarded))
+        .map_err(|error| Failure::Raw(check.take_denied().unwrap_or_else(|| gone(&error))))
 }
 
 /// What of a file is sent.

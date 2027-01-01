@@ -137,6 +137,10 @@ fn main() -> ExitCode {
             relayed_pack_revoked_by_role_narrowing_matches_direct,
         ),
         (
+            "an_unread_list_of_blocks_stops_when_the_right_to_read_goes",
+            an_unread_list_of_blocks_stops_when_the_right_to_read_goes,
+        ),
+        (
             "relayed_stalled_get_revoked_on_relay_stops_both_sides_like_direct",
             relayed_stalled_get_revoked_on_relay_stops_both_sides_like_direct,
         ),
@@ -3468,6 +3472,40 @@ fn relayed_stalled_get_revoked_on_relay_stops_both_sides_like_direct() {
         &json!({ "protocol": 1, "op": "get", "path": "~/stalled-get.bin" }),
         |ready| ready["length"] == json!(16 * 1024 * 1024),
     );
+}
+
+/// The list of a big file's blocks is one long line, which is given up in the middle.
+fn an_unread_list_of_blocks_stops_when_the_right_to_read_goes() {
+    const BUSY: &[u8] = b"{\"busy\":true}\n";
+    let pairing_id = "77777777888888889999999900000000";
+    let size = 256 * 1024 * 1024_u64;
+    let list = usize::try_from(size / (64 * 1024)).unwrap() * 64;
+    for op in ["blocks", "stat_blocks"] {
+        direct_and_relayed(|relayed| {
+            let route = Route::new(relayed, pairing_id);
+            let file = fs::File::create(route.studio.home().join("big.bin")).unwrap();
+            file.set_len(size).unwrap();
+            let mut request = json!({ "protocol": 1, "op": op, "path": "~/big.bin" });
+            if op == "blocks" {
+                request["block"] = json!(64 * 1024);
+            }
+            let (mut child, stdin, mut stdout) = route.open(pairing_id, request);
+            drop(stdin);
+            let mut first = [0; BUSY.len()];
+            stdout.read_exact(&mut first).unwrap();
+            while first == BUSY {
+                stdout.read_exact(&mut first).unwrap();
+            }
+
+            write_device_role_policy(route.entry(), pairing_id, "allow = [\"meta.*\"]");
+            let status = wait_revoked_exit(&mut child);
+            assert!(!status.success(), "{op}, relayed {relayed}");
+            route.wait_for_target_exit();
+            let mut rest = Vec::new();
+            let _ = stdout.read_to_end(&mut rest);
+            assert!(rest.len() < list, "{op}, relayed {relayed}: {}", rest.len());
+        });
+    }
 }
 
 fn spawn_loopback_echo_server() -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>) {
