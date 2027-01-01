@@ -2794,7 +2794,8 @@ fn look_at_file(
         }
     }
     let entry = list(hash)?;
-    let steady = !hash || state(&list(false)?) == state(&entry);
+    // One that is gone by now was hashed all the same.
+    let steady = !hash || list(false).is_ok_and(|now| state(&now) == state(&entry));
     let mtime = entry.as_ref().map(|entry| entry.mtime);
     Ok((entry, mtime.filter(|_| steady), None))
 }
@@ -5651,6 +5652,18 @@ mod tests {
             let hash = read.map(|(_, hash)| hash).or(entry.hash);
             assert_eq!(hash, Some(legion_xfer::hash::hash_bytes(&now)), "{what}");
         }
+
+        // One that goes away right after it was hashed has a hash, and no time.
+        let gone = |checksum| {
+            let listed = list(checksum);
+            if checksum {
+                fs::remove_file(&path).unwrap();
+            }
+            listed
+        };
+        let (entry, mtime, _) = look_at_file(true, gone, || None).unwrap();
+        assert!(entry.unwrap().hash.is_some());
+        assert_eq!(mtime, None);
     }
 
     /// Released apps count these lines over all of a `put`, its upload included, and give up at the
