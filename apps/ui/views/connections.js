@@ -2,7 +2,7 @@
 // machine it is on. Both are plain lists of names with one fact each; everything else about a
 // machine, a device or an invite is on its own page.
 
-import { html, useEffect, useMemo, useState } from '../vendor/preact-htm.js';
+import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { CodeText, Notice, SwipeRow } from './common.js';
 import {
   Facts,
@@ -14,6 +14,7 @@ import {
   ValueRow,
 } from './connection-parts.js';
 import { InvitePage } from './invite.js';
+import { sayLate } from './kept.js';
 import { PairFlow, usePairing } from './pair-flow.js';
 import { PairingAccess } from './start.js';
 import { describePlainPermissions } from '../lib/activity.js';
@@ -40,11 +41,16 @@ import {
   RESERVED_NAME_HINT,
 } from '../lib/settings.js';
 
-/** The roles `node` has, as its own words: from the node, else read from its policy. */
+/** The roles `node` has, as its own words: from the node, else read from its policy. Null when neither answered. */
 function useNodeRoles({ link, node, tools, allowedSet, enabled }) {
   const [roles, setRoles] = useState([]);
+  const [attempt, setAttempt] = useState(0);
   const hasTool = Boolean(findTool(tools, 'device.roles'));
   const canReadPolicy = Boolean(findTool(tools, 'config.read', allowedSet));
+
+  useEffect(() => {
+    setRoles([]);
+  }, [node]);
 
   useEffect(() => {
     if (!enabled || !node) return undefined;
@@ -58,7 +64,8 @@ function useNodeRoles({ link, node, tools, allowedSet, enabled }) {
             return;
           }
         } catch {
-          // Read the policy instead.
+          if (alive && !canReadPolicy) setRoles(null);
+          // Otherwise read the policy instead.
         }
       }
       if (!canReadPolicy) return;
@@ -73,15 +80,15 @@ function useNodeRoles({ link, node, tools, allowedSet, enabled }) {
           }),
         );
       } catch {
-        // Roles then go by their names.
+        if (alive) setRoles(null);
       }
     })();
     return () => {
       alive = false;
     };
-  }, [link, node, enabled, hasTool, canReadPolicy, tools]);
+  }, [link, node, enabled, hasTool, canReadPolicy, tools, attempt]);
 
-  return roles;
+  return { roles: roles || [], rolesFailed: !roles, readRoles: () => setAttempt((n) => n + 1) };
 }
 
 // ── Pair a machine ───────────────────────────────────────────────────────────────────────────
@@ -162,12 +169,12 @@ function MachinePage({
   onForget,
   onSync,
 }) {
-  const [live, setLive] = useState({ whoami: null, tools: null });
+  const [live, setLive] = useState({ whoami: null, tools: null, unread: false });
   const name = entry?.node;
   const ownWhoami = entry && entry.whoami?.node === name ? entry.whoami : null;
 
   useEffect(() => {
-    setLive({ whoami: null, tools: null });
+    setLive({ whoami: null, tools: null, unread: false });
     if (!name || ownWhoami) return undefined;
     let alive = true;
     link
@@ -175,7 +182,9 @@ function MachinePage({
       .then((res) => {
         if (alive && res) setLive((prev) => ({ ...prev, whoami: res }));
       })
-      .catch(() => {});
+      .catch(() => {
+        if (alive) setLive((prev) => ({ ...prev, unread: true }));
+      });
     const list = capsStore
       ? capsStore.ensure(name).then((e) => e?.tools)
       : typeof link.tools === 'function'
@@ -315,7 +324,7 @@ function MachinePage({
       <${Facts}
         rows=${[
           ['Status', reach === 'asking' ? null : REACH_WORD[reach]],
-          ['Access', whoami ? `${describePlainPermissions(whoami, live.tools || tools)}${asOf(entry)}` : null],
+          ['Access', whoami ? `${describePlainPermissions(whoami, live.tools || tools)}${asOf(entry)}` : live.unread && reach === 'on' ? 'Could not be read' : null],
           ['Connection', change ? null : isFirst && route.kind !== 'relay' ? `${route.short}, used first` : route.short],
           ['Learned from', entry.learned_from],
           ['Signed in as', whoami?.principal || entry.principal],
@@ -368,6 +377,8 @@ function DevicePage({
   allowedSet,
   whoami,
   roles,
+  rolesFailed,
+  readRoles,
   roleDescriptions,
   technical,
   link,
@@ -380,6 +391,10 @@ function DevicePage({
   const [allowOwner, setAllowOwner] = useState(false);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState(null);
+  const shown = useRef(true);
+  useEffect(() => () => {
+    shown.current = false;
+  }, []);
 
   useEffect(() => {
     setName(device?.name || '');
@@ -396,8 +411,9 @@ function DevicePage({
   const canSet =
     Boolean(findTool(tools, 'device.set', allowedSet)) && !device.foreign && !device.local_only;
   // Only a role that belongs to this device alone can be changed from here.
-  const canSetRole =
-    canSet && (whoami?.role || 'owner') === 'owner' && roles.length > 0 && String(device.principal || '').startsWith('device:');
+  const mayChoose =
+    canSet && (whoami?.role || 'owner') === 'owner' && String(device.principal || '').startsWith('device:');
+  const canSetRole = mayChoose && roles.length > 0;
   const canRemove = Boolean(findTool(tools, 'device.remove', allowedSet));
   const options = canSetRole ? [...roles, NO_ACCESS] : [];
   const chosen = options.find((o) => o.name === role) || null;
@@ -411,7 +427,8 @@ function DevicePage({
       await link.call('device.set', args, { on: node || undefined });
       await onChanged();
     } catch (err) {
-      setError(err);
+      if (shown.current) setError(err);
+      else sayLate(`${device.name} was not changed.`, err);
     } finally {
       setBusy('');
     }
@@ -428,15 +445,11 @@ function DevicePage({
       danger: true,
       async onConfirm() {
         setBusy('remove');
-        setError(null);
         try {
           const res = await link.call('device.remove', buildDeviceRemoveArgs(device), {
             on: node || undefined,
           });
           return onRemoved(formatDeviceRemovedNotice(device, res));
-        } catch (err) {
-          setError(err);
-          return null;
         } finally {
           setBusy('');
         }
@@ -511,6 +524,10 @@ function DevicePage({
                 : null}
             </form>
           `
+        : null}
+
+      ${rolesFailed && mayChoose && state.kind !== 'approve'
+        ? html`<${Notice} title=${`${node} did not say which roles it has`} onRetry=${readRoles} />`
         : null}
 
       <${Facts}
@@ -661,20 +678,32 @@ export function ConnectionsPage({
   const canList = Boolean(findTool(tools, 'device.list', allowedSet));
   const canRemove = Boolean(findTool(tools, 'device.remove', allowedSet));
   const canSync = Boolean(findTool(tools, 'fleet.sync', allowedSet));
-  const roles = useNodeRoles({ link, node, tools, allowedSet, enabled: canList });
+  const { roles, rolesFailed, readRoles } = useNodeRoles({ link, node, tools, allowedSet, enabled: canList });
   const roleDescriptions = useMemo(
     () => Object.fromEntries(roles.filter((r) => r.description).map((r) => [r.name, r.description])),
     [roles],
   );
 
+  // Moves with the machine and with every page, so what ends late is not said about another one.
+  const nodeRef = useRef(node);
+  nodeRef.current = node;
+  const here = `${route.sub || ''}/${route.item || ''}`;
+  const hereRef = useRef(here);
+  hereRef.current = here;
+  useEffect(() => () => {
+    hereRef.current = null;
+  }, []);
+
   async function loadIncoming() {
     if (!canList || !node) return;
     try {
-      setIncoming(await link.call('device.list', {}, { on: node }));
+      const list = await link.call('device.list', {}, { on: node });
+      if (nodeRef.current !== node) return;
+      setIncoming(list);
       setListError(false);
     } catch {
-      // What was known stays; only a first look that failed says so.
-      setListError(true);
+      // What was known stays, with a word that it is not fresh.
+      if (nodeRef.current === node) setListError(true);
     }
   }
 
@@ -699,14 +728,21 @@ export function ConnectionsPage({
     return onRegisterRefresh(() => loadIncoming());
   }, [onRegisterRefresh, route.sub, canList, node]);
 
-  async function attempt(work) {
+  // A reason belongs to the page it was said on.
+  useEffect(() => {
+    setError(null);
+  }, [here]);
+
+  /** `late` says what did not happen when its page is gone by then. */
+  async function attempt(late, work) {
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
       await work();
     } catch (err) {
-      setError(err);
+      if (hereRef.current === here) setError(err);
+      else sayLate(late, err);
     } finally {
       setBusy(false);
     }
@@ -722,7 +758,7 @@ export function ConnectionsPage({
       danger: isApp,
       async onConfirm() {
         let forgotten = false;
-        await attempt(async () => {
+        await attempt(`${name} was not forgotten.`, async () => {
           if (isApp && typeof link.unpair === 'function') {
             const res = await link.unpair(name);
             if (res?.message) setNotice(res.message);
@@ -738,7 +774,7 @@ export function ConnectionsPage({
   }
 
   function shareDeviceList(from, to) {
-    return attempt(async () => {
+    return attempt(`${to} did not get the device list.`, async () => {
       const res = await link.call(
         'fleet.sync',
         { direction: 'push', documents: ['devices.toml'], machines: [to] },
@@ -755,7 +791,7 @@ export function ConnectionsPage({
         };
       }
       setNotice(`${from} shared its device list with ${to}.`);
-      goToList();
+      if (hereRef.current === here) goToList();
       if (typeof link.learn === 'function') await link.learn().catch(() => {});
       await onDisconnected();
     });
@@ -822,16 +858,16 @@ export function ConnectionsPage({
         busy=${busy}
         onSelect=${onSelectNode
           ? (name) =>
-              attempt(async () => {
+              attempt(`${name} is not used first.`, async () => {
                 await onSelectNode(name);
-                goToList();
+                if (hereRef.current === here) goToList();
               })
           : null}
         onAccept=${onAcceptIdentityChange
-          ? (name, prints) => attempt(() => onAcceptIdentityChange(name, prints))
+          ? (name, prints) => attempt(`The new identity of ${name} was not accepted.`, () => onAcceptIdentityChange(name, prints))
           : null}
         onDismiss=${onDismissIdentityChange
-          ? (name) => attempt(() => onDismissIdentityChange(name))
+          ? (name) => attempt(`The report about ${name} is still there.`, () => onDismissIdentityChange(name))
           : null}
         onForget=${forget}
         onSync=${shareDeviceList}
@@ -840,10 +876,12 @@ export function ConnectionsPage({
   }
 
   if (route.sub === 'incoming' && route.item) {
+    const device = findIncomingDevice(incoming?.devices, route.item);
     return html`
+      ${device && listError ? listFailed : null}
       <${DevicePage}
         key=${route.item}
-        device=${findIncomingDevice(incoming?.devices, route.item)}
+        device=${device}
         missing=${incoming
           ? html`<div class="empty">This device is no longer let in.</div>`
           : listError
@@ -856,6 +894,8 @@ export function ConnectionsPage({
         allowedSet=${allowedSet}
         whoami=${nodeInfo?.whoami}
         roles=${roles}
+        rolesFailed=${rolesFailed}
+        readRoles=${readRoles}
         roleDescriptions=${roleDescriptions}
         technical=${technical}
         link=${link}
@@ -982,7 +1022,7 @@ export function ConnectionsPage({
                                     disabled=${busy}
                                     aria-label=${`Cancel the invite for ${inviteName(inv)}`}
                                     onClick=${() =>
-                                      attempt(async () => {
+                                      attempt(`The invite for ${inviteName(inv)} still works.`, async () => {
                                         await link.call(
                                           'device.remove',
                                           { id: inv.id, ...(inv.foreign ? { foreign: true } : {}) },
@@ -1016,8 +1056,9 @@ export function ConnectionsPage({
                 : incoming
                   ? html`<p class="hint">None yet.</p>`
                   : listError
-                    ? listFailed
+                    ? null
                     : html`<div class="list-wait" aria-hidden="true"></div>`}
+              ${listError ? listFailed : null}
               ${canInvite
                 ? html`
                     <div class="page-actions">

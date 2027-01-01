@@ -7,14 +7,17 @@ import { routeHref } from '../../lib/route.js';
 import { Notice } from '../common.js';
 import { sayLate } from '../kept.js';
 import { busyProject, cloneProject } from '../projects.js';
-import { FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
+import { FormSheet, Gaps, MachineSelect, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
 
 export function AddProjectScreen(props) {
   const { item = null, inMachine = false, link, capsStore, snapshot, nodeInfo, onRequestConfirm, onRegisterRefresh } = props;
   const machines = snapshot?.machines || [];
   const on = machines.filter((m) => m.reachable);
+  // Once shown, a machine stays the one this is about, also when it goes off.
   const [picked, setPicked] = useState(item);
-  const machine = on.find((m) => m.name === picked)?.name || on.find((m) => m.name === nodeInfo?.node)?.name || on[0]?.name || null;
+  const machine = picked || on.find((m) => m.name === nodeInfo?.node)?.name || on[0]?.name || null;
+  const shown = machines.find((m) => m.name === machine);
+  const isOn = Boolean(shown?.reachable);
   const [folder, setFolder] = useState('~');
   const [found, setFound] = useState(null);
   const [error, setError] = useState(null);
@@ -43,14 +46,17 @@ export function AddProjectScreen(props) {
     }
   }
   useEffect(() => {
+    setPicked(machine);
     setFound(null);
-    look();
+    setError(null);
+    if (isOn) look();
     return () => {
       turn.current += 1;
       place.current += 1;
     };
-  }, [machine]);
-  useEffect(() => onRegisterRefresh?.(() => Promise.all([look(), reload([machine])])), [onRegisterRefresh, machine, folder]);
+  }, [machine, isOn]);
+  const refresh = () => (isOn ? Promise.all([look(), reload([machine])]) : null);
+  useEffect(() => onRegisterRefresh?.(refresh), [onRegisterRefresh, machine, isOn, folder]);
 
   /** Reads again what changed on the machine that was shown when `here` was taken. */
   const again = (here) => Promise.all([here === place.current ? look() : null, reload([machine])]);
@@ -87,7 +93,9 @@ export function AddProjectScreen(props) {
   }
 
   if (!machine) return html`<div class="manage"><${Gaps} machines=${machines} reads=${new Map()} /></div>`;
-  const known = reads.get(machine)?.value?.projects || [];
+  // Adding goes by the names the machine already has, so it waits for them.
+  const { value: list, error: unread } = reads.get(machine) || {};
+  const known = list?.projects || [];
   const fresh = nameFoundProjects((found?.found || []).filter((p) => !p.already_listed && !p.error), known);
   const listed = known.filter((p) => p.path);
   const mayAdd = mayUse(props, machine, 'proj.add');
@@ -97,18 +105,15 @@ export function AddProjectScreen(props) {
         e.preventDefault();
         look();
       }}>
-        ${on.length > 1 && !inMachine
-          ? html`<select class="input plain" aria-label="Machine" value=${machine} onChange=${(e) => setPicked(e.currentTarget.value)}>
-              ${on.map((m) => html`<option key=${m.name} value=${m.name}>${m.name}</option>`)}
-            </select>`
-          : null}
+        ${inMachine ? null : html`<${MachineSelect} names=${on.map((m) => m.name)} value=${machine} onChange=${setPicked} />`}
         <input class="input" aria-label="Folder to look in" value=${folder} autocapitalize="off" autocomplete="off" spellcheck=${false}
           enterkeyhint="search" onInput=${(e) => setFolder(e.currentTarget.value)} />
-        <button type="submit" class="btn" disabled=${busy !== null} aria-busy=${busy === 'look' ? 'true' : undefined}>Look</button>
+        <button type="submit" class="btn" disabled=${busy !== null || !isOn} aria-busy=${busy === 'look' ? 'true' : undefined}>Look</button>
       </form>
-      ${error ? html`<${Notice} error=${error} />` : null}
+      ${error && error.code !== unread?.code ? html`<${Notice} error=${error} />` : null}
+      <${Gaps} machines=${shown ? [shown] : []} reads=${reads} onRetry=${refresh} />
       ${!found
-        ? html`<${Waiting}>Looking for git folders…<//>`
+        ? shown?.reachable || shown?.asking ? html`<${Waiting}>Looking for git folders…<//>` : null
         : fresh.length > 0
           ? html`
               <p class="label label-row"><span>Found</span>${found.truncated ? html`<span class="label-fact">There may be more deeper down</span>` : null}</p>
@@ -121,7 +126,7 @@ export function AddProjectScreen(props) {
                         <span class="sub"><bdi>${p.path}</bdi></span>
                       </span>
                       ${mayAdd
-                        ? html`<button type="button" class="btn small" disabled=${busy !== null} aria-busy=${busy === p.path ? 'true' : undefined} aria-label=${`Add ${p.name}`} onClick=${() => add([p])}>
+                        ? html`<button type="button" class="btn small" disabled=${busy !== null || !list} aria-busy=${busy === p.path ? 'true' : undefined} aria-label=${`Add ${p.name}`} onClick=${() => add([p])}>
                             Add
                           </button>`
                         : null}
@@ -136,7 +141,7 @@ export function AddProjectScreen(props) {
       ${mayAdd
         ? html`<div class="manage-actions">
             ${fresh.length > 1
-              ? html`<button type="button" class="btn primary" disabled=${busy !== null} aria-busy=${busy === 'all' ? 'true' : undefined} onClick=${() => add(fresh)}>Add all ${fresh.length}</button>`
+              ? html`<button type="button" class="btn primary" disabled=${busy !== null || !list} aria-busy=${busy === 'all' ? 'true' : undefined} onClick=${() => add(fresh)}>Add all ${fresh.length}</button>`
               : null}
             <button type="button" class="btn" onClick=${() => setCloning(true)}>Clone from an address</button>
           </div>`
@@ -163,7 +168,7 @@ export function AddProjectScreen(props) {
         : null}
       ${cloning
         ? html`<${CloneForm} machine=${machine} places=${on.map((m) => m.name)} link=${link} onClose=${() => setCloning(false)}
-            read=${(name) => reads.get(name)}
+            read=${(name) => reads.get(name)} reload=${reload}
             onStarted=${(name, project) => {
               setCloning(false);
               cloneProject({ link, on: name, name: project });
@@ -174,7 +179,7 @@ export function AddProjectScreen(props) {
   `;
 }
 
-function CloneForm({ machine: first, places, link, read, onClose, onStarted }) {
+function CloneForm({ machine: first, places, link, read, reload, onClose, onStarted }) {
   const [machine, setMachine] = useState(first);
   const [repo, setRepo] = useState('');
   const [name, setName] = useState('');
@@ -183,6 +188,9 @@ function CloneForm({ machine: first, places, link, read, onClose, onStarted }) {
   // Adding a name that is known would change where that project comes from, so nothing is cloned
   // before the machine has said which ones it knows.
   const { value: list, error: unread } = read(machine) || {};
+  useEffect(() => {
+    if (unread) reload([machine]);
+  }, [machine]);
   const clash = unread
     ? `${machine} did not say which names it already has`
     : (list?.projects || []).some((p) => p.name === name)

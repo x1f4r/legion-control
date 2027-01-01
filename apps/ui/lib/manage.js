@@ -148,13 +148,15 @@ export function describeUpdate(version, dryRun, error) {
 }
 
 /** One line for every machine's version together; `next` is the release some of them can get. */
-export function summarizeVersions(rows, next = null) {
+export function summarizeVersions(rows, next = null, everyone = true) {
   const some = (state) => rows.some((r) => r.state === state);
   if (next) return `Legion ${next} is ready`;
   if (some('checking')) return 'Looking for a newer Legion…';
   if (some('unknown')) return 'Could not look for a newer Legion everywhere';
   if (rows.length && rows.every((r) => r.state === 'denied')) return 'This device may not update Legion';
-  return rows.every((r) => r.state === 'current') ? 'Every machine has the newest Legion' : 'Nothing to update';
+  return rows.every((r) => r.state === 'current')
+    ? `Every machine ${everyone ? 'has' : 'that answered has'} the newest Legion`
+    : 'Nothing to update';
 }
 
 // ── Shared settings (fleet.sync) ────────────────────────────────────────────────────────────

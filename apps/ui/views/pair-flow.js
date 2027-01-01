@@ -81,7 +81,9 @@ export function PairFlow({ link, linkState, ctrl, state, screen, footer = null }
   const askedForPaste = useRef(false);
 
   const { invite, deviceName, node, notice, source } = state;
-  const wrongText = pasteOpen && isNotAnInvite(invite);
+  // What the camera read is not in the field, so the field's button must not send it.
+  const typed = source === 'scan' ? '' : invite;
+  const wrongText = pasteOpen && isNotAnInvite(typed);
 
   useEffect(() => {
     if (typeof link.deviceName !== 'function') return undefined;
@@ -150,9 +152,9 @@ export function PairFlow({ link, linkState, ctrl, state, screen, footer = null }
 
   async function onSubmit(e) {
     e.preventDefault();
-    if (!invite.trim() || wrongText) return;
+    if (!canSend) return;
     setScanError(null);
-    await pair(invite, 'paste');
+    await pair(typed, 'paste');
   }
 
   if (state.inFlight) {
@@ -166,6 +168,8 @@ export function PairFlow({ link, linkState, ctrl, state, screen, footer = null }
   }
 
   const words = describePairFailure(error, { node, scanning: !state.error && Boolean(scanError) });
+  // An invite that can never work is not offered again until the text is another one.
+  const canSend = Boolean(typed.trim()) && !wrongText && !(state.error && words && !words.retry);
   const canRestore = Boolean(notice?.restorable && invite && typeof ctrl.restorePair === 'function');
   const canRetry = Boolean(
     invite && !canRestore && (notice?.retryable || (state.error && (!words || words.retry))),
@@ -197,9 +201,9 @@ export function PairFlow({ link, linkState, ctrl, state, screen, footer = null }
         type="submit"
         form="pair-form"
         class="btn primary"
-        disabled=${!invite.trim() || wrongText}
+        disabled=${!canSend}
       >
-        ${node ? `Pair with ${node}` : 'Pair device'}
+        ${node && canSend ? `Pair with ${node}` : 'Pair device'}
       </button>
     `;
     other = scanButton(false);
@@ -227,7 +231,7 @@ export function PairFlow({ link, linkState, ctrl, state, screen, footer = null }
                     <span class="sr">Invite</span>
                     <textarea
                       ref=${inviteRef}
-                      value=${source === 'scan' ? '' : invite}
+                      value=${typed}
                       onInput=${(e) => ctrl.setInvite(e.target.value)}
                       placeholder="legion-invite-…"
                       autocomplete="off"

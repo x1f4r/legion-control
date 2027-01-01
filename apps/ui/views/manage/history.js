@@ -3,7 +3,7 @@
 import { html, useMemo, useState } from '../../vendor/preact-htm.js';
 import { describeCaller, groupByDay, mergeHistory, timeOfDay } from '../../lib/manage.js';
 import { formatDurationMs } from '../../lib/format.js';
-import { Gaps, useFleetRead, Waiting } from './parts.js';
+import { Gaps, MachineSelect, useFleetRead, Waiting } from './parts.js';
 
 const SHOWS = [
   { value: 'changes', label: 'Changes' },
@@ -51,12 +51,7 @@ export function HistoryScreen({ item = null, capsStore, snapshot, tools, technic
               }}>${o.label}</button>`,
           )}
         </div>
-        ${many || machine
-          ? html`<select class="input plain" aria-label="Machine" value=${machine} onChange=${(e) => setMachine(e.currentTarget.value)}>
-              <option value="">Every machine</option>
-              ${[...new Set([...reads.keys(), machine].filter(Boolean))].map((name) => html`<option key=${name} value=${name}>${name}</option>`)}
-            </select>`
-          : null}
+        <${MachineSelect} names=${[...reads.keys()]} value=${machine} every=${true} onChange=${setMachine} />
       </div>
       ${groupByDay(rows.slice(0, limit)).map(
         (group) => html`
@@ -71,13 +66,13 @@ export function HistoryScreen({ item = null, capsStore, snapshot, tools, technic
           </section>
         `,
       )}
-      ${rows.length === 0 && [...reads.values()].some((r) => r.value)
+      ${rows.length === 0 && [...reads].some(([name, r]) => r.value && (!machine || name === machine))
         ? html`<div class="empty">${show === 'failed' ? 'Nothing failed lately.' : 'Nothing was changed lately.'}</div>`
         : null}
       ${rows.length > limit
         ? html`<div class="manage-actions centred"><button type="button" class="btn" onClick=${() => setLimit(limit + PAGE)}>Show more</button></div>`
         : null}
-      <${Gaps} machines=${machine ? all.filter((m) => m.name === machine) : all} reads=${reads} pending=${pending} onRetry=${reload} />
+      <${Gaps} machines=${machine ? all.filter((m) => m.name === machine) : all} reads=${reads} pending=${pending.filter((name) => !machine || name === machine)} onRetry=${reload} />
     </div>
   `;
 }

@@ -1,10 +1,15 @@
 // Check-up: what needs a look on every machine, with the repair where Legion knows one.
 
-import { html, useState } from '../../vendor/preact-htm.js';
+import { html, useEffect } from '../../vendor/preact-htm.js';
 import { checkAction, checkLevel, checkTitle, joinNames, summarizeCheckups } from '../../lib/manage.js';
 import { routeHref } from '../../lib/route.js';
 import { CodeText, Notice } from '../common.js';
+import { keepState, sayLate } from '../kept.js';
 import { Gaps, Headline, mayUse, useFleetRead, Waiting } from './parts.js';
+
+/** The repair that runs and the one that failed: `{ fixing: { machine, id }, failed: { id, error } }`. */
+const repairs = keepState();
+const HERE = 'checkup';
 
 export function CheckupScreen(props) {
   const { link, capsStore, snapshot, technical, onRegisterRefresh, onRequestConfirm } = props;
@@ -16,24 +21,24 @@ export function CheckupScreen(props) {
     args: { quick: true },
     onRegisterRefresh,
   });
-  const [fixing, setFixing] = useState(null);
-  const [failed, setFailed] = useState(null);
+  const { fixing = null, failed = null } = repairs.use(HERE, (state) => Boolean(state.fixing));
+  // Once a repair is over its machine is checked again, also when the screen was left meanwhile.
+  useEffect(() => fixing && (() => reload([fixing.machine])), [fixing]);
   const sum = summarizeCheckups(reads);
   const busy = [...reads.values()].some((r) => r.busy);
 
   async function repair(machine, check, action) {
-    const id = `${machine}:${check.id}`;
+    const id = `${machine}:${check.id || check.name}`;
     async function run() {
-      setFixing(id);
-      setFailed(null);
+      repairs.patch(HERE, { fixing: { machine, id }, failed: null });
+      let failure = null;
       try {
         await link.call(action.tool, action.args, { on: machine });
-        await reload([machine]);
       } catch (error) {
-        setFailed({ id, error });
-      } finally {
-        setFixing(null);
+        failure = { id, error };
+        if (!repairs.watched(HERE)) sayLate(`${checkTitle(check)} on ${machine} was not repaired.`, error);
       }
+      repairs.patch(HERE, { fixing: null, failed: failure });
     }
     if (action.tool !== 'meta.doctor') return run();
     return onRequestConfirm({
@@ -97,8 +102,8 @@ export function CheckupScreen(props) {
                     </span>
                     ${action?.tool
                       ? html`
-                          <button type="button" class="btn small" disabled=${fixing !== null}
-                            aria-busy=${fixing === id ? 'true' : undefined}
+                          <button type="button" class="btn small" disabled=${fixing !== null || reads.get(machine).busy}
+                            aria-busy=${fixing?.id === id ? 'true' : undefined}
                             aria-label=${`${action.label}: ${checkTitle(check)} on ${machine}`}
                             onClick=${() => repair(machine, check, action)}>
                             ${action.label}

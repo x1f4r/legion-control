@@ -90,6 +90,7 @@ test('what a dry run of meta.update means', () => {
   const rows = (...states) => states.map((state) => ({ state }));
   assert.equal(summarizeVersions(rows('new', 'current'), '0.3.0'), 'Legion 0.3.0 is ready');
   assert.equal(summarizeVersions(rows('current', 'current')), 'Every machine has the newest Legion');
+  assert.equal(summarizeVersions(rows('current'), null, false), 'Every machine that answered has the newest Legion');
   assert.equal(summarizeVersions(rows('current', 'package')), 'Nothing to update');
   assert.equal(summarizeVersions(rows('denied', 'denied')), 'This device may not update Legion');
   assert.equal(summarizeVersions(rows('current', 'checking')), 'Looking for a newer Legion…');

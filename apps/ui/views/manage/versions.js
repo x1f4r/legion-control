@@ -38,10 +38,11 @@ export function VersionsScreen(props) {
 
   if (versions.waiting) return html`<div class="manage"><${Waiting}>Asking each machine…<//></div>`;
 
-  const rows = [...versions.reads].map(([machine, read]) => {
+  const answered = [...versions.reads].filter(([, read]) => read.value || !read.error);
+  const rows = answered.map(([machine, read]) => {
     const check = checks.reads.get(machine);
-    return { machine, build: read.value?.build, error: read.error, run: runs[machine], ...describeUpdate(read.value, check?.value, check?.error) };
-  }).filter((row) => !row.error);
+    return { machine, build: read.value?.build, run: runs[machine], ...describeUpdate(read.value, check?.value, check?.error) };
+  });
   const ready = rows.filter((r) => r.state === 'new' && mayUse(props, r.machine, 'meta.update') && r.run?.state !== 'done');
   const newest = rows.find((r) => r.next)?.next;
   const checking = rows.some((r) => r.state === 'checking');
@@ -58,19 +59,23 @@ export function VersionsScreen(props) {
   const updating = isUpdating(state);
   return html`
     <div class="manage">
-      <${Headline}
-        busy=${checking}
-        action=${ready.length > 1 || all
-          ? html`
-              <button type="button" class="btn primary" disabled=${updating}
-                aria-busy=${all ? 'true' : undefined} onClick=${updateAll}>
-                Update all
-              </button>
-            `
-          : null}
-      >
-        ${summarizeVersions(rows, ready.length > 0 ? newest : null)}
-      <//>
+      ${rows.length > 0
+        ? html`
+            <${Headline}
+              busy=${checking}
+              action=${ready.length > 1 || all
+                ? html`
+                    <button type="button" class="btn primary" disabled=${updating}
+                      aria-busy=${all ? 'true' : undefined} onClick=${updateAll}>
+                      Update all
+                    </button>
+                  `
+                : null}
+            >
+              ${summarizeVersions(rows, ready.length > 0 ? newest : null, rows.length === machines.length)}
+            <//>
+          `
+        : null}
       <div class="list">
         ${rows.map((row) => html`<${VersionRow} key=${row.machine} row=${row} technical=${technical}
           can=${mayUse(props, row.machine, 'meta.update')} locked=${updating} only=${ready.length === 1}

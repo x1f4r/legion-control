@@ -347,8 +347,11 @@ export function ToolDetail({
       setError(err);
       return null;
     } finally {
-      abortRef.current = null;
-      setRunning(false);
+      // One that was stopped for the next must not end that one.
+      if (abortRef.current === ctrl) {
+        abortRef.current = null;
+        setRunning(false);
+      }
     }
   }
 
@@ -456,6 +459,7 @@ export function ToolDetail({
               <select
                 id="tool-target-on"
                 value=${targetMode}
+                disabled=${running}
                 onChange=${(e) => {
                   setTargetMode(e.target.value);
                   setError(null);

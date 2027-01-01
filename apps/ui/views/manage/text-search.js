@@ -5,23 +5,26 @@ import { escapeRegExp, groupMatches, splitHits, trimLine } from '../../lib/manag
 import { parentFilePath } from '../../lib/files.js';
 import { routeHref } from '../../lib/route.js';
 import { Icon } from '../../icons.js';
-import { Gaps } from './parts.js';
+import { Gaps, MachineSelect } from './parts.js';
 
 const MATCHES = 200;
 const LINES = 3;
 
 // Kept while the app is open, so coming back from a file finds the results again.
-// `asked` is the one machine they are from, or none for all of them.
-let last = { text: '', folder: '~', machine: '', asked: '', results: null, left: [] };
+// `left` are the machines that were still to answer, and the page's history entry has the same `id`.
+let last = { id: 0, text: '', folder: '~', machine: '', results: null, left: [] };
 
 export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterRefresh }) {
-  // Opened for one machine, it must not show what others answered.
-  if (item && last.asked !== item) last = { ...last, asked: item, results: null, left: [] };
+  // Opened for one machine, it must not show what others answered. Coming back to a search is not
+  // opening it: the person may have chosen another machine there.
+  useState(() => {
+    if (item && window.history.state?.textSearch !== last.id) last = { ...last, machine: item, results: null, left: [] };
+  });
   const machines = snapshot?.machines || [];
   const on = machines.filter((m) => m.reachable);
   const [text, setText] = useState(last.text);
   const [folder, setFolder] = useState(last.folder);
-  const [machine, setMachine] = useState(item || last.machine);
+  const [machine, setMachine] = useState(last.machine);
   const [results, setResults] = useState(last.results);
   const [busy, setBusy] = useState(false);
   const stop = useRef(null);
@@ -37,8 +40,11 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
   function search() {
     const needle = text.trim();
     if (!needle) return undefined;
-    last.asked = machine;
-    return ask({ needle, where: folder.trim() || '~', reads: new Map() }, machine ? [machine] : on.map((m) => m.name));
+    last.id = Date.now();
+    window.history.replaceState({ ...window.history.state, textSearch: last.id }, '');
+    // One that has not said yet whether it is on is asked too, or it would be left out without a word.
+    const names = machine ? [machine] : machines.filter((m) => m.reachable || m.asking).map((m) => m.name);
+    return ask({ needle, where: folder.trim() || '~', machine, reads: new Map() }, names);
   }
 
   async function ask(from, names) {
@@ -88,12 +94,7 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
           <button type="submit" class="btn primary" disabled=${!text.trim()}>Search</button>
         </div>
         <div class="manage-filter">
-          ${on.length > 1
-            ? html`<select class="input plain" aria-label="Machine" value=${machine} onChange=${(e) => setMachine(e.currentTarget.value)}>
-                <option value="">Every machine</option>
-                ${on.map((m) => html`<option key=${m.name} value=${m.name}>${m.name}</option>`)}
-              </select>`
-            : null}
+          <${MachineSelect} names=${on.map((m) => m.name)} value=${machine} every=${true} onChange=${setMachine} />
           <input class="input" aria-label="Folder" value=${folder} autocapitalize="off" autocomplete="off" spellcheck=${false}
             onInput=${(e) => setFolder(e.currentTarget.value)} />
         </div>
@@ -135,7 +136,8 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
         ? html`<div class="empty">No file there says “${results.needle}”.</div>`
         : null}
       ${!results ? html`<div class="empty manage-empty"><${Icon} name="search" />Looks inside text files, not at their names.</div>` : null}
-      ${results ? html`<${Gaps} machines=${machine ? machines.filter((m) => m.name === machine) : machines} reads=${reads} onRetry=${search} />` : null}
+      ${results ? html`<${Gaps} machines=${results.machine ? machines.filter((m) => m.name === results.machine) : machines} reads=${reads}
+            onRetry=${(names) => ask(results, names)} />` : null}
     </div>
   `;
 }

@@ -46,11 +46,11 @@ function ChoiceRow({ name, options, value, onChange }) {
   `;
 }
 
-function SwitchRow({ name, checked, onChange }) {
+function SwitchRow({ name, checked, disabled = false, onChange }) {
   return html`
     <label class="row switch row-switch">
       <span class="title">${name}</span>
-      <input type="checkbox" checked=${Boolean(checked)} onChange=${(e) => onChange(e.target.checked)} />
+      <input type="checkbox" checked=${Boolean(checked)} disabled=${disabled} onChange=${(e) => onChange(e.target.checked)} />
     </label>
   `;
 }
@@ -262,6 +262,7 @@ function UpdateSettings({
             <${SwitchRow}
               name="Update automatically"
               checked=${updateState?.auto_update}
+              disabled=${Boolean(busy)}
               onChange=${(on) => run('auto', onSetAutoUpdate && (() => onSetAutoUpdate(on)))}
             />
           `
