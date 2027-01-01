@@ -32,7 +32,7 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use legion_os::file_id::PathIdentity;
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
@@ -1253,7 +1253,8 @@ impl Grant {
                     entries.push(ProtectedEntry {
                         place: dir.place,
                         reason,
-                        raw_path: dir.dir.clone(),
+                        raw_names: Names::split(&dir.dir, Platform::HOST).into_owned(),
+                        resolved_names: Names::resolved(&dir.resolved, Platform::HOST),
                         resolved: dir.resolved.clone(),
                         identity: dir.identity.clone(),
                         #[cfg(unix)]
@@ -1269,11 +1270,13 @@ impl Grant {
                         Unresolved::Invalid(err) => err.message.as_str(),
                         Unresolved::Unclear(_, msg) => msg.as_str(),
                     };
+                    let resolved = raw_fallback_resolved(dir);
                     entries.push(ProtectedEntry {
                         place: *place,
                         reason,
-                        raw_path: dir.clone(),
-                        resolved: raw_fallback_resolved(dir),
+                        raw_names: Names::split(dir, Platform::HOST).into_owned(),
+                        resolved_names: Names::resolved(&resolved, Platform::HOST),
+                        resolved,
                         identity: None,
                         #[cfg(unix)]
                         dev_ino: None,
@@ -1305,7 +1308,8 @@ impl Grant {
             entries.push(ProtectedEntry {
                 place: Place::Secret,
                 reason,
-                raw_path: secret.raw_path.clone(),
+                raw_names: Names::split(&secret.raw_path, Platform::HOST).into_owned(),
+                resolved_names: Names::resolved(&secret.resolved, Platform::HOST),
                 resolved: secret.resolved.clone(),
                 identity: secret.identity.clone(),
                 #[cfg(unix)]
@@ -1344,6 +1348,7 @@ impl Grant {
             explicit_roots,
             has_identities,
             fail_closed_reason,
+            last_dir: Mutex::new(None),
         }
     }
 
@@ -2037,6 +2042,18 @@ pub struct ProtectedFilter {
     explicit_roots: Vec<ExplicitRoot>,
     has_identities: bool,
     fail_closed_reason: Option<(Place, String)>,
+    /// Of the directory the last entry was in: a walk asks about one entry after another.
+    last_dir: Mutex<Option<Arc<NearDir>>>,
+}
+
+/// Which protected places can have an entry of one directory in them, going by its name. In nearly
+/// every directory that is none.
+#[derive(Debug)]
+struct NearDir {
+    dir: PathBuf,
+    /// One for each of [`ProtectedFilter::entries`].
+    near: Vec<bool>,
+    any: bool,
 }
 
 #[derive(Debug)]
@@ -2051,11 +2068,51 @@ struct ExplicitRoot {
 struct ProtectedEntry {
     place: Place,
     reason: String,
-    raw_path: PathBuf,
+    /// The names of the path as it was written, and as it was resolved. Split once, because every
+    /// entry of a walk is compared with every protected place.
+    raw_names: Names<'static>,
+    resolved_names: Names<'static>,
     resolved: Resolved,
     identity: Option<Arc<PathIdentity>>,
     #[cfg(unix)]
     dev_ino: Option<(u64, u64)>,
+}
+
+impl ProtectedEntry {
+    /// Whether `path` is this place or under it, going by its names alone.
+    fn holds(&self, path: &Names<'_>) -> bool {
+        path.within(&self.resolved_names, Platform::HOST)
+            || path.within(&self.raw_names, Platform::HOST)
+    }
+
+    /// Whether [`ProtectedEntry::holds`] can be true of any entry directly in `dir`.
+    fn may_hold_entry_of(&self, dir: &Names<'_>) -> bool {
+        [&self.resolved_names, &self.raw_names].iter().any(|place| {
+            place.names.len() <= dir.names.len() + 1
+                && place.volume == dir.volume
+                && same_names(&place.names, &dir.names, Platform::HOST)
+        })
+    }
+}
+
+/// What a walk has already read about an entry itself, without following a link.
+#[derive(Clone, Copy, Debug)]
+pub struct Seen {
+    /// Whether the entry is a symbolic link.
+    pub is_symlink: bool,
+    /// Its device and inode.
+    #[cfg(unix)]
+    pub dev_ino: (u64, u64),
+}
+
+impl From<&std::fs::Metadata> for Seen {
+    fn from(meta: &std::fs::Metadata) -> Seen {
+        Seen {
+            is_symlink: meta.file_type().is_symlink(),
+            #[cfg(unix)]
+            dev_ino: (meta.dev(), meta.ino()),
+        }
+    }
 }
 
 impl ProtectedFilter {
@@ -2067,6 +2124,7 @@ impl ProtectedFilter {
             explicit_roots: Vec::new(),
             has_identities: false,
             fail_closed_reason: None,
+            last_dir: Mutex::new(None),
         }
     }
 
@@ -2086,30 +2144,72 @@ impl ProtectedFilter {
     /// link target cannot be inspected or resolved, this fails closed after checking raw paths.
     pub fn blocked(&self, path: &Path) -> Option<(Place, &str)> {
         let mut ignored = 0usize;
-        self.blocked_counting(path, &mut ignored)
+        self.blocked_counting(path, None, &mut ignored)
+    }
+
+    /// Like [`ProtectedFilter::blocked`] for an entry the caller has just read, which saves reading
+    /// it again.
+    pub fn blocked_seen(&self, path: &Path, seen: Seen) -> Option<(Place, &str)> {
+        let mut ignored = 0usize;
+        self.blocked_counting(path, Some(seen), &mut ignored)
+    }
+
+    /// Whether a protected place is directly in `dir`, or around it, so that a search which passes
+    /// an entry over for its name should still say that it kept out of that place.
+    pub fn guards_names_in(&self, dir: &Path) -> bool {
+        self.fail_closed_reason.is_some() || self.near(dir).any
+    }
+
+    fn near(&self, dir: &Path) -> Arc<NearDir> {
+        let mut last = self.last_dir.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(near) = last.as_ref()
+            && near.dir.as_os_str() == dir.as_os_str()
+        {
+            return Arc::clone(near);
+        }
+        let names = Names::split(dir, Platform::HOST);
+        let near: Vec<bool> = self
+            .entries
+            .iter()
+            .map(|entry| entry.may_hold_entry_of(&names))
+            .collect();
+        let near = Arc::new(NearDir {
+            dir: dir.to_path_buf(),
+            any: near.contains(&true),
+            near,
+        });
+        *last = Some(Arc::clone(&near));
+        near
     }
 
     /// Like [`ProtectedFilter::blocked`], counting every filesystem call performed so tests can
     /// verify the per-entry I/O bound deterministically.
-    fn blocked_counting(&self, path: &Path, fs_calls: &mut usize) -> Option<(Place, &str)> {
+    fn blocked_counting(
+        &self,
+        path: &Path,
+        seen: Option<Seen>,
+        fs_calls: &mut usize,
+    ) -> Option<(Place, &str)> {
         if self.is_empty() {
             return None;
         }
-        *fs_calls += 1;
-        let meta = match std::fs::symlink_metadata(path) {
-            Ok(meta) => meta,
-            Err(_) => {
-                if let Some(hit) = self.match_path_only(path) {
-                    return Some(hit);
-                }
-                if let Some((place, ref reason)) = self.fail_closed_reason {
-                    return Some((place, reason.as_str()));
-                }
-                return Some((Place::Secret, UNINSPECTABLE_PATH_REASON));
+        let seen = seen.or_else(|| {
+            *fs_calls += 1;
+            std::fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| Seen::from(&meta))
+        });
+        let Some(seen) = seen else {
+            if let Some(hit) = self.match_path_only(path) {
+                return Some(hit);
             }
+            if let Some((place, ref reason)) = self.fail_closed_reason {
+                return Some((place, reason.as_str()));
+            }
+            return Some((Place::Secret, UNINSPECTABLE_PATH_REASON));
         };
 
-        if meta.file_type().is_symlink() {
+        if seen.is_symlink {
             // Check the symlink path itself first (0 extra FS calls), then follow where it leads.
             if let Some(hit) = self.match_path_only(path) {
                 return Some(hit);
@@ -2184,7 +2284,7 @@ impl ProtectedFilter {
 
         // Normal file or directory: compare ONLY this entry's own identity and path.
         #[cfg(unix)]
-        let dev_ino = Some((meta.dev(), meta.ino()));
+        let dev_ino = Some(seen.dev_ino);
         #[cfg(not(unix))]
         let entry_handle = if self.has_identities {
             *fs_calls += 1;
@@ -2193,17 +2293,23 @@ impl ProtectedFilter {
             None
         };
 
-        for entry in &self.entries {
+        let near = plain_parent(path).map(|dir| self.near(dir));
+        let names = near
+            .as_ref()
+            .is_none_or(|near| near.any)
+            .then(|| Names::split(path, Platform::HOST));
+        for (index, entry) in self.entries.iter().enumerate() {
             #[cfg(unix)]
             let id_match = entry.dev_ino.is_some() && entry.dev_ino == dev_ino;
             #[cfg(not(unix))]
             let id_match =
                 entry.identity.is_some() && entry.identity.as_deref() == entry_handle.as_ref();
 
-            let matches_entry = id_match
-                || raw_path_within_resolved(path, &entry.resolved, Platform::HOST)
-                || raw_path_within_raw(path, &entry.raw_path, Platform::HOST);
-            if !matches_entry {
+            let held = || {
+                near.as_ref().is_none_or(|near| near.near[index])
+                    && names.as_ref().is_some_and(|names| entry.holds(names))
+            };
+            if !id_match && !held() {
                 continue;
             }
             if entry.place == Place::Secret {
@@ -2240,10 +2346,9 @@ impl ProtectedFilter {
     }
 
     fn match_path_only(&self, path: &Path) -> Option<(Place, &str)> {
+        let names = Names::split(path, Platform::HOST);
         for entry in &self.entries {
-            let matches_entry = raw_path_within_resolved(path, &entry.resolved, Platform::HOST)
-                || raw_path_within_raw(path, &entry.raw_path, Platform::HOST);
-            if !matches_entry {
+            if !entry.holds(&names) {
                 continue;
             }
             if entry.place == Place::Secret
@@ -2927,44 +3032,81 @@ fn within_protected(path: &Resolved, root: &Resolved, platform: Platform) -> boo
             .all(|(root, name)| same_name_ignoring_existence(root.bytes, name.bytes, platform))
 }
 
+/// The volume and the names of a path, for comparing it with many others.
+#[derive(Debug)]
+struct Names<'a> {
+    volume: Vec<u8>,
+    names: Vec<Cow<'a, [u8]>>,
+}
+
+impl<'a> Names<'a> {
+    fn split(path: &'a Path, platform: Platform) -> Names<'a> {
+        let (volume, rest) = volume(path.as_os_str().as_encoded_bytes(), platform);
+        let names = rest
+            .split(|byte| platform.separates(*byte))
+            .filter(|name| !name.is_empty())
+            .map(Cow::Borrowed)
+            .collect();
+        Names { volume, names }
+    }
+
+    fn resolved(path: &Resolved, platform: Platform) -> Names<'static> {
+        let (volume, names) = names_of(path, platform);
+        Names {
+            volume,
+            names: names
+                .iter()
+                .map(|name| Cow::Owned(name.bytes.to_vec()))
+                .collect(),
+        }
+    }
+
+    fn into_owned(self) -> Names<'static> {
+        Names {
+            volume: self.volume,
+            names: self
+                .names
+                .into_iter()
+                .map(|name| Cow::Owned(name.into_owned()))
+                .collect(),
+        }
+    }
+
+    /// Whether this is `root` or lies under it, whether or not either exists.
+    fn within(&self, root: &Names<'_>, platform: Platform) -> bool {
+        self.names.len() >= root.names.len()
+            && self.volume == root.volume
+            && same_names(&root.names, &self.names, platform)
+    }
+}
+
+/// The directory of a path that is written as the directory, one separator and a name.
+fn plain_parent(path: &Path) -> Option<&Path> {
+    let (dir, name) = (path.parent()?, path.file_name()?);
+    let whole = path.as_os_str().as_encoded_bytes();
+    let rest = whole.get(dir.as_os_str().len()..)?;
+    let rest = match rest.split_first() {
+        Some((first, rest)) if Platform::HOST.separates(*first) => rest,
+        _ => rest,
+    };
+    (rest == name.as_encoded_bytes()).then_some(dir)
+}
+
+/// Whether two paths have the same names as far as both go.
+fn same_names(a: &[Cow<'_, [u8]>], b: &[Cow<'_, [u8]>], platform: Platform) -> bool {
+    a.iter()
+        .zip(b)
+        .all(|(a, b)| same_name_ignoring_existence(a, b, platform))
+}
+
 /// Pure in-memory prefix check comparing a raw `path` against a resolved protected `root`.
 fn raw_path_within_resolved(path: &Path, root: &Resolved, platform: Platform) -> bool {
-    let (path_volume, path_rest) = volume(path.as_os_str().as_encoded_bytes(), platform);
-    let (root_volume, root_names) = names_of(root, platform);
-    if path_volume != root_volume {
-        return false;
-    }
-    let path_parts: Vec<&[u8]> = path_rest
-        .split(|byte| platform.separates(*byte))
-        .filter(|part| !part.is_empty())
-        .collect();
-    path_parts.len() >= root_names.len()
-        && root_names
-            .iter()
-            .zip(&path_parts)
-            .all(|(root_name, part)| same_name_ignoring_existence(root_name.bytes, part, platform))
+    Names::split(path, platform).within(&Names::resolved(root, platform), platform)
 }
 
 /// Pure in-memory prefix check comparing two raw paths.
 fn raw_path_within_raw(path: &Path, root: &Path, platform: Platform) -> bool {
-    let (path_volume, path_rest) = volume(path.as_os_str().as_encoded_bytes(), platform);
-    let (root_volume, root_rest) = volume(root.as_os_str().as_encoded_bytes(), platform);
-    if path_volume != root_volume {
-        return false;
-    }
-    let path_parts: Vec<&[u8]> = path_rest
-        .split(|byte| platform.separates(*byte))
-        .filter(|part| !part.is_empty())
-        .collect();
-    let root_parts: Vec<&[u8]> = root_rest
-        .split(|byte| platform.separates(*byte))
-        .filter(|part| !part.is_empty())
-        .collect();
-    path_parts.len() >= root_parts.len()
-        && root_parts
-            .iter()
-            .zip(&path_parts)
-            .all(|(r, p)| same_name_ignoring_existence(r, p, platform))
+    Names::split(path, platform).within(&Names::split(root, platform), platform)
 }
 
 fn same_folded_utf8(a: &[u8], b: &[u8], platform: Platform) -> bool {
@@ -5061,7 +5203,7 @@ role = "wide"
         for entry in &normal_entries {
             let mut calls = 0usize;
             assert!(
-                filter.blocked_counting(entry, &mut calls).is_none(),
+                filter.blocked_counting(entry, None, &mut calls).is_none(),
                 "{}",
                 entry.display()
             );
@@ -5086,7 +5228,7 @@ role = "wide"
             home.join(".config/gcloud"),
         ] {
             let mut calls = 0usize;
-            let hit = filter.blocked_counting(&secret, &mut calls);
+            let hit = filter.blocked_counting(&secret, None, &mut calls);
             assert_eq!(
                 hit.map(|(p, _)| p),
                 Some(Place::Secret),
@@ -5097,7 +5239,7 @@ role = "wide"
         }
         for own in [paths.config_dir(), paths.state_dir()] {
             let mut calls = 0usize;
-            assert!(filter.blocked_counting(own, &mut calls).is_some());
+            assert!(filter.blocked_counting(own, None, &mut calls).is_some());
             assert!(calls <= max_per_entry, "{}: {calls}", own.display());
         }
 
@@ -5106,6 +5248,83 @@ role = "wide"
         assert_eq!(
             wide.check_path("~/.netrc", Access::Read).unwrap_err().code,
             ErrorCode::Denied
+        );
+    }
+
+    #[test]
+    fn an_entry_already_read_is_judged_like_one_the_filter_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = under(dir.path());
+        let home = paths.home().unwrap();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join("projects/.ssh")).unwrap();
+        std::fs::write(home.join(".netrc"), "machine example").unwrap();
+        std::fs::write(home.join("projects/.netrc"), "machine example").unwrap();
+        std::fs::write(home.join(".sshd"), "").unwrap();
+        // Another name of a secret, and links to one, to nothing, and to an ordinary file.
+        std::fs::hard_link(home.join(".netrc"), home.join("projects/copy")).unwrap();
+        #[cfg(unix)]
+        for (target, link) in [
+            (home.join(".ssh"), "keys"),
+            (home.join("gone/../.ssh/id"), "lost"),
+            (home.join(".sshd"), "plain"),
+        ] {
+            std::os::unix::fs::symlink(target, home.join("projects").join(link)).unwrap();
+        }
+
+        let policy = policy(
+            r#"
+default = "owner"
+[roles.wide]
+allow = ["effect:read", "effect:write"]
+[principals.wide]
+role = "wide"
+"#,
+        );
+        let filter = policy.grant("wide", &paths).protected_filter();
+        let mut blocked = Vec::new();
+        for folder in [home.to_path_buf(), home.join("projects")] {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let hit = filter.blocked_seen(&path, Seen::from(&meta));
+                assert_eq!(hit, filter.blocked(&path), "{}", path.display());
+                if hit.is_some() {
+                    let name = path.strip_prefix(home).unwrap().to_str().unwrap();
+                    blocked.push(name.replace('\\', "/"));
+                }
+            }
+        }
+        assert!(filter.guards_names_in(home));
+        assert!(filter.guards_names_in(&home.join(".ssh/deep")));
+        assert!(!filter.guards_names_in(&home.join("projects")));
+        // However a path is written, and whichever directory was asked about before.
+        for written in [".ssh/.", ".ssh//id", "./.ssh/id", ".ssh/a/../b", ".ssh/"] {
+            for before in ["projects/x", ".ssh/x", "x"] {
+                filter.blocked(&home.join(before));
+                let path = PathBuf::from(format!("{}/{written}", home.display()));
+                assert!(filter.blocked(&path).is_some(), "{written} after {before}");
+            }
+        }
+        for name in [".ssh", ".netrc", "projects/copy"] {
+            assert!(blocked.iter().any(|hit| hit == name), "{name}: {blocked:?}");
+        }
+        for name in [
+            ".sshd",
+            "projects/.ssh",
+            "projects/.netrc",
+            "projects/plain",
+        ] {
+            assert!(
+                !blocked.iter().any(|hit| hit == name),
+                "{name}: {blocked:?}"
+            );
+        }
+        #[cfg(unix)]
+        assert!(
+            blocked.iter().any(|hit| hit == "projects/keys"),
+            "{blocked:?}"
         );
     }
 

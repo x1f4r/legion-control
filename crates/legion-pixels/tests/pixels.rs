@@ -3,8 +3,11 @@
 
 #![allow(clippy::unwrap_used)]
 
-use image::DynamicImage;
-use legion_pixels::{Fit, encode, resize};
+use std::borrow::Cow;
+
+use image::codecs::jpeg::JpegEncoder;
+use image::{DynamicImage, ImageDecoder, ImageFormat, Limits};
+use legion_pixels::{Fit, decode, encode, open, open_for_thumbnail, resize};
 
 #[test]
 fn fast_box_downscale_matches_contain_and_cover_dimensions_and_colors() {
@@ -65,4 +68,69 @@ fn transparency_decides_the_format() {
     assert_eq!(clear.mime, "image/png");
     let back = image::load_from_memory(&clear.bytes).unwrap().to_rgba8();
     assert_eq!(back.get_pixel(50, 30).0, [9, 99, 200, 254]);
+}
+
+#[test]
+fn a_photo_opened_for_a_thumbnail_looks_like_the_whole_one() {
+    let (w, h) = (2051, 1543);
+    let rgb = image::RgbImage::from_fn(w, h, |x, y| {
+        let wave = |v: u32, by: f64| (127.5 + 127.5 * (f64::from(v) / by).sin()) as u8;
+        image::Rgb([wave(x, 90.0), wave(y, 70.0), wave(x + y, 110.0)])
+    });
+    let gray = DynamicImage::ImageRgb8(rgb.clone()).to_luma8();
+    for picture in [DynamicImage::ImageRgb8(rgb), DynamicImage::ImageLuma8(gray)] {
+        let mut bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut bytes, 92)
+            .encode(picture.as_bytes(), w, h, picture.color().into())
+            .unwrap();
+        for (target, part) in [(400, 1), (300, 2), (190, 4), (96, 8)] {
+            let (reduced, whole) = open_for_thumbnail(
+                Cow::Borrowed(&bytes),
+                ImageFormat::Jpeg,
+                Limits::no_limits(),
+                target,
+            )
+            .unwrap();
+            assert_eq!(whole, (w, h));
+            assert_eq!(
+                reduced.dimensions(),
+                (w.div_ceil(part), h.div_ceil(part)),
+                "{target}"
+            );
+            let reduced = decode(reduced).unwrap();
+            assert_eq!(reduced.color(), picture.color());
+            let all = open(
+                Cow::Borrowed(&bytes),
+                ImageFormat::Jpeg,
+                Limits::no_limits(),
+            )
+            .unwrap();
+            let all = decode(all).unwrap();
+            for fit in [Fit::Contain, Fit::Cover] {
+                let (got, want) = (resize(&reduced, target, fit), resize(&all, target, fit));
+                assert_eq!(
+                    (got.width(), got.height()),
+                    (want.width(), want.height()),
+                    "{target} {fit:?}"
+                );
+                let far = got
+                    .as_bytes()
+                    .iter()
+                    .zip(want.as_bytes())
+                    .map(|(got, want)| got.abs_diff(*want))
+                    .max();
+                assert!(far <= Some(16), "{target} {fit:?}: {far:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_limit_on_the_size_holds_for_a_thumbnail_too() {
+    let picture = image::GrayImage::from_pixel(1600, 1600, image::Luma([90]));
+    let mut bytes = Vec::new();
+    JpegEncoder::new(&mut bytes).encode_image(&picture).unwrap();
+    let mut limits = Limits::no_limits();
+    limits.max_image_width = Some(1599);
+    assert!(open_for_thumbnail(Cow::Borrowed(&bytes), ImageFormat::Jpeg, limits, 96).is_err());
 }

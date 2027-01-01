@@ -11,10 +11,16 @@ use std::io::Cursor;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
+use image::error::DecodingError;
+use image::metadata::Orientation;
 use image::{
-    DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, ImageResult, Limits,
-    imageops,
+    ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageError, ImageFormat, ImageReader,
+    ImageResult, Limits, imageops,
 };
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
+use zune_jpeg::{JpegDecoder, JpegScale};
 
 const JPEG_QUALITY: u8 = 82;
 
@@ -68,6 +74,108 @@ pub fn open(
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
     Ok(Box::new(reader.into_decoder()?))
+}
+
+/// Like [`open`] for a thumbnail of `target_size`: a JPEG photo much larger than that is opened at a
+/// half, a quarter or an eighth of its size, which decodes faster and in less memory.
+///
+/// Also returns the size of the whole picture, which the decoder's own may be a fraction of.
+pub fn open_for_thumbnail(
+    bytes: Cow<'_, [u8]>,
+    format: ImageFormat,
+    limits: Limits,
+    target_size: u32,
+) -> ImageResult<(Box<dyn ImageDecoder + '_>, (u32, u32))> {
+    if format == ImageFormat::Jpeg
+        && let Some(shape) = ReducedShape::of(&bytes, &limits, target_size)
+    {
+        let whole = shape.whole;
+        return Ok((Box::new(ReducedJpeg { bytes, shape }), whole));
+    }
+    let decoder = open(bytes, format, limits)?;
+    let whole = decoder.dimensions();
+    Ok((decoder, whole))
+}
+
+/// A JPEG picture that is decoded at a fraction of its size.
+struct ReducedJpeg<'a> {
+    bytes: Cow<'a, [u8]>,
+    shape: ReducedShape,
+}
+
+struct ReducedShape {
+    options: DecoderOptions,
+    scale: JpegScale,
+    whole: (u32, u32),
+    reduced: (u32, u32),
+    color: ColorType,
+    orientation: Orientation,
+}
+
+impl ReducedShape {
+    /// `None` when the picture is best decoded whole, or when its header cannot be read: [`open`]
+    /// then says what is wrong with it.
+    fn of(bytes: &[u8], limits: &Limits, target_size: u32) -> Option<ReducedShape> {
+        let most = |limit: Option<u32>| limit.map_or(usize::MAX, |limit| limit as usize);
+        let options = DecoderOptions::default()
+            .set_strict_mode(false)
+            .set_max_width(most(limits.max_image_width))
+            .set_max_height(most(limits.max_image_height));
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+        decoder.decode_headers().ok()?;
+        let (color, out) = match decoder.input_colorspace()? {
+            ColorSpace::YCbCr => (ColorType::Rgb8, ColorSpace::RGB),
+            ColorSpace::Luma => (ColorType::L8, ColorSpace::Luma),
+            _ => return None,
+        };
+        let size = |(w, h): (usize, usize)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?));
+        let whole = size(decoder.dimensions()?)?;
+        // What is left is at least twice the thumbnail, so that `resize` still averages.
+        let times = whole.0.min(whole.1) / target_size.max(1);
+        let scale = match times {
+            16.. => JpegScale::Eighth,
+            8.. => JpegScale::Quarter,
+            4.. => JpegScale::Half,
+            _ => return None,
+        };
+        Some(ReducedShape {
+            options: options.jpeg_set_out_colorspace(out),
+            scale,
+            whole,
+            reduced: size(decoder.scaled_dimensions(scale)?)?,
+            color,
+            orientation: decoder
+                .exif()
+                .and_then(|exif| Orientation::from_exif_chunk(exif))
+                .unwrap_or(Orientation::NoTransforms),
+        })
+    }
+}
+
+impl ImageDecoder for ReducedJpeg<'_> {
+    fn dimensions(&self) -> (u32, u32) {
+        self.shape.reduced
+    }
+
+    fn color_type(&self) -> ColorType {
+        self.shape.color
+    }
+
+    fn orientation(&mut self) -> ImageResult<Orientation> {
+        Ok(self.shape.orientation)
+    }
+
+    fn read_image(self, buf: &mut [u8]) -> ImageResult<()> {
+        JpegDecoder::new_with_options(ZCursor::new(&self.bytes[..]), self.shape.options)
+            .decode_scaled_into(self.shape.scale, buf)
+            .map_err(|error| {
+                ImageError::Decoding(DecodingError::new(ImageFormat::Jpeg.into(), error))
+            })
+    }
+
+    fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> ImageResult<()> {
+        (*self).read_image(buf)
+    }
 }
 
 /// Decodes the pixels of the picture `decoder` was opened on.

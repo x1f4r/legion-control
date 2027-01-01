@@ -73,6 +73,8 @@ globset = "0.4.22"
 ignore = "0.4.35"
 # Pure-Rust image decoders/encoders for fs.thumb: the five web raster formats plus TIFF, no rayon.
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
+# The JPEG decoder under `image`, used directly to decode large photos at a fraction of their size.
+zune-jpeg = { version = "0.5.19", default-features = false, features = ["neon", "scaled", "std", "x86"] }
 # Pure-Rust HEIC/HEIF decoder for fs.thumb (no unsafe, no C, no dependencies). Its rayon feature
 # stays off: the decode worker's seccomp filter forbids creating threads.
 heic-rs = { version = "0.1.5", default-features = false, features = ["std"] }

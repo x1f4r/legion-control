@@ -332,6 +332,9 @@ struct ProbeSlots {
     cpu_temp: ProbeSlot,
     #[cfg(target_os = "linux")]
     drm_gpus: ProbeSlot,
+    /// `sys.procs` looks for a card that is awake while `sys.info` reads all of them.
+    #[cfg(target_os = "linux")]
+    drm_awake: ProbeSlot,
     #[cfg(target_os = "linux")]
     sensors: ProbeSlot,
     #[cfg(any(target_os = "linux", windows))]
@@ -352,6 +355,8 @@ impl ProbeSlots {
             #[cfg(target_os = "linux")]
             drm_gpus: DRM_GPUS_SLOT.clone(),
             #[cfg(target_os = "linux")]
+            drm_awake: DRM_AWAKE_SLOT.clone(),
+            #[cfg(target_os = "linux")]
             sensors: SENSORS_SLOT.clone(),
             #[cfg(any(target_os = "linux", windows))]
             nvidia_gpu: NVIDIA_GPU_SLOT.clone(),
@@ -371,6 +376,8 @@ impl ProbeSlots {
             cpu_temp: ProbeSlot::new(),
             #[cfg(target_os = "linux")]
             drm_gpus: ProbeSlot::new(),
+            #[cfg(target_os = "linux")]
+            drm_awake: ProbeSlot::new(),
             #[cfg(target_os = "linux")]
             sensors: ProbeSlot::new(),
             #[cfg(any(target_os = "linux", windows))]
@@ -885,6 +892,8 @@ static CPU_TEMP_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(target_os = "linux")]
 static DRM_GPUS_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(target_os = "linux")]
+static DRM_AWAKE_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
+#[cfg(target_os = "linux")]
 static SENSORS_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(any(target_os = "linux", windows))]
 static NVIDIA_GPU_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
@@ -927,7 +936,7 @@ async fn probe_gpu_process_memory_with_slots(
     #[cfg(target_os = "linux")]
     {
         let drm_outcome =
-            run_guarded_probe_outcome(&slots.drm_gpus, "drm-gpus", timeout, move || {
+            run_guarded_probe_outcome(&slots.drm_awake, "drm-awake", timeout, move || {
                 Some(read_linux_drm_report(&sys_root))
             })
             .await;
@@ -1664,13 +1673,13 @@ mod tests {
         assert!(asleep.is_empty());
         assert!(!counter.exists(), "pmon must not wake a suspended dGPU");
 
-        // 3. Active NVIDIA card, but DRM slot held (busy) -> skip pmon.
+        // 3. Active NVIDIA card, but another read of it in flight (busy) -> skip pmon.
         write(
             dir.path(),
             "class/drm/card1/device/power/runtime_status",
             "active\n",
         );
-        let held = slots.drm_gpus.try_acquire().unwrap();
+        let held = slots.drm_awake.try_acquire().unwrap();
         let busy = probe_gpu_process_memory_with_slots(
             dir.path().to_path_buf(),
             pmon_cmd.clone(),
@@ -1682,7 +1691,8 @@ mod tests {
         assert!(busy.is_empty());
         assert!(!counter.exists(), "pmon must not run when DRM slot is busy");
 
-        // 4. Active NVIDIA card and DRM slot free -> runs pmon once.
+        // 4. Active NVIDIA card, also while sys.info reads the cards -> runs pmon once.
+        let held = slots.drm_gpus.try_acquire().unwrap();
         let active = probe_gpu_process_memory_with_slots(
             dir.path().to_path_buf(),
             pmon_cmd,
@@ -1690,6 +1700,7 @@ mod tests {
             &slots,
         )
         .await;
+        drop(held);
         assert_eq!(active.get(&4242), Some(&(512 * MIB)));
         assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
     }

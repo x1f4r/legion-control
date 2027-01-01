@@ -2816,18 +2816,16 @@ async fn failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_unc
     let node = Node::new(paths, legion_tools::registry());
 
     // Build a FLAC whose embedded baseline JPEG header claims 7000x7000 (~156 MiB estimate:
-    // admitted past 112 MiB initial cap -> triggers NeedsCap retry -> truncated scan data fails
-    // decode as Rejected). Previously every listing repeated the ~140 MiB + retry worker pair.
+    // admitted past 112 MiB initial cap -> triggers NeedsCap retry -> the missing quantization table
+    // fails decode as Rejected). Previously every listing repeated the ~140 MiB + retry worker pair.
     let mut lying_jpg = Vec::new();
     lying_jpg.extend_from_slice(&[0xFF, 0xD8]);
-    lying_jpg.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, 0x00]);
-    lying_jpg.extend_from_slice(&[16u8; 64]);
     // SOF0 7000x7000 3-component 4:2:0
     lying_jpg.extend_from_slice(&[0xFF, 0xC0, 0x00, 17, 8]);
     lying_jpg.extend_from_slice(&7000u16.to_be_bytes());
     lying_jpg.extend_from_slice(&7000u16.to_be_bytes());
     lying_jpg.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0]);
-    // Minimal truncated scan causing decode failure
+    // Minimal truncated scan
     lying_jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 12, 3, 1, 0, 2, 0, 3, 0, 0, 0x3F, 0]);
     lying_jpg.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
 
