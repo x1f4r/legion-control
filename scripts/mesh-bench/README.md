@@ -25,7 +25,7 @@ between all of them. All but `lan` put each machine behind a router of its own.
 
 | Profile | Mbit/s | Round trip | The way between the machines |
 |---|---|---|---|
-| `lan` | 100 | 1 ms | one switch |
+| `lan` | 100 | 2 ms | one switch, without routers |
 | `wan` | 50 | 21 ms | public addresses. The line the first figures for ssh were measured on |
 | `dsl` | 10 | 100 ms | public addresses |
 | `far` | 50 | 300 ms | public addresses |
@@ -37,11 +37,12 @@ between all of them. All but `lan` put each machine behind a router of its own.
 | `sleep` | 50 | 21 ms | public addresses; for cases that freeze a machine |
 
 `profiles.conf` has the numbers. A new line in it is a new profile. A line holds back 100 ms of traffic
-before it drops packets, 200 ms in `dsl` and 20 ms in `lan`, as the queue of a router does. In `home`, `nat` and `move`, TCP port 22 of a router leads to the machine behind it, as
-people set it up for ssh. Names such as `tower` and `relay.example.net` are in `/etc/hosts`.
+before it drops packets, 200 ms in `dsl` and 20 ms in `lan`, as the queue of a router does. In `home`,
+`nat` and `move`, TCP port 22 of a router leads to the machine behind it, as people set it up for ssh.
+Names such as `tower` and `relay.example.net` are in `/etc/hosts`.
 
 What a network is not: there is no IPv6 in it, so nothing can take a way the profile does not know. And
-a machine that `sleeps` is silent and its programs stand still, but its clocks go on. On a real laptop
+a machine that sleeps is silent and its programs stand still, but its clocks go on. On a real laptop
 the monotonic clock stops, so a test of waking up by the clock needs a real one.
 
 ## Writing a case
