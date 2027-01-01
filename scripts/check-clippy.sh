@@ -37,7 +37,8 @@ lint() {
 if [[ $# -gt 0 ]]; then
   lint '--workspace --all-targets' "$@"
 else
-  lint '--workspace --all-targets' x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
+  # With the relay server, which the program has only when it is asked for.
+  lint '--workspace --all-targets --features legion-cli/relay' x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
   # By this and not by --release, for which every third-party crate would be checked once more.
   release='--package legion-cli'
   for crate in crates/*/; do

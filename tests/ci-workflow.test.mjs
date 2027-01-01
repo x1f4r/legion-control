@@ -87,7 +87,7 @@ test('scripts, formatting, lints and Rust tests run on every system, and UI brow
   assert.match(job('lint'), /if: \$\{\{ !cancelled\(\) && env\.LINT_RUST == 'true' \}\}\n +run: bash scripts\/check\.sh clippy$/m);
   const script = read('scripts/check-clippy.sh');
   const targets = what => new RegExp(`^  lint ${what} ([\\w -]+)$`, 'm').exec(script)[1].split(' ');
-  const tested = targets("'--workspace --all-targets'");
+  const tested = targets("'--workspace --all-targets --features legion-cli/relay'");
   assert.deepEqual(tested, ['x86_64-unknown-linux-gnu', 'aarch64-apple-darwin', 'x86_64-pc-windows-msvc']);
   // Together with the program without debug assertions, for what no runner here compiles by itself.
   const shipped = targets('"\\$release"');
@@ -99,7 +99,7 @@ test('scripts, formatting, lints and Rust tests run on every system, and UI brow
   const released = [...read('.github/workflows/legion-release.yml').matchAll(/- target: (\S+)/g)].map(match => match[1]);
   assert.deepEqual(released.filter(target => !shipped.includes(target)).sort(), ['aarch64-apple-darwin', 'x86_64-unknown-linux-musl']);
   // And what the phone apps take from this workspace, with the features they take it with.
-  const phones = targets("'--package legion-link --package legion-content --package legion-update --lib --features legion-link/ssh'");
+  const phones = targets("'--package legion-link --package legion-content --package legion-update --package legion-wire --package legion-mesh --lib --features legion-link/ssh,legion-link/mesh'");
   assert.deepEqual(phones, ['aarch64-apple-ios', 'aarch64-linux-android']);
   const installed = /rustup target add (.+)\n/.exec(job('lint'))[1].split(' ');
   assert.deepEqual([...new Set([...tested, ...shipped, ...phones])].filter(target => !installed.includes(target)), []);
