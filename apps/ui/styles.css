@@ -1870,7 +1870,8 @@ button.row:active {
   background-color: var(--press-surface);
   opacity: 1;
   transform: translate(-50%, -50%) scale(1);
-  transition-duration: 0ms;
+  /* Also ends a hover that is still fading in. */
+  transition: none;
 }
 
 .btn.icon svg {
