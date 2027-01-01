@@ -353,6 +353,15 @@ impl Session {
             }
             return;
         };
+        // A call is checked where it runs or is forwarded, and one that is cancelled gives nothing
+        // away. What the session answers by itself is checked here.
+        if matches!(request.method.as_str(), method::HELLO | method::TOOLS)
+            && let Err(error) = self.node.check_pairing(self.pairing_id.as_deref())
+        {
+            return self
+                .reply(Some(id), Err(RpcError::new(TOOL_ERROR, error)))
+                .await;
+        }
         match request.method.as_str() {
             method::HELLO => {
                 let result = params::<HelloParams>(request.params).and_then(|params| {

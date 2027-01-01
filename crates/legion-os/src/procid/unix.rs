@@ -402,6 +402,7 @@ const fn libc_esrch() -> i32 {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos_proc {
+    use std::ffi::CStr;
     use std::mem::{offset_of, size_of, zeroed};
 
     use crate::procid::{
@@ -456,6 +457,37 @@ mod macos_proc {
             status: info.pbi_status,
             start_us,
         })
+    }
+
+    /// Reads a kernel setting whose value is short text, as `/usr/sbin/sysctl -n` prints it but
+    /// without the line ending.
+    pub(super) fn sysctl_text(name: &CStr) -> Result<String> {
+        let mut value = [0_u8; 256];
+        let mut size: libc::size_t = value.len();
+        // SAFETY: `name` is NUL-terminated and outlives the call. `size` holds the length of
+        // `value`, which the kernel never writes past (a longer setting fails with `ENOMEM`), and
+        // is set to what was written. Nothing is set, so the new value is null with length 0.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(OsError::from_io(
+                format!(
+                    "failed reading the kernel setting {}",
+                    name.to_string_lossy()
+                ),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        let written = &value[..size.min(value.len())];
+        let text = written.split(|byte| *byte == 0).next().unwrap_or_default();
+        Ok(String::from_utf8_lossy(text).into_owned())
     }
 
     pub(super) fn query_kinfo(raw_pid: i32) -> Option<MacosProcSample> {
@@ -732,12 +764,10 @@ pub(super) fn boot_id() -> Result<String> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn boot_id() -> Result<String> {
-    // kern.bootsessionuuid is a kernel-generated UUID immutable across NTP/wall-clock steps.
-    let mut cmd = std::process::Command::new("/usr/sbin/sysctl");
-    cmd.args(["-n", "kern.bootsessionuuid"]);
-    let raw =
-        super::run_command_stdout_with_timeout(cmd, Duration::from_secs(5), "/usr/sbin/sysctl")?;
-    super::parse_macos_boot_id(&raw)
+    // kern.bootsessionuuid is a kernel-generated UUID immutable across NTP/wall-clock steps. Asked
+    // of the kernel itself: starting `/usr/sbin/sysctl` for it cost every process that says which
+    // boot it runs in tens of milliseconds.
+    super::parse_macos_boot_id(&macos_proc::sysctl_text(c"kern.bootsessionuuid")?)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

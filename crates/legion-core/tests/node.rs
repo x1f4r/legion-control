@@ -6,8 +6,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use legion_core::proto::{Effect, ErrorCode, EventKind, HelloParams, PROTOCOL};
-use legion_core::{Access, Call, Ctx, Door, EventSink, Node, Paths, Registry, ToolError};
+use legion_core::proto::{Effect, ErrorBody, ErrorCode, EventKind, HelloParams, PROTOCOL};
+use legion_core::{
+    Access, Call, CancellationToken, ConfigStore, Ctx, Door, EventSink, Node, Paths, Registry,
+    ToolError,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -94,6 +97,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
+        Fixture::with(|_| {})
+    }
+
+    fn with(change: impl FnOnce(&mut Registry)) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let mut registry = Registry::new();
         registry.add_fn("t.echo", Effect::Read, "Echoes.", echo);
@@ -102,6 +109,7 @@ impl Fixture {
         registry.add_fn("t.path", Effect::Read, "Checks a path.", path);
         registry.add_fn("t.blocking", Effect::Write, "Blocks.", blocking);
         registry.add_fn("t.stops", Effect::Read, "Stops when asked.", stops);
+        change(&mut registry);
         let home = dir.path().join("home");
         std::fs::create_dir_all(home.join("projects")).unwrap();
         let node = Node::new(Paths::under(dir.path()).with_home(home), registry);
@@ -260,10 +268,7 @@ async fn policy_decides_and_an_edit_applies_to_the_next_call() {
 #[tokio::test]
 async fn a_policy_that_does_not_parse_fails_every_call_instead_of_allowing_it() {
     let fixture = Fixture::new();
-    fixture.write_config(
-        "policy.toml",
-        "[roles.observer]\nallow = [\"effect:look\"]\n",
-    );
+    fixture.write_config("policy.toml", "[roles.observer]\nallow = \"effect:read\"\n");
     let error = fixture.call("t.echo", json!({})).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Failed);
     assert!(error.message.contains("policy.toml"), "{}", error.message);
@@ -441,6 +446,124 @@ async fn a_tool_that_answers_a_cancel_in_time_has_its_answer_reported() {
     let result = cancel_once_started(&fixture, "t.stops", json!({})).await;
     assert_eq!(result.unwrap(), json!({"done": false}));
     assert_eq!(fixture.audit()[0]["outcome"], json!("ok"));
+}
+
+/// Stands in for the check of `devices.toml`, which the `device` tools bring along. The paired device
+/// counts as removed while the file `removed` is in the configuration directory, and for the one
+/// look that finds and takes away the file `blip`.
+fn removed_by_file(
+    paths: &Paths,
+    _config: &ConfigStore,
+    pairing_id: &str,
+) -> Result<(), ErrorBody> {
+    assert_eq!(pairing_id, "id");
+    let blip = std::fs::remove_file(paths.config_dir().join("blip")).is_ok();
+    if blip || paths.config_dir().join("removed").exists() {
+        return Err(ErrorBody::new(ErrorCode::Denied, "It was removed."));
+    }
+    Ok(())
+}
+
+impl Fixture {
+    fn with_pairing_check(finish: &'static [&'static str]) -> Fixture {
+        Fixture::with(|registry| registry.set_pairing_check(removed_by_file, finish))
+    }
+
+    fn device_call(&self, tool: &str) -> Call {
+        let mut call = Call::new(Door::Ssh, tool, json!({}));
+        call.pinned = Some("owner".to_owned());
+        call.pairing_id = Some("id".to_owned());
+        call
+    }
+
+    /// Starts a call of a tool that says when it runs, and returns once it has.
+    async fn start_device_call(
+        &self,
+        tool: &str,
+    ) -> (
+        tokio::task::JoinHandle<Result<Value, ErrorBody>>,
+        CancellationToken,
+    ) {
+        let (tell, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let mut call = self.device_call(tool);
+        call.events = EventSink::new(move |_, _| {
+            let _ = tell.send(());
+        });
+        let cancel = call.cancel.clone();
+        let node = self.node.clone();
+        let running = tokio::spawn(async move { node.call(call).await });
+        started.recv().await.unwrap();
+        (running, cancel)
+    }
+}
+
+#[tokio::test]
+async fn a_call_of_a_removed_device_is_refused_and_recorded() {
+    let fixture = Fixture::with_pairing_check(&["t.echo"]);
+    let call = |tool: &str| fixture.node.call(fixture.device_call(tool));
+    assert!(call("t.echo").await.is_ok());
+    fixture.write_config("removed", "");
+    // Also by the tool whose running calls are left alone: this one is new.
+    for tool in ["t.echo", "t.write", "t.nothing"] {
+        let error = call(tool).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Denied, "{tool}");
+        assert_eq!(error.message, "It was removed.");
+        assert!(error.machine.is_some());
+    }
+    // A caller that is no paired device is not asked about.
+    assert!(fixture.call("t.echo", json!({})).await.is_ok());
+    let outcomes: Vec<Value> = fixture
+        .audit()
+        .iter()
+        .map(|entry| entry["outcome"].clone())
+        .collect();
+    assert_eq!(outcomes, ["ok", "denied", "denied", "denied", "ok"]);
+}
+
+#[tokio::test]
+async fn a_node_that_cannot_tell_whether_a_device_was_removed_refuses_its_calls() {
+    let fixture = Fixture::new();
+    let error = fixture
+        .node
+        .call(fixture.device_call("t.echo"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Internal);
+}
+
+#[tokio::test]
+async fn a_running_call_ends_once_its_device_is_removed_and_stays_so() {
+    let fixture = Fixture::with_pairing_check(&[]);
+    let (running, _cancel) = fixture.start_device_call("t.stops").await;
+
+    // One look that fails, as at a file an editor is writing, is not enough.
+    fixture.write_config("blip", "");
+    let blip = fixture.node.paths().config_dir().join("blip");
+    while blip.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!running.is_finished());
+
+    fixture.write_config("removed", "");
+    // The tool stops when it is cancelled and returns a result, which nobody is given.
+    let error = running.await.unwrap().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Denied);
+    assert!(error.message.contains("t.stops"), "{}", error.message);
+    assert!(error.message.contains("stopped"), "{}", error.message);
+    assert_eq!(fixture.audit()[0]["outcome"], json!("denied"));
+}
+
+#[tokio::test]
+async fn a_tool_that_must_finish_does_so_after_its_device_was_removed() {
+    let fixture = Fixture::with_pairing_check(&["t.stops"]);
+    let (running, cancel) = fixture.start_device_call("t.stops").await;
+    fixture.write_config("removed", "");
+    // Longer than it takes to notice, to be sure of it, and to give a call up.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!running.is_finished());
+    cancel.cancel();
+    assert_eq!(running.await.unwrap().unwrap(), json!({"done": false}));
 }
 
 #[tokio::test]

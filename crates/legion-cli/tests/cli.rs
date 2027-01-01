@@ -302,10 +302,7 @@ fn policy_decides_what_each_principal_may_call() {
     );
 
     // A policy that does not parse fails the call instead of falling back to anything.
-    home.write_config(
-        "policy.toml",
-        "[roles.observer]\nallow = [\"effect:everything\"]\n",
-    );
+    home.write_config("policy.toml", "[roles.observer]\nallow = \"effect:read\"\n");
     let broken = home.run(&["meta.version"]);
     assert_eq!(broken.code, 1);
     let error = broken.json();
@@ -318,6 +315,45 @@ fn policy_decides_what_each_principal_may_call() {
         "{error}"
     );
     assert_eq!(error["details"]["line"], json!(2));
+}
+
+#[test]
+fn a_rule_from_a_newer_version_costs_its_role_and_nobody_else() {
+    let home = Home::new();
+    home.write_config(
+        "policy.toml",
+        "default = \"owner\"\n\
+         [principals.phone]\nrole = \"observer\"\n\
+         [principals.tv]\nrole = \"refused\"\n\
+         [roles.observer]\nallow = [\"meta.*\", \"effect:future\"]\n\
+         [roles.refused]\nallow = [\"*\"]\ndeny = [\"effect:future\"]\n",
+    );
+    let called = |tool: &str, who: &str| {
+        let run = home.run(&[tool, "--as", who]);
+        (run.code, run.json())
+    };
+    assert_eq!(called("meta.version", "owner").0, 0);
+    assert_eq!(called("meta.version", "phone").0, 0);
+    assert_eq!(called("sys.info", "phone").1["code"], json!("denied"));
+    let (code, error) = called("meta.version", "tv");
+    assert_eq!((code, &error["code"]), (1, &json!("denied")));
+    assert!(
+        error["message"].as_str().unwrap().contains("effect:future"),
+        "{error}"
+    );
+
+    let doctor = home.run(&["meta.doctor", "only=health"]).json();
+    let check = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == json!("policy.unread"))
+        .unwrap_or_else(|| panic!("{doctor}"));
+    assert_eq!(check["ok"], json!(true), "{check}");
+    assert_eq!(check["warning"], json!(true), "{check}");
+    for role in ["observer", "refused"] {
+        assert!(check["detail"].as_str().unwrap().contains(role), "{check}");
+    }
 }
 
 #[test]

@@ -264,6 +264,7 @@ Top-level fields:
 | `serve` | Linux when `legion-serve.service` is installed | `{unit, enabled, active, state}` (`activating`/`reloading` is a warning without a fix; enabled and stopped/failed sets `ok: false` with fix `start_serve`; running with lingering disabled sets `warning: true`) |
 | `seal` | always | `{supported: bool}` (matches compiled stream tunnel capabilities) |
 | `power.pending` | when a sleep, restart, or shutdown is pending | `{action, since}` |
+| `policy.unread` | when `policy.toml` has a rule this version cannot read, which grants nothing under `allow` and refuses the whole role under `deny` | absent |
 | `devices.principal_conflicts`, `devices.orphaned`, `devices.duplicate_keys`, `devices.foreign_keys`, `devices.quarantined`, `devices.conflicts`, `devices.role_conflicts`, `devices.rollback` | only when the corresponding paired-device issue exists | absent |
 
 **`setup` group** (returned by `only: "setup"` and full runs):

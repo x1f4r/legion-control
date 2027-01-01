@@ -213,14 +213,18 @@ pub(crate) fn mcp_tool(spec: &ToolSpec, with_on: bool) -> Result<Tool, ErrorBody
 /// What a tool's effect tells a client. `read` tools change nothing. Every other effect may lose
 /// something that cannot be had back: a write can replace a file's content, a command can do
 /// whatever the account can, and admin changes what Legion allows. A client skips confirmation
-/// for a tool that says it is not destructive, so none of them says so.
+/// for a tool that says it is not destructive, so none of them says so, least of all one whose effect
+/// this version does not know.
 pub(crate) fn annotations(title: &str, effect: Effect) -> ToolAnnotations {
     let annotations = ToolAnnotations::with_title(title);
     match effect {
         Effect::Read => annotations.read_only(true),
-        Effect::Write | Effect::Exec | Effect::Destroy | Effect::Power | Effect::Admin => {
-            annotations.read_only(false).destructive(true)
-        }
+        Effect::Write
+        | Effect::Exec
+        | Effect::Destroy
+        | Effect::Power
+        | Effect::Admin
+        | Effect::Unknown => annotations.read_only(false).destructive(true),
     }
 }
 
@@ -365,6 +369,7 @@ mod tests {
             Effect::Destroy,
             Effect::Power,
             Effect::Admin,
+            Effect::Unknown,
         ] {
             assert_eq!(hints(effect), (Some(false), Some(true)), "{effect}");
         }

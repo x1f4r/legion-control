@@ -986,7 +986,7 @@ deny = ["meta.doctor"]
 #[test]
 fn a_policy_that_does_not_parse_shows_nothing_and_every_call_says_why() {
     let home = Home::new();
-    home.write_config("policy.toml", "[roles.x]\nallow = [\"effect:raed\"]\n");
+    home.write_config("policy.toml", "[roles.x]\nallow = \"effect:read\"\n");
 
     let (mut full, _) = Mcp::initialized(&home, &[]);
     assert_eq!(full.tool_names(), Vec::<String>::new());
