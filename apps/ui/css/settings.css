@@ -1,0 +1,37 @@
+/* ── QR code ────────────────────────────────────────────────────────────────────────────────── */
+
+.qr-box {
+  display: inline-grid;
+  justify-items: center;
+  max-width: 100%;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #ffffff;
+  color: #0d0e10;
+}
+
+.qr-box svg {
+  width: 220px;
+  max-width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  display: block;
+  shape-rendering: crispEdges;
+}
+
+.settings-pane {
+  max-width: 560px;
+}
+
+.settings-index .row .title { white-space: normal; }
+
+.settings-index svg,
+.action-library svg {
+  color: var(--dim);
+}
+
+.settings-index .selected svg,
+.action-library a:hover svg {
+  color: var(--accent);
+}

@@ -1,0 +1,79 @@
+/* ── Output ─────────────────────────────────────────────────────────────────────────────────── */
+
+.out {
+  margin: 12px 0 0;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  font: 12.5px/1.55 var(--mono);
+  white-space: pre;
+  max-height: 60dvh;
+  overflow: auto;
+  tab-size: 4;
+}
+
+.main.command-stream .out {
+  margin: 0;
+}
+
+/* Prose-like output (a log line, a message) may wrap; tables from commands must not. */
+.out.wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.out .err {
+  color: var(--bad);
+}
+
+.out .meta {
+  color: var(--faint);
+}
+
+.code {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 4px 14px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-s);
+  font: 14px var(--mono);
+}
+
+.code code {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  padding: 10px 0;
+}
+
+/* A result shown as names and values; nested values indent. */
+.kv {
+  display: grid;
+  grid-template-columns: minmax(96px, max-content) minmax(0, 1fr);
+  gap: 6px 16px;
+  margin: 0;
+  padding: 13px 14px;
+  font-size: 14px;
+}
+
+.kv dt {
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: var(--text-sub);
+}
+
+.kv dd {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: var(--text-sub);
+  overflow-wrap: anywhere;
+}
+
+.kv.plain dt,
+.kv.plain dd {
+  font-family: var(--sans);
+  font-size: var(--text-base);
+}

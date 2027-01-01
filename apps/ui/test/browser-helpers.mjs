@@ -23,7 +23,7 @@ export const DEFAULT_TEST_TIMEOUT_MS = 90_000;
 
 // Same strict CSP as the HTTP door plus `media-src 'self' blob: data:` for mock sample video/audio.
 export const MOCK_TEST_CSP =
-  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 export const MIME_BY_EXT = {
   '.html': 'text/html; charset=utf-8',
@@ -31,6 +31,7 @@ export const MIME_BY_EXT = {
   '.js': 'text/javascript; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.woff2': 'font/woff2',
   '.json': 'application/json; charset=utf-8',
   '.webmanifest': 'application/manifest+json; charset=utf-8',
 };

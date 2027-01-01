@@ -129,6 +129,7 @@ fn is_runtime_asset(name: &str) -> bool {
         || lower.ends_with(".svg")
         || lower.ends_with(".png")
         || lower.ends_with(".webmanifest")
+        || lower.ends_with(".woff2")
 }
 
 fn mime_for(path: &str) -> &'static str {
@@ -144,6 +145,8 @@ fn mime_for(path: &str) -> &'static str {
         "image/svg+xml"
     } else if path.ends_with(".png") {
         "image/png"
+    } else if path.ends_with(".woff2") {
+        "font/woff2"
     } else {
         "application/octet-stream"
     }

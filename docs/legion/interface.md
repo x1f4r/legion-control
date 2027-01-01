@@ -4,22 +4,42 @@ Legion's interface is one set of HTML, CSS, and inline SVG shared across the pho
 desktop app, and browser door. Everything visual follows a small set of rules that can be checked
 by measurement, not taste alone.
 
-## Finding things
+## The look
 
-Use **Jump to** in the sidebar, the magnifying glass on a phone’s main screens, or
-**Ctrl+K** (**Command+K** on Mac) from a screen or its search field. Type a machine name and “files”
-to go directly to its home folder. Use the arrow keys to choose a result, Enter to open
-it, and Escape or Back to dismiss. Results come from the current fleet and action list.
-Opening an action takes you to its setup screen. It never runs the action.
+Legion looks the same on every system, so it brings its own typeface and draws its own controls.
+It is quiet: a screen shows the thing it is about, and the chrome stays out of the way.
 
-At 820 px the bottom bar becomes a side rail. At 1320 px it expands to show text beside
-the icons. Machines and Activity have local filters in the left pane. Use Left, Right,
-Home and End to switch machine tabs. Selecting files replaces the folder tools in place.
-Folder confirmations and transfer progress links share the title row. Errors appear above
-the dock. Neither moves the file list.
+- **Colour means something.** The chrome is graphite and ink. Green (`--live`) is only for what is
+  on or running, amber (`--warn`) for what needs a look, red (`--bad`) for what failed or destroys.
+  A number, bar or dot in an ordinary state is ink. The accent is ink too, unless the person picks
+  another in Appearance, and it marks the one primary action, focus and progress.
+- **Space and tone separate things, not lines.** Lists lie on the page without a box or rules
+  between rows. `.group` gives rows a shared tone where they need telling apart from their
+  surroundings. Nothing sits in a box inside a box, and no side stripes mark a selection: a
+  selected row is filled with `--selection`.
+- **Say it once.** A control is named by its verb and not explained underneath. A sentence appears
+  only where leaving it out would cost the person something: data loss, access given away, or a
+  reason something cannot be done. A fact is shown in one place per screen. A chevron appears only
+  where a row could be mistaken for one that does nothing.
+- **One way to each action.** An action lives where its object is. Repeating it on another screen
+  is a shortcut only Jump to may offer.
+- **One primary button per screen or sheet**, and only where there is something to commit.
+- **Type:** Instrument Sans with four sizes: title 26, heading 18, base 15, sub 13. Weight 400 for
+  text, 500 for names, 600 for titles. Sentence case everywhere, never capitals. Figures that
+  change use tabular digits. Commit Mono is for what a terminal would print: commands, output and
+  code. Machine names, sizes and temperatures are not code.
+- **Separate facts with space or a comma,** not with middle dots. Prefer one fact to three.
+- **Radii step with size:** 8 for controls and rows, 12 for groups, 20 for sheets.
+- **Motion answers the person.** Presses answer at once, sheets and menus take 220 ms or less, and
+  nothing moves on its own except a live value. Under reduced motion nothing moves.
+- **Waiting never jumps.** What is already known stays on screen while it refreshes. A first load
+  holds the layout the content will take, and says so in words only after 400 ms.
+- **Every state is drawn:** loading, empty, one item, thousands, a name of 200 characters, off,
+  waking, unreachable, stale, not allowed, an older Legion, failed and retrying. An empty screen
+  says what belongs there and offers the one action that fills it.
 
-The Legion mark connects three nodes into an L. The web and native icons use the same
-geometry with platform-specific masks.
+Styles live in `styles.css` (tokens, shell, shared controls) and one file per area in `css/`. Use
+the tokens; a colour, size or duration written by hand is a mistake.
 
 ## Icons
 

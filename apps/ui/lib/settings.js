@@ -20,7 +20,7 @@ const VALID_REFRESH = new Set([0, 15, 30, 60]);
 
 export const DEFAULT_SETTINGS = Object.freeze({
   theme: 'system',
-  accent: 'green',
+  accent: 'neutral',
   textSize: 'medium',
   density: 'roomy',
   showMetrics: true,

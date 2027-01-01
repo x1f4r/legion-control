@@ -2627,7 +2627,7 @@ fn expiring_token_cannot_forward_credential_minting_tools() {
 }
 
 fn ui_assets_are_served_with_security_headers_and_guarded_api() {
-    const EXPECTED_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+    const EXPECTED_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
     let fixture = Fixture::new();
     let server = Server::start(&fixture.home);
@@ -2642,6 +2642,7 @@ fn ui_assets_are_served_with_security_headers_and_guarded_api() {
             "application/manifest+json; charset=utf-8",
         ),
         ("/icons/legion.svg", "image/svg+xml"),
+        ("/fonts/instrument-sans.woff2", "font/woff2"),
     ] {
         let reply = server.get(path, None);
         assert_eq!(reply.status, 200, "{path}: {}", reply.text());

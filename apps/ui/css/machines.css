@@ -1,0 +1,156 @@
+/* ── Machines ───────────────────────────────────────────────────────────────────────────────── */
+
+/* A machine: its name, how it is in words, and three numbers that say what they are. */
+.machine {
+  container-type: inline-size;
+  display: grid;
+  gap: 12px;
+  padding: var(--card-p);
+  border-top: 1px solid var(--line);
+  text-decoration: none;
+  color: inherit;
+}
+
+.machine:first-child {
+  border-top: 0;
+}
+
+a.machine:active {
+  background: var(--raised);
+}
+
+.machine.selected,
+.row.selected {
+  background: var(--selection);
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+.machine header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.machine header strong {
+  min-width: 0;
+  font: 600 17px var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-name {
+  display: flex;
+  /* Keep a word separator at the split between the clipped prefix and suffix. */
+  white-space: pre;
+}
+.host-name > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.machine header > span:last-child {
+  flex: none;
+  max-width: calc(100% - 13ch);
+  margin-left: auto;
+  color: var(--dim);
+  font-size: var(--text-sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.stat {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.stat span {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: var(--text-small);
+  color: var(--dim);
+}
+
+.stat span b {
+  font: 500 var(--text-small) var(--mono);
+  color: var(--text);
+}
+
+@container (max-width: 310px) {
+  .machine header {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 2px;
+  }
+  .machine header > span:last-child {
+    grid-column: 2;
+    max-width: none;
+    margin-left: 0;
+  }
+}
+
+@container (max-width: 280px) {
+  .stats {
+    gap: 8px;
+  }
+
+  .stat span {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+  }
+}
+
+.machine.off,
+.machine.asking {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  color: var(--dim);
+}
+
+.machine.off .machine-link,
+.machine.asking .machine-link {
+  min-height: 24px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+  text-decoration: none;
+  color: inherit;
+}
+
+.machine.off strong,
+.machine.asking strong {
+  max-width: calc(100% - 22px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 500 17px var(--mono);
+}
+
+.machine.off .machine-link > span:last-child,
+.machine.asking .machine-link > span:last-child {
+  margin-left: auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--dim);
+  font-size: var(--text-sub);
+  white-space: nowrap;
+}
+
+.machine.asking .machine-link > span:last-child {
+  color: var(--faint);
+}

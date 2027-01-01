@@ -1,0 +1,578 @@
+/* ── Viewer ────────────────────────────────────────────────────────────────────────────────────── */
+
+/* The viewer covers everything, on black, with its actions at the bottom. */
+.viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  overflow: hidden;
+  background: #000;
+  color: #fff;
+}
+
+.viewer.player-viewer {
+  display: block;
+}
+
+.player-open-banner-wrap {
+  position: absolute;
+  left: calc(var(--safe-left) + 12px);
+  right: calc(var(--safe-right) + 12px);
+  bottom: calc(var(--safe-bottom) + 12px);
+  z-index: 6;
+  pointer-events: auto;
+}
+
+.viewer:fullscreen {
+  width: 100%;
+  height: 100%;
+  background: #000;
+}
+
+/* Media uses a dark surface (#000 / #0d0e10), so keep dark-theme accent and
+   neutral steps regardless of explicit [data-theme="light"] or prefers-color-scheme: light. */
+.viewer {
+  --accent: #b6f24a;
+  --accent-ink: #11160a;
+  --press-surface: rgb(255 255 255 / 0.16);
+  --viewer-line: #3a4047;
+  --viewer-track: #3a4047;
+  --viewer-buf: #89939f;
+  --viewer-tile-ink: #9da4ad;
+}
+
+:root[data-accent="blue"] .viewer {
+  --accent: #6fc7ff;
+  --accent-ink: #081722;
+}
+
+:root[data-accent="violet"] .viewer {
+  --accent: #b79cf7;
+  --accent-ink: #160e26;
+}
+
+:root[data-accent="amber"] .viewer {
+  --accent: #ffb057;
+  --accent-ink: #1f1305;
+}
+
+:root[data-accent="rose"] .viewer {
+  --accent: #ff7a9e;
+  --accent-ink: #220912;
+}
+
+:root[data-accent="neutral"] .viewer {
+  --accent: #eceef0;
+  --accent-ink: #0d0e10;
+}
+
+/* Restore light-theme accent inside light sheets opened over the dark viewer. */
+:root[data-theme="light"] .viewer .sheet:not(.video-settings) {
+  --accent: #3b7a00;
+  --accent-ink: #ffffff;
+  --press-surface: #dce4e7;
+}
+
+:root[data-theme="light"][data-accent="blue"] .viewer .sheet:not(.video-settings) {
+  --accent: #0b66a8;
+  --accent-ink: #ffffff;
+}
+
+:root[data-theme="light"][data-accent="violet"] .viewer .sheet:not(.video-settings) {
+  --accent: #623ec2;
+  --accent-ink: #ffffff;
+}
+
+:root[data-theme="light"][data-accent="amber"] .viewer .sheet:not(.video-settings) {
+  --accent: #9c5600;
+  --accent-ink: #ffffff;
+}
+
+:root[data-theme="light"][data-accent="rose"] .viewer .sheet:not(.video-settings) {
+  --accent: #b32652;
+  --accent-ink: #ffffff;
+}
+
+:root[data-theme="light"][data-accent="neutral"] .viewer .sheet:not(.video-settings) {
+  --accent: #17181a;
+  --accent-ink: #ffffff;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .viewer .sheet:not(.video-settings) {
+    --accent: #3b7a00;
+    --accent-ink: #ffffff;
+    --press-surface: #dce4e7;
+  }
+
+  :root:not([data-theme="dark"])[data-accent="blue"] .viewer .sheet:not(.video-settings) {
+    --accent: #0b66a8;
+    --accent-ink: #ffffff;
+  }
+
+  :root:not([data-theme="dark"])[data-accent="violet"] .viewer .sheet:not(.video-settings) {
+    --accent: #623ec2;
+    --accent-ink: #ffffff;
+  }
+
+  :root:not([data-theme="dark"])[data-accent="amber"] .viewer .sheet:not(.video-settings) {
+    --accent: #9c5600;
+    --accent-ink: #ffffff;
+  }
+
+  :root:not([data-theme="dark"])[data-accent="rose"] .viewer .sheet:not(.video-settings) {
+    --accent: #b32652;
+    --accent-ink: #ffffff;
+  }
+
+  :root:not([data-theme="dark"])[data-accent="neutral"] .viewer .sheet:not(.video-settings) {
+    --accent: #17181a;
+    --accent-ink: #ffffff;
+  }
+}
+
+.viewer .btn.icon {
+  min-width: max(44px, var(--tap));
+  min-height: max(44px, var(--tap));
+}
+
+.viewer-top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: calc(var(--safe-top) + 10px) 8px 8px;
+  background: linear-gradient(rgb(0 0 0 / 0.72), transparent);
+  transition: opacity 0.16s;
+}
+
+.viewer-top .name {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  overflow: hidden;
+}
+
+.viewer-top .name small {
+  display: block;
+  font-weight: 400;
+  font-size: var(--text-small);
+  color: #aaa;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.viewer-top .btn {
+  color: #fff;
+}
+
+.viewer-stage {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  touch-action: none;
+}
+
+.viewer-stage.scrollable {
+  display: block;
+  overflow: auto;
+  touch-action: pan-x pan-y;
+  padding: 12px var(--pad) 20px;
+}
+
+.viewer-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+  transform-origin: center center;
+}
+
+.viewer-video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  background: #000;
+  transform-origin: center center;
+  will-change: transform;
+}
+
+.viewer-video.zoom-settling {
+  transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.viewer-stage .said {
+  max-width: min(320px, 100%);
+  padding: 0 16px;
+  text-align: center;
+  color: #ccc;
+  overflow-wrap: anywhere;
+}
+
+.viewer-stage .said strong {
+  display: block;
+  color: #fff;
+  font-size: 17px;
+  margin-bottom: 6px;
+}
+
+.reader-viewer .viewer-stage .said,
+.viewer-stage .said .notice,
+.viewer-stage .said .notice strong { color: var(--text); }
+
+.viewer-said-icon {
+  width: 64px;
+  height: 64px;
+  margin: 0 auto 14px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  background: #1a1c20;
+  color: #aaa;
+}
+
+.viewer-said-icon svg {
+  width: 30px;
+  height: 30px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.viewer-said-actions {
+  display: grid;
+  gap: 8px;
+  margin: 18px 0 0;
+}
+
+.viewer-said-actions .btn:not(.primary) {
+  color: #fff;
+  border-color: #444;
+}
+
+.viewer-preview-note {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgb(20 22 25 / 0.86);
+  border: 1px solid rgb(255 255 255 / 0.14);
+  color: #d6d9de;
+  font-size: var(--text-small);
+  text-align: center;
+  pointer-events: none;
+}
+
+.viewer-open-progress {
+  margin-top: 16px;
+  display: grid;
+  gap: 10px;
+}
+
+.viewer-open-progress .viewer-open-track,
+.viewer-open-banner .viewer-open-track {
+  display: block;
+  height: 4px;
+  width: 100%;
+  border-radius: 2px;
+  background: rgb(255 255 255 / 0.16);
+  overflow: hidden;
+}
+
+.viewer-open-progress .viewer-open-track i,
+.viewer-open-banner .viewer-open-track i {
+  display: block;
+  height: 100%;
+  width: calc(var(--v, 0) * 1%);
+  background: var(--accent);
+  transition: width 0.18s ease-out;
+}
+
+.viewer-open-track.indeterminate i {
+  width: 38%;
+  animation: viewer-open-slide 1.1s ease-in-out infinite alternate;
+}
+
+@keyframes viewer-open-slide {
+  from {
+    transform: translateX(0%);
+  }
+  to {
+    transform: translateX(165%);
+  }
+}
+
+.viewer-open-banner {
+  display: grid;
+  gap: 8px;
+  margin: 0 12px 8px;
+  padding: 12px 14px;
+  border: 1px solid rgb(255 255 255 / 0.16);
+  border-radius: var(--radius);
+  background: #141619;
+  color: #fff;
+}
+
+.viewer-open-banner.error {
+  border-color: var(--bad);
+}
+
+.viewer-open-banner-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.viewer-open-banner-copy {
+  flex: 1 1 16rem;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  font-size: var(--text-sub);
+  color: #e2e5ea;
+}
+
+.viewer-open-banner-copy small {
+  display: block;
+  margin-top: 2px;
+  color: #a4abb5;
+  font-size: var(--text-small);
+}
+
+.viewer-open-banner-actions {
+  display: flex;
+  max-width: 100%;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: none;
+}
+
+.viewer-open-banner .btn:not(.primary) {
+  color: #fff;
+  border-color: #444;
+}
+
+.viewer-open-hint {
+  display: block;
+  margin-top: 6px;
+  font-size: var(--text-small);
+  color: #aaa;
+}
+
+.viewer-bar {
+  min-width: 0;
+  padding: 6px 10px calc(var(--safe-bottom) + 8px);
+  background: linear-gradient(transparent, rgb(0 0 0 / 0.72));
+  transition: opacity 0.16s;
+}
+
+.viewer-bar .bar4 button {
+  color: #fff;
+}
+
+.viewer-bar .bar4 button:active:not([disabled]):not([aria-busy='true']) {
+  background-color: rgb(255 255 255 / 0.16);
+}
+
+.viewer-bar .bar4 button.active {
+  color: var(--accent);
+}
+
+.viewer.chrome-hidden .viewer-top,
+.viewer.chrome-hidden .viewer-bar {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Document reader. Keep both axes in a single native scroller, clear of the viewer controls. */
+:root .viewer.reader-viewer {
+  --accent: inherit;
+  --accent-ink: inherit;
+  --press-surface: inherit;
+  color: var(--text);
+  background: var(--bg);
+  padding-inline: var(--safe-left) var(--safe-right);
+}
+
+.viewer-stage.text-reader {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  touch-action: auto;
+  background: var(--surface);
+}
+
+.viewer-text-bar .btn {
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+
+.viewer-text-bar .btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  background: var(--accent);
+}
+
+.text-reader .viewer-text.nowrap {
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.viewer-text-foot .btn {
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+
+.text-reader .viewer-text-bar {
+  display: flex;
+  align-items: center;
+  font-size: var(--text-sub);
+  color: var(--dim);
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 0 4px;
+  padding: 5px 10px 6px;
+  margin: 0;
+  background: var(--bg);
+  font-variant-numeric: tabular-nums;
+}
+
+.reader-viewer :is(.viewer-top, .viewer-bar) { background: var(--bg); }
+.reader-viewer .viewer-open-banner { background: var(--surface); }
+.reader-viewer .viewer-open-banner-copy { color: var(--text); }
+.reader-viewer .viewer-open-banner-copy small { color: var(--dim); }
+.reader-viewer .viewer-open-banner .btn:not(.primary),
+.reader-viewer :is(.viewer-top .btn, .viewer-bar .bar4 button, .viewer-text) {
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+.reader-viewer .viewer-top .name small { color: var(--dim); }
+.reader-viewer .viewer-bar .bar4 button.active { color: var(--accent); }
+
+.text-reader .reader-percent {
+  min-width: 4ch;
+  text-align: right;
+  color: var(--text);
+}
+
+.text-reader input[type="range"] {
+  outline-offset: -3px;
+  flex: 1;
+  min-width: 50px;
+  height: 44px;
+  margin: 0 6px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  touch-action: pan-y;
+}
+
+.text-reader .btn.small {
+  min-height: 44px;
+  padding-inline: 9px;
+}
+
+.text-reader .btn.reader-size {
+  min-width: 44px;
+  font-size: 16px;
+  border-color: transparent;
+}
+
+.text-reader .reader-size-label {
+  flex-basis: 100%;
+  color: var(--dim);
+  font-size: var(--text-small);
+  padding: 0 6px 3px;
+}
+
+.text-reader .reader-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  touch-action: pan-x pan-y;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  outline-offset: -2px;
+}
+
+.text-reader .viewer-text {
+  margin: 0;
+  tab-size: 4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 16px/1.6 var(--mono);
+  font-variant-ligatures: none;
+  padding: clamp(14px, 3vw, 36px) var(--pad);
+  background: transparent;
+  overflow: visible;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.text-reader .viewer-text.prose:not(.nowrap) {
+  font-family: var(--sans);
+  line-height: 1.7;
+  max-width: 72ch;
+  margin-inline: auto;
+}
+
+.text-reader .viewer-text-foot {
+  display: flex;
+  align-items: center;
+  position: sticky;
+  left: 0;
+  justify-content: center;
+  margin: 0;
+  padding-block: 8px;
+}
+
+.text-reader .reader-error {
+  max-height: 25%;
+  overflow: auto;
+  color: var(--bad);
+  font-size: var(--text-sub);
+  padding: 6px var(--pad);
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 680px) {
+  .text-reader .reader-size-label {
+    flex-basis: auto;
+    order: -1;
+    padding: 0 10px;
+  }
+}
+
+@media (max-height: 440px) and (orientation: landscape) {
+  .reader-viewer .viewer-top { padding-block: var(--safe-top) 0; }
+  .text-reader .viewer-text-bar { padding-block: 0; }
+  .reader-viewer .viewer-bar { padding-block: 0 var(--safe-bottom); }
+  .reader-viewer .bar4 button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding-block: 2px;
+  }
+  .reader-viewer .viewer-open-banner {
+    padding: 3px 8px;
+    margin: 0;
+    max-height: 24vh;
+    overflow: auto;
+  }
+}
