@@ -51,23 +51,25 @@ export function Meter({ value, level, className = '', ease = false }) {
   return html`<span ref=${ref} class=${cls}><i></i></span>`;
 }
 
-// Two minutes of activity as a line: newest at the right edge with a dot, 0 to 100 percent
-// upwards, gaps left open. The path is redrawn on each sample; only the dot eases.
-export function Trace({ samples, amber = false, windowMs = TRACE_WINDOW_MS }) {
+// Recent activity as a line: 0 to 100 percent upwards, newest at the right edge with a dot. Time
+// nobody saw (before the first sample, a pause, a machine that stopped answering) is dotted along
+// the floor, so a line is always something that was measured. The path is redrawn on each sample;
+// only the dot eases.
+export function Trace({ samples, amber = false, windowMs = TRACE_WINDOW_MS, stepMs, nowMs = null }) {
   const dotRef = useRef(null);
-  const geo = buildTraceGeometry(samples, { width: 100, height: 28, windowMs });
+  const geo = buildTraceGeometry(samples, { width: 100, height: 28, windowMs, stepMs, nowMs });
   useLayoutEffect(() => {
-    if (dotRef.current && geo.dotY != null) {
-      dotRef.current.style.setProperty('--y', `${geo.dotY}px`);
-    }
-  }, [geo.dotY]);
+    if (!dotRef.current || geo.dotY == null) return;
+    dotRef.current.style.setProperty('--x', String(geo.dotX));
+    dotRef.current.style.setProperty('--y', String((geo.dotY / 28) * 100));
+  }, [geo.dotX, geo.dotY]);
   useAfterFirstPaint(() => {
     if (dotRef.current) dotRef.current.classList.add('ease');
   });
   return html`
     <span class=${amber ? 'trace warn' : 'trace'} aria-hidden="true">
       <svg viewBox="0 0 100 28" preserveAspectRatio="none" focusable="false">
-        <line class="trace-base" x1="0" y1="27.5" x2="100" y2="27.5" />
+        ${geo.gaps.map(([x1, x2], i) => html`<path key=${`g${i}`} class="trace-gap" d=${`M${x1},27L${x2},27`} />`)}
         ${geo.areas.map((d, i) => html`<path key=${`a${i}`} class="trace-area" d=${d} />`)}
         ${geo.lines.map((d, i) => html`<path key=${`l${i}`} class="trace-line" d=${d} />`)}
       </svg>

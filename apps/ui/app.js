@@ -19,6 +19,7 @@ import {
   refreshFleetProgressive,
   serializeFleetCache,
 } from './lib/fleet.js';
+import { recordFleetLoad } from './lib/machine-monitor.js';
 import {
   filesFallbackBackRoute,
   folderDisplayName,
@@ -1956,6 +1957,12 @@ function App() {
     }
     return out;
   }, [wakeSentAt, wakeUiState]);
+
+  // Every reply of a refresh is one sample of the machines' traces, whichever screen is open.
+  useMemo(
+    () => recordFleetLoad(snapshot?.machines, { refreshMs: settings.refreshSeconds * 1000 }),
+    [snapshot, settings.refreshSeconds],
+  );
 
   const handleUpdateMachineSys = useCallback((machineName, sys) => {
     if (!machineName || !sys) return;

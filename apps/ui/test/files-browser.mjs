@@ -1614,9 +1614,9 @@ browserTest(
     assert.equal(await overviewNote.locator('button, a').count(), 0, 'Older note must not contain a button');
     // Overview shows the meters studio actually reports, omits "Using it now" (no sys.procs group),
     // and produces zero rejected protocol calls.
-    await page.locator('.gauge', { hasText: 'Processor' }).waitFor();
-    await page.locator('.gauge', { hasText: 'Memory' }).waitFor();
-    await page.locator('.gauge', { hasText: 'Storage' }).waitFor();
+    await page.locator('.ov-line', { hasText: 'Processor' }).waitFor();
+    await page.locator('.ov-line', { hasText: 'Memory' }).waitFor();
+    await page.locator('.ov-line', { hasText: 'Storage' }).waitFor();
     assert.equal(
       await page.locator('p.label', { hasText: 'Using it now' }).count(),
       0,

@@ -230,14 +230,14 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
 
   const towerCard = page.locator('a.machine', { hasText: 'tower' });
   await towerCard.waitFor();
-  await towerCard.getByText('Processor').waitFor();
-  // With the value, because the card of a machine that runs low also says "Storage almost full".
+  // Each figure names itself to someone who listens; seen, the legend above the list names all three.
+  await towerCard.getByText(/^Processor \d+%$/).waitFor();
   await towerCard.getByText(/^Memory \d+%$/).waitFor();
   await towerCard.getByText(/^Storage \d+%$/).waitFor();
 
   const piCard = page.locator('a.machine', { hasText: 'pi' });
   await piCard.waitFor();
-  await piCard.getByText(/Busy, agents/).waitFor({ timeout: 5_000 });
+  await piCard.getByText('Busy with agents').waitFor({ timeout: 5_000 });
   const piCardText = await piCard.innerText();
   assert.ok(!piCardText.includes('[object Object]'), `raw object in pi card: ${piCardText}`);
   assert.ok(!piCardText.includes('1239887'), `raw probe detail leaked into card: ${piCardText}`);
@@ -507,7 +507,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await wide.goto(`${server.url}/#token=${encodeURIComponent(fleet.token)}`, {
     waitUntil: 'domcontentloaded',
   });
-  await wide.locator('.split-left .split-label-fact', { hasText: /^2$/ }).waitFor({ timeout: 15_000 });
+  await wide.locator('.split-left .split-label-text', { hasText: /^2 on$/ }).waitFor({ timeout: 15_000 });
   assert.ok(!wide.url().includes(fleet.token), `token leaked in URL: ${wide.url()}`);
 
   // Rail has 3 root places + Settings at the foot.
@@ -547,20 +547,19 @@ for (const [label, viewport] of mockViewports) {
   servedTest(`mock mode checks (${label})`, async ({ server, tracker, open }) => {
     const p = await open(`mock-${label}`, viewport);
 
-    // Default mock: 3 on, 2 off (laptop with "Last on 14 days ago" + Wake, nas with "Off" & no Wake).
+    // Default mock: 3 on, 2 off (laptop, last on 14 days ago, with Wake; nas without).
     await p.goto(`${server.url}/?mock`, { waitUntil: 'domcontentloaded' });
     if (label === 'wide') {
-      await p.locator('.split-left .split-label-text', { hasText: /^On$/i }).waitFor();
-      await p.locator('.split-left .split-label-fact', { hasText: /^3$/ }).waitFor();
-      await p.locator('.split-left .label-row', { hasText: 'Off' }).locator('.label-fact', { hasText: /^2$/ }).waitFor();
+      await p.locator('.split-left .split-label-text', { hasText: /^3 on$/ }).waitFor();
+      await p.locator('.split-left p.label', { hasText: /^2 off$/ }).waitFor();
     } else {
       await p.getByText('3 are on, 2 are off').waitFor();
     }
-    await p.locator('a.machine', { hasText: 'tower' }).getByText('Busy, 2 things running').waitFor();
-    await p.locator('a.machine', { hasText: 'studio' }).getByText('Busy, agents').waitFor();
+    await p.locator('a.machine', { hasText: 'tower' }).getByText('2 things running').waitFor();
+    await p.locator('a.machine', { hasText: 'studio' }).getByText('Busy with agents').waitFor();
     await p.locator('a.machine', { hasText: 'pi' }).getByText('Idle').waitFor();
     const laptopRow = p.locator('.machine.off', { hasText: 'laptop' });
-    await laptopRow.getByText(/Last on 14 days ago/).waitFor();
+    await laptopRow.getByText('14 days ago').waitFor();
     await laptopRow.getByRole('button', { name: 'Wake' }).waitFor();
     const nasRow = p.locator('.machine.off', { hasText: 'nas' });
     await nasRow.getByText('Off').waitFor();
@@ -583,7 +582,7 @@ for (const [label, viewport] of mockViewports) {
     await assertNoToolNames(p, `mock ${label} wake sheet`);
     await wakeDialog.getByRole('button', { name: 'Stop waiting', exact: true }).click();
     await wakeDialog.waitFor({ state: 'hidden' });
-    await p.locator('.machine.off', { hasText: 'laptop' }).getByText('Wake sent, waiting for it to answer').waitFor();
+    await p.locator('.machine.off', { hasText: 'laptop' }).getByText('Waking…').waitFor();
     assert.equal(
       await p.locator('.machine.off', { hasText: 'laptop' }).getByRole('button', { name: 'Wake' }).count(),
       0,
@@ -1269,7 +1268,7 @@ browserTest(
       await uiPage.goto(`${server.url}/#token=${encodeURIComponent(fleet.token)}`, {
         waitUntil: 'domcontentloaded',
       });
-      await uiPage.locator('.split-left .split-label-fact', { hasText: /^2$/ }).waitFor();
+      await uiPage.locator('.split-left .split-label-text', { hasText: /^2 on$/ }).waitFor();
       const storedToken = await uiPage.evaluate(() => localStorage.getItem('legion.token'));
       assert.equal(storedToken, fleet.token, 'expected live token in interface localStorage');
 

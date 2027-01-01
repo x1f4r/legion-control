@@ -498,7 +498,7 @@ browserTest(
       await page.goto(`${server.url}/#token=${encodeURIComponent(fleet.token)}`, {
         waitUntil: 'domcontentloaded',
       });
-      await tracker.waitForLocator(page.locator('.split-left .split-label-fact', { hasText: /^2$/ }), 'fleet loaded');
+      await tracker.waitForLocator(page.locator('.split-left .split-label-text', { hasText: /^2 on$/ }), 'fleet loaded');
       await page.goto(`${server.url}/#/machines/tower`, { waitUntil: 'domcontentloaded' });
       await tracker.waitForLocator(page.locator('.ov-rows'), 'tower Overview visible');
 
@@ -706,7 +706,7 @@ browserTest(
       await page.goto(`${server.url}/#token=${encodeURIComponent(fleet.token)}`, {
         waitUntil: 'domcontentloaded',
       });
-      await tracker.waitForLocator(page.locator('.split-left .split-label-fact', { hasText: /^2$/ }), 'fleet loaded');
+      await tracker.waitForLocator(page.locator('.split-left .split-label-text', { hasText: /^2 on$/ }), 'fleet loaded');
 
       // Hold the fs.transfer reply in the browser until Activity has finished its own load, so the
       // job registers only after the list was read: the order a slow node or link produces.
@@ -822,7 +822,7 @@ browserTest(
       await page.goto(`${server.url}/#token=${encodeURIComponent(fleet.token)}`, {
         waitUntil: 'domcontentloaded',
       });
-      await tracker.waitForLocator(page.locator('.split-left .split-label-fact', { hasText: /^2$/ }), 'fleet loaded');
+      await tracker.waitForLocator(page.locator('.split-left .split-label-text', { hasText: /^2 on$/ }), 'fleet loaded');
 
       // Hold the fs.transfer reply in the browser until Activity has finished its own load, so the
       // job registers only after the list was read: the order a slow node or link produces.
