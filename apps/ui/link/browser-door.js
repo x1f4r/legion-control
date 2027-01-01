@@ -14,7 +14,11 @@ export function keepInterface({ nav = navigator, win = window } = {}) {
   const register = () => {
     // Out of the way of the first screen.
     timer = win.setTimeout(() => {
-      registered = nav.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
+      registered = nav.serviceWorker
+        .register('/sw.js', { updateViaCache: 'none' })
+        // Chrome now and then leaves a new worker waiting although it asked to take over.
+        .then((registration) => registration.waiting?.postMessage('take over'))
+        .catch(() => {});
     }, 2_000);
   };
   stopKeeping = () => {
