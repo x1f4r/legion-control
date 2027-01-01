@@ -312,8 +312,7 @@ filesTabTest(
     await openHolidayAsList(page, server);
 
     // 10. Select files + folder: size hidden when a folder is selected, shown when only sized files are selected.
-    await page.locator('.dock button[aria-label="More"]').click();
-    await page.locator('.sheet button.row', { hasText: 'Select' }).click();
+    await page.locator('.folder-select').click();
     await page.locator('.list a.row', { hasText: 'Raw' }).click();
     await page.locator('.list a.row', { hasText: 'Arrival.mp4' }).click();
     await page.locator('header.top h1', { hasText: '2 selected' }).waitFor();
@@ -429,11 +428,12 @@ filesTabTest(
     // 13. Kept in sync folder screen.
     await page.goto(`${server.url}/?mock#/files/@sync/sync-camera`, { waitUntil: 'domcontentloaded' });
     await page.locator('header.top h1', { hasText: 'Camera' }).waitFor();
-    await page.getByText('Getting 3 files · 410 MB left').waitFor();
-    await page.getByText('1 file has two versions').waitFor();
-    await page.getByText('6 deleted files · kept for 30 days').waitFor();
-    // Only the actively syncing copy (`studio`) has an amber dot.
-    assert.equal(await page.locator('.dot.busy').count(), 1);
+    await page.getByText('Getting 3 files, 410 MB left').waitFor();
+    await page.locator('.list button.row', { hasText: '1 file has two versions' }).waitFor();
+    await page.locator('.list button.row', { hasText: '6 deleted files' }).getByText('Kept for 30 days').waitFor();
+    // Amber means "needs a look": the file with two versions, and the copy that is still syncing.
+    assert.equal(await page.locator('button.row .dot.busy').count(), 1);
+    assert.equal(await page.locator('a.row .dot.busy').count(), 1);
     await assertNoToolNames(page, 'sync folder');
     await maybeFilesShot(page, '10-sync-folder', { alsoLight: true });
 
@@ -628,6 +628,64 @@ filesTabTest(
   },
 );
 
+const places = (page) =>
+  page
+    .locator('.split a.row, .split a.tile')
+    .evaluateAll((rows) => rows.map((row) => Math.round(row.getBoundingClientRect().top)).join());
+
+filesTabTest(
+  'wide window: heads sort, one menu opens beside its row, and choosing moves nothing',
+  { width: 1180, height: 760 },
+  async ({ server, page }) => {
+    await page.goto(`${server.url}/?mock#/files/tower//home/me/Documents`, { waitUntil: 'domcontentloaded' });
+    await page.locator('a.row', { hasText: 'README.md' }).waitFor();
+    const byName = ['Empty', 'broken-preview.jpg', 'long-log.txt', 'Passport.pdf', 'README.md'];
+    const largest = ['Empty', 'Passport.pdf', 'long-log.txt', 'broken-preview.jpg', 'README.md'];
+    const sorted = (want) =>
+      page.waitForFunction(
+        (list) =>
+          JSON.stringify([...document.querySelectorAll('.split-right a[data-entry-path]')].map((el) => el.getAttribute('aria-label'))) === list,
+        JSON.stringify(want),
+      );
+    await sorted(byName);
+
+    const unsorted = await places(page);
+    // A head sorts by its column, a second press turns it round, and the pressed one says which.
+    await page.getByRole('button', { name: 'Size', exact: true }).click();
+    await sorted(largest);
+    await page.locator('.file-head[aria-pressed="true"]', { hasText: 'Size' }).click();
+    await sorted(['Empty', ...largest.slice(1).reverse()]);
+    assert.equal(await places(page), unsorted, 'sorting reorders the rows and moves nothing else');
+    await page.getByRole('button', { name: 'Name', exact: true }).click();
+    await sorted(byName);
+
+    // Right click and the button at the end of the row open the same menu, next to that row.
+    const row = page.locator('a.row', { hasText: 'broken-preview.jpg' });
+    const box = await row.boundingBox();
+    await row.click({ button: 'right', position: { x: 200, y: 20 } });
+    const menu = page.locator('.sheet.files-menu');
+    await menu.waitFor();
+    const items = await menu.locator('button.row').allInnerTexts();
+    const at = await menu.boundingBox();
+    assert.ok(Math.abs(at.x - (box.x + 200)) < 12 && at.y - (box.y + 20) < 12, `menu opens at the pointer: ${JSON.stringify({ at, box })}`);
+    await page.keyboard.press('Escape');
+    await menu.waitFor({ state: 'detached' });
+    await row.hover();
+    await page.getByRole('button', { name: 'Options for broken-preview.jpg' }).click();
+    await menu.waitFor();
+    assert.deepEqual(await menu.locator('button.row').allInnerTexts(), items, 'one menu per item');
+    await page.keyboard.press('ArrowDown');
+    assert.equal(await page.evaluate(() => document.activeElement.innerText.trim()), 'Send to');
+    await page.keyboard.press('Escape');
+    await menu.waitFor({ state: 'detached' });
+
+    const before = await places(page);
+    await page.locator('.folder-select').click();
+    await page.locator('.selection-tools').waitFor();
+    assert.equal(await places(page), before, 'choosing files must not move them');
+  },
+);
+
 browserTest(
   'Files tab degrades cleanly against an old node with none of the new tools (?mock=old)',
   { timeout: 90_000 },
@@ -667,9 +725,13 @@ browserTest(
     await page.locator('.grid a.cell[aria-label="Arrival.mp4"]').waitFor();
     await page.locator('.dock button[aria-label="Show as list"]').click();
     await page.locator('.list a.row', { hasText: 'Arrival.mp4' }).waitFor();
-    // Client-side extension table still classifies kind plainly ("Video", "Picture", "Text").
-    await page.locator('.list a.row', { hasText: 'Arrival.mp4' }).getByText(/Video/).waitFor();
-    await page.locator('.list a.row', { hasText: 'IMG_2041.jpg' }).getByText(/Picture/).waitFor();
+    // Client-side extension table still classifies each kind: as its picture in the row, in words in its menu.
+    await page.locator('.list a.row', { hasText: 'Arrival.mp4' }).locator('.thumb[data-kind="video"]').waitFor();
+    await page.locator('.list a.row', { hasText: 'IMG_2041.jpg' }).locator('.thumb[data-kind="image"]').waitFor();
+    await page.getByRole('button', { name: 'Options for Arrival.mp4' }).click();
+    await page.locator('.sheet .sheet-sub', { hasText: /^\s*Video/ }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('.sheet').waitFor({ state: 'detached' });
     // No star indicator when fav.* absent.
     assert.equal(await page.locator('.list .star').count(), 0);
 
@@ -697,8 +759,7 @@ browserTest(
     await page.locator('.viewer-top button[aria-label="Close"]').click();
 
     // 4. Select two files and Send to (Copy only; "This phone" hidden without download).
-    await page.locator('.dock button[aria-label="More"]').click();
-    await page.locator('.sheet button.row', { hasText: 'Select' }).click();
+    await page.locator('.folder-select').click();
     await page.locator('.list a.row', { hasText: 'notes.txt' }).click();
     await page.locator('.list a.row', { hasText: 'Tickets.pdf' }).click();
     await page.locator('.dock .bar4 button', { hasText: 'Send to' }).click();
@@ -1687,7 +1748,8 @@ browserTest(
     await maybeOldShot(page, '03-old-files-documents');
 
     // 4. Client-side sort (Largest first) & kind filter (Pictures) work with zero server invalid_args.
-    await page.locator('.dock.tools button[aria-label^="Sort:"]').click();
+    await page.locator('.dock.tools button[aria-label="More"]').click();
+    await page.locator('.sheet button.row', { hasText: 'Sort and filter' }).click();
     const sortSheet = page.locator('.sheet');
     await sortSheet.waitFor();
     await sortSheet.locator('button.row', { hasText: 'Largest first' }).click();
@@ -1702,7 +1764,8 @@ browserTest(
     );
 
     // Filter by kind: Pictures.
-    await page.locator('.dock.tools button[aria-label^="Sort:"]').click();
+    await page.locator('.dock.tools button[aria-label="More"]').click();
+    await page.locator('.sheet button.row', { hasText: 'Sort and filter' }).click();
     const filterSheet = page.locator('.sheet');
     await filterSheet.waitFor();
     await filterSheet.locator('.chips button', { hasText: 'Pictures' }).click();

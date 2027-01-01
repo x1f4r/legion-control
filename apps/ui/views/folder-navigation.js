@@ -3,48 +3,65 @@ import { Icon } from '../icons.js';
 import { entryCategory, parentFilePath, selectAllEntries } from '../lib/files.js';
 import { routeHref } from '../lib/route.js';
 
-export function FolderPath({ machine, path, crumbs, onNavigate, onSelect, selecting }) {
+/** Starts choosing. While choosing by touch, it says how to take a whole range. */
+export function SelectSlot({ onSelect, selecting }) {
+  if (selecting) return html`<span class="range-hint"><small>Hold for range</small></span>`;
+  if (!onSelect) return null;
+  return html`
+    <button type="button" class="folder-select" onClick=${() => onSelect(null)}>Select</button>
+  `;
+}
+
+/**
+ * The folders above this one. The title already names the folder itself, so the path does not:
+ * at a machine's home only the machine is left to say.
+ */
+export function FolderPath({ machine, path, crumbs, onNavigate, onSelect = null, selecting = false, withSelect = true }) {
   const trail = useRef(null);
   useLayoutEffect(() => {
     const el = trail.current;
-    const reveal = () => { el.scrollLeft = el.scrollWidth; };
+    const mark = () => el.toggleAttribute('data-cut', el.scrollLeft > 1);
+    const reveal = () => { el.scrollLeft = el.scrollWidth; mark(); };
     reveal();
+    el.addEventListener('scroll', mark, { passive: true });
     // Select appears only after the listing arrives. Rotation can narrow the trail too.
     const observer = new ResizeObserver(reveal);
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      el.removeEventListener('scroll', mark);
+    };
   }, [machine, path, selecting, Boolean(onSelect)]);
   const parent = parentFilePath(path);
+  const above = crumbs.slice(0, -1);
+  // The machine and its home are one place. Only one of them is a link.
+  const homeFollows = crumbs[1]?.label === 'Home' || crumbs[1]?.label === '~';
   return html`
     <nav class="where folder-path" aria-label="Where this folder is">
       ${parent && html`
         <button type="button" class="folder-up" disabled=${selecting} aria-label="Up one folder" title="Up one folder"
           aria-keyshortcuts="Alt+ArrowUp Meta+ArrowUp"
           onClick=${() => onNavigate(machine, parent)}>
-          <${Icon} name="down" />
+          <${Icon} name="up" />
         </button>
       `}
       <span class="folder-trail" ref=${trail}>
-        ${crumbs.map((crumb, i) => html`
+        ${above.map((crumb, i) => html`
           ${i > 0 && html`<i aria-hidden="true">›</i>`}
-          <a
-            aria-current=${i === crumbs.length - 1 ? 'page' : undefined}
-            class=${i === crumbs.length - 1 ? 'current' : undefined}
-            href=${routeHref({ section: 'files', view: 'folder', machine, path: crumb.path })}
-            onClick=${(e) => {
-              e.preventDefault();
-              onNavigate(machine, crumb.path);
-            }}
-          >${crumb.label}</a>
+          ${crumb.isMachine && homeFollows
+            ? html`<span class="folder-machine">${crumb.label}</span>`
+            : html`
+                <a
+                  href=${routeHref({ section: 'files', view: 'folder', machine, path: crumb.path })}
+                  onClick=${(e) => {
+                    e.preventDefault();
+                    onNavigate(machine, crumb.path);
+                  }}
+                >${crumb.label}</a>
+              `}
         `)}
       </span>
-      ${selecting
-        ? html`<span class="range-hint"><small>Hold for range</small></span>`
-        : onSelect && html`
-            <button type="button" class="folder-select" onClick=${() => onSelect(null)}>
-              Select
-            </button>
-          `}
+      ${withSelect && html`<${SelectSlot} onSelect=${onSelect} selecting=${selecting} />`}
     </nav>
   `;
 }

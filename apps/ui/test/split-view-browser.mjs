@@ -399,12 +399,12 @@ const TABS = [
       await page.locator('.split-right .pane-title', { hasText: 'Home' }).waitFor();
       await page.locator('.split-right .split-fact', { hasText: /items/ }).waitFor();
       await page.locator('.split-right .split-body .list .row').first().waitFor();
-      // When PINNED is first, its label has no machines fact; "3 ON" sits on the MACHINES label.
-      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'PINNED');
+      // When Pinned is first, its label has no machines fact; "3 on" sits on the Machines label.
+      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'Pinned');
       assert.equal(await page.locator('.split-left .split-label-fact').count(), 0);
       assert.equal(
-        await page.locator('.split-left .label-row', { hasText: 'MACHINES' }).locator('.label-fact').innerText(),
-        '3 ON',
+        await page.locator('.split-left .label-row', { hasText: 'Machines' }).locator('.label-fact').innerText(),
+        '3 on',
       );
     },
     expectRightFactAlignedWithList: true,

@@ -21,6 +21,7 @@ import {
   detectFileCapabilities,
   entryCategory,
   entryIconName,
+  extensionFromName,
   filterEntries,
   folderDisplayName,
   formatFolderTotal,
@@ -28,7 +29,6 @@ import {
   formatShowingCount,
   isThumbEligible,
   parentFilePath,
-  plainCategoryLabel,
   selectionSummary,
   shouldDefaultToGrid,
   sizePresetBounds,
@@ -71,9 +71,10 @@ import {
   SyncBinSheet,
   SyncConflictsSheet,
 } from './files-sheets.js';
-import { FileName, FileNameList, FileNameSingle } from './file-name.js';
+import { FileName, FileNameList } from './file-name.js';
 import { FilesViewer } from './files-viewer.js';
-import { FolderPath, folderOrder, nextAfterDelete, useFolderNavigation } from './folder-navigation.js';
+import { sendWithinMachine } from '../lib/files-local.js';
+import { FolderPath, SelectSlot, folderOrder, nextAfterDelete, useFolderNavigation } from './folder-navigation.js';
 import { SplitView } from './split-view.js';
 
 const PAGE_SIZE = 200;
@@ -1071,6 +1072,18 @@ function VirtualFileGrid({
   `;
 }
 
+/** Letting go of a hold can click what opened under the finger, which closed it at once. */
+function ignoreClickOfThisPress() {
+  const swallow = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  const release = () => window.setTimeout(() => window.removeEventListener('click', swallow, true), 50);
+  window.addEventListener('click', swallow, { capture: true, once: true });
+  window.addEventListener('pointerup', release, { capture: true, once: true });
+  window.addEventListener('pointercancel', release, { capture: true, once: true });
+}
+
 function useItemLongPress(onTrigger, { disabled = false } = {}) {
   const timerRef = useRef(null);
   const firedRef = useRef(false);
@@ -1097,6 +1110,7 @@ function useItemLongPress(onTrigger, { disabled = false } = {}) {
         firedRef.current = true;
         timerRef.current = null;
         originRef.current = null;
+        ignoreClickOfThisPress();
         onTrigger(payload);
       }, LONG_PRESS_MS);
     },
@@ -1234,41 +1248,54 @@ function safeStorage() {
   }
 }
 
-function freeSpaceSub(machine) {
-  const disk = primaryDisk(machine?.sys?.disks);
-  const free = disk?.disk?.available != null ? `${formatBytes(disk.disk.available)} free` : '';
-  if (machine?.isLocalComputer && machine?.name !== PENDING_LOCAL_MACHINE_NAME) {
-    return free ? `This computer · ${free}` : 'This computer';
-  }
-  return free || 'On';
+function freeSpace(machine) {
+  const free = primaryDisk(machine?.sys?.disks)?.disk?.available;
+  return free != null ? `${formatBytes(free)} free` : '';
 }
 
 function offlineMachineSub(machine) {
-  if (machine.lastSeenAt) {
-    const ago = formatRelativeTime(machine.lastSeenAt);
-    if (ago) return `Off · last on ${ago}`;
-  }
-  return 'Off';
+  const ago = machine.lastSeenAt ? formatRelativeTime(machine.lastSeenAt) : '';
+  return ago && ago !== 'just now' ? `Last on ${ago}` : 'Off';
 }
 
-function entrySubtitle(entry, technical = false) {
-  if (entry.kind === 'dir') {
-    const parts = [
-      technical ? `dir${entry.mode ? ` · ${entry.mode}` : ''}` : 'Folder',
-      entry.mtime ? formatRelativeTime(entry.mtime) : null,
-    ].filter(Boolean);
-    return parts.join(' · ');
+/** The quiet second line on a phone. A folder gets one only when its date is what the list is about. */
+function entryDetail(entry, { technical = false, byDate = false } = {}) {
+  const when = entry.mtime ? formatRelativeTime(entry.mtime) : null;
+  if (technical) {
+    return [
+      entry.kind === 'dir' ? `dir ${entry.mode || ''}`.trim() : entry.mime || entryCategory(entry),
+      entry.kind !== 'dir' && entry.size != null ? exactSize(entry.size) : null,
+      when,
+    ]
+      .filter(Boolean)
+      .join(', ');
   }
-  const parts = [
-    technical ? entry.mime || entryCategory(entry) : plainCategoryLabel(entry),
-    entry.size != null
-      ? technical
-        ? `${formatBytes(entry.size)} (${entry.size} B)`
-        : formatBytes(entry.size)
-      : null,
-    entry.mtime ? formatRelativeTime(entry.mtime) : null,
-  ].filter(Boolean);
-  return parts.join(' · ');
+  if (entry.kind === 'dir') return byDate && when ? when : '';
+  return [entry.size != null ? formatBytes(entry.size) : null, when].filter(Boolean).join(', ');
+}
+
+function exactSize(bytes) {
+  const short = formatBytes(bytes);
+  return short === `${bytes} B` ? short : `${short} (${bytes} B)`;
+}
+
+/** What a technical person wants next to columns that already show size and date. */
+function entryTechDetail(entry) {
+  return entry.kind === 'dir'
+    ? `dir ${entry.mode || ''}`.trim()
+    : [entry.mime || entryCategory(entry), entry.size >= 1024 ? `${entry.size} B` : null].filter(Boolean).join(', ');
+}
+
+/** Says something about a synced folder only when it is not simply up to date. */
+function syncFolderSub(folder) {
+  const summary = withCommas(folder.summary);
+  const names = joinMemberNames(folder.members);
+  return !summary || /up to date$/i.test(summary) ? names : summary;
+}
+
+/** Sentences that arrive from a machine separate facts with a dot. Here a comma does. */
+function withCommas(sentence) {
+  return String(sentence || '').replaceAll(' · ', ', ');
 }
 
 function joinMemberNames(members) {
@@ -1609,33 +1636,135 @@ function useMultiMachineThumbs({ itemsByMachine, enabled, link, capsStore = null
 
 // ── Thumbnail box (fixed size, zero layout shift) ────────────────────────────────────────────
 
-function EntryThumb({ entry, thumbUrl, registerThumb = null }) {
+/** A place with nothing to list: what it is, why, and the one thing to do about it. */
+function FilesBlank({ icon = null, title = null, children = null, actions = null, className = '', late = false }) {
+  const cls = ['empty', 'files-blank', late ? 'late' : '', className].filter(Boolean).join(' ');
+  return html`
+    <div class=${cls} role="status">
+      ${icon ? html`<span class="files-blank-icon" aria-hidden="true"><${Icon} name=${icon} /></span>` : null}
+      ${title ? html`<strong>${title}</strong>` : null}
+      ${children ? html`<p class="path-wrap">${children}</p>` : null}
+      ${actions ? html`<div class="empty-actions">${actions}</div>` : null}
+    </div>
+  `;
+}
+
+/** What a thing is, at a glance: a solid folder, a picture of the file, or a tile with its kind. */
+function EntryThumb({ entry, thumbUrl, registerThumb = null, starred = false }) {
   const thumbRef = useRef(null);
-  const canThumb = entry.kind !== 'dir' && isThumbEligible(entry, { allowAudio: true });
+  const isDir = entry.kind === 'dir';
+  const canThumb = !isDir && isThumbEligible(entry, { allowAudio: true });
 
   useLayoutEffect(() => {
     if (!canThumb || !thumbRef.current || typeof registerThumb !== 'function') return undefined;
     return registerThumb(thumbRef.current, entry.path);
   }, [canThumb, entry.path, registerThumb]);
 
-  if (entry.kind === 'dir') {
-    return html`
-      <span class="thumb folder" aria-hidden="true">
-        <${Icon} name="files" />
-      </span>
-    `;
-  }
   return html`
     <span
-      class="thumb"
+      class=${isDir ? 'thumb folder' : 'thumb'}
       ref=${canThumb ? thumbRef : null}
+      data-kind=${entryCategory(entry)}
       data-thumb-path=${canThumb ? entry.path : undefined}
       aria-hidden="true"
     >
       ${thumbUrl
         ? html`<img src=${thumbUrl} alt="" loading="lazy" decoding="async" />`
-        : html`<${Icon} name=${entryIconName(entry)} />`}
+        : html`<${KindMark} entry=${entry} />`}
+      ${starred ? html`<i class="star"><${Icon} name="star" /></i>` : null}
     </span>
+  `;
+}
+
+/** Pages all look alike, so a document says which kind it is in its own letters. */
+function KindMark({ entry }) {
+  const ext = entryIconName(entry) === 'doc' ? extensionFromName(entry.name || entry.path || '') : '';
+  return ext && ext.length <= 4 ? html`<b class="kind-ext">${ext}</b>` : html`<${Icon} name=${entryIconName(entry)} />`;
+}
+
+/** The end of every row: its menu, or its tick while choosing. Both use one place, so nothing moves. */
+function RowMore({ name, onOpen }) {
+  return html`
+    <button
+      type="button"
+      class="btn icon row-more"
+      aria-label=${`Options for ${name}`}
+      aria-haspopup="dialog"
+      onClick=${onOpen}
+    >
+      <${Icon} name="more" />
+    </button>
+  `;
+}
+
+const SORT_HEADS = [
+  { sort: 'name', label: 'Name', order: 'asc' },
+  { sort: 'size', label: 'Size', order: 'desc' },
+  { sort: 'modified', label: 'Modified', order: 'desc' },
+];
+
+/** In a wide window: where this is, a search of it, list or grid, and the folder's menu. */
+function FolderTools({ machine, path, crumbs, name, mode, onNavigate, onSearch, onMode, onMore }) {
+  return html`
+    <div class="files-wide-tools">
+      <${FolderPath} machine=${machine} path=${path} crumbs=${crumbs} onNavigate=${onNavigate} withSelect=${false} />
+      <input
+        class="input plain"
+        type="search"
+        placeholder=${`Search in ${name}`}
+        aria-label=${`Search in ${name}`}
+        onKeyDown=${(e) => {
+          if (e.key !== 'Enter') return;
+          e.preventDefault();
+          onSearch(e.target.value, machine, path);
+        }}
+      />
+      <button
+        type="button"
+        class="btn icon"
+        aria-label=${mode === 'grid' ? 'Show as list' : 'Show as grid'}
+        onClick=${() => {
+          const next = mode === 'grid' ? 'list' : 'grid';
+          writeFolderViewMode(safeStorage(), machine, path, next);
+          onMode(next);
+        }}
+      >
+        <${Icon} name=${mode === 'grid' ? 'list' : 'grid'} />
+      </button>
+      <button type="button" class="btn icon" aria-label="More" onClick=${onMore}>
+        <${Icon} name="more" />
+      </button>
+    </div>
+  `;
+}
+
+/** Column heads over a list, the same three words as sort buttons over a grid. */
+function FolderHeads({ sortPref, mode, onSort, onSelect, selecting }) {
+  return html`
+    <div class=${mode === 'grid' ? 'file-heads' : 'file-heads columns'} role="group" aria-label="Sort by">
+      ${onSort
+        ? SORT_HEADS.map((head) => {
+            const active = sortPref.sort === head.sort;
+            const flipped = active && sortPref.order === 'asc' ? 'desc' : 'asc';
+            const order = active ? flipped : head.order;
+            return html`
+              <button
+                key=${head.sort}
+                type="button"
+                class=${`file-head split-label-text col-${head.sort}`}
+                aria-pressed=${active ? 'true' : 'false'}
+                aria-label=${active ? `${head.label}, ${sortDescription(sortPref)}` : head.label}
+                title=${`Sort ${sortDescription({ sort: head.sort, order })}`}
+                data-order=${active ? sortPref.order : undefined}
+                onClick=${() => onSort({ sort: head.sort, order })}
+              >
+                <span>${head.label}</span>
+              </button>
+            `;
+          })
+        : null}
+      <${SelectSlot} onSelect=${onSelect} selecting=${selecting} />
+    </div>
   `;
 }
 
@@ -1675,6 +1804,8 @@ function FolderGridCell({
       title=${entry.name}
       data-thumb-path=${canThumb ? entry.path : undefined}
       data-entry-path=${entry.path}
+      data-kind=${entryCategory(entry)}
+      draggable=${false}
       role=${selecting ? 'checkbox' : undefined}
       aria-checked=${selecting ? String(picked) : undefined}
       onPointerDown=${onPointerDown}
@@ -1686,7 +1817,7 @@ function FolderGridCell({
     >
       ${isDir
         ? html`
-            <${Icon} name="files" />
+            <span class="cell-folder" aria-hidden="true"><${Icon} name="files" /></span>
             <${FileName}
               className="cell-name"
               name=${entry.name}
@@ -1699,8 +1830,8 @@ function FolderGridCell({
         : thumbUrl
           ? html`<img src=${thumbUrl} alt=${entry.name} loading="lazy" decoding="async" />`
           : html`
-              <span class="cell-icon">
-                <${Icon} name=${entryIconName(entry)} />
+              <span class="cell-icon" data-kind=${entryCategory(entry)}>
+                <${KindMark} entry=${entry} />
                 <${FileName}
                   className="cell-name"
                   name=${entry.name}
@@ -1714,7 +1845,7 @@ function FolderGridCell({
       ${entry.duration_s != null
         ? html`<span class="len">${formatElapsed(entry.duration_s)}</span>`
         : null}
-      ${starred && !selecting ? html`<span class="cell-star" aria-label="Favourite">★</span>` : null}
+      ${starred && !selecting ? html`<span class="cell-star" role="img" aria-label="Favourite"><${Icon} name="star" /></span>` : null}
       ${selecting ? html`<span class="cell-check" aria-hidden="true"></span>` : null}
     </a>
   `;
@@ -1729,12 +1860,9 @@ export function FilesHome({
   recentFiles,
   caps,
   capsStore = null,
-  deviceNoun,
   link,
   thumbCache,
   wide,
-  hideSearch = false,
-  hideFirstLabel = false,
   activeView = null,
   activeMachine,
   activeSyncId,
@@ -1742,7 +1870,6 @@ export function FilesHome({
   onOpenFile,
   onOpenItemSheet = null,
   onOpenMissingFav = null,
-  onStartSearch,
 }) {
   const reachableMap = useMemo(() => new Map((machines || []).map((m) => [m.name, Boolean(m.reachable)])), [machines]);
   const pinned = useMemo(() => (favourites || []).filter((f) => f.pinned), [favourites]);
@@ -1762,8 +1889,9 @@ export function FilesHome({
   );
   const hasPinned = Boolean(caps?.hasFav && pinned.length > 0);
   const hasSync = Boolean(caps?.hasSync && syncFolders.length > 0);
+  // On wide the first heading is the pane's own label, level with the one on the right.
   const firstSection = hasPinned ? 'pinned' : hasSync ? 'sync' : 'machines';
-  const onlineMachineCount = (machines || []).filter((m) => m.reachable).length;
+  const headed = (section) => !(wide && firstSection === section);
 
   const allowPinnedAudio = Boolean(capsStore || caps?.hasAudioThumb);
   const pinnedByMachine = useMemo(() => {
@@ -1791,30 +1919,11 @@ export function FilesHome({
   });
 
   return html`
-    <div>
-      ${wide && !hideSearch
-        ? html`
-            <div class="search-row">
-              <input
-                class="input plain"
-                type="search"
-                placeholder="Search all machines"
-                aria-label="Search all machines"
-                onKeyDown=${(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    onStartSearch(e.target.value);
-                  }
-                }}
-              />
-            </div>
-          `
-        : null}
-
+    <div class="files-home">
       ${hasPinned
         ? html`
-            ${!(hideFirstLabel && firstSection === 'pinned') ? html`<p class="label">Pinned</p>` : null}
-            <${FileNameList} className="tiles" lines=${2}>
+            ${headed('pinned') ? html`<p class="label">Pinned</p>` : null}
+            <${FileNameList} className="tiles pins" lines=${2}>
               ${pinned.map((item, idx) => {
                 const label = item.label || baseFileName(item.path);
                 const prevLabel = idx > 0 ? pinned[idx - 1].label || baseFileName(pinned[idx - 1].path) : null;
@@ -1834,6 +1943,7 @@ export function FilesHome({
                     key=${item.id}
                     class=${missing ? 'tile missing' : 'tile'}
                     href=${href}
+                    draggable=${false}
                     aria-label=${label}
                     title=${label}
                     onPointerDown=${(e) => pinnedLongPress.start(e, item)}
@@ -1860,11 +1970,7 @@ export function FilesHome({
                       }
                     }}
                   >
-                    <span class="thumb" aria-hidden="true">
-                      ${thumbUrl
-                        ? html`<img src=${thumbUrl} alt="" />`
-                        : html`<${Icon} name=${item.kind === 'dir' ? 'files' : entryIconName(item)} />`}
-                    </span>
+                    <${EntryThumb} entry=${{ ...item, name: label }} thumbUrl=${thumbUrl} />
                     <${FileName}
                       as="strong"
                       name=${label}
@@ -1873,7 +1979,7 @@ export function FilesHome({
                       lines=${2}
                       titleOnHover=${false}
                     />
-                    <span>${missing ? missingReasonSubtitle(item) : item.machine}</span>
+                    <span class="tile-where">${missing ? missingReasonSubtitle(item) : item.machine}</span>
                   </a>
                 `;
               })}
@@ -1883,7 +1989,7 @@ export function FilesHome({
 
       ${hasSync
         ? html`
-            ${!(hideFirstLabel && firstSection === 'sync') ? html`<p class="label">Kept in sync</p>` : null}
+            ${headed('sync') ? html`<p class="label">Kept in sync</p>` : null}
             <${FileNameList} className="list" lines=${2}>
               ${syncFolders.map((sf, idx) => {
                 const href = routeHref({ section: 'files', view: 'sync', syncId: sf.id });
@@ -1902,7 +2008,7 @@ export function FilesHome({
                       onNavigate(href);
                     }}
                   >
-                    <span class="thumb folder" aria-hidden="true"><${Icon} name="sync" /></span>
+                    <${EntryThumb} entry=${{ kind: 'dir' }} />
                     <span class="body">
                       <${FileName}
                         className="title fn-title"
@@ -1912,9 +2018,8 @@ export function FilesHome({
                         lines=${2}
                         titleOnHover=${false}
                       />
-                      <span class="sub">${sf.summary || `${joinMemberNames(sf.members)} · Up to date`}</span>
+                      <span class="sub wrap">${syncFolderSub(sf)}</span>
                     </span>
-                    <span class="chev" aria-hidden="true">›</span>
                   </a>
                 `;
               })}
@@ -1922,103 +2027,72 @@ export function FilesHome({
           `
         : null}
 
-      ${!(hideFirstLabel && firstSection === 'machines')
-        ? wide && machines.length > 0
-          ? html`
-              <p class="label label-row">
-                <span>Machines</span>
-                <span class="label-fact">${onlineMachineCount} on</span>
-              </p>
-            `
-          : html`<p class="label">Machines</p>`
+      ${headed('machines')
+        ? html`
+            <p class="label label-row">
+              <span>Machines</span>
+              ${wide && machines.length > 0
+                ? html`<span class="label-fact">${machines.filter((m) => m.reachable).length} on</span>`
+                : null}
+            </p>
+          `
         : null}
       <div class="list">
         ${machines.map((m) => {
           const href = routeHref({ section: 'files', view: 'folder', machine: m.name, path: '~' });
-          const selected = wide && activeMachine === m.name;
-          if (!m.reachable) {
-            return html`
-              <a
-                key=${m.name}
-                class=${selected ? 'row off selected' : 'row off'}
-                href=${href}
-                onClick=${(e) => {
-                  e.preventDefault();
-                  onNavigate(href);
-                }}
-              >
-                <span class="dot off" aria-hidden="true"></span>
-                <span class="body">
-                  <span class="title"><${MachineName} name=${m.name} /></span>
-                  <span class="sub">${offlineMachineSub(m)}</span>
-                </span>
-                <span class="chev" aria-hidden="true">›</span>
-              </a>
-            `;
-          }
+          const cls = ['row', m.reachable ? '' : 'off', wide && activeMachine === m.name ? 'selected' : '']
+            .filter(Boolean)
+            .join(' ');
           return html`
             <a
               key=${m.name}
-              class=${selected ? 'row selected' : 'row'}
+              class=${cls}
               href=${href}
+              draggable=${false}
               onClick=${(e) => {
                 e.preventDefault();
                 onNavigate(href);
               }}
             >
-              <span class="dot" aria-hidden="true"></span>
+              <span class=${m.reachable ? 'dot' : 'dot off'} aria-hidden="true"></span>
               <span class="body">
                 <span class="title"><${MachineName} name=${m.name} /></span>
-                <span class="sub">${freeSpaceSub(m)}</span>
+                ${m.isLocalComputer && m.name !== PENDING_LOCAL_MACHINE_NAME
+                  ? html`<span class="sub">This computer</span>`
+                  : null}
               </span>
-              <span class="chev" aria-hidden="true">›</span>
+              <span class="row-fact">${m.reachable ? freeSpace(m) : offlineMachineSub(m)}</span>
             </a>
           `;
         })}
       </div>
 
-      <p class="label">More</p>
-      <div class="list">
-        ${caps?.hasFav
-          ? html`
+      <div class="list files-shortcuts">
+        ${[
+          caps?.hasFav && { view: 'favourites', label: 'Favourites', icon: 'star', count: favourites.length },
+          { view: 'recent', label: 'Recent', icon: 'timer', count: recentFiles.length },
+        ]
+          .filter(Boolean)
+          .map((place) => {
+            const href = `#/files/@${place.view}`;
+            const selected = wide && activeView === place.view;
+            return html`
               <a
-                class=${wide && activeView === 'favourites' ? 'row selected' : 'row'}
-                href="#/files/@favourites"
-                aria-current=${wide && activeView === 'favourites' ? 'page' : undefined}
+                key=${place.view}
+                class=${selected ? 'row selected' : 'row'}
+                href=${href}
+                aria-current=${selected ? 'page' : undefined}
                 onClick=${(e) => {
                   e.preventDefault();
-                  onNavigate('#/files/@favourites');
+                  onNavigate(href);
                 }}
               >
-                <span class="body">
-                  <span class="title">Favourites</span>
-                  <span class="sub">
-                    ${favourites.length === 1 ? '1 file or folder' : `${favourites.length} files and folders`}
-                  </span>
-                </span>
-                <span class="chev" aria-hidden="true">›</span>
+                <span class="place-icon" aria-hidden="true"><${Icon} name=${place.icon} /></span>
+                <span class="body"><span class="title">${place.label}</span></span>
+                ${place.count > 0 ? html`<span class="row-fact">${place.count}</span>` : null}
               </a>
-            `
-          : null}
-        <a
-          class=${wide && activeView === 'recent' ? 'row selected' : 'row'}
-          href="#/files/@recent"
-          aria-current=${wide && activeView === 'recent' ? 'page' : undefined}
-          onClick=${(e) => {
-            e.preventDefault();
-            onNavigate('#/files/@recent');
-          }}
-        >
-          <span class="body">
-            <span class="title">Recent</span>
-            <span class="sub">
-              ${recentFiles.length > 0
-                ? `${recentFiles.length} opened on this ${deviceNoun}`
-                : `Opened on this ${deviceNoun}`}
-            </span>
-          </span>
-          <span class="chev" aria-hidden="true">›</span>
-        </a>
+            `;
+          })}
       </div>
     </div>
   `;
@@ -2076,12 +2150,12 @@ export function FolderBrowser({
   onUpload,
   onGoHome,
   onOpenSearch,
-  onOpenSort,
-  onToggleView,
-  onOpenMore,
   embedded = false,
   wide = false,
   hideWideChrome = false,
+  onSort = null,
+  onMode = null,
+  onMore = null,
   reloadToken = 0,
   returnTarget = null,
   onReturnHandled = null,
@@ -2966,34 +3040,28 @@ export function FolderBrowser({
 
   if (!reachable || error?.code === 'unreachable') {
     return html`
-      <div>
-        <div class="notice">
-          <strong>${machine} is off.</strong>
-          <span>
-            ${isWaking
-              ? `Waking ${machine}… This folder will reopen here when it answers.`
-              : offlineMachineSub(machineObj || { name: machine })}
-          </span>
-        </div>
-        ${machineObj?.canWake && canWake && onEnsureAwake
+      <${FilesBlank}
+        icon="power"
+        title=${`${machine} is off.`}
+        actions=${machineObj?.canWake && canWake && onEnsureAwake
           ? html`
-              <div class="actions">
-                <button
-                  type="button"
-                  class="btn primary"
-                  disabled=${isWaking}
-                  onClick=${() =>
-                    onEnsureAwake(machineObj, {
-                      kind: 'files',
-                      label: 'open its files',
-                    })}
-                >
-                  ${isWaking ? `Waking ${machine}…` : `Wake ${machine}`}
-                </button>
-              </div>
+              <button
+                type="button"
+                class="btn primary"
+                disabled=${isWaking}
+                onClick=${() => onEnsureAwake(machineObj, { kind: 'files', label: 'open its files' })}
+              >
+                ${isWaking ? `Waking ${machine}…` : `Wake ${machine}`}
+              </button>
             `
           : null}
-      </div>
+      >
+        ${isWaking
+          ? 'This folder opens here when it answers.'
+          : machineObj && offlineMachineSub(machineObj) !== 'Off'
+            ? `${offlineMachineSub(machineObj)}.`
+            : null}
+      <//>
     `;
   }
 
@@ -3033,16 +3101,20 @@ export function FolderBrowser({
             viewer: { machine, path: entry.path },
           });
 
-    const rowCls = ['row', picked ? 'picked' : '', justAddedPaths.has(entry.path) ? 'just-added' : '']
+    const detail = entryDetail(entry, { technical, byDate: sortPref.sort === 'modified' });
+    const rowCls = ['row', 'file-row', picked ? 'picked' : '', justAddedPaths.has(entry.path) ? 'just-added' : '']
       .filter(Boolean)
       .join(' ');
     const rowEl = html`
       <a
         class=${rowCls}
         data-entry-path=${entry.path}
+        data-kind=${entryCategory(entry)}
         href=${href}
         aria-label=${entry.name}
+        aria-description=${[entryDetail(entry, { byDate: true }), starred ? 'favourite' : ''].filter(Boolean).join(', ') || undefined}
         title=${entry.name}
+        draggable=${false}
         role=${selecting ? 'checkbox' : undefined}
         aria-checked=${selecting ? String(picked) : undefined}
         onPointerDown=${(e) => entryLongPress.start(e, entry)}
@@ -3052,7 +3124,7 @@ export function FolderBrowser({
         onContextMenu=${(e) => entryLongPress.contextMenu(e, entry)}
         onClick=${(e) => handleEntryTap(e, entry)}
       >
-        <${EntryThumb} entry=${entry} thumbUrl=${thumbUrl} registerThumb=${registerThumb} />
+        <${EntryThumb} entry=${entry} thumbUrl=${thumbUrl} registerThumb=${registerThumb} starred=${starred} />
         <span class="body">
           <${FileName}
             className=${technical ? 'title mono fn-title' : 'title fn-title'}
@@ -3062,17 +3134,19 @@ export function FolderBrowser({
             lines=${2}
             titleOnHover=${false}
           />
-          <span class="sub">${entrySubtitle(entry, technical)}</span>
+          ${detail ? html`<span class="sub sub-narrow">${detail}</span>` : null}
+          ${technical ? html`<span class="sub sub-wide">${entryTechDetail(entry)}</span>` : null}
         </span>
-        <span class="entry-state">
-          ${selecting
-            ? html`<span class="check" aria-hidden="true"></span>`
-            : html`
-                ${starred ? html`<span class="star" aria-label="Favourite">★</span>` : null}
-                ${entry.kind === 'dir' ? html`<span class="chev" aria-hidden="true">›</span>` : null}
-              `}
-        </span>
+        <span class="col col-size">${entry.kind !== 'dir' && entry.size != null ? formatBytes(entry.size) : ''}</span>
+        <span class="col col-modified">${entry.mtime ? formatRelativeTime(entry.mtime) : ''}</span>
+        ${selecting ? html`<span class="check" aria-hidden="true"></span>` : null}
       </a>
+      ${!selecting && onOpenItemSheet
+        ? html`<${RowMore}
+            name=${entry.name}
+            onOpen=${() => onOpenItemSheet(machine, entry, { canSelect: Boolean(onStartSelectWith) })}
+          />`
+        : null}
     `;
 
     if (selecting) {
@@ -3197,68 +3271,29 @@ export function FolderBrowser({
     `;
   }
 
-  const inlineTools = wide && !selecting && !hideWideChrome;
   const atMachineFilesRoot =
     !path || path === '~' || (homePath && resolvedPath === homePath) || isMachineFilesRoot(resolvedPath);
-  const wideFolderHeading = folderDisplayName(resolvedPath, { technical, homePath });
 
   return html`
     <div ref=${browserRootRef} data-no-swipe="true">
-      ${wide && !embedded && !hideWideChrome
+      ${embedded && wide && onMore
         ? html`
-            <div class="files-wide-head">
-              <h2 aria-label=${wideFolderHeading} title=${wideFolderHeading}>
-                <${FileNameSingle} name=${wideFolderHeading} lines=${1} titleOnHover=${false} />
-              </h2>
-              ${totalCount != null && totalCount > 0
-                ? html`<span class="dim">${formatFolderTotal(totalCount, totalExact)}</span>`
-                : null}
-            </div>
+            <${FolderTools}
+              machine=${machine}
+              path=${resolvedPath}
+              crumbs=${crumbs}
+              name=${folderDisplayName(resolvedPath, { technical, homePath })}
+              mode=${effectiveMode}
+              onNavigate=${onNavigateFolder}
+              onSearch=${onOpenSearch}
+              onMode=${onMode}
+              onMore=${onMore}
+            />
+            ${entries.length > 0
+              ? html`<div class="inline-heads"><${FolderHeads} sortPref=${sortPref} mode=${effectiveMode} onSort=${onSort} /></div>`
+              : null}
           `
-        : null}
-
-      ${inlineTools
-        ? html`
-            <div class="files-wide-tools">
-              <input
-                class="input plain"
-                type="search"
-                placeholder=${`Search in ${folderDisplayName(resolvedPath, { technical, homePath })}`}
-                aria-label=${`Search in ${folderDisplayName(resolvedPath, { technical, homePath })}`}
-                onKeyDown=${(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    if (onOpenSearch) onOpenSearch(e.target.value, machine, resolvedPath);
-                  }
-                }}
-              />
-              <button
-                type="button"
-                class="btn icon"
-                aria-label=${kindFilter
-                  ? `Sort: ${sortDescription(sortPref)}, showing ${KIND_FILTER_LABELS[kindFilter] || kindFilter}`
-                  : `Sort: ${sortDescription(sortPref)}`}
-                aria-pressed=${kindFilter ? 'true' : 'false'}
-                onClick=${onOpenSort}
-              >
-                <${Icon} name="sort" />
-              </button>
-              <button
-                type="button"
-                class="btn icon"
-                aria-label=${effectiveMode === 'grid' ? 'Show as list' : 'Show as grid'}
-                onClick=${onToggleView}
-              >
-                <${Icon} name=${effectiveMode === 'grid' ? 'list' : 'grid'} />
-              </button>
-              <button type="button" class="btn icon" aria-label="More" onClick=${onOpenMore}>
-                <${Icon} name="more" />
-              </button>
-            </div>
-          `
-        : null}
-
-      ${!hideWideChrome
+        : !hideWideChrome
         ? html`
             <${FolderPath} machine=${machine} path=${resolvedPath} crumbs=${crumbs}
               onNavigate=${onNavigateFolder} onSelect=${entries.length > 0 && onStartSelectWith} selecting=${selecting} />
@@ -3294,16 +3329,13 @@ export function FolderBrowser({
 
       ${error?.code === 'denied'
         ? html`
-            <div class="empty">
-              <p>You're not allowed to open this folder.</p>
-              ${onGoHome
-                ? html`
-                    <div class="empty-actions">
-                      <button type="button" class="btn small" onClick=${onGoHome}>Back to Files</button>
-                    </div>
-                  `
+            <${FilesBlank}
+              icon="files"
+              title="You're not allowed to open this folder."
+              actions=${onGoHome
+                ? html`<button type="button" class="btn" onClick=${onGoHome}>Back to Files</button>`
                 : null}
-            </div>
+            />
           `
         : isFileNotFoundError(error)
           ? (() => {
@@ -3317,18 +3349,12 @@ export function FolderBrowser({
                 ? `${folderName} is not in ${formatPathForDisplay(directParent, { technical })} on ${machine} any more. It may have been moved, renamed or deleted.`
                 : `${formatPathForDisplay(targetPath, { technical })} is not on ${machine} any more. It may have been moved, renamed or deleted.`;
               return html`
-                <div class="folder-not-found" role="status">
-                  <div class="folder-not-found-icon" aria-hidden="true">
-                    <${Icon} name="files" />
-                  </div>
-                  <strong>This folder is no longer at this path</strong>
-                  <p class="path-wrap">${body}</p>
-                  <div class="folder-not-found-actions">
-                    <button
-                      type="button"
-                      class="btn primary"
-                      onClick=${() => onNavigateFolder(machine, goTarget)}
-                    >
+                <${FilesBlank}
+                  className="folder-not-found"
+                  icon="search"
+                  title="This folder is no longer at this path"
+                  actions=${html`
+                    <button type="button" class="btn primary" onClick=${() => onNavigateFolder(machine, goTarget)}>
                       ${goLabel}
                     </button>
                     <a
@@ -3345,67 +3371,57 @@ export function FolderBrowser({
                     >
                       Find it
                     </a>
-                  </div>
-                </div>
+                  `}
+                >
+                  ${body}
+                <//>
               `;
             })()
           : error
-            ? html`<${Notice} error=${error} technical=${technical} deviceNoun=${deviceNoun} />`
+            ? html`
+                <${Notice} error=${error} technical=${technical} deviceNoun=${deviceNoun} />
+                <div class="actions files-retry">
+                  <button type="button" class="btn" onClick=${() => runDirectoryFetch()}>Try again</button>
+                </div>
+              `
             : null}
 
       ${error?.code === 'denied' || isFileNotFoundError(error)
         ? null
         : loading && rawEntries.length === 0
-          ? html`<div class="empty">Loading folder…</div>`
+          ? html`<${FilesBlank} late=${true}>Loading folder…<//>`
           : entries.length === 0 && !error
             ? kindFilter
               ? html`
-                  <div class="empty">
-                    <p>No ${(KIND_FILTER_LABELS[kindFilter] || kindFilter).toLowerCase()} in this folder.</p>
-                    ${onClearKindFilter
-                      ? html`
-                          <div class="empty-actions">
-                            <button type="button" class="btn small" onClick=${onClearKindFilter}>
-                              Show all
-                            </button>
-                          </div>
-                        `
-                      : null}
-                  </div>
+                  <${FilesBlank}>
+                    No ${(KIND_FILTER_LABELS[kindFilter] || kindFilter).toLowerCase()} in this folder.
+                  <//>
                 `
               : html`
-                <div class="empty">
-                  <p>This folder is empty.</p>
-                  ${(caps?.hasMkdir && onNewFolder) || (caps?.hasUpload && onUpload)
-                    ? html`
-                        <div class="empty-actions">
-                          ${caps?.hasMkdir && onNewFolder
-                            ? html`
-                                <button
-                                  type="button"
-                                  class="btn small"
-                                  onClick=${() => onNewFolder(machine, resolvedPath)}
-                                >
-                                  New folder
-                                </button>
-                              `
-                            : null}
+                  <${FilesBlank}
+                    icon="files"
+                    actions=${(caps?.hasMkdir && onNewFolder) || (caps?.hasUpload && onUpload)
+                      ? html`
                           ${caps?.hasUpload && onUpload
                             ? html`
-                                <button
-                                  type="button"
-                                  class="btn small"
-                                  onClick=${() => onUpload(machine, resolvedPath)}
-                                >
+                                <button type="button" class="btn" onClick=${() => onUpload(machine, resolvedPath)}>
                                   Add from this ${deviceNoun}
                                 </button>
                               `
                             : null}
-                        </div>
-                      `
-                    : null}
-                </div>
-              `
+                          ${caps?.hasMkdir && onNewFolder
+                            ? html`
+                                <button type="button" class="btn" onClick=${() => onNewFolder(machine, resolvedPath)}>
+                                  New folder
+                                </button>
+                              `
+                            : null}
+                        `
+                      : null}
+                  >
+                    This folder is empty.
+                  <//>
+                `
             : effectiveMode === 'grid'
               ? renderGrid()
               : html`
@@ -3450,9 +3466,9 @@ export function FolderBrowser({
         : null}
       ${refreshFailures > 1 && html`
         <div class="folder-retry" role="status">
-          <span>Showing the last folder listing</span>
+          <span>Not refreshed. This list may be old.</span>
           <button type="button" class="btn small" onClick=${() => coalescedRef.current?.trigger({ highlightNew: false })}>
-            Retry
+            Try again
           </button>
         </div>
       `}
@@ -3817,11 +3833,7 @@ export function FilesSearchView({
     return html`
       <div>
         ${wideFilterBar}
-        <div class="empty">
-          ${scopeMachine
-            ? `Type a name or pick a kind ${wide ? 'above' : 'below'} to search in ${folderDisplayName(scopePath, { technical })}.`
-            : `Type a name or pick a kind ${wide ? 'above' : 'below'} to search across your machines.`}
-        </div>
+        <${FilesBlank} icon="search">Type a name or pick a kind.<//>
       </div>
     `;
   }
@@ -3839,21 +3851,17 @@ export function FilesSearchView({
       ${wideFilterBar}
       ${error ? html`<${Notice} error=${error} />` : null}
       ${searching && Object.keys(resultsByMachine).length === 0
-        ? html`<div class="empty">Searching…</div>`
+        ? html`<${FilesBlank} late=${true}>Searching…<//>`
         : !searching && !anyPending && totalMatches === 0
           ? html`
-              <div class="empty">
-                <p>Nothing found. Try a shorter word or fewer filters.</p>
-                ${hasActiveFilters && onClearFilters
-                  ? html`
-                      <div class="empty-actions">
-                        <button type="button" class="btn small" onClick=${onClearFilters}>
-                          Clear filters
-                        </button>
-                      </div>
-                    `
+              <${FilesBlank}
+                icon="search"
+                actions=${hasActiveFilters && onClearFilters
+                  ? html`<button type="button" class="btn" onClick=${onClearFilters}>Clear filters</button>`
                   : null}
-              </div>
+              >
+                Nothing found. Try a shorter word or fewer filters.
+              <//>
             `
           : machineOrder.map((mName) => {
               const items = resultsByMachine[mName];
@@ -3861,7 +3869,7 @@ export function FilesSearchView({
                 return html`
                   <div key=${mName}>
                     <p class="label">${mName}</p>
-                    <div class="empty">Searching…</div>
+                    <p class="search-note late">Searching…</p>
                   </div>
                 `;
               }
@@ -3872,12 +3880,8 @@ export function FilesSearchView({
                   <${FileNameList} className="list" lines=${2} dim=${false}>
                     ${items.map((entry, idx) => {
                       const parent = parentFilePath(entry.path) || '~';
-                      const sub = [
-                        formatPathForDisplay(parent, { technical }),
-                        entry.kind !== 'dir' && entry.size != null ? formatBytes(entry.size) : null,
-                      ]
-                        .filter(Boolean)
-                        .join(' · ');
+                      const where = formatPathForDisplay(parent, { technical });
+                      const size = entry.kind !== 'dir' && entry.size != null ? formatBytes(entry.size) : '';
                       const machineHasFav = capsStore ? capsStore.hasTool(mName, 'fav.list') : caps?.hasFav;
                       const starred = machineHasFav && favKeySet.has(`${mName}\0${entry.path}`);
                       const thumbHit = thumbCache.get(thumbCacheKey(mName, entry.path, entry.mtime || '', 128));
@@ -3886,9 +3890,9 @@ export function FilesSearchView({
                       const nextName = idx + 1 < items.length ? items[idx + 1].name : null;
                       const hitPayload = { machine: mName, entry };
                       return html`
+                        <div class="entry-line" key=${entry.path}>
                         <a
-                          key=${entry.path}
-                          class="row"
+                          class="row file-row"
                           aria-label=${entry.name}
                           title=${entry.name}
                           href=${entry.kind === 'dir'
@@ -3906,7 +3910,7 @@ export function FilesSearchView({
                             else onOpenFile(mName, entry, items);
                           }}
                         >
-                          <${EntryThumb} entry=${entry} thumbUrl=${thumbUrl} />
+                          <${EntryThumb} entry=${entry} thumbUrl=${thumbUrl} starred=${starred} />
                           <span class="body">
                             <${FileName}
                               className=${technical ? 'title mono fn-title' : 'title fn-title'}
@@ -3918,10 +3922,16 @@ export function FilesSearchView({
                               highlight=${q}
                               titleOnHover=${false}
                             />
-                            <span class="sub">${sub}</span>
+                            <span class="sub sub-narrow">${[where, size].filter(Boolean).join(', ')}</span>
+                            <span class="sub sub-wide">${where}</span>
                           </span>
-                          ${starred ? html`<span class="star" aria-label="Favourite">★</span>` : null}
+                          <span class="col col-size">${size}</span>
+                          <span class="col col-modified">${entry.mtime ? formatRelativeTime(entry.mtime) : ''}</span>
                         </a>
+                        ${onOpenItemSheet
+                          ? html`<${RowMore} name=${entry.name} onOpen=${() => onOpenItemSheet(mName, entry)} />`
+                          : null}
+                        </div>
                       `;
                     })}
                   <//>
@@ -3960,22 +3970,21 @@ function FavouritesView({
   caps,
 }) {
   const reachableMap = useMemo(() => new Map((machines || []).map((m) => [m.name, Boolean(m.reachable)])), [machines]);
-  const favLongPress = useItemLongPress(
-    useCallback(
-      (item) => {
-        if (!onOpenItemSheet || !item) return;
-        onOpenItemSheet(item.machine, {
-          name: item.label || baseFileName(item.path),
-          path: item.path,
-          kind: item.kind || 'file',
-          category: item.category,
-        });
-      },
-      [onOpenItemSheet],
-    ),
+  const favMenu = useCallback(
+    (item) => {
+      if (!onOpenItemSheet || !item) return;
+      onOpenItemSheet(item.machine, {
+        name: item.label || baseFileName(item.path),
+        path: item.path,
+        kind: item.kind || 'file',
+        category: item.category,
+      });
+    },
+    [onOpenItemSheet],
   );
+  const favLongPress = useItemLongPress(favMenu);
   if (!favourites || favourites.length === 0) {
-    return html`<div class="empty">Star files or folders to find them quickly from any device.</div>`;
+    return html`<${FilesBlank} icon="star">Star a file or folder to find it here from any device.<//>`;
   }
   return html`
     <${FileNameList} className="list" lines=${2}>
@@ -3987,16 +3996,14 @@ function FavouritesView({
         const missing = isFavouriteMissing(item, reachableMap);
         const sub = missing
           ? missingReasonSubtitle(item)
-          : [item.machine, formatPathForDisplay(item.path, { technical }), item.pinned ? 'Pinned' : null]
-              .filter(Boolean)
-              .join(' · ');
+          : `${item.machine}, ${formatPathForDisplay(parentFilePath(item.path) || item.path, { technical })}`;
         const href =
           item.kind === 'dir'
             ? routeHref({ section: 'files', view: 'folder', machine: item.machine, path: item.path })
             : routeHref({ section: 'files', view: 'favourites', viewer: { machine: item.machine, path: item.path } });
         const rowEl = html`
           <a
-            class=${missing ? 'row missing' : 'row'}
+            class=${missing ? 'row file-row missing' : 'row file-row'}
             href=${href}
             aria-label=${label}
             title=${label}
@@ -4022,9 +4029,7 @@ function FavouritesView({
                 });
             }}
           >
-            <span class=${item.kind === 'dir' ? 'thumb folder' : 'thumb'} aria-hidden="true">
-              <${Icon} name=${item.kind === 'dir' ? 'files' : entryIconName(item)} />
-            </span>
+            <${EntryThumb} entry=${{ ...item, name: label }} />
             <span class="body">
               <${FileName}
                 className="title fn-title"
@@ -4036,10 +4041,14 @@ function FavouritesView({
               />
               <span class="sub">${sub}</span>
             </span>
-            <span class="star" aria-label="Favourite">★</span>
+            ${item.pinned && !missing ? html`<span class="row-fact">Pinned</span>` : null}
           </a>
+          <${RowMore}
+            name=${label}
+            onOpen=${() => (missing && onOpenMissing ? onOpenMissing(item) : favMenu(item))}
+          />
         `;
-        if (!caps?.hasFavWrite) return html`<div key=${item.id}>${rowEl}</div>`;
+        if (!caps?.hasFavWrite) return html`<div class="entry-line" key=${item.id}>${rowEl}</div>`;
         return html`
           <${SwipeRow}
             key=${item.id}
@@ -4082,24 +4091,23 @@ function RecentView({
     }
   }, [onCheckRecents, recentFiles]);
 
-  const recentLongPress = useItemLongPress(
-    useCallback(
-      (item) => {
-        if (!onOpenItemSheet || !item) return;
-        onOpenItemSheet(item.machine, {
-          name: item.name || baseFileName(item.path),
-          path: item.path,
-          kind: item.kind || 'file',
-          category: item.category,
-          size: item.size,
-          mtime: item.mtime,
-        });
-      },
-      [onOpenItemSheet],
-    ),
+  const recentMenu = useCallback(
+    (item) => {
+      if (!onOpenItemSheet || !item) return;
+      onOpenItemSheet(item.machine, {
+        name: item.name || baseFileName(item.path),
+        path: item.path,
+        kind: item.kind || 'file',
+        category: item.category,
+        size: item.size,
+        mtime: item.mtime,
+      });
+    },
+    [onOpenItemSheet],
   );
+  const recentLongPress = useItemLongPress(recentMenu);
   if (!recentFiles || recentFiles.length === 0) {
-    return html`<div class="empty">Files you open on this ${deviceNoun} appear here.</div>`;
+    return html`<${FilesBlank} icon="timer">Files you open on this ${deviceNoun} appear here.<//>`;
   }
   return html`
     <${FileNameList} className="list" lines=${2}>
@@ -4113,17 +4121,11 @@ function RecentView({
           (!reachableMap.has(item.machine) || reachableMap.get(item.machine));
         const sub = missing
           ? 'Moved or deleted'
-          : [
-              item.machine,
-              item.size != null ? formatBytes(item.size) : null,
-              item.openedAt ? formatRelativeTime(item.openedAt) : null,
-            ]
-              .filter(Boolean)
-              .join(' · ');
+          : item.machine;
         return html`
+          <div class="entry-line" key=${`${item.machine}:${item.path}`}>
           <a
-            key=${`${item.machine}:${item.path}`}
-            class=${missing ? 'row missing' : 'row'}
+            class=${missing ? 'row file-row missing' : 'row file-row'}
             href=${routeHref({ section: 'files', view: 'recent', viewer: { machine: item.machine, path: item.path } })}
             aria-label=${label}
             title=${label}
@@ -4142,9 +4144,7 @@ function RecentView({
               onOpenFile(item.machine, item);
             }}
           >
-            <span class="thumb" aria-hidden="true">
-              <${Icon} name=${entryIconName(item)} />
-            </span>
+            <${EntryThumb} entry=${{ ...item, name: label }} />
             <span class="body">
               <${FileName}
                 className=${technical ? 'title mono fn-title' : 'title fn-title'}
@@ -4156,7 +4156,13 @@ function RecentView({
               />
               <span class="sub">${sub}</span>
             </span>
+            ${item.openedAt && !missing ? html`<span class="row-fact">${formatRelativeTime(item.openedAt)}</span>` : null}
           </a>
+          <${RowMore}
+            name=${label}
+            onOpen=${() => (missing && onOpenMissing ? onOpenMissing(item) : recentMenu(item))}
+          />
+          </div>
         `;
       })}
     <//>
@@ -4198,11 +4204,26 @@ function SyncFolderView({
     return onRegisterRefresh(() => load());
   }, [onRegisterRefresh, load]);
 
-  if (error) return html`<${Notice} error=${error} />`;
-  if (!detail) return html`<div class="empty">Loading synced folder…</div>`;
+  if (error && !detail) {
+    return html`
+      <${Notice} error=${error} />
+      <div class="actions files-retry"><button type="button" class="btn" onClick=${load}>Try again</button></div>
+    `;
+  }
+  if (!detail) return html`<${FilesBlank} late=${true}>Loading synced folder…<//>`;
 
   const onlineMap = new Map((machines || []).map((m) => [m.name, m]));
-  const firstOnlineMember = (detail.members || []).find((mem) => onlineMap.get(mem.machine)?.reachable);
+
+  function openSyncSheet(kind) {
+    onOpenOverlay?.({
+      kind,
+      syncFolder: detail,
+      onChanged: () => {
+        load();
+        if (onSyncChanged) onSyncChanged();
+      },
+    });
+  }
 
   async function togglePause(checked) {
     setBusyPause(true);
@@ -4220,7 +4241,7 @@ function SyncFolderView({
   function confirmStopSync() {
     if (!onRequestConfirm) return;
     onRequestConfirm({
-      title: `Stop keeping ${detail.name} in sync?`,
+      title: `Stop syncing ${detail.name}?`,
       summary: 'The files stay on every machine, and future changes will no longer be copied between them.',
       confirmLabel: 'Stop syncing',
       danger: true,
@@ -4235,52 +4256,62 @@ function SyncFolderView({
 
   const conflictsCount = detail.conflicts_count ?? detail.conflicts?.length ?? 0;
   const binCount = detail.bin_count ?? detail.bin?.length ?? 0;
+  // A path that is the same everywhere is not worth a column.
+  const samePath = new Set((detail.members || []).map((mem) => formatPathForDisplay(mem.path))).size < 2;
 
   return html`
-    <div>
-      ${firstOnlineMember
+    <div class="sync-folder">
+      ${error ? html`<${Notice} error=${error} />` : null}
+      ${conflictsCount > 0 || binCount > 0
         ? html`
             <div class="list">
-              <a
-                class="row"
-                href=${routeHref({
-                  section: 'files',
-                  view: 'folder',
-                  machine: firstOnlineMember.machine,
-                  path: firstOnlineMember.path,
-                })}
-                onClick=${(e) => {
-                  e.preventDefault();
-                  onNavigateFolder(firstOnlineMember.machine, firstOnlineMember.path);
-                }}
-              >
-                <span class="thumb folder" aria-hidden="true"><${Icon} name="files" /></span>
-                <span class="body">
-                  <span class="title">Open the folder</span>
-                  <span class="sub">
-                    ${`${(detail.file_count || 0).toLocaleString()} files · ${formatBytes(detail.total_bytes || 0)}`}
-                  </span>
-                </span>
-                <span class="chev" aria-hidden="true">›</span>
-              </a>
+              ${conflictsCount > 0
+                ? html`
+                    <button type="button" class="row" onClick=${() => openSyncSheet('sync-conflicts')}>
+                      <span class="dot busy" aria-hidden="true"></span>
+                      <span class="body">
+                        <span class="title">
+                          ${conflictsCount === 1 ? '1 file has two versions' : `${conflictsCount} files have two versions`}
+                        </span>
+                        <span class="sub wrap">Choose which to keep.</span>
+                      </span>
+                      <span class="chev" aria-hidden="true">›</span>
+                    </button>
+                  `
+                : null}
+              ${binCount > 0
+                ? html`
+                    <button type="button" class="row" onClick=${() => openSyncSheet('sync-bin')}>
+                      <span class="place-icon" aria-hidden="true"><${Icon} name="bin" /></span>
+                      <span class="body">
+                        <span class="title">
+                          ${binCount === 1 ? '1 deleted file' : `${binCount} deleted files`}
+                        </span>
+                        <span class="sub">Kept for 30 days</span>
+                      </span>
+                      <span class="chev" aria-hidden="true">›</span>
+                    </button>
+                  `
+                : null}
             </div>
           `
         : null}
 
-      <p class="label">Copies</p>
+      <p class="label label-row">
+        <span>Open on</span>
+        ${detail.file_count
+          ? html`<span class="label-fact">
+              ${`${detail.file_count.toLocaleString()} files, ${formatBytes(detail.total_bytes || 0)}`}
+            </span>`
+          : null}
+      </p>
       <div class="list">
         ${(detail.members || []).map((mem) => {
           const m = onlineMap.get(mem.machine);
           const isOff = m ? !m.reachable : mem.state === 'waiting';
           const isBusy = !isOff && mem.state === 'syncing';
-          const dotCls = isOff ? 'dot off' : isBusy ? 'dot busy' : 'dot';
-          const showPath = mem.machine === detail.members?.[0]?.machine || technical;
           const sentence =
-            mem.sentence ||
-            (isOff ? 'Off' : isBusy ? 'Syncing…' : detail.paused ? 'Paused' : 'Up to date');
-          const subText = showPath && !isBusy && !isOff
-            ? `${sentence} · ${formatPathForDisplay(mem.path, { technical })}`
-            : sentence;
+            mem.sentence || (isOff ? 'Off' : isBusy ? 'Syncing…' : detail.paused ? 'Paused' : 'Up to date');
           return html`
             <a
               key=${mem.machine}
@@ -4291,114 +4322,38 @@ function SyncFolderView({
                 onNavigateFolder(mem.machine, mem.path);
               }}
             >
-              <span class=${dotCls} aria-hidden="true"></span>
+              <span class=${isOff ? 'dot off' : isBusy ? 'dot busy' : 'dot'} aria-hidden="true"></span>
               <span class="body">
                 <span class="title">${mem.machine}</span>
-                <span class="sub">
-                  ${subText}
-                  ${isBusy && typeof mem.progress_pct === 'number'
-                    ? html`<${ProgressBar} value=${mem.progress_pct} />`
-                    : null}
-                </span>
+                <span class="sub wrap">${withCommas(sentence)}</span>
+                ${isBusy && typeof mem.progress_pct === 'number'
+                  ? html`<${ProgressBar} value=${mem.progress_pct} />`
+                  : null}
               </span>
+              ${technical || !samePath
+                ? html`<span class="row-fact row-path" title=${mem.path}>${formatPathForDisplay(mem.path, { technical })}</span>`
+                : null}
               <span class="chev" aria-hidden="true">›</span>
             </a>
           `;
         })}
       </div>
 
-      <div class="sheet-btn-stack">
-        <button
-          type="button"
-          class="btn"
-          onClick=${() => onOpenOverlay && onOpenOverlay({ kind: 'sync-add', syncFolder: detail, onChanged: () => { load(); if (onSyncChanged) onSyncChanged(); } })}
-        >
-          Add a machine
-        </button>
+      <div class="list files-shortcuts">
+        <label class="row switch row-switch">
+          <span class="body"><span class="title">Pause syncing</span></span>
+          <input
+            type="checkbox"
+            disabled=${busyPause}
+            checked=${Boolean(detail.paused)}
+            onChange=${(e) => togglePause(e.target.checked)}
+          />
+        </label>
       </div>
 
-      ${conflictsCount > 0 || binCount > 0
-        ? html`
-            <p class="label">To look at</p>
-            <div class="list">
-              ${conflictsCount > 0
-                ? html`
-                    <button
-                      type="button"
-                      class="row"
-                      onClick=${() =>
-                        onOpenOverlay &&
-                        onOpenOverlay({
-                          kind: 'sync-conflicts',
-                          syncFolder: detail,
-                          onChanged: () => {
-                            load();
-                            if (onSyncChanged) onSyncChanged();
-                          },
-                        })}
-                    >
-                      <span class="body">
-                        <span class="title">
-                          ${conflictsCount === 1 ? '1 file has two versions' : `${conflictsCount} files have two versions`}
-                        </span>
-                        <span class="sub wrap">
-                          ${detail.conflicts?.[0]?.summary || 'Changed on two machines while apart. Both are kept.'}
-                        </span>
-                      </span>
-                      <span class="chev" aria-hidden="true">›</span>
-                    </button>
-                  `
-                : null}
-              ${binCount > 0
-                ? html`
-                    <button
-                      type="button"
-                      class="row"
-                      onClick=${() =>
-                        onOpenOverlay &&
-                        onOpenOverlay({
-                          kind: 'sync-bin',
-                          syncFolder: detail,
-                          onChanged: () => {
-                            load();
-                            if (onSyncChanged) onSyncChanged();
-                          },
-                        })}
-                    >
-                      <span class="body">
-                        <span class="title">Bin</span>
-                        <span class="sub">
-                          ${binCount === 1 ? '1 deleted file · kept for 30 days' : `${binCount} deleted files · kept for 30 days`}
-                        </span>
-                      </span>
-                      <span class="chev" aria-hidden="true">›</span>
-                    </button>
-                  `
-                : null}
-            </div>
-          `
-        : null}
-
-      <p class="label">This folder</p>
-      <div class="list">
-        <label class="row">
-          <span class="body"><span class="title">Pause syncing</span></span>
-          <span class="switch row-switch">
-            <input
-              type="checkbox"
-              disabled=${busyPause}
-              checked=${Boolean(detail.paused)}
-              onChange=${(e) => togglePause(e.target.checked)}
-            />
-          </span>
-        </label>
-        <button type="button" class="row" onClick=${confirmStopSync}>
-          <span class="body">
-            <span class="title">Stop keeping it in sync</span>
-            <span class="sub wrap">The files stay on every machine</span>
-          </span>
-          <span class="chev" aria-hidden="true">›</span>
-        </button>
+      <div class="actions">
+        <button type="button" class="btn" onClick=${() => openSyncSheet('sync-add')}>Add a machine</button>
+        <button type="button" class="btn" onClick=${confirmStopSync}>Stop syncing</button>
       </div>
     </div>
   `;
@@ -5247,6 +5202,49 @@ export function FilesView({
     });
   }, [filesActions, startDownload, toggleStar, requestDelete, folderEntries, filesState.resolvedViewMode]);
 
+  // After a move or copy within one machine: everything that points at a moved file follows it.
+  function finishLocalSend(machine, result, { undone = false } = {}) {
+    if (result.isMove && result.moved.length > 0) {
+      const storage = safeStorage();
+      for (const moved of result.moved) {
+        applyPathChange(machine, moved.from, moved.to, moved.kind || 'file', {
+          storage,
+          localNode,
+          isLocalMachine: link?.isLocalMachine,
+          musicController,
+          route,
+          replaceHref: (href) => {
+            window.history.replaceState(window.history.state, '', href);
+            window.dispatchEvent(new HashChangeEvent('hashchange'));
+          },
+        });
+      }
+      setRecentFiles(readRecentFiles(storage));
+      loadFavourites({ forcePeers: true });
+    }
+    if (!folderChanges) setReloadToken((n) => n + 1);
+    if (!onToast || !result.message) return;
+    const undoable = result.isMove && result.moved.length > 0 && !undone;
+    onToast(result.message, {
+      ...(result.tone ? { tone: result.tone } : {}),
+      ...(undoable ? { actionLabel: 'Undo', onAction: () => undoMove(machine, result.moved) } : {}),
+    });
+  }
+
+  async function undoMove(machine, moved) {
+    const byFolder = new Map();
+    for (const item of moved) {
+      const dir = parentFilePath(item.from) || '~';
+      byFolder.set(dir, [...(byFolder.get(dir) || []), { path: item.to, kind: item.kind, name: baseFileName(item.to) }]);
+    }
+    for (const [targetDir, items] of byFolder) {
+      const result = await sendWithinMachine({
+        machine, items, targetDir, isMove: true, link, capsStore, folderChanges, technical, deviceNoun,
+      });
+      finishLocalSend(machine, result, { undone: true });
+    }
+  }
+
   const openItemSheet = useCallback(
     (machine, entry, { canSelect = false } = {}) => {
       if (!machine || !entry) return;
@@ -5341,13 +5339,6 @@ export function FilesView({
                 query: { q: q || '', kinds: [], size: '', changed: '' },
               }),
             )}
-          onOpenSort=${() => filesActions.openSheet({ kind: 'sort' })}
-          onToggleView=${() => {
-            const next = filesState.resolvedViewMode === 'grid' ? 'list' : 'grid';
-            writeFolderViewMode(safeStorage(), activeFolderMachine, resolvedFolderPath, next);
-            filesActions.setViewModeOverride(next);
-          }}
-          onOpenMore=${() => filesActions.openSheet({ kind: 'more', machine: activeFolderMachine, path: resolvedFolderPath })}
           wide=${wide}
           hideWideChrome=${wide}
           reloadToken=${reloadToken}
@@ -5460,7 +5451,6 @@ export function FilesView({
         recentFiles=${recentFiles}
         caps=${localCaps}
         capsStore=${capsStore}
-        deviceNoun=${deviceNoun}
         link=${link}
         thumbCache=${thumbCache}
         wide=${false}
@@ -5468,8 +5458,6 @@ export function FilesView({
         onOpenFile=${openFile}
         onOpenItemSheet=${openItemSheet}
         onOpenMissingFav=${openMissingFavSheet}
-        onStartSearch=${(q) =>
-          navigateHref(routeHref({ section: 'files', view: 'search', query: { q: q || '', kinds: [], size: '', changed: '' } }))}
       />
     `;
   }
@@ -5541,12 +5529,9 @@ export function FilesView({
         recentFiles=${recentFiles}
         caps=${localCaps}
         capsStore=${capsStore}
-        deviceNoun=${deviceNoun}
         link=${link}
         thumbCache=${thumbCache}
         wide=${true}
-        hideSearch=${true}
-        hideFirstLabel=${true}
         activeView=${route.view}
         activeMachine=${activeFolderMachine}
         activeSyncId=${route.view === 'sync' ? route.syncId : null}
@@ -5554,10 +5539,6 @@ export function FilesView({
         onOpenFile=${openFile}
         onOpenItemSheet=${openItemSheet}
         onOpenMissingFav=${openMissingFavSheet}
-        onStartSearch=${(q) =>
-          navigateHref(
-            routeHref({ section: 'files', view: 'search', query: { q: q || '', kinds: [], size: '', changed: '' } }),
-          )}
       />
     `;
 
@@ -5568,6 +5549,8 @@ export function FilesView({
     let rightEmpty = null;
     let rightBody = null;
 
+    const searchInFolder = (q, m, path) =>
+      navigateHref(routeHref({ section: 'files', view: 'search', machine: m, path, query: { q, kinds: [], size: '', changed: '' } }));
     const showingFolder = (route.view === 'folder' || route.view === 'home') && Boolean(activeFolderMachine);
     if (route.view === 'home' && !activeFolderMachine) {
       rightEmpty = 'Choose a place on the left.';
@@ -5588,7 +5571,7 @@ export function FilesView({
         const sum = selectionSummary(folderEntries, filesState.selectedPaths);
         rightFact = html`
           <span class="split-fact" role="status">
-            ${sum.count} selected${sum.allSizesKnown ? ' · ' + formatBytes(sum.totalBytes) : ''}
+            ${sum.count} selected${sum.allSizesKnown ? `, ${formatBytes(sum.totalBytes)}` : ''}
           </span>
         `;
         const allPicked = folderEntries.length > 0 && sum.count === folderEntries.length;
@@ -5606,70 +5589,27 @@ export function FilesView({
         `;
       } else if (isReachable) {
         rightTools = html`
-          <div class="files-wide-tools">
-            <input
-              class="input plain"
-              type="search"
-              placeholder=${`Search in ${folderName}`}
-              aria-label=${`Search in ${folderName}`}
-              onKeyDown=${(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  navigateHref(
-                    routeHref({
-                      section: 'files',
-                      view: 'search',
-                      machine: activeFolderMachine,
-                      path: resolvedFolderPath,
-                      query: { q: e.target.value, kinds: [], size: '', changed: '' },
-                    }),
-                  );
-                }
-              }}
-            />
-            <button
-              type="button"
-              class="btn icon"
-              aria-label=${filesState.kindFilter
-                ? `Sort: ${sortDescription(filesState.sortPref)}, showing ${KIND_FILTER_LABELS[filesState.kindFilter] || filesState.kindFilter}`
-                : `Sort: ${sortDescription(filesState.sortPref)}`}
-              aria-pressed=${filesState.kindFilter ? 'true' : 'false'}
-              onClick=${() => filesActions.openSheet({ kind: 'sort' })}
-            >
-              <${Icon} name="sort" />
-            </button>
-            <button
-              type="button"
-              class="btn icon"
-              aria-label=${filesState.resolvedViewMode === 'grid' ? 'Show as list' : 'Show as grid'}
-              onClick=${() => {
-                const next = filesState.resolvedViewMode === 'grid' ? 'list' : 'grid';
-                writeFolderViewMode(safeStorage(), activeFolderMachine, resolvedFolderPath, next);
-                filesActions.setViewModeOverride(next);
-              }}
-            >
-              <${Icon} name=${filesState.resolvedViewMode === 'grid' ? 'list' : 'grid'} />
-            </button>
-            <button
-              type="button"
-              class="btn icon"
-              aria-label="More"
-              onClick=${() =>
-                filesActions.openSheet({
-                  kind: 'more',
-                  machine: activeFolderMachine,
-                  path: resolvedFolderPath,
-                })}
-            >
-              <${Icon} name="more" />
-            </button>
-          </div>
+          <${FolderTools}
+            machine=${activeFolderMachine}
+            path=${resolvedFolderPath}
+            crumbs=${crumbs}
+            name=${folderName}
+            mode=${filesState.resolvedViewMode}
+            onNavigate=${navigateFolder}
+            onSearch=${searchInFolder}
+            onMode=${filesActions.setViewModeOverride}
+            onMore=${() => filesActions.openSheet({ kind: 'more', machine: activeFolderMachine, path: resolvedFolderPath })}
+          />
         `;
       }
-      rightLabel = html`
-        <${FolderPath} machine=${activeFolderMachine} path=${resolvedFolderPath} crumbs=${crumbs}
-          onNavigate=${navigateFolder} onSelect=${isReachable && folderEntries.length > 0 && filesActions.startSelect}
-          selecting=${filesState.selecting} />
+      rightLabel = isReachable && html`
+        <${FolderHeads}
+          sortPref=${filesState.sortPref}
+          mode=${filesState.resolvedViewMode}
+          onSort=${isReachable && folderEntries.length > 0 ? filesActions.setSortPref : null}
+          onSelect=${isReachable && folderEntries.length > 0 && filesActions.startSelect}
+          selecting=${filesState.selecting}
+        />
       `;
       rightBody = folderViewEl;
     } else if (route.view === 'search') {
@@ -5714,7 +5654,7 @@ export function FilesView({
               <span class="current">${folderDisplayName(route.path, { technical })}</span>
             </nav>
           `
-        : 'All machines';
+        : null;
       rightBody = renderMainContent();
     } else if (route.view === 'favourites') {
       rightTitle = 'Favourites';
@@ -5722,7 +5662,6 @@ export function FilesView({
         favourites.length > 0
           ? `${favourites.length} ${favourites.length === 1 ? 'item' : 'items'}`
           : null;
-      rightLabel = 'Starred';
       rightBody = renderMainContent();
     } else if (route.view === 'recent') {
       rightTitle = 'Recent';
@@ -5730,14 +5669,12 @@ export function FilesView({
         recentFiles.length > 0
           ? `${recentFiles.length} ${recentFiles.length === 1 ? 'item' : 'items'}`
           : null;
-      rightLabel = `Opened on this ${deviceNoun}`;
       rightBody = renderMainContent();
     } else if (route.view === 'sync' && route.syncId) {
       const sf = (syncFolders || []).find((f) => f.id === route.syncId);
       const memberCount = sf?.members?.length || 0;
       rightTitle = sf?.name || 'Synced folder';
       rightFact = memberCount > 0 ? `${memberCount} machines` : null;
-      rightLabel = 'Kept in sync';
       rightBody = renderMainContent();
     } else {
       rightEmpty = 'Choose a place on the left.';
@@ -5822,30 +5759,9 @@ export function FilesView({
               link=${link}
               onEnsureAwake=${onEnsureAwake}
               onRefreshFleet=${onRefreshFleet}
-              onLocalDone=${(result) => {
-                if (result?.isMove && Array.isArray(result.moved) && result.moved.length > 0) {
-                  const storage = safeStorage();
-                  for (const moved of result.moved) {
-                    applyPathChange(sheet.sourceMachine, moved.from, moved.to, moved.kind || 'file', {
-                      storage,
-                      localNode,
-                      isLocalMachine: link?.isLocalMachine,
-                      musicController,
-                      route,
-                      replaceHref: (href) => {
-                        window.history.replaceState(window.history.state, '', href);
-                        window.dispatchEvent(new HashChangeEvent('hashchange'));
-                      },
-                    });
-                  }
-                  setRecentFiles(readRecentFiles(storage));
-                  loadFavourites({ forcePeers: true });
-                }
-                if (!folderChanges) setReloadToken((n) => n + 1);
-                if (onToast && result?.message) {
-                  onToast(result.message, result.tone ? { tone: result.tone } : {});
-                }
-              }}
+              initialDest=${sheet.dest || null}
+              initialDir=${sheet.dir || null}
+              onLocalDone=${(result) => finishLocalSend(sheet.sourceMachine, result)}
               onStarted=${(info) => {
                 filesActions.finishBulkAction();
                 if (onToast && info.message) {
@@ -5895,6 +5811,7 @@ export function FilesView({
                 technical=${technical}
                 isStarred=${Boolean(itemFav)}
                 isPinned=${Boolean(itemFav?.pinned)}
+                showWhere=${!sheet.canSelect}
                 onStartSelect=${sheet.canSelect ? (p) => filesActions.startSelect(p) : null}
                 onSendTo=${(items) =>
                   filesActions.openSheet({ kind: 'send', sourceMachine: sheet.machine, items })}
@@ -5923,7 +5840,9 @@ export function FilesView({
               showHidden=${filesState.showHidden}
               isStarred=${Boolean(currentFolderFav)}
               isPinned=${Boolean(currentFolderFav?.pinned)}
-              onStartSelect=${folderEntries.length > 0 && (() => filesActions.startSelect(null))}
+              sortPref=${filesState.sortPref}
+              kindFilter=${filesState.kindFilter || ''}
+              onOpenSort=${() => filesActions.openSheet({ kind: 'sort' })}
               onGoTo=${() => filesActions.openSheet({ ...sheet, kind: 'goTo' })}
               onNewFolder=${() =>
                 filesActions.openSheet({
@@ -6212,14 +6131,10 @@ export function MachineFilesBrowser({
             query: { q: q || '', kinds: [], size: '', changed: '' },
           });
         }}
-        onOpenSort=${() => openSheet({ kind: 'sort' })}
-        onToggleView=${() => {
-          const next = resolvedMode === 'grid' ? 'list' : 'grid';
-          writeFolderViewMode(safeStorage(), machine.name, resolvedPath, next);
-          setViewModeOverride(next);
-        }}
-        onOpenMore=${() => openSheet({ kind: 'more', machine: machine.name, path: resolvedPath })}
         embedded=${true}
+        onSort=${setSortPref}
+        onMode=${setViewModeOverride}
+        onMore=${() => openSheet({ kind: 'more', machine: machine.name, path: resolvedPath })}
         wide=${wide}
         reloadToken=${reloadToken}
       />
@@ -6256,6 +6171,9 @@ export function MachineFilesBrowser({
               showHidden=${showHidden}
               isStarred=${false}
               isPinned=${false}
+              sortPref=${sortPref}
+              kindFilter=${kindFilter}
+              onOpenSort=${() => openSheet({ kind: 'sort' })}
               onNewFolder=${() => openSheet({ kind: 'mkdir', machine: machine.name, parentPath: resolvedPath })}
               onToggleHidden=${setShowHidden}
               onClose=${closeSheet}
@@ -6435,17 +6353,6 @@ export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
             }
           }}
         />
-        <button
-          type="button"
-          class="btn icon"
-          aria-label=${kindFilter
-            ? `Sort: ${sortDescription(sortPref)}, showing ${KIND_FILTER_LABELS[kindFilter] || kindFilter}`
-            : `Sort: ${sortDescription(sortPref)}`}
-          aria-pressed=${kindFilter ? 'true' : 'false'}
-          onClick=${() => filesActions.openSheet({ kind: 'sort' })}
-        >
-          <${Icon} name="sort" />
-        </button>
         <button
           type="button"
           class="btn icon"

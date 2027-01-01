@@ -9,10 +9,10 @@ import {
   folderDisplayName,
   formatPathForDisplay,
   joinFilePath,
-  localSendResultToast,
   parentFilePath,
   plainCategoryLabel,
   revealLabel,
+  sortDescription,
 } from '../lib/files.js';
 import {
   readRecentDestinations,
@@ -20,9 +20,11 @@ import {
   removePathFromRecentDestinations,
 } from '../lib/files-store.js';
 import { isFileNotFoundError } from '../lib/path-change.js';
+import { sendWithinMachine } from '../lib/files-local.js';
 import { formatBytes, formatRelativeTime, primaryDisk } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
-import { CopyButton, Notice, Sheet } from './common.js';
+import { useMenu } from './files-menu.js';
+import { Notice, Sheet } from './common.js';
 import { FileName, FileNameList, FileNameSingle } from './file-name.js';
 
 function safeStorage() {
@@ -31,6 +33,35 @@ function safeStorage() {
   } catch {
     return null;
   }
+}
+
+/** One action in a menu: what it does in words, with a mark to find it by. */
+function SheetAction({ icon, label, fact = null, danger = false, onClick, shortcuts }) {
+  return html`
+    <button type="button" class=${danger ? 'row sheet-action danger' : 'row sheet-action'}
+      aria-keyshortcuts=${shortcuts} onClick=${onClick}>
+      <span class="place-icon" aria-hidden="true"><${Icon} name=${icon} /></span>
+      <span class="body"><span class="title">${label}</span></span>
+      ${fact ? html`<span class="row-fact">${fact}</span>` : null}
+    </button>
+  `;
+}
+
+/** Copies, and says so in place: the sheet stays, so the name can still be read. */
+function CopyAction({ text, label }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return undefined;
+    const timer = window.setTimeout(() => setCopied(false), 1400);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  return html`
+    <${SheetAction}
+      icon=${copied ? 'check' : 'copy'}
+      label=${copied ? 'Copied' : label}
+      onClick=${() => navigator.clipboard?.writeText(text).then(() => setCopied(true), () => {})}
+    />
+  `;
 }
 
 function freeDiskPhrase(machine) {
@@ -59,6 +90,8 @@ export function SendToSheet({
   onLocalDone,
   onStarted,
   onClose,
+  initialDest = null,
+  initialDir = null,
 }) {
   const [mode, setMode] = useState('copy'); // 'copy' | 'move'
   const [, setCapsRev] = useState(0);
@@ -93,8 +126,8 @@ export function SendToSheet({
     return '';
   }, [orderedMachines, sourceMachine, caps?.hasDownload]);
 
-  const [dest, setDest] = useState(defaultDest);
-  const [destDirByMachine, setDestDirByMachine] = useState({});
+  const [dest, setDest] = useState(initialDest || defaultDest);
+  const [destDirByMachine, setDestDirByMachine] = useState(() => (initialDest && initialDir ? { [initialDest]: initialDir } : {}));
   const [pickingFolder, setPickingFolder] = useState(false);
   const [browsePath, setBrowsePath] = useState('~');
   const [browseDirs, setBrowseDirs] = useState([]);
@@ -214,18 +247,12 @@ export function SendToSheet({
     if (pinned) {
       return {
         label: pinned.label || folderDisplayName(chosenDir, { technical }),
-        sub: `Pinned · ${formatPathForDisplay(chosenDir, { technical })}`,
-      };
-    }
-    if (recentDirsForDest.includes(chosenDir)) {
-      return {
-        label: folderDisplayName(chosenDir, { technical }),
-        sub: `Recent · ${formatPathForDisplay(chosenDir, { technical })}`,
+        sub: formatPathForDisplay((!technical && parentFilePath(chosenDir)) || chosenDir, { technical }),
       };
     }
     return {
       label: folderDisplayName(chosenDir, { technical }),
-      sub: formatPathForDisplay(chosenDir, { technical }),
+      sub: formatPathForDisplay((!technical && parentFilePath(chosenDir)) || chosenDir, { technical }),
     };
   }, [chosenDir, pinnedDirsForDest, recentDirsForDest, technical]);
 
@@ -263,10 +290,6 @@ export function SendToSheet({
       ? items[0].name || baseFileName(items[0].path)
       : `${items.length} items`;
   const title = `Send ${what}`;
-  const subParts = [
-    allSizesKnown ? formatBytes(totalBytes) : null,
-    `from ${sourceMachine}`,
-  ].filter(Boolean);
 
   const isDeviceDest = dest === '__device__';
   const effectiveMode = !isDeviceDest && canMove ? mode : 'copy';
@@ -321,90 +344,10 @@ export function SendToSheet({
 
     // Same-machine Move uses `fs.move` and same-machine Copy uses `fs.copy` — instant, no job.
     if (destMachine === sourceMachine && ((isMove && sourceCaps?.hasMove) || (!isMove && sourceCaps?.hasCopy))) {
-      const toolName = isMove ? 'fs.move' : 'fs.copy';
-      const folderName = folderDisplayName(targetDir, { technical });
-      const runLocal = async () => {
-        const touchedSources = new Set();
-        const attempted = [];
-        const skipped = [];
-        let done = 0;
-        let firstError = null;
-        const movedEntries = [];
-        for (let idx = 0; idx < items.length; idx += 1) {
-          const item = items[idx];
-          const itemName = item.name || baseFileName(item.path);
-          const destPath = buildTransferDestination(targetDir, item.path);
-          if (destPath === item.path) {
-            skipped.push(itemName);
-            continue;
-          }
-          attempted.push(itemName);
-          const callPromise = capsStore
-            ? capsStore.call(toolName, { from: item.path, to: destPath }, { on: sourceMachine })
-            : link.call(toolName, { from: item.path, to: destPath }, { on: sourceMachine });
-          const ok = await callPromise.then(
-            () => true,
-            (err) => {
-              if (!firstError) firstError = err;
-              return false;
-            },
-          );
-          if (ok) {
-            done += 1;
-            if (isMove) {
-              movedEntries.push({
-                from: item.path,
-                to: destPath,
-                kind: item.kind || 'file',
-              });
-            }
-            const srcParent = parentFilePath(item.path) || '~';
-            if (isMove) touchedSources.add(srcParent);
-            if (idx < items.length - 1 && folderChanges) {
-              folderChanges.changed(sourceMachine, targetDir, {
-                throttle: true,
-                reason: isMove ? 'move' : 'copy',
-              });
-              if (isMove) {
-                folderChanges.changed(sourceMachine, srcParent, {
-                  throttle: true,
-                  reason: 'move',
-                });
-              }
-            }
-          }
-        }
-        if (done > 0 && folderChanges) {
-          folderChanges.changed(sourceMachine, targetDir, {
-            throttle: false,
-            reason: isMove ? 'move' : 'copy',
-          });
-          for (const srcParent of touchedSources) {
-            folderChanges.changed(sourceMachine, srcParent, {
-              throttle: false,
-              reason: 'move',
-            });
-          }
-        }
-        // Only now, with the machine's answer in, does the toast say what happened.
-        if (onLocalDone) {
-          onLocalDone({
-            isMove,
-            moved: movedEntries,
-            ...localSendResultToast({
-              isMove,
-              folderName,
-              attempted,
-              skipped,
-              done,
-              error: firstError,
-              technical,
-              deviceNoun,
-            }),
-          });
-        }
-      };
-      runLocal();
+      // Only once the machine has answered does a toast say what happened.
+      sendWithinMachine({
+        machine: sourceMachine, items, targetDir, isMove, link, capsStore, folderChanges, technical, deviceNoun,
+      }).then((result) => onLocalDone?.(result));
       if (onStarted) onStarted({ kind: isMove ? 'move' : 'copy', local: true });
       return;
     }
@@ -491,8 +434,8 @@ export function SendToSheet({
   }
 
   return html`
-    <${Sheet} title=${title} onClose=${onClose}>
-      <p class="sheet-sub">${subParts.join(' · ')}</p>
+    <${Sheet} className="files-sheet" title=${title} onClose=${onClose}>
+      <p class="sheet-sub">${allSizesKnown ? `${formatBytes(totalBytes)} from ${sourceMachine}` : `From ${sourceMachine}`}</p>
 
       ${!isDeviceDest && canMove
         ? html`
@@ -543,7 +486,7 @@ export function SendToSheet({
                           <span class="thumb folder"><${Icon} name="files" /></span>
                           <span class="body">
                             <${FileName} className="title fn-title" name=${label} before=${prev} after=${next} lines=${2} />
-                            <span class="sub">Pinned · ${formatPathForDisplay(p.path, { technical })}</span>
+                            <span class="sub">${formatPathForDisplay(technical ? p.path : parentFilePath(p.path) || p.path, { technical })}</span>
                           </span>
                           <span class="check" aria-hidden="true"></span>
                         </button>
@@ -579,7 +522,7 @@ export function SendToSheet({
                           <span class="thumb folder"><${Icon} name="files" /></span>
                           <span class="body">
                             <${FileName} className="title fn-title" name=${label} before=${prev} after=${next} lines=${2} />
-                            <span class="sub">${formatPathForDisplay(dir, { technical })}</span>
+                            <span class="sub">${formatPathForDisplay(technical ? dir : parentFilePath(dir) || dir, { technical })}</span>
                           </span>
                           <span class="check" aria-hidden="true"></span>
                         </button>
@@ -599,15 +542,15 @@ export function SendToSheet({
                       class="row"
                       onClick=${() => setBrowsePath(parentFilePath(browsePath))}
                     >
-                      <span class="thumb folder"><${Icon} name="back" /></span>
+                      <span class="place-icon" aria-hidden="true"><${Icon} name="up" /></span>
                       <span class="body"><span class="title">Up a folder</span></span>
                     </button>
                   `
                 : null}
               ${browseLoading
-                ? html`<div class="row"><span class="body"><span class="sub">Loading folders…</span></span></div>`
+                ? html`<p class="sheet-note late">Loading folders…</p>`
                 : browseDirs.length === 0
-                  ? html`<div class="row"><span class="body"><span class="sub">No subfolders here.</span></span></div>`
+                  ? html`<p class="sheet-note">No folders in here.</p>`
                   : browseDirs.map(
                       (d, idx) => html`
                         <button
@@ -658,7 +601,7 @@ export function SendToSheet({
                       <span class="dot off" aria-hidden="true"></span>
                       <span class="body">
                         <span class="title">${m.name}</span>
-                        <span class="sub">${waking ? 'Waking…' : 'Off · turn it on to send here'}</span>
+                        <span class="sub">${waking ? 'Waking…' : 'Off'}</span>
                       </span>
                       ${m.canWake && canWake && onEnsureAwake
                         ? html`
@@ -685,14 +628,11 @@ export function SendToSheet({
                 }
                 const picked = dest === m.name;
                 const isSelf = m.name === sourceMachine;
-                const diskFree = freeDiskPhrase(m);
                 const sub = isSelf
                   ? 'Another folder on this machine'
                   : m.isLocalComputer && m.name !== 'This computer'
-                    ? diskFree
-                      ? `This computer · ${diskFree}`
-                      : 'This computer'
-                    : diskFree || 'On';
+                    ? 'This computer'
+                    : '';
                 return html`
                   <button
                     key=${m.name}
@@ -705,8 +645,9 @@ export function SendToSheet({
                     <span class="dot" aria-hidden="true"></span>
                     <span class="body">
                       <span class="title">${m.name}</span>
-                      <span class="sub">${sub}</span>
+                      ${sub ? html`<span class="sub">${sub}</span>` : null}
                     </span>
+                    <span class="row-fact">${freeDiskPhrase(m)}</span>
                     <span class="check" aria-hidden="true"></span>
                   </button>
                 `;
@@ -720,10 +661,8 @@ export function SendToSheet({
                       class=${isDeviceDest ? 'row picked' : 'row'}
                       onClick=${() => setDest('__device__')}
                     >
-                      <span class="body">
-                        <span class="title">This ${deviceNoun}</span>
-                        <span class="sub">Downloads</span>
-                      </span>
+                      <span class="place-icon" aria-hidden="true"><${Icon} name="download" /></span>
+                      <span class="body"><span class="title">This ${deviceNoun}</span></span>
                       <span class="check" aria-hidden="true"></span>
                     </button>
                   `
@@ -772,15 +711,15 @@ export function SendToSheet({
 
 export function SortSheet({ sortPref, kindFilter = '', onChange, onChangeKind = null, onClose }) {
   const options = [
-    { sort: 'name', order: 'asc', label: 'Name (A–Z)' },
-    { sort: 'name', order: 'desc', label: 'Name (Z–A)' },
+    { sort: 'name', order: 'asc', label: 'Name, A to Z' },
+    { sort: 'name', order: 'desc', label: 'Name, Z to A' },
     { sort: 'modified', order: 'desc', label: 'Newest first' },
     { sort: 'modified', order: 'asc', label: 'Oldest first' },
     { sort: 'size', order: 'desc', label: 'Largest first' },
     { sort: 'size', order: 'asc', label: 'Smallest first' },
   ];
   const kindOptions = [
-    { id: '', label: 'All' },
+    { id: '', label: 'Everything' },
     { id: 'image', label: 'Pictures' },
     { id: 'video', label: 'Videos' },
     { id: 'audio', label: 'Music' },
@@ -790,7 +729,7 @@ export function SortSheet({ sortPref, kindFilter = '', onChange, onChangeKind = 
   ];
 
   return html`
-    <${Sheet} title=${onChangeKind ? 'Sort and filter' : 'Sort'} onClose=${onClose}>
+    <${Sheet} className="files-sheet" title=${onChangeKind ? 'Sort and filter' : 'Sort'} onClose=${onClose}>
       <div class="list" role="radiogroup" aria-label="Sort order">
         ${options.map((opt) => {
           const picked = sortPref.sort === opt.sort && sortPref.order === opt.order;
@@ -814,8 +753,8 @@ export function SortSheet({ sortPref, kindFilter = '', onChange, onChangeKind = 
       </div>
       ${onChangeKind
         ? html`
-            <p class="label">Kind</p>
-            <div class="chips" role="group" aria-label="Filter by kind">
+            <p class="label">Show</p>
+            <div class="chips file-chips" role="group" aria-label="Filter by kind">
               ${kindOptions.map(
                 (opt) => html`
                   <button
@@ -839,7 +778,7 @@ export function SortSheet({ sortPref, kindFilter = '', onChange, onChangeKind = 
   `;
 }
 
-// ── Item sheet (long-press / context menu for any file or folder) ───────────────────────────
+// ── Item sheet: the one menu of a file or folder, from "more", right click and a long press ────
 
 export function ItemSheet({
   machine,
@@ -849,6 +788,7 @@ export function ItemSheet({
   technical = false,
   isStarred = false,
   isPinned = false,
+  showWhere = false,
   onStartSelect = null,
   onSendTo = null,
   onDownload = null,
@@ -859,180 +799,75 @@ export function ItemSheet({
   onDelete = null,
   onClose,
 }) {
+  useMenu(onClose);
   if (!entry) return null;
   const fullName = entry.name || baseFileName(entry.path || '');
   const isDir = entry.kind === 'dir';
+  const facts = [
+    plainCategoryLabel(entry),
+    !isDir && entry.size != null ? formatBytes(entry.size) : null,
+    entry.mtime ? formatRelativeTime(entry.mtime) : null,
+  ]
+    .filter(Boolean)
+    .join(', ');
+  const where = parentFilePath(entry.path);
+  // Closes first, so what the action opens next is not put under this sheet.
+  const then = (action, ...args) => () => {
+    onClose();
+    action(...args);
+  };
 
   return html`
-    <${Sheet} title=${fullName} onClose=${onClose}>
-      <div class="sheet-name-actions">
-        <${CopyButton} text=${fullName} label="Copy name" />
-        ${technical && entry.path
-          ? html`<${CopyButton} text=${machine ? `${machine}:${entry.path}` : entry.path} label="Copy path" />`
+    <${Sheet} className="files-sheet files-menu" title=${fullName} onClose=${onClose}>
+      <p class="sheet-sub">
+        ${facts}
+        ${showWhere && !technical && machine && where
+          ? html`<span class="sheet-where">${machine}, ${formatPathForDisplay(where)}</span>`
           : null}
-      </div>
+      </p>
+      ${technical
+        ? html`
+            <dl class="kv sheet-tech">
+              ${!isDir && entry.size != null ? html`<dt>size</dt><dd>${entry.size} bytes</dd>` : null}
+              ${entry.mtime ? html`<dt>mtime</dt><dd>${entry.mtime}</dd>` : null}
+              ${entry.mode ? html`<dt>mode</dt><dd>${entry.mode}</dd>` : null}
+              ${entry.path ? html`<dt>path</dt><dd>${machine ? `${machine}:${entry.path}` : entry.path}</dd>` : null}
+            </dl>
+          `
+        : null}
 
       <div class="list">
-        <dl class=${technical ? 'kv' : 'kv plain'}>
-          <dt>${technical ? 'kind' : 'Kind'}</dt>
-          <dd>${plainCategoryLabel(entry)}</dd>
-          ${!isDir && entry.size != null
-            ? html`
-                <dt>${technical ? 'size' : 'Size'}</dt>
-                <dd>
-                  ${technical ? `${formatBytes(entry.size)} (${entry.size} bytes)` : formatBytes(entry.size)}
-                </dd>
-              `
-            : null}
-          ${entry.mtime
-            ? html`
-                <dt>${technical ? 'mtime' : 'Changed'}</dt>
-                <dd>${technical ? entry.mtime : formatRelativeTime(entry.mtime)}</dd>
-              `
-            : null}
-          ${machine
-            ? html`
-                <dt>${technical ? 'machine' : 'Machine'}</dt>
-                <dd>${machine}</dd>
-              `
-            : null}
-          ${technical && entry.path
-            ? html`
-                <dt>path</dt>
-                <dd>${entry.path}</dd>
-              `
-            : null}
-        </dl>
-      </div>
-
-      <div class="list spaced">
-        ${onStartSelect
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  onStartSelect(entry.path);
-                }}
-              >
-                <span class="body">
-                  <span class="title">Select</span>
-                  <span class="sub">Pick files to send, download, or delete</span>
-                </span>
-              </button>
-            `
-          : null}
-
-        ${!isDir && caps?.hasDownload && onDownload
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  onDownload(entry);
-                }}
-              >
-                <span class="body"><span class="title">Download to this ${deviceNoun}</span></span>
-              </button>
-            `
-          : null}
-
-        ${onReveal
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  onReveal(entry);
-                }}
-              >
-                <span class="body"><span class="title">${revealLabel()}</span></span>
-              </button>
-            `
-          : null}
-
         ${(caps?.hasTransfer || caps?.hasDownload) && onSendTo
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onSendTo([entry]);
-                }}
-              >
-                <span class="body"><span class="title">Send to</span></span>
-              </button>
-            `
+          ? html`<${SheetAction} icon="send" label="Send to" onClick=${() => onSendTo([entry])} />`
           : null}
-
+        ${!isDir && caps?.hasDownload && onDownload
+          ? html`<${SheetAction} icon="download" label=${`Download to this ${deviceNoun}`} onClick=${then(onDownload, entry)} />`
+          : null}
+        ${onReveal ? html`<${SheetAction} icon="files" label=${revealLabel()} onClick=${then(onReveal, entry)} />` : null}
+        ${onStartSelect ? html`<${SheetAction} icon="check" label="Select" onClick=${then(onStartSelect, entry.path)} />` : null}
+      </div>
+      <div class="list">
         ${caps?.hasFavWrite && onToggleStar
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  onToggleStar(entry);
-                }}
-              >
-                <span class="body">
-                  <span class="title">${isStarred ? 'Remove from Favourites' : 'Star'}</span>
-                </span>
-              </button>
-            `
+          ? html`<${SheetAction} icon="star" label=${isStarred ? 'Remove star' : 'Star'} onClick=${then(onToggleStar, entry)} />`
           : null}
-
         ${caps?.hasFavWrite && onTogglePin
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  onTogglePin(entry);
-                }}
-              >
-                <span class="body">
-                  <span class="title">${isPinned ? 'Unpin from Files' : 'Pin to Files'}</span>
-                  <span class="sub">
-                    ${isPinned ? 'Remove from the tiles at the top of Files' : 'Show as a tile at the top of Files'}
-                  </span>
-                </span>
-              </button>
-            `
+          ? html`<${SheetAction} icon="pin" label=${isPinned ? 'Unpin from Files' : 'Pin to Files'} onClick=${then(onTogglePin, entry)} />`
           : null}
-
         ${caps?.hasMove && onRename
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onRename(entry);
-                }}
-              >
-                <span class="body"><span class="title">Rename</span></span>
-              </button>
-            `
+          ? html`<${SheetAction} icon="pencil" label="Rename" shortcuts="F2" onClick=${() => onRename(entry)} />`
           : null}
-
-        ${caps?.hasRemove && onDelete
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onDelete([entry]);
-                }}
-              >
-                <span class="body"><span class="title" style="color:var(--bad)">Delete</span></span>
-              </button>
-            `
+        <${CopyAction} text=${fullName} label="Copy name" />
+        ${entry.path
+          ? html`<${CopyAction} text=${technical && machine ? `${machine}:${entry.path}` : entry.path} label="Copy path" />`
           : null}
       </div>
+      ${caps?.hasRemove && onDelete
+        ? html`
+            <div class="list">
+              <${SheetAction} icon="bin" label="Delete" danger=${true} shortcuts="Delete" onClick=${() => onDelete([entry])} />
+            </div>
+          `
+        : null}
     <//>
   `;
 }
@@ -1044,10 +879,12 @@ export function FolderMoreSheet({
   path,
   caps,
   deviceNoun = 'phone',
+  sortPref,
+  kindFilter = '',
   showHidden,
   isStarred,
   isPinned,
-  onStartSelect,
+  onOpenSort,
   onGoTo,
   onNewFolder,
   onUpload,
@@ -1056,131 +893,54 @@ export function FolderMoreSheet({
   onToggleHidden,
   onClose,
 }) {
+  useMenu(onClose);
   const folderName = folderDisplayName(path);
+  const order = sortDescription(sortPref);
+  const then = (action) => () => {
+    onClose();
+    action?.();
+  };
   return html`
-    <${Sheet} title=${folderName} onClose=${onClose}>
-      <div class="sheet-name-actions">
-        <${CopyButton} text=${folderName} label="Copy name" />
+    <${Sheet} className="files-sheet files-menu of-folder" title=${folderName} onClose=${onClose}>
+      <div class="list">
+        ${caps?.hasMkdir
+          ? html`<${SheetAction} icon="folder-add" label="New folder" shortcuts="Control+Shift+N Meta+Shift+N" onClick=${onNewFolder || onClose} />`
+          : null}
+        ${caps?.hasUpload && onUpload
+          ? html`<${SheetAction} icon="upload" label=${`Add from this ${deviceNoun}`} onClick=${then(onUpload)} />`
+          : null}
+        ${onGoTo
+          ? html`<${SheetAction} icon="link" label="Go to folder" shortcuts="Control+Shift+G Meta+Shift+G" onClick=${onGoTo} />`
+          : null}
       </div>
       <div class="list">
-        ${onStartSelect && html`
-          <button type="button" class="row" onClick=${onStartSelect}>
-            <span class="body">
-              <span class="title">Select</span>
-              <span class="sub">Pick files to send, download, or delete</span>
-            </span>
-          </button>
-        `}
-        ${onGoTo && html`
-          <button type="button" class="row" onClick=${onGoTo} aria-keyshortcuts="Control+Shift+G Meta+Shift+G">
-            <span class="body">
-              <span class="title">Go to folder</span>
-              <span class="sub">Enter a path on ${machine}</span>
-            </span>
-          </button>
-        `}
-
-        ${caps?.hasMkdir
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  if (onNewFolder) onNewFolder();
-                  else onClose();
-                }}
-              >
-                <span class="body">
-                  <span class="title">New folder</span>
-                  <span class="sub">Create a subfolder here</span>
-                </span>
-              </button>
-            `
+        ${onOpenSort
+          ? html`<${SheetAction}
+              icon="sort"
+              label="Sort and filter"
+              fact=${kindFilter ? 'Filtered' : order[0].toUpperCase() + order.slice(1)}
+              onClick=${onOpenSort}
+            />`
           : null}
-
-        ${caps?.hasUpload
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  if (onUpload) onUpload();
-                }}
-              >
-                <span class="body">
-                  <span class="title">Add from this ${deviceNoun}</span>
-                  <span class="sub">Upload files into this folder</span>
-                </span>
-              </button>
-            `
-          : null}
-
-        ${caps?.hasFavWrite
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  if (onToggleStarFolder) onToggleStarFolder();
-                }}
-              >
-                <span class="body">
-                  <span class="title">${isStarred ? 'Remove star' : 'Star this folder'}</span>
-                  <span class="sub">Keep it in Favourites across your fleet</span>
-                </span>
-              </button>
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  if (onTogglePinFolder) onTogglePinFolder();
-                }}
-              >
-                <span class="body">
-                  <span class="title">${isPinned ? 'Unpin from Files' : 'Pin to Files'}</span>
-                  <span class="sub">Show as a tile at the top of Files</span>
-                </span>
-              </button>
-            `
-          : null}
-
-        <label class="row">
-          <span class="body">
-            <span class="title">Show hidden files</span>
-            <span class="sub">Files starting with a dot</span>
-          </span>
-          <span class="switch row-switch">
-            <input
-              type="checkbox"
-              checked=${showHidden}
-              onChange=${(e) => onToggleHidden && onToggleHidden(e.target.checked)}
-            />
-          </span>
+        <label class="row switch row-switch sheet-action">
+          <span class="place-icon" aria-hidden="true"><${Icon} name="eye" /></span>
+          <span class="body"><span class="title">Show hidden files</span></span>
+          <input
+            type="checkbox"
+            checked=${showHidden}
+            onChange=${(e) => onToggleHidden && onToggleHidden(e.target.checked)}
+          />
         </label>
-
-        <div class="row">
-          <span class="body">
-            <span class="title">Copy path</span>
-            <span class="sub mono">${machine}:${path}</span>
-          </span>
-          <button
-            type="button"
-            class="btn small"
-            onClick=${async () => {
-              try {
-                await navigator.clipboard.writeText(path);
-              } catch {
-                // Ignore clipboard refusal.
-              }
-              onClose();
-            }}
-          >
-            Copy
-          </button>
-        </div>
+      </div>
+      <div class="list">
+        ${caps?.hasFavWrite && onToggleStarFolder
+          ? html`
+              <${SheetAction} icon="star" label=${isStarred ? 'Remove star' : 'Star this folder'} onClick=${then(onToggleStarFolder)} />
+              <${SheetAction} icon="pin" label=${isPinned ? 'Unpin from Files' : 'Pin to Files'} onClick=${then(onTogglePinFolder)} />
+            `
+          : null}
+        <${CopyAction} text=${folderName} label="Copy name" />
+        <${CopyAction} text=${path} label="Copy path" />
       </div>
     <//>
   `;
@@ -1205,7 +965,7 @@ export function GoToFolderSheet({ machine, path, onGo, onClose }) {
   const [target, setTarget] = useState(path);
   const field = useNameField();
   return html`
-    <${Sheet} title="Go to folder" onClose=${onClose}>
+    <${Sheet} className="files-sheet" title="Go to folder" onClose=${onClose}>
       <form onSubmit=${(e) => {
         e.preventDefault();
         if (target.trim()) onGo(target.trim());
@@ -1259,7 +1019,7 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
   }
 
   return html`
-    <${Sheet} title="New folder" onClose=${onClose}>
+    <${Sheet} className="files-sheet" title="New folder" onClose=${onClose}>
       <form onSubmit=${submit}>
         <label class="field">
           <span>Folder name</span>
@@ -1328,7 +1088,7 @@ export function RenameSheet({ machine, entry, link, capsStore = null, folderChan
   }
 
   return html`
-    <${Sheet} title="Rename" onClose=${onClose}>
+    <${Sheet} className="files-sheet" title="Rename" onClose=${onClose}>
       <form onSubmit=${submit}>
         <label class="field">
           <span>New name</span>
@@ -1374,9 +1134,9 @@ export function SearchFiltersSheet({ size, changed, onApply, onClose }) {
   ];
 
   return html`
-    <${Sheet} title="More filters" onClose=${onClose}>
+    <${Sheet} className="files-sheet" title="More filters" onClose=${onClose}>
       <p class="label">Size</p>
-      <div class="chips" role="group" aria-label="File size">
+      <div class="chips file-chips" role="group" aria-label="File size">
         ${sizeOptions.map(
           (opt) => html`
             <button
@@ -1393,7 +1153,7 @@ export function SearchFiltersSheet({ size, changed, onApply, onClose }) {
       </div>
 
       <p class="label">Changed</p>
-      <div class="chips" role="group" aria-label="Changed date">
+      <div class="chips file-chips" role="group" aria-label="Changed date">
         ${changedOptions.map(
           (opt) => html`
             <button
@@ -1477,7 +1237,7 @@ export function SyncConflictsSheet({ syncFolder, link, folderChanges = null, onC
   }
 
   return html`
-    <${Sheet} title="Files with two versions" onClose=${onClose}>
+    <${Sheet} className="files-sheet" title="Files with two versions" onClose=${onClose}>
       ${error ? html`<${Notice} error=${error} />` : null}
       ${conflicts.length === 0
         ? html`<div class="empty">No files have two versions right now.</div>`
@@ -1498,7 +1258,7 @@ export function SyncConflictsSheet({ syncFolder, link, folderChanges = null, onC
                       <div class="row-actions">
                         <button
                           type="button"
-                          class="btn small primary"
+                          class="btn small"
                           disabled=${busyPath === c.path}
                           onClick=${() => resolve(c, 'newer')}
                         >
@@ -1563,8 +1323,8 @@ export function SyncBinSheet({ syncFolder, link, folderChanges = null, onChanged
   }
 
   return html`
-    <${Sheet} title="Bin" onClose=${onClose}>
-      <p class="sheet-sub">Deleted files stay here for 30 days so nothing is lost quietly.</p>
+    <${Sheet} className="files-sheet" title="Bin" onClose=${onClose}>
+      <p class="sheet-sub">Deleted files stay here for 30 days.</p>
       ${error ? html`<${Notice} error=${error} />` : null}
       ${entries.length === 0
         ? html`<div class="empty">The bin is empty.</div>`
@@ -1582,7 +1342,7 @@ export function SyncBinSheet({ syncFolder, link, folderChanges = null, onChanged
                         lines=${2}
                       />
                       <span class="sub">
-                        ${formatBytes(item.size)} · deleted ${formatRelativeTime(item.deleted_at)}
+                        ${formatBytes(item.size)}, deleted ${formatRelativeTime(item.deleted_at)}
                       </span>
                     </span>
                     <button
@@ -1626,7 +1386,7 @@ export function SyncAddMachineSheet({ syncFolder, machines, link, onChanged, onC
   }
 
   return html`
-    <${Sheet} title="Add a machine" onClose=${onClose}>
+    <${Sheet} className="files-sheet" title="Add a machine" onClose=${onClose}>
       ${candidates.length === 0
         ? html`<div class="empty">Every machine in your fleet is already in ${syncFolder?.name}.</div>`
         : html`
@@ -1669,38 +1429,24 @@ export function MissingItemSheet({
   onClose,
 }) {
   return html`
-    <${Sheet} title=${title} onClose=${onClose}>
+    <${Sheet} className="files-sheet" title=${title} onClose=${onClose}>
       ${subtitle ? html`<p class="sheet-sub">${subtitle}</p>` : null}
       <div class="list">
         ${showFindIt && onFindIt
           ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onFindIt();
-                }}
-              >
-                <span class="body">
-                  <span class="title">Find it</span>
-                </span>
-              </button>
+              <${SheetAction} icon="search" label="Find it" onClick=${() => onFindIt()} />
             `
           : null}
         ${onRemove
           ? html`
-              <button
-                type="button"
-                class="row"
+              <${SheetAction}
+                icon="close"
+                label=${removeLabel}
                 onClick=${() => {
                   onClose();
                   onRemove();
                 }}
-              >
-                <span class="body">
-                  <span class="title">${removeLabel}</span>
-                </span>
-              </button>
+              />
             `
           : null}
       </div>

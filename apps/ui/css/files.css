@@ -1,47 +1,233 @@
 /* ── Files ──────────────────────────────────────────────────────────────────────────────────── */
 
-/* A row that starts with a picture of what it is. */
-.row .thumb {
+/* A row's first column. Every list in Files starts its words on the same line because of it. */
+:root { --lead: 38px; --file-slot: var(--tap); --folder-tap: 32px; }
+
+/* ── What a thing is ── */
+
+/* Folders are solid shapes, files are tiles, and a file with a picture shows it. */
+.thumb {
   flex: none;
-  width: 44px;
-  height: 44px;
+  position: relative;
   display: grid;
   place-items: center;
-  border-radius: 9px;
+  width: var(--lead);
+  height: var(--lead);
+  border-radius: var(--radius-s);
   background: var(--raised);
   color: var(--dim);
-  overflow: hidden;
 }
 
-.row .thumb svg {
-  width: 22px;
-  height: 22px;
+.thumb > svg,
+.place-icon svg {
+  width: 20px;
+  height: 20px;
   stroke: currentColor;
   fill: none;
-  stroke-width: 2;
+  stroke-width: 1.75;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
-.row .thumb.folder {
-  color: var(--accent);
-}
-
-.row .thumb img {
+.thumb img {
   display: block;
   width: 100%;
   height: 100%;
+  border-radius: inherit;
   object-fit: cover;
 }
 
-.row .star {
-  flex: none;
-  color: var(--accent);
-  font-size: 13px;
+.kind-ext {
+  font: 600 var(--text-small)/1 var(--sans);
+  letter-spacing: -0.01em;
 }
 
-.row.picked {
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
+.thumb .kind-ext { font-size: 11px; }
+
+.thumb.folder {
+  background: none;
+  color: var(--folder);
+}
+
+.thumb.folder > svg,
+.cell-folder svg {
+  width: 84%;
+  height: 84%;
+  fill: currentColor;
+  stroke: currentColor;
+}
+
+:root { --folder: color-mix(in srgb, var(--dim) 82%, var(--bg)); }
+
+/* A still from a film looks like a photo without this. */
+.thumb[data-kind="video"]:has(img)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 9px;
+  height: 11px;
+  background: #fff;
+  clip-path: polygon(0 0, 100% 50%, 0 100%);
+  filter: drop-shadow(0 0 2px rgb(0 0 0 / 0.7));
+}
+
+.place-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--lead);
+  color: var(--dim);
+}
+
+/* ── Rows ── */
+
+/* Rows are kept apart by their own space, so the lines between other lists' rows stay out. */
+.entry-line,
+.entry-line:not(:first-child),
+.swipe-row:has(> .file-row),
+.vlist-item:has(.file-row) {
+  border-top: 0;
+}
+
+.entry-line {
+  position: relative;
+}
+
+.file-row {
+  position: relative;
+  padding-block: calc(var(--row-py) - 2px);
+  min-height: calc(var(--tap) + var(--row-py));
+}
+
+.file-row:has(+ .row-more),
+.file-row:has(> .check) {
+  padding-right: calc(var(--file-slot) + 4px);
+}
+
+.row .sub:empty { display: none; }
+
+/* A favourite wears its star on its picture, where the eye already is. */
+.thumb .star {
+  position: absolute;
+  right: -4px;
+  bottom: -3px;
+  display: grid;
+  padding: 2px;
+  border-radius: 50%;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.thumb.folder .star {
+  right: -1px;
+  bottom: 1px;
+}
+
+.thumb .star svg,
+.cell-star svg {
+  display: block;
+  width: 12px;
+  height: 12px;
+  fill: currentColor;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+
+.row-fact {
+  flex: none;
+  color: var(--dim);
+  font-size: var(--text-sub);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.row-fact:empty { display: none; }
+
+.row-path {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.col,
+.row .sub-wide {
+  display: none;
+}
+
+.btn.row-more {
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  margin-block: auto;
+  color: var(--dim);
+}
+
+.row-more svg { transform: scale(0.82); }
+
+.swipe-row:has(> .swipe-actions) > .row-more { display: none; }
+
+/* With a mouse the menu button waits for the row it belongs to. */
+@media (hover: hover) {
+  .row-more { opacity: 0; }
+
+  .row-more:focus-visible,
+  :is(.entry-line, .swipe-row):hover > .row-more,
+  .file-row:focus-visible + .row-more {
+    opacity: 1;
+  }
+
+  :is(.entry-line, .swipe-row):hover > .file-row:not(.picked, :active) {
+    background: var(--surface);
+  }
+}
+
+.row .check {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 50%;
+}
+
+.file-row > .check {
+  position: absolute;
+  right: calc((var(--file-slot) - 22px) / 2);
+}
+
+.row.picked,
+.row.picked:hover,
+[data-menu-open] > .file-row,
+.file-row[data-menu-open] { background: var(--selection); }
+
+.grid .cell[data-menu-open] {
+  outline: 2px solid var(--line-strong);
+  outline-offset: -2px;
+}
+
+[data-menu-open] > .row-more { opacity: 1; }
+
+.picked .check,
+.grid .picked .cell-check {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.picked .check::after,
+.picked .cell-check::after {
+  content: "";
+  width: 9px;
+  height: 5px;
+  margin-top: -3px;
+  border: solid var(--accent-ink);
+  border-width: 0 0 2px 2px;
+  rotate: -45deg;
 }
 
 .row.just-added,
@@ -50,35 +236,8 @@
 }
 
 @keyframes just-added-fade {
-  0% {
-    background: color-mix(in srgb, var(--accent) 14%, transparent);
-  }
-  100% {
-    background: transparent;
-  }
-}
-
-.entry-state {
-  width: 26px;
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 2px;
-}
-
-.row .check {
-  flex: none;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  border: 1.5px solid var(--line-strong);
-}
-
-.row.picked .check {
-  border-color: var(--accent);
-  background: var(--accent);
-  box-shadow: inset 0 0 0 4px var(--surface);
+  0% { background: var(--selection); }
+  100% { background: transparent; }
 }
 
 .row .chev.word {
@@ -86,7 +245,122 @@
   color: var(--dim);
 }
 
-/* The path, first thing in the scrolling area and stuck to its top; the last part is where you are. */
+@container shell (min-width: 820px) {
+  .split { --lead: 32px; }
+
+  .file-row {
+    min-height: var(--tap);
+    padding-block: calc(var(--row-py) - 4px);
+  }
+}
+
+/* Room for real columns: size and date leave the second line and stand under their heads. */
+@container shell (min-width: 1000px) {
+  .col,
+  .row .sub-wide {
+    display: block;
+  }
+
+  .row .sub-narrow { display: none; }
+
+  .col {
+    flex: none;
+    color: var(--dim);
+    font-size: var(--text-sub);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  :is(.file-row, .columns) .col-size {
+    width: 76px;
+    text-align: right;
+  }
+
+  :is(.file-row, .columns) .col-modified {
+    width: 112px;
+    padding-left: 12px;
+  }
+}
+
+/* ── Heads: what the list is sorted by ── */
+
+.file-heads {
+  flex: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 28px;
+  min-width: 0;
+}
+
+.file-heads.columns { padding-left: var(--row-px); }
+
+.file-heads button {
+  flex: none;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  cursor: pointer;
+}
+
+.file-head {
+  display: inline-flex;
+  align-items: center;
+  overflow: visible;
+}
+
+.file-head[aria-pressed="true"] { color: var(--text); }
+
+/* The arrow hangs beside its word, so sorting moves nothing. */
+.file-head span { position: relative; }
+
+.file-head[data-order] span::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: calc(100% + 6px);
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  margin-top: -2px;
+  border: solid currentColor;
+  border-width: 1.5px 0 0 1.5px;
+  rotate: 45deg;
+}
+
+.file-head[data-order="desc"] span::after {
+  margin-top: -5px;
+  rotate: 225deg;
+}
+
+.file-heads .folder-select,
+.file-heads .range-hint {
+  width: var(--file-slot);
+  margin-left: auto;
+  text-align: center;
+}
+
+@container shell (min-width: 1000px) {
+  .file-heads.columns { gap: 12px; }
+  .inline-heads .columns { padding-inline-end: calc(var(--file-slot) + 4px); }
+  .columns .col-name { margin-inline-end: auto; }
+
+  /* Over the numbers, the arrow goes on the free side. */
+  .columns .col-size { justify-content: flex-end; }
+  .columns .col-size span::after { inset-inline: auto calc(100% + 6px); }
+
+  /* A row ends 4px before its menu; the gap here is 12px. */
+  .columns .folder-select,
+  .columns .range-hint { margin-left: -8px; }
+}
+
+@media (hover: hover) {
+  .file-head:hover { color: var(--text); }
+}
+
+/* ── The path ── */
+
+/* First thing in the scrolling area on a phone, stuck to its top. */
 .where {
   position: sticky;
   top: -4px;
@@ -94,18 +368,12 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  margin: -4px calc(var(--pad) * -1) 6px;
-  padding: 4px var(--pad) 8px;
+  margin: -4px calc(var(--pad) * -1) 4px;
+  padding: 4px calc(var(--pad) + var(--row-px)) 4px;
   background: var(--bg);
   font-size: var(--text-sub);
   color: var(--dim);
   white-space: nowrap;
-}
-
-.where::-webkit-scrollbar {
-  display: none;
 }
 
 .where a {
@@ -114,37 +382,172 @@
   padding: 4px 2px;
 }
 
-.where a:last-child,
-.where a.current,
-.where .current {
-  color: var(--text);
-}
+.where .current { color: var(--text); }
 
 .where i {
   font-style: normal;
   color: var(--faint);
 }
 
-/* Pictures and video as a grid. Three across on a phone, more as the shell widens. */
+.where.folder-path { min-height: var(--folder-tap); }
+
+/* Only the trail scrolls sideways. Up and Select stay in reach on a deep path. */
+.folder-trail {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.folder-trail::-webkit-scrollbar { display: none; }
+
+/* A path that runs on past its start fades there instead of cutting a letter in half. */
+.folder-trail[data-cut] { mask-image: linear-gradient(to right, transparent, #000 28px); }
+
+.folder-trail a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--folder-tap);
+}
+
+.folder-up,
+.folder-select {
+  flex: none;
+  min-height: var(--folder-tap);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  color: var(--text);
+  font: 500 var(--text-sub)/20px var(--sans);
+  cursor: pointer;
+}
+
+.folder-up {
+  display: grid;
+  place-items: center;
+  width: var(--folder-tap);
+  margin-left: calc((var(--folder-tap) - 18px) / -2);
+  padding: 0;
+  color: var(--dim);
+}
+
+.folder-up svg {
+  width: 18px;
+  height: 18px;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+
+.where .folder-select,
+.where .range-hint {
+  min-width: 5em;
+  margin-right: calc(var(--row-px) * -1);
+  text-align: center;
+}
+
+.folder-up:disabled { visibility: hidden; }
+
+.range-hint {
+  display: none;
+  color: var(--dim);
+  text-align: center;
+}
+
+.range-hint small {
+  font-size: var(--text-small);
+  line-height: 1.15;
+  white-space: normal;
+}
+
+/* With a mouse there is nothing to say, but the heads keep their places. */
+.file-heads .range-hint {
+  display: grid;
+  align-content: center;
+  align-self: center;
+  height: 0;
+  visibility: hidden;
+}
+
+@media (hover: hover) {
+  .folder-up:hover,
+  .where a:hover { color: var(--text); }
+}
+
+@media (pointer: coarse) {
+  :root { --folder-tap: var(--tap); }
+  .range-hint { display: block; }
+  .file-heads .range-hint { visibility: visible; }
+
+  /* A full target that reaches over the space around the words, so the line keeps its height. */
+  .file-heads button {
+    min-width: var(--tap);
+    min-height: var(--tap);
+    margin-block: -12px;
+  }
+
+  .folder-trail a {
+    justify-content: center;
+    min-width: var(--tap);
+  }
+}
+
+.folder-path :is(a, button):focus-visible,
+a[data-entry-path]:focus-visible {
+  outline-offset: -2px;
+}
+
+a[data-entry-path] {
+  scroll-margin-block: 4px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Reserve space only for file targets. Retry itself must not scroll the pane. */
+[data-no-swipe]:has(> .folder-retry) a[data-entry-path] { scroll-margin-bottom: 84px; }
+
+/* Leave a full row above Retry even on a short phone in landscape. */
+@media (max-width: 819px) and (max-height: 380px) {
+  .app.docked .main .folder-retry { bottom: -14px; padding-block: 0; }
+  [data-no-swipe]:has(> .folder-retry) a[data-entry-path] { scroll-margin-block: 42px; }
+}
+
+/* Selection remounts swipe rows. Don't anchor a different file under the pointer. */
+.main:has(.folder-path),
+.split-right:has(.folder-path) > .split-body {
+  overflow-anchor: none;
+}
+
+@container shell (max-width: 819px) {
+  a[data-entry-path] { scroll-margin-top: 56px; }
+}
+
+/* ── Pictures and films as a grid ── */
+
 .grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 3px;
-  margin: 0 calc(var(--pad) * -1 + 3px);
+  gap: 4px;
 }
 
 @container shell (min-width: 520px) {
-  .grid { grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); }
+  .grid {
+    grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+    gap: 8px;
+  }
 }
 
 .grid .cell {
   position: relative;
   aspect-ratio: 1;
   overflow: hidden;
-  border-radius: 4px;
-  border: 0;
-  padding: 0;
-  background: var(--raised);
+  border-radius: var(--radius-s);
+  background: var(--surface);
   color: var(--dim);
   text-decoration: none;
   cursor: pointer;
@@ -157,46 +560,62 @@
   object-fit: cover;
 }
 
-.grid .cell .cell-icon {
+.grid .cell-icon,
+.grid .cell.folder {
   display: grid;
   place-items: center;
   align-content: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
   padding: 8px;
   font-size: var(--text-small);
   text-align: center;
-  color: var(--dim);
 }
 
-.grid .cell .cell-icon svg {
+.grid .cell-icon {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.grid .cell-icon svg {
   width: 28px;
   height: 28px;
   stroke: currentColor;
   fill: none;
-  stroke-width: 2;
+  stroke-width: 1.75;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
-.grid .cell .cell-name {
+.cell-folder {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 44px;
+  color: var(--folder);
+}
+
+.cell-folder svg {
+  width: 52px;
+  height: 52px;
+}
+
+.grid .cell-name {
   display: block;
   width: 100%;
   min-width: 0;
   line-height: 1.3;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--text);
 }
 
-.grid .cell .cell-name .fn-dim {
+.grid .cell-name .fn-dim {
   color: var(--dim);
   font-weight: 400;
 }
 
-.grid .cell .cell-name .fn-pending {
+.grid .cell-name .fn-pending {
   white-space: normal;
   overflow-wrap: anywhere;
   display: -webkit-box;
@@ -204,95 +623,272 @@
   -webkit-box-orient: vertical;
 }
 
-.grid .cell .cell-name .fn-line {
-  text-align: center;
-}
+.grid .cell-name .fn-line { text-align: center; }
 
-.grid .cell .len {
+/* On a picture, marks carry their own dark ground. */
+.grid .len,
+.grid .cell-star {
   position: absolute;
-  right: 5px;
-  bottom: 5px;
-  width: auto;
-  height: auto;
-  padding: 2px 6px;
-  border-radius: 5px;
-  background: rgb(0 0 0 / 0.65);
+  border-radius: 6px;
+  background: rgb(0 0 0 / 0.62);
   color: #fff;
-  font: 500 11px/1.3 var(--sans);
 }
 
-.grid .cell .cell-star {
-  position: absolute;
-  left: 5px;
-  top: 5px;
-  padding: 1px 5px;
-  border-radius: 5px;
-  background: var(--accent);
-  color: var(--accent-ink);
-  font-size: 13px;
-  line-height: 1.3;
+.grid .len {
+  right: 6px;
+  bottom: 6px;
+  padding: 2px 6px;
+  font: 500 var(--text-small)/1.3 var(--sans);
+  font-variant-numeric: tabular-nums;
 }
 
-.grid .cell .cell-check {
+.grid .cell-star {
+  left: 6px;
+  top: 6px;
+  padding: 4px;
+}
+
+.grid .cell-check {
   position: absolute;
   right: 6px;
   top: 6px;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
   border: 1.5px solid #fff;
+  border-radius: 50%;
   background: rgb(0 0 0 / 0.35);
 }
 
-.grid .cell.picked .cell-check {
-  border-color: var(--accent);
-  background: var(--accent);
-  box-shadow: inset 0 0 0 4px var(--surface);
-}
-
 .grid .cell.picked {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
+  outline: 3px solid var(--accent);
+  outline-offset: -3px;
 }
 
-.grid .cell.folder {
+/* ── Files home ── */
+
+.pins { gap: 8px; }
+
+.pins .tile {
+  display: grid;
+  grid-template-columns: var(--lead) minmax(0, 1fr);
+  column-gap: 10px;
+  row-gap: 0;
+  align-content: center;
+  min-height: 60px;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.pins .tile:active { background: var(--press-surface); }
+
+.pins .thumb {
+  grid-row: 1 / span 2;
+  align-self: center;
+}
+
+.pins .tile strong {
+  align-self: end;
+  min-width: 0;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.pins .tile strong:last-child { align-self: center; }
+
+.pins .tile-where {
+  color: var(--dim);
+  font-size: var(--text-sub);
+  line-height: 1.35;
+}
+
+@container shell (max-width: 359px) {
+  .pins { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Beside a folder the pinned places are a plain list of places. */
+@container shell (min-width: 820px) {
+  .split-left .pins {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+
+  .split-left .pins .tile {
+    grid-template-columns: var(--lead) minmax(0, 1fr) auto;
+    column-gap: 12px;
+    min-height: var(--tap);
+    padding: calc(var(--row-py) - 4px) var(--row-px);
+    border-radius: var(--radius-s);
+    background: none;
+  }
+
+  .split-left .pins .tile:active { background: var(--press-surface); }
+
+  .split-left .pins .thumb { grid-row: 1; }
+
+  .split-left .pins .tile :is(strong, .tile-where) { align-self: center; }
+
+  .split-left .pins .tile.missing .tile-where { grid-column: 2; }
+
+  .split-left:has(.files-home) .split-label { padding-left: calc(28px + var(--row-px)); }
+}
+
+/* A place with no tools or no heads starts right under what it does have. */
+@container shell (min-width: 820px) {
+  .split:has(.files-home) .split-label:empty + .split-body:not(.split-body-empty) { grid-row: label / -1; }
+  .split:has(.files-home) .split-tools:empty + .split-label:empty + .split-body:not(.split-body-empty) { grid-row: tools / -1; }
+}
+
+.main .older-note { margin-inline: var(--row-px); }
+.files-home .row > .dot,
+.sync-folder .row > .dot { margin-inline: calc((var(--lead) - 8px) / 2); }
+.files-shortcuts { margin-top: 20px; }
+
+/* ── Nothing to list ── */
+
+.files-blank {
+  max-width: 380px;
+  margin: 24px auto;
+  gap: 0;
+  overflow-wrap: anywhere;
+}
+
+.files-blank-icon {
   display: grid;
   place-items: center;
-  align-content: center;
-  gap: 6px;
-  border: 1px solid var(--line);
-  color: var(--dim);
-  font-size: var(--text-small);
-  text-align: center;
-  padding: 6px;
+  margin-bottom: 14px;
+  color: var(--faint);
 }
 
-.grid .cell.folder svg {
-  width: 30px;
-  height: 30px;
-  stroke: var(--accent);
+.files-blank-icon svg {
+  width: 32px;
+  height: 32px;
+  stroke: currentColor;
   fill: none;
-  stroke-width: 2;
+  stroke-width: 1.5;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
-/* The dock when it holds a search box and tools, and when it holds actions for a selection. */
+.files-blank strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.files-blank p { margin: 4px 0 0; }
+.files-blank .empty-actions { margin-top: 20px; }
+.files-blank a.btn { color: var(--text); }
+.files-retry { justify-content: center; }
+.files-retry .btn { flex: none; }
+
+/* A short wait says nothing. */
+.late { animation: late 1ms linear 400ms both; }
+
+@keyframes late {
+  from { opacity: 0; }
+}
+
+.search-note,
+.sheet-note,
+.folder-limit-note {
+  margin: 14px var(--row-px) 6px;
+  font-size: var(--text-sub);
+  color: var(--dim);
+}
+
+.folder-retry {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 6px 6px 6px 14px;
+  border-radius: var(--radius);
+  background: var(--raised);
+  box-shadow: var(--lift);
+  font-size: var(--text-sub);
+}
+
+.folder-retry .btn { background: var(--press-surface); }
+
+.folder-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 4px;
+  padding-left: var(--row-px);
+  font-size: var(--text-sub);
+  color: var(--dim);
+}
+
+.folder-filter-bar .btn { color: var(--text); }
+
+.folder-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 16px 0 8px;
+  color: var(--dim);
+  font-size: var(--text-sub);
+}
+
+/* ── Tools, and what a selection can do ── */
+
 .dock.tools {
   display: flex;
-  gap: 6px;
+  gap: 2px;
   align-items: center;
 }
 
 .dock.tools .input {
   flex: 1;
   min-width: 0;
+  margin-right: 4px;
 }
 
-.dock.tools .btn.icon[aria-pressed="true"],
-.files-wide-tools .btn.icon[aria-pressed="true"] {
-  color: var(--accent);
+.files-wide-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
+
+.files-wide-tools > .btn { flex: none; }
+
+.files-wide-tools .input {
+  flex: 1;
+  min-width: 0;
+}
+
+/* The path takes the room its words need, and the search gives way first. */
+.files-wide-tools .where + .input {
+  flex: 0 4 260px;
+  min-width: 104px;
+  margin-inline: auto 4px;
+}
+
+.files-wide-tools .where {
+  position: static;
+  flex: 0 1 auto;
+  min-width: 72px;
+  margin: 0 8px 0 0;
+  padding: 0;
+  background: none;
+}
+
+.input[type="search"]:placeholder-shown { text-overflow: ellipsis; }
+
+.inline-heads { padding: 10px 0 4px; }
+
+.selection-tools { min-height: var(--tap); }
+.selection-tools > .btn:last-child { margin-left: auto; }
 
 .bar4 {
   display: grid;
@@ -309,13 +905,13 @@
   min-height: 54px;
   padding: 8px 2px 6px;
   border: 0;
-  border-radius: 10px;
+  border-radius: var(--radius-s);
   background: none;
   color: var(--text);
-  font-size: 11px;
+  font-size: var(--text-small);
   cursor: pointer;
   touch-action: manipulation;
-  transition: transform 120ms ease, background-color 120ms ease, color 120ms ease;
+  transition: transform var(--quick) var(--ease), background-color var(--quick) var(--ease), color var(--quick) var(--ease);
 }
 
 .bar4 button:active:not([disabled]):not([aria-busy='true']) {
@@ -334,25 +930,22 @@
   stroke-linejoin: round;
 }
 
-.bar4 button.active {
-  color: var(--accent);
-}
-
-.bar4 button.active svg {
-  fill: var(--accent);
-}
-
-.bar4 button.danger {
-  color: var(--bad);
-}
+.bar4 button.active svg { fill: currentColor; }
+.bar4 button.danger { color: var(--bad); }
 
 .bar4 button[disabled] {
   opacity: 0.45;
   cursor: default;
 }
 
-.bar4 button[aria-busy='true'] {
-  cursor: progress;
+.bar4 button[aria-busy='true'] { cursor: progress; }
+
+.selection-tools .bar4 { grid-auto-columns: minmax(44px, auto); gap: 2px; flex: none; }
+.selection-tools .bar4 button { min-height: var(--tap); padding: 2px 6px; gap: 2px; }
+.selection-tools .bar4 button svg { width: 18px; height: 18px; }
+
+@container shell (min-width: 1100px) {
+  .selection-tools .bar4 button { display: flex; align-items: center; gap: 7px; padding-inline: 10px; font-size: var(--text-sub); }
 }
 
 /* Two labels in one cell: the hidden one keeps the button's size while the other shows, so a
@@ -370,7 +963,7 @@
   visibility: hidden;
 }
 
-/* Kind filters above the search box: they scroll sideways and never wrap. */
+/* Kind filters by the search box: they scroll sideways and never wrap. */
 .filters {
   display: flex;
   gap: 6px;
@@ -379,166 +972,40 @@
   padding: 5px 4px 8px;
 }
 
-.filters::-webkit-scrollbar {
-  display: none;
-}
+.filters::-webkit-scrollbar { display: none; }
 
 .filters button {
   flex: none;
-  height: 32px;
-  padding: 0 12px;
-  border: 1px solid var(--line-strong);
-  border-radius: 16px;
-  background: none;
-  color: var(--dim);
+  min-height: 34px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 17px;
+  background: var(--raised);
+  color: var(--text);
   font-size: var(--text-sub);
   cursor: pointer;
   touch-action: manipulation;
-  transition: transform 120ms ease, background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: transform var(--quick) var(--ease), background-color var(--quick) var(--ease), color var(--quick) var(--ease);
 }
 
 .filters button:active:not([disabled]) {
   transform: scale(0.97);
   background-color: var(--press-surface);
-  color: var(--text);
   transition-duration: 0ms;
 }
 
 .filters button[aria-pressed="true"] {
-  border-color: var(--accent);
-  color: var(--text);
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  background: var(--accent);
+  color: var(--accent-ink);
 }
 
 .filters button[aria-pressed="true"]:active:not([disabled]) {
-  background-color: color-mix(in srgb, var(--accent) 26%, var(--press-surface));
+  background-color: color-mix(in srgb, var(--accent) 82%, var(--bg));
 }
 
-.folder-not-found {
-  max-width: min(360px, 100%);
-  margin: 40px auto 24px;
-  padding: 0 16px;
-  text-align: center;
-  color: var(--dim);
-  overflow-wrap: anywhere;
-}
-
-.folder-not-found strong {
-  display: block;
-  color: var(--text);
-  font-size: 17px;
-  font-weight: 600;
-  margin-bottom: 6px;
-}
-
-.folder-not-found .path-wrap {
-  display: block;
-  line-height: 1.45;
-}
-
-.folder-not-found-icon {
-  width: 64px;
-  height: 64px;
-  margin: 0 auto 14px;
-  border-radius: 16px;
-  display: grid;
-  place-items: center;
-  background: var(--raised);
-  color: var(--dim);
-}
-
-.folder-not-found-icon svg {
-  width: 30px;
-  height: 30px;
-  stroke: currentColor;
-  fill: none;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.folder-not-found-actions a.btn { color: var(--text); }
-
-.folder-not-found-actions {
-  display: grid;
-  gap: 8px;
-  margin: 18px 0 0;
-}
-
-.tile .thumb {
-  width: 36px;
-  height: 36px;
-  border-radius: 8px;
-  display: grid;
-  place-items: center;
-  background: var(--raised);
-  color: var(--accent);
-  overflow: hidden;
-}
-
-.tile .thumb svg {
-  width: 20px;
-  height: 20px;
-  stroke: currentColor;
-  fill: none;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.tile .thumb img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.tile strong {
-  font-weight: 600;
-  min-width: 0;
-  line-height: 1.3;
-}
-
-.tile > span:not(.thumb) {
-  font-size: var(--text-sub);
-  color: var(--dim);
-}
-
-.search-note {
-  margin: 16px 2px 0;
-  font-size: var(--text-sub);
-  color: var(--dim);
-}
-
-.folder-retry {
-  position: sticky;
-  bottom: 0;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px 6px 12px;
-  background: var(--surface);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius);
-  font-size: var(--text-sub);
-}
-
-.folder-filter-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin: 4px 2px 10px;
-  font-size: var(--text-sub);
-  color: var(--dim);
-}
-
-.folder-limit-note {
-  margin: 14px 2px 6px;
-  font-size: var(--text-sub);
-  color: var(--dim);
+@media (pointer: coarse) {
+  .filters button,
+  .tabs button { min-height: var(--tap); border-radius: 22px; }
 }
 
 .transfer-ctl {
@@ -548,197 +1015,59 @@
   margin-top: 8px;
 }
 
-.folder-pager {
-  display: grid;
-  justify-items: center;
-  gap: 8px;
-  padding: 16px 0 8px;
-  color: var(--dim);
-  font-size: var(--text-sub);
-}
+/* ── Sheets ── */
 
-.files-wide-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 4px 0 8px;
-}
+/* Words in a sheet share one edge: its title's. Rows reach past it, so a picked one has room. */
+.files-sheet { --lead: 32px; }
+.files-sheet .list { margin-inline: calc(var(--row-px) * -1); }
+.files-sheet .list + .list { margin-top: 12px; }
+.files-sheet .label { margin-top: 18px; padding-inline: 0; }
+.files-sheet .sheet-note { margin: 8px var(--row-px); }
+.files-sheet .row > .dot { margin-inline: calc((var(--lead) - 8px) / 2); }
+.sheet-action.danger,
+.sheet-action.danger .place-icon { color: var(--bad); }
+.sheet-where { display: block; }
+.sheet-tech { margin-bottom: 12px; }
+.file-chips .chip-btn { font-family: inherit; }
 
-.files-wide-head h2 {
-  flex: 1;
-  min-width: 0;
-  margin: 0;
-  font: 600 20px/1.2 var(--sans);
-}
-
-.files-wide-tools {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0 0 10px;
-}
-
-.files-wide-tools .input {
-  flex: 1;
-  min-width: 0;
-}
-
+/* The title over the folder already says it. */
 @container shell (min-width: 820px) {
-  .split-left .tiles {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .grid {
-    gap: 6px;
-    margin: 0;
-  }
-
-  .where {
-    margin: -4px 0 8px;
-    padding: 4px 0 8px;
+  .files-menu.of-folder h2 {
+    position: absolute;
+    clip-path: inset(50%);
   }
 }
 
-.list + .power-actions { margin-top: 12px; }
+/* In a wide window a menu opens beside what it is about, and the rest stays in the light. */
+@container shell (min-width: 820px) {
+  .scrim:has(> .files-menu) { background: none; }
 
-/* Match both pane baselines to the height of the folder controls. */
-.split:has(.folder-path) .split-label::before {
-  line-height: var(--folder-tap);
-}
-
-/* Only the trail scrolls sideways. Keep Up and Select in reach on a deep path. */
-.where.folder-path {
-  min-height: var(--folder-tap);
-  align-items: center;
-  overflow: visible;
-}
-
-.folder-path .folder-trail {
-  display: flex;
-  align-items: center;
-  flex: 1;
-  gap: 6px;
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.folder-path button {
-  align-self: center;
-  min-height: var(--folder-tap);
-  flex: none;
-  border: 0;
-  background: none;
-  padding: 0 6px;
-  font-weight: 600;
-  color: var(--text);
-  cursor: pointer;
-}
-
-.folder-path .folder-up {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-}
-
-.folder-up svg {
-  width: 16px;
-  height: 16px;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  fill: none;
-  transform: rotate(180deg);
-}
-
-.folder-path .folder-select,
-.folder-path .range-hint {
-  flex: 0 0 5em;
-  text-align: center;
-}
-
-.folder-path .range-hint {
-  color: var(--dim);
-  visibility: hidden;
-  height: 0;
-  overflow: hidden;
-}
-
-@media (pointer: coarse) {
-  :root { --folder-tap: 40px; }
-  .folder-path .range-hint {
-    visibility: visible;
-    align-self: center;
-    display: inline-flex;
-    align-items: center;
-    min-height: 40px;
+  .sheet.files-menu {
+    position: absolute;
+    left: var(--at-x, 50%);
+    top: var(--at-y, 20%);
+    width: 272px;
+    max-height: calc(100% - 16px);
+    padding: 12px 16px;
+    border-radius: var(--radius);
+    box-shadow: 0 0 0 1px var(--line), var(--lift);
+    animation-duration: var(--quick);
   }
 
-  .range-hint small { white-space: normal; font-size: var(--text-small); line-height: 1.15; }
-  .tabs button { height: 44px; border-radius: 22px; }
-  .folder-path .folder-trail a {
-    display: inline-flex;
-    align-items: center;
-    min-height: 40px;
+  .files-menu h2 {
+    margin-bottom: 0;
+    font-size: var(--text-base);
+    letter-spacing: 0;
   }
 
-  .folder-path button {
-    min-width: var(--folder-tap);
-  }
+  .files-menu .sheet-sub { margin-bottom: 6px; }
+  .files-menu .sheet-action { padding-block: 6px; }
 }
 
-.folder-path i { color: var(--dim); }
-
-.folder-path button:hover,
-.folder-path a:hover {
-  color: var(--accent);
+@media (hover: hover) {
+  .sheet-action:hover { background: var(--selection); }
 }
 
-.folder-path a:focus-visible,
-a[data-entry-path]:focus-visible {
-  outline-offset: -2px;
-}
-
-a[data-entry-path] {
-  scroll-margin-block: 4px;
-  user-select: none;
-  -webkit-user-select: none;
-}
-
-/* Reserve space only for file targets. Retry itself must not scroll the pane. */
-[data-no-swipe]:has(> .folder-retry) a[data-entry-path] {
-  scroll-margin-bottom: 84px;
-}
-
-/* Leave a full row above Retry even on a short phone in landscape. */
-@media (max-width: 819px) and (max-height: 380px) {
-  .app.docked .main .folder-retry { bottom: -14px; padding-block: 0; }
-  [data-no-swipe]:has(> .folder-retry) a[data-entry-path] { scroll-margin-block: 42px; }
-}
-
-/* Selection remounts swipe rows. Don't anchor a different file under the pointer. */
-.main:has(.folder-path),
-.split-right:has(.folder-path) > .split-body {
-  overflow-anchor: none;
-}
-
-@container shell (max-width: 819px) {
-  a[data-entry-path] {
-    scroll-margin-top: 56px;
-  }
-}
-
-.selection-tools { min-height: var(--tap); }
-.selection-tools .btn:last-child { margin-left: auto; padding-inline: 6px; }
-.selection-tools .bar4 { grid-auto-columns: minmax(44px, auto); gap: 2px; flex: none; }
-.selection-tools .bar4 button { min-height: var(--tap); padding: 2px 6px; gap: 2px; }
-.selection-tools .bar4 button svg { width: 18px; height: 18px; }
-.folder-up:disabled { visibility: hidden; }
-@media (pointer: coarse) {
-  .folder-up:disabled { display: none; }
-}
-@container shell (min-width: 1100px) {
-  .selection-tools .bar4 button { display: flex; align-items: center; gap: 7px; padding-inline: 10px; font-size: var(--text-sub); }
+@media (pointer: fine) {
+  .files-menu .sheet-action { min-height: 36px; }
 }
