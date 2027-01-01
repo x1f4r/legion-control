@@ -31,8 +31,8 @@ use crate::transfers::desktop_share::DesktopShares;
 use crate::transfers::file_policy::{
     MAX_OPEN_EXTERNALLY_CACHE_AGE, MAX_OPEN_EXTERNALLY_CACHE_BYTES,
     MAX_OPEN_EXTERNALLY_CACHE_FILES, REFUSED_OPEN_HINT, REFUSED_OPEN_MESSAGE, can_open_file_name,
-    mime_for_file_name, place_file_without_overwrite, prune_cache_dir, sanitize_file_name,
-    validate_child_in_dir,
+    make_room_in_open_cache, mime_for_file_name, place_file_without_overwrite, prune_cache_dir,
+    sanitize_file_name, validate_child_in_dir,
 };
 #[cfg(any(windows, test))]
 use crate::transfers::local::shell_path_from_canonical;
@@ -41,7 +41,7 @@ use crate::transfers::local::{GONE_HINT, GONE_MESSAGE, NO_PERMISSION_HINT, NO_PE
 use crate::transfers::share::{NativeShare, parse_share_path};
 use crate::transfers::{
     BatchNotice, DeviceTransfer, FileUploadSource, PickedUploadFile, QueueNotificationSummary,
-    TransferDirection, TransferPlatform, UploadByteSource,
+    TransferDirection, TransferManager, TransferPlatform, UploadByteSource,
 };
 
 /// What became of the transfers that were unfinished when the window was closed.
@@ -55,8 +55,15 @@ struct Drain {
 }
 
 impl Drain {
-    fn close(&mut self) {
-        self.closed_at = Some(self.ended);
+    /// The window was closed. `before` is the queue the choice to go on was made on, and `now` the
+    /// one after it: what ended in between is done without another word from the queue.
+    fn close(
+        &mut self,
+        before: &QueueNotificationSummary,
+        now: &QueueNotificationSummary,
+    ) -> Option<(&'static str, String)> {
+        self.closed_at = Some((before.failed_since_start, before.cancelled_since_start));
+        self.update(now)
     }
 
     fn reopen(&mut self) {
@@ -156,15 +163,94 @@ impl DesktopTransferPlatform {
     }
 
     /// Marks that the user closed the window while transfers are still active so the app hides and
-    /// exits automatically once the queue drains.
-    pub fn mark_hidden_for_drain(&self) {
-        self.drain().close();
+    /// exits automatically once the queue drains. `before` is the queue from before it was found
+    /// to be active.
+    pub fn mark_hidden_for_drain(
+        &self,
+        transfers: &TransferManager,
+        before: &QueueNotificationSummary,
+    ) {
         self.quiet.store(true, Ordering::SeqCst);
-        notify::post(
-            &self.app,
-            "Still transferring",
-            "Legion closes by itself when everything has arrived.",
-        );
+        let notice = {
+            // Held while the queue is read, so a later change of it finds the window closed.
+            let mut drain = self.drain();
+            drain.close(before, &transfers.notification_summary())
+        };
+        match notice {
+            Some(notice) => self.finish_drain(notice),
+            None => notify::post(
+                &self.app,
+                "Still transferring",
+                "Legion closes by itself when everything has arrived.",
+            ),
+        }
+    }
+
+    /// Says how the closed app's queue ended, then quits.
+    fn finish_drain(&self, (title, text): (&'static str, String)) {
+        notify::post(&self.app, title, &text);
+        let app = self.app.clone();
+        let exit_requested = Arc::clone(&self.exit_requested);
+        crate::transfers::spawn_bg(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            // If the app is already quitting or the session is ending, never start a close-time
+            // update supervisor that the OS will immediately terminate.
+            if exit_requested.load(Ordering::SeqCst) {
+                return;
+            }
+            // If the user reopened the window or started a new transfer during the grace
+            // period, stay running instead of exiting or installing an update under them.
+            if app
+                .try_state::<crate::transfers::SharedTransfers>()
+                .is_some_and(|t| t.0.has_active_work())
+            {
+                return;
+            }
+            if app
+                .get_webview_window("main")
+                .and_then(|w| w.is_visible().ok())
+                == Some(true)
+            {
+                return;
+            }
+            if !exit_requested.load(Ordering::SeqCst)
+                && let (Some(updater), Some(backend), Some(transfers)) = (
+                    app.try_state::<crate::updater::SharedUpdater>(),
+                    app.try_state::<crate::commands::SharedBackend>(),
+                    app.try_state::<crate::transfers::SharedTransfers>(),
+                )
+            {
+                let updater = Arc::clone(&updater.0);
+                let backend = Arc::clone(&backend.0);
+                let transfers = Arc::clone(&transfers.0);
+                let spawned = tokio::task::spawn_blocking(move || {
+                    crate::try_spawn_close_install_after_drain(
+                        &updater,
+                        backend.as_ref(),
+                        &transfers,
+                    )
+                })
+                .await
+                .unwrap_or(false);
+                if spawned {
+                    if let (Some(transfers), Some(content), Some(backend)) = (
+                        app.try_state::<crate::transfers::SharedTransfers>(),
+                        app.try_state::<crate::content::SharedContentServer>(),
+                        app.try_state::<crate::commands::SharedBackend>(),
+                    ) {
+                        crate::commands::quiesce_for_update_exit(
+                            &transfers.0,
+                            &content.0,
+                            &backend.0,
+                            crate::UPDATE_EXIT_QUIESCE_TIMEOUT,
+                        )
+                        .await;
+                    }
+                    tauri_plugin_single_instance::destroy(&app);
+                }
+            }
+            app.exit(0);
+        });
     }
 
     /// Clears the hidden-for-drain flag when the user reopens the main window (e.g. second launch
@@ -245,12 +331,7 @@ impl TransferPlatform for DesktopTransferPlatform {
     ) -> BoxFuture<'a, Result<String, AppError>> {
         Box::pin(async move {
             let dir = if open_after_done {
-                prune_cache_dir(
-                    &self.cache_dir,
-                    MAX_OPEN_EXTERNALLY_CACHE_FILES.saturating_sub(1),
-                    MAX_OPEN_EXTERNALLY_CACHE_AGE,
-                    MAX_OPEN_EXTERNALLY_CACHE_BYTES,
-                );
+                make_room_in_open_cache(&self.cache_dir, part_path);
                 &self.cache_dir
             } else {
                 &self.downloads_dir
@@ -471,70 +552,8 @@ impl TransferPlatform for DesktopTransferPlatform {
 
     fn on_queue_updated(&self, summary: QueueNotificationSummary) {
         let notice = self.drain().update(&summary);
-        if let Some((title, text)) = notice {
-            notify::post(&self.app, title, &text);
-            let app = self.app.clone();
-            let exit_requested = Arc::clone(&self.exit_requested);
-            crate::transfers::spawn_bg(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                // If the app is already quitting or the session is ending, never start a close-time
-                // update supervisor that the OS will immediately terminate.
-                if exit_requested.load(Ordering::SeqCst) {
-                    return;
-                }
-                // If the user reopened the window or started a new transfer during the grace
-                // period, stay running instead of exiting or installing an update under them.
-                if app
-                    .try_state::<crate::transfers::SharedTransfers>()
-                    .is_some_and(|t| t.0.has_active_work())
-                {
-                    return;
-                }
-                if app
-                    .get_webview_window("main")
-                    .and_then(|w| w.is_visible().ok())
-                    == Some(true)
-                {
-                    return;
-                }
-                if !exit_requested.load(Ordering::SeqCst)
-                    && let (Some(updater), Some(backend), Some(transfers)) = (
-                        app.try_state::<crate::updater::SharedUpdater>(),
-                        app.try_state::<crate::commands::SharedBackend>(),
-                        app.try_state::<crate::transfers::SharedTransfers>(),
-                    )
-                {
-                    let updater = Arc::clone(&updater.0);
-                    let backend = Arc::clone(&backend.0);
-                    let transfers = Arc::clone(&transfers.0);
-                    let spawned = tokio::task::spawn_blocking(move || {
-                        crate::try_spawn_close_install_after_drain(
-                            &updater,
-                            backend.as_ref(),
-                            &transfers,
-                        )
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if spawned {
-                        if let (Some(transfers), Some(content), Some(backend)) = (
-                            app.try_state::<crate::transfers::SharedTransfers>(),
-                            app.try_state::<crate::content::SharedContentServer>(),
-                            app.try_state::<crate::commands::SharedBackend>(),
-                        ) {
-                            crate::commands::quiesce_for_update_exit(
-                                &transfers.0,
-                                &content.0,
-                                &backend.0,
-                                crate::UPDATE_EXIT_QUIESCE_TIMEOUT,
-                            )
-                            .await;
-                        }
-                        tauri_plugin_single_instance::destroy(&app);
-                    }
-                }
-                app.exit(0);
-            });
+        if let Some(notice) = notice {
+            self.finish_drain(notice);
         }
     }
 }
@@ -1159,7 +1178,8 @@ mod tests {
         let closing = |paused, failed: usize, cancelled: usize| {
             let mut drain = Drain::default();
             assert_eq!(drain.update(&queue(0, 0, 2, 1)), None, "the window is open");
-            drain.close();
+            let open = queue(1, paused, 2, 1);
+            assert_eq!(drain.close(&open, &open), None);
             assert_eq!(drain.update(&queue(1, paused, 2 + failed, 1)), None);
             let end = queue(0, paused, 2 + failed, 1 + cancelled);
             let notice = drain.update(&end);
@@ -1196,9 +1216,20 @@ mod tests {
         );
 
         let mut reopened = Drain::default();
-        reopened.close();
+        reopened.close(&queue(1, 0, 0, 0), &queue(1, 0, 0, 0));
         reopened.reopen();
         assert_eq!(reopened.update(&queue(0, 0, 1, 0)), None);
+
+        // The last transfer ends between the look at the queue and the closing.
+        for (failed, title) in [(0, "Transfers finished"), (1, "Not everything arrived")] {
+            let mut drain = Drain::default();
+            let (before, end) = (queue(1, 0, 2, 0), queue(0, 0, 2 + failed, 0));
+            assert_eq!(drain.update(&before), None);
+            assert_eq!(drain.update(&end), None, "the window is still open");
+            let notice = drain.close(&before, &end);
+            assert_eq!(notice.map(|(title, _)| title), Some(title));
+            assert_eq!(drain.update(&end), None, "said once");
+        }
     }
 
     #[test]

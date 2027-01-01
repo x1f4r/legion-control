@@ -594,7 +594,8 @@ pub trait TransferPlatform: Send + Sync + 'static {
         })
     }
 
-    /// Releases any platform-held permission on an upload source once terminal (Android URIs).
+    /// Lets go of an upload's source once no upload needs it: the permission to read it (Android)
+    /// or the copy made of it (iOS).
     fn release_upload_source<'a>(&'a self, _local_path: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
@@ -1236,6 +1237,14 @@ impl TransferManager {
         })
     }
 
+    /// The queue as its notification describes it.
+    pub fn notification_summary(&self) -> QueueNotificationSummary {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .notification_summary()
+    }
+
     /// Returns the current list of transfers (newest first).
     pub fn list(&self) -> Vec<DeviceTransfer> {
         let guard = self
@@ -1828,7 +1837,7 @@ impl TransferManager {
             }
         }
         for old_path in to_release {
-            self.platform.release_upload_source(&old_path).await;
+            self.release_upload_source("", &old_path).await;
         }
         Ok(handles)
     }
@@ -2253,7 +2262,7 @@ impl TransferManager {
 
         if !need_part && pending_paths.is_empty() {
             if let Some(uri) = release_upload_uri {
-                self.platform.release_upload_source(&uri).await;
+                self.release_upload_source(id, &uri).await;
             }
             let (snapshot, pruned) = {
                 let mut guard = self
@@ -2487,6 +2496,33 @@ impl TransferManager {
         Ok(OpenTransferResult { ok: true })
     }
 
+    /// Lets go of `source`, which upload `id` needs no more, unless another one still does: one
+    /// that is not done or cancelled, as a failed one can be retried, or a file just picked.
+    async fn release_upload_source(&self, id: &str, source: &str) {
+        let needed = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let reads = |t: &DeviceTransfer| {
+                t.direction == TransferDirection::Upload
+                    && !matches!(t.state, TransferState::Done | TransferState::Cancelled)
+                    && t.local_path.as_deref() == Some(source)
+            };
+            guard
+                .items
+                .iter()
+                .any(|r| r.transfer.id != id && reads(&r.transfer))
+                || guard
+                    .picked_uploads
+                    .values()
+                    .any(|file| file.local_path == source)
+        };
+        if !needed {
+            self.platform.release_upload_source(source).await;
+        }
+    }
+
     async fn cleanup_pruned_records(&self, pruned: Vec<TransferRecord>) {
         for rec in pruned {
             if rec.transfer.direction == TransferDirection::Download {
@@ -2495,7 +2531,7 @@ impl TransferManager {
                     .delete_part_file(&self.part_path(&rec.transfer.id))
                     .await;
             } else if let Some(uri) = rec.transfer.local_path.as_deref() {
-                self.platform.release_upload_source(uri).await;
+                self.release_upload_source(&rec.transfer.id, uri).await;
             }
         }
     }
@@ -2885,7 +2921,7 @@ impl TransferManager {
                             }
                         }
                         if let Some(uri) = release_upload_uri {
-                            self.platform.release_upload_source(&uri).await;
+                            self.release_upload_source(id, &uri).await;
                         }
                         finished_guard.signal();
                         self.persist_locked_snapshot();
@@ -2908,7 +2944,7 @@ impl TransferManager {
                         if done.direction == TransferDirection::Upload
                             && let Some(uri) = done.local_path.as_deref()
                         {
-                            self.platform.release_upload_source(uri).await;
+                            self.release_upload_source(id, uri).await;
                         }
                         if open_after_done
                             && done.can_open
@@ -3042,7 +3078,6 @@ impl TransferManager {
             Err(WorkerStop::Failed(err)) => {
                 let mut delete_part = false;
                 let mut delete_saved_path: Option<String> = None;
-                let mut release_upload_uri: Option<String> = None;
                 let mut pruned = Vec::new();
                 let mut should_mark_failed = false;
                 let mut is_cancelling = false;
@@ -3074,15 +3109,8 @@ impl TransferManager {
                             }
                             rec.finalized_hash = None;
                             rec.finalized_in_cache = false;
-                            // A shared file stays held after a failure so the share can be
-                            // retried or sent elsewhere; the share lets go of it later.
-                            if rec.transfer.direction == TransferDirection::Upload {
-                                release_upload_uri = rec
-                                    .transfer
-                                    .local_path
-                                    .clone()
-                                    .filter(|p| !share::is_share_path(p));
-                            }
+                            // An upload's source stays held, as the upload can be retried. It
+                            // goes when that is done or cancelled or leaves the history.
                             guard.failed_since_start += 1;
                             pruned = self.prune_finished_locked(&mut guard.items);
                         }
@@ -3101,9 +3129,6 @@ impl TransferManager {
                     }
                     if let Some(saved) = delete_saved_path {
                         let _ = self.platform.delete_saved_download(&saved).await;
-                    }
-                    if let Some(uri) = release_upload_uri {
-                        self.platform.release_upload_source(&uri).await;
                     }
                     self.cleanup_pruned_records(pruned).await;
                 }
@@ -4673,7 +4698,8 @@ fn snapshot_transfers(items: &[TransferRecord]) -> Vec<DeviceTransfer> {
 }
 
 /// Drops the oldest finished transfers past the limit. A batch in `open` still owes its notice,
-/// which counts every member, so those stay until it is given.
+/// which counts every member, so those stay until it is given. A share that can still be retried
+/// needs to know what has arrived, so all of it stays or goes, by its newest member.
 fn prune_terminal_locked(
     items: &mut Vec<TransferRecord>,
     open: &HashSet<String>,
@@ -4682,21 +4708,38 @@ fn prune_terminal_locked(
         r.transfer.state.is_terminal()
             && r.transfer.batch.as_ref().is_none_or(|b| !open.contains(b))
     };
-    let terminal_count = items.iter().filter(|r| droppable(r)).count();
-    if terminal_count <= MAX_RETAINED_TERMINAL {
-        return Vec::new();
-    }
-    let mut to_drop = terminal_count - MAX_RETAINED_TERMINAL;
-    let mut pruned = Vec::with_capacity(to_drop);
-    let mut kept = Vec::with_capacity(items.len() - to_drop);
-    for rec in items.drain(..) {
-        if to_drop > 0 && droppable(&rec) {
-            to_drop -= 1;
-            pruned.push(rec);
-        } else {
-            kept.push(rec);
+    // Whether each share with something left to send is kept, once that is known.
+    let mut retryable: HashMap<String, Option<bool>> = HashMap::new();
+    for rec in items.iter() {
+        let state = rec.transfer.state;
+        if let Some((share, _)) = share::share_of(&rec.transfer)
+            && !matches!(state, TransferState::Done | TransferState::Cancelled)
+        {
+            let kept = retryable.entry(share.to_owned()).or_default();
+            if !droppable(rec) {
+                *kept = Some(true);
+            }
         }
     }
+    let mut finished = 0;
+    let mut pruned = Vec::new();
+    let mut kept = Vec::with_capacity(items.len());
+    for rec in items.drain(..).rev() {
+        if !droppable(&rec) {
+            kept.push(rec);
+            continue;
+        }
+        let fits = finished < MAX_RETAINED_TERMINAL;
+        let share = share::share_of(&rec.transfer).and_then(|(id, _)| retryable.get_mut(id));
+        if share.map_or(fits, |whole| *whole.get_or_insert(fits)) {
+            finished += 1;
+            kept.push(rec);
+        } else {
+            pruned.push(rec);
+        }
+    }
+    kept.reverse();
+    pruned.reverse();
     *items = kept;
     pruned
 }
@@ -4869,6 +4912,17 @@ pub fn format_byte_pair(used: u64, total: u64) -> String {
     )
 }
 
+/// The characters that separate folders in `path` on its machine. Elsewhere than on Windows a
+/// backslash is part of a name.
+fn remote_separators(path: &str) -> &'static [char] {
+    let drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    if drive || path.starts_with(r"\\") || (path.contains('\\') && !path.contains('/')) {
+        &['/', '\\']
+    } else {
+        &['/']
+    }
+}
+
 /// Joins a remote destination folder and filename without creating duplicate separators.
 fn join_remote_path(dir: &str, name: &str) -> String {
     let sep = if dir.contains('\\') && !dir.contains('/') {
@@ -4885,7 +4939,7 @@ fn split_remote_dir(full_path: &str) -> (String, char) {
     } else {
         '/'
     };
-    match full_path.rfind(['/', '\\']) {
+    match full_path.rfind(remote_separators(full_path)) {
         Some(0) => (sep.to_string(), sep),
         Some(idx) => (full_path[..idx].to_owned(), sep),
         None => (String::new(), sep),
@@ -4895,7 +4949,7 @@ fn split_remote_dir(full_path: &str) -> (String, char) {
 fn join_remote_with_sep(dir: &str, sep: char, name: &str) -> String {
     if dir.is_empty() {
         name.to_owned()
-    } else if dir.ends_with('/') || dir.ends_with('\\') {
+    } else if dir.ends_with(remote_separators(dir)) {
         format!("{dir}{name}")
     } else {
         format!("{dir}{sep}{name}")
@@ -7201,6 +7255,90 @@ mod tests {
                 .contains(&"content://example/old-upload".to_owned())
         );
         pruned_part.clear();
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn remote_folders_keep_to_the_separator_of_their_machine() {
+        for (dir, path) in [
+            ("/home/me/odd\\", "/home/me/odd\\/a.txt"),
+            ("/home/me/a\\b", "/home/me/a\\b/a.txt"),
+            ("/home/me/", "/home/me/a.txt"),
+            ("/", "/a.txt"),
+            ("~/odd\\", "~/odd\\/a.txt"),
+            ("C:\\Users\\me", "C:\\Users\\me\\a.txt"),
+            ("C:\\", "C:\\a.txt"),
+            ("C:/Users/me", "C:/Users/me/a.txt"),
+            ("\\\\nas\\media", "\\\\nas\\media\\a.txt"),
+            ("~\\Downloads", "~\\Downloads\\a.txt"),
+        ] {
+            assert_eq!(join_remote_path(dir, "a.txt"), path);
+            // Every attempt splits the path and puts it together again.
+            let (folder, sep) = split_remote_dir(path);
+            assert_eq!(join_remote_with_sep(&folder, sep, "a.txt"), path);
+        }
+        assert_eq!(split_remote_dir("/home/me/odd\\/a.txt").0, "/home/me/odd\\");
+        // Windows takes either one, also mixed.
+        let mixed = join_remote_path("C:/Users\\me\\", "a.txt");
+        assert_eq!(mixed, "C:/Users\\me\\a.txt");
+        assert_eq!(split_remote_dir(&mixed).0, "C:/Users\\me");
+    }
+
+    #[tokio::test]
+    async fn a_picked_file_is_kept_until_no_upload_can_need_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState::default()));
+        let backend: Arc<dyn Backend> = Arc::new(MockBackend::new(Arc::clone(&remote)));
+        let platform = Arc::new(MockPlatform::new(dir.path()));
+        let mgr = TransferManager::load_or_new(dir.path(), backend, platform.clone());
+        let released = || platform.released_uris.lock().unwrap().clone();
+        let send = async |path: &Path| {
+            let file = UploadFileInput {
+                name: "a.jpg".into(),
+                path: Some(path.to_string_lossy().into_owned()),
+                uri: None,
+                size: Some(3),
+                mime: None,
+            };
+            mgr.enqueue_upload_paths_for_test("tower".into(), "/home/me".into(), vec![file])
+                .await
+                .unwrap()
+                .unwrap()
+                .id
+        };
+        let failed = |s| s == TransferState::Failed;
+        let done = |s| s == TransferState::Done;
+
+        // Not there yet, so the upload fails the way one does whose machine refuses it.
+        let photo = dir.path().join("photo.jpg");
+        let first = send(&photo).await;
+        wait_for_state(&mgr, &first, failed).await;
+        let second = send(&photo).await;
+        wait_for_state(&mgr, &second, failed).await;
+        assert!(released().is_empty(), "a failed upload can be retried");
+
+        fs::write(&photo, b"abc").unwrap();
+        let resume = TransferControlAction::Resume;
+        mgr.control(&second, resume).await.unwrap();
+        wait_for_state(&mgr, &second, done).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(released().is_empty(), "the first upload still reads it");
+        mgr.control(&first, resume).await.unwrap();
+        wait_for_state(&mgr, &first, done).await;
+        let path = photo.to_string_lossy().into_owned();
+        wait_for_entry(&mgr, &first, "the release", |_| {
+            released() == [path.clone()]
+        })
+        .await;
+
+        // Giving up on a failed one lets go of its file as well.
+        let gone = dir.path().join("gone.jpg");
+        let third = send(&gone).await;
+        wait_for_state(&mgr, &third, failed).await;
+        mgr.control(&third, TransferControlAction::Cancel)
+            .await
+            .unwrap();
+        assert_eq!(released(), [path, gone.to_string_lossy().into_owned()]);
         mgr.shutdown();
     }
 

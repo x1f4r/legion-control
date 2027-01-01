@@ -921,6 +921,18 @@ pub fn prune_cache_dir(dir: &Path, max_files: usize, max_age: Duration, max_tota
     }
 }
 
+/// Clears `dir`, the `open-externally` cache, until the downloaded file `incoming` fits its limits
+/// too. One larger than the whole limit still has to open, so it gets the cache to itself.
+pub fn make_room_in_open_cache(dir: &Path, incoming: &Path) {
+    let size = fs::metadata(incoming).map_or(0, |meta| meta.len());
+    prune_cache_dir(
+        dir,
+        MAX_OPEN_EXTERNALLY_CACHE_FILES.saturating_sub(1),
+        MAX_OPEN_EXTERNALLY_CACHE_AGE,
+        MAX_OPEN_EXTERNALLY_CACHE_BYTES.saturating_sub(size),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -1192,6 +1204,32 @@ mod tests {
                 "missing payload-{i}"
             );
         }
+    }
+
+    #[test]
+    fn a_file_opened_in_another_app_counts_against_the_cache_limit() {
+        const MB: u64 = 1000 * 1000;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("open-externally");
+        // The sizes in the cache after one more file was opened, each in a folder of its own.
+        let open = |id: &str, size: u64| {
+            let part = dir.path().join(format!("{id}.part"));
+            fs::File::create(&part).unwrap().set_len(size).unwrap();
+            make_room_in_open_cache(&cache, &part);
+            place_file_without_overwrite_sync(&part, &cache.join(id), "a.mov", true).unwrap();
+            let mut sizes: Vec<u64> = fs::read_dir(&cache)
+                .unwrap()
+                .flatten()
+                .map(|e| fs::metadata(e.path().join("a.mov")).unwrap().len() / MB)
+                .collect();
+            sizes.sort_unstable();
+            sizes
+        };
+        assert_eq!(open("t1", 50 * MB), [50]);
+        assert_eq!(open("t2", 200 * MB), [50, 200]);
+        assert_eq!(open("t3", 200 * MB), [50, 200], "two of 200 MB do not fit");
+        assert_eq!(open("t4", 300 * MB), [300], "too large, so it is alone");
+        assert_eq!(open("t5", 10 * MB), [10], "and goes with the next one");
     }
 
     #[test]

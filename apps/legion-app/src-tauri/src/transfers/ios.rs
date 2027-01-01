@@ -4,7 +4,8 @@
 //!   `LSSupportsOpeningDocumentsInPlace` in `Info.plist`.
 //! - Files to upload come from the photo library, the Files app or another app's share sheet. iOS
 //!   takes back access to an original, so Swift copies it below `transfers/` in the app's data,
-//!   where it stays until its upload ends, also across a restart.
+//!   where it stays until its upload is done, cancelled or gone from the history, also across a
+//!   restart.
 //! - Transfers go on for as long as iOS lets an app run after it left the screen, then pause, and
 //!   resume when the app returns.
 
@@ -21,9 +22,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::backend::{AppError, BoxFuture, ErrorCode};
 use crate::ios_bridge;
 use crate::transfers::file_policy::{
-    MAX_OPEN_EXTERNALLY_CACHE_AGE, MAX_OPEN_EXTERNALLY_CACHE_BYTES,
-    MAX_OPEN_EXTERNALLY_CACHE_FILES, can_open_file_name, place_file_without_overwrite,
-    prune_cache_dir, sanitize_file_name,
+    can_open_file_name, make_room_in_open_cache, place_file_without_overwrite, sanitize_file_name,
 };
 use crate::transfers::ios_paths::{current_path, first_file, sweep};
 use crate::transfers::share::{NativeShare, parse_share_path, share_source_gone_error};
@@ -333,12 +332,7 @@ impl TransferPlatform for IosTransferPlatform {
             let saved = if open_after_done {
                 // A folder for each, so the other app sees the file's own name.
                 let dir = self.cache_dir.join(sanitize_file_name(id));
-                prune_cache_dir(
-                    &self.cache_dir,
-                    MAX_OPEN_EXTERNALLY_CACHE_FILES.saturating_sub(1),
-                    MAX_OPEN_EXTERNALLY_CACHE_AGE,
-                    MAX_OPEN_EXTERNALLY_CACHE_BYTES,
-                );
+                make_room_in_open_cache(&self.cache_dir, part_path);
                 place_file_without_overwrite(part_path, &dir, file_name, true).await?
             } else {
                 place_file_without_overwrite(part_path, &self.downloads_dir, file_name, false)
