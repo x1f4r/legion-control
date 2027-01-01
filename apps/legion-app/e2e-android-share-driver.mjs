@@ -998,6 +998,8 @@ async function rolesConfinedAndViewOnly(page) {
   const towerRow = page.getByRole('radio', { name: /^tower, view only from this phone$/ });
   const everywhere = page.locator('.share-card-title', { hasText: /^No machine can take files from this phone$/ });
   await towerRow.or(everywhere).first().waitFor({ timeout: 30000 });
+  // tower answers first; pi's answer can still turn the list into the final screen.
+  await sleep(3000);
   if (await towerRow.count()) {
     assert.equal(await towerRow.getAttribute('aria-disabled'), 'true');
     await towerRow.click({ force: true });
