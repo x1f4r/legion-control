@@ -1,7 +1,7 @@
 // Machines screen: every machine is one calm row. A machine that is on draws its recent load as the
 // floor of its row; a machine that is off has no line.
 
-import { html, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
+import { html, useState } from '../vendor/preact-htm.js';
 import { MachineName, Notice, Trace } from './common.js';
 import {
   formatMachineRowState,

@@ -207,6 +207,24 @@ export function IconSprite() {
         <path d="M10.3 13.7a3.6 3.6 0 0 0 5.1 0l3.3-3.3a3.6 3.6 0 0 0-5.1-5.1l-1.2 1.2" />
         <path d="M13.7 10.3a3.6 3.6 0 0 0-5.1 0l-3.3 3.3a3.6 3.6 0 0 0 5.1 5.1l1.2-1.2" />
       </symbol>
+      <symbol id="i-up" viewBox="0 0 24 24">
+        <path d="M12 19.5V4.5M5.5 11 12 4.5l6.5 6.5" />
+      </symbol>
+      <symbol id="i-pin" viewBox="0 0 24 24">
+        <path d="M12 14.5V21M8.5 3h7M9.5 3v6l-3 3v2.5h11V12l-3-3V3" />
+      </symbol>
+      <symbol id="i-pencil" viewBox="0 0 24 24">
+        <path d="M4 20l1-4.6L16.4 4a1.8 1.8 0 0 1 2.6 0l1 1a1.8 1.8 0 0 1 0 2.6L8.6 19z" />
+        <path d="M14 6.5 17.5 10" />
+      </symbol>
+      <symbol id="i-eye" viewBox="0 0 24 24">
+        <path d="M2.5 12S6 5.8 12 5.8 21.5 12 21.5 12 18 18.2 12 18.2 2.5 12 2.5 12z" />
+        <circle cx="12" cy="12" r="2.6" />
+      </symbol>
+      <symbol id="i-folder-add" viewBox="0 0 24 24">
+        <path d="M3 6.5a2 2 0 0 1 2-2h5.2l2 2H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+        <path d="M12 10v6M9 13h6" />
+      </symbol>
     </svg>
   `;
 }

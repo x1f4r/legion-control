@@ -450,8 +450,7 @@ browserTest(
       assert.equal(await page.locator('main .list .row .title', { hasText: 'long-log.txt' }).count(), 0);
 
       // Delete via selection mode -> disappears immediately!
-      await page.getByRole('button', { name: 'More', exact: true }).click();
-      await page.locator('.sheet .row', { hasText: 'Select' }).click();
+      await page.locator('.folder-select').click();
       await page.locator('main .list .row', { hasText: 'long-log-renamed.txt' }).click();
       await page.locator('.dock button', { hasText: 'Delete' }).click();
       await page.locator('.sheet button.danger', { hasText: 'Delete' }).click();
@@ -509,8 +508,7 @@ browserTest(
         state: 'visible',
       });
 
-      await page.getByRole('button', { name: 'More', exact: true }).click();
-      await page.locator('.sheet .row', { hasText: 'Select' }).click();
+      await page.locator('.folder-select').click();
       await page.locator('main .list .row', { hasText: 'README.md' }).click();
       await page.locator('.dock button', { hasText: 'Send to' }).click();
       await tracker.waitForLocator(page.locator('.sheet'), 'Send to sheet for LiveCreated', { state: 'visible' });

@@ -1458,10 +1458,6 @@ button.row:active {
   color: var(--bad);
 }
 
-.state.failed::before {
-  background: var(--bad);
-}
-
 /* Is it there? Filled: on. With a halo: on and busy. Ring: off. Faint ring: never seen, checking. */
 .dot {
   flex: none;

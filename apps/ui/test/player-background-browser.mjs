@@ -159,8 +159,7 @@ browserTest(
 
         // Enter selection mode (FilesDock .bar4) and verify ZERO overlap with mini player and last list row.
         tracker.setStep('selection bar zero overlap with small player');
-        await page.locator('.dock button[aria-label="More"]').click();
-        await page.locator('.sheet button .title', { hasText: /^Select$/ }).click();
+        await page.locator('.folder-select').click();
         await tracker.waitForLocator(page.locator('.dock .bar4'), 'selection action bar');
         await waitForLayoutSettled(page, 2);
         const selectionGeom = await page.evaluate(() => {
