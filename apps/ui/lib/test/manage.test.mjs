@@ -31,6 +31,7 @@ import {
   summarizeVersions,
   syncArgs,
   toolDisplayName,
+  toCommandLine,
   toToolName,
   trimLine,
   unexplainedFailures,
@@ -292,6 +293,14 @@ test('a custom tool is built from plain words and keeps what the form does not s
 });
 
 test('found words are marked as typed, signs and all', () => {
+test('a command saved as separate words keeps them apart when it is edited', () => {
+  const run = ['say', "it's two words", '$HOME', ''];
+  const line = toCommandLine(run);
+  assert.equal(line, `say 'it'\\''s two words' '$HOME' ''`);
+  assert.equal(toCommandLine(['C:\\tools\\a.exe', '-v']), 'C:\\tools\\a.exe -v');
+  assert.deepEqual(buildToolDefinition({ name: 'x', description: 'x', command: line, effect: 'exec', asks: [] }, { run }).run, run);
+});
+
   assert.deepEqual(splitHits('a (b) A (B)', '(b)').filter((p) => p.hit).map((p) => p.text), ['(b)', '(B)']);
   assert.equal(trimLine(`${'x'.repeat(80)}menu`, 'menu'), `…${'x'.repeat(24)}menu`);
   assert.equal(trimLine('   menu', 'menu'), 'menu');

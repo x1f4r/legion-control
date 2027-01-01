@@ -804,6 +804,11 @@ export function parseAsks(text) {
     .filter(Boolean);
   return [...new Set(names)];
 }
+/** A command saved as separate words, as one line that a shell takes apart into the same words. */
+export function toCommandLine(run) {
+  return run.map((word) => (/^([\w@%+=:,./-]+|[A-Z]:[\w.\\-]+)$/i.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`)).join(' ');
+}
+
 
 /** Arguments for ext.define, keeping everything of `shown` the form does not offer. */
 export function buildToolDefinition({ name, description, command, effect, asks }, shown = null) {
@@ -812,7 +817,7 @@ export function buildToolDefinition({ name, description, command, effect, asks }
     params[ask] = shown?.params?.[ask] || { type: 'string', required: true };
   }
   const args = { name, description: description.trim(), effect };
-  if (shown?.run && command === shown.run.join(' ')) args.run = shown.run;
+  if (shown?.run && command === toCommandLine(shown.run)) args.run = shown.run;
   else args.cmd = command.trim();
   if (Object.keys(params).length > 0) args.params = params;
   if (shown?.timeout_s) args.timeout_s = shown.timeout_s;

@@ -1,7 +1,7 @@
 // Your tools: commands saved under a name, which every door of Legion can then run.
 
 import { html, useRef, useState } from '../../vendor/preact-htm.js';
-import { buildToolDefinition, parseAsks, toolDisplayName, toToolName } from '../../lib/manage.js';
+import { buildToolDefinition, parseAsks, toCommandLine, toolDisplayName, toToolName } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
 import { ToolDetail } from '../tools.js';
 import { ChoiceList, FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
@@ -162,7 +162,7 @@ function ToolForm({ machine: first, shown, places, taken, link, onClose, onRemov
   const [machine, setMachine] = useState(first);
   const [title, setTitle] = useState(shown ? toolDisplayName(shown.name) : '');
   const [description, setDescription] = useState(shown?.description || '');
-  const [command, setCommand] = useState(shown?.cmd || (shown?.run || []).join(' '));
+  const [command, setCommand] = useState(shown?.cmd || toCommandLine(shown?.run || []));
   const [asks, setAsks] = useState(Object.keys(shown?.params || {}).join(', '));
   const [effect, setEffect] = useState(shown?.effect || 'exec');
   const name = shown ? shown.name : toToolName(title);
