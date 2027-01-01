@@ -2444,8 +2444,8 @@ impl Fleet {
             }
             if let Some(opened) = opened {
                 return match failed {
-                    Some(failed) if never_got_there(&opened) => failed,
-                    _ => opened,
+                    Some(failed) => what_counts(failed, opened),
+                    None => opened,
                 };
             }
         }
@@ -3926,16 +3926,34 @@ fn ended_there<T>(opened: &Result<T, OpenError>) -> bool {
     )
 }
 
-/// Whether nothing was heard of the machine, so that whatever another connection has to say about
-/// it, and whether to try another system there, is worth more.
-fn never_got_there<T>(opened: &Result<T, OpenError>) -> bool {
-    matches!(
-        opened,
-        Err(OpenError::Unreachable {
-            retry_other_os: false,
-            ..
-        })
-    )
+/// What to tell of two connections, where something ended on the machine over the `old` one. If
+/// nothing was heard of the machine over the `new` one, the old one knows more about it, and about
+/// whether to try another system there. Why the new one failed is added, since that can be news.
+fn what_counts<T>(old: Result<T, OpenError>, new: Result<T, OpenError>) -> Result<T, OpenError> {
+    match (old, new) {
+        (
+            Err(OpenError::Unreachable {
+                error,
+                retry_other_os,
+            }),
+            Err(OpenError::Unreachable {
+                error: news,
+                retry_other_os: false,
+            }),
+        ) => {
+            let hints = [
+                error.hint.clone(),
+                Some(format!("A new connection failed too: {}", news.message)),
+                news.hint,
+            ];
+            let hints: Vec<String> = hints.into_iter().flatten().collect();
+            Err(OpenError::Unreachable {
+                error: error.with_hint(hints.join(" ")),
+                retry_other_os,
+            })
+        }
+        (_, new) => new,
+    }
 }
 
 /// Waits for `work` on a connection to `machine`, or gives it up when the caller does.

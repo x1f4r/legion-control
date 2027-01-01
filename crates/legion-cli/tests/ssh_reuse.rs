@@ -492,6 +492,53 @@ fn what_the_old_connection_said_counts_if_the_new_one_is_silent() {
 }
 
 #[test]
+fn a_refusal_is_told_although_the_old_connection_still_works() {
+    let Some(pair) = Pair::new() else { return };
+    pair.ask();
+    let fleet = fleet_of(env!("CARGO_BIN_EXE_legion")).replace("ssh =", "os = \"unix\"\nssh =");
+    pair.tower.write_config("fleet.toml", &fleet);
+    std::fs::write(
+        pair.tower.home().join("bin/first"),
+        "case \"$*\" in\n\
+         *' -G '*) ;;\n\
+         *ControlMaster*'sh -c'*) exit 127 ;;\n\
+         *'sh -c'*) echo 'Permission denied (publickey).' >&2; exit 255 ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    let run = pair.legion(&["meta.whoami", "--on", "pi"]);
+    let said = format!("{}{}", run.stdout, run.stderr);
+    assert_ne!(run.code, 0, "{said}");
+    assert!(
+        said.contains("127") && said.contains("Permission denied"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_command_in_the_configuration_that_does_not_end_is_not_waited_for() {
+    let Some(pair) = Pair::new() else { return };
+    std::fs::write(
+        pair.tower.home().join("bin/first"),
+        "case \"$*\" in *' -G '*) trap '' TERM; sleep 30 ;; esac\n",
+    )
+    .unwrap();
+    // It gets two seconds. Waiting until it ends would take two more, each time, while a busy
+    // machine is slow only now and then.
+    let quickest = (0..3)
+        .map(|_| {
+            let started = std::time::Instant::now();
+            pair.ask();
+            started.elapsed()
+        })
+        .min()
+        .unwrap();
+    assert!(quickest.as_secs_f64() < 3.8, "{quickest:?}");
+    let question = |line: &str| line.contains(pair.calls.parent().unwrap().to_str().unwrap());
+    assert!(processes(|line| question(line) && line.contains(" -G ")).is_empty());
+}
+
+#[test]
 fn a_copy_waits_for_the_connection_that_answers_first() {
     let Some(pair) = Pair::new() else { return };
     pair.copy("hello");
