@@ -589,7 +589,7 @@ export function ToolDetail({
                   disabled=${!canSubmit || running}
                   onClick=${() => handleRun(true)}
                 >
-                  Try it (dry run)
+                  Dry run
                 </button>
               `
             : null}

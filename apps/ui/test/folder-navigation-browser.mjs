@@ -99,10 +99,10 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
 
     await page.waitForFunction(() => !history.state?.legionFilesSheet);
     tracker.setStep('Delete preview keeps focus across the split view breakpoint');
-    await page.goto(`${server.url}/?mock#/files/tower//home/me/Documents`);
+    await page.goto(`${server.url}/?mock=tech#/files/tower//home/me/Documents`);
     await page.locator('[data-entry-path][aria-label="long-log.txt"]').focus();
     await press('Delete');
-    await sheet.getByText('Try it (dry run)').click();
+    await sheet.getByText('Dry run').click();
     await sheet.locator('.spaced:focus').waitFor();
     await press('Shift+Tab');
     assert.equal(await sheet.locator(':focus').innerText(), 'Cancel');

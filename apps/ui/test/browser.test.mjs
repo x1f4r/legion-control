@@ -278,19 +278,13 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await page.locator('dialog.menu').getByRole('button', { name: 'Shut down' }).waitFor();
   await assertNoToolNames(page, 'real phone pi power');
 
-  // Dry-run refusal on busy pi in plain mode: neutral notice, plain sentence, collapsed "More", no commands.
+  // Asking before it sleeps: a question and one answer, no commands.
   await page.getByRole('button', { name: 'Sleep', exact: true }).click();
   const piDialog = page.getByRole('dialog');
   await piDialog.waitFor();
-  await piDialog.getByRole('button', { name: 'Try it (dry run)' }).click();
-  await piDialog.locator('.notice.neutral', { hasText: 'It would refuse right now:' }).waitFor({ timeout: 10_000 });
-  assert.equal(await piDialog.locator('.notice.bad').count(), 0, 'Dry-run refusal must use neutral notice, not red error');
-  assert.equal(await piDialog.locator('pre.out').count(), 0, 'Plain dry-run refusal must not show raw commands');
-  const moreDetails = piDialog.locator('details.more');
-  await moreDetails.waitFor();
-  assert.equal(await moreDetails.getAttribute('open'), null, 'Dry-run refusal details should start collapsed');
-  await assertNoToolNames(page, 'real phone pi dry-run refusal sheet');
-  await maybeShot(page, 'real-phone-dark-power-refusal-plain');
+  assert.equal(await piDialog.getByRole('button', { name: 'Dry run' }).count(), 0, 'A dry run is a technical detail');
+  assert.equal(await piDialog.locator('pre.out').count(), 0, 'A plain confirm step must not show raw commands');
+  await assertNoToolNames(page, 'real phone pi power sheet');
   await piDialog.getByRole('button', { name: 'Cancel' }).click();
   await piDialog.waitFor({ state: 'hidden' });
   await page.getByText('agents: busy: 1239887 worker').waitFor({ timeout: 5_000 });
@@ -360,14 +354,6 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await page.getByRole('button', { name: 'Sleep', exact: true }).click();
   const towerPlainDialog = page.getByRole('dialog');
   await towerPlainDialog.waitFor();
-  await towerPlainDialog.getByRole('button', { name: 'Try it (dry run)' }).click();
-  await towerPlainDialog
-    .locator('.notice.neutral', { hasText: /tower would go to sleep\.|It would refuse right now:/ })
-    .waitFor({ timeout: 10_000 });
-  assert.equal(await towerPlainDialog.locator('.notice.bad').count(), 0, 'Plain dry run must not use red error style');
-  assert.equal(await towerPlainDialog.locator('pre.out').count(), 0, 'Plain dry run must not show raw commands');
-  assert.ok(!(await towerPlainDialog.innerText()).includes('Dry run commands'));
-  await assertNoToolNames(page, 'real phone tower plain dry-run sheet');
   await maybeShot(page, 'real-phone-dark-power-sheet-plain');
   await towerPlainDialog.getByRole('button', { name: 'Cancel' }).click();
   await towerPlainDialog.waitFor({ state: 'hidden' });
@@ -473,7 +459,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await page.locator('.label', { hasText: /^tower$/i }).waitFor();
 
   await page.goto(`${server.url}/#/actions/all/power.restart`, { waitUntil: 'domcontentloaded' });
-  await page.getByRole('button', { name: 'Try it (dry run)' }).click();
+  await page.getByRole('button', { name: 'Dry run' }).click();
   await page.locator('dl.kv').getByText('restart').first().waitFor({ timeout: 10_000 });
   await page.getByRole('button', { name: 'Restart tower', exact: true }).click();
   const dialog = page.getByRole('dialog');
@@ -592,16 +578,13 @@ for (const [label, viewport] of mockViewports) {
     );
     await maybeShot(p, `mock-${label}-dark-wake-sent`);
 
-    // Mock idle machine (pi) Power dry run in plain mode: one plain sentence, no commands.
+    // Mock idle machine (pi): a question and one answer, no commands.
     await p.goto(`${server.url}/?mock#/machines/pi/power`, { waitUntil: 'domcontentloaded' });
     await p.getByRole('button', { name: 'Sleep', exact: true }).click();
     const piSleepDialog = p.getByRole('dialog');
     await piSleepDialog.waitFor();
-    await piSleepDialog.getByRole('button', { name: 'Try it (dry run)' }).click();
-    await piSleepDialog.locator('.notice.neutral', { hasText: 'pi would go to sleep.' }).waitFor();
-    assert.equal(await piSleepDialog.locator('pre.out').count(), 0, 'Plain dry run must not show commands');
-    assert.ok(!(await piSleepDialog.innerText()).includes('Dry run commands'));
-    await assertNoToolNames(p, `mock ${label} pi plain dry-run sheet`);
+    assert.equal(await piSleepDialog.getByRole('button').count(), 2);
+    assert.equal(await piSleepDialog.locator('pre.out').count(), 0);
     await maybeShot(p, `mock-${label}-dark-power-sheet-plain`);
     await piSleepDialog.getByRole('button', { name: 'Cancel' }).click();
     await piSleepDialog.waitFor({ state: 'hidden' });

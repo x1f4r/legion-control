@@ -5,15 +5,13 @@ import { JumpButton, JumpDialog, jumpShortcut } from './views/jump.js';
 import { Icon, IconSprite } from './icons.js';
 import { findActionById, hasManageScreen } from './lib/actions.js';
 import {
-  describeDryRunSummary,
   formatMachineDetailSubtitle,
   formatMachinesHeaderSubtitle,
   friendlyJobName,
-  plainRefusalParts,
 } from './lib/activity.js';
 import { createCache } from './lib/cache.js';
 import { createCapabilitiesStore } from './lib/capabilities.js';
-import { containsTechnicalText, isTerminalHint, plainErrorMessage } from './lib/errors.js';
+import { plainErrorMessage } from './lib/errors.js';
 import {
   hydrateFleetCache,
   refreshFleetProgressive,
@@ -188,22 +186,8 @@ function ConfirmSheet({ request, technical, onClose }) {
     : Array.isArray(dryResult?.would_send)
       ? dryResult.would_send.map((addr) => `WoL packet -> ${addr}`)
       : [];
-  const refusalParts = dryResult?.would_refuse ? plainRefusalParts(dryResult.would_refuse) : null;
-  const plainRefusalDetailMsg =
-    refusalParts?.detailMessage && !containsTechnicalText(refusalParts.detailMessage)
-      ? refusalParts.detailMessage
-      : null;
-  const plainRefusalDetailHint =
-    refusalParts?.detailHint &&
-    !isTerminalHint(refusalParts.detailHint) &&
-    !containsTechnicalText(refusalParts.detailHint)
-      ? refusalParts.detailHint
-      : null;
   // A busy machine refuses. The person has seen why, so the same button now offers to go ahead.
   const force = realError?.code === 'busy' && request.onForce ? request.onForce : null;
-  const plainDrySummary = dryResult
-    ? describeDryRunSummary(request.tool, request.targetName || request.target, request.args)
-    : '';
 
   return html`
     <${Sheet} title=${request.title} onClose=${onClose}>
@@ -236,61 +220,34 @@ function ConfirmSheet({ request, technical, onClose }) {
         ? html`
             <div class="spaced" ref=${resultRef} tabIndex="-1">
               ${dryResult.would_refuse
-                ? technical
-                  ? html`
-                      <div class="notice neutral">
-                        <strong>It would refuse right now</strong>
-                        <span>${dryResult.would_refuse.message || String(dryResult.would_refuse)}</span>
-                        ${dryResult.would_refuse.hint
-                          ? html`<span class="hint">${dryResult.would_refuse.hint}</span>`
-                          : null}
-                      </div>
-                    `
-                  : html`
-                      <div class="notice neutral">
-                        <strong>It would refuse right now: ${refusalParts.first}</strong>
-                        ${plainRefusalDetailMsg || plainRefusalDetailHint
-                          ? html`
-                              <details class="more">
-                                <summary>More</summary>
-                                ${plainRefusalDetailMsg
-                                  ? html`<p>${plainRefusalDetailMsg}</p>`
-                                  : null}
-                                ${plainRefusalDetailHint
-                                  ? html`<p>${plainRefusalDetailHint}</p>`
-                                  : null}
-                              </details>
-                            `
-                          : null}
-                      </div>
-                    `
-                : !technical
-                  ? html`
-                      <div class="notice neutral">
-                        <strong>${plainDrySummary}</strong>
-                      </div>
-                    `
-                  : null}
-              ${technical
-                ? commands.length > 0
-                  ? html`
-                      <p class="label">Dry run commands</p>
-                      <pre class="out wrap">${commands.join('\n')}</pre>
-                    `
-                  : !dryResult.would_refuse
-                    ? html`<pre class="out wrap">${JSON.stringify(dryResult, null, 2)}</pre>`
-                    : null
+                ? html`
+                    <div class="notice neutral">
+                      <strong>It would refuse right now</strong>
+                      <span>${dryResult.would_refuse.message || String(dryResult.would_refuse)}</span>
+                      ${dryResult.would_refuse.hint
+                        ? html`<span class="hint">${dryResult.would_refuse.hint}</span>`
+                        : null}
+                    </div>
+                  `
                 : null}
+              ${commands.length > 0
+                ? html`
+                    <p class="label">Dry run commands</p>
+                    <pre class="out wrap">${commands.join('\n')}</pre>
+                  `
+                : !dryResult.would_refuse
+                  ? html`<pre class="out wrap">${JSON.stringify(dryResult, null, 2)}</pre>`
+                  : null}
             </div>
           `
         : null}
 
       <div class="actions">
         <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
-        ${request.canDryRun && !dryResult
+        ${technical && request.canDryRun && !dryResult
           ? html`
               <button type="button" class="btn" disabled=${busy} onClick=${runDry}>
-                ${busy ? 'Checking…' : 'Try it (dry run)'}
+                ${busy ? 'Checking…' : 'Dry run'}
               </button>
             `
           : null}

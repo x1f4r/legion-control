@@ -9,7 +9,6 @@ import {
   formatDuration,
   formatDurationMs,
   formatRelativeTime,
-  splitFirstSentence,
 } from './format.js';
 
 const SHELL_NAMES = new Set([
@@ -472,55 +471,6 @@ export function formatCommandMeta(entry, technical = false) {
             ? 'Stopped'
             : 'Finished';
   return [word, dur].filter(Boolean).join(', ');
-}
-
-/**
- * One plain-English sentence describing what a dry-run power or destructive action would do.
- */
-export function describeDryRunSummary(tool, target, args = {}) {
-  const name = args?.machine || target || 'this machine';
-  const into = args?.into ? capitalize(args.into) : '';
-  switch (tool) {
-    case 'power.sleep':
-      return `${name} would go to sleep.`;
-    case 'power.restart':
-      return into ? `${name} would restart into ${into}.` : `${name} would restart.`;
-    case 'power.shutdown':
-      return `${name} would switch off.`;
-    case 'power.wake':
-      return `A wake signal would be sent to ${name}.`;
-    case 'power.switch':
-      return into ? `${name} would switch to ${into}.` : `${name} would switch systems.`;
-    case 'power.cancel':
-      return `Any pending power action on ${name} would be cancelled.`;
-    default:
-      return `Ready to run on ${name}.`;
-  }
-}
-
-/**
- * Splits a refusal (such as `dryResult.would_refuse`) into a plain first sentence and full details
- * suitable for a collapsed "More" disclosure.
- */
-export function plainRefusalParts(refusal) {
-  if (!refusal) return { first: '', detailMessage: '', detailHint: '' };
-  const rawMessage = typeof refusal === 'string' ? refusal : String(refusal.message || '');
-  const rawHint = typeof refusal === 'object' && refusal.hint ? String(refusal.hint) : '';
-  const { first, rest } = splitFirstSentence(rawMessage);
-
-  let plainFirst = first;
-  if (/node\.toml\s+does not say what keeps this machine busy/i.test(rawMessage)) {
-    plainFirst = 'this machine does not have a busy check set up yet.';
-  } else {
-    plainFirst = first.replace(/^Refused to [^:]+:\s*/i, '').trim() || first;
-  }
-
-  const hasExtra = Boolean(rest || rawHint || plainFirst !== rawMessage.trim());
-  return {
-    first: plainFirst,
-    detailMessage: hasExtra ? rawMessage.trim() : '',
-    detailHint: rawHint.trim(),
-  };
 }
 
 /**
