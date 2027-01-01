@@ -97,6 +97,7 @@ test('detectDeviceNoun and summary descriptions read cleanly', () => {
   assert.equal(detectDeviceNoun('app', 'Mozilla/5.0 (Linux; Android 15; Phone Mobile)', 390), 'phone');
   assert.equal(detectDeviceNoun('app', 'Mozilla/5.0 (Linux; Android 15; Android Tablet)', 1100), 'tablet');
   assert.equal(detectDeviceNoun('app', 'Mozilla/5.0 (Macintosh; Intel Mac OS X)', 1200), 'computer');
+  assert.equal(detectDeviceNoun('app', 'Mozilla/5.0 (X11; Linux x86_64)', 380), 'computer');
 
   assert.equal(
     describeAppearance({ theme: 'dark', accent: 'green', textSize: 'medium' }, 'phone'),
