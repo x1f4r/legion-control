@@ -56,8 +56,14 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
   }, [link, node]);
   useEffect(() => onRegisterRefresh?.(refresh), [onRegisterRefresh, link, node]);
 
+  /** Roles go first and alone: a device that comes in adds itself to them, and both copies would differ. */
   async function copy(machine, documents, move, options) {
-    return readCopies(await link.call('fleet.sync', syncArgs(machine, documents, move, options), { on: node }));
+    const said = [];
+    for (const roles of [true, false]) {
+      const part = documents.filter((d) => (d === 'policy.toml') === roles);
+      if (part.length) said.push(...readCopies(await link.call('fleet.sync', syncArgs(machine, part, move, options), { on: node })));
+    }
+    return said;
   }
 
   /** Newer copies come here first, so what is sent on is the newest of each. */

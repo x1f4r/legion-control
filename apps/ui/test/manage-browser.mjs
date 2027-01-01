@@ -76,12 +76,45 @@ manageTest('shared settings: sends, gets, and asks which side to keep', {}, asyn
   await open('sync');
   await page.getByText('5 differences').waitFor();
   await button('Make the same').click();
-  await sheet.getByText('Devices paired with tower get into pi.').waitFor();
+  await sheet.getByText('Every device paired with tower gets into pi. Machines from studio also go to pi. custom.free_the_gpu from tower can then run on studio.').waitFor();
   await button('Make the same', sheet).click();
   await page.getByText('One difference').waitFor();
   await button(/^Choose/).click();
   await button('Keep tower', sheet).click();
   await page.getByText(/share the same settings/).waitFor();
+});
+
+const changes = (page, ...tools) =>
+  page.evaluate(
+    (names) =>
+      window.__LEGION_MOCK_CALLS__
+        .filter((c) => names.includes(c.tool) && !(c.tool === 'fleet.sync' && c.args.direction === 'status'))
+        .map((c) => c.args),
+    tools,
+  );
+
+manageTest('shared settings: every machine a role or device reaches is named, and a new name too', {}, async ({ page, open, button, sheet }) => {
+  await open('sync', 'fleet,spread');
+  await button('Make the same').click();
+  const told = await sheet.locator('p').first().textContent();
+  for (const line of ['Every device paired with studio gets into tower and pi.', 'tower and pi follow the roles set on studio.', 'raspberrypi is renamed to pi, its name in your list.']) {
+    assert.ok(told.includes(line), told);
+  }
+  await button('Make the same', sheet).click();
+  await page.getByText('tower, pi and studio share the same settings').waitFor();
+  await page.getByText('raspberrypi is now called pi').waitFor();
+
+  // One row settles one machine: the roles that came in are not passed on by it.
+  await open('sync', 'fleet,spread');
+  await button('Get Roles, studio').click();
+  await sheet.getByText('tower follows the roles set on studio.').waitFor();
+  await button('Get', sheet).click();
+  await button('Send Roles, pi').waitFor();
+  assert.deepEqual(await changes(page, 'fleet.sync'), [{ direction: 'pull', from: 'studio', documents: ['policy.toml'] }]);
+  // Lists are joined both ways, so there is no copy to keep.
+  await button('Combine Favourites, pi').click();
+  await button('Combine', sheet).click();
+  await button('Combine Favourites, pi').waitFor({ state: 'detached' });
 });
 
 manageTest('a machine is added, gets Legion over SSH, and can be removed', {}, async ({ page, open, button, sheet }) => {
@@ -107,6 +140,7 @@ manageTest('an agent and a token each get a role of their own', {}, async ({ pag
   await holdAnswer(page, 'agent.add');
   await button('Connect Codex on tower').click();
   await sheet.getByRole('radio', { name: /^Change files/ }).check();
+  await sheet.getByText('So far: Look only.').waitFor();
   await button('Connect', sheet).click();
   // While it works the sheet keeps its button's name and does not go, so an error has a place.
   await page.locator('.sheet .btn.primary[aria-busy="true"]', { hasText: 'Connect' }).waitFor();
@@ -126,6 +160,32 @@ manageTest('an agent and a token each get a role of their own', {}, async ({ pag
   await button('Done', sheet).click();
   await page.getByText('living-room').waitFor();
   assert.equal((await page.locator('body').textContent()).includes(secret), false, 'the token is shown once');
+
+  // One letter more is another name, and a name that has other rights already keeps them.
+  await button('Make a token').click();
+  await sheet.getByLabel('Name').fill('work-laptop-');
+  await button('Make it', sheet).click();
+  await sheet.getByText('work-laptop- is made').waitFor();
+  assert.equal((await changes(page, 'token.add')).pop().principal, 'token:work-laptop-');
+  await button('Done', sheet).click();
+  await button('Make a token').click();
+  await sheet.getByLabel('Opens').selectOption('pi');
+  await sheet.getByLabel('Name').fill('work-laptop');
+  const before = (await changes(page, 'config.write', 'token.add')).length;
+  await button('Make it', sheet).click();
+  await sheet.getByText('work-laptop was used on pi before, with other rights.').waitFor();
+  assert.equal((await changes(page, 'config.write', 'token.add')).length, before);
+
+  // A role is taken back when nothing came of what it was for, and all rights are asked for twice.
+  await sheet.getByLabel('Name').fill('later');
+  await fail(page, 'token.add');
+  await button('Make it', sheet).click();
+  await sheet.getByText('Something went wrong on pi.').waitFor();
+  const [given, taken] = (await changes(page, 'config.write')).slice(-2);
+  assert.ok(given.content.includes('token:later'));
+  assert.ok(!taken.content.includes('token:later'));
+  await sheet.getByRole('radio', { name: /^Everything/ }).check();
+  assert.ok(await button('Make it', sheet).isDisabled());
 });
 
 manageTest('a command is saved as a tool and runs', {}, async ({ page, open, button, sheet }) => {
