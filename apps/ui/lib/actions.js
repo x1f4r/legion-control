@@ -164,7 +164,7 @@ export const ACTION_DEFS = [
   {
     id: 'tokens',
     group: 'Access',
-    title: 'Browser access',
+    title: 'Access tokens',
     summary: 'Sign in without the app',
     tool: 'token.list',
     mode: 'screen',

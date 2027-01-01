@@ -1,4 +1,4 @@
-// Browser access: the tokens that open Legion in a browser or over HTTP.
+// Access tokens, which open Legion in a browser or over HTTP.
 
 import { html, useState } from '../../vendor/preact-htm.js';
 import { describeTokenExpiry, describeTokenRights } from '../../lib/manage.js';

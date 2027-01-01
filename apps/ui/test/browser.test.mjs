@@ -687,11 +687,12 @@ for (const [label, viewport] of mockViewports) {
     await assertNoToolNames(p, `mock ${label} activity empty`);
     await maybeShot(p, `mock-${label}-dark-activity-empty`);
 
-    // Mock limited role: groups with zero allowed actions (Power, Run) are hidden; remaining groups show cleanly.
+    // Mock limited role: a group with zero allowed actions (Power) is hidden; remaining groups show cleanly.
     await p.goto(`${server.url}/?mock=limited#/actions`, { waitUntil: 'domcontentloaded' });
     await p.locator('.tile', { hasText: 'Browse' }).waitFor();
     assert.equal(await p.locator('.label', { hasText: /^Power$/i }).count(), 0, 'Power group should be hidden when none allowed');
-    assert.equal(await p.locator('.label', { hasText: /^Run$/i }).count(), 0, 'Run group should be hidden when none allowed');
+    await p.locator('a.tile', { hasText: 'Your tools' }).waitFor();
+    assert.equal(await p.locator('.tile.na', { hasText: 'Command' }).count(), 1, 'Running a command should be shown as not allowed');
     await assertNoToolNames(p, `mock ${label} actions limited`);
     await maybeShot(p, `mock-${label}-dark-actions-limited`);
 

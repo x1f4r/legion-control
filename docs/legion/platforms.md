@@ -122,7 +122,7 @@ and names the ones it could not ask: off, too old, or closed to this device's ro
 | Add, edit and remove machines, and install Legion on them | Add a machine (`add-machine`) | `fleet.discover`, `fleet.add`, `fleet.install`, `fleet.ping`, `fleet.remove` |
 | Make shared settings the same | Shared settings (`sync`) | `fleet.sync` |
 | Let coding agents use Legion, each with a role | AI agents (`agents`) | `agent.*`, `config.read`, `config.write` |
-| Make and remove browser tokens | Browser access (`tokens`) | `token.*`, `config.read`, `config.write` |
+| Make and remove browser tokens | Access tokens (`tokens`) | `token.*`, `config.read`, `config.write` |
 | See who did what | History (`history`) | `audit.tail` |
 | Save, change and run a command under a name | Your tools (`custom-tools`) | `ext.*` |
 | Add projects from folders or an address | Add a project (`add-project`) | `proj.discover`, `proj.add`, `proj.clone`, `proj.remove` |
