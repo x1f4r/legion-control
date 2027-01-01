@@ -103,13 +103,10 @@ export function useLiveTransferPolling(jobs, link, reload, key = '') {
       );
     };
     startTimer();
-    const unsubscribe = subscribeForegroundVisibility(link, () => {
-      if (!canPoll()) {
-        stopTimer();
-        return;
-      }
-      startTimer();
-      reloadRef.current();
+    const unsubscribe = subscribeForegroundVisibility(link, ({ visible }) => {
+      if (canPoll()) startTimer();
+      else stopTimer();
+      if (visible) reloadRef.current();
     });
     return () => {
       unsubscribe();
