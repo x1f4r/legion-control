@@ -405,7 +405,7 @@ const TABS = [
       assert.equal(await page.locator('.split-left .split-label-text').innerText(), '15 on');
       assert.equal(await page.locator('.split-left .split-label-fact').innerText(), 'Processor, memory, storage');
       assert.equal(await page.locator('.split-left p.label').innerText(), '2 off');
-      assert.equal(await page.locator('.split-left .machine-figures').count(), 3, 'every machine that is on has its figures');
+      assert.equal(await page.locator('.split-left .machine-figures').count(), 15, 'every machine that is on has its figures');
     },
     expectRightFactAlignedWithList: false,
     // The machine's state is in its title, so its Overview starts at the label row.
@@ -425,7 +425,7 @@ const TABS = [
       assert.equal(await page.locator('.split-left .label').first().locator('.label-fact').count(), 0);
       assert.equal(
         await page.locator('.split-left .label-row', { hasText: 'Machines' }).locator('.label-fact').innerText(),
-        '15 on',
+        '3 on',
       );
     },
     expectRightFactAlignedWithList: true,
