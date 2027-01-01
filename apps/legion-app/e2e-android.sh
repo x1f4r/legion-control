@@ -177,6 +177,9 @@ trap cleanup EXIT INT TERM
 # Build release legion binary and legion-link example from NODE_REF in ~/.cache
 # ---------------------------------------------------------------------------
 
+# Legion refuses to put a binary that others can change, or whose folder they can change, into a
+# forced command, and Ubuntu makes new files and folders writable for the group.
+umask 022
 mkdir -p "$CACHE_DIR" "$SHOTS_DIR"
 NODE_SRC="$CACHE_DIR/e2e-node-src"
 NODE_TARGET="$CACHE_DIR/e2e-node-target"
