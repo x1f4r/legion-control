@@ -420,7 +420,7 @@ class TransferForegroundService : Service() {
         }
         builder.addAction(
           0,
-          "Retry",
+          "Try again",
           PendingIntent.getBroadcast(
             context,
             id,

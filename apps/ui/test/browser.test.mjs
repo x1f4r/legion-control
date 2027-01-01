@@ -568,7 +568,6 @@ for (const [label, viewport] of mockViewports) {
     const wakeDialog = p.getByRole('dialog');
     await wakeDialog.waitFor();
     await wakeDialog.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
-    await wakeDialog.getByText('The wake signal has already been sent.').waitFor();
     await assertNoToolNames(p, `mock ${label} wake sheet`);
     await wakeDialog.getByRole('button', { name: 'Stop waiting', exact: true }).click();
     await wakeDialog.waitFor({ state: 'hidden' });

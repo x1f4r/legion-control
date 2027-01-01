@@ -447,7 +447,7 @@ shareTest('a name that already exists, and Done', async ({ browser, tracker, err
   await runSend(page);
   await page.locator('.share-card-title', { hasText: 'Sent to pi' }).waitFor({ timeout: 15_000 });
   assert.equal(await page.locator('.share-card-line').innerText(), 'IMG_2041.jpg in Downloads');
-  assert.equal(await page.locator('.share-card-detail').innerText(), 'Saved as IMG_2041 (2).jpg, because IMG_2041.jpg already existed.');
+  assert.equal(await page.locator('.share-card-detail').innerText(), 'IMG_2041.jpg already existed there.');
   await shot(page, 'phone-done-renamed');
   await page.getByRole('button', { name: 'Done' }).click();
   await page.locator('.share').waitFor({ state: 'detached' });
@@ -463,7 +463,7 @@ shareTest('Retry after an unreachable machine resends the same batch', async ({ 
   await runSend(page);
   await page.locator('.share-card-title', { hasText: "Couldn't reach pi" }).waitFor({ timeout: 15_000 });
   await page.evaluate(() => window.__LEGION_MOCK_SHARE__.outcome('pi', 'done'));
-  await page.getByRole('button', { name: 'Retry' }).click();
+  await page.getByRole('button', { name: 'Try again' }).click();
   await runSend(page);
   await page.locator('.share-card-title', { hasText: 'Sent to pi' }).waitFor({ timeout: 15_000 });
   const sends = await page.evaluate(() => window.__LEGION_MOCK_SHARE__.sends.length);

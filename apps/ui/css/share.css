@@ -271,6 +271,12 @@
   align-items: center;
 }
 
+/* The end of a path says which folder it is. */
+.share-folder .share-machine-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .share-folder-icon {
   display: grid;
   place-items: center;

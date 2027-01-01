@@ -556,8 +556,8 @@ The interface's content security policy grows by exactly what this needs: `img-s
 - **One notification per batch** (Android, iPhone and iPad): uploads started together (a share, or several picked
   files) post no per-file completion. While they run the ongoing notification reads "Sending 3
   items to tower"; when the last one ends, one notification says "Sent to tower" (tapping it opens
-  the folder in Legion), "Not sent to tower" with Retry when the machine could not be reached, or
-  "2 of 3 sent to tower". Retry resends only what did not arrive, to the same folder, while
+  the folder in Legion), "Not sent to tower" with "Try again" when the machine could not be reached, or
+  "2 of 3 sent to tower". "Try again" resends only what did not arrive, to the same folder, while
   Legion's process holds the share.
 
 Nothing here makes a person wait. Starting a download, an upload or a transfer returns at once;

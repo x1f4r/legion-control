@@ -3714,7 +3714,7 @@ export function FilesSearchView({
   const failed = machineOrder.filter((mName) => hits[mName]?.error);
   const totalMatches = answered.reduce((sum, mName) => sum + hits[mName].entries.length, 0);
   useEffect(() => {
-    onResultCountChange?.({ count: totalMatches, machineCount: answered.length, searching: false });
+    onResultCountChange?.({ count: totalMatches, machineCount: answered.length });
   }, [totalMatches, answered.length]);
 
   const activeKinds = new Set(kinds);
@@ -4440,7 +4440,7 @@ export function FilesView({
   const [folderEntries, setFolderEntries] = useState([]);
   const [resolvedFolderPath, setResolvedFolderPath] = useState(route.path || '~');
   const [folderSummary, setFolderSummary] = useState({ totalCount: null, totalExact: true });
-  const [wideSearchSummary, setWideSearchSummary] = useState({ count: 0, machineCount: 0, searching: false });
+  const [wideSearchSummary, setWideSearchSummary] = useState({ count: 0, machineCount: 0 });
   const [wideSearchText, setWideSearchText] = useState(route.query?.q || '');
   const [reloadToken, setReloadToken] = useState(0);
   const [viewerEntryCache, setViewerEntryCache] = useState(null);
@@ -5720,11 +5720,7 @@ export function FilesView({
         ? `Search in ${folderDisplayName(route.path, { technical })}`
         : 'Search all machines';
       rightTitle = 'Search';
-      rightFact = wideSearchSummary.searching
-        ? 'Searching…'
-        : wideSearchSummary.count > 0
-          ? `${wideSearchSummary.count} found`
-          : null;
+      rightFact = wideSearchSummary.count > 0 ? `${wideSearchSummary.count} found` : null;
       rightTools = html`
         <div class="files-wide-tools">
           <input
@@ -6016,7 +6012,8 @@ export function FilesView({
                   localNode,
                   isLocalMachine: link?.isLocalMachine,
                   musicController,
-                  route,
+                  // Where the person is by now.
+                  route: routeRef.current,
                   replaceHref: (href) => {
                     window.history.replaceState(window.history.state, '', href);
                     window.dispatchEvent(new HashChangeEvent('hashchange'));

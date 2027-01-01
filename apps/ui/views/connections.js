@@ -3,7 +3,7 @@
 // machine, a device or an invite is on its own page.
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
-import { CodeText, Notice, SwipeRow } from './common.js';
+import { CodeText, Notice, PassingNote, SwipeRow } from './common.js';
 import {
   Facts,
   findTool,
@@ -935,12 +935,9 @@ export function ConnectionsPage({
       ${messages}
       ${syncBanner
         ? html`
-            <${Notice}
-              title=${syncBanner.title}
-              hint=${syncBanner.detail}
-              kind=${syncBanner.kind}
-              onDismiss=${onDismissPairNotice}
-            />
+            <${PassingNote} onDismiss=${onDismissPairNotice}>
+              <span class="update-note-text">${[syncBanner.title, syncBanner.detail].filter(Boolean).join(' ')}</span>
+            <//>
           `
         : null}
 

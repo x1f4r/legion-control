@@ -168,7 +168,7 @@ function formatMachineWork(machine) {
   const labels = (Array.isArray(machine.busyReasons) ? machine.busyReasons : []).map(busyReasonLabel).filter(Boolean);
   if (labels.length === 1) return `Busy with ${labels[0]}`;
   if (labels.length > 1) return `Busy with ${labels[0]} and ${labels.length - 1} more`;
-  if (machine.busy) return 'Busy';
+  if (machine.busy || isOverviewBusy(machine.sys)) return 'Busy';
   // Neither figures nor a busy state: all that is known is that it answers.
   return machine.sys || machine.busyState ? 'Idle' : 'On';
 }

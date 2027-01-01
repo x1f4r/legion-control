@@ -220,7 +220,7 @@ final class LegionNotifications: NSObject, UNUserNotificationCenterDelegate {
       UNNotificationCategory(
         identifier: Self.retryCategory,
         actions: [
-          UNNotificationAction(identifier: Self.retryAction, title: "Retry", options: [.foreground])
+          UNNotificationAction(identifier: Self.retryAction, title: "Try again", options: [.foreground])
         ],
         intentIdentifiers: []
       )

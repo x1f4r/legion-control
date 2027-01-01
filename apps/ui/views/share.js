@@ -4,7 +4,7 @@
 
 import { Icon } from '../icons.js';
 import { recordRecentDestination } from '../lib/files-store.js';
-import { folderDisplayName, formatPathForDisplay } from '../lib/files.js';
+import { formatPathForDisplay } from '../lib/files.js';
 import { routeHref } from '../lib/route.js';
 import {
   defaultShareFolder,
@@ -686,17 +686,12 @@ function MachinePicker({ rows, selected, settled, loading, deviceNoun, onPick })
 }
 
 function FolderRow({ dir, technical }) {
-  const name = folderDisplayName(dir, { technical: false });
-  const path = formatPathForDisplay(dir, { technical });
   return html`
     <h2 class="label share-label">Folder</h2>
     <div class="list">
       <div class="share-folder">
         <span class="share-folder-icon" aria-hidden="true"><${Icon} name="files" /></span>
-        <span class="share-machine-text">
-          <span class="share-machine-name">${name}</span>
-          <span class=${technical ? 'share-machine-sub mono' : 'share-machine-sub'}>${path}</span>
-        </span>
+        <span class=${technical ? 'share-machine-name mono' : 'share-machine-name'}>${formatPathForDisplay(dir, { technical })}</span>
       </div>
     </div>
   `;

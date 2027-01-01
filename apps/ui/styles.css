@@ -760,26 +760,6 @@ textarea {
     line-height: 20px;
   }
 
-  .split-label .machine-state {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 8px;
-    margin: 0;
-    margin-inline-start: auto;
-    padding: 0;
-    padding-inline-start: 12px;
-    font: 400 var(--text-sub)/max(20px, 1.5em) var(--sans);
-    color: var(--dim);
-    white-space: nowrap;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .split-label .machine-state .dot {
-    align-self: center;
-  }
-
   .split-body {
     grid-row: body;
     min-height: 0;
@@ -812,6 +792,16 @@ textarea {
   .split-body .label {
     margin-inline: 0;
   }
+
+  /* Few machines need no filter: the label and the list move up beside the tabs. */
+  .split-left:has(.machine-list) > .split-tools:empty + .split-label {
+    grid-row: tools;
+    align-self: center;
+  }
+
+  .split-left:has(.machine-list) > .split-tools:empty + .split-label + .split-body { grid-row: label / -1; }
+
+  .split-left:has(.machine-list) > .split-tools:empty + .split-label:empty + .split-body { grid-row: tools / -1; }
 
   .split-body-empty {
     display: grid;

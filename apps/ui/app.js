@@ -414,7 +414,7 @@ function App() {
   const [filesViewModeOverride, setFilesViewModeOverride] = useState(null);
   const [filesResolvedViewMode, setFilesResolvedViewMode] = useState('list');
   const [filesMeta, setFilesMeta] = useState({ caps: null, resolvedPath: '~', entries: [], syncFolders: [] });
-  const [filesSearchSummary, setFilesSearchSummary] = useState({ count: 0, machineCount: 0, searching: false });
+  const [filesSearchSummary, setFilesSearchSummary] = useState({ count: 0, machineCount: 0 });
   const sheetHistoryRef = useRef(false);
   const learnInFlightRef = useRef(false);
   const updateCheckInFlightRef = useRef(false);
@@ -1715,7 +1715,9 @@ function App() {
       const answer = link.state();
       // Drawing a screen of machines holds up the calls that ask for the real ones. They go first.
       const show = window.setTimeout(() => setShowRemembered(true), ASK_BEFORE_DRAWING_MS);
-      const st = await answer.finally(() => window.clearTimeout(show));
+      const st = await answer
+        .catch((error) => ({ ready: false, nodes: [], error }))
+        .finally(() => window.clearTimeout(show));
       if (alive) await hydrate(st);
     })();
     return () => {
@@ -2828,13 +2830,13 @@ function App() {
       return subHeader(title, { after: inFolderTitle ? banner : null });
     }
     if (route.view === 'search') {
-      const { searching, count, machineCount } = filesSearchSummary;
+      const { count, machineCount } = filesSearchSummary;
       const where = route.machine
         ? `in ${folderDisplayName(route.path, { homePath: folderChanges.getHome(route.machine) })}`
         : machineCount > 0
           ? `on ${machineCount} ${machineCount === 1 ? 'machine' : 'machines'}`
           : null;
-      return subHeader('Search', { fact: searching ? 'Searching…' : where && count > 0 ? `${count} found ${where}` : null });
+      return subHeader('Search', { fact: where && count > 0 ? `${count} found ${where}` : null });
     }
     if (route.view === 'sync') {
       const folder = (filesMeta.syncFolders || []).find((f) => f.id === route.syncId);
@@ -3351,6 +3353,8 @@ function App() {
                                 onSelectNode=${
                                   link.kind === 'app' && typeof link.selectNode === 'function'
                                     ? async (node) => {
+                                        // What is on the screen stays until the switch worked.
+                                        const next = await link.selectNode(node);
                                         if (refreshAbortRef.current) {
                                           refreshAbortRef.current.abort();
                                           refreshAbortRef.current = null;
@@ -3363,12 +3367,12 @@ function App() {
                                         musicController.dismiss();
                                         setSnapshot(null);
                                         setTools([]);
-                                        const next = await link.selectNode(node);
                                         await hydrate(next);
                                       }
                                     : null
                                 }
                                 onDisconnected=${async () => {
+                                  const st = await link.state();
                                   if (refreshAbortRef.current) {
                                     refreshAbortRef.current.abort();
                                     refreshAbortRef.current = null;
@@ -3380,7 +3384,6 @@ function App() {
                                   folderChanges.clearCache();
                                   setSnapshot(null);
                                   setTools([]);
-                                  const st = await link.state();
                                   await hydrate(st);
                                 }}
                               />

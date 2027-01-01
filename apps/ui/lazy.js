@@ -25,13 +25,15 @@ export function lazy(load, name, { quiet = false } = {}) {
 
   function Lazy(props) {
     const [phase, setPhase] = useState('waiting');
+    const drawn = Boolean(View);
     useEffect(() => {
-      if (View) return undefined;
+      if (drawn) return undefined;
       let alive = true;
       const move = (next) => {
         window.clearTimeout(timer);
         if (alive) setPhase(next);
       };
+      // Also when the module came after the first drawing: that one is still empty.
       const timer = window.setTimeout(() => move('slow'), SAY_LOADING_AFTER_MS);
       start().then(() => move('ready'), () => move('failed'));
       return () => {

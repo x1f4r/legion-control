@@ -174,6 +174,7 @@ export function SendToSheet({
   const [browseDirs, setBrowseDirs] = useState([]);
   const [browseLoading, setBrowseLoading] = useState(false);
   const [browseError, setBrowseError] = useState(null);
+  const [browseReads, setBrowseReads] = useState(0);
 
   const callOn = (on, tool, args) =>
     capsStore ? capsStore.call(tool, args, { on }).then((r) => r.value) : link.call(tool, args, { on });
@@ -329,7 +330,7 @@ export function SendToSheet({
     return () => {
       alive = false;
     };
-  }, [pickingFolder, dest, browsePath, capsStore]);
+  }, [pickingFolder, dest, browsePath, browseReads, capsStore]);
 
   const allSizesKnown =
     items.length > 0 && items.every((it) => it && it.kind !== 'dir' && Number.isFinite(it.size));
@@ -613,7 +614,7 @@ export function SendToSheet({
               : null}
 
             <p class="label">Browse ${formatPathForDisplay(browsePath, { technical })}</p>
-            ${browseError ? html`<${Notice} error=${browseError} />` : null}
+            ${browseError ? html`<${Notice} error=${browseError} onRetry=${() => setBrowseReads((n) => n + 1)} />` : null}
             <${FileNameList} className="list" lines=${2}>
               ${parentFilePath(browsePath)
                 ? html`

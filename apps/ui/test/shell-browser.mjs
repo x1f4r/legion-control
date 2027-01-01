@@ -24,12 +24,15 @@ browserTest('Shell: Jump to, keyboard and Back, filters and stable folder contro
       await field.press('Escape');
       await page.waitForFunction(() => !document.querySelector('.jump') && !history.state?.legionJump);
       if (width >= 820) {
+        // A handful of machines is seen at a glance. Only a long list gets a filter.
         const filter = page.getByLabel('Filter machines');
+        assert.equal(await filter.count(), 0);
+        await page.goto(server.url + '/?mock=longlist#/machines');
         await filter.fill('studio');
         assert.equal(await page.locator('a.machine').count(), 1);
         await filter.press('Enter');
         await page.locator('.split-right .pane-title', { hasText: 'studio' }).waitFor();
-        await filter.fill('');
+        await page.goto(server.url + '/?mock#/machines/studio');
         await page.getByRole('tab', { name: 'Overview' }).press('End');
         await page.locator('[role=tab][aria-selected=true]', { hasText: 'Activity' }).waitFor();
         await page.keyboard.press('Control+k');

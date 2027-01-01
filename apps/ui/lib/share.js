@@ -393,6 +393,8 @@ export function shareView(screen, ctx = {}) {
   const problem = (title, sentence, bar, extra = {}) =>
     Object.assign(view, { title, sentence, bar, tone: 'bad', announce: title, assertive: true, back: 'hide', ...extra });
   const final = { back: 'close' };
+  // Nothing went wrong: there is only nothing to do here.
+  const nothing = { ...final, tone: 'neutral' };
 
   switch (screen?.kind) {
     case 'reading':
@@ -408,13 +410,13 @@ export function shareView(screen, ctx = {}) {
       if (screen.words) why = 'Legion can send files, not text or links.';
       else if (ctx.takesFolders) why = 'This could not be read. Try again.';
       else if (ctx.ownFiles) why = 'Legion can send files, not folders.';
-      return problem('Nothing to send', why, [{ action: 'close', label: 'Close', primary: true }], final);
+      return problem('Nothing to send', why, [{ action: 'close', label: 'Close', primary: true }], nothing);
     }
     case 'no_machines':
       return problem('No machines yet', 'Pair a machine, then share again.', [
         { action: 'close', label: 'Close' },
         { action: 'pair', label: 'Pair a machine', primary: true },
-      ], final);
+      ], nothing);
     case 'no_writable':
       return problem(`No machine can take files from this ${noun}`, 'Its role on every machine is view only.', [
         { action: 'close', label: 'Close', primary: true },
@@ -501,11 +503,15 @@ export function shareView(screen, ctx = {}) {
       const size = screen.sizeKnown ? `, ${formatBytes(screen.totalBytes)}` : '';
       const sentence =
         screen.n === 1 && ctx.firstName
-          ? `${ctx.firstName} in ${folder}`
+          ? `${renamed.length === 1 ? renamed[0].saved : ctx.firstName} in ${folder}`
           : `${screen.n} items${size} in ${folder}`;
       let detail = '';
       if (renamed.length === 1) {
-        detail = `Saved as ${renamed[0].saved}, because ${renamed[0].original} already existed.`;
+        // One file says its new name in the sentence above.
+        detail =
+          screen.n === 1
+            ? `${renamed[0].original} already existed there.`
+            : `${renamed[0].original} already existed there and was saved as ${renamed[0].saved}.`;
       } else if (renamed.length > 1) {
         detail = `${renamed.length} already existed there and were saved with a number in the name.`;
       }
@@ -526,7 +532,7 @@ export function shareView(screen, ctx = {}) {
     case 'unreachable':
       return problem(`Couldn't reach ${machine}`, 'It may be off or away from the network. Nothing was lost.', [
         { action: 'cancel', label: 'Cancel' },
-        { action: 'retry', label: 'Retry', primary: true },
+        { action: 'retry', label: 'Try again', primary: true },
       ]);
     case 'denied':
       return problem(
@@ -551,7 +557,7 @@ export function shareView(screen, ctx = {}) {
         }),
         [
           { action: 'cancel', label: 'Cancel' },
-          { action: 'retry', label: 'Retry', primary: true },
+          { action: 'retry', label: 'Try again', primary: true },
         ],
         { code: ctx.technical ? screen.error?.code || '' : '' },
       );
@@ -568,7 +574,7 @@ export function shareView(screen, ctx = {}) {
         `${listNames(screen.failedNames || [])} couldn't be sent.`,
         [
           { action: 'done', label: 'Done' },
-          { action: 'retry', label: 'Retry', primary: true },
+          { action: 'retry', label: 'Try again', primary: true },
         ],
       );
     case 'stopped':
@@ -582,7 +588,7 @@ export function shareView(screen, ctx = {}) {
     case 'no_space':
       return problem(`Not enough space on this ${noun} to prepare ${screen.name || 'it'}`, '', [
         { action: 'cancel', label: 'Cancel' },
-        { action: 'retry', label: 'Retry', primary: true },
+        { action: 'retry', label: 'Try again', primary: true },
       ]);
     default:
       return view;

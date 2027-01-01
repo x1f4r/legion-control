@@ -266,7 +266,6 @@ browserTest(
       await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
       await sheet.locator('.wake-elapsed', { hasText: '0:00' }).waitFor();
       await sheet.getByRole('button', { name: 'Stop waiting' }).waitFor();
-      await sheet.getByText('The wake signal has already been sent.').waitFor();
       await page.evaluate(() => window.__LEGION_TEST_WAKE_CLOCK__.advance(3000));
       await sheet.locator('.wake-elapsed', { hasText: '0:03' }).waitFor();
       await captureShot(page, 'phone-wake-waking');

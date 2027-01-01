@@ -318,6 +318,16 @@ export function Notice({
   `;
 }
 
+/** Something that went well and is read once: one quiet line with a cross. */
+export function PassingNote({ onDismiss, label = 'Dismiss', children }) {
+  return html`
+    <div class="update-note" role="status">
+      ${children}
+      <button type="button" class="update-note-dismiss" aria-label=${label} onClick=${onDismiss}>×</button>
+    </div>
+  `;
+}
+
 // Quiet one-line note shown once on an older machine's screen and at the top of its Files.
 export function OlderMachineNote({ machine, version = null, build = null, missing = [], technical = false }) {
   if (!machine || !Array.isArray(missing) || missing.length === 0) return null;
@@ -366,7 +376,10 @@ export function CopyButton({ text, label = 'Copy', iconOnly = false }) {
 
   async function onCopy(e) {
     if (e) e.stopPropagation();
-    if (!(await writeClipboard(String(text ?? '')))) return;
+    if (!(await writeClipboard(String(text ?? '')))) {
+      sayLate('Could not copy.');
+      return;
+    }
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1400);
   }
@@ -703,7 +716,6 @@ export function WakeSheet({ sheet, onConfirm, onRetry, onDismiss }) {
     return html`
       <${Sheet} title=${`Waking ${machineName}…`} onClose=${onDismiss}>
         <p class="wake-elapsed">${formatElapsed(elapsedS || 0)}</p>
-        <p>The wake signal has already been sent.</p>
         <div class="actions">
           <button type="button" class="btn full" onClick=${onDismiss}>Stop waiting</button>
         </div>

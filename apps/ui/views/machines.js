@@ -2,7 +2,7 @@
 // floor of its row; a machine that is off has no line.
 
 import { html, useState } from '../vendor/preact-htm.js';
-import { MachineName, Notice, Trace } from './common.js';
+import { MachineName, Notice, PassingNote, Trace } from './common.js';
 import {
   formatMachineRowState,
   isSampleCurrent,
@@ -21,6 +21,8 @@ import { SplitView } from './split-view.js';
 
 /** How often the rows look at the clock, so an old figure says how old it is. */
 const ROW_CLOCK_MS = 10_000;
+/** As many machines are found faster by looking than by typing. */
+const SEEN_AT_A_GLANCE = 6;
 
 function isAskingMachine(m) {
   return !m.reachable && (m.status === 'asking' || Boolean(m.asking));
@@ -262,7 +264,8 @@ export function MachinesView({
   const rolledBack = updateState?.rolled_back || null;
 
   const [filter, setFilter] = useState('');
-  const needle = wide ? filter.trim().toLowerCase() : '';
+  const canFilter = wide && machines.length > SEEN_AT_A_GLANCE;
+  const needle = canFilter ? filter.trim().toLowerCase() : '';
   const shown = needle ? machines.filter((m) => m.name.toLowerCase().includes(needle)) : machines;
   // Asked and answering machines share one list in one order: an answer never moves a row.
   const onMachines = shown.filter((m) => m.reachable || isAskingMachine(m)).sort(byNodeThenName);
@@ -292,7 +295,7 @@ export function MachinesView({
     labelInPane && onMachines.length === 0 ? null : html`<p class="label">${wide ? offWords : 'Off'}</p>`;
 
   const listColumn = html`
-    <section>
+    <section class="machine-list">
       ${error ? html`<${Notice} error=${error} />` : null}
       ${rolledBack
         ? html`
@@ -307,7 +310,7 @@ export function MachinesView({
         : null}
       ${justUpdated
         ? html`
-            <div class="update-note" role="status">
+            <${PassingNote} label="Dismiss update notice" onDismiss=${onDismissUpdateNotice}>
               ${justUpdated.notes
                 ? html`
                     <button type="button" class="update-note-link" onClick=${onOpenWhatIsNew}>
@@ -316,25 +319,14 @@ export function MachinesView({
                     </button>
                   `
                 : html`<span class="update-note-text">Updated to ${justUpdated.version}</span>`}
-              <button
-                type="button"
-                class="update-note-dismiss"
-                aria-label="Dismiss update notice"
-                onClick=${onDismissUpdateNotice}
-              >
-                ×
-              </button>
-            </div>
+            <//>
           `
         : null}
       ${syncBanner
         ? html`
-            <${Notice}
-              title=${syncBanner.title}
-              hint=${syncBanner.detail}
-              kind=${syncBanner.kind}
-              onDismiss=${onDismissPairNotice}
-            />
+            <${PassingNote} onDismiss=${onDismissPairNotice}>
+              <span class="update-note-text">${[syncBanner.title, syncBanner.detail].filter(Boolean).join(' ')}</span>
+            <//>
           `
         : null}
 
@@ -385,7 +377,7 @@ export function MachinesView({
     return html`
       <${SplitView}
         leftTitle="Machines"
-        leftTools=${html`
+        leftTools=${canFilter ? html`
           <input type="search" class="input plain" placeholder="Filter machines" aria-label="Filter machines"
             value=${filter} onInput=${(e) => setFilter(e.currentTarget.value)}
             onKeyDown=${(e) => {
@@ -393,7 +385,7 @@ export function MachinesView({
               const first = onMachines[0] || shownOff[0];
               if (first) location.hash = routeHref({ section: 'machines', machine: first.name });
             }} />
-        `}
+        ` : null}
         leftLabel=${leftLabel}
         leftLabelFact=${labelInPane ? legend : null}
         leftBody=${listColumn}

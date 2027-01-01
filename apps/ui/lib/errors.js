@@ -312,6 +312,11 @@ export function formatErrorForDisplay({
       };
     }
 
+    const unlisted = /no machine called (\S+) in fleet\.toml/.exec(error.message || '');
+    if (unlisted) {
+      return { heading: `There is no machine called ${unlisted[1]}.`, detail: null, machinePrefix: '', canRepair: false };
+    }
+
     if (reason === 'unknown_machine') {
       const target = error.details?.target || rawMachine || 'that machine';
       return {

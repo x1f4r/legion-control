@@ -424,7 +424,8 @@ test('done strings: count, size, folder, one item, renamed', () => {
     { kind: 'done', n: 1, k: 1, sizeKnown: false, renamed: [{ original: 'IMG_2041.jpg', saved: 'IMG_2041 (2).jpg' }] },
     { machine: 'tower', firstName: 'IMG_2041.jpg' },
   );
-  assert.equal(renamedOne.detail, 'Saved as IMG_2041 (2).jpg, because IMG_2041.jpg already existed.');
+  assert.match(renamedOne.sentence, /^IMG_2041 \(2\)\.jpg in /);
+  assert.equal(renamedOne.detail, 'IMG_2041.jpg already existed there.');
   const renamedMany = shareView(
     { kind: 'done', n: 3, k: 3, sizeKnown: false, renamed: [{ original: 'a', saved: 'a (2)' }, { original: 'b', saved: 'b (2)' }] },
     { machine: 'tower' },
@@ -437,7 +438,7 @@ test('problem strings and the one way forward each offers', () => {
   const p1 = shareView({ kind: 'unreachable', n: 3, k: 0 }, ctx);
   assert.equal(p1.title, "Couldn't reach tower");
   assert.equal(p1.sentence, 'It may be off or away from the network. Nothing was lost.');
-  assert.deepEqual(p1.bar.map((b) => b.label), ['Cancel', 'Retry']);
+  assert.deepEqual(p1.bar.map((b) => b.label), ['Cancel', 'Try again']);
   assert.equal(p1.assertive, true);
   assert.equal(p1.back, 'hide');
 
@@ -453,7 +454,7 @@ test('problem strings and the one way forward each offers', () => {
   const p4 = shareView({ kind: 'failed', error: { code: 'failed', message: 'The disk is full.' } }, ctx);
   assert.equal(p4.title, "Couldn't send to tower");
   assert.equal(p4.sentence, 'The disk is full.');
-  assert.deepEqual(p4.bar.map((b) => b.label), ['Cancel', 'Retry']);
+  assert.deepEqual(p4.bar.map((b) => b.label), ['Cancel', 'Try again']);
 
   const p5 = shareView({ kind: 'gone' }, ctx);
   assert.equal(p5.title, 'These files can no longer be read');
@@ -464,7 +465,7 @@ test('problem strings and the one way forward each offers', () => {
   const p6 = shareView({ kind: 'partial', n: 6, k: 1, failedNames: ['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg', 'e.jpg'] }, ctx);
   assert.equal(p6.title, '1 of 6 sent');
   assert.equal(p6.sentence, "a.jpg, b.jpg, c.jpg and 2 more couldn't be sent.");
-  assert.deepEqual(p6.bar.map((b) => b.label), ['Done', 'Retry']);
+  assert.deepEqual(p6.bar.map((b) => b.label), ['Done', 'Try again']);
   assert.equal(
     shareView({ kind: 'partial', n: 3, k: 1, failedNames: ['a.jpg', 'b.jpg'] }, ctx).sentence,
     "a.jpg and b.jpg couldn't be sent.",

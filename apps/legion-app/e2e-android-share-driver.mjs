@@ -645,7 +645,7 @@ async function oneFile(page) {
   log('One file with a real grant (SEND, one stream): the default folder is created');
   shareFiles({ count: 1, size: 150000, prefix: 'single', single: true });
   await waitChoose(page);
-  assert.equal((await page.locator('.share-folder .share-machine-name').textContent()).trim(), 'Downloads');
+  assert.match((await page.locator('.share-folder .share-machine-name').textContent()).trim(), /\bDownloads$/);
   await pick(page, 'tower');
   await shots(page, 'choose-one');
   await press(page, 'Send to tower');
@@ -708,7 +708,7 @@ async function severalFilesWithAStream(page) {
   await sendTo(page, 'tower');
   await waitCard(page, /^Sent to tower$/, 60000, { failOn: /^Couldn't|^This |can no longer be read/ });
   const detail = (await page.locator('.share-card-detail').textContent()).trim();
-  assert.equal(detail, 'Saved as IMG_2041 (2).jpg, because IMG_2041.jpg already existed.');
+  assert.equal(detail, 'IMG_2041.jpg already existed there.');
   await shots(page, 'done-renamed');
   assertHelperItem('tower', 'Downloads/IMG_2041 (2).jpg', 0, 100000);
   assertHelperItem('tower', 'Downloads/IMG_2041.jpg', 0, size);
@@ -779,16 +779,16 @@ async function oneNotificationForTwenty(page) {
 }
 
 async function unreachableThenRetry(page) {
-  log('tower is off: P1, then on again and Retry completes');
+  log('tower is off: P1, then on again and Try again completes');
   await stopNode('tower');
   shareFiles({ count: 2, size: 500000, prefix: 'retry' });
   await waitChoose(page);
   await sendTo(page, 'tower');
   await waitCard(page, /^Couldn't reach tower$/, 240000, { failOn: /^Sent to/ });
-  assert.deepEqual(await barLabels(page), ['Cancel', 'Retry']);
+  assert.deepEqual(await barLabels(page), ['Cancel', 'Try again']);
   await shots(page, 'p1-unreachable');
   await startNode('tower');
-  await press(page, 'Retry');
+  await press(page, 'Try again');
   await waitCard(page, /^Sent to tower$/, 180000, { failOn: /can no longer be read/ });
   await shot(page, 'p1-retried-done');
   assertHelperItem('tower', 'Downloads/retry-1.bin', 0, 500000);
@@ -966,7 +966,7 @@ async function rolesConfinedAndViewOnly(page) {
   shareFiles({ count: 1, size: 50000, prefix: 'confined' });
   await waitChoose(page);
   await pick(page, 'tower');
-  await page.waitForFunction(() => document.querySelector('.share-folder .share-machine-name')?.textContent.trim() === 'projects', null, { timeout: 20000 });
+  await page.waitForFunction(() => document.querySelector('.share-folder .share-machine-name')?.textContent.trim().endsWith('projects'), null, { timeout: 20000 });
   await shots(page, 'choose-confined');
   await press(page, 'Send to tower');
   await waitCard(page, /^Sent to tower$/, 60000);
