@@ -3033,30 +3033,33 @@ impl Transfer<'_> {
             args,
         )
         .await?;
-        // The links there that are replaced or deleted.
-        let names = names_at([there.case_insensitive], [there.unicode_normalizing]);
-        let replaced = plan.send.iter().filter(|_| if_exists == IfExists::Replace);
-        let touched: HashSet<String> = replaced
-            .chain(&plan.delete)
-            .map(|path| fold_names(path, names))
-            .collect();
-        let links: HashSet<String> = (dest.entries.iter())
-            .filter(|entry| entry.kind == EntryKind::Symlink)
-            .map(|entry| fold_names(&entry.path, names))
-            .filter(|path| touched.contains(path))
-            .collect();
-        if args.move_source {
-            self.check_way_is_kept(from, to, &there, &links, names)
-                .await?;
-        }
-        // A link on the way to the source may itself make room for an entry of its name, so a copy
-        // reads the source where it really is.
-        let direct = source_stat
-            .resolved_path
-            .as_ref()
-            .filter(|path| !args.move_source && !path.contains(char::REPLACEMENT_CHARACTER))
-            .filter(|_| !links.is_empty())
-            .map(|path| from.with_path(path.clone()));
+        // The way the caller named may lead through a link at the destination that gives way to an
+        // entry of its name, and then lead to another folder. So where a link may be there, also one
+        // that is not listed, the source is read, and removed by a move, where it really is.
+        let direct = if dest
+            .entries
+            .iter()
+            .any(|entry| entry.kind == EntryKind::Symlink)
+            || !dest.skipped.is_empty()
+            || (!missing && !args.exclude.is_empty())
+        {
+            let real = source_stat.resolved_path.as_ref();
+            let real = real.filter(|path| !path.contains(char::REPLACEMENT_CHARACTER));
+            if real.is_none() && args.move_source {
+                return Err(ErrorBody::new(
+                    ErrorCode::InvalidArgs,
+                    format!(
+                        "Cannot move {}: where it really is cannot be written as text, and a link on the way there may be replaced.",
+                        from.named()
+                    ),
+                )
+                .with_hint("Nothing was changed. Copy it instead.")
+                .with_machine(from.machine.clone()));
+            }
+            real.map(|path| from.with_path(path.clone()))
+        } else {
+            None
+        };
         let mut report = TransferReport {
             from: from.named(),
             to: to.named(),
@@ -3119,7 +3122,7 @@ impl Transfer<'_> {
             report.skipped = report.list(skipped);
             return Ok(report);
         }
-        let from = direct.as_ref().unwrap_or(from);
+        let (named, from) = (from, direct.as_ref().unwrap_or(from));
         // Removals that make room for an entry about to be sent as another kind go first; what
         // the destination has and the source does not goes only once everything new has arrived,
         // so a transfer that fails half way never leaves a destination with less than it had.
@@ -3408,16 +3411,26 @@ impl Transfer<'_> {
                 && unsafe_dirs.is_empty();
             if !dirs.is_empty() || remove_root {
                 let mut dir_skipped = Vec::new();
+                // Of a source named by a link, the link goes and the emptied folder stays.
+                let by_link = direct.is_some() && source_stat.is_symlink;
                 report.source_removed += self
                     .delete_verified(
                         from,
                         &dirs,
                         &HashMap::new(),
-                        remove_root,
+                        remove_root && !by_link,
                         None,
                         &mut dir_skipped,
                     )
                     .await?;
+                if remove_root
+                    && by_link
+                    && !self.arrived_at(named, to, &there, &source.entries).await?
+                {
+                    report.source_removed += self
+                        .delete_verified(named, &[], &HashMap::new(), true, None, &mut dir_skipped)
+                        .await?;
+                }
                 // Leaving a directory that still holds excluded/skipped entries is expected; only
                 // surface unexpected directory errors when nothing was intentionally left behind.
                 if remove_root {
@@ -3522,55 +3535,31 @@ impl Transfer<'_> {
         .with_machine(from.machine.clone()))
     }
 
-    /// Refuses a move that takes away a link by which the caller named its source: it has to go that
-    /// way again for every file it packs and removes. `links` are those at the destination that the
-    /// move replaces or deletes, as `names` folds them.
-    async fn check_way_is_kept(
+    /// Whether one of `entries` has its place at the destination where the link `named` was.
+    async fn arrived_at(
         &self,
-        from: &End,
+        named: &End,
         to: &End,
         there: &StatReply,
-        links: &HashSet<String>,
-        names: FsNameBehavior,
-    ) -> Result<(), ErrorBody> {
-        let mut path = from.path.trim_end_matches(['/', '\\']);
-        loop {
-            let name = file_name(path);
-            let above = &path[..path.len() - name.len()];
-            if name.is_empty() || above.is_empty() {
-                return Ok(());
-            }
-            let folded = fold_names(name, names);
-            if links.iter().any(|link| file_name(link) == folded) {
-                let above = from.with_path(above.to_owned());
-                let stat: StatReply = self
-                    .request(&above, json!({"op": "stat", "path": above.path}))
-                    .await?;
-                let taken = match way_down((to, there), (&above, &stat)) {
-                    None => false,
-                    Some(None) => true,
-                    Some(Some(way)) if way.is_empty() => links.contains(&folded),
-                    Some(Some(way)) => {
-                        links.contains(&format!("{}/{folded}", fold_names(&way, names)))
-                    }
-                };
-                if taken && let Some(one_machine) = self.one_machine(from, to).await? {
-                    return Err(ErrorBody::new(
-                        ErrorCode::InvalidArgs,
-                        format!(
-                            "Cannot move {} to {}: {one_machine}the link {path} on the way to the source would be replaced or deleted.",
-                            from.named(),
-                            to.named(),
-                        ),
-                    )
-                    .with_hint(
-                        "Nothing was changed. Name the source by the folder that the link leads to.",
-                    )
-                    .with_machine(from.machine.clone()));
-                }
-            }
-            path = above.trim_end_matches(['/', '\\']);
-        }
+        entries: &[Entry],
+    ) -> Result<bool, ErrorBody> {
+        let path = named.path.trim_end_matches(['/', '\\']);
+        let name = file_name(path);
+        let above = named.with_path(path[..path.len() - name.len()].to_owned());
+        let stat: StatReply = self
+            .request(&above, json!({"op": "stat", "path": above.path}))
+            .await?;
+        let place = match way_down((to, there), (&above, &stat)) {
+            None => return Ok(false),
+            Some(None) => return Ok(true),
+            Some(Some(way)) if way.is_empty() => name.to_owned(),
+            Some(Some(way)) => format!("{way}/{name}"),
+        };
+        let names = names_at([stat.case_insensitive], [stat.unicode_normalizing]);
+        let place = fold_names(&place, names);
+        Ok(entries
+            .iter()
+            .any(|entry| fold_names(&entry.path, names) == place))
     }
 
     /// What to say of two names that may lead to one running system: nothing of one and the same

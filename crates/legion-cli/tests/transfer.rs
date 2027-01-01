@@ -192,8 +192,8 @@ fn main() -> ExitCode {
         ),
         #[cfg(all(unix, feature = "move-between-places"))]
         (
-            "a_move_never_takes_away_the_link_by_which_its_source_was_named",
-            a_move_never_takes_away_the_link_by_which_its_source_was_named,
+            "a_move_by_a_link_that_gives_way_takes_only_its_source",
+            a_move_by_a_link_that_gives_way_takes_only_its_source,
         ),
         #[cfg(feature = "move-between-places")]
         (
@@ -2163,68 +2163,199 @@ fn what_a_listing_does_not_name_is_not_taken_for_absent() {
     }
 }
 
+/// Each place is a path in `~/t` with what is there: the text of a file, or `-> ` and where a link
+/// leads. A folder ends in `/`, and only an empty one is named.
 #[cfg(all(unix, feature = "move-between-places"))]
-fn a_move_never_takes_away_the_link_by_which_its_source_was_named() {
-    let tower = node("tower");
-    fleet(
-        &tower,
-        &[
-            ("twin", &tower, "node", vec![]),
-            ("unsure", &tower, "boot", vec!["/nowhere/boot".to_owned()]),
-        ],
-    );
-    let links = tower.home().join("links");
-    let home = tower.home().to_string_lossy().into_owned();
-    write_all(
-        &tower.home(),
-        &[
-            ("data/link", "file"),
-            ("data/b", "b"),
-            ("deep/src/d/x", "x"),
-            ("plain/only", "one"),
-            ("beside/link/link", "file"),
-        ],
-    );
-    let whole = || ["data", "deep", "plain", "beside"].map(|dir| tree_of(&tower.home().join(dir)));
-    let before = whole();
-    let put = |link: &str, target: &str| {
-        let _ = fs::remove_dir_all(&links);
-        fs::create_dir_all(&links).unwrap();
-        std::os::unix::fs::symlink(target, links.join(link)).unwrap();
-    };
-    for (link, target, from, delete) in [
-        ("link", "../data", "~/links/link", false),
-        ("link", "../data", "{home}/links/link/", false),
-        ("link", "../data", "twin:~/links/link", false),
-        ("link", "../data", "unsure:~/links/link", false),
-        // One further up, and one that only has no counterpart in the source.
-        ("d", "../deep", "~/links/d/src", false),
-        ("p", "../plain", "~/links/p", true),
-    ] {
-        put(link, target);
-        for dry_run in [true, false] {
-            let error = refused(&transfer(
-                &tower,
-                json!({
-                    "from": from.replace("{home}", &home), "to": "~/links",
-                    "move": true, "delete": delete, "dry_run": dry_run,
-                }),
-                &[],
-            ));
-            assert_eq!(error["code"], "invalid_args", "{error}");
-            let message = error["message"].as_str().unwrap();
-            assert!(message.contains("on the way to the source"), "{error}");
-            assert_eq!(names_in(&links), [link], "{from}: {error}");
-            assert!(links.join(link).is_symlink(), "{from}: {error}");
-            assert_eq!(whole(), before, "{from}: {error}");
+fn a_move_by_a_link_that_gives_way_takes_only_its_source() {
+    fn places(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in &entries {
+            let (path, kind) = (entry.path(), entry.file_type().unwrap());
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            if kind.is_symlink() {
+                let target = fs::read_link(&path).unwrap();
+                out.push((rel, format!("-> {}", target.display())));
+            } else if !kind.is_dir() {
+                out.push((rel, fs::read_to_string(&path).unwrap()));
+            } else if fs::read_dir(&path).unwrap().next().is_none() {
+                out.push((format!("{rel}/"), String::new()));
+            } else {
+                places(root, &path, out);
+            }
         }
     }
-    // A link of that name that is not on the way gives way, and the move goes on.
-    put("link", "../data");
-    let args = json!({"from": "~/beside/link", "to": "~/links", "move": true});
-    ok(&transfer(&tower, args, &[]));
-    assert_eq!(fs::read(links.join("link")).unwrap(), b"file");
-    assert!(!tower.home().join("beside/link/link").exists());
+    type Places<'a> = &'a [(&'a str, &'a str)];
+    let cases: &[(Places, &str, &str, bool, Places)] = &[
+        // Nothing is in the way: the link goes, and the folder it led to is left empty.
+        (
+            &[("data/b", "b"), ("p/link", "-> ../data")],
+            "p/link",
+            "p",
+            false,
+            &[("data/", ""), ("p/b", "b")],
+        ),
+        (
+            &[("data/b", "b"), ("p/link", "-> ../data"), ("p/x", "-> b")],
+            "p/link",
+            "p",
+            false,
+            &[("data/", ""), ("p/b", "b"), ("p/x", "-> b")],
+        ),
+        // A file takes the place of the link.
+        (
+            &[
+                ("data/b", "b"),
+                ("data/link", "file"),
+                ("p/link", "-> ../data"),
+            ],
+            "p/link",
+            "p",
+            false,
+            &[("data/", ""), ("p/b", "b"), ("p/link", "file")],
+        ),
+        // The source holds the very same link, so the one at the destination has arrived.
+        (
+            &[
+                ("data/b", "b"),
+                ("data/link", "-> ../data"),
+                ("p/link", "-> ../data"),
+            ],
+            "p/link",
+            "p",
+            false,
+            &[("data/", ""), ("p/b", "b"), ("p/link", "-> ../data")],
+        ),
+        // The link is further up, or is deleted as what the source does not have.
+        (
+            &[("deep/src/d/x", "x"), ("p/d", "-> ../deep")],
+            "p/d/src",
+            "p",
+            false,
+            &[("deep/", ""), ("p/d/x", "x")],
+        ),
+        (
+            &[("data/b", "b"), ("p/link", "-> ../data")],
+            "p/link",
+            "p",
+            true,
+            &[("data/", ""), ("p/b", "b")],
+        ),
+        // What takes the place leads to a folder that holds the same file.
+        (
+            &[
+                ("L", "-> p/link"),
+                ("data/a", "same"),
+                ("data/link", "-> ../other"),
+                ("other/a", "same"),
+                ("p/link", "-> ../data"),
+            ],
+            "L",
+            "p",
+            false,
+            &[
+                ("data/", ""),
+                ("other/a", "same"),
+                ("p/a", "same"),
+                ("p/link", "-> ../other"),
+            ],
+        ),
+    ];
+    let tower = node("tower");
+    fleet(&tower, &[("twin", &tower, "node", vec![])]);
+    let t = tower.home().join("t");
+    let owned = |places: Places| -> Vec<(String, String)> {
+        let places = places.iter();
+        places
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect()
+    };
+    let there = || {
+        let mut out = Vec::new();
+        places(&t, &t, &mut out);
+        out
+    };
+    for (before, from, to, delete, after) in cases {
+        for from in [
+            format!("~/t/{from}"),
+            format!("twin:{}/{from}", t.display()),
+        ] {
+            let _ = fs::remove_dir_all(&t);
+            for (path, what) in *before {
+                let path = t.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                match what.strip_prefix("-> ") {
+                    Some(target) => std::os::unix::fs::symlink(target, path).unwrap(),
+                    None => fs::write(path, what).unwrap(),
+                }
+            }
+            for dry_run in [true, false] {
+                let args = json!({
+                    "from": from, "to": format!("~/t/{to}"), "move": true, "delete": delete,
+                    "dry_run": dry_run,
+                });
+                let moved = ok(&transfer(&tower, args, &[]));
+                let want = owned(if dry_run { before } else { after });
+                assert_eq!(there(), want, "{from}: {moved}");
+            }
+        }
+    }
+
+    // A link that a pattern in other letters hides from the listing, where case is ignored.
+    let _ = fs::remove_dir_all(&t);
+    write_all(&t, &[("data/a", "same"), ("other/a", "same"), ("p/b", "b")]);
+    if t.join("DATA").exists() {
+        for (target, link) in [
+            ("../data", "p/Link"),
+            ("p/Link", "L"),
+            ("../other", "data/link"),
+        ] {
+            std::os::unix::fs::symlink(target, t.join(link)).unwrap();
+        }
+        let args = json!({"from": "~/t/L", "to": "~/t/p", "move": true, "exclude": ["Link"]});
+        let moved = ok(&transfer(&tower, args, &[]));
+        let left = ["p/a", "other/a", "data/a"].map(|path| t.join(path).is_file());
+        assert_eq!(left, [true, true, false], "{moved}");
+    }
+
+    // A link that the listing only skips, as its target is not UTF-8, which only Linux takes.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let _ = fs::remove_dir_all(&t);
+        write_all(&t, &[("data/a", "same"), ("other/a", "same"), ("p/b", "b")]);
+        fs::create_dir(t.join(std::ffi::OsStr::from_bytes(b"odd\xff"))).unwrap();
+        let target = std::ffi::OsStr::from_bytes(b"../odd\xff/../data");
+        for (target, link) in [
+            (target, "p/link"),
+            ("p/link".as_ref(), "L"),
+            ("../other".as_ref(), "data/link"),
+        ] {
+            std::os::unix::fs::symlink(target, t.join(link)).unwrap();
+        }
+        let args = json!({"from": "~/t/L", "to": "~/t/p", "move": true});
+        let moved = ok(&transfer(&tower, args, &[]));
+        let left = ["p/a", "other/a", "data/a"].map(|path| t.join(path).is_file());
+        assert_eq!(left, [true, true, false], "{moved}");
+
+        // Of a source whose real path is no text, that cannot be made sure, so nothing is done.
+        let real = t.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+        fs::write(real.join("a"), "same").unwrap();
+        std::os::unix::fs::symlink(&real, t.join("p/odd")).unwrap();
+        for dry_run in [true, false] {
+            let args =
+                json!({"from": "~/t/p/odd", "to": "~/t/p", "move": true, "dry_run": dry_run});
+            let error = refused(&transfer(&tower, args, &[]));
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("cannot be written as text"), "{error}");
+            assert_eq!(fs::read(real.join("a")).unwrap(), b"same", "{error}");
+        }
+    }
 }
 
 #[cfg(feature = "move-between-places")]
