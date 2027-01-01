@@ -152,6 +152,16 @@ export function isRouteError(error) {
 }
 
 /**
+ * Whether the call that ended with `error` may have been carried out all the same: it was sent, and
+ * its answer never came. A machine that was never reached is named by whoever tried.
+ */
+export function isAnswerLost(error) {
+  const { code, machine, message, details } = error || {};
+  if (details?.sent === false) return false;
+  return code === 'timeout' || (code === 'unreachable' && (!machine || /outcome of the call is unknown/.test(message)));
+}
+
+/**
  * Whether a failed content request says the machine itself cannot serve content, so the UI may
  * stop offering previews from it. A file too large to show inline says something about one file,
  * and a route error (see `isRouteError`) about one route, never the machine.
