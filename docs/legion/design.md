@@ -406,7 +406,9 @@ last use and takes no new sessions after ten.
   answered, so no call runs twice, and all of it has to fit the connect timeout, which starts after
   the question to `ssh -G` (2 s at most); a transfer waits up to 60 seconds for the first to answer,
   as it did for the only one. If the machine answers but `legion` does not start there, the
-  connection is kept, except when a signal ended it, which `ssh` reports like a lost connection.
+  connection is kept, except when a signal ended it, which `ssh` reports like a lost connection. One
+  over which `legion` started and then said nothing until the timeout is given up too, since that
+  looks the same as a dead one.
 - The one that lost is given up by putting an empty directory in the place of its socket: sessions
   over it go on, and it ends two minutes after them. `ssh` removes its socket by name when it ends and could
   remove that of its successor, so the directory keeps the name taken for a day.
