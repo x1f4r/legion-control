@@ -424,7 +424,11 @@ export function MachinesView({
           ? html`<${MachineTabs} machineName=${selectedMachine.name} tab=${route.tab} />`
           : null}
         rightLabel=${rightLabel}
-        rightEmpty=${!selectedMachine ? 'Choose a machine on the left.' : null}
+        rightEmpty=${selectedMachine
+          ? null
+          : route.machine && !loading && machines.length > 0
+            ? `There is no machine called ${route.machine}.`
+            : 'Choose a machine on the left.'}
         rightBody=${selectedMachine
           ? html`
               <${MachineDetail}
