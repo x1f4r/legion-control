@@ -523,6 +523,17 @@ The interface's content security policy grows by exactly what this needs: `img-s
   numbered `name (2).ext` sibling on `exists` when the node advertises `if_exists`, and keeping an
   `fs.stat` pre-check for older nodes that do not), remote `.legion-part` resume and BLAKE3
   verification.
+- **Add from this device** (browser, `apps/ui/link/uploads.js`): the browser's picker, or files and
+  folders dropped on the page or pasted into it, which go through the share screen with the open
+  folder as its first choice. A page has no bulk pipe, so files go through ordinary calls, each
+  authorised and recorded, and work with every node that has the `fs` tools. Up to 1 MiB is one
+  `fs.write` with `mode: "create"`. A larger file grows in pieces of up to 2.75 MiB, sized to take
+  about 1.5 seconds each, in a hidden `.legion-put-<random>.legion-part` beside its destination, and
+  `fs.move` gives it its name when every byte is there. A taken name becomes `name (2).ext`. When an
+  answer is lost, `fs.stat` says how much arrived before anything is sent again. The size is checked
+  after every piece and at the end; unlike the app there is no BLAKE3 comparison. A folder is one row
+  in Activity, and never merges into one of the same name. Closing the page ends its uploads, so the
+  browser asks first.
 - **Share to Legion** (Android app): Legion appears in Android's share sheet (an `activity-alias`
   for `SEND` and `SEND_MULTIPLE`, no new activity). Everything an intent carries is untrusted: only
   `content:` addresses from another app are taken (never `file:`, never Legion's own provider), at

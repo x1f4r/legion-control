@@ -93,6 +93,9 @@ and any alternative here. An implementation gap stays open until it has an equiv
 | Background music and system controls | Native session | Native Now Playing | Media Session | Media Session | Media Session | Media Session |
 | Keep screen awake during video | Window flag | Idle timer | caffeinate | Display request | Portal or ScreenSaver | Screen Wake Lock |
 | Picture in picture | Native | WebKit | Web view | Web view | Web view | Browser API |
+| Send files to a machine | Picker, share sheet | Not yet | Picker, drop | Picker, drop | Picker, drop | Picker, drop, paste |
+| Send a folder | Not yet | Not yet | Not yet | Not yet | Not yet | Drop |
+| Sending goes on with the app closed | Yes | Not yet | While it runs hidden | While it runs hidden | While it runs hidden | No, the page must stay open |
 | Opens while the machine is away | Yes | Yes | Yes | Yes | Yes | Yes, once connected |
 | Automatic app updates | APK when permitted | Apple distribution | App bundle | Per-user installer | AppImage only | Reload from node |
 
@@ -103,6 +106,10 @@ and any alternative here. An implementation gap stays open until it has an equiv
   the desktop window pauses it. Browsers can suspend a tab. System controls and floating video
   depend on the actions and APIs exposed by the browser or embedded web view. Android also
   supports automatic picture in picture when leaving during playback.
+- **Sending from a browser.** A page has no file pipe, so files go up in pieces through `fs.write`
+  (see [files](files.md)). Nothing outlives the page: the browser asks before it closes one that is
+  still sending. Notifications that files arrived come only once the person allowed them, which an
+  installed app asks for with the first upload.
 - **Screen wake.** A browser needs a visible, secure page and may deny the request to save power.
   Linux needs a session service that supports idle inhibition. Playback still works without it.
 - **[Updates](updates.md).** Supported desktop installs can apply verified updates at startup or

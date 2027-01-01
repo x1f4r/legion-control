@@ -5,6 +5,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -93,6 +94,10 @@ function doorTest(name, run, options = {}) {
     tracker.setServerStderr(server.getStderr);
     const browser = ENGINE === 'chromium' ? await launchBrowser() : await playwright[ENGINE].launch();
     const context = await browser.newContext({ serviceWorkers: 'allow', acceptDownloads: true });
+    // Playwright reports a cancelled picker in Firefox before it hands over the chosen files.
+    if (ENGINE === 'firefox') {
+      await context.addInitScript(() => addEventListener('cancel', (event) => event.stopImmediatePropagation(), true));
+    }
     const page = tracker.attach(await context.newPage());
     try {
       await run({ machine, server, context, page, tracker });
@@ -124,6 +129,24 @@ async function workerReady(page, build) {
 }
 
 const settle = (page) => page.waitForLoadState('networkidle');
+
+/** Makes `window.link`, a second HTTP link of the page, to use without going through a screen. */
+const makeLink = (page) =>
+  page.evaluate(async () => {
+    const { createHttpLink } = await import('/link/http.js');
+    window.link = createHttpLink();
+    window.ended = (ids) =>
+      new Promise((resolve) => {
+        const look = (list) => {
+          const mine = list.filter((item) => ids.includes(item.id));
+          if (mine.every((item) => ['done', 'failed', 'cancelled'].includes(item.state))) resolve(mine);
+        };
+        window.link.onTransferEvent(look);
+        window.link.transfers().then(look);
+      });
+  });
+
+const hashOf = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 doorTest('installs as an app', async ({ page, context, server, machine }) => {
   await signIn(page, server.url, machine.token);
@@ -232,4 +255,110 @@ doorTest('a token that was taken away asks for a new one', async ({ page, server
   await page.reload();
   await page.getByLabel('Token', { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => localStorage.getItem('legion.door')), null);
+});
+
+doorTest('sends chosen files whole, and goes on after the machine was away', async ({ page, server, machine, tracker }) => {
+  const proxy = await startProxy(server.url);
+  const inbox = path.join(machine.user, 'inbox');
+  const source = path.join(machine.root, 'source');
+  fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source, 'small & odd #1.txt'), 'hello');
+  fs.writeFileSync(path.join(source, 'large.bin'), crypto.randomBytes(24 * 1024 * 1024 + 7));
+  fs.writeFileSync(path.join(inbox, 'large.bin'), 'already here');
+  try {
+    await signIn(page, proxy.url, machine.token);
+    await makeLink(page);
+    const names = fs.readdirSync(source);
+    tracker.setStep('pick two files');
+    const choosing = page.waitForEvent('filechooser');
+    await page.evaluate(() => {
+      window.sent = window.link.upload({ machine: 'tower', dir: '~/inbox' });
+    });
+    await (await choosing).setFiles(names.map((name) => path.join(source, name)));
+    await page.evaluate(() => window.sent);
+    tracker.setStep('lose the machine in the middle');
+    await page.evaluate(
+      () =>
+        new Promise((resolve) => {
+          window.link.onTransferEvent((list) => {
+            if (list.some((item) => item.name === 'large.bin' && item.bytes_done > 0)) resolve();
+          });
+        }),
+    );
+    proxy.state.down = true;
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    proxy.state.down = false;
+    const items = await page.evaluate(async () => window.ended((await window.sent).ids));
+    assert.deepEqual(items.map((item) => [item.state, item.error]), [['done', null], ['done', null]]);
+    assert.equal(hashOf(path.join(inbox, 'large (2).bin')), hashOf(path.join(source, 'large.bin')));
+    assert.equal(fs.readFileSync(path.join(inbox, 'small & odd #1.txt'), 'utf8'), 'hello');
+    assert.equal(fs.readFileSync(path.join(inbox, 'large.bin'), 'utf8'), 'already here');
+    assert.equal(fs.readdirSync(inbox).length, 3, 'No partial file stays behind');
+  } finally {
+    await proxy.stop();
+  }
+});
+
+doorTest('takes dropped and pasted files through the share screen', async ({ page, server, machine, tracker }) => {
+  await signIn(page, server.url, machine.token);
+  await page.goto(`${server.url}/#/files/tower/~/inbox`);
+  const hand = (type, names, { text = '', into = 'body' } = {}) =>
+    page.evaluate(
+      ([kind, list, plain, selector]) => {
+        const data = new DataTransfer();
+        for (const name of list) data.items.add(new File([name], name));
+        if (plain) data.setData('text/plain', plain);
+        const options = { bubbles: true, cancelable: true };
+        const event =
+          kind === 'paste'
+            ? new ClipboardEvent(kind, { ...options, clipboardData: data })
+            : new DragEvent(kind, { ...options, dataTransfer: data });
+        // Firefox hands a made-up paste an empty transfer of its own.
+        if (kind === 'paste' && !event.clipboardData?.types.length) {
+          Object.defineProperty(event, 'clipboardData', { value: data });
+        }
+        document.querySelector(selector).dispatchEvent(event);
+        return { taken: event.defaultPrevented, marked: document.documentElement.hasAttribute('data-files-over') };
+      },
+      [type, names, text, into],
+    );
+
+  tracker.setStep('text is left to the page');
+  assert.deepEqual(await hand('dragover', [], { text: 'words' }), { taken: false, marked: false });
+  assert.deepEqual(await hand('drop', [], { text: 'words' }), { taken: false, marked: false });
+
+  tracker.setStep('drop two files on the open folder');
+  assert.deepEqual(await hand('dragover', ['a.txt']), { taken: true, marked: true });
+  assert.deepEqual(await hand('drop', ['a.txt', 'b.txt']), { taken: true, marked: false });
+  await page.getByRole('button', { name: 'Send to tower' }).click();
+  await page.getByRole('button', { name: 'Done' }).click();
+  const inbox = path.join(machine.user, 'inbox');
+  assert.deepEqual(fs.readdirSync(inbox).sort(), ['a.txt', 'b.txt']);
+
+  tracker.setStep('paste a picture, but not into a text field');
+  await page.evaluate(() => document.body.append(Object.assign(document.createElement('input'), { id: 'field' })));
+  assert.equal((await hand('paste', ['shot.png'], { into: '#field' })).taken, false);
+  assert.equal((await hand('paste', ['shot.png'])).taken, true);
+  await page.getByRole('button', { name: 'Send to tower' }).click();
+  await page.getByRole('button', { name: 'Done' }).click();
+  assert.equal(fs.readFileSync(path.join(inbox, 'shot.png'), 'utf8'), 'shot.png');
+});
+
+doorTest('sends a chosen folder with its tree', async ({ page, server, machine }) => {
+  const trip = path.join(machine.root, 'trip');
+  fs.mkdirSync(path.join(trip, 'day 1'), { recursive: true });
+  fs.writeFileSync(path.join(trip, 'day 1', 'a.txt'), 'one');
+  fs.writeFileSync(path.join(trip, 'b.txt'), 'two');
+  await signIn(page, server.url, machine.token);
+  await makeLink(page);
+  const choosing = page.waitForEvent('filechooser');
+  await page.evaluate(() => {
+    window.sent = window.link.upload({ machine: 'tower', dir: '~/inbox', folder: true });
+  });
+  await (await choosing).setFiles(trip);
+  const items = await page.evaluate(async () => window.ended((await window.sent).ids));
+  assert.deepEqual(items.map((item) => [item.name, item.state, item.error]), [['trip', 'done', null]]);
+  const arrived = path.join(machine.user, 'inbox', 'trip');
+  assert.equal(fs.readFileSync(path.join(arrived, 'day 1', 'a.txt'), 'utf8'), 'one');
+  assert.equal(fs.readFileSync(path.join(arrived, 'b.txt'), 'utf8'), 'two');
 });

@@ -1,10 +1,13 @@
 // HTTP link: talks to /v1/* on the origin that served the page, with a bearer token.
 
 import { marksContentUnsupported } from '../lib/errors.js';
+import { watchFiles } from '../lib/file-drop.js';
 import { createBrowserImmersive } from '../lib/immersive-browser.js';
 import { isFanOut } from '../lib/result.js';
 import { createSseParser } from '../lib/sse.js';
-import { forgetInterface, keepInterface } from './browser-door.js';
+import { askToNotify, forgetInterface, guardUnload, keepInterface, notifyUploadsEnded } from './browser-door.js';
+import { createIncoming } from './incoming.js';
+import { createUploads, pickFiles } from './uploads.js';
 
 const TOKEN_KEY = 'legion.token';
 const DOOR_KEY = 'legion.door';
@@ -118,6 +121,15 @@ function fanOutFromServer(value) {
         : entry;
   }
   return { results };
+}
+
+// A browser copies a long text piece by piece to its network process, and hands a Blob over whole:
+// a 3.7 MB call took Chromium 93 ms as text and 13 ms as a Blob.
+const LONG_TEXT = 256 * 1024;
+
+function requestBody(value) {
+  const text = JSON.stringify(value);
+  return text.length > LONG_TEXT ? new Blob([text]) : text;
 }
 
 function toError(body, status) {
@@ -362,7 +374,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
             'Content-Type': 'application/json',
             Accept: wantStream ? 'text/event-stream' : 'application/json',
           },
-          body: JSON.stringify(body),
+          body: requestBody(body),
           signal,
         },
         { retry: isSafeToRetryTool(tool) },
@@ -772,8 +784,28 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
 
   const browserImmersive = createBrowserImmersive();
 
+  const uploads = createUploads({
+    call,
+    async pick(options) {
+      const files = await pickFiles(options);
+      if (files.length > 0) askToNotify();
+      return files;
+    },
+    onSettled: notifyUploadsEnded,
+  });
+
+  const incoming = createIncoming({ uploads });
+
+  /** Ties the link to the page that shows it. */
+  function attachToPage() {
+    guardUnload(uploads);
+    watchFiles(incoming.offer);
+    window.addEventListener('online', uploads.retryNow);
+  }
+
   return {
     kind: 'http',
+    attachToPage,
     get supportsContent() {
       return doorSupportsContent;
     },
@@ -786,6 +818,11 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
     forget,
     contentUrl,
     download,
+    upload: uploads.upload,
+    transfers: uploads.transfers,
+    transferControl: uploads.transferControl,
+    onTransferEvent: uploads.onTransferEvent,
+    share: incoming.share,
     immersive: browserImmersive.immersive,
     canImmersive: browserImmersive.canImmersive,
     onImmersiveChange: browserImmersive.onImmersiveChange,

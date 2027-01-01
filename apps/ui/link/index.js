@@ -14,5 +14,7 @@ export function createLink() {
       return createAppLink();
     }
   }
-  return createHttpLink();
+  const link = createHttpLink();
+  if (typeof window !== 'undefined') link.attachToPage();
+  return link;
 }

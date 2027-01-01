@@ -1,0 +1,493 @@
+// Uploads from a browser. The page has no file pipe of its own, so a file goes to the machine in
+// pieces through the same tools everything else uses: fs.write, fs.move and, when something went
+// wrong on the way, fs.stat. Each piece is authorised and recorded like any other call.
+//
+// A small file is created under its own name in one call. A larger one grows in a hidden partial
+// file beside its destination and takes its name only when every byte has arrived. Nothing is ever
+// overwritten: a name that is taken becomes "name (2).ext".
+
+import { joinFilePath } from '../lib/files.js';
+
+// The door takes 4 MiB a request, and base64 adds a third.
+export const MAX_CHUNK_BYTES = 2_816 * 1024;
+export const SMALL_FILE_BYTES = 1024 * 1024;
+const FIRST_CHUNK_BYTES = 1024 * 1024;
+const MIN_CHUNK_BYTES = 64 * 1024;
+// A piece should take about this long: progress moves, a pause answers soon, and a slow connection
+// stays well inside the 30 seconds the door waits for a request.
+const CHUNK_TARGET_MS = 1_500;
+const CALL_TIMEOUT_MS = 90_000;
+const PARALLEL = 3;
+const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
+const KEEP_FINISHED = 50;
+const NAME_TRIES = 200;
+const PROGRESS_INTERVAL_MS = 150;
+
+const TERMINAL = new Set(['done', 'failed', 'cancelled']);
+
+/** "photo.jpg" → "photo (2).jpg"; a folder, or a name that only has a leading dot, gets it at the end. */
+export function numberedName(name, number, { folder = false } = {}) {
+  if (number <= 1) return name;
+  const dot = folder ? -1 : name.lastIndexOf('.');
+  return dot > 0 ? `${name.slice(0, dot)} (${number})${name.slice(dot)}` : `${name} (${number})`;
+}
+
+async function toBase64(blob) {
+  if (typeof FileReader === 'function') {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).slice(String(reader.result).indexOf(',') + 1));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  }
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(text);
+}
+
+const entryOf = (file, parts) => ({ file, parts, sent: 0, done: false, part: null });
+
+/**
+ * Sorts what a person chose into what becomes one row each: a loose file, or a whole folder.
+ * Takes `File`s, `{ file, path }` with a path relative to the folder dropped, and `{ path }` alone
+ * for an empty folder.
+ */
+export function groupUploads(files) {
+  const groups = [];
+  const folders = new Map();
+  for (const item of files || []) {
+    const file = item?.file || (typeof item?.slice === 'function' ? item : null);
+    const relative = item?.path || file?.webkitRelativePath || file?.name || '';
+    const parts = String(relative).split('/').filter((part) => part && part !== '.');
+    if (parts.length === 0 || parts.includes('..')) continue;
+    if (file && parts.length === 1) {
+      groups.push({ name: parts[0], folder: false, files: [entryOf(file, [])] });
+      continue;
+    }
+    let group = folders.get(parts[0]);
+    if (!group) {
+      group = { name: parts[0], folder: true, files: [], dirs: [] };
+      folders.set(parts[0], group);
+      groups.push(group);
+    }
+    if (file) group.files.push(entryOf(file, parts.slice(1)));
+    else if (parts.length > 1) group.dirs.push(parts.slice(1));
+  }
+  return groups;
+}
+
+/** Opens the browser's file (or folder) picker. Resolves with no files when the person cancels. */
+export function pickFiles({ folder = false, doc = document } = {}) {
+  return new Promise((resolve) => {
+    const input = doc.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.hidden = true;
+    if (folder) input.webkitdirectory = true;
+    const settle = () => {
+      input.remove();
+      resolve(Array.from(input.files || []));
+    };
+    input.addEventListener('change', settle, { once: true });
+    input.addEventListener('cancel', settle, { once: true });
+    // Safari only opens the picker of an input that is in the page.
+    doc.body.appendChild(input);
+    input.click();
+  });
+}
+
+function randomId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** A call that may or may not have happened: the answer never came. */
+function isLost(err) {
+  return err?.code === 'unreachable' || err?.code === 'timeout' || err?.code === 'busy';
+}
+
+const CANCELLED = Symbol('cancelled');
+const PAUSED = Symbol('paused');
+
+const notWhole = () => ({ code: 'conflict', message: 'The file did not arrive whole.', hint: 'Try again.' });
+
+/**
+ * @param {{ call: Function, pick?: typeof pickFiles, now?: () => number, wait?: (ms: number) => Promise<void>, onSettled?: (items: object[]) => void }} options
+ *   `onSettled` hears about a batch once nothing of it is left to do.
+ */
+export function createUploads({
+  call,
+  pick = pickFiles,
+  now = () => Date.now(),
+  wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  onSettled = null,
+}) {
+  const jobs = [];
+  const listeners = new Set();
+  let sequence = 0;
+  let sending = 0;
+  const places = [];
+  let chunkBytes = FIRST_CHUNK_BYTES;
+  let notifyTimer = null;
+
+  const snapshot = () => jobs.map((job) => ({ ...job.item }));
+
+  function notify({ soon = false } = {}) {
+    if (soon) {
+      notifyTimer ??= setTimeout(() => notify(), PROGRESS_INTERVAL_MS);
+      return;
+    }
+    clearTimeout(notifyTimer);
+    notifyTimer = null;
+    const list = snapshot();
+    for (const listener of listeners) {
+      try {
+        listener(list);
+      } catch {
+        // One broken listener must not stop an upload.
+      }
+    }
+  }
+
+  function setState(job, state, extra = {}) {
+    Object.assign(job.item, { state, error: null, rate: null }, extra);
+    if (TERMINAL.has(state)) job.item.finished = new Date(now()).toISOString();
+    notify();
+    if (!TERMINAL.has(state)) return;
+    const batch = jobs.filter((other) => other.item.batch === job.item.batch);
+    if (state !== 'cancelled' && batch.every((other) => TERMINAL.has(other.item.state))) {
+      onSettled?.(batch.map((other) => ({ ...other.item })));
+    }
+    const finished = jobs.filter((other) => TERMINAL.has(other.item.state));
+    for (const old of finished.slice(0, Math.max(0, finished.length - KEEP_FINISHED))) jobs.splice(jobs.indexOf(old), 1);
+  }
+
+  function wakeUp(job) {
+    for (const resume of job.waiting.splice(0)) resume();
+  }
+
+  const woken = (job) => new Promise((resolve) => job.waiting.push(resolve));
+
+  /** Leaves the work here when the person paused or cancelled it. */
+  function checkpoint(job) {
+    if (job.cancelled) throw CANCELLED;
+    if (job.paused) throw PAUSED;
+  }
+
+  /** Waits before asking a machine again that did not answer, or gives up with its error. */
+  async function backOff(job, attempt, err) {
+    if (attempt >= RETRY_DELAYS_MS.length) throw err;
+    await Promise.race([wait(RETRY_DELAYS_MS[attempt]), woken(job)]);
+    checkpoint(job);
+  }
+
+  const tool = (job, name, args) =>
+    call(name, args, { on: job.item.machine, signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
+
+  /** Calls a tool whose repetition does no harm until it answers. */
+  async function ask(job, name, args) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await tool(job, name, args);
+      } catch (err) {
+        if (!isLost(err)) throw err;
+        await backOff(job, attempt, err);
+      }
+    }
+  }
+
+  async function sizeOnDisk(job, path) {
+    try {
+      return Number((await ask(job, 'fs.stat', { path }))?.size ?? 0);
+    } catch (err) {
+      if (err?.code === 'not_found') return null;
+      throw err;
+    }
+  }
+
+  async function read(blob) {
+    try {
+      return await toBase64(blob);
+    } catch {
+      throw {
+        code: 'failed',
+        message: 'This file can no longer be read. It was moved, changed or removed.',
+        hint: 'Choose it again.',
+      };
+    }
+  }
+
+  const bytesSent = (job) => job.group.files.reduce((sum, file) => sum + file.sent, 0);
+
+  function progress(job, entry, sent) {
+    entry.sent = sent;
+    job.item.bytes_done = bytesSent(job);
+    const seconds = (now() - job.rateFrom.at) / 1000;
+    if (seconds >= 1) {
+      const rate = Math.max(0, job.item.bytes_done - job.rateFrom.bytes) / seconds;
+      job.item.rate = job.item.rate ? job.item.rate * 0.5 + rate * 0.5 : rate;
+      job.rateFrom = { at: now(), bytes: job.item.bytes_done };
+    }
+    notify({ soon: true });
+  }
+
+  /** Tries `act` with "name", "name (2)", and so on until one is free. */
+  async function withFreeName(name, options, act) {
+    for (let number = 1; ; number += 1) {
+      const candidate = numberedName(name, number, options);
+      try {
+        await act(candidate);
+        return candidate;
+      } catch (err) {
+        if (err?.code !== 'exists' || number >= NAME_TRIES) throw err;
+      }
+    }
+  }
+
+  async function sendSmall(job, { file }, dir, name) {
+    const content = await read(file);
+    return withFreeName(name, {}, async (candidate) => {
+      const path = joinFilePath(dir, candidate);
+      for (let attempt = 0; ; attempt += 1) {
+        checkpoint(job);
+        try {
+          await tool(job, 'fs.write', { path, content, encoding: 'base64', mode: 'create' });
+          return;
+        } catch (err) {
+          if (err?.code === 'exists' && attempt > 0) {
+            // The answer to an earlier try was lost. If that try worked, the file is already there.
+            const there = await ask(job, 'fs.read', { path, length: SMALL_FILE_BYTES, encoding: 'base64' });
+            if (there?.content === content && (await sizeOnDisk(job, path)) === file.size) return;
+          }
+          if (!isLost(err)) throw err;
+          await backOff(job, attempt, err);
+        }
+      }
+    });
+  }
+
+  async function sendLarge(job, entry, dir, name) {
+    const { file } = entry;
+    let offset = 0;
+    if (entry.part) offset = (await sizeOnDisk(job, entry.part)) ?? 0;
+    else entry.part = joinFilePath(dir, `.legion-put-${randomId()}.legion-part`);
+    const { part } = entry;
+    for (let attempt = 0; offset < file.size; ) {
+      checkpoint(job);
+      const length = Math.min(chunkBytes, file.size - offset);
+      const content = await read(file.slice(offset, offset + length));
+      const startedAt = now();
+      let size;
+      try {
+        ({ size } = await tool(job, 'fs.write', { path: part, content, encoding: 'base64', mode: 'append' }));
+        const wanted = Math.min(length * 2, (length * CHUNK_TARGET_MS) / Math.max(1, now() - startedAt));
+        if (length >= chunkBytes) chunkBytes = Math.round(Math.max(MIN_CHUNK_BYTES, Math.min(MAX_CHUNK_BYTES, wanted)));
+        attempt = 0;
+      } catch (err) {
+        if (!isLost(err)) throw err;
+        chunkBytes = Math.max(MIN_CHUNK_BYTES, Math.round(chunkBytes / 2));
+        await backOff(job, attempt, err);
+        attempt += 1;
+        // All, part or nothing of the piece may have arrived. What is there is the start of it.
+        size = (await sizeOnDisk(job, part)) ?? 0;
+      }
+      if (size < offset || size > offset + length) throw notWhole();
+      offset = size;
+      progress(job, entry, offset);
+    }
+    if (offset !== file.size) throw notWhole();
+    const finalName = await withFreeName(name, {}, async (candidate) => {
+      const path = joinFilePath(dir, candidate);
+      for (let attempt = 0; ; attempt += 1) {
+        checkpoint(job);
+        try {
+          await tool(job, 'fs.move', { from: part, to: path, overwrite: false });
+          return;
+        } catch (err) {
+          // Nothing else uses the partial file's name, so once it is gone the move happened.
+          if (attempt > 0 && (await sizeOnDisk(job, part)) === null) return;
+          if (!isLost(err)) throw err;
+          await backOff(job, attempt, err);
+        }
+      }
+    });
+    entry.part = null;
+    // A piece that was sent twice because its answer came late would show here.
+    if ((await sizeOnDisk(job, joinFilePath(dir, finalName))) !== file.size) throw notWhole();
+    return finalName;
+  }
+
+  /** Sends one file, when one of the few places for it is free. */
+  async function send(job, entry, dir, name) {
+    while (sending >= PARALLEL) await new Promise((resolve) => places.push(resolve));
+    sending += 1;
+    try {
+      checkpoint(job);
+      const sent = entry.file.size <= SMALL_FILE_BYTES ? sendSmall : sendLarge;
+      const finalName = await sent(job, entry, dir, name);
+      entry.done = true;
+      progress(job, entry, entry.file.size);
+      return finalName;
+    } finally {
+      sending -= 1;
+      places.shift()?.();
+    }
+  }
+
+  async function sendFolder(job) {
+    if (!job.root) {
+      const name = await withFreeName(job.group.name, { folder: true }, (candidate) =>
+        tool(job, 'fs.mkdir', { path: joinFilePath(job.dir, candidate), parents: false }),
+      );
+      job.root = joinFilePath(job.dir, name);
+      Object.assign(job.item, { name, path: job.root });
+    }
+    const made = new Map();
+    const folderFor = (parts) => {
+      const path = parts.reduce(joinFilePath, job.root);
+      if (parts.length > 0 && !made.has(path)) made.set(path, ask(job, 'fs.mkdir', { path, parents: true }));
+      return Promise.resolve(made.get(path)).then(() => path);
+    };
+    for (const parts of job.group.dirs) await folderFor(parts);
+    const left = job.group.files.filter((entry) => !entry.done);
+    let failure = null;
+    const worker = async () => {
+      while (!failure && left.length > 0) {
+        const entry = left.shift();
+        try {
+          await send(job, entry, await folderFor(entry.parts.slice(0, -1)), entry.parts.at(-1));
+        } catch (err) {
+          failure ??= err;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: PARALLEL }, worker));
+    if (failure) throw failure;
+  }
+
+  /** Best effort: a role that may write but not remove leaves the hidden partial file behind. */
+  async function removeParts(job) {
+    for (const entry of job.group.files) {
+      const { part } = entry;
+      entry.part = null;
+      if (!entry.done) entry.sent = 0;
+      if (part) await tool(job, 'fs.remove', { path: part }).catch(() => {});
+    }
+    job.item.bytes_done = bytesSent(job);
+  }
+
+  async function run(job) {
+    try {
+      job.rateFrom = { at: now(), bytes: job.item.bytes_done };
+      setState(job, 'running');
+      if (job.group.folder) {
+        await sendFolder(job);
+      } else {
+        const name = await send(job, job.group.files[0], job.dir, job.group.name);
+        Object.assign(job.item, { name, path: joinFilePath(job.dir, name) });
+      }
+      job.started = false;
+      setState(job, 'done', { bytes_done: job.item.bytes_total });
+    } catch (err) {
+      // After a pause or a lost connection the partial file stays, so that Resume goes on from there.
+      if (err !== PAUSED && !isLost(err)) await removeParts(job);
+      // Before anyone hears of it: whoever does may ask to resume.
+      job.started = false;
+      if (err === CANCELLED || job.cancelled) setState(job, 'cancelled');
+      else if (err === PAUSED) setState(job, job.paused ? 'paused' : 'queued');
+      else setState(job, 'failed', { error: err });
+    }
+  }
+
+  function pump() {
+    const active = jobs.filter((job) => job.started).length;
+    for (const job of jobs.filter((each) => each.item.state === 'queued' && !each.started).slice(0, PARALLEL - active)) {
+      job.started = true;
+      run(job).then(pump);
+    }
+  }
+
+  /**
+   * Queues files for `machine:dir` and returns at once. Without `files` the browser's picker opens,
+   * which needs the click that led here; `folder` makes it pick a folder.
+   */
+  async function upload({ machine, dir, files = null, folder = false } = {}) {
+    const groups = groupUploads(files || (await pick({ folder })));
+    if (groups.length === 0) return null;
+    const batch = `browser-batch-${(sequence += 1)}`;
+    const ids = groups.map((group) => {
+      const id = `browser-up-${(sequence += 1)}`;
+      const loose = group.folder ? null : group.files[0].file;
+      jobs.push({
+        group,
+        dir: dir || '~',
+        root: null,
+        paused: false,
+        cancelled: false,
+        started: false,
+        waiting: [],
+        rateFrom: null,
+        item: {
+          id,
+          batch,
+          direction: 'upload',
+          machine,
+          path: joinFilePath(dir || '~', group.name),
+          name: group.name,
+          localPath: null,
+          mime: loose?.type || null,
+          state: 'queued',
+          bytes_done: 0,
+          bytes_total: group.files.reduce((sum, { file }) => sum + file.size, 0),
+          rate: null,
+          error: null,
+          created: new Date(now()).toISOString(),
+          finished: null,
+        },
+      });
+      return id;
+    });
+    notify();
+    pump();
+    return { id: ids[0], ids, batch, count: ids.length };
+  }
+
+  async function transferControl(id, action) {
+    const job = jobs.find((candidate) => candidate.item.id === id);
+    if (!job) throw { code: 'not_found', message: 'This upload is no longer listed.', hint: null };
+    const { state } = job.item;
+    if (action === 'pause' && (state === 'running' || state === 'queued')) {
+      job.paused = true;
+      setState(job, 'paused', { pausedReason: 'user' });
+    } else if (action === 'resume' && (state === 'paused' || state === 'failed')) {
+      job.paused = false;
+      setState(job, job.started ? 'running' : 'queued', { pausedReason: undefined, finished: null });
+      wakeUp(job);
+      pump();
+    } else if (action === 'cancel' && (!TERMINAL.has(state) || state === 'failed')) {
+      job.cancelled = true;
+      setState(job, 'cancelling');
+      wakeUp(job);
+      if (!job.started) {
+        await removeParts(job);
+        setState(job, 'cancelled');
+      }
+    }
+    return { ...job.item };
+  }
+
+  return {
+    upload,
+    transferControl,
+    transfers: async () => snapshot(),
+    onTransferEvent(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    /** Asks again at once wherever an upload waits for a lost connection. */
+    retryNow: () => jobs.forEach(wakeUp),
+    /** Whether closing the page now would lose something. */
+    isBusy: () => jobs.some((job) => !TERMINAL.has(job.item.state)),
+  };
+}
