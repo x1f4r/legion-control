@@ -234,7 +234,7 @@ pub enum FwdAt {
     Pipe(String),
 }
 
-/// A forward: whoever connects here reaches something on another machine.
+/// A forward: whoever connects here reaches something on another machine, or the other way round.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Forward {
     /// Its name for `fwd_remove`. The node gives one if there is none.
@@ -246,6 +246,10 @@ pub struct Forward {
     pub to: PeerRef,
     /// What it reaches there.
     pub target: Target,
+    /// The other way round: it listens at `at` on the machine `to` and reaches `target` from this
+    /// one. Only a port can be opened there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub there: bool,
     /// Let requests of web pages through unchecked.
     #[serde(default)]
     pub raw: bool,
