@@ -6,8 +6,6 @@ import {
   applySearchHighlight,
   findDigitRuns,
   fitName,
-  fitNameList,
-  isNaturalBreak,
   splitNameEnding,
   toGraphemes,
 } from '../file-name.js';
@@ -81,27 +79,6 @@ test('toGraphemes preserves emoji ZWJ clusters, combining marks, and RTL text', 
 
   const rtl = toGraphemes('تسجيل_الشاشة_2026.mp4');
   assert.equal(rtl.join(''), 'تسجيل_الشاشة_2026.mp4');
-});
-
-test('isNaturalBreak identifies space, _, -, ., letter/digit, and lower/upper outside digit runs', () => {
-  const g = toGraphemes('myFile_2026-11.txt');
-  const breaks = [];
-  for (let i = 1; i < g.length; i += 1) {
-    if (isNaturalBreak(g, i)) breaks.push(g.slice(0, i).join('') + '|' + g.slice(i).join(''));
-  }
-  // `2026-11` is one atomic digit run, so there is no break at `-` inside it.
-  assert.deepEqual(breaks, [
-    'my|File_2026-11.txt',
-    'myFile_|2026-11.txt',
-    'myFile_2026-11.|txt',
-  ]);
-
-  const ld = toGraphemes('Report2026Final');
-  const ldBreaks = [];
-  for (let i = 1; i < ld.length; i += 1) {
-    if (isNaturalBreak(ld, i)) ldBreaks.push(ld.slice(0, i).join('') + '|' + ld.slice(i).join(''));
-  }
-  assert.deepEqual(ldBreaks, ['Report|2026Final', 'Report2026|Final']);
 });
 
 test('exact phone (2 lines) and desktop (1 line) output for recordings, reports, and IMG photos', () => {
@@ -592,10 +569,8 @@ test('property test: generated sets with shared leads and shared endings across 
 
     for (const width of widths) {
       for (const maxLines of lineCounts) {
-        const fitted = fitNameList(names, measure, width, maxLines);
-        assert.equal(fitted.length, names.length);
+        const fitted = names.map((n, i) => fitName(n, names[i - 1], names[i + 1], measure, width, maxLines));
 
-        const seenDrawn = new Map();
         for (let i = 0; i < names.length; i += 1) {
           const orig = names[i];
           const res = fitted[i];
@@ -603,13 +578,8 @@ test('property test: generated sets with shared leads and shared endings across 
 
           assertValidFit(res, measure, width, maxLines, ctx);
 
-          // Invariant 1: no two different names produce the same drawn text.
-          if (seenDrawn.has(res.text)) {
-            assert.fail(
-              `Collision at ${ctx}: same drawn text "${res.text}" as "${seenDrawn.get(res.text)}"`,
-            );
-          }
-          seenDrawn.set(res.text, orig);
+          // Invariant 1: two neighbours never produce the same drawn text.
+          if (i > 0) assert.notEqual(res.text, fitted[i - 1].text, ctx);
 
           // Invariant 2: emphasis never changes inside a digit run.
           const g = toGraphemes(orig);
@@ -637,27 +607,13 @@ test('property test: generated sets with shared leads and shared endings across 
   }
 });
 
-test('identical neighbours do not dim the whole name; non-adjacent collisions in unsorted lists resolve', () => {
+test('identical neighbours do not dim the whole name', () => {
   const measure = makeFakeMeasure(7);
 
   // Identical names (e.g. same filename on two machines in Favourites or Search) must not dim.
   const dup = fitName('Quarterly_Report_2026_Final.pdf', 'Quarterly_Report_2026_Final.pdf', null, measure, 300, 2);
   assert.equal(dimPrefixText(dup), '');
   assert.equal(dup.text, 'Quarterly_Report_2026_Final.pdf');
-
-  // Unsorted / date-sorted listing where colliding reports are separated by unrelated files.
-  const unsorted = [
-    'Quarterly_Architecture_Review_Q1_2026_Final_Approved.pdf',
-    'vacation_photo.jpg',
-    'Quarterly_Architecture_Review_Q2_2026_Final_Approved.pdf',
-    'notes.txt',
-    'Quarterly_Architecture_Review_Q3_2026_Final_Approved.pdf',
-  ];
-  for (const width of [140, 200, 260]) {
-    const fitted = fitNameList(unsorted, measure, width, 1);
-    const drawn = fitted.map((r) => r.text);
-    assert.equal(new Set(drawn).size, unsorted.length, `Unsorted collision at ${width}px: ${JSON.stringify(drawn)}`);
-  }
 });
 
 test('applySearchHighlight highlights query terms across wrapped lines without dimming', () => {

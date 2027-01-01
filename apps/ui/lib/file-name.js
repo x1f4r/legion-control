@@ -107,18 +107,6 @@ function isEmphasisBoundary(graphemes, index, digitRuns) {
 }
 
 /**
- * Returns `true` when a natural line break sits between `graphemes[index - 1]` and
- * `graphemes[index]`.
- *
- * Natural breaks occur after whitespace, `_`, `-`, `.`, between a letter and a digit (either
- * direction), and between a lower-case and an upper-case letter, never inside a digit run.
- */
-export function isNaturalBreak(graphemes, index) {
-  if (index <= 0 || index >= graphemes.length) return false;
-  return breakTierAt(graphemes, index, findDigitRuns(graphemes)) > 0;
-}
-
-/**
  * Finds the extension (if any) and the start index of the preserved ending (the extension plus up
  * to 8 graphemes before it, or the last 8 graphemes when there is no extension).
  *
@@ -946,83 +934,6 @@ export function fitName(name, before, after, measure, width, lines = 2, opts = {
     truncated: true,
     dimChars: 0,
   };
-}
-
-/**
- * Fits an ordered listing of names, running `fitName` with each entry's displayed neighbours and
- * resolving any rare non-adjacent collisions so two different names in the listing never draw the
- * same visible text.
- *
- * @param {string[]} names
- * @param {(text: string) => number} measure
- * @param {number} width
- * @param {number} [lines=2]
- * @param {{ dim?: boolean }} [opts]
- */
-export function fitNameList(names, measure, width, lines = 2, opts = {}) {
-  const list = Array.isArray(names) ? names.map((n) => String(n ?? '')) : [];
-  const count = list.length;
-  if (count === 0) return [];
-
-  const results = new Array(count);
-  const extraPeers = new Array(count);
-
-  for (let i = 0; i < count; i += 1) {
-    results[i] = fitName(
-      list[i],
-      i > 0 ? list[i - 1] : null,
-      i + 1 < count ? list[i + 1] : null,
-      measure,
-      width,
-      lines,
-      opts,
-    );
-  }
-
-  // Resolve any non-adjacent collisions in up to 4 refinement passes.
-  for (let pass = 0; pass < 4; pass += 1) {
-    const buckets = new Map();
-    for (let i = 0; i < count; i += 1) {
-      const drawn = results[i].text;
-      let bucket = buckets.get(drawn);
-      if (!bucket) {
-        bucket = [];
-        buckets.set(drawn, bucket);
-      }
-      bucket.push(i);
-    }
-
-    let changed = false;
-    for (const indices of buckets.values()) {
-      if (indices.length < 2) continue;
-      const distinctNames = new Set(indices.map((idx) => list[idx]));
-      if (distinctNames.size < 2) continue;
-
-      for (const idx of indices) {
-        if (!extraPeers[idx]) extraPeers[idx] = new Set();
-        for (const otherName of distinctNames) {
-          if (otherName !== list[idx]) extraPeers[idx].add(otherName);
-        }
-        const next = fitName(
-          list[idx],
-          idx > 0 ? list[idx - 1] : null,
-          idx + 1 < count ? list[idx + 1] : null,
-          measure,
-          width,
-          lines,
-          { ...opts, peers: Array.from(extraPeers[idx]) },
-        );
-        if (next.text !== results[idx].text) {
-          results[idx] = next;
-          changed = true;
-        }
-      }
-    }
-
-    if (!changed) break;
-  }
-
-  return results;
 }
 
 /**
