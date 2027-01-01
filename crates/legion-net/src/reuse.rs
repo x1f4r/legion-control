@@ -234,6 +234,11 @@ impl Shared {
         first(watched, alone, patience, fresh, &reached).await
     }
 
+    /// Says that the connection is good although what was asked of it failed.
+    pub(crate) fn keep(self) {
+        self.socket.doubt(false);
+    }
+
     /// What to keep until the transfer over this connection is over.
     pub(crate) fn take_lane(&mut self) -> Option<FileLock> {
         self.lane.take()
@@ -265,8 +270,9 @@ fn head_start(timeout: Duration) -> Duration {
 pub(crate) enum First<T> {
     /// The connection that was already there.
     Reused(T),
-    /// A new one that shares nothing, after the other was silent for too long, or failed.
-    Fresh(T),
+    /// A new one that shares nothing, after the other was silent for too long, or failed. How it
+    /// failed comes second, if it did.
+    Fresh(T, Option<T>),
     /// None: this is how the connection that was there failed before it was time to try a new one.
     Dead(T),
 }
@@ -296,16 +302,16 @@ async fn first<T>(
         answer = &mut reused => if reached(&answer) {
             First::Reused(answer)
         } else {
-            First::Fresh(fresh.await)
+            First::Fresh(fresh.await, Some(answer))
         },
         answer = &mut fresh => {
-            if !reached(&answer)
-                && let Ok(late) = tokio::time::timeout(patience, reused).await
-                && reached(&late)
-            {
-                return First::Reused(late);
+            if reached(&answer) {
+                return First::Fresh(answer, None);
             }
-            First::Fresh(answer)
+            match tokio::time::timeout(patience, reused).await {
+                Ok(late) if reached(&late) => First::Reused(late),
+                late => First::Fresh(answer, late.ok()),
+            }
         }
     }
 }
@@ -869,15 +875,21 @@ mod tests {
         // Quick, slow but sooner than a new one, and dead without a word.
         assert_eq!(race(Ok(1), Ok(5)).await, (First::Reused(true), 1));
         assert_eq!(race(Ok(6), Ok(5)).await, (First::Reused(true), 6));
-        assert_eq!(race(Ok(99), Ok(5)).await, (First::Fresh(true), 7));
+        assert_eq!(race(Ok(99), Ok(5)).await, (First::Fresh(true, None), 7));
         // It fails at once, or only after a new one was begun.
         assert_eq!(race(Err(1), Ok(5)).await, (First::Dead(false), 1));
-        assert_eq!(race(Err(3), Ok(5)).await, (First::Fresh(true), 7));
+        assert_eq!(
+            race(Err(3), Ok(5)).await,
+            (First::Fresh(true, Some(false)), 7)
+        );
         // No new one is to be had.
         assert_eq!(race(Ok(4), Err(1)).await, (First::Reused(true), 4));
-        assert_eq!(race(Err(4), Err(1)).await, (First::Fresh(false), 4));
+        assert_eq!(
+            race(Err(4), Err(1)).await,
+            (First::Fresh(false, Some(false)), 4)
+        );
         // Nor is there an answer: the machine is gone, which is not waited for until the end.
-        assert_eq!(race(Ok(99), Err(1)).await, (First::Fresh(false), 5));
+        assert_eq!(race(Ok(99), Err(1)).await, (First::Fresh(false, None), 5));
     }
 
     #[tokio::test(start_paused = true)]
@@ -913,7 +925,7 @@ mod tests {
         // The next one does not wait for the same.
         let started = tokio::time::Instant::now();
         let won = shared.first(answer(99_000), answer(100), limit, |_| true);
-        assert_eq!(won.await, First::Fresh(100));
+        assert_eq!(won.await, First::Fresh(100, None));
         assert!(started.elapsed() < Duration::from_millis(200));
         // It was only slow.
         let won = shared.first(answer(50), answer(100), limit, |_| true);

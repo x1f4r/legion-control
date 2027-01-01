@@ -436,14 +436,25 @@ fn a_machine_without_legion_does_not_collect_connections() {
     pair.ask();
     pair.copy("hello");
     let holders = pair.holders();
-    pair.tower
-        .write_config("fleet.toml", &fleet_of("/nonexistent/legion"));
     let from = pair.tower.home().join("hello.txt");
-    for _ in 0..3 {
+    let broken = pair.pi.home().join("broken");
+    // At once, after the next caller is warned, and after a new connection is tried beside it.
+    for seconds in ["0", "0", "0", "0.8", "0.8", "0.8", "3"] {
+        std::fs::write(&broken, format!("#!/bin/sh\nsleep {seconds}\nexit 127\n")).unwrap();
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+        pair.tower
+            .write_config("fleet.toml", &fleet_of(broken.to_str().unwrap()));
         let run = pair.legion(&["meta.whoami", "--on", "pi"]);
         assert_ne!(run.code, 0, "{}", run.stdout);
         let run = pair.legion(&["cp", from.to_str().unwrap(), "pi:/nonexistent/hello"]);
         assert_ne!(run.code, 0, "{}", run.stdout);
+        for socket in pair.sockets() {
+            assert_eq!(
+                mode(&socket),
+                0o600,
+                "nobody is warned of a good connection"
+            );
+        }
     }
     assert_eq!(pair.holders(), holders);
     assert!(pair.given_up().is_empty());
@@ -587,7 +598,7 @@ fn nothing_is_shared_where_it_was_switched_off_or_set_up_already() {
         "IdentityFile ${HOME}/another",
         "PermitLocalCommand yes\n  LocalCommand true",
         // What it says can be another thing by the time of the connection.
-        "Match exec true\n  Port 1",
+        "Match exec \"sleep 1.2\"\n  Port 1",
         "Match LocalNetwork 192.0.2.0/24\n  Port 1",
         "Match Local\"Network\" 192.0.2.0/24\n  Port 1",
         &long,
@@ -602,5 +613,14 @@ fn nothing_is_shared_where_it_was_switched_off_or_set_up_already() {
         let calls = std::fs::read_to_string(&pair.calls).unwrap();
         assert!(calls.contains("-G"), "{calls}");
         assert!(!calls.contains("ControlMaster"), "{own}: {calls}");
+        // However long the question took, there is as much time to connect as without it.
+        let connects = calls.lines().filter(|call| !call.contains("-G"));
+        assert!(
+            connects.clone().count() > 0
+                && connects
+                    .clone()
+                    .all(|call| call.contains("ConnectTimeout=10")),
+            "{own}: {calls}"
+        );
     }
 }

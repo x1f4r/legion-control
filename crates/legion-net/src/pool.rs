@@ -1016,21 +1016,23 @@ impl Fleet {
             } => {
                 let os = resolved_os.unwrap_or(RemoteOs::Unix);
                 let program = program.as_deref();
-                let deadline = Instant::now() + SINGLE_SYSTEM_TIMEOUT;
-                let left = || deadline.saturating_duration_since(Instant::now());
-                let spawn = |shared: Option<&Shared>| {
-                    let args = ssh_args_for(target, os, subcommand, program, left())?;
-                    Pipe::spawn_ssh_over(args, shared)
-                };
                 // `legion stream` greets before it is asked; `legion rpc` does not, so a raw pipe
                 // to it could not tell a dead connection from a live one.
                 let mut shared = None;
                 if reuse && subcommand == Subcommand::Stream {
-                    let args = ssh_args_for(target, os, subcommand, program, left())
+                    let limit = SINGLE_SYSTEM_TIMEOUT;
+                    let args = ssh_args_for(target, os, subcommand, program, limit)
                         .map_err(|err| err.with_machine(machine))?;
-                    let plan = self.shared(target, &args, subcommand, SINGLE_SYSTEM_TIMEOUT);
+                    let plan = self.shared(target, &args, subcommand, limit);
                     shared = unless_cancelled(&cancel, machine, plan).await?;
                 }
+                // Not before, for the reason given in `open_over_ssh`.
+                let deadline = Instant::now() + SINGLE_SYSTEM_TIMEOUT;
+                let spawn = |shared: Option<&Shared>| {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let args = ssh_args_for(target, os, subcommand, program, left)?;
+                    Pipe::spawn_ssh_over(args, shared)
+                };
                 if let Some(mut found) = shared.take_if(|shared| shared.was_there()) {
                     let silent_at = Instant::now() + STREAM_GREETING_TIMEOUT;
                     let greets = async |shared: Option<&Shared>| {
@@ -1039,6 +1041,11 @@ impl Fleet {
                         let greets = pipe.greets_within(limit).await;
                         Ok::<_, ErrorBody>((pipe, greets))
                     };
+                    let ended_there =
+                        async |failed: Option<Result<(Pipe, bool), ErrorBody>>| match failed {
+                            Some(Ok((mut pipe, _))) => pipe.ended_there().await,
+                            _ => false,
+                        };
                     let first = found.first(
                         Box::pin(greets(Some(&found))),
                         Box::pin(greets(None)),
@@ -1054,22 +1061,25 @@ impl Fleet {
                                 },
                             );
                         }
-                        First::Fresh(opened) => {
-                            found.retire();
+                        First::Fresh(opened, failed) => {
+                            let works = matches!(opened, Ok((_, true)));
+                            if !works && ended_there(failed).await {
+                                found.keep();
+                            } else {
+                                found.retire();
+                            }
                             Some(opened)
                         }
-                        First::Dead(mut opened) => {
-                            let there = match &mut opened {
-                                Ok((pipe, _)) => pipe.ended_there().await,
-                                Err(_) => false,
-                            };
-                            if there {
+                        First::Dead(failed) => {
+                            if ended_there(Some(failed)).await {
                                 // The connection is good, and only worth giving up if `legion`
                                 // starts over a new one.
                                 let again = Box::pin(greets(None));
                                 let again = unless_cancelled(&cancel, machine, again).await?;
                                 if matches!(again, Ok((_, true))) {
                                     found.retire();
+                                } else {
+                                    found.keep();
                                 }
                                 Some(again)
                             } else {
@@ -2374,6 +2384,18 @@ impl Fleet {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<Session, OpenError> {
+        let mut shared = match ssh_args_for(target, os, Subcommand::Rpc, program, timeout) {
+            Ok(args) => {
+                let plan = self.shared(target, &args, Subcommand::Rpc, timeout);
+                unless_cancelled(cancel, machine, plan)
+                    .await
+                    .map_err(OpenError::Cancelled)?
+            }
+            // Said when it is spawned.
+            Err(_) => None,
+        };
+        // Only now, since a command in the configuration can take its time and runs again for the
+        // connection, which must not have less of it than without the question.
         let deadline = Instant::now() + timeout;
         let open = async |shared: Option<&Shared>| {
             let limit = deadline.saturating_duration_since(Instant::now());
@@ -2385,16 +2407,6 @@ impl Fleet {
                 })?;
             let system = sys.explicit.then(|| sys.name.clone());
             session::open_pipe(pipe, machine, system, limit, cancel.clone()).await
-        };
-        let mut shared = match ssh_args_for(target, os, Subcommand::Rpc, program, timeout) {
-            Ok(args) => {
-                let plan = self.shared(target, &args, Subcommand::Rpc, timeout);
-                unless_cancelled(cancel, machine, plan)
-                    .await
-                    .map_err(OpenError::Cancelled)?
-            }
-            // Said when it is spawned.
-            Err(_) => None,
         };
         if let Some(found) = shared.take_if(|shared| shared.was_there()) {
             let reached = |opened: &Result<Session, OpenError>| {
@@ -2411,16 +2423,25 @@ impl Fleet {
             let first = unless_cancelled(cancel, machine, Box::pin(first))
                 .await
                 .map_err(OpenError::Cancelled)?;
+            // `ssh` got there, but what it ran ended, as where `legion` is not installed.
+            let ended_there = |failed: &Result<Session, OpenError>| {
+                matches!(
+                    failed,
+                    Err(OpenError::Unreachable {
+                        retry_other_os: true,
+                        ..
+                    })
+                )
+            };
+            // Such a connection is good unless a new one gets further, since a login can know more
+            // than the one before. If it were given up, each call would leave one more behind.
             let (opened, is_dead) = match first {
                 First::Reused(opened) => return opened,
-                First::Fresh(opened) => (Some(opened), true),
-                // `ssh` got there, but what it ran ended, as where `legion` is not installed. A
-                // login can know more than the one before, so a new one is asked as well, but the
-                // old one is good unless that works. Or each call would leave one more behind.
-                First::Dead(Err(OpenError::Unreachable {
-                    retry_other_os: true,
-                    ..
-                })) => {
+                First::Fresh(opened, failed) => {
+                    let is_good = opened.is_err() && failed.as_ref().is_some_and(ended_there);
+                    (Some(opened), !is_good)
+                }
+                First::Dead(failed) if ended_there(&failed) => {
                     let opened = Box::pin(open(None)).await;
                     let works = opened.is_ok();
                     (Some(opened), works)
@@ -2430,6 +2451,8 @@ impl Fleet {
             // Nothing but a greeting was sent over it, so a new one may be asked.
             if is_dead {
                 shared = found.retire();
+            } else {
+                found.keep();
             }
             if let Some(opened) = opened {
                 return opened;
