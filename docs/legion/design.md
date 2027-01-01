@@ -434,22 +434,30 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
   arrived (entries removed to make room for a kind change go first).
 - In a directory, a changed file whose destination already holds another version of it is sent like a
   single file, with the changed blocks only, under the same conditions as one. These files go first,
-  one after the other, and everything else follows in archives. Whatever does not work this way (an
-  end refuses, a file has another size than was listed, a link is on the way to it now, little is
-  shared) goes into an archive like any other file, and what becomes of it is decided there. Only a
-  connection that is lost while the blocks are sent, or a destination that fails then, as with a full
-  disk, ends the transfer, as either does during an archive.
+  one after the other and the biggest of them first, and everything else follows in archives. Whatever
+  does not work this way (an end refuses or does not say that the file arrived whole, a file has
+  another size than was listed, a link is on the way to it now, little is shared) goes into an archive
+  like any other file, and what becomes of it is decided there. Only a connection that is lost while
+  the blocks are sent, or a destination that fails then, as with a full disk, ends the transfer, as
+  either does during an archive.
   The partial file then stays beside the old one, and the next run continues it; one that the next
-  run has no use for goes when the file is replaced. Nodes without `blocks` are asked nothing more
-  than before. Progress counts what the destination had already as done, and starts such a file over,
-  with another `attempt`, when it is sent whole after all.
+  run has no use for goes when the file is replaced, or with `delete: true` when the file goes. Nodes
+  without `blocks` are asked nothing more than before. Progress counts what the destination had
+  already as done, and starts such a file over, with another `attempt`, when it is sent whole after
+  all.
   Without `checksum` listing reads no file, so here the comparison reads what was not read before:
   the source its file once more than for an archive, and the destination its old one, both at the same
-  time and up to four files at once, unless they are big (64 MiB in all). Where little is shared that
-  gains nothing. Over a link of 50 MB/s with a fast disk, a folder with a file of 1 GiB took 1.2 s
-  instead of 22.0 s when 4 MiB of it had changed, and 22.5 s instead of 21.8 s with nothing in common;
-  60 files of 10 MiB with nothing in common took 13.5 s instead of 12.8 s. A disk slower than the link
-  costs more: each of the two reads takes as long as that disk needs for the file.
+  time and up to four files at once, unless they are big (64 MiB in all). Each comparison is a
+  connection to both ends, too, and sending the file another one. Where little is shared that gains
+  nothing, so after eight files in a row with little in common (or up to three more, as four are
+  compared at once) the rest is packed without comparing. None of the rest is bigger than those, so a
+  folder in which some files share much can lose what the smaller of them would have saved, and not
+  the biggest.
+  Over a link of 50 MB/s, a folder with a file of 1 GiB took 1.4 s instead of 21.9 s when 4 MiB of it
+  had changed, and 3.3 s instead of 23.0 s when every connection took 0.4 s to open. 60 files of 10 MiB
+  with nothing in common took 14.8 s instead of 13.9 s with those 0.4 s, and 2.7 s instead of 1.9 s on a
+  link without a limit. A disk slower than the link costs more: each of the two reads takes as long as
+  that disk needs for the file.
   A dry run only lists, so its `bytes_sent` counts these files whole.
 - The bytes are relayed through the calling node, which can reach both ends directly. A machine
   reached `via` a relay cannot be an end of a transfer started elsewhere; run the transfer on the

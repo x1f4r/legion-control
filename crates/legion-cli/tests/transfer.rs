@@ -63,6 +63,10 @@ fn main() -> ExitCode {
             a_tree_is_whole_whatever_becomes_of_its_changed_blocks,
         ),
         (
+            "files_of_a_tree_that_share_nothing_are_soon_no_longer_compared",
+            files_of_a_tree_that_share_nothing_are_soon_no_longer_compared,
+        ),
+        (
             "a_deleted_file_takes_its_partial_file_along",
             a_deleted_file_takes_its_partial_file_along,
         ),
@@ -2206,6 +2210,40 @@ fn a_tree_is_whole_whatever_becomes_of_its_changed_blocks() {
     let report = ok(&transfer(&laptop, args, &[]));
     assert_eq!(report["bytes_sent"], BLOCK, "{report}");
     assert!(fs::read(pi.home().join("d/f")).unwrap() == new);
+}
+
+/// Every file compared costs connections and two readings, for nothing where all are written anew.
+fn files_of_a_tree_that_share_nothing_are_soon_no_longer_compared() {
+    let (laptop, pi) = big_file_nodes("node", vec![]);
+    let size = 8 * 1024 * 1024;
+    let unlike = 12;
+    // It comes last in the listing and is compared first, as the biggest.
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    new[5_000_000] ^= 1;
+    for (home, big, seed) in [(&laptop, &new, 1), (&pi, &old, 2)] {
+        fs::write(home.home().join("d/z"), big).unwrap();
+        let content = data(size, seed);
+        for at in 0..unlike {
+            fs::write(home.home().join(format!("d/{at:02}")), &content).unwrap();
+        }
+    }
+    for name in names_in(&pi.home().join("d")) {
+        set_time(&pi.home().join("d").join(name), 1);
+    }
+    let report = ok(&transfer(
+        &laptop,
+        json!({"from": "~/d", "to": "pi:~/d"}),
+        &[],
+    ));
+    assert_eq!(report["files_sent"], unlike + 1, "{report}");
+    assert_eq!(report["bytes_sent"], BLOCK + unlike * size, "{report}");
+    let compared = stream_lines(&pi)
+        .iter()
+        .filter(|line| line["tool"] == "stream.stat" && line["args"]["blocks"] == true)
+        .count();
+    // The big one, and then up to the end of the four that are compared at once.
+    assert_eq!(compared, 12);
 }
 
 /// A listing does not name the partial file, so nobody else would remove it.

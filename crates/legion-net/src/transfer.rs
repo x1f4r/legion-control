@@ -14,6 +14,7 @@
 //! unpacked at the destination, so a second run sends nothing. A big file in it that the destination
 //! holds another version of is sent like a single one first, and packed if that does not work.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
@@ -142,6 +143,11 @@ const LEAST_COMPARED: u64 = 8 * 1024 * 1024;
 /// one after the other.
 const MOST_COMPARED_FILES: usize = 4;
 const MOST_COMPARED_BYTES: u64 = 64 * 1024 * 1024;
+/// After this many files of a tree in a row with too little in common with their older versions, the
+/// rest is packed without comparing. Each costs a connection to both ends and reads both versions, and
+/// a tree of files that are written anew, such as encrypted ones, would pay that for every one. The
+/// biggest come first, so none of the rest could have saved more than one of these.
+const MOST_COMPARED_IN_VAIN: usize = 8;
 
 /// Message returned when `fs.transfer` is called with `move: true` while moving between places is
 /// disabled.
@@ -2799,7 +2805,12 @@ impl Transfer<'_> {
         let mut done = UnpackDone::default();
         let mut left = Vec::new();
         let sent_before = self.sent.bytes.load(Ordering::Relaxed);
+        let mut in_vain = 0;
         while !files.is_empty() {
+            if in_vain >= MOST_COMPARED_IN_VAIN {
+                left.extend(files.iter().map(|file| file.path.clone()));
+                break;
+            }
             let (together, rest) = files.split_at(compared_at_once(files));
             files = rest;
             let compared = join_all_concurrent(
@@ -2814,6 +2825,7 @@ impl Transfer<'_> {
                 let found = match compared {
                     Ok(Some(found)) => found,
                     Ok(None) => {
+                        in_vain += 1;
                         left.push(name.clone());
                         continue;
                     }
@@ -2824,6 +2836,7 @@ impl Transfer<'_> {
                         continue;
                     }
                 };
+                in_vain = 0;
                 let (base, bytes) = (meter.bytes_base, meter.attempt_bytes);
                 meter.current = Some(name.clone());
                 let mut accepted = false;
@@ -3206,6 +3219,7 @@ impl Transfer<'_> {
                 }
                 None => true,
             });
+            files.sort_by_key(|file| Reverse(file.size));
             let (done, left) = self
                 .changed_files(from, to, &files, &mut meter)
                 .await
