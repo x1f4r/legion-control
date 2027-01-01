@@ -2192,7 +2192,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $mediaOut = $env:MEDIA_OUT
           Remove-Item -LiteralPath $env:LEGION_APP_READY_FILE, $mediaOut -Force -ErrorAction SilentlyContinue
-          $dbgProc = Start-Process -FilePath 'apps\legion-app\src-tauri\target\debug\legion-app.exe' -PassThru
+          $dbgStdout = Join-Path $env:RUNNER_TEMP 'legion-windows-debug.out.log'
+          $dbgProc = Start-Process -FilePath 'apps\legion-app\src-tauri\target\debug\legion-app.exe' -RedirectStandardOutput $dbgStdout -PassThru
           $mediaOk = $false
           for ($i = 1; $i -le 60; $i++) {
             if (Test-Path -LiteralPath $mediaOut) {
@@ -2210,11 +2211,27 @@ jobs:
             }
             Start-Sleep -Seconds 1
           }
+          # A minimised window tells the page, which then leaves the machines alone.
+          Add-Type -Namespace Ci -Name User32 -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);'
+          $heard = @{}
+          foreach ($step in @(@{ Command = 6; Visible = 'false' }, @{ Command = 9; Visible = 'true' })) {
+            $dbgProc.Refresh()
+            if ($step.Command -eq 6) { $window = $dbgProc.MainWindowHandle }
+            [Ci.User32]::ShowWindow($window, $step.Command) | Out-Null
+            for ($i = 1; $i -le 20 -and -not $heard[$step.Visible]; $i++) {
+              Start-Sleep -Milliseconds 500
+              $heard[$step.Visible] = [bool](Select-String -LiteralPath $dbgStdout -SimpleMatch "legion-app: window visible: $($step.Visible)" -Quiet)
+            }
+          }
           if (-not $dbgProc.HasExited) {
             Stop-Process -Id $dbgProc.Id -Force -ErrorAction SilentlyContinue
           }
           if (-not $mediaOk) {
             throw 'Timed out waiting for Windows debug content media check'
+          }
+          if (-not ($heard['false'] -and $heard['true'])) {
+            Get-Content -LiteralPath $dbgStdout
+            throw 'The page was not told that its window was minimised and restored'
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: contains(matrix.phase, 'bundle')

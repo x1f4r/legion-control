@@ -662,7 +662,21 @@ pub fn run() {
         {
             let resize_app = app.handle().clone();
             let resize_label = window.label().to_owned();
+            #[cfg(target_os = "windows")]
+            let was_minimized = AtomicBool::new(false);
             window.on_window_event(move |event| {
+                // WebView2 goes on showing its page while the window is minimised, where the other
+                // systems hide it, so the page hears it from here and stops asking machines.
+                #[cfg(target_os = "windows")]
+                if let tauri::WindowEvent::Resized(_) = event
+                    && let Some(win) = resize_app.get_webview_window(&resize_label)
+                    && let Ok(minimized) = win.is_minimized()
+                    && was_minimized.swap(minimized, Ordering::AcqRel) != minimized
+                {
+                    #[cfg(debug_assertions)]
+                    println!("legion-app: window visible: {}", !minimized);
+                    let _ = win.emit(commands::EVENT_WINDOW_VISIBILITY, !minimized);
+                }
                 if let tauri::WindowEvent::Resized(_) = event
                     && let Some(immersive) =
                         resize_app.try_state::<commands::DesktopImmersiveState>()
