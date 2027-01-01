@@ -398,14 +398,18 @@ last use and takes no new sessions after ten.
   Then a new connection is tried beside it, and the first that answers is used. So a dead one costs
   that moment once, or twice that if the machine is gone. A machine that takes longer than that to
   start `legion` keeps its connection and loses no time, but gains little, and starts a second one
-  for most calls. The one that lost is given up by removing its socket: sessions over it go on, and it ends after
-  them. Nothing is asked before one has answered, so no call runs twice, and all of it has to fit the
-  connect timeout.
+  for most calls. Nothing is asked before one has answered, so no call runs twice, and all of it has
+  to fit the connect timeout; a transfer waits up to 60 seconds for the first to answer, as it did
+  for the only one.
+- The one that lost is given up by putting an empty directory in the place of its socket: sessions
+  over it go on, and it ends after them. `ssh` removes its socket by name when it ends and could
+  remove that of its successor, so the directory keeps the name taken for a day.
 - Nothing is added where the SSH configuration for the target sets `ControlMaster` or `ControlPath`,
   goes through a `ProxyJump` or `ProxyCommand`, or asks for something that belongs to one login:
   forwarding of ports, the agent, X11 or credentials, or a `LocalCommand`. The same goes for a key,
-  certificate, agent or known hosts file named by a variable or a relative path, which can be another
-  one for the next caller, and for a state directory that takes no sockets. `ssh -G` evaluates the
+  certificate, agent, ticket cache or known hosts file named by a variable or a relative path, which
+  can be another one for the next caller, for a `KnownHostsCommand` or `PKCS11Provider`, and for a
+  state directory that takes no sockets. `ssh -G` evaluates the
   configuration, so a `Match exec` in it runs once more per call.
 - What a node relays for paired devices over `legion stream`, and the HTTP door's reads from other
   machines, keep connections of their own.

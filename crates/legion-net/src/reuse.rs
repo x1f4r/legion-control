@@ -16,9 +16,11 @@
 //! - **A connection is not used for long.** It ends [`IDLE`] after its last session, and gets no
 //!   new ones after [`AGE`], so a key, an `authorized_keys` line or a host key that changed is
 //!   looked at again by then however busy the connection is.
-//! - **Giving one up is removing its socket.** Sessions that run over it go on, and it ends when
-//!   they do. Since every connection has a socket of its own, whoever does that can neither hit the
-//!   one that replaces it nor has to wait for anybody.
+//! - **Giving one up is putting a directory in the place of its socket.** Sessions that run over it
+//!   go on, and it ends when they do. An `ssh` removes its socket by name when it ends, whoever made
+//!   the one that has the name by then. The directory stays for a day, and neither can it be removed
+//!   that way nor can another `ssh` take the name, so the connection that replaces this one gets
+//!   another and keeps it.
 //! - **A dead connection costs a moment, not the call, and a slow machine costs nothing.** What is
 //!   opened over a connection that was already there has to answer before anything is asked of it.
 //!   If that takes long, a new connection is tried beside it and the first to answer is used (see
@@ -26,6 +28,7 @@
 //! - **A transfer has a connection to itself**: neither the calls beside it nor another transfer
 //!   waits for its bytes. Only transfers that follow each other share one.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::time::{Duration, SystemTime};
@@ -51,6 +54,9 @@ const LONGEST_SOCKET: usize = 103 - 17;
 /// How long after [`AGE`] the socket of a connection is removed, so that whoever chose it just
 /// before still finds it.
 const GRACE: Duration = Duration::from_secs(60);
+
+/// How long the name of a connection that was given up is not used again.
+const TAKEN: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Where the connection for one `ssh` is, and whether it was there already.
 #[derive(Debug)]
@@ -111,6 +117,29 @@ impl Socket {
             .ok()?;
         made.elapsed().ok()
     }
+
+    /// Whether the connection was given up, so that only its name is left.
+    fn is_given_up(&self) -> bool {
+        std::fs::symlink_metadata(self.path()).is_ok_and(|meta| meta.is_dir())
+    }
+
+    /// Lets nobody join the connection any more, nor use its name. Gives whether that worked.
+    fn give_up(&self) -> bool {
+        let path = self.path();
+        // An `ssh` that chose the name before can put its socket there in between.
+        for _ in 0..5 {
+            match std::fs::create_dir(&path) {
+                Ok(()) => return true,
+                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return false,
+                // Somebody else was faster.
+                Err(_) if self.is_given_up() => return true,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Every socket in `dir`.
@@ -149,11 +178,8 @@ impl Shared {
     /// Gives up the connection that was there. What comes back is where to make the next one, or
     /// `None` if this one cannot be given up, and would be found again.
     pub(crate) fn retire(self) -> Option<Shared> {
-        match std::fs::remove_file(self.socket.path()) {
-            Ok(()) => {}
-            // Somebody else was faster.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
+        if !self.socket.give_up() {
+            return None;
         }
         let Socket { dir, stem, number } = self.socket;
         Some(Shared {
@@ -251,6 +277,9 @@ pub(crate) async fn plan(
     private_dir(&dir).ok()?;
     let agent = std::env::var_os("SSH_AUTH_SOCK").unwrap_or_default();
     let tickets = std::env::var_os("KRB5CCNAME").unwrap_or_default();
+    if is_relative(&agent) || is_relative(ticket_file(&tickets)) {
+        return None;
+    }
     let identity = [
         target.as_bytes(),
         &surroundings(),
@@ -270,8 +299,11 @@ pub(crate) async fn plan(
         Subcommand::Stream => Some(lane(&dir, &stem)?),
     };
     let there = sockets(&dir);
-    let newest = there.iter().filter(|socket| socket.stem == stem);
-    if let Some(socket) = newest.max_by_key(|socket| socket.number) {
+    let newest = there
+        .iter()
+        .filter(|socket| socket.stem == stem)
+        .max_by_key(|socket| socket.number);
+    if let Some(socket) = newest.filter(|socket| !socket.is_given_up()) {
         let found = Shared {
             socket: socket.clone(),
             found: true,
@@ -283,7 +315,7 @@ pub(crate) async fn plan(
         };
     }
     sweep(&there);
-    let socket = Socket::next(&dir, &stem, None);
+    let socket = Socket::next(&dir, &stem, newest.map(|socket| socket.number));
     takes_sockets(&socket.path()).then_some(Shared {
         socket,
         found: false,
@@ -363,11 +395,15 @@ fn may_share(resolved: &str) -> bool {
             | "forwardx11"
             | "gssapidelegatecredentials"
             | "permitlocalcommand"
+            | "knownhostscommand"
+            | "pkcs11provider"
                 if on =>
             {
                 return false;
             }
             "localforward" | "remoteforward" | "dynamicforward" => return false,
+            // The agent that the environment names, which is part of the socket's name.
+            "identityagent" if value == "SSH_AUTH_SOCK" => {}
             "identityfile"
             | "certificatefile"
             | "identityagent"
@@ -387,9 +423,25 @@ fn may_share(resolved: &str) -> bool {
 /// Whether a path in the configuration names one file whoever asks. `ssh -G` prints a variable of
 /// the environment as it is written, and a relative path depends on the current directory.
 fn is_same_for_everybody(path: &str) -> bool {
-    path == "none"
-        || path == "SSH_AUTH_SOCK"
-        || (path.starts_with(['/', '~']) && !path.contains('$'))
+    path == "none" || (path.starts_with(['/', '~']) && !path.contains('$'))
+}
+
+/// Whether `path` is another one in another directory.
+fn is_relative(path: &OsStr) -> bool {
+    !path.is_empty() && !Path::new(path).has_root()
+}
+
+/// The path in what the environment says about a Kerberos ticket cache, if it is one. Its kind can
+/// be in front (`FILE:`, `KCM:`).
+fn ticket_file(tickets: &OsStr) -> &OsStr {
+    let Some(text) = tickets.to_str() else {
+        return tickets;
+    };
+    match text.split_once(':') {
+        Some(("FILE" | "DIR", path)) => OsStr::new(path),
+        Some((kind, _)) if !kind.contains('/') => OsStr::new(""),
+        _ => tickets,
+    }
 }
 
 /// What the sockets of connections for `subcommand` with this `identity` are called, before the
@@ -423,11 +475,17 @@ fn fits_ssh(socket: &Path) -> bool {
 }
 
 /// Gives up the connections among `there` that nobody may join any more, such as those of a
-/// configuration that changed, or whose `ssh` was killed.
+/// configuration that changed, or whose `ssh` was killed, and forgets the names that were given up
+/// long ago.
 fn sweep(there: &[Socket]) {
     for socket in there {
-        if socket.age().is_none_or(|age| age > AGE + GRACE) {
-            let _ = std::fs::remove_file(socket.path());
+        let age = socket.age();
+        if socket.is_given_up() {
+            if age.is_some_and(|age| age > TAKEN) {
+                let _ = std::fs::remove_dir(socket.path());
+            }
+        } else if age.is_none_or(|age| age > AGE + GRACE) {
+            socket.give_up();
         }
     }
 }
@@ -494,6 +552,9 @@ mod tests {
             "identityfile keys/mine",
             "certificatefile ~/.ssh/${USER}-cert.pub",
             "identityagent $AGENT",
+            "identityfile SSH_AUTH_SOCK",
+            "pkcs11provider /usr/lib/token.so",
+            "knownhostscommand /usr/bin/keys %H",
             "userknownhostsfile /home/me/known known",
         ] {
             let plain: String = PLAIN
@@ -547,11 +608,53 @@ mod tests {
         let (one, other) = (seen(), seen());
         let next = one.retire().unwrap();
         assert!(!next.was_there());
-        assert!(!old.path().exists());
+        assert!(old.is_given_up());
         assert!(next.socket.number > old.number);
         at_age(&next.socket, Duration::ZERO).unwrap();
         assert_eq!(other.retire().unwrap().socket, next.socket);
-        assert!(next.socket.path().exists());
+        assert!(!next.socket.is_given_up());
+    }
+
+    #[test]
+    fn the_name_of_a_connection_that_was_given_up_stays_taken() {
+        use std::os::unix::net::UnixListener;
+        let home = tempfile::tempdir().unwrap();
+        let old = Socket::next(home.path(), &stem(&[], Subcommand::Rpc), None);
+        let listener = UnixListener::bind(old.path()).unwrap();
+        assert!(old.give_up());
+        assert!(old.give_up());
+        // The `ssh` behind it ends and removes what has the name, and another one would take it.
+        drop(listener);
+        assert!(std::fs::remove_file(old.path()).is_err());
+        assert!(UnixListener::bind(old.path()).is_err());
+        // Whoever looks now finds no connection, but does not choose the same name.
+        let there = sockets(home.path());
+        assert_eq!(there, std::slice::from_ref(&old));
+        assert!(Socket::next(home.path(), &old.stem, Some(old.number)).number > old.number);
+
+        sweep(&there);
+        assert!(old.is_given_up());
+        let long_ago = SystemTime::now() - TAKEN - Duration::from_secs(1);
+        let made = std::fs::File::open(old.path()).unwrap();
+        made.set_modified(long_ago).unwrap();
+        sweep(&there);
+        assert!(!old.path().exists());
+    }
+
+    #[test]
+    fn an_agent_or_ticket_cache_of_the_current_directory_is_noticed() {
+        for path in ["", "/run/agent", "/run/a:b"] {
+            assert!(!is_relative(OsStr::new(path)), "{path}");
+        }
+        for path in ["agent", "./agent", "agent:1"] {
+            assert!(is_relative(OsStr::new(path)), "{path}");
+        }
+        for same in ["", "/tmp/cc", "FILE:/tmp/cc", "KCM:", "KEYRING:session:me"] {
+            assert!(!is_relative(ticket_file(OsStr::new(same))), "{same}");
+        }
+        for other in ["cc", "./a:b", "FILE:cc", "DIR:cc"] {
+            assert!(is_relative(ticket_file(OsStr::new(other))), "{other}");
+        }
     }
 
     #[test]
@@ -572,7 +675,7 @@ mod tests {
         let there = sockets(home.path());
         assert_eq!(there.len(), 3);
         sweep(&there);
-        let left: Vec<bool> = made.iter().map(|path| path.exists()).collect();
+        let left: Vec<bool> = made.iter().map(|path| path.is_file()).collect();
         assert_eq!(left, [false, true, true]);
     }
 

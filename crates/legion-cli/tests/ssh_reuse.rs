@@ -108,6 +108,25 @@ impl Pair {
         self.tower.run_command(&mut command, "")
     }
 
+    /// Lets `legion` on `pi` start only after so many seconds.
+    fn start_slowly(&self, seconds: u32) {
+        let slow = self.pi.home().join("slow");
+        let program = env!("CARGO_BIN_EXE_legion");
+        std::fs::write(
+            &slow,
+            format!("#!/bin/sh\nsleep {seconds}\nexec '{program}' \"$@\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        self.tower.write_config(
+            "fleet.toml",
+            &format!(
+                "[machines.pi]\nssh = \"pi\"\nprogram = \"{}\"\n",
+                slow.display()
+            ),
+        );
+    }
+
     /// Calls a tool on `pi`.
     fn ask(&self) {
         let run = self.legion(&["meta.whoami", "--on", "pi", "--json"]);
@@ -264,6 +283,13 @@ fn other_names_keys_and_settings_do_not_share() {
         assert_eq!(pair.connections(), 3, "{}", pair.sshd.logs());
     }
 
+    // A relative name is another agent in another directory.
+    for _ in 0..2 {
+        let run = pair.legion_with_agent(&whoami, "agent");
+        assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    }
+    assert_eq!(pair.connections(), 5, "{}", pair.sshd.logs());
+
     // The name again, after its configuration changed.
     let config = std::fs::read_to_string(&pair.ssh_config).unwrap();
     std::fs::write(
@@ -319,21 +345,7 @@ fn a_dead_connection_is_replaced_within_the_call() {
 fn a_machine_that_is_slow_to_answer_keeps_its_connection() {
     let Some(pair) = Pair::new() else { return };
     // Longer than a connection that was there is waited for alone.
-    let slow = pair.pi.home().join("slow");
-    let program = env!("CARGO_BIN_EXE_legion");
-    std::fs::write(
-        &slow,
-        format!("#!/bin/sh\nsleep 3\nexec '{program}' \"$@\"\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
-    pair.tower.write_config(
-        "fleet.toml",
-        &format!(
-            "[machines.pi]\nssh = \"pi\"\nprogram = \"{}\"\n",
-            slow.display()
-        ),
-    );
+    pair.start_slowly(3);
     pair.ask();
     let holders = pair.holders();
     assert_eq!(holders.len(), 1);
@@ -343,19 +355,46 @@ fn a_machine_that_is_slow_to_answer_keeps_its_connection() {
 }
 
 #[test]
+fn a_copy_waits_for_the_connection_that_answers_first() {
+    let Some(pair) = Pair::new() else { return };
+    pair.copy("hello");
+    let holders = pair.holders();
+    // Longer than a connection may take to be made, which this one was long ago.
+    pair.start_slowly(11);
+    let before = pair.connections();
+    pair.copy("hello again");
+    let after = pair.connections();
+    assert!(after > before, "no new one was tried");
+    assert_eq!(pair.holders(), holders);
+    pair.start_slowly(0);
+    pair.copy("and again");
+    assert_eq!(pair.connections(), after, "{}", pair.sshd.logs());
+}
+
+#[test]
 fn calls_go_through_where_no_socket_can_be_made() {
     let Some(pair) = Pair::new() else { return };
     let dir = pair.tower.state().join("ssh");
+    let shared = || {
+        std::fs::read_to_string(&pair.calls)
+            .unwrap()
+            .contains("ControlMaster")
+    };
+    std::fs::create_dir_all(pair.tower.state()).unwrap();
+    std::fs::write(&dir, "").unwrap();
+    pair.ask();
+    pair.copy("hello");
+    assert!(!shared(), "asked for a connection in a file");
+    std::fs::remove_file(&dir).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
     // Root can write anywhere.
     let can_write = std::fs::write(dir.join("probe"), "").is_ok();
     pair.ask();
     pair.copy("hello");
-    let calls = std::fs::read_to_string(&pair.calls).unwrap();
     assert!(
-        can_write || !calls.contains("ControlMaster"),
-        "asked for a connection that cannot be shared: {calls}"
+        can_write || !shared(),
+        "asked for a connection that cannot be shared"
     );
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }

@@ -86,6 +86,11 @@ impl Default for FleetOptions {
 /// Default connect timeout for a single-system machine.
 const SINGLE_SYSTEM_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a stream may take to speak when a connection that was there and a new one are tried
+/// beside each other: as long as a transfer waits for a first reply, since a machine can be slow to
+/// start `legion` however quickly it connects.
+const STREAM_GREETING_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Shorter per-system connect timeout when probing a multi-system machine.
 const MULTI_SYSTEM_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -1027,9 +1032,11 @@ impl Fleet {
                     shared = unless_cancelled(&cancel, machine, plan).await?;
                 }
                 if let Some(mut found) = shared.take_if(|shared| shared.was_there()) {
+                    let silent_at = Instant::now() + STREAM_GREETING_TIMEOUT;
                     let speaks = async |shared: Option<&Shared>| {
                         let mut pipe = spawn(shared)?;
-                        let speaks = pipe.speaks_within(left()).await;
+                        let limit = silent_at.saturating_duration_since(Instant::now());
+                        let speaks = pipe.speaks_within(limit).await;
                         Ok::<_, ErrorBody>((pipe, speaks))
                     };
                     let first = reuse::first(
@@ -1049,9 +1056,19 @@ impl Fleet {
                         }
                         First::Fresh(opened) => {
                             found.retire();
-                            return opened
-                                .map(|(pipe, _)| pipe)
-                                .map_err(|err| err.with_machine(machine));
+                            let (pipe, speaks) = opened.map_err(|err| err.with_machine(machine))?;
+                            // One that ended says why to whoever reads it.
+                            if !speaks && Instant::now() >= silent_at {
+                                return Err(ErrorBody::new(
+                                    ErrorCode::Timeout,
+                                    format!(
+                                        "{machine} did not answer a stream within {} seconds.",
+                                        STREAM_GREETING_TIMEOUT.as_secs()
+                                    ),
+                                )
+                                .with_machine(machine));
+                            }
+                            return Ok(pipe);
                         }
                         First::Dead => {
                             shared = found.retire();
