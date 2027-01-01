@@ -907,6 +907,7 @@ class MainActivity : TauriActivity() {
           r.style.setProperty('--safe-area-inset-bottom', Number(values[2]).toFixed(2) + 'px');
           r.style.setProperty('--safe-area-inset-left', Number(values[3]).toFixed(2) + 'px');
           r.style.setProperty('--ime-inset-bottom', Number(values[4] || 0).toFixed(2) + 'px');
+          r.toggleAttribute('data-keyboard', Number(values[4] || 0) > 0);
           window.dispatchEvent(new Event('legion-insets'));
         }
 

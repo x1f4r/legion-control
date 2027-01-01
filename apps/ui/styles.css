@@ -2693,3 +2693,10 @@ button.row:active {
     transform: translate(-50%, -50%) !important;
   }
 }
+
+/* While a phone's keyboard is up, its room goes to what is typed and to the answer. */
+@container shell (max-width: 819.98px) {
+  :root[data-keyboard] .nav {
+    display: none;
+  }
+}
