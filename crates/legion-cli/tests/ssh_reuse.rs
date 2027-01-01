@@ -505,8 +505,8 @@ fn a_refusal_is_told_although_the_old_connection_still_works() {
         pair.tower.home().join("bin/first"),
         "case \"$*\" in\n\
          *' -G '*) ;;\n\
-         *ControlMaster*'sh -c'*) exit 127 ;;\n\
-         *'sh -c'*) echo 'Permission denied (publickey).' >&2; exit 255 ;;\n\
+         *ControlMaster*'sh -c'*) read -r hello; exit 127 ;;\n\
+         *'sh -c'*) read -r hello; echo 'Permission denied (publickey).' >&2; exit 255 ;;\n\
          esac\n",
     )
     .unwrap();
@@ -514,7 +514,9 @@ fn a_refusal_is_told_although_the_old_connection_still_works() {
     let said = format!("{}{}", run.stdout, run.stderr);
     assert_ne!(run.code, 0, "{said}");
     assert!(
-        said.contains("127") && said.contains("Permission denied"),
+        said.contains("127")
+            && said.contains(". A new connection failed too: ")
+            && said.contains("Permission denied"),
         "{said}"
     );
 }

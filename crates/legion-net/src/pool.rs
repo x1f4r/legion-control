@@ -3941,12 +3941,17 @@ fn what_counts<T>(old: Result<T, OpenError>, new: Result<T, OpenError>) -> Resul
                 retry_other_os: false,
             }),
         ) => {
-            let hints = [
-                error.hint.clone(),
+            // What the machine printed is at the end of a hint, and does not always end a sentence.
+            let known = error.hint.iter().map(|hint| {
+                let hint = hint.trim_end();
+                let end = if hint.ends_with('.') { "" } else { "." };
+                format!("{hint}{end}")
+            });
+            let news = [
                 Some(format!("A new connection failed too: {}", news.message)),
                 news.hint,
             ];
-            let hints: Vec<String> = hints.into_iter().flatten().collect();
+            let hints: Vec<String> = known.chain(news.into_iter().flatten()).collect();
             Err(OpenError::Unreachable {
                 error: error.with_hint(hints.join(" ")),
                 retry_other_os,
