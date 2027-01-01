@@ -628,7 +628,7 @@ filesTabTest(
     await maybeFilesShot(page, '12-wide-files', { alsoLight: true });
 
     await page.goto(`${server.url}/?mock=transfers#/activity`, { waitUntil: 'domcontentloaded' });
-    await page.getByText('Copying Arrival.mp4 to pi').waitFor();
+    await page.locator('.split-left').getByText('Copying Arrival.mp4 to pi').waitFor();
     await maybeFilesShot(page, '14-wide-activity-transfers');
   },
 );

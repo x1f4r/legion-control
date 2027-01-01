@@ -174,6 +174,8 @@ browserTest(
       await captureShot(deskPage, 'desktop-program-still-running');
       await deskSheet.getByRole('button', { name: 'Close' }).click();
       await deskSheet.waitFor({ state: 'hidden' });
+      // The sheet's step back in the history must be over, or it takes the next address away again.
+      await deskPage.waitForFunction(() => !history.state);
 
       await deskPage.goto(`${server.url}/?mock#/machines/studio`, { waitUntil: 'domcontentloaded' });
       await deskPage.getByText('Battery').waitFor({ timeout: 10_000 });
