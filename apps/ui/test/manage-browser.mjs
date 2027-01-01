@@ -290,6 +290,52 @@ manageTest('a search that was left goes on where it stopped', {}, async ({ page,
   await page.getByText('Searching…').waitFor({ state: 'detached' });
 });
 
+manageTest('what an add changes on one machine is not shown for another', {}, async ({ page, open, button }) => {
+  await open('add-project');
+  await holdAnswer(page, 'proj.add');
+  await button('Add website').click();
+  await page.locator('select[aria-label="Machine"]').selectOption('pi');
+  await page.getByText('No git folder there.').waitFor();
+  await fail(page, 'proj.add');
+  await letAnswer(page);
+  await page.locator('.toast-banner.error', { hasText: 'A project could not be added on tower.' }).waitFor();
+  await page.getByText('No git folder there.').waitFor();
+  assert.equal(await button('Add website').count(), 0);
+});
+
+manageTest('nothing is cloned before the machine said which names it has', {}, async ({ page, open, button, sheet }) => {
+  await open('checkup');
+  await holdAnswer(page, 'proj.list');
+  await go(page, '#/actions/add-project/tower');
+  await button('Clone from an address').click();
+  await sheet.getByLabel('Address').fill('https://git.example/other/notes.git');
+  await sheet.getByText('Checking which names tower already has').waitFor();
+  assert.ok(await button('Clone', sheet).isDisabled());
+});
+
+manageTest('a search for one machine does not show what others answered', {}, async ({ page, open, button }) => {
+  await open('text-search');
+  await page.getByPlaceholder('Words in a file').fill('menu');
+  await button('Search', page.locator('.manage')).click();
+  await page.locator('.manage section', { hasText: 'tower' }).waitFor();
+  await go(page, '#/actions/text-search/pi');
+  await page.waitForFunction(() => document.querySelector('.manage select')?.value === 'pi');
+  assert.equal(await page.locator('.manage section').count(), 0);
+});
+
+manageTest('a long form says in sight why it was not saved', { viewport: { width: 320, height: 568 }, touch: true }, async ({ page, open, button, sheet }) => {
+  await open('custom-tools');
+  await button('New tool').click();
+  await sheet.locator('input[type="text"]').nth(0).fill('site.build');
+  await sheet.locator('input[type="text"]').nth(1).fill('Builds it');
+  await sheet.locator('textarea').fill('make build');
+  await fail(page, 'ext.define');
+  await button('Save', sheet).click();
+  const box = await sheet.locator('.notice').boundingBox();
+  const save = await button('Save', sheet).boundingBox();
+  assert.ok(box.y > 0 && box.y + box.height <= save.y, JSON.stringify({ box, save }));
+});
+
 manageTest('the buttons of a long form stay in view', { viewport: { width: 320, height: 568 }, touch: true }, async ({ page, open, button, sheet }) => {
   await open('custom-tools');
   await button('New tool').click();
@@ -299,8 +345,8 @@ manageTest('the buttons of a long form stay in view', { viewport: { width: 320, 
   assert.ok(save.y + save.height <= 568, JSON.stringify(save));
   const room = await sheet.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
-    const last = [...el.querySelectorAll('form > :not(.actions)')].at(-1).getBoundingClientRect();
-    return el.querySelector('form > .actions').getBoundingClientRect().top - last.bottom;
+    const last = [...el.querySelectorAll('form > :not(.manage-foot)')].at(-1).getBoundingClientRect();
+    return el.querySelector('.manage-foot').getBoundingClientRect().top - last.bottom;
   });
   assert.ok(room >= 0, `${room}`);
 });

@@ -39,12 +39,17 @@ export function isTooOld(error) {
   return error?.code === 'unknown_tool' || error?.code === 'needs_newer_legion' || Boolean(error?.needsNewerLegion);
 }
 
-/** Machines whose read failed for a reason `describeGaps` does not put into words. */
+/** What failed for a reason `describeGaps` does not put into words, and the machines it failed on. */
 export function unexplainedFailures(machines = [], reads = new Map()) {
-  return machines
-    .filter((m) => m.reachable)
-    .map((m) => ({ machine: m.name, error: reads.get(m.name)?.error }))
-    .filter(({ error }) => error && !isTooOld(error) && error.code !== 'denied');
+  const failures = new Map();
+  for (const { name, reachable } of machines) {
+    const error = reachable && reads.get(name)?.error;
+    if (!error || isTooOld(error) || error.code === 'denied') continue;
+    const same = `${error.code} ${String(error.message).replaceAll(name, '')}`;
+    if (failures.has(same)) failures.get(same).machines.push(name);
+    else failures.set(same, { machines: [name], error });
+  }
+  return [...failures.values()];
 }
 
 // ── Check-up (meta.doctor) ──────────────────────────────────────────────────────────────────

@@ -54,7 +54,10 @@ test('machines left out are named with the reason, and only other failures stay 
     'pi needs a newer Legion.',
     'laptop is off.',
   ]);
-  assert.deepEqual(unexplainedFailures(machines, reads).map((f) => f.machine), ['den']);
+  assert.deepEqual(unexplainedFailures(machines, reads).map((f) => f.machines), [['den']]);
+  // Machines that failed in the same way are named once.
+  reads.set('tower', { error: { ...reads.get('den').error } });
+  assert.deepEqual(unexplainedFailures(machines, reads).map((f) => f.machines), [['tower', 'den']]);
   assert.equal(joinNames(['a', 'b', 'c']), 'a, b and c');
 });
 

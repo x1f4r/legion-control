@@ -114,5 +114,8 @@ export function createIncoming({
     letGo();
   }
 
-  return { share, offer, expect, clear };
+  /** Whether `batch` is the share still held here, whose Retry needs its uploads listed. */
+  const holds = (batch) => held?.sent?.batch === batch;
+
+  return { share, offer, expect, clear, holds };
 }

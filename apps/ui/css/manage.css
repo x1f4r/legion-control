@@ -16,7 +16,7 @@
   position: relative;
 }
 
-:is(.manage .row, .manage-head) > .btn.small::after,
+:is(.manage .row, .manage-head) > .btn.small:not([aria-busy="true"])::after,
 .manage .seg button::after {
   content: "";
   position: absolute;
@@ -375,12 +375,25 @@
   -webkit-user-select: all;
 }
 
-/* A long form scrolls and its buttons stay. */
-.manage-sheet form > .actions {
+/* A long form scrolls. Its buttons stay, and so does the reason they did not work. */
+.manage-foot {
   position: sticky;
-  bottom: calc(-18px - var(--safe-bottom));
+  bottom: calc(-1 * var(--sheet-end));
   z-index: 1;
-  margin-bottom: calc(-18px - var(--safe-bottom));
-  padding-block: 12px calc(18px + var(--safe-bottom));
+  margin: 18px 0 calc(-1 * var(--sheet-end));
+  padding-block: 12px var(--sheet-end);
   background: var(--surface);
+}
+
+.manage-foot > .notice {
+  margin: 0 0 12px;
+}
+
+.manage-foot > .actions {
+  margin: 0;
+}
+
+/* What has the focus stops above them. */
+.manage-sheet {
+  scroll-padding-bottom: 96px;
 }

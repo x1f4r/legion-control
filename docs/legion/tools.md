@@ -678,6 +678,7 @@ Write UTF-8 text or base64 bytes to a file atomically, supporting overwrite, cre
 | `encoding` | `string` | no | `"utf8"` | Encoding of `content` (`utf8` or `base64`, default `utf8`). `utf8`: UTF-8 text. `base64`: Standard base64-encoded bytes. Allowed values: `utf8`, `base64`. |
 | `mode` | `string` | no | - | Write mode (`overwrite`, `create` or `append`, default `overwrite`). `overwrite`: Create the file or atomically replace its contents. `create`: Create a new file and fail with `exists` if anything is already at the path. `append`: Append to an existing file in OS append mode or create it if missing. Allowed values: `overwrite`, `create`, `append`. |
 | `expect_hash` | `string` | no | - | Require the existing file's BLAKE3 hash (`blake3:<hex>`) to match before writing. |
+| `expect_size` | `integer` | no | - | With `append`, require the file to have exactly this many bytes before writing (0 also for a missing file), so that a call repeated after a lost answer never adds its content twice. Minimum: 0. |
 | `parents` | `boolean` | no | `false` | Create missing parent directories before writing. |
 | `unix_mode` | `string` | no | - | Unix permissions as an octal string, such as `"0600"` or `"0644"`. Ignored on Windows. |
 

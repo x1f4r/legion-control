@@ -46,11 +46,19 @@ export function MachineTabs({ machineName, tab }) {
       strip.classList.toggle('more-after', from + strip.clientWidth < strip.scrollWidth - 1);
     }
     mark();
+    // A wheel turns one way only. Here there is nothing to scroll up or down.
+    function turn(e) {
+      if (e.ctrlKey || e.deltaX || strip.scrollWidth <= strip.clientWidth) return;
+      e.preventDefault();
+      strip.scrollLeft += e.deltaY * (getComputedStyle(strip).direction === 'rtl' ? -1 : 1);
+    }
     strip.addEventListener('scroll', mark, { passive: true });
+    strip.addEventListener('wheel', turn, { passive: false });
     const observer = new ResizeObserver(mark);
     observer.observe(strip);
     return () => {
       strip.removeEventListener('scroll', mark);
+      strip.removeEventListener('wheel', turn);
       observer.disconnect();
     };
   }, []);
@@ -167,6 +175,13 @@ function MachineActivityTab({
   }, [machine.name, jobId, transferStartSeq]);
 
   useLiveTransferPolling(jobId ? null : jobs, link, load, machine.name);
+
+  // What was started here from elsewhere: the fleet is asked all the time, this list is not.
+  const running = (Array.isArray(machine.jobs) ? machine.jobs : []).map((job) => job.id).sort().join();
+  useEffect(() => {
+    if (jobId || !jobs) return;
+    if (running.split(',').some((id) => id && !jobs.some((job) => job.id === id))) load();
+  }, [running]);
 
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function' || jobId) return undefined;

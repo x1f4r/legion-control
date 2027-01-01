@@ -21,6 +21,8 @@ export function AddProjectScreen(props) {
   const [busy, setBusy] = useState(null);
   const [cloning, setCloning] = useState(false);
   const turn = useRef(0);
+  // Moves when another machine is shown, or none any more. What ends after that belongs elsewhere.
+  const place = useRef(0);
   const { reads, reload } = useFleetRead({ capsStore, machines, tool: 'proj.list' });
 
   async function look(where = folder) {
@@ -45,11 +47,16 @@ export function AddProjectScreen(props) {
     look();
     return () => {
       turn.current += 1;
+      place.current += 1;
     };
   }, [machine]);
   useEffect(() => onRegisterRefresh?.(() => Promise.all([look(), reload([machine])])), [onRegisterRefresh, machine, folder]);
 
+  /** Reads again what changed on the machine that was shown when `here` was taken. */
+  const again = (here) => Promise.all([here === place.current ? look() : null, reload([machine])]);
+
   async function add(projects) {
+    const here = place.current;
     setBusy(projects.length > 1 ? 'all' : projects[0].path);
     setError(null);
     let failed = null;
@@ -60,21 +67,21 @@ export function AddProjectScreen(props) {
     } catch (err) {
       failed = err;
     }
-    const mine = turn.current;
-    await Promise.all([look(), reload([machine])]);
+    await again(here);
     // Only now: looking again takes the last reason away.
     if (!failed) return;
-    if (turn.current === mine + 1) setError(failed);
+    if (here === place.current) setError(failed);
     else sayLate(`A project could not be added on ${machine}.`, failed);
   }
   function remove(project) {
+    const here = place.current;
     onRequestConfirm({
       title: `Forget ${project.name} on ${machine}?`,
       summary: 'Its files stay where they are.',
       confirmLabel: 'Forget',
       async onConfirm() {
         await link.call('proj.remove', { name: project.name }, { on: machine });
-        await Promise.all([look(), reload([machine])]);
+        await again(here);
       },
     });
   }
@@ -156,7 +163,7 @@ export function AddProjectScreen(props) {
         : null}
       ${cloning
         ? html`<${CloneForm} machine=${machine} places=${on.map((m) => m.name)} link=${link} onClose=${() => setCloning(false)}
-            taken=${(name) => (reads.get(name)?.value?.projects || []).map((p) => p.name)}
+            read=${(name) => reads.get(name)}
             onStarted=${(name, project) => {
               setCloning(false);
               cloneProject({ link, on: name, name: project });
@@ -167,16 +174,22 @@ export function AddProjectScreen(props) {
   `;
 }
 
-function CloneForm({ machine: first, places, link, taken, onClose, onStarted }) {
+function CloneForm({ machine: first, places, link, read, onClose, onStarted }) {
   const [machine, setMachine] = useState(first);
   const [repo, setRepo] = useState('');
   const [name, setName] = useState('');
   const [named, setNamed] = useState(false);
   const clean = (text) => text.replace(/[^\w.-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '');
-  // Adding a name that is known would change where that project comes from.
-  const clash = taken(machine).includes(name) ? `${machine} already has a project called ${name}` : null;
+  // Adding a name that is known would change where that project comes from, so nothing is cloned
+  // before the machine has said which ones it knows.
+  const { value: list, error: unread } = read(machine) || {};
+  const clash = unread
+    ? `${machine} did not say which names it already has`
+    : (list?.projects || []).some((p) => p.name === name)
+      ? `${machine} already has a project called ${name}`
+      : null;
   return html`
-    <${FormSheet} title="Clone a project" submit="Clone" ready=${Boolean(repo.trim() && name && !clash)} onClose=${onClose}
+    <${FormSheet} title="Clone a project" submit="Clone" ready=${Boolean(repo.trim() && name && list && !clash)} onClose=${onClose}
       onSubmit=${async () => {
         const busy = busyProject(machine);
         if (busy) throw { code: 'busy', message: `${machine} is still working on ${busy}.`, hint: null };
@@ -191,7 +204,7 @@ function CloneForm({ machine: first, places, link, taken, onClose, onStarted }) 
       <${TextField} label="Name" value=${name} onInput=${(v) => {
         setNamed(v !== '');
         setName(clean(v));
-      }} problem=${clash} hint=${name ? html`Goes to <code>~/projects/${name}</code>` : null} />
+      }} problem=${clash} hint=${!name ? null : list ? html`Goes to <code>~/projects/${name}</code>` : `Checking which names ${machine} already has…`} />
       <${SelectField} label="On" value=${machine} options=${places.map((m) => ({ value: m, label: m }))} onChange=${setMachine} />
     <//>
   `;

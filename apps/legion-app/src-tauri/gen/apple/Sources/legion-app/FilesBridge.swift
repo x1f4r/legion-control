@@ -63,7 +63,8 @@ enum LegionFiles {
 }
 
 /// Picks files to upload, from the photo library or the Files app. What is picked is copied into
-/// the folder Rust names, because iOS takes back access to the original.
+/// the folder Rust names, because iOS takes back access to the original. Reading a photo can outlast
+/// its sheet, so every answer names the call it is for, and comes to nothing once that has one.
 final class LegionFilePicker: NSObject, PHPickerViewControllerDelegate, UIDocumentPickerDelegate,
   UIAdaptivePresentationControllerDelegate
 {
@@ -94,7 +95,7 @@ final class LegionFilePicker: NSObject, PHPickerViewControllerDelegate, UIDocume
       self.show(picker, over: presenter)
     })
     // On an iPad a tap beside the menu cancels too, and runs this.
-    menu.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in self.answer([]) })
+    menu.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in self.answer(call, []) })
     LegionNativeBridge.present(menu, over: presenter)
   }
 
@@ -103,8 +104,13 @@ final class LegionFilePicker: NSObject, PHPickerViewControllerDelegate, UIDocume
     presenter.present(picker, animated: true)
   }
 
-  private func answer(_ files: [[String: Any]], failed: Int = 0) {
-    guard let call = call else { return }
+  private func answer(
+    _ call: LegionNativeBridge.Call?, _ files: [[String: Any]], failed: Int = 0
+  ) {
+    guard let call = call, call.id == self.call?.id else {
+      remove(files)
+      return
+    }
     self.call = nil
     if files.isEmpty && failed > 0 {
       call.fail("failed", failed == 1 ? "This file could not be read." : "These files could not be read.")
@@ -113,16 +119,25 @@ final class LegionFilePicker: NSObject, PHPickerViewControllerDelegate, UIDocume
     }
   }
 
+  /// Removes copies nobody takes. Each has a folder of its own.
+  private func remove(_ files: [[String: Any]]) {
+    for path in files.compactMap({ $0["path"] as? String }) {
+      try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent())
+    }
+  }
+
   /// Answers with what could be read. When something could not, the person decides first whether the
   /// rest goes out without it.
-  private func deliver(_ files: [[String: Any]], failed: Int) {
-    guard call != nil, failed > 0, !files.isEmpty else {
-      answer(files, failed: failed)
+  private func deliver(
+    _ call: LegionNativeBridge.Call?, _ files: [[String: Any]], failed: Int
+  ) {
+    guard let call = call, call.id == self.call?.id, failed > 0, !files.isEmpty else {
+      answer(call, files, failed: failed)
       return
     }
     guard let presenter = LegionNativeBridge.presenter() else {
       // The picker is still leaving the screen.
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.deliver(files, failed: failed) }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.deliver(call, files, failed: failed) }
       return
     }
     let question = UIAlertController(
@@ -131,13 +146,10 @@ final class LegionFilePicker: NSObject, PHPickerViewControllerDelegate, UIDocume
       preferredStyle: .alert
     )
     question.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
-      // Each copy has a folder of its own.
-      for path in files.compactMap({ $0["path"] as? String }) {
-        try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent())
-      }
-      self.answer([])
+      self.remove(files)
+      self.answer(call, [])
     })
-    let send = UIAlertAction(title: "Send the rest", style: .default) { _ in self.answer(files) }
+    let send = UIAlertAction(title: "Send the rest", style: .default) { _ in self.answer(call, files) }
     question.addAction(send)
     question.preferredAction = send
     presenter.present(question, animated: true)
@@ -149,11 +161,11 @@ final class LegionFilePicker: NSObject, PHPickerViewControllerDelegate, UIDocume
   }
 
   func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-    answer([])
+    answer(call, [])
   }
 
   func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-    answer([])
+    answer(call, [])
   }
 
   func documentPicker(
@@ -161,15 +173,16 @@ final class LegionFilePicker: NSObject, PHPickerViewControllerDelegate, UIDocume
   ) {
     // These are already copies of Legion's own, so moving them costs nothing.
     let files = urls.compactMap { try? LegionFiles.stage($0, in: newFolder(), move: true) }
-    deliver(files, failed: urls.count - files.count)
+    deliver(call, files, failed: urls.count - files.count)
   }
 
   func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
     guard !results.isEmpty else {
       picker.dismiss(animated: true)
-      answer([])
+      answer(call, [])
       return
     }
+    let call = self.call
     // A photo can still have to come from iCloud, so the library stays up and says it is busy.
     let busy = UIActivityIndicatorView(style: .large)
     busy.frame = picker.view.bounds
@@ -201,7 +214,7 @@ final class LegionFilePicker: NSObject, PHPickerViewControllerDelegate, UIDocume
     group.notify(queue: .main) {
       picker.dismiss(animated: true)
       let read = files.compactMap { $0 }
-      self.deliver(read, failed: files.count - read.count)
+      self.deliver(call, read, failed: files.count - read.count)
     }
   }
 }

@@ -88,9 +88,9 @@ function VersionRow({ row, can, locked, only, technical, onUpdate }) {
   const { machine, state, current, next, run } = row;
   const line =
     run?.state === 'done'
-      ? `Updated to ${run.version || next}`
+      ? run.version || next ? `Updated to ${run.version || next}` : 'Updated'
       : run?.state === 'busy'
-        ? `Updating to ${next}…`
+        ? next ? `Updating to ${next}…` : 'Updating…'
         : state === 'package'
             ? `${current}, updated by ${row.manager}`
             : current;

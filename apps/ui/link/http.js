@@ -822,6 +822,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
       if (files.length > 0) askToNotify();
       return files;
     },
+    isHeld: (batch) => incoming.holds(batch),
     onSettled: notifyUploadsEnded,
   });
 

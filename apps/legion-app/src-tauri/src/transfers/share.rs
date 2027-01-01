@@ -591,6 +591,19 @@ impl TransferManager {
                 _ => next_batch_id_locked(&mut guard, salt),
             };
 
+            // What failed elsewhere is given up: another Retry of it would send the file to both
+            // places, and until then it would keep the copy this device holds of it.
+            for item in &share.items {
+                if let Some(tid) = item.transfer_id.as_deref()
+                    && let Some(rec) = guard.items.iter_mut().find(|r| r.transfer.id == tid)
+                    && rec.transfer.state == TransferState::Failed
+                    && !same_target
+                {
+                    rec.transfer.state = TransferState::Cancelled;
+                    rec.transfer.error = None;
+                }
+            }
+
             let mut count = 0;
             for (item, plan) in share.items.iter_mut().zip(plans) {
                 match plan {
@@ -1475,9 +1488,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             old.state,
-            TransferState::Failed,
-            "history is left as it was"
+            TransferState::Cancelled,
+            "another Retry would send it to both places"
         );
+        let held = share_item_path("s-p", 1);
+        let released = h.platform.released_items.lock().unwrap().clone();
+        assert!(released.contains(&held), "nothing needs the copy any more");
 
         // After a restart that history does not bring the share back: all of it was sent.
         let restarted = TransferManager::load_or_new(

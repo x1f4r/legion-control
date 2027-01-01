@@ -4,6 +4,7 @@
 import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { documentTitle, joinNames, summarizeSync, syncArgs, syncConsequence, syncFailures } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
+import { sayLate } from '../kept.js';
 import { Gaps, Headline, Waiting } from './parts.js';
 
 export function SharedSettingsScreen({ link, nodeInfo, allowedSet, onRequestConfirm, onRegisterRefresh, onRefreshFleet }) {
@@ -31,6 +32,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, onRequestConf
       await work();
     } catch (err) {
       if (alive.current) setError(err);
+      else if (id !== 'look') sayLate('The settings were not made the same.', err);
     } finally {
       if (alive.current) setBusy(null);
     }

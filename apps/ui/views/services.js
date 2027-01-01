@@ -2,6 +2,7 @@
 
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Notice } from './common.js';
+import { sayLate } from './kept.js';
 import { Menu, MoreButton } from './menu.js';
 
 const FILTER_FROM = 9;
@@ -152,7 +153,8 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
       setFound((prev) => (prev ? prev.map(merge) : prev));
       await load();
     } catch (error) {
-      setFailure({ key, error });
+      if (aliveRef.current) setFailure({ key, error });
+      else sayLate(`${nameOf(svc)} on ${on} stayed as it was.`, error);
     } finally {
       setBusy(null);
     }

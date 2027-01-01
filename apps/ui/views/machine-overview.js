@@ -1401,7 +1401,7 @@ export function OverviewTab({
           <div class="ov-col ov-col-about">
             <${AboutSection}
               facts=${facts}
-              busyWith=${busyWith}
+              busyWith=${wide && !technical ? [] : busyWith}
               notReported=${notReportedLine}
               technical=${technical}
               onOpenNotReported=${() => setSheet('unreported')}

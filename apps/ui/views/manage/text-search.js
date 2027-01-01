@@ -11,9 +11,12 @@ const MATCHES = 200;
 const LINES = 3;
 
 // Kept while the app is open, so coming back from a file finds the results again.
-let last = { text: '', folder: '~', machine: '', results: null, left: [] };
+// `asked` is the one machine they are from, or none for all of them.
+let last = { text: '', folder: '~', machine: '', asked: '', results: null, left: [] };
 
 export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterRefresh }) {
+  // Opened for one machine, it must not show what others answered.
+  if (item && last.asked !== item) last = { ...last, asked: item, results: null, left: [] };
   const machines = snapshot?.machines || [];
   const on = machines.filter((m) => m.reachable);
   const [text, setText] = useState(last.text);
@@ -34,6 +37,7 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
   function search() {
     const needle = text.trim();
     if (!needle) return undefined;
+    last.asked = machine;
     return ask({ needle, where: folder.trim() || '~', reads: new Map() }, machine ? [machine] : on.map((m) => m.name));
   }
 

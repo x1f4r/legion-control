@@ -25,6 +25,7 @@ export function TokensScreen(props) {
   const groups = [...reads]
     .map(([machine, read]) => ({ machine, tokens: read.value?.tokens || [] }))
     .filter((g) => g.tokens.length > 0);
+  const empty = groups.length === 0 && [...reads.values()].some((r) => r.value);
   const places = [...reads.keys()].filter((m) => mayUse(props, m, 'token.add'));
 
   function remove(machine, token) {
@@ -65,11 +66,11 @@ export function TokensScreen(props) {
           </section>
         `,
       )}
-      ${groups.length === 0 && [...reads.values()].some((r) => r.value)
+      ${empty
         ? html`<div class="empty">A token signs a browser in where the app cannot run.</div>`
         : null}
       ${places.length > 0
-        ? html`<div class=${groups.length ? 'manage-actions' : 'manage-actions centred'}>
+        ? html`<div class=${empty ? 'manage-actions centred' : 'manage-actions'}>
             <button type="button" class="btn primary" onClick=${() => setAdding(true)}>Make a token</button>
           </div>`
         : null}

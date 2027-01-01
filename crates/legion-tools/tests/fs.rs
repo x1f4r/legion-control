@@ -1908,6 +1908,46 @@ async fn writing_and_editing_through_a_symlink_updates_target_and_refuses_dangli
 }
 
 #[tokio::test]
+async fn an_append_that_expects_a_size_is_never_added_twice() {
+    let f = Fixture::new();
+    let part = f.work.join("upload.part");
+    let append = |content: &str, size: u64| json!({"path": f.p(&part), "content": content, "mode": "append", "expect_size": size});
+    // A file that is missing has no bytes, and only that.
+    let gone = f.call("fs.write", append("x", 3)).await.unwrap_err();
+    assert_eq!(gone.code, ErrorCode::NotFound);
+    assert!(!part.exists());
+
+    let first = f.call("fs.write", append("one", 0)).await.unwrap();
+    assert_eq!(first["size"], json!(3));
+    let again = f.call("fs.write", append("one", 0)).await.unwrap_err();
+    assert_eq!(again.code, ErrorCode::Conflict);
+    f.call("fs.write", append("two", 3)).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&part).unwrap(), "onetwo");
+
+    // Of many calls for the same place exactly one lands.
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let node = f.node.clone();
+        let args = append("three", 6);
+        tasks.push(tokio::spawn(async move {
+            node.call(Call::new(Door::Cli, "fs.write", args))
+                .await
+                .is_ok()
+        }));
+    }
+    let mut landed = 0;
+    for task in tasks {
+        landed += u32::from(task.await.unwrap());
+    }
+    assert_eq!(landed, 1);
+    assert_eq!(std::fs::read_to_string(&part).unwrap(), "onetwothree");
+
+    let overwrite = json!({"path": f.p(&part), "content": "x", "expect_size": 11});
+    let refused = f.call("fs.write", overwrite).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidArgs);
+}
+
+#[tokio::test]
 async fn append_preserves_open_file_identity_and_never_loses_concurrent_appends() {
     use std::io::Write as _;
 

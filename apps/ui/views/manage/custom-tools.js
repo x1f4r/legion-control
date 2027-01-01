@@ -30,6 +30,7 @@ export function CustomToolsScreen(props) {
   const groups = [...reads]
     .map(([machine, read]) => ({ machine, tools: read.value?.tools || [], broken: read.value?.broken || [] }))
     .filter((g) => g.tools.length + g.broken.length > 0);
+  const empty = groups.length === 0 && [...reads.values()].some((r) => r.value);
   const places = [...reads.keys()].filter((m) => mayUse(props, m, 'ext.define'));
 
   async function open(machine, tool) {
@@ -87,11 +88,11 @@ export function CustomToolsScreen(props) {
           </section>
         `,
       )}
-      ${groups.length === 0 && [...reads.values()].some((r) => r.value)
+      ${empty
         ? html`<div class="empty">Save a command under a name, and you and your agents can run it from anywhere.</div>`
         : null}
       ${places.length > 0
-        ? html`<div class=${groups.length ? 'manage-actions' : 'manage-actions centred'}>
+        ? html`<div class=${empty ? 'manage-actions centred' : 'manage-actions'}>
             <button type="button" class="btn primary" onClick=${() => setEditing({ machine: places.includes(nodeInfo?.node) ? nodeInfo.node : places[0], shown: null })}>New tool</button>
           </div>`
         : null}

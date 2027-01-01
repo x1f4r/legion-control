@@ -362,16 +362,24 @@ accessTest('a synced folder opens in the app', DESK, async (page, open) => {
   assert.equal(lost, 0);
 });
 
-accessTest('what starts on another machine shows up in Activity', DESK, async (page, open) => {
-  await open('#/activity', 'multi');
-  await page.locator('.split-left a.row').first().waitFor();
-  const count = () => page.evaluate(() => window.__LEGION_MOCK_CALLS__.filter((c) => c.tool === 'job.list' && c.args.limit && c.on === 'pi').length);
-  const before = await count();
-  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await page.waitForFunction(
-    (n) => window.__LEGION_MOCK_CALLS__.filter((c) => c.tool === 'job.list' && c.args.limit && c.on === 'pi').length > n,
-    before,
-  );
+for (const [where, hash] of [['Activity', '#/activity'], ['the Activity of that machine', '#/machines/pi/activity']]) {
+  accessTest(`what starts on another machine shows up in ${where}`, DESK, async (page, open) => {
+    await open(hash, 'multi,calm');
+    await page.waitForFunction(() => window.__LEGION_MOCK_CALLS__?.some((c) => c.tool === 'job.list' && c.args.limit && c.on === 'pi'));
+    await page.evaluate(() => window.__LEGION_MOCK_START_JOB__('pi', 'nightly-backup'));
+    // Nobody touches the page. The fleet is asked every 15 seconds, and that is how it gets known.
+    await page.locator('.row', { hasText: /nightly.backup/i }).first().waitFor({ timeout: 30_000 });
+  });
+}
+
+accessTest('how a command ended is said, not only shown', DESK, async (page, open) => {
+  await open('#/machines/tower/command', 'multi');
+  const said = page.locator('p.sr-only[role="status"]');
+  await said.waitFor({ state: 'attached' });
+  assert.equal(await said.textContent(), '');
+  await page.getByLabel('Command', { exact: true }).fill('pwd');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('p.sr-only[role="status"]').textContent === 'Done');
 });
 
 accessTest('a device list that did not arrive locks nobody out in words', PHONE, async (page, open) => {

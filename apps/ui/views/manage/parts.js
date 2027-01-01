@@ -2,7 +2,7 @@
 // the lines about machines left out, and small form pieces.
 
 import { html, useCallback, useEffect, useLayoutEffect, useRef, useState } from '../../vendor/preact-htm.js';
-import { describeGaps, unexplainedFailures } from '../../lib/manage.js';
+import { describeGaps, joinNames, unexplainedFailures } from '../../lib/manage.js';
 import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite, splitRoleDescription } from '../../lib/settings.js';
 import { Notice, Sheet } from '../common.js';
 
@@ -107,8 +107,8 @@ export function Gaps({ machines, reads, pending = [], onRetry = null, children =
   const failed = unexplainedFailures(machines, reads);
   return html`
     ${failed.map(
-      ({ machine, error }) =>
-        html`<${Notice} key=${machine} error=${{ machine, ...error }} onRetry=${onRetry && (() => onRetry([machine]))} />`,
+      ({ machines: names, error }) =>
+        html`<${Notice} key=${names.join()} error=${{ ...error, machine: joinNames(names) }} onRetry=${onRetry && (() => onRetry(names))} />`,
     )}
     ${lines.length || pending.length || children
       ? html`
@@ -162,13 +162,15 @@ export function FormSheet({ title, submit, onSubmit, onClose, children, ready = 
     <${Sheet} title=${title} onClose=${busy ? () => {} : onClose} className="manage-sheet">
       <form ref=${form} onSubmit=${send} noValidate>
         ${children}
-        ${error ? html`<${Notice} error=${error} />` : null}
-        <div class="actions">
-          <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
-          <button type="submit" class=${danger ? 'btn danger' : 'btn primary'} disabled=${busy || !ready}
-            aria-busy=${busy ? 'true' : undefined}>
-            ${submit}
-          </button>
+        <div class="manage-foot">
+          ${error ? html`<${Notice} error=${error} />` : null}
+          <div class="actions">
+            <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
+            <button type="submit" class=${danger ? 'btn danger' : 'btn primary'} disabled=${busy || !ready}
+              aria-busy=${busy ? 'true' : undefined}>
+              ${submit}
+            </button>
+          </div>
         </div>
       </form>
     <//>

@@ -21,6 +21,15 @@ export function runMeta(entry, technical) {
   return [word, took].filter(Boolean).join(', ');
 }
 
+/** How a run stands, for who cannot see it. */
+function runSaid(entry) {
+  if (!entry) return '';
+  if (entry.status === 'running') return 'Running';
+  if (entry.jobId) return 'Started';
+  if (entry.exitCode) return `Failed with exit code ${entry.exitCode}`;
+  return ENDINGS[entry.status] || (entry.status === 'error' ? 'Failed' : 'Done');
+}
+
 export function CommandComposer({
   machine,
   link,
@@ -265,7 +274,7 @@ function Run({ entry, machine, technical, onOpenJob }) {
       <div class="run-head">
         <span class="run-cmd">${entry.cmd}</span>
         ${running
-          ? html`<span class="run-meta late" role="status">Running</span>`
+          ? html`<span class="run-meta late">Running</span>`
           : meta
             ? html`<span class=${failed ? 'run-meta failed' : 'run-meta'}>${meta}</span>`
             : null}
@@ -352,6 +361,7 @@ export function CommandStream({ machine, runs, canWake, technical, allowedSet, n
         />
       `,
     )}
+    <p class="sr-only" role="status">${runSaid(last)}</p>
     <div ref=${endRef} class="run-end" aria-hidden="true"></div>
   `;
 }

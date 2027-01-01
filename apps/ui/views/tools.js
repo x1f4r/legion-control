@@ -243,7 +243,7 @@ export function ToolDetail({
     if (rawMode) {
       const parsed = parseRawArgs(rawText);
       if (!parsed.ok) {
-        setError({ code: 'invalid_args', message: parsed.error, hint: null });
+        setError({ message: parsed.error });
         return null;
       }
       setFieldErrors({});
@@ -252,11 +252,8 @@ export function ToolDetail({
     const built = buildArgs(tool.input_schema, values);
     if (!built.ok) {
       setFieldErrors(built.errors);
-      setError({
-        code: 'invalid_args',
-        message: 'Check the highlighted fields before running.',
-        hint: null,
-      });
+      // Said here, not by a machine: with its code it would read as one that is too old.
+      setError({ message: 'Check the highlighted fields before running.' });
       return null;
     }
     setFieldErrors({});

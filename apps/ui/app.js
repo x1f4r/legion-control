@@ -241,7 +241,7 @@ function ConfirmSheet({ request, technical, onClose, onLateError }) {
       ${dryResult
         ? html`
             <div class="spaced" ref=${resultRef} tabIndex="-1">
-              ${dryResult.would_refuse
+              ${dryResult.would_refuse && dryResult.would_refuse.message !== realError?.message
                 ? html`
                     <div class="notice neutral">
                       <strong>It would refuse right now</strong>
@@ -1796,7 +1796,7 @@ function App() {
         // Overview reads by itself as soon as it is seen.
         const at = routeRef.current;
         const inMachine = at?.section === 'machines' && at.machine && at.tab && at.tab !== 'overview';
-        if (inMachine || at?.section === 'activity') screenRefreshRef.current?.();
+        if (inMachine || at?.section === 'activity') screenRefreshRef.current?.({ fleetAsked: true });
         restartPollTimer();
       },
       onCheckUpdates: () => {
@@ -2829,7 +2829,7 @@ function App() {
         : machineCount > 0
           ? `on ${machineCount} ${machineCount === 1 ? 'machine' : 'machines'}`
           : null;
-      return subHeader('Search', { fact: searching ? 'Searching…' : where ? `${count} found ${where}` : null });
+      return subHeader('Search', { fact: searching ? 'Searching…' : where && count > 0 ? `${count} found ${where}` : null });
     }
     if (route.view === 'sync') {
       const folder = (filesMeta.syncFolders || []).find((f) => f.id === route.syncId);

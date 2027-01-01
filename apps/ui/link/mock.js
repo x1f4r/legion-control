@@ -36,7 +36,8 @@ import {
 //
 // Tests can set window.__LEGION_MOCK_FAIL_TOOLS__ to a list of tool names that then fail ("sys.info",
 // or "pi:sys.info" for one machine, "pi:tools" for its tool list), and call
-// window.__LEGION_MOCK_RESPAWN__(machine, name) to replace a program's processes with new ones.
+// window.__LEGION_MOCK_RESPAWN__(machine, name) to replace a program's processes with new ones, or
+// window.__LEGION_MOCK_START_JOB__(machine, name) to start something there from elsewhere.
 
 const isoAgo = (sec) => new Date(Date.now() - sec * 1000).toISOString();
 
@@ -2761,6 +2762,8 @@ export function createMockLink(mode = '') {
       group.members = (group.members || []).map((mem) => ({ pid: mem.pid + 1000, start_time: isoAgo(2) }));
       return true;
     };
+    window.__LEGION_MOCK_START_JOB__ = (machine, name) =>
+      machines[machine].jobs.unshift({ id: `j-${name}`, name, state: 'running', created: isoAgo(1), command: `make ${name}`, duration_s: 1, logs: '' });
     window.__LEGION_MOCK_TRIGGER_WINDOW_HIDDEN__ = () => {
       if (mockImmersiveActive) {
         mockImmersiveActive = false;

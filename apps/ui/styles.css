@@ -1723,6 +1723,13 @@ button.row:active {
   transition: color var(--quick) var(--ease), background-color var(--quick) var(--ease), transform var(--quick) var(--ease);
 }
 
+/* Beside a list in a narrow window the last one would be out of sight. */
+@container shell (min-width: 820px) and (max-width: 900px) {
+  .tabs button {
+    padding-inline: 9px;
+  }
+}
+
 /* The whole height of the strip takes the press, not only the shape one sees. */
 .tabs button::after {
   content: "";
@@ -1885,6 +1892,7 @@ button.row:active {
 
 /* Without motion the word says it instead. */
 @media (prefers-reduced-motion: reduce) {
+  .btn[aria-busy="true"][disabled],
   .btn[aria-busy="true"] {
     color: var(--spin, var(--text));
     opacity: 0.6;
@@ -2134,7 +2142,7 @@ input[type="search"]::-webkit-search-cancel-button {
   height: 26px;
   margin: 0;
   border-radius: 13px;
-  background: var(--line-strong);
+  background: var(--track, var(--line-strong));
   transition: background-color var(--quick) ease;
   cursor: pointer;
 }
@@ -2153,11 +2161,13 @@ input[type="search"]::-webkit-search-cancel-button {
 
 :root[data-theme="light"] .switch input {
   --knob: var(--bg);
+  --track: #7d838c;
 }
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) .switch input {
     --knob: var(--bg);
+    --track: #7d838c;
   }
 }
 
@@ -2577,7 +2587,8 @@ input[type="search"]::-webkit-search-cancel-button {
   max-height: calc(100% - var(--safe-top) - 24px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 26px var(--pad) calc(var(--safe-bottom) + 18px);
+  --sheet-end: calc(var(--safe-bottom) + 18px);
+  padding: 26px var(--pad) var(--sheet-end);
   border-radius: var(--radius-l) var(--radius-l) 0 0;
   background: var(--surface);
   color: var(--text);
@@ -2629,6 +2640,7 @@ input[type="search"]::-webkit-search-cancel-button {
   }
 
   .sheet {
+    --sheet-end: 22px;
     padding: 22px;
     width: min(440px, calc(100% - 32px));
     max-height: calc(100% - 48px);
@@ -2689,7 +2701,8 @@ input[type="search"]::-webkit-search-cancel-button {
   background: var(--faint);
 }
 
-.row .sub .progress {
+.row .sub .progress,
+.row .body > .progress {
   margin-top: 7px;
 }
 

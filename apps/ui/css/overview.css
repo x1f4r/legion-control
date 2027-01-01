@@ -572,6 +572,10 @@
     grid-area: 1 / 2 / 3 / 3;
   }
 
+  .ov-col + .ov-col-side > .label:first-child {
+    margin-top: 0;
+  }
+
   .ov-col-about {
     grid-area: 2 / 1;
   }

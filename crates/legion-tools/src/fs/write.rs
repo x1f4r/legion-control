@@ -77,6 +77,10 @@ struct WriteArgs {
     /// Require the existing file's BLAKE3 hash (`blake3:<hex>`) to match before writing.
     #[serde(default)]
     expect_hash: Option<String>,
+    /// With `append`, require the file to have exactly this many bytes before writing (0 also for a
+    /// missing file), so that a call repeated after a lost answer never adds its content twice.
+    #[serde(default)]
+    expect_size: Option<u64>,
     /// Create missing parent directories before writing.
     #[serde(default)]
     parents: bool,
@@ -118,6 +122,13 @@ async fn write(ctx: &Ctx, args: WriteArgs) -> Result<WriteResult, ToolError> {
             "Append uses the OS append flag so concurrent writers never lose data; use mode \"overwrite\" or fs.edit when you need expect_hash.",
         ));
     }
+    if args.mode != WriteMode::Append && args.expect_size.is_some() {
+        return Err(ErrorBody::new(
+            ErrorCode::InvalidArgs,
+            "fs.write takes expect_size only with mode \"append\".",
+        )
+        .with_hint("Use expect_hash to make sure of the file an overwrite replaces."));
+    }
     if args.content.len() > MAX_WRITE_CONTENT_BYTES {
         return Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
@@ -152,6 +163,7 @@ async fn write(ctx: &Ctx, args: WriteArgs) -> Result<WriteResult, ToolError> {
     let state_dir = ctx.paths().state_dir().to_path_buf();
     let mode = args.mode;
     let expect_hash = args.expect_hash;
+    let expect_size = args.expect_size;
     let parents = args.parents;
 
     run_blocking(ctx, "fs.write", move |cancel, _progress| {
@@ -160,9 +172,10 @@ async fn write(ctx: &Ctx, args: WriteArgs) -> Result<WriteResult, ToolError> {
         }
 
         // Hold the node-wide file-write lock across read-check-replace for `overwrite` (and
-        // `expect_hash`) so concurrent Legion calls cannot interleave. This guards against other
-        // Legion calls on this node, not against unrelated programs.
-        let _write_lock = if mode == WriteMode::Overwrite {
+        // `expect_hash`) and across look-and-append for `expect_size`, so concurrent Legion calls
+        // cannot interleave. This guards against other Legion calls on this node, not against
+        // unrelated programs.
+        let _write_lock = if mode == WriteMode::Overwrite || expect_size.is_some() {
             Some(acquire_write_lock(&state_dir, &cancel, "fs.write")?)
         } else {
             None
@@ -188,6 +201,9 @@ async fn write(ctx: &Ctx, args: WriteArgs) -> Result<WriteResult, ToolError> {
                         "Pass parents: true to create missing parent directories, or call fs.mkdir first.",
                     ));
                 }
+            }
+            if let Some(expected) = expect_size {
+                check_expected_size(&path, expected)?;
             }
             let (mut file, created) = match platform::open_append_create_new(&path, unix_mode) {
                 Ok(file) => (file, true),
@@ -316,6 +332,26 @@ async fn write(ctx: &Ctx, args: WriteArgs) -> Result<WriteResult, ToolError> {
         })
     })
     .await
+}
+
+/// Refuses an append to `path` unless it has `expected` bytes, or is missing when that is 0.
+fn check_expected_size(path: &Path, expected: u64) -> Result<(), ToolError> {
+    let size = match fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && expected == 0 => 0,
+        Err(error) => return Err(map_io_error("inspect", path, error)),
+    };
+    if size == expected {
+        return Ok(());
+    }
+    Err(ErrorBody::new(
+        ErrorCode::Conflict,
+        format!(
+            "{} has {size} bytes, not the {expected} in expect_size.",
+            path.display()
+        ),
+    )
+    .with_hint("Nothing was written. Look at the file again and go on from its size."))
 }
 
 /// Arguments of `fs.edit`.

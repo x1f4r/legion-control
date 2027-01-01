@@ -36,7 +36,7 @@ async function work({ link, on, name, doing, run }) {
   } catch (error) {
     if (error?.code !== 'cancelled') {
       works.patch(on, { failure: { name, error } });
-      if (!works.watched(on)) sayLate(`${doing.replace('…', '')} ${name} did not work.`, error);
+      if (!works.watched(on)) sayLate(`${doing.replace('…', '')}${doing.startsWith('Running') ? ' for' : ''} ${name} did not work.`, error);
     }
   } finally {
     works.patch(on, { ctrl: null, busy: null });

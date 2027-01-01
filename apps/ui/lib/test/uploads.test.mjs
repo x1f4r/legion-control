@@ -4,7 +4,13 @@ import { createUploads, groupUploads, numberedName } from '../../link/uploads.js
 
 const MIB = 1024 * 1024;
 
-/** A machine with the tools an upload uses. `hooks.before` and `hooks.after` lose answers. */
+// What fits an answer of 1 MiB as base64, which is all a machine reads at a time.
+const MAX_READ_BYTES = 768 * 1024 - 384;
+
+/**
+ * A machine with the tools an upload uses. `hooks.before` and `hooks.after` lose answers, and
+ * `hooks.old` makes it one from before `expect_size`.
+ */
 function fakeMachine(hooks = {}, os = 'linux') {
   const files = new Map();
   const dirs = new Set(['~']);
@@ -14,26 +20,32 @@ function fakeMachine(hooks = {}, os = 'linux') {
   };
   const tools = {
     'meta.version': () => ({ os }),
-    'fs.write'({ path, content, mode }) {
+    'fs.write'({ path, content, mode, expect_size }) {
       const bytes = Buffer.from(content, 'base64');
+      if (expect_size !== undefined) {
+        if (hooks.old) fail('invalid_args');
+        if (!files.has(path) && expect_size > 0) fail('not_found');
+        if ((files.get(path)?.length ?? 0) !== expect_size) fail('conflict');
+      }
       if (mode === 'create' && files.has(path)) fail('exists');
       files.set(path, mode === 'append' ? Buffer.concat([files.get(path) || Buffer.alloc(0), bytes]) : bytes);
       return { path, size: files.get(path).length };
     },
     'fs.stat'({ path }) {
+      if (dirs.has(path)) return { path, size: 4096 };
       return files.has(path) ? { path, size: files.get(path).length } : fail('not_found');
     },
     'fs.read'({ path, offset = 0, length }) {
       if (!files.has(path)) fail('not_found');
-      return { content: files.get(path).subarray(offset, offset + length).toString('base64') };
-    },
-    'fs.list'({ path }) {
-      const inside = [...files.keys(), ...dirs].filter((each) => each.startsWith(`${path}/`));
-      return { entries: inside.map((each) => ({ path: each })) };
+      return { content: files.get(path).subarray(offset, offset + Math.min(length, MAX_READ_BYTES)).toString('base64') };
     },
     'fs.move'({ from, to }) {
-      if (!files.has(from)) fail('not_found');
-      if (files.has(to)) fail('exists');
+      if (!files.has(from) && !dirs.has(from)) fail('not_found');
+      if (files.has(to) || dirs.has(to)) fail('exists');
+      if (dirs.delete(from)) {
+        dirs.add(to);
+        return {};
+      }
       files.set(to, files.get(from));
       files.delete(from);
       return {};
@@ -45,6 +57,7 @@ function fakeMachine(hooks = {}, os = 'linux') {
     },
     'fs.remove'({ path }) {
       files.delete(path);
+      dirs.delete(path);
       return {};
     },
   };
@@ -56,7 +69,7 @@ function fakeMachine(hooks = {}, os = 'linux') {
     await hooks.after?.(seen);
     return result;
   }
-  return { files, dirs, calls, call };
+  return { files, dirs, calls, call, tools };
 }
 
 const bytesOf = (size, seed = 1) => {
@@ -170,54 +183,97 @@ test('a lost answer never sends bytes twice, whether or not the piece arrived', 
   }
 });
 
-test('a piece that arrives late, after it was sent again, never ends in a whole file', async () => {
-  // The first piece is lost. It lands later, in place of the piece that is sent then, whose own
-  // answer is lost too: the size on disk is right and what is in the file is not.
-  let late = null;
-  const machine = fakeMachine({
-    before(c) {
-      if (c.tool !== 'fs.write') return;
-      if (c.number === 1) {
-        late = c.args;
-        throw offline;
-      }
-      if (late && c.args.content.length === late.content.length && c.args.content !== late.content) {
-        const before = machine.files.get(late.path);
-        machine.files.set(late.path, Buffer.concat([before, Buffer.from(late.content, 'base64')]));
+test('a piece that arrives late, at any time, never gets into the file', async () => {
+  for (const old of [false, true]) {
+    // The first piece is lost, and lands after as many further calls as `after` says, or in the end.
+    for (const after of [1, 2, 3, 4, 5, Infinity]) {
+      const what = `${old ? 'old' : 'new'} ${after}`;
+      let late = null;
+      let since = 0;
+      const land = () => {
+        try {
+          machine.tools['fs.write'](late);
+        } catch {
+          // Refused, and nobody hears of it.
+        }
         late = null;
-        throw offline;
-      }
-    },
-  });
-  const bytes = bytesOf(5 * MIB);
-  const { uploads, settled } = start(machine, { now: () => 0 });
-  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('film.mkv', bytes)] });
-  assert.equal((await settled(id)).error?.code, 'conflict');
-  assert.deepEqual([...machine.files.keys()], [], 'nothing of it stays');
-  await uploads.transferControl(id, 'resume');
-  assert.equal((await settled(id)).state, 'done');
-  assert.ok(machine.files.get('~/film.mkv').equals(Buffer.from(bytes)));
+      };
+      const machine = fakeMachine({
+        old,
+        before(c) {
+          const piece = c.tool === 'fs.write' && (!old || c.args.expect_size === undefined);
+          if (piece && late === null && since === 0) {
+            late = c.args;
+            throw offline;
+          }
+          if (late && (since += 1) === after) land();
+        },
+      });
+      const bytes = bytesOf(5 * MIB);
+      const { uploads, settled } = start(machine);
+      const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('film.mkv', bytes)] });
+      const item = await settled(id);
+      if (late) land();
+      assert.equal(item.error, null, what);
+      assert.ok(machine.files.get('~/film.mkv').equals(Buffer.from(bytes)), what);
+    }
+  }
 });
 
-test('a folder whose answer was lost is not made a second time', async () => {
+test('a small file is known again although a machine reads less than all of it at a time', async () => {
   const machine = fakeMachine({
     after(c) {
-      if (c.tool === 'fs.mkdir' && c.number === 1) throw offline;
+      if (c.tool === 'fs.write' && c.number === 1) throw offline;
     },
   });
   const { uploads, settled } = start(machine);
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('a.jpg', bytesOf(900_000))] });
+  assert.equal((await settled(id)).path, '~/a.jpg');
+  assert.deepEqual([...machine.files.keys()], ['~/a.jpg']);
+});
+
+test('the uploads of a share that is still held stay listed, so that Retry finds them', async () => {
+  let refuse = true;
+  const machine = fakeMachine({
+    before(c) {
+      if (refuse && c.args.path === '~/held') throw { code: 'denied', message: 'No.' };
+    },
+  });
+  let held = null;
+  const { uploads, settled } = start(machine, { isHeld: (batch) => batch === held });
+  const many = (from, count) => Array.from({ length: count }, (_, i) => fileOf(String(from + i), bytesOf(1)));
+  const share = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('held', bytesOf(1))] });
+  held = share.batch;
+  await settled(share.id);
+  for (const files of [many(0, 51), many(100, 1), many(200, 1)]) {
+    const { ids } = await uploads.upload({ machine: 'tower', dir: '~', files });
+    for (const id of ids) await settled(id);
+  }
+  refuse = false;
+  await uploads.transferControl(share.id, 'resume');
+  assert.equal((await settled(share.id)).state, 'done');
+});
+
+test('a folder whose answer was lost is not made a second time', async () => {
   const files = [{ file: fileOf('a', bytesOf(3)), path: 'trip/a' }];
-  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
-  assert.equal((await settled(id)).path, '~/trip');
-  assert.deepEqual([...machine.dirs], ['~', '~/trip']);
-  // A folder that was there before and holds something is never taken for the lost one.
+  for (const tool of ['fs.mkdir', 'fs.move']) {
+    const machine = fakeMachine({
+      after(c) {
+        if (c.tool === tool && c.number === 1) throw offline;
+      },
+    });
+    const { uploads, settled } = start(machine);
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
+    assert.equal((await settled(id)).path, '~/trip');
+    assert.deepEqual([...machine.dirs], ['~', '~/trip']);
+  }
+  // A folder that was there before is never taken for the lost one, also when it is empty.
   const other = fakeMachine({
     before(c) {
       if (c.tool === 'fs.mkdir' && c.number === 1) throw offline;
     },
   });
   other.dirs.add('~/trip');
-  other.files.set('~/trip/mine', Buffer.from('x'));
   const second = start(other);
   const sent = await second.uploads.upload({ machine: 'tower', dir: '~', files });
   assert.equal((await second.settled(sent.id)).path, '~/trip (2)');
@@ -462,10 +518,12 @@ test('an upload whose size the machine does not confirm is not done', async () =
 });
 
 test('cancelling a folder makes no further folders, and ends as done only when all of it is there', async () => {
-  for (const [blocked, state] of [[1, 'cancelled'], [2, 'cancelled'], [3, 'done']]) {
+  // The calls are: make the folder, name it, then make the two inside it. What was made under its
+  // hidden name is removed again.
+  for (const [blocked, state, calls] of [[1, 'cancelled', 2], [3, 'cancelled', 3], [4, 'done', 4]]) {
     let release;
     const held = new Promise((resolve) => (release = resolve));
-    const machine = fakeMachine({ before: (c) => (c.tool === 'fs.mkdir' && c.number === blocked ? held : undefined) });
+    const machine = fakeMachine({ before: (c) => (machine.calls.length === blocked ? held : undefined) });
     const ended = [];
     const { uploads, settled } = start(machine, { onSettled: (items) => ended.push(items) });
     const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [{ path: 'trip/a/' }, { path: 'trip/b/' }] });
@@ -473,7 +531,7 @@ test('cancelling a folder makes no further folders, and ends as done only when a
     await uploads.transferControl(id, 'cancel');
     release();
     assert.equal((await settled(id)).state, state);
-    assert.equal(machine.calls.length, blocked);
+    assert.equal(machine.calls.length, calls);
     assert.equal(ended.length, state === 'done' ? 1 : 0);
   }
 });

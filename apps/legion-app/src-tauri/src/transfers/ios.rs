@@ -25,7 +25,9 @@ use crate::transfers::file_policy::{
     can_open_file_name, make_room_in_open_cache, place_file_without_overwrite, sanitize_file_name,
 };
 use crate::transfers::ios_paths::{current_path, first_file, sweep};
-use crate::transfers::share::{NativeShare, is_share_path, parse_share_path, share_source_gone_error};
+use crate::transfers::share::{
+    NativeShare, is_share_path, parse_share_path, share_source_gone_error,
+};
 use crate::transfers::{
     BatchNotice, DeviceTransfer, FileUploadSource, PauseReason, PickedUploadFile,
     QueueNotificationSummary, TransferDirection, TransferManager, TransferPlatform,

@@ -859,11 +859,11 @@ export function ActivityView({
     [shownJobs, shownTransfers],
   );
 
-  const refreshActivityList = async () => {
+  const refreshActivityList = async ({ fleetAsked = false } = {}) => {
     await Promise.all([
       load(targetNames),
       typeof link?.transfers === 'function' ? link.transfers().catch(() => {}) : Promise.resolve(),
-      onRefreshFleet ? onRefreshFleet() : Promise.resolve(),
+      onRefreshFleet && !fleetAsked ? onRefreshFleet() : Promise.resolve(),
     ]);
   };
 
