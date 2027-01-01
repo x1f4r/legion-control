@@ -12,6 +12,9 @@ use std::process;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
+/// The service worker, which opens the interface while this machine is away.
+const WORKER: &str = "/sw.js";
+
 fn main() {
     if let Err(err) = generate() {
         eprintln!("legion-doors build.rs: {err}");
@@ -63,11 +66,18 @@ fn generate() -> Result<(), String> {
     );
     for (index, (web_path, bytes)) in files.iter().enumerate() {
         let mime = mime_for(web_path);
+        let bytes: &[u8] = bytes;
         let (pattern, bytes) = if *web_path == "/index.html" {
             let page = std::str::from_utf8(bytes).map_err(|e| format!("index.html: {e}"))?;
             (
                 "\"/\" | \"/index.html\"".to_owned(),
                 Cow::Owned(pin_links(page, &pinned, &entries).into_bytes()),
+            )
+        } else if *web_path == WORKER {
+            let code = worker_head(&build, &pinned, &entries).into_bytes();
+            (
+                format!("{web_path:?}"),
+                Cow::Owned([code.as_slice(), bytes].concat()),
             )
         } else {
             (format!("{web_path:?}"), Cow::Borrowed(bytes))
@@ -97,10 +107,7 @@ fn generate() -> Result<(), String> {
 fn pin_links(page: &str, pinned: &str, entries: &[(String, PathBuf)]) -> String {
     let mut page = page.to_owned();
     for (web_path, _) in entries {
-        if [".js", ".css", ".woff2"]
-            .iter()
-            .any(|end| web_path.ends_with(end))
-        {
+        if is_pinned(web_path) {
             page = page.replace(
                 &format!("=\"{web_path}\""),
                 &format!("=\"{pinned}{web_path}\""),
@@ -108,6 +115,26 @@ fn pin_links(page: &str, pinned: &str, entries: &[(String, PathBuf)]) -> String 
         }
     }
     page
+}
+
+fn is_pinned(web_path: &str) -> bool {
+    [".js", ".css", ".woff2"]
+        .iter()
+        .any(|end| web_path.ends_with(end))
+}
+
+/// The line in front of the worker: its build, and the addresses the page asks for.
+fn worker_head(build: &str, pinned: &str, entries: &[(String, PathBuf)]) -> String {
+    let files: Vec<String> = entries
+        .iter()
+        .filter(|(web_path, _)| web_path != WORKER)
+        .map(|(web_path, _)| match web_path.as_str() {
+            "/index.html" => "/".to_owned(),
+            path if is_pinned(path) => format!("{pinned}{path}"),
+            path => path.to_owned(),
+        })
+        .collect();
+    format!("self.LEGION_BUILD = {{ id: {build:?}, files: {files:?} }};\n")
 }
 
 fn gzip(bytes: &[u8]) -> Result<Vec<u8>, String> {

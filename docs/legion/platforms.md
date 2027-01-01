@@ -93,6 +93,7 @@ and any alternative here. An implementation gap stays open until it has an equiv
 | Background music and system controls | Native session | Native Now Playing | Media Session | Media Session | Media Session | Media Session |
 | Keep screen awake during video | Window flag | Idle timer | caffeinate | Display request | Portal or ScreenSaver | Screen Wake Lock |
 | Picture in picture | Native | WebKit | Web view | Web view | Web view | Browser API |
+| Opens while the machine is away | Yes | Yes | Yes | Yes | Yes | Yes, once connected |
 | Automatic app updates | APK when permitted | Apple distribution | App bundle | Per-user installer | AppImage only | Reload from node |
 
 - **Local control and pairing.** Mobile apps run in a sandbox without the node's system access.
@@ -244,6 +245,18 @@ reason under Technical details.
 published only by something like Tailscale Serve. The page asks for a bearer token once and keeps
 it for that origin. With a web manifest and icons it can be added to a home screen on iOS, iPadOS
 and Android, which is the way onto an iPhone or iPad without an Apple developer account.
+
+After the first connection a service worker (`apps/ui/sw.js`) keeps the interface's public files, so
+that it also opens while the machine is away and shows what was last known. An interface added to an
+iPhone's home screen would otherwise open to an error page without a button to try again. It cannot
+show an old interface: the page itself comes from the machine whenever the machine answers, and it
+names its files under a folder of its own build. Setting `[serve] ui = false`, or removing the token
+in Settings, removes the worker and what it kept. What it may not touch is in
+[security](security.md) (`TM-3.4`).
+
+There is deliberately no `share_target` and no `file_handlers` in the manifest. A share target has to
+be a page that accepts a `POST` from anywhere, so any web site could hand files to Legion, and the
+worker cannot tell such a request from the system's. The Android app has a real share target.
 
 ## Installing
 

@@ -82,7 +82,9 @@ export async function launchBrowser({ autoplay = false, extraArgs = [] } = {}) {
   });
   let closed = false;
   return {
-    newContext: (options) => browser.newContext(options),
+    // A service worker would answer for the door behind the back of `page.route`, and of a test that
+    // counts requests. The scenes about it ask for it.
+    newContext: (options) => browser.newContext({ serviceWorkers: 'block', ...options }),
     newPage: (options) => browser.newPage(options),
     async close() {
       if (closed) return;

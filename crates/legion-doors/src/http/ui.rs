@@ -206,6 +206,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_worker_lists_only_files_of_its_own_build() {
+        let none = HeaderMap::new();
+        let reply = serve("/sw.js", &none, false).unwrap();
+        // Kept by the browser it could never notice another build.
+        assert_eq!(reply.headers()[CACHE_CONTROL], "no-cache");
+        let worker = text(reply).await;
+        let head = worker.lines().next().unwrap();
+        assert!(head.contains(&format!("id: {BUILD:?}")), "{head}");
+        let (_, files) = head.split_once("files: [").unwrap();
+        let files: Vec<&str> = files.split('"').filter(|p| p.starts_with('/')).collect();
+        assert!(files.contains(&"/") && files.contains(&"/manifest.webmanifest"));
+        assert!(files.len() > 50 && !files.contains(&"/sw.js"));
+        for file in files {
+            let reply = serve(file, &none, false).unwrap();
+            assert_eq!(reply.status(), StatusCode::OK, "{file}");
+            assert!(reply.headers()[ETAG].to_str().unwrap().contains(BUILD));
+        }
+    }
+
+    #[tokio::test]
     async fn the_page_names_its_files_in_this_builds_folder_where_they_may_be_kept() {
         let none = HeaderMap::new();
         let page = text(serve("/", &none, false).unwrap()).await;

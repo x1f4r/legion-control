@@ -4,9 +4,13 @@ import { marksContentUnsupported } from '../lib/errors.js';
 import { createBrowserImmersive } from '../lib/immersive-browser.js';
 import { isFanOut } from '../lib/result.js';
 import { createSseParser } from '../lib/sse.js';
+import { forgetInterface, keepInterface } from './browser-door.js';
 
 const TOKEN_KEY = 'legion.token';
+const DOOR_KEY = 'legion.door';
 const DEFAULT_NETWORK_RETRY_DELAY_MS = 150;
+// What a proxy such as Tailscale Serve answers while `legion serve` is not running.
+const DOOR_IS_DOWN = new Set([502, 503, 504]);
 
 // Built-in read-only tools that are safe to retry once if the browser aborts an in-flight
 // localhost fetch during a host network-interface change (e.g. VPN connect, Wi-Fi switch, or
@@ -149,6 +153,25 @@ function writeToken(token) {
   try {
     if (token) localStorage.setItem(TOKEN_KEY, token);
     else localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+/** Who this browser was last connected as, without the token, for starting while the machine is away. */
+function readLastNode() {
+  try {
+    const node = JSON.parse(localStorage.getItem(DOOR_KEY));
+    return typeof node?.node === 'string' && node.node ? node : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastNode(node) {
+  try {
+    if (node) localStorage.setItem(DOOR_KEY, JSON.stringify(node));
+    else localStorage.removeItem(DOOR_KEY);
   } catch {
     // Ignore storage failures.
   }
@@ -444,6 +467,14 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
       noteCapabilityContact(tool, on, answer);
       return answer;
     }
+    if (!parsed && DOOR_IS_DOWN.has(res.status)) {
+      throw {
+        code: 'unreachable',
+        message: 'Could not reach the server.',
+        hint: 'Check that legion serve is running.',
+        machine: null,
+      };
+    }
     throw toError(parsed, res.status);
   }
 
@@ -548,26 +579,29 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
       const resolvedNode = whoami.node || health?.node || 'node';
       localNodeName = resolvedNode;
       localNodeBuild = version?.build ? String(version.build) : '';
-      return {
-        ready: true,
-        needs: null,
-        health,
-        nodes: [
-          {
-            node: resolvedNode,
-            principal: whoami.principal,
-            role: whoami.role,
-            via: 'http',
-            origin: window.location.origin,
-            version: version?.version || health?.version || '',
-            build: version?.build || null,
-            protocol: version?.protocol ?? 1,
-            whoami,
-          },
-        ],
+      const node = {
+        node: resolvedNode,
+        principal: whoami.principal,
+        role: whoami.role,
+        via: 'http',
+        origin: window.location.origin,
+        version: version?.version || health?.version || '',
+        build: version?.build || null,
+        protocol: version?.protocol ?? 1,
+        whoami,
       };
+      writeLastNode(node);
+      keepInterface();
+      return { ready: true, needs: null, health, nodes: [node] };
     } catch (err) {
+      const last = err?.code === 'unreachable' ? readLastNode() : null;
+      if (last) {
+        localNodeName = last.node;
+        localNodeBuild = last.build ? String(last.build) : '';
+        return { ready: true, needs: null, health, nodes: [{ ...last, reachable: false }] };
+      }
       if (err && err.status === 401) {
+        writeLastNode(null);
         return { ready: false, nodes: [], needs: 'token', health, error: err };
       }
       return { ready: false, nodes: [], needs: 'token', health, error: err };
@@ -607,6 +641,8 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
     token = '';
     cachedLocalTools = null;
     writeToken('');
+    writeLastNode(null);
+    await forgetInterface();
     if (unsupportedContentMachines.size > 0) {
       unsupportedContentMachines.clear();
       notifyContentSupport();
