@@ -1271,7 +1271,8 @@ export function SearchFiltersSheet({ size, changed, onApply, onClose }) {
 /** The files `tool` lists for a synced folder, and one action at a time on one of them. */
 function useSyncFiles({ syncFolder, localNode, link, folderChanges = null, onChanged, onClose }, known, tool, field) {
   const { busy, error, close, commit } = useCommit(onClose);
-  const [files, setFiles] = useState(known || null);
+  // An empty list may only mean that it did not come with the folder.
+  const [files, setFiles] = useState(known?.length ? known : null);
   const [unread, setUnread] = useState(null);
   const [reads, setReads] = useState(0);
   const [busyPath, setBusyPath] = useState('');
