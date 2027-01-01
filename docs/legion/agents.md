@@ -56,6 +56,51 @@ Long-lived MCP sessions watch the registry dynamically, so extension tools added
 `tools.d/` appear without restarting the session; full-mode sessions also emit
 `notifications/tools/list_changed` when `tools.d/` changes.
 
+### Long lists come as tables
+
+An answer is sent once, as one line of JSON text. (`structuredContent` is not sent as well: the
+protocol asks for it only from tools that declare an output schema, and many clients would show the
+model both.) Where an answer has a long list of entries, such as the files of `fs.list` or the
+services of `svc.list`, MCP sends the list as a table, which is about a third of the size for a
+large directory. Nothing is left out, and the answer begins with `tables`, a text that says how to
+read it:
+
+```json
+{
+  "tables": "A long list is a table in this answer, with nothing left out. …",
+  "path": "/usr/bin",
+  "entries": {
+    "columns": ["path", "size", "mtime", "kind", "mode", "target"],
+    "prefix": {"path": "/usr/bin/"},
+    "also": {"name": "the last part of path"},
+    "usual": {"kind": "file", "mode": "0755", "target": null},
+    "rows": [
+      ["bash", 1446024, "2026-02-05T09:55:13.000Z"],
+      ["sh", 4, "2026-02-05T09:55:13.000Z", "symlink", "0777", "dash"]
+    ]
+  },
+  "total": 2, "total_exact": true, "truncated": false
+}
+```
+
+- Each row has the values of `columns`, in that order.
+- A row that ends early has the `usual` values in the columns it leaves out: `bash` is a `file` with
+  the mode `0755`.
+- `null` means that the entry has no such field: `bash` has no `target`.
+- Put the `prefix` of a column before each of its values: the path is `/usr/bin/bash`.
+- `also` says how to get a field that has no column.
+
+`prefix`, `also` and `usual` are there only when the table uses them. The rule is the same for every
+tool, extension tools included, and for each machine of a fan-out. A list stays a plain list of
+objects when a table would save less than 500 bytes or less than a fifth, or when one of its entries
+has a field that is `null`. A program that reads answers over MCP therefore has to look whether
+`tables` is there. The command line (`--json`) and the HTTP API always give the plain form, which is
+what the rest of this documentation shows.
+
+A table makes each entry smaller, not the number of entries. For a directory of thousands, ask for
+less: `limit` and `offset` of `fs.list` page through it, and `fs.find` with `name`, `glob` or
+`categories` returns only what matches.
+
 ## Finding tools
 
 Use the same filters to narrow the tool list in a shell, over HTTP or in compact MCP.

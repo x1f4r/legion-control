@@ -14,6 +14,7 @@
 pub(crate) mod catalog;
 mod compact;
 mod events;
+mod table;
 
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -303,7 +304,7 @@ impl McpDoor {
             )
         };
         format!(
-            "Legion gives you the tools of the machine it runs on, and through `on` those of the other machines it can reach. {whoami}: it says who you act as here, your role, the directories file tools are confined to, and the tools you may use. {on}: a machine's name, a list of names, or \"all\"; leave it out to act on this machine. A failed call returns a JSON error object with a `code` to branch on and, usually, a `hint` saying what to do."
+            "Legion gives you the tools of the machine it runs on, and through `on` those of the other machines it can reach. {whoami}: it says who you act as here, your role, the directories file tools are confined to, and the tools you may use. {on}: a machine's name, a list of names, or \"all\"; leave it out to act on this machine. A long list in an answer comes as a table, and the answer says how to read it. A failed call returns a JSON error object with a `code` to branch on and, usually, a `hint` saying what to do."
         )
     }
 
@@ -670,12 +671,14 @@ impl McpDoor {
 }
 
 /// A tool's outcome as an MCP result: the JSON object as one line of text, which every client
-/// shows the model. It is not sent as structured content as well: no tool declares an output
-/// schema to check that against, and a client that passes on both would cost the model every
-/// byte twice. A failure (or a fan-out where every machine failed) is marked as an error.
-fn tool_result(outcome: RouteOutcome) -> CallToolResult {
+/// shows the model, its long lists as tables when `tables` is set. It is not sent as structured
+/// content as well: no tool declares an output schema to check that against, and a client that
+/// passes on both would cost the model every byte twice. A failure (or a fan-out where every
+/// machine failed) is marked as an error.
+fn tool_result(outcome: RouteOutcome, tables: bool) -> CallToolResult {
     let failed = outcome.all_failed();
     let text = match outcome.into_wire() {
+        Ok(value) if tables => table::text(value),
         Ok(value) => value.to_string(),
         Err(error) => serde_json::to_string(&error)
             .unwrap_or_else(|_| json!({"code": "internal", "message": error.message}).to_string()),
@@ -808,7 +811,11 @@ impl ServerHandler for McpDoor {
             )
             .await;
         }
-        Ok(tool_result(outcome).into())
+        // What the door itself says about the tools keeps its form: a JSON Schema has lists that
+        // mean nothing as tables.
+        let own = self.options.compact
+            && matches!(request.name.as_ref(), compact::TOOLS | compact::DESCRIBE);
+        Ok(tool_result(outcome, !own).into())
     }
 
     #[allow(
