@@ -240,3 +240,21 @@ export function formatBusyReasonLines(reasons) {
   if (!Array.isArray(reasons) || reasons.length === 0) return [];
   return reasons.map(formatBusyReasonLine).filter(Boolean);
 }
+
+// Colour, cursor and title sequences a program writes for a terminal.
+const TERMINAL_SEQUENCES =
+  /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|[@-Z\\-_])/g;
+
+/**
+ * A program's output as text: without terminal sequences, and with a line that was redrawn in place
+ * (a progress counter) shown as it last stood.
+ */
+export function cleanOutput(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(TERMINAL_SEQUENCES, '')
+    .replace(/\r+\n/g, '\n')
+    .split('\n')
+    .map((line) => (line.includes('\r') ? line.split('\r').filter(Boolean).at(-1) || '' : line))
+    .join('\n');
+}

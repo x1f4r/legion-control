@@ -1,9 +1,10 @@
-// Shared UI primitives: meters, notices, sheets, copy button, QR code, swipe rows, and result viewer.
+// Shared UI primitives: meters, notices, waiting and empty states, buttons that copy or ask twice,
+// output panes, swipe rows, menus, sheets, and the result viewer.
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import { formatErrorForDisplay } from '../lib/errors.js';
-import { clampPct, formatElapsed, meterLevel, tokenizeCode } from '../lib/format.js';
+import { clampPct, cleanOutput, formatElapsed, meterLevel, tokenizeCode } from '../lib/format.js';
 import { classifyRowSwipe } from '../lib/gestures.js';
 import { qrSvgData } from '../lib/qr.js';
 import { buildTraceGeometry, TRACE_WINDOW_MS } from '../lib/machine-monitor.js';
@@ -75,17 +76,163 @@ export function Trace({ samples, amber = false, windowMs = TRACE_WINDOW_MS }) {
   `;
 }
 
-// Inline progress bar for transfer and sync rows (uses CSSOM for --v to stay CSP-safe).
-export function ProgressBar({ value, className = '' }) {
+// How far along something is (uses CSSOM for --v to stay CSP-safe). It fills before the first paint
+// and slides from then on.
+export function ProgressBar({ value, className = '', label = 'Progress' }) {
   const ref = useRef(null);
   const pct = clampPct(value);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (ref.current) {
       ref.current.style.setProperty('--v', String(pct));
     }
   }, [pct]);
+  useAfterFirstPaint(() => {
+    if (ref.current) ref.current.classList.add('ease');
+  });
   const cls = ['progress', className].filter(Boolean).join(' ');
-  return html`<span ref=${ref} class=${cls} role="progressbar" aria-valuenow=${pct} aria-valuemin="0" aria-valuemax="100"><i></i></span>`;
+  return html`<span ref=${ref} class=${cls} role="progressbar" aria-label=${label} aria-valuenow=${pct} aria-valuemin="0" aria-valuemax="100"><i></i></span>`;
+}
+
+/**
+ * The first load of a list: still bars where the rows will be, so nothing jumps when they arrive.
+ * They show only after a moment, and a screen reader hears `label` only when the wait is a real one.
+ */
+export function Loading({ label = 'Loading', rows = 4 }) {
+  const [said, setSaid] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSaid(true), 400);
+    return () => window.clearTimeout(timer);
+  }, []);
+  return html`
+    <div class="loading">
+      <p class="sr-only" role="status">${said ? label : ''}</p>
+      <div aria-hidden="true">
+        ${Array.from({ length: rows }, (_, i) => html`<div key=${i} class="loading-row"><i></i><i></i></div>`)}
+      </div>
+    </div>
+  `;
+}
+
+/** An empty screen or list: what belongs here, and the one action that fills it. */
+export function Empty({ title, children = null, action = null }) {
+  return html`
+    <div class="empty">
+      <strong>${title}</strong>
+      ${children ? html`<p>${children}</p>` : null}
+      ${action
+        ? html`
+            <div class="empty-actions">
+              ${action.href
+                ? html`<a class="btn" href=${action.href}>${action.label}</a>`
+                : html`<button type="button" class="btn" onClick=${action.onClick}>${action.label}</button>`}
+            </div>
+          `
+        : null}
+    </div>
+  `;
+}
+
+/**
+ * An icon button for something that cannot be taken back, in a place a thumb can hit by accident.
+ * The first press turns it into its own confirmation, a red button with the word on it; the second
+ * does it. Pressing anything else, Escape, or four seconds turn it back.
+ */
+export function ConfirmButton({ icon, label, confirmLabel = label, onConfirm }) {
+  const [armedAt, setArmedAt] = useState(0);
+  const ref = useRef(null);
+  const armed = armedAt > 0;
+
+  useEffect(() => {
+    if (!armed) return undefined;
+    const disarm = () => setArmedAt(0);
+    const onPointer = (e) => {
+      if (!ref.current?.contains(e.target)) disarm();
+    };
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      disarm();
+    };
+    const timer = window.setTimeout(disarm, 4000);
+    document.addEventListener('pointerdown', onPointer, true);
+    document.addEventListener('keydown', onKey, true);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('pointerdown', onPointer, true);
+      document.removeEventListener('keydown', onKey, true);
+    };
+  }, [armed]);
+
+  function onClick(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!armed) {
+      setArmedAt(Date.now());
+      return;
+    }
+    // A double tap is one press that bounced, not a decision.
+    if (Date.now() - armedAt < 300) return;
+    setArmedAt(0);
+    onConfirm();
+  }
+
+  return html`
+    <button
+      ref=${ref}
+      type="button"
+      class=${armed ? 'btn small danger confirm' : 'btn icon'}
+      aria-label=${armed ? `${label}, press again` : label}
+      title=${armed ? undefined : label}
+      onClick=${onClick}
+    >
+      ${armed ? confirmLabel : html`<${Icon} name=${icon} />`}
+    </button>
+  `;
+}
+
+/**
+ * What a program printed. It follows the end while output arrives, until the person scrolls up to
+ * read, and `onEarlier` offers the part that was left out.
+ */
+export function Output({ text, label = 'Output', emptyText = 'It printed nothing.', onEarlier = null, earlierBusy = false }) {
+  const ref = useRef(null);
+  const following = useRef(true);
+  const shown = useMemo(() => cleanOutput(text).replace(/\n+$/, ''), [text]);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el && following.current) el.scrollTop = el.scrollHeight;
+  }, [shown]);
+
+  return html`
+    <section class="output" aria-label=${label}>
+      <header class="output-head">
+        <h3>${label}</h3>
+        ${onEarlier
+          ? html`
+              <button type="button" class="btn small quiet" aria-busy=${earlierBusy ? 'true' : undefined} onClick=${onEarlier}>
+                Show earlier
+              </button>
+            `
+          : null}
+        ${shown ? html`<${CopyButton} text=${shown} label="Copy output" iconOnly=${true} />` : null}
+      </header>
+      ${shown
+        ? html`
+            <pre
+              ref=${ref}
+              class="out wrap"
+              tabindex="0"
+              onScroll=${(e) => {
+                const el = e.currentTarget;
+                following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+              }}
+            >${shown}</pre>
+          `
+        : html`<p class="output-empty">${emptyText}</p>`}
+    </section>
+  `;
 }
 
 export function Notice({
@@ -98,6 +245,7 @@ export function Notice({
   technical,
   deviceNoun,
   onDismiss,
+  onRetry,
 }) {
   const isTech =
     typeof technical === 'boolean'
@@ -131,7 +279,7 @@ export function Notice({
     <div class=${cls} role="status">
       <strong>${machine}${heading}</strong>
       ${detail ? html`<span><${CodeText} text=${detail} /></span>` : null}
-      ${canRepair || typeof onDismiss === 'function'
+      ${canRepair || typeof onRetry === 'function' || typeof onDismiss === 'function'
         ? html`
             <div class="actions">
               ${canRepair
@@ -144,10 +292,12 @@ export function Notice({
                       Pair again
                     </button>
                   `
-                : null}
+                : typeof onRetry === 'function'
+                  ? html`<button type="button" class="btn small" onClick=${onRetry}>Try again</button>`
+                  : null}
               ${typeof onDismiss === 'function'
                 ? html`
-                    <button type="button" class="btn small" onClick=${onDismiss}>Dismiss</button>
+                    <button type="button" class="btn small quiet" onClick=${onDismiss}>Dismiss</button>
                   `
                 : null}
             </div>
@@ -171,7 +321,7 @@ export function OlderMachineNote({ machine, version = null, build = null, missin
       ${technical
         ? html`
             <p class="older-note-tech mono">
-              ${verLabel ? `${verLabel} · ` : ''}Missing: ${missing.join(', ')}
+              ${verLabel ? `${verLabel}. ` : ''}Missing: ${missing.join(', ')}
             </p>
           `
         : null}
@@ -193,24 +343,24 @@ export function CopyButton({ text, label = 'Copy', iconOnly = false }) {
     }
   }
 
+  const said = html`<span class="sr-only" role="status">${copied ? 'Copied' : ''}</span>`;
+
   if (iconOnly) {
     return html`
-      <button
-        type="button"
-        class="btn icon"
-        aria-label=${copied ? 'Copied' : label}
-        title=${copied ? 'Copied' : label}
-        onClick=${onCopy}
-      >
-        <${Icon} name="copy" />
+      <button type="button" class="btn icon" aria-label=${label} title=${label} onClick=${onCopy}>
+        <${Icon} name=${copied ? 'check' : 'copy'} />
       </button>
+      ${said}
     `;
   }
 
+  // Both words share one cell, so the button keeps its width when it answers.
   return html`
-    <button type="button" class="btn small" onClick=${onCopy}>
-      ${copied ? 'Copied' : label}
+    <button type="button" class="btn small copy" aria-label=${label} onClick=${onCopy}>
+      <span class=${copied ? 'copy-out' : ''} aria-hidden="true">${label}</span>
+      <span class=${copied ? '' : 'copy-out'} aria-hidden="true">Copied</span>
     </button>
+    ${said}
   `;
 }
 
@@ -240,9 +390,12 @@ export function QrCode({ text, label = 'Invite QR code' }) {
   `;
 }
 
-// Wraps a list row so a leftward pointer swipe reveals one or more action buttons.
+// Wraps a list row so dragging it left uncovers one or more actions. The row follows the finger, and
+// settles open or closed when it lets go.
 export function SwipeRow({ actionLabel, onAction, actions = null, disabled = false, children }) {
   const [open, setOpen] = useState(false);
+  const [moving, setMoving] = useState(false);
+  const rowRef = useRef(null);
   const startRef = useRef(null);
   const suppressClickRef = useRef(false);
 
@@ -251,38 +404,73 @@ export function SwipeRow({ actionLabel, onAction, actions = null, disabled = fal
     : actionLabel
       ? [{ label: actionLabel, onAction, tone: 'danger' }]
       : [];
+  const usable = !disabled && resolvedActions.length > 0;
+  const shown = usable && (open || moving);
+
+  const actionsWidth = () => rowRef.current?.querySelector('.swipe-actions')?.offsetWidth || 0;
+  const slide = (px) => rowRef.current?.style.setProperty('--swipe', `${Math.round(px)}px`);
+
+  // Where the row rests: uncovered as far as its actions are wide, or closed.
+  useLayoutEffect(() => {
+    if (!moving) slide(shown ? -actionsWidth() : 0);
+  }, [moving, shown]);
+
+  // An open row closes when the person turns to something else, as they expect of any menu.
+  useEffect(() => {
+    if (!open) return undefined;
+    const onPointer = (e) => {
+      if (!rowRef.current?.contains(e.target)) setOpen(false);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointer, true);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onPointer, true);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
 
   function onPointerDown(e) {
-    if (disabled || resolvedActions.length === 0 || e.button > 0) return;
-    startRef.current = { x: e.clientX, y: e.clientY, id: e.pointerId };
+    if (!usable || e.button > 0) return;
+    startRef.current = { x: e.clientX, y: e.clientY, id: e.pointerId, dragging: false };
+  }
+
+  function onPointerMove(e) {
+    const start = startRef.current;
+    if (!start || start.id !== e.pointerId) return;
+    const dx = e.clientX - start.x;
+    const dy = e.clientY - start.y;
+    if (!start.dragging) {
+      if (Math.abs(dx) < 8 || Math.abs(dx) < Math.abs(dy) * 1.2 || (!open && dx > 0)) return;
+      start.dragging = true;
+      setMoving(true);
+    }
+    const width = actionsWidth();
+    const at = Math.min(0, (open ? -width : 0) + dx);
+    // Past the actions the row gives way less and less.
+    slide(width && at < -width ? -width + (at + width) / 4 : at);
   }
 
   function onPointerUp(e) {
     const start = startRef.current;
     startRef.current = null;
     if (!start || start.id !== e.pointerId) return;
-    const dx = e.clientX - start.x;
-    const dy = e.clientY - start.y;
-    const decision = classifyRowSwipe({ dx, dy, currentlyOpen: open });
-    if (decision === 'reveal') {
-      e.stopPropagation();
-      suppressClickRef.current = true;
-      window.setTimeout(() => {
-        suppressClickRef.current = false;
-      }, 0);
-      setOpen(true);
-    } else if (decision === 'close') {
-      e.stopPropagation();
-      suppressClickRef.current = true;
-      window.setTimeout(() => {
-        suppressClickRef.current = false;
-      }, 0);
-      setOpen(false);
-    }
+    setMoving(false);
+    const decision = classifyRowSwipe({ dx: e.clientX - start.x, dy: e.clientY - start.y, currentlyOpen: open });
+    if (decision !== 'reveal' && decision !== 'close') return;
+    e.stopPropagation();
+    suppressClickRef.current = true;
+    window.setTimeout(() => {
+      suppressClickRef.current = false;
+    }, 0);
+    setOpen(decision === 'reveal');
   }
 
   function onPointerCancel() {
     startRef.current = null;
+    setMoving(false);
   }
 
   function onClickCapture(e) {
@@ -296,15 +484,17 @@ export function SwipeRow({ actionLabel, onAction, actions = null, disabled = fal
 
   return html`
     <div
-      class="swipe-row"
+      ref=${rowRef}
+      class=${moving ? 'swipe-row moving' : 'swipe-row'}
       data-no-swipe="true"
       onPointerDown=${onPointerDown}
+      onPointerMove=${onPointerMove}
       onPointerUp=${onPointerUp}
       onPointerCancel=${onPointerCancel}
       onClickCapture=${onClickCapture}
     >
       ${children}
-      ${open && !disabled && resolvedActions.length > 0
+      ${shown
         ? html`
             <div class="swipe-actions">
               ${resolvedActions.map((act) => {
@@ -661,12 +851,48 @@ export function Sheet({ title, onClose, children, className = '' }) {
     };
   }, []);
 
-  function onScrimClick(e) {
-    if (e.target === e.currentTarget) onCloseRef.current();
+  // The press has to start on the scrim too, so that selecting text and letting go outside the sheet
+  // does not close it.
+  const pressedScrim = useRef(false);
+  const dragRef = useRef(null);
+
+  // On a phone the sheet hangs on its handle: pull it down and it goes.
+  function onGripDown(e) {
+    if (e.button > 0 || e.pointerType === 'mouse') return;
+    dragRef.current = { y: e.clientY, at: e.timeStamp, id: e.pointerId };
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    sheetRef.current.classList.add('dragging');
+  }
+
+  function onGripMove(e) {
+    if (dragRef.current?.id !== e.pointerId) return;
+    sheetRef.current.style.setProperty('--drag', `${Math.max(0, e.clientY - dragRef.current.y)}px`);
+  }
+
+  function onGripUp(e) {
+    const drag = dragRef.current;
+    dragRef.current = null;
+    if (drag?.id !== e.pointerId) return;
+    const sheet = sheetRef.current;
+    const pulled = e.clientY - drag.y;
+    const speed = pulled / Math.max(1, e.timeStamp - drag.at);
+    sheet.classList.remove('dragging');
+    if (e.type === 'pointerup' && (pulled > sheet.offsetHeight / 3 || (pulled > 24 && speed > 0.5))) {
+      onCloseRef.current();
+    }
+    sheet.style.setProperty('--drag', '0px');
   }
 
   return html`
-    <div class="scrim" onClick=${onScrimClick}>
+    <div
+      class="scrim"
+      onPointerDown=${(e) => {
+        pressedScrim.current = e.target === e.currentTarget;
+      }}
+      onClick=${(e) => {
+        if (e.target === e.currentTarget && pressedScrim.current) onCloseRef.current();
+      }}
+    >
       <div
         ref=${sheetRef}
         class=${className ? `sheet ${className}` : 'sheet'}
@@ -675,6 +901,14 @@ export function Sheet({ title, onClose, children, className = '' }) {
         aria-labelledby=${titleId}
         tabIndex="-1"
       >
+        <div
+          class="sheet-grip"
+          aria-hidden="true"
+          onPointerDown=${onGripDown}
+          onPointerMove=${onGripMove}
+          onPointerUp=${onGripUp}
+          onPointerCancel=${onGripUp}
+        ></div>
         <h2 id=${titleId}>${title}</h2>
         ${children}
       </div>
@@ -693,10 +927,10 @@ export function WakeSheet({ sheet, onConfirm, onRetry, onDismiss }) {
     return html`
       <${Sheet} title=${`Waking ${machineName}…`} onClose=${onDismiss}>
         <p class="wake-elapsed">${formatElapsed(elapsedS || 0)}</p>
+        <p>The wake signal has already been sent.</p>
         <div class="actions">
           <button type="button" class="btn full" onClick=${onDismiss}>Stop waiting</button>
         </div>
-        <p class="wake-note">The wake signal has already been sent.</p>
       <//>
     `;
   }
@@ -704,7 +938,7 @@ export function WakeSheet({ sheet, onConfirm, onRetry, onDismiss }) {
   if (phase === 'timeout') {
     return html`
       <${Sheet} title=${`${machineName} did not answer`} onClose=${onDismiss}>
-        <p>It has been 3 minutes. It may need longer to start, or waking it may not be working.</p>
+        <p>It has had 3 minutes. It may need longer, or waking it may not work.</p>
         <div class="actions">
           <button type="button" class="btn" onClick=${onDismiss}>Not now</button>
           <button type="button" class="btn primary full" onClick=${onRetry}>Try again</button>
@@ -726,7 +960,7 @@ export function WakeSheet({ sheet, onConfirm, onRetry, onDismiss }) {
   }
 
   return html`
-    <${Sheet} title=${`${machineName} is off.`} onClose=${onDismiss}>
+    <${Sheet} title=${`${machineName} is off`} onClose=${onDismiss}>
       ${continueText ? html`<p class="wake-then">${continueText}</p>` : null}
       <div class="actions">
         <button type="button" class="btn" onClick=${onDismiss}>Not now</button>
