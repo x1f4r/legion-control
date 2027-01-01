@@ -90,14 +90,15 @@ pub fn names_fold_equivalent(a: &OsStr, b: &OsStr, fs: FsNameBehavior) -> bool {
     fold_names(a, fs) == fold_names(b, fs)
 }
 
-/// `text`, a name or a path, in the form that is the same for all names `fs` takes for one.
+/// `text`, a name or a path, in the form that is the same for all names `fs` takes for one. Letters
+/// are composed, so that in a pattern `?` and `[à-ü]` still stand for one.
 pub fn fold_names(text: &str, fs: FsNameBehavior) -> String {
     match (fs.unicode_normalizing, fs.case_insensitive) {
         (true, true) => {
             let decomposed: String = text.nfd().collect();
-            decomposed.to_lowercase().nfd().collect()
+            decomposed.to_lowercase().nfc().collect()
         }
-        (true, false) => text.nfd().collect(),
+        (true, false) => text.nfc().collect(),
         (false, true) => text.to_lowercase(),
         (false, false) => text.to_owned(),
     }

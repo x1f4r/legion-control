@@ -1927,6 +1927,14 @@ fn a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost() {
     assert_eq!(kept["deleted"], 1, "{kept}");
     assert_eq!(fs::read(src.join("back/a")).unwrap(), b"newer");
 
+    // A folder without letters in it does not tell whether case counts. The one above it does.
+    write_all(&tower.home(), &[("1/Build/3", "three")]);
+    if !tower.home().join("P").exists() {
+        fs::create_dir(tower.home().join("1/9")).unwrap();
+        ok(&rpc.transfer(json!({"from": "~/1", "to": "~/1/9", "exclude": ["build/"]})));
+        assert!(tower.home().join("1/9/Build/3").exists());
+    }
+
     // What is there is left alone by skip and rename, and new files only add to the source.
     write_all(
         &tower.home().join("q"),
@@ -2138,6 +2146,20 @@ fn what_a_listing_does_not_name_is_not_taken_for_absent() {
         let lost = &error["details"]["source_entries"];
         assert_eq!(lost, &json!(["src/deep/a"]), "{error}");
         assert_eq!(fs::read(p.join("src/Deep/a")).unwrap(), b"one");
+    }
+
+    // The source holds a folder of its own name, written in the other form of the same letter.
+    let (own, inner) = ("caf\u{e9}", "cafe\u{301}/a");
+    write_all(
+        &p,
+        &[("caf\u{e9}/a", "one"), ("caf\u{e9}/cafe\u{301}/a", "in")],
+    );
+    if p.join(inner).exists() {
+        let args = json!({"from": format!("~/p/{own}"), "to": "~/p"});
+        let error = refused(&transfer(&tower, args, &[]));
+        let lost = &error["details"]["source_entries"];
+        assert_eq!(lost, &json!([inner]), "{error}");
+        assert_eq!(fs::read(p.join("caf\u{e9}/a")).unwrap(), b"one");
     }
 }
 

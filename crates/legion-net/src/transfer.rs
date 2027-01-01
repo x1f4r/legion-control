@@ -4113,18 +4113,12 @@ fn lost_from_source(
     } else {
         return Ok(None);
     };
-    // Where case is ignored, a path may be written in other letters than the listing has.
-    let as_listed = way
-        .as_ref()
-        .is_some_and(|way| way.is_empty() || to.holds(EXACT).contains(way));
-    let names = if as_listed {
-        EXACT
-    } else {
-        names_at(
-            [from.stat.parent_case_insensitive],
-            [from.stat.parent_unicode_normalizing],
-        )
-    };
+    // A path may be written in other letters than the listing has, and an entry of the source may
+    // name the source's own folder in others again.
+    let names = names_at(
+        [from.stat.parent_case_insensitive],
+        [from.stat.parent_unicode_normalizing],
+    );
     let way = way.map(|way| fold_names(&way, names));
     let is_own = |path: &String| {
         // Where the source is cannot be told, or it is all of it.
@@ -4137,13 +4131,14 @@ fn lost_from_source(
     };
 
     // Nothing is known of what is in the source there when its folder is not even listed.
-    let blind = !as_listed
-        && !way.as_ref().is_some_and(|way| {
-            let mut folders = to.folders();
-            folders.any(|folder| fold_names(folder, names) == *way)
-        });
+    let blind = !way.as_ref().is_some_and(|way| {
+        let mut folders = to.folders();
+        way.is_empty() || folders.any(|folder| fold_names(folder, names) == *way)
+    });
+    // A folder without a letter in its names does not tell, and then the one it is in does.
+    let case = |stat: &StatReply| stat.case_insensitive.or(stat.parent_case_insensitive);
     let names = names_at(
-        [from.stat.case_insensitive, to.stat.case_insensitive],
+        [case(from.stat), case(to.stat)],
         [from.stat.unicode_normalizing, to.stat.unicode_normalizing],
     );
     let there = to.holds(names);
@@ -4152,14 +4147,17 @@ fn lost_from_source(
         .iter()
         .map(|pattern| fold_names(pattern, names))
         .collect();
-    let excluded = ExcludeMatcher::compile(&folded)?;
+    // A pattern such as `[Z-a]` is none any more when it is folded, and may hide anything.
+    let excluded = ExcludeMatcher::compile(&folded).ok();
     let may_hide = |path: &str| {
         blind
             || skipped.contains(NOT_ALL_NAMED)
             || path
                 .match_indices('/')
                 .any(|(at, _)| skipped.contains(&path[..at]))
-            || excluded.leaves_out(path, false)
+            || excluded
+                .as_ref()
+                .is_none_or(|excluded| excluded.leaves_out(path, false))
             || path.split('/').any(legion_xfer::is_legion_internal_name)
     };
     // A folder only adds to what is there, unless the plan removes something for it.
@@ -4191,12 +4189,6 @@ fn lost_from_source(
         because,
     }))
 }
-
-/// A file system where two names are one only when they are written the same.
-const EXACT: FsNameBehavior = FsNameBehavior {
-    case_insensitive: false,
-    unicode_normalizing: false,
-};
 
 /// Which names may be one, by what each folder asked says of letter case and of Unicode forms. One
 /// that does not say may ignore both.
@@ -6587,6 +6579,18 @@ mod tests {
         exclude: &[&str],
         folds: Option<bool>,
     ) -> Option<(Vec<String>, bool)> {
+        overwritten_from("/p/src", sent, there, skipped, exclude, folds)
+    }
+
+    /// The same of a source at `from`.
+    fn overwritten_from(
+        from: &str,
+        sent: &str,
+        there: &[&str],
+        skipped: &[&str],
+        exclude: &[&str],
+        folds: Option<bool>,
+    ) -> Option<(Vec<String>, bool)> {
         let entry = |path: &str, kind| Entry {
             path: path.to_owned(),
             kind,
@@ -6628,7 +6632,7 @@ mod tests {
             ..StatReply::default()
         };
         let plan = legion_xfer::plan::plan(&source, &dest, &PlanOptions::default());
-        let (from, to) = (end("/p/src"), end("/p"));
+        let (from, to) = (end(from), end("/p"));
         let side = |end, listing| Tree {
             end,
             stat: &stat,
@@ -6644,6 +6648,22 @@ mod tests {
         )
         .unwrap()
         .map(|lost| (lost.paths, lost.unseen))
+    }
+
+    #[test]
+    fn the_name_of_the_source_in_it_is_its_own_in_any_form_that_may_be_one() {
+        let lost = |own: &str, sent: &str, folds| {
+            let path = format!("/p/{own}");
+            overwritten_from(&path, sent, &[own, &format!("{own}/a")], &[], &[], folds).is_some()
+        };
+        for folds in [None, Some(true)] {
+            assert!(lost("caf\u{e9}", "cafe\u{301}/a", folds), "{folds:?}");
+            assert!(lost("cafe\u{301}", "caf\u{e9}/a", folds), "{folds:?}");
+            assert!(lost("Src", "sRC/a", folds), "{folds:?}");
+            assert!(!lost("src", "other/a", folds), "{folds:?}");
+        }
+        assert!(!lost("caf\u{e9}", "cafe\u{301}/a", Some(false)));
+        assert!(!lost("Src", "sRC/a", Some(false)));
     }
 
     #[test]
@@ -6684,6 +6704,14 @@ mod tests {
         assert_eq!(overwritten("src/deep/a", src, &[], &["Deep/"], exact), None);
         // A pattern for folders says nothing of a file.
         assert_eq!(overwritten("src/deep", src, &[], &["deep/"], exact), None);
+        // One that says nothing when it is folded may hide anything, and a class of letters that
+        // can be written in two forms only what it names.
+        let class = |sent, pattern| overwritten(sent, src, &[], &[pattern], None);
+        assert_eq!(class("src/b", "[Z-a]*"), hit("src/b"));
+        assert_eq!(class("src/a", "[\u{e0}-\u{fc}]*"), None);
+        let written_apart = "src/e\u{301}t";
+        assert_eq!(class(written_apart, "[\u{e0}-\u{fc}]*"), hit(written_apart));
+        assert_eq!(overwritten("src/b", src, &[], &["[Z-a]*"], exact), None);
     }
 
     #[test]
