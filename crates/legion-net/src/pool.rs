@@ -1763,7 +1763,8 @@ impl Fleet {
             ForwardAuth::NeedsRemoteEffect { principal, policy } => {
                 if relayed {
                     // Cannot inspect the final target's tool list through a relay before forwarding,
-                    // so its effect is unknown here and only a `*` role may forward it.
+                    // so its effect is not known here and only a `*` role may forward it. The last
+                    // relay can, and decides by its own policy.
                     policy
                         .authorize_name(&principal, &call.tool, None, node.paths())
                         .map_err(|err| err.with_machine(&here))?;
@@ -2613,10 +2614,11 @@ impl Fleet {
 
 #[derive(Clone)]
 enum ForwardAuth {
-    /// Authorized locally by the local tool spec or a wildcard `*` role.
+    /// Authorized by this node's own spec of the tool.
     Authorized { principal: String },
     /// Tool does not exist in this node's registry; check the target's reported effect before
-    /// sending `call`.
+    /// sending `call`, whoever calls: not even a `*` role may use a tool whose effect this version
+    /// does not know.
     NeedsRemoteEffect {
         principal: String,
         policy: Arc<Policy>,
@@ -2793,21 +2795,15 @@ fn authorize_principal_with_policy(
         });
     }
     // Tool exists only on the target (or does not exist).
-    match policy.authorize_name(principal, tool_name, None, node.paths()) {
-        Ok(_) => Ok(ForwardAuth::Authorized {
-            principal: principal.to_owned(),
-        }),
-        Err(denied) => {
-            if policy.could_allow_with_remote_effect(principal, tool_name) {
-                Ok(ForwardAuth::NeedsRemoteEffect {
-                    principal: principal.to_owned(),
-                    policy: Arc::clone(policy),
-                })
-            } else {
-                Err(denied.with_machine(here))
-            }
-        }
+    if let Err(denied) = policy.authorize_name(principal, tool_name, None, node.paths())
+        && !policy.could_allow_with_remote_effect(principal, tool_name)
+    {
+        return Err(denied.with_machine(here));
     }
+    Ok(ForwardAuth::NeedsRemoteEffect {
+        principal: principal.to_owned(),
+        policy: Arc::clone(policy),
+    })
 }
 
 fn authorize_pipe_open(
@@ -4255,7 +4251,11 @@ mod tests {
             while let Ok(Some(line)) = lines.next_line().await {
                 let req: Request = serde_json::from_str(&line).unwrap();
                 let seen_hops = req.params["hops"].as_u64().unwrap_or(0);
-                let reply = Response::ok(req.id, json!({"seen_hops": seen_hops}));
+                let result = match req.method.as_str() {
+                    "tools" => json!({"tools": []}),
+                    _ => json!({"seen_hops": seen_hops}),
+                };
+                let reply = Response::ok(req.id, result);
                 server_w
                     .write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes())
                     .await
@@ -4312,6 +4312,244 @@ mod tests {
 
         fleet.close().await;
         server_task.await.unwrap();
+    }
+
+    /// Calls the tool it is given on `pi`, as a tool that reaches another machine by itself does.
+    struct ReachTool {
+        spec: ToolSpec,
+        fleet: Fleet,
+    }
+
+    impl Tool for ReachTool {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+
+        fn call<'a>(
+            &'a self,
+            ctx: &'a Ctx,
+            args: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                let tool = args["tool"].as_str().unwrap();
+                self.fleet
+                    .call_remote(ctx, "pi", tool, json!({}), EventSink::discard())
+                    .await
+            })
+        }
+    }
+
+    /// A machine `pi` whose tools, each a name and an effect, a test can change while the session
+    /// with it is open.
+    struct ChangingPeer {
+        _dir: tempfile::TempDir,
+        fleet: Fleet,
+        node: Node,
+        tools: Arc<Mutex<Vec<(&'static str, &'static str)>>>,
+        /// What was asked of it: a method, and the tool of a call.
+        asked: Arc<Mutex<Vec<String>>>,
+        /// Whether it leaves a request for its tools unanswered.
+        silent: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ChangingPeer {
+        async fn new() -> ChangingPeer {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::under(dir.path());
+            std::fs::create_dir_all(paths.config_dir()).unwrap();
+            let write = |name: &str, text: &str| {
+                std::fs::write(paths.config_file(name), text).unwrap();
+            };
+            write("node.toml", "name = \"laptop\"\n");
+            write("fleet.toml", "[machines.pi]\nssh = \"pi.example\"\n");
+            write(
+                "policy.toml",
+                "[principals.star]\nrole = \"everything\"\n[roles.everything]\nallow = [\"*\"]\n\
+                 [principals.reader]\nrole = \"reader\"\n[roles.reader]\nallow = [\"effect:read\"]\n",
+            );
+            let fleet = Fleet::new(&paths);
+            let mut registry = Registry::new();
+            registry.add(ReachTool {
+                spec: ToolSpec {
+                    name: "test.reach".to_owned(),
+                    description: "Calls a tool on pi via Fleet::call_remote.".to_owned(),
+                    effect: Effect::Read,
+                    input_schema: json!({"type": "object"}),
+                },
+                fleet: fleet.clone(),
+            });
+            let node = Node::new(paths.clone(), registry);
+
+            let tools = Arc::new(Mutex::new(Vec::new()));
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let (client_r, client_w) = tokio::io::split(client);
+            let (server_r, mut server_w) = tokio::io::split(server);
+            let (serves, logs, quiet) = (tools.clone(), asked.clone(), silent.clone());
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(server_r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request: Request = serde_json::from_str(&line).unwrap();
+                    let tool = request.params["tool"].as_str().unwrap_or_default();
+                    logs.lock()
+                        .unwrap()
+                        .push(format!("{} {tool}", request.method).trim_end().to_owned());
+                    let result = match request.method.as_str() {
+                        "hello" => json!({
+                            "node": "pi", "node_explicit": true, "version": "0.1.0",
+                            "protocol": PROTOCOL, "os": "linux", "arch": "x86_64", "systems": [],
+                        }),
+                        "tools" if quiet.load(Ordering::SeqCst) => continue,
+                        "tools" => {
+                            let tools = serves.lock().unwrap();
+                            let specs: Vec<Value> = tools
+                                .iter()
+                                .map(|(name, effect)| {
+                                    json!({
+                                        "name": name, "description": "", "effect": effect,
+                                        "input_schema": {"type": "object"},
+                                    })
+                                })
+                                .collect();
+                            json!({"tools": specs})
+                        }
+                        "call" => json!({"ran": tool}),
+                        _ => continue,
+                    };
+                    let reply = serde_json::to_string(&Response::ok(request.id, result)).unwrap();
+                    server_w
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    server_w.flush().await.unwrap();
+                }
+            });
+            let session = Session::open_io(
+                client_r,
+                client_w,
+                "pi",
+                None,
+                Duration::from_secs(5),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let fleet_file = node.config().get::<FleetFile>().unwrap();
+            fleet.install_test_session("pi", fleet_file.machine("pi").unwrap(), session);
+            asked.lock().unwrap().clear();
+            ChangingPeer {
+                _dir: dir,
+                fleet,
+                node,
+                tools,
+                asked,
+                silent,
+            }
+        }
+
+        /// What comes of `who` calling a tool on `pi` itself, and of a tool here that does.
+        async fn outcomes(&self, who: &str, tool: &str) -> [Result<Value, ErrorCode>; 2] {
+            let as_who = |mut call: Call| {
+                call.as_principal = Some(who.to_owned());
+                call
+            };
+            let direct = as_who(Call::new(Door::Cli, tool, json!({})));
+            let within = as_who(Call::new(Door::Cli, "test.reach", json!({"tool": tool})));
+            [
+                self.fleet.call_machine(&self.node, "pi", direct).await,
+                self.node.call(within).await,
+            ]
+            .map(|outcome| outcome.map_err(|error| error.code))
+        }
+
+        fn take_asked(&self) -> Vec<String> {
+            std::mem::take(&mut self.asked.lock().unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn nobody_has_a_tool_forwarded_whose_effect_this_version_does_not_know() {
+        let peer = ChangingPeer::new().await;
+        *peer.tools.lock().unwrap() = vec![("moon.walk", "exec"), ("moon.look", "read")];
+
+        let ran = |tool: &str| Ok(json!({"ran": tool}));
+        for who in ["owner", "star"] {
+            assert_eq!(
+                peer.outcomes(who, "moon.walk").await,
+                [ran("moon.walk"), ran("moon.walk")]
+            );
+        }
+        assert_eq!(
+            peer.outcomes("reader", "moon.look").await,
+            [ran("moon.look"), ran("moon.look")]
+        );
+        assert_eq!(
+            peer.outcomes("reader", "moon.walk").await,
+            [Err(ErrorCode::Denied), Err(ErrorCode::Denied)]
+        );
+        let asked = peer.take_asked();
+        assert_eq!(asked[0], "tools");
+        assert!(
+            asked[1..].iter().all(|what| what.starts_with("call ")),
+            "the tools of a session are asked for once: {asked:?}"
+        );
+
+        // A tool that the machine has gained since then is no reason to send its call unseen.
+        peer.tools.lock().unwrap().push(("moon.shine", "future"));
+        for (who, code) in [
+            ("owner", ErrorCode::Unsupported),
+            ("star", ErrorCode::Denied),
+            ("reader", ErrorCode::Denied),
+        ] {
+            assert_eq!(
+                peer.outcomes(who, "moon.shine").await,
+                [Err(code), Err(code)],
+                "{who}"
+            );
+        }
+        assert_eq!(peer.take_asked(), ["tools"]);
+
+        // What the machine does not list, it answers for itself to whoever may call everything.
+        assert_eq!(
+            peer.outcomes("owner", "moon.gone").await,
+            [ran("moon.gone"), ran("moon.gone")]
+        );
+        assert_eq!(
+            peer.outcomes("reader", "moon.gone").await,
+            [Err(ErrorCode::Denied), Err(ErrorCode::Denied)]
+        );
+        peer.fleet.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_does_not_wait_for_the_tools_another_one_asked_for() {
+        let peer = ChangingPeer::new().await;
+        peer.silent.store(true, Ordering::SeqCst);
+        let call = || Call::new(Door::Cli, "moon.walk", json!({}));
+        let (first, second) = (call(), call());
+        let (stop_first, stop_second) = (first.cancel.clone(), second.cancel.clone());
+        let run = |call: Call| {
+            let (fleet, node) = (peer.fleet.clone(), peer.node.clone());
+            tokio::spawn(async move { fleet.call_machine(&node, "pi", call).await })
+        };
+        let first = run(first);
+        while peer.asked.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let second = run(second);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop_second.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(30), second)
+            .await
+            .expect("it waits for the first call")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert!(!first.is_finished());
+        stop_first.cancel();
+        first.abort();
+        peer.fleet.close().await;
     }
 
     struct PipeOpenTool {

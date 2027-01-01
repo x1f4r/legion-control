@@ -683,7 +683,8 @@ impl Policy {
     ///
     /// A tool whose effect is [`Effect::Unknown`] is refused to everybody, `*` or not: no rule was
     /// written with it in mind. The owner, who is denied nothing, is told that this version is too
-    /// old for it.
+    /// old for it. Only a tool of another machine can have that effect, so a caller that can ask
+    /// that machine for the effect has to, also for a principal that `None` would do for.
     pub fn authorize_name(
         &self,
         principal: &str,

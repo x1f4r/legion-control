@@ -481,9 +481,10 @@ log:
   next node.
 - The target node resolves that principal in **its own** `policy.toml` and decides independently.
   If the target does not name that principal, it gets `nobody` and the call fails with `denied`.
-- If a forwarded call names an extension tool that exists only on the target and whose effect the
-  forwarding node cannot determine, the forwarding node fails closed unless its policy denies no
-  effects and allows `*`.
+- If a forwarded call names an extension tool that exists only on the target, the forwarding node
+  asks the target for its effect. An effect of a newer version is refused for every role. When the
+  effect cannot be determined, as behind a relay, the forwarding node fails closed unless its policy
+  denies no effects and allows `*`.
 
 ## The audit log
 
