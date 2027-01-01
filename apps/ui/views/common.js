@@ -985,7 +985,7 @@ export function WakeSheet({ sheet, onConfirm, onRetry, onDismiss }) {
 
   return html`
     <${Sheet} title=${`${machineName} is off`} onClose=${onDismiss}>
-      ${continueText ? html`<p class="wake-then">${continueText}</p>` : null}
+      ${continueText ? html`<p>${continueText}</p>` : null}
       <div class="actions">
         <button type="button" class="btn" onClick=${onDismiss}>Not now</button>
         <button type="button" class="btn primary full" onClick=${onConfirm}>
