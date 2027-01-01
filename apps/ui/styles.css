@@ -2828,6 +2828,16 @@ input[type="search"]::-webkit-search-cancel-button {
   background: color-mix(in srgb, var(--bad) 18%, var(--raised));
 }
 
+/* A file fills the window, and an open sheet must not hide that something failed. At the top the
+   message covers neither's buttons. */
+.app:has(.viewer:not(.pip-active)) .toast-banner,
+.app:has(.scrim) .toast-banner.error {
+  position: fixed;
+  z-index: 60;
+  top: calc(var(--safe-top) + 64px);
+  bottom: auto;
+}
+
 .toast-banner > span {
   overflow-wrap: anywhere;
   flex: 1;

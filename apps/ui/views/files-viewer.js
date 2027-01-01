@@ -35,8 +35,9 @@ import { buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
 import { TEXT_CHUNK_BYTES, textPage } from '../lib/text-reader.js';
 import { formatBytePair, formatBytes, formatRelativeTime } from '../lib/format.js';
 import { createFullscreenController, formatSpeed, PLAYBACK_SPEEDS, queueNeighbors } from '../lib/player.js';
-import { Meter, Sheet } from './common.js';
+import { Meter, Sheet, writeClipboard } from './common.js';
 import { FileNameSingle } from './file-name.js';
+import { sayLate } from './kept.js';
 import { MusicPlayer, VideoPlayer } from './player.js';
 import { TextReader } from './text-reader.js';
 
@@ -176,20 +177,13 @@ function menuRow(label, onClick, className = 'row') {
 }
 
 function CopyRow({ text, label }) {
-  const [copied, setCopied] = useState(false);
+  const [said, setSaid] = useState('');
   useEffect(() => {
-    if (!copied) return undefined;
-    const timer = window.setTimeout(() => setCopied(false), 1400);
+    if (!said) return undefined;
+    const timer = window.setTimeout(() => setSaid(''), 1400);
     return () => window.clearTimeout(timer);
-  }, [copied]);
-  return menuRow(copied ? 'Copied' : label, async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-    } catch {
-      // The clipboard needs a secure page. Nothing was copied, so the label stays.
-    }
-  });
+  }, [said]);
+  return menuRow(said || label, async () => setSaid((await writeClipboard(text)) ? 'Copied' : 'Could not copy'));
 }
 
 export function FilesViewer({
@@ -217,7 +211,6 @@ export function FilesViewer({
   onToggleStar,
   onTogglePin,
   onSendTo,
-  onDownload,
   onOpenExternally,
   onRename,
   onDelete,
@@ -376,6 +369,10 @@ export function FilesViewer({
   // The file key of an in-place open still waiting for the other app, so a second press made
   // before the button says it is busy is ignored too.
   const openingInPlaceKeyRef = useRef(null);
+  // The file whose download has not been answered yet, so a second press does not fetch it twice.
+  const downloadingKeyRef = useRef(null);
+  // The open that was asked for last, so Cancel reaches one that has no transfer yet.
+  const openAskRef = useRef(null);
   const playbackRef = useRef({ key: fileKey, time: 0, wantPlay: false });
   const pendingResumeRef = useRef(null);
   const recoveryRef = useRef({ key: fileKey, lastAttemptAt: 0, inFlight: false });
@@ -410,8 +407,8 @@ export function FilesViewer({
       window.clearTimeout(noticeTimerRef.current);
       noticeTimerRef.current = null;
     }
-    setViewerNotice({ key: fileKey, text, tone });
-    if (tone !== 'error') {
+    setViewerNotice({ key: activeFileKeyRef.current, text, tone });
+    if (tone === 'neutral') {
       noticeTimerRef.current = window.setTimeout(() => {
         noticeTimerRef.current = null;
         setViewerNotice((prev) => (prev && prev.text === text ? null : prev));
@@ -451,8 +448,16 @@ export function FilesViewer({
         noticeTimerRef.current = null;
       }
       revokeActiveMintedUrl();
+      // No file is open any more: an answer that comes now is late for every one of them.
+      activeFileKeyRef.current = null;
     };
   }, []);
+
+  /** Says what did not work, also over the next file, and outside the viewer once it is closed. */
+  function sayFailed(what, err) {
+    if (activeFileKeyRef.current === null) sayLate(what, err);
+    else showViewerNotice(`${what} ${plainErrorMessage(err, '', { technical, deviceNoun })}`.trim(), 'error');
+  }
 
   function applyImgTransform() {
     const el = imgRef.current;
@@ -839,6 +844,8 @@ export function FilesViewer({
       if (openingInPlaceKeyRef.current === targetKey) return;
       openingInPlaceKeyRef.current = targetKey;
     }
+    const ask = { key: targetKey };
+    openAskRef.current = ask;
     const startedAt = Date.now();
     const holdOpeningLabel = async () => {
       const wait = MIN_OPENING_LABEL_MS - (Date.now() - startedAt);
@@ -886,6 +893,10 @@ export function FilesViewer({
       }
 
       const res = await invokeOpen();
+      if (ask.cancelled) {
+        if (res?.id) link.transferControl?.(res.id, 'cancel').catch(() => {});
+        return;
+      }
       await holdOpeningLabel();
       if (activeFileKeyRef.current !== targetKey) return;
 
@@ -920,8 +931,15 @@ export function FilesViewer({
       // Simple mock/caller that resolved without a queued transfer id.
       setOpenState(makeIdleOpenState(targetKey));
     } catch (err) {
+      if (ask.cancelled || err?.code === 'cancelled') {
+        setOpenState((prev) => (prev.key === targetKey && openAskRef.current === ask ? makeIdleOpenState(targetKey) : prev));
+        return;
+      }
       await holdOpeningLabel();
-      if (activeFileKeyRef.current !== targetKey) return;
+      if (activeFileKeyRef.current !== targetKey) {
+        sayFailed(`${name} did not open in another app.`, err);
+        return;
+      }
       const errObj =
         err && typeof err === 'object' && typeof err.message === 'string'
           ? keepLocalMark(err, {
@@ -953,6 +971,7 @@ export function FilesViewer({
 
   async function handleCancelOpen() {
     const id = activeOpen.transferId;
+    if (openAskRef.current?.key === fileKey) openAskRef.current.cancelled = true;
     setOpenState(makeIdleOpenState(fileKey));
     if (id && typeof link?.transferControl === 'function') {
       try {
@@ -987,35 +1006,31 @@ export function FilesViewer({
     }
   }
 
-  function handleDownloadClick() {
-    if (!caps?.hasDownload || !onDownload) return;
-    setOpenState((prev) => (prev.status === 'error' ? makeIdleOpenState(fileKey) : prev));
-    const result = onDownload(effectiveEntry);
-    showViewerNotice('Downloading. See Activity.');
-    if (result && typeof result.catch === 'function') {
-      result.catch((err) => {
-        if (activeFileKeyRef.current === fileKey) {
-          showViewerNotice(
-            plainErrorMessage(err, "Couldn't start download.", { technical, deviceNoun }),
-            'error',
-          );
-        }
-      });
+  async function handleDownloadClick() {
+    const targetKey = fileKey;
+    if (!can.download || downloadingKeyRef.current === targetKey) return;
+    downloadingKeyRef.current = targetKey;
+    setOpenState((prev) => (prev.status === 'error' ? makeIdleOpenState(targetKey) : prev));
+    showViewerNotice('Starting the download…', 'waiting');
+    try {
+      await link.download({ machine, path, name, size: effectiveEntry.size, mime: effectiveEntry.mime });
+      if (activeFileKeyRef.current !== targetKey) return;
+      // A browser keeps its own list of downloads; they are not in Activity.
+      showViewerNotice(link.kind === 'http' ? 'Downloading.' : 'Downloading. See Activity.');
+    } catch (err) {
+      if (err?.code !== 'cancelled') sayFailed(`${name} was not downloaded.`, err);
+      else if (activeFileKeyRef.current === targetKey) setViewerNotice(null);
+    } finally {
+      if (downloadingKeyRef.current === targetKey) downloadingKeyRef.current = null;
     }
   }
 
   async function handleReveal() {
     if (!canReveal || typeof link?.revealLocalFile !== 'function') return;
-    const targetKey = fileKey;
     try {
       await link.revealLocalFile({ machine, path });
     } catch (err) {
-      if (activeFileKeyRef.current === targetKey) {
-        showViewerNotice(
-          plainErrorMessage(err, "Couldn't show this file in its folder.", { technical, deviceNoun }),
-          'error',
-        );
-      }
+      sayFailed(`${name} could not be shown in its folder.`, err);
     }
   }
 
@@ -2227,7 +2242,7 @@ export function FilesViewer({
   const isGone = isFileNotFoundError(mediaError) || isFileNotFoundError(activeText.error);
   const can = {
     open: allowExternalOpen && !isGone,
-    download: Boolean(caps?.hasDownload && onDownload) && !isGone,
+    download: Boolean(caps?.hasDownload) && !isGone,
     send: Boolean((caps?.hasTransfer || caps?.hasDownload) && onSendTo) && !isGone,
     star: Boolean(caps?.hasFavWrite && onToggleStar) && (!isGone || isStarred),
     pin: Boolean(caps?.hasFavWrite && onTogglePin) && (!isGone || isPinned),
@@ -2235,9 +2250,8 @@ export function FilesViewer({
     rename: Boolean(caps?.hasMove && onRename) && !isGone,
     remove: Boolean(caps?.hasRemove && onDelete) && !isGone,
   };
-  const openBusy = activeOpen.status === 'starting' || activeOpen.status === 'downloading';
   const openingInPlace = activeOpen.status === 'opening';
-  const staging = openBusy || activeOpen.status === 'paused';
+  const staging = ['starting', 'downloading', 'paused'].includes(activeOpen.status);
 
   const ACTIONS = {
     open: {
@@ -2545,13 +2559,14 @@ export function FilesViewer({
       note = {
         text: viewerNotice.text,
         error: viewerNotice.tone === 'error',
+        late: viewerNotice.tone === 'waiting',
         actions: [],
-        dismiss: () => setViewerNotice(null),
+        dismiss: viewerNotice.tone === 'waiting' ? null : () => setViewerNotice(null),
       };
     }
     if (!note) return null;
     return html`
-      <div class=${note.error ? 'viewer-open-banner error' : 'viewer-open-banner'} role=${note.error ? 'alert' : 'status'}>
+      <div class=${`viewer-open-banner${note.error ? ' error' : ''}${note.late ? ' late' : ''}`} role=${note.error ? 'alert' : 'status'}>
         <span class="viewer-open-banner-copy">
           ${note.text}
           ${note.hint ? html`<small>${note.hint}</small>` : null}
@@ -2725,7 +2740,7 @@ export function FilesViewer({
                                 <button
                                   type="button"
                                   title="Open in another app"
-                                  disabled=${openBusy}
+                                  disabled=${staging}
                                   aria-busy=${openingInPlace ? 'true' : null}
                                   onClick=${handleOpenExternally}
                                 >
@@ -2858,14 +2873,11 @@ export function FilesViewer({
                       videoZoomAction.toggle?.();
                     })
                   : null}
-                ${offScreen('open') && !openBusy && !openingInPlace
+                ${offScreen('open') && !staging && !openingInPlace
                   ? menuRow('Open in another app', () => runOutsideFullscreen(handleOpenExternally))
                   : null}
                 ${offScreen('download')
-                  ? menuRow('Download', () => {
-                      setMoreOpen(false);
-                      handleDownloadClick();
-                    })
+                  ? menuRow('Download', () => runOutsideFullscreen(handleDownloadClick))
                   : null}
                 ${offScreen('send')
                   ? menuRow('Send to', () => runOutsideFullscreen(() => onSendTo([effectiveEntry])))

@@ -501,6 +501,10 @@
   animation: viewer-appear var(--move) var(--ease);
 }
 
+.viewer-open-banner.late {
+  animation: late-in var(--quick) 400ms both;
+}
+
 .viewer.paper .viewer-open-banner {
   background: var(--raised);
 }

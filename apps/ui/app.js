@@ -3041,7 +3041,7 @@ function App() {
   // Keep the list and its controls stationary. Share the folder title row for
   // confirmations, leaving the full message area available for errors.
   const inFolderTitle = (isFilesFolder || (wide && isFilesRoot && filesMeta.machine)) &&
-    !filesSelecting && visibleToast && visibleToast.tone !== 'error' &&
+    !filesSelecting && !route.viewer && !musicOverlayOpen && visibleToast && visibleToast.tone !== 'error' &&
     (!visibleToast.actionLabel || visibleToast.actionHref === '#/activity');
   const transferSummary = inFolderTitle && visibleToast.summary;
   const banner = visibleToast
@@ -3451,18 +3451,6 @@ function App() {
               deviceNoun=${deviceNoun}
               technical=${Boolean(settings.technical)}
               onClose=${closeMusicOverlay}
-              onDownload=${
-                typeof link?.download === 'function'
-                  ? (item) =>
-                      link.download({
-                        machine: musicState.machine,
-                        path: item.path,
-                        name: item.name,
-                        size: item.size,
-                        mime: item.mime,
-                      })
-                  : null
-              }
               onOpenExternally=${
                 typeof link?.openExternally === 'function'
                   ? (item) =>

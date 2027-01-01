@@ -1846,7 +1846,7 @@ browserTest(
     await page.locator('.list a.row', { hasText: 'Poster.jpg' }).click();
     await page.locator('.viewer').getByText('Legion on studio needs an update to show pictures here.').waitFor();
     await page.locator('.viewer').getByRole('button', { name: 'Download', exact: true }).click();
-    await page.locator('.toast-banner', { hasText: /Downloading Poster\.jpg/ }).waitFor();
+    await page.locator('.viewer-open-banner', { hasText: 'Downloading.' }).waitFor();
     await page.locator('.viewer-top button[aria-label="Close"]').click();
     await page.locator('.viewer').waitFor({ state: 'hidden' });
     const dismissBtn = page.locator('.toast-banner button[aria-label="Dismiss"]');

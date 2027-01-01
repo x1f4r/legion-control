@@ -342,7 +342,7 @@ export function OlderMachineNote({ machine, version = null, build = null, missin
 
 // A page over plain http has no clipboard of its own, and a browser may refuse it. Selecting the text
 // and asking for a copy still works there.
-async function writeClipboard(text) {
+export async function writeClipboard(text) {
   try {
     await navigator.clipboard.writeText(text);
     return true;
