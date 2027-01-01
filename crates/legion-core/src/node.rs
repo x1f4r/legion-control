@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
+use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,6 +21,13 @@ use crate::paths::Paths;
 use crate::policy::Policy;
 use crate::registry::{Registry, SourceCheck};
 use crate::tool::Tool;
+
+/// How often a running call looks whether its paired device was removed, which is as often as a
+/// running stream does.
+const PAIRING_RECHECK: Duration = Duration::from_secs(2);
+/// A removal is confirmed this many times, this far apart, before it ends a running call, so a file
+/// caught half written by an editor does not.
+const PAIRING_CONFIRM: (usize, Duration) = (2, Duration::from_millis(200));
 
 static BUILD: OnceLock<&'static str> = OnceLock::new();
 
@@ -329,7 +337,9 @@ impl Node {
     /// the tool, and appends the call to the audit log, whatever came of it.
     ///
     /// `policy.toml` is read for every call, so an edit applies to the next one. A file that does
-    /// not parse fails the call; nothing falls back to a default that could allow more.
+    /// not parse fails the call; nothing falls back to a default that could allow more. So is the
+    /// list of paired devices, for a call that came from one: a removed device is refused, and a
+    /// call it has running is stopped.
     ///
     /// Cancelling `call.cancel` cancels the tool's context, and the call ends with what the tool
     /// returns within [`CANCEL_GRACE`], or as `cancelled` when it has not returned by then.
@@ -480,8 +490,83 @@ impl Node {
         }
     }
 
+    /// Whether the paired device a session belongs to may still ask for anything, `Ok` for a session
+    /// without one.
+    ///
+    /// Removing a device ends its sessions, but one can outlive that: its process could not be
+    /// ended, or the removal came from another machine. So each request asks, as it asks the
+    /// policy. [`Node::call`] does so itself; a door asks before answering anything else, and a
+    /// router before forwarding a call.
+    pub fn check_pairing(&self, pairing_id: Option<&str>) -> Result<(), ErrorBody> {
+        let Some(pairing_id) = pairing_id else {
+            return Ok(());
+        };
+        let checked = match self.inner.registry.pairing_check() {
+            Some(check) => check(&self.inner.paths, &self.inner.config, pairing_id),
+            None => Err(ErrorBody::new(
+                ErrorCode::Internal,
+                "This node has no way to tell whether the paired device was removed, so its call is refused.",
+            )),
+        };
+        checked.map_err(|error| error.with_machine(self.name()))
+    }
+
+    /// Does `work`, which is a call of `tool`, and ends it when the paired device it came from is
+    /// removed before it is done: `cancel` is cancelled, and after [`CANCEL_GRACE`] at the latest the
+    /// call fails as `denied`, whatever it has come to by then.
+    pub async fn while_paired<T>(
+        &self,
+        tool: &str,
+        pairing_id: Option<&str>,
+        cancel: &CancellationToken,
+        work: impl Future<Output = Result<T, ErrorBody>>,
+    ) -> Result<T, ErrorBody> {
+        let Some(pairing_id) = pairing_id else {
+            return work.await;
+        };
+        if self.inner.registry.finishes_unpaired(tool) {
+            return work.await;
+        }
+        tokio::pin!(work);
+        let mut error = tokio::select! {
+            biased;
+            result = &mut work => return result,
+            error = self.unpaired(pairing_id) => error,
+        };
+        cancel.cancel();
+        let _ = tokio::time::timeout(CANCEL_GRACE, &mut work).await;
+        if error.code == ErrorCode::Denied {
+            error.message = format!(
+                "The paired device this call to {tool} came from has been removed, so the call was stopped."
+            );
+        }
+        Err(error)
+    }
+
+    /// Waits until the paired device may no longer use its session, and returns why.
+    async fn unpaired(&self, pairing_id: &str) -> ErrorBody {
+        let (confirmations, pause) = PAIRING_CONFIRM;
+        loop {
+            tokio::time::sleep(PAIRING_RECHECK).await;
+            let mut checked = self.check_pairing(Some(pairing_id));
+            for _ in 0..confirmations {
+                if checked.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(pause).await;
+                checked = self.check_pairing(Some(pairing_id));
+            }
+            if let Err(error) = checked {
+                return error;
+            }
+        }
+    }
+
     /// Everything [`Node::call`] does but the audit: the principal, once known, and the outcome.
     async fn run(&self, name: &str, call: Call) -> (Option<String>, Result<Value, ErrorBody>) {
+        if let Err(error) = self.check_pairing(call.pairing_id.as_deref()) {
+            return (call.pinned, Err(error));
+        }
         let policy = match self.inner.config.get::<Policy>() {
             Ok(policy) => policy,
             Err(error) => return (call.pinned, Err(error)),
@@ -525,19 +610,24 @@ impl Node {
             hops: call.hops,
             credential_expires: call.credential_expires,
         };
-        let work = tool.call(&ctx, call.args);
-        tokio::pin!(work);
-        let result = tokio::select! {
-            result = &mut work => result,
-            () = call.cancel.cancelled() => {
-                // The tool sees the same token through its context. A result it had ready when the
-                // cancel came, or returns after cleaning up, is the call's result.
-                match tokio::time::timeout(CANCEL_GRACE, &mut work).await {
-                    Ok(result) => result,
-                    Err(_) => Err(cancelled(&call.tool)),
+        let work = async {
+            let work = tool.call(&ctx, call.args);
+            tokio::pin!(work);
+            tokio::select! {
+                result = &mut work => result,
+                () = call.cancel.cancelled() => {
+                    // The tool sees the same token through its context. A result it had ready when
+                    // the cancel came, or returns after cleaning up, is the call's result.
+                    match tokio::time::timeout(CANCEL_GRACE, &mut work).await {
+                        Ok(result) => result,
+                        Err(_) => Err(cancelled(&call.tool)),
+                    }
                 }
             }
         };
+        let result = self
+            .while_paired(&call.tool, ctx.pairing_id.as_deref(), &call.cancel, work)
+            .await;
         (Some(principal), result)
     }
 

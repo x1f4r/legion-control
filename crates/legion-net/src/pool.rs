@@ -1274,7 +1274,9 @@ impl Fleet {
                     Ok((direct_machine.to_owned(), direct_entry.clone(), relayed))
                 }) {
                 Ok((direct_machine, direct_entry, relayed)) => {
-                    self.forward_authorized(
+                    let pairing_id = call.pairing_id.clone();
+                    let cancel = call.cancel.clone();
+                    let forward = self.forward_authorized(
                         node,
                         machine,
                         &direct_machine,
@@ -1282,8 +1284,9 @@ impl Fleet {
                         relayed,
                         call,
                         auth,
-                    )
-                    .await
+                    );
+                    node.while_paired(&tool, pairing_id.as_deref(), &cancel, forward)
+                        .await
                 }
                 Err(err) => Err(err),
             };
@@ -2730,6 +2733,8 @@ fn authorize_for_forward(
     call: &Call,
 ) -> Result<ForwardAuth, (Option<String>, ErrorBody)> {
     let here = node.name();
+    node.check_pairing(call.pairing_id.as_deref())
+        .map_err(|err| (call.pinned.clone(), err))?;
     let policy = node
         .config()
         .get::<Policy>()

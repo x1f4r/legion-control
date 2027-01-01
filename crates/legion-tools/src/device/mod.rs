@@ -67,6 +67,7 @@ pub const DEFAULT_SSH_PORT: u16 = 22;
 /// `device.endpoint`, `device.roles`) and registers `devices.toml`.
 pub fn register(registry: &mut Registry) {
     registry.add_document::<registry::DevicesFile>();
+    registry.set_pairing_check(registry::check_pairing, &["device.remove"]);
     registry.add_fn(
         "device.invite",
         Effect::Admin,
@@ -6484,6 +6485,17 @@ role = \"owner\"
             one.to_toml_string().len() - "version = 1\n".len()
         };
         let mut near_one_mib = DevicesFile::default();
+        // The device that removes `x` is paired itself, or none of its calls would be answered.
+        let caller_id = "bb".repeat(16);
+        near_one_mib.devices.insert(
+            caller_id.clone(),
+            FleetDevice {
+                name: "caller".to_owned(),
+                public_key: ed25519_public_key_from_seed(&[0xbb; 32]),
+                principal: long_owner.clone(),
+                ..live_dev.clone()
+            },
+        );
         near_one_mib.devices.insert(live_id.clone(), live_dev);
         let init_count = ((MAX_DEVICES_TOML_BYTES - 2500) / per_tomb) as u32;
         for i in 0..init_count {
@@ -6547,7 +6559,7 @@ role = \"owner\"
 
         let mut rm_call = Call::new(Door::Cli, "device.remove", json!({"id": live_id}));
         rm_call.pinned = Some(long_owner.clone());
-        rm_call.pairing_id = Some("bb".repeat(16));
+        rm_call.pairing_id = Some(caller_id);
         let rm_res = h
             .node
             .call(rm_call)

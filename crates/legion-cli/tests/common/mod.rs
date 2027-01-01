@@ -204,8 +204,28 @@ impl Home {
     pub fn session(&self, args: &[&str]) -> Session {
         let mut full = vec!["rpc"];
         full.extend_from_slice(args);
-        let mut child = self
-            .command(&full)
+        self.session_from(&mut self.command(&full))
+    }
+
+    /// The session a paired device has: `legion rpc` behind the command its key is limited to.
+    pub fn device_session(&self, principal: &str, device: &str, pairing: &str) -> Session {
+        let root = self.legion_home().to_string_lossy().into_owned();
+        let mut command = self.command(&[
+            "gate",
+            "--as",
+            principal,
+            "--device",
+            device,
+            "--pairing",
+            pairing,
+            "--home",
+            &root,
+        ]);
+        self.session_from(command.env("SSH_ORIGINAL_COMMAND", "legion rpc"))
+    }
+
+    fn session_from(&self, command: &mut Command) -> Session {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
