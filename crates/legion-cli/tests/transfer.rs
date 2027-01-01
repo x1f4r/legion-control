@@ -927,11 +927,36 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
             )
             .unwrap();
         }
-        // The directory of its file moves out of the tree once it was listed, and leaves a link.
+        // The directory of its file moves out of the tree, and leaves a link, when `behaviour` ends
+        // with this operation.
         #[cfg(unix)]
-        ("moves-away", "stat with blocks") if header["path"] == "~/d/sub/f" => {
-            fs::rename(home.join("d/sub"), home.join("moved")).unwrap();
-            std::os::unix::fs::symlink(home.join("moved"), home.join("d/sub")).unwrap();
+        _ if header["path"] == "~/d/sub/f"
+            && behaviour.strip_prefix("moves-away-at ") == Some(&op) =>
+        {
+            move_away(home);
+        }
+        // So it does here, once the file is open and before any of it arrives.
+        #[cfg(unix)]
+        ("moves-away-meanwhile", "put" | "patch") => {
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut child_in = child.stdin.take().unwrap();
+            writeln!(child_in, "{header}").unwrap();
+            let mut replies = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            while !line.contains("offset") {
+                line.clear();
+                replies.read_line(&mut line).unwrap();
+                print!("{line}");
+            }
+            move_away(home);
+            std::io::stdout().flush().unwrap();
+            std::thread::spawn(move || std::io::copy(&mut input, &mut child_in));
+            std::io::copy(&mut replies, &mut std::io::stdout()).unwrap();
+            return exit_of(child.wait().unwrap());
         }
         // A block of its file that is to be sent is edited in place once the blocks were compared.
         ("source-changes", "get_ranges") => {
@@ -1990,33 +2015,74 @@ fn only_the_changed_blocks_of_big_files_in_a_tree_are_sent() {
     assert!(pi.home().join("d/a/edited (2).bin").exists());
 }
 
-/// A link that takes the place of a directory of the tree after it was listed.
+#[cfg(unix)]
+fn move_away(home: &Path) {
+    fs::rename(home.join("d/sub"), home.join("moved")).unwrap();
+    std::os::unix::fs::symlink(home.join("moved"), home.join("d/sub")).unwrap();
+}
+
+/// Leaves beside `target` what an interrupted transfer of a file that begins with `start` does.
+fn leave_part(home: &Home, target: &str, start: &[u8], size: usize, hash: legion_xfer::Hash) {
+    let target = home.home().canonicalize().unwrap().join(target);
+    fs::write(legion_xfer::part_path(&target).unwrap(), start).unwrap();
+    legion_xfer::write_partial_meta_in_state(&home.state(), &target, size as u64, hash).unwrap();
+}
+
+/// A link that takes the place of a directory of the tree at any moment after it was listed.
 #[cfg(unix)]
 fn changed_blocks_in_a_tree_never_go_through_a_link() {
     let old = data(BIG, 7);
     let mut new = old.clone();
     new[5_000_000] ^= 1;
-    for (from, to) in [("~/d", "pi:~/d"), ("pi:~/d", "~/d")] {
-        let (laptop, pi) = big_file_nodes("evil", vec!["moves-away".to_owned()]);
-        let (source, target) = match from {
-            "~/d" => (&laptop, &pi),
-            _ => (&pi, &laptop),
+    let hash = legion_xfer::hash::hash_bytes(&new);
+    // With so much of it there already the rest is sent as it is, without ranges.
+    let most = 4 * 1024 * 1024;
+    for (to_pi, behaviour, resumed) in [
+        (true, "moves-away-at stat with blocks", false),
+        (true, "moves-away-at patch", false),
+        (true, "moves-away-at put", true),
+        (true, "moves-away-meanwhile", false),
+        (true, "moves-away-meanwhile", true),
+        (false, "moves-away-at stat with blocks", false),
+        (false, "moves-away-at get_ranges", false),
+        (false, "moves-away-at get", true),
+    ] {
+        let case = format!("{behaviour}, to pi: {to_pi}, resumed: {resumed}");
+        let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
+        let (source, target, from, to) = match to_pi {
+            true => (&laptop, &pi, "~/d", "pi:~/d"),
+            false => (&pi, &laptop, "pi:~/d", "~/d"),
         };
         for (home, content) in [(source, &new), (target, &old)] {
             fs::create_dir(home.home().join("d/sub")).unwrap();
             fs::write(home.home().join("d/sub/f"), content).unwrap();
         }
         set_time(&target.home().join("d/sub/f"), 1);
+        if resumed {
+            leave_part(target, "d/sub/f", &new[..most], BIG, hash);
+        }
         let run = transfer(&laptop, json!({"from": from, "to": to}), &[]);
+        assert!(pi.home().join("moved/f").exists(), "{case}");
         // How that ends is up to the archive, as it is without any blocks.
-        if from == "~/d" {
-            refused(&run);
-            assert!(fs::read(pi.home().join("moved/f")).unwrap() == old);
+        if to_pi {
+            let error = refused(&run);
+            assert!(error.to_string().contains("escapes"), "{case}: {error}");
+            assert!(
+                fs::read(pi.home().join("moved/f")).unwrap() == old,
+                "{case}"
+            );
+            if behaviour == "moves-away-meanwhile" {
+                assert_eq!(names_in(&pi.home().join("moved")), ["f"], "{case}");
+            }
         } else {
             let report = ok(&run);
-            assert_eq!(report["files_sent"], 0, "{report}");
-            assert_eq!(report["skipped"][0]["path"], "sub/f", "{report}");
-            assert!(fs::read(laptop.home().join("d/sub/f")).unwrap() == old);
+            assert_eq!(report["files_sent"], 0, "{case}: {report}");
+            assert_eq!(report["bytes_sent"], 0, "{case}: {report}");
+            assert_eq!(report["skipped"][0]["path"], "sub/f", "{case}: {report}");
+            assert!(
+                fs::read(laptop.home().join("d/sub/f")).unwrap() == old,
+                "{case}"
+            );
         }
     }
 }

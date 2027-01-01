@@ -808,7 +808,8 @@ impl PutSession {
     }
 
     /// Reads the remaining `size - offset` bytes from `reader`, verifies `expected_hash`, applies
-    /// `mode`, and atomically commits according to `if_exists`.
+    /// `mode`, and atomically commits according to `if_exists`, to a name that `check_target` was
+    /// asked about right before.
     pub fn finish<R, F>(
         self,
         expected_hash: Hash,
@@ -891,6 +892,13 @@ impl PutSession {
         // It is placed by name, which others can write to or give to another file while it waits for
         // an answer.
         hashed.check_named(&self.partial)?;
+        // Any other way to place it asks about the name it finds for the file.
+        if self.if_exists == IfExists::Replace
+            && let Err(refused) = check_target(&self.target)
+        {
+            self.discard();
+            return Err(refused);
+        }
         // Not before it is sure to be placed: a partial file that stays must stay private, and
         // writable for the next attempt.
         if let Err(err) = hashed.set_mode(final_mode) {

@@ -1331,6 +1331,89 @@ fn pack_and_delete_never_go_through_a_link_inside_a_name() {
     assert!(node.home().join("precious/secret.txt").exists());
 }
 
+/// With `root` a single file of a tree is held to what an archive of the tree is, also when the
+/// operation comes through a relay.
+#[cfg(unix)]
+#[test]
+fn a_file_of_a_tree_is_never_reached_through_a_link_that_an_archive_refuses() {
+    let node = Node::new();
+    let (old, mut new) = (blocky(), blocky());
+    new[70_000] ^= 1;
+    for dir in ["projects/t/real", "other"] {
+        fs::create_dir_all(node.home().join(dir)).unwrap();
+        fs::write(node.home().join(dir).join("f"), &old).unwrap();
+    }
+    let tree = node.home().join("projects/t");
+    std::os::unix::fs::symlink(node.home().join("other"), tree.join("out")).unwrap();
+    std::os::unix::fs::symlink("real", tree.join("in")).unwrap();
+    // The tree itself may be reached through one.
+    std::os::unix::fs::symlink(&tree, node.home().join("projects/link")).unwrap();
+
+    let changed = json!([[BLOCK, BLOCK]]);
+    let (size, digest) = (new.len(), hash(&new));
+    let ops = [
+        (json!({"op": "stat"}), &b""[..]),
+        (json!({"op": "stat", "checksum": true, "blocks": true}), b""),
+        (json!({"op": "blocks", "block": BLOCK}), b""),
+        (json!({"op": "get"}), b""),
+        (json!({"op": "get_ranges", "ranges": changed}), b""),
+        (
+            json!({"op": "patch", "size": size, "hash": digest, "ranges": changed}),
+            &new[BLOCK..2 * BLOCK],
+        ),
+        (json!({"op": "put", "size": size, "hash": digest}), &new),
+    ];
+    for (mut header, body) in ops {
+        let writes = header.get("size").is_some();
+        for relayed in [false, true] {
+            let mut run = |root: &str, path: String| {
+                header["root"] = json!(root);
+                header["path"] = json!(path);
+                header["protocol"] = json!(STREAM_PROTOCOL);
+                let asked = match relayed {
+                    true => json!({"op": "relay", "on": "tower", "request": header}),
+                    false => header.clone(),
+                };
+                node.run(None, &asked, body)
+            };
+            for root in ["~/projects/t", "~/projects/t/", "~/projects/link"] {
+                let dir = root.trim_end_matches('/');
+                run(root, format!("{dir}/real/f")).ok();
+                let (out, inside) = (
+                    run(root, format!("{dir}/out/f")),
+                    run(root, format!("{dir}/in/f")),
+                );
+                if writes {
+                    out.refused(ErrorCode::InvalidArgs);
+                    inside.ok();
+                    assert!(fs::read(tree.join("real/f")).unwrap() == new);
+                    fs::write(tree.join("real/f"), &old).unwrap();
+                } else {
+                    out.refused(ErrorCode::Conflict);
+                    inside.refused(ErrorCode::Conflict);
+                }
+            }
+            // Only a file written as one of that tree can be held to it.
+            for path in ["~/projects/tt", "~/other/f"] {
+                run("~/projects/t", path.to_owned()).refused(ErrorCode::InvalidArgs);
+            }
+            let up = run("~/projects/t", "~/projects/t/../../other/f".to_owned());
+            up.refused(match writes {
+                true => ErrorCode::InvalidArgs,
+                false => ErrorCode::Conflict,
+            });
+            assert!(fs::read(node.home().join("other/f")).unwrap() == old);
+        }
+    }
+
+    // The right to the path, and to the tree, is needed as ever.
+    node.policy(&CONFINED.replace("~/projects", "~/projects/t/real"));
+    let header = json!({"op": "get", "root": "~/projects/t", "path": "~/projects/t/real/f"});
+    node.run(Some("agent:x"), &header, b"")
+        .refused(ErrorCode::Denied);
+    assert_eq!(node.last_audit()["args"]["root"], "~/projects/t");
+}
+
 #[test]
 fn a_partial_file_beside_a_target_is_checked_like_the_target() {
     let node = Node::new();

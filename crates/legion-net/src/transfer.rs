@@ -425,6 +425,8 @@ struct End {
     /// The machine it is on: as the caller named it, or this node's name.
     machine: String,
     path: String,
+    /// The tree the path is a file of, when it is sent by itself. Only for nodes with `blocks`.
+    root: Option<String>,
     remote: bool,
 }
 
@@ -437,7 +439,16 @@ impl End {
         End {
             machine: self.machine.clone(),
             path,
+            root: None,
             remote: self.remote,
+        }
+    }
+
+    /// The file `name` of this tree.
+    fn file(&self, name: &str) -> End {
+        End {
+            root: Some(self.path.clone()),
+            ..self.with_path(join(&self.path, name))
         }
     }
 }
@@ -448,11 +459,13 @@ fn resolve(ctx: &Ctx, text: &str) -> Result<End, ErrorBody> {
         Endpoint::Local(path) => Ok(End {
             machine: here.to_owned(),
             path,
+            root: None,
             remote: false,
         }),
         Endpoint::Remote { machine, path } if machine == here => Ok(End {
             machine,
             path,
+            root: None,
             remote: false,
         }),
         Endpoint::Remote { machine, path } => {
@@ -477,6 +490,7 @@ fn resolve(ctx: &Ctx, text: &str) -> Result<End, ErrorBody> {
             Ok(End {
                 machine,
                 path,
+                root: None,
                 remote: true,
             })
         }
@@ -2764,13 +2778,11 @@ impl Transfer<'_> {
     /// Sends `files` of a tree, which the destination holds other versions of, one by one like single
     /// files, so that only what changed of each is sent. Gives what an `unpack` of them would answer,
     /// and the names of those that are still to be packed. Those are all that did not work, so that
-    /// what becomes of them is decided there, as it is for every other file. `roots` is what `stat`
-    /// said of the tree at both ends.
+    /// what becomes of them is decided there, as it is for every other file.
     async fn changed_files(
         &self,
         from: &End,
         to: &End,
-        roots: [&StatReply; 2],
         mut files: &[&Entry],
         meter: &mut Meter<'_>,
     ) -> Result<(UnpackDone, Vec<String>), ErrorBody> {
@@ -2783,9 +2795,7 @@ impl Transfer<'_> {
             let compared = join_all_concurrent(
                 together
                     .iter()
-                    .map(|file| -> BoxFuture<'_, _> {
-                        Box::pin(self.compare(from, to, roots, file))
-                    })
+                    .map(|file| -> BoxFuture<'_, _> { Box::pin(self.compare(from, to, file)) })
                     .collect(),
             )
             .await;
@@ -2854,11 +2864,9 @@ impl Transfer<'_> {
         &self,
         from: &End,
         to: &End,
-        [from_root, to_root]: [&StatReply; 2],
         file: &Entry,
     ) -> Result<Option<ChangedFile>, ErrorBody> {
-        let from = from.with_path(join(&from.path, &file.path));
-        let to = to.with_path(join(&to.path, &file.path));
+        let (from, to) = (from.file(&file.path), to.file(&file.path));
         // Both read their file now, at once, as the listing has said what size to expect.
         let header = json!({"if_size": file.size, "if_hash": file.hash});
         let looked = tokio::join!(
@@ -2876,9 +2884,7 @@ impl Transfer<'_> {
         };
         let as_listed = source.kind == "file"
             && source.size == file.size
-            && (file.hash.is_none() || file.hash == source.hash)
-            && is_reached_without_links(from_root, &file.path, &source)
-            && is_reached_without_links(to_root, &file.path, &there);
+            && (file.hash.is_none() || file.hash == source.hash);
         let Some(hash) = source.hash.filter(|_| as_listed) else {
             return Ok(None);
         };
@@ -3191,7 +3197,7 @@ impl Transfer<'_> {
                 None => true,
             });
             let (done, left) = self
-                .changed_files(from, to, [source_stat, &there], &files, &mut meter)
+                .changed_files(from, to, &files, &mut meter)
                 .await
                 .map_err(|error| left_in_place(error, extras.len(), &to.machine))?;
             changed = done;
@@ -4077,17 +4083,6 @@ fn is_sent_whole_after(error: &ErrorBody, accepted: bool) -> bool {
     }
 }
 
-/// Whether the node that said `file` of `name` in the tree `root` went through no link below the root.
-/// An archive is neither read nor written through one.
-fn is_reached_without_links(root: &StatReply, name: &str, file: &StatReply) -> bool {
-    // The root is as the caller wrote it, which may be in other letters than its name has.
-    let caseless = root.case_insensitive.unwrap_or(false);
-    let (Some(root), Some(path)) = (&root.resolved_path, &file.resolved_path) else {
-        return false;
-    };
-    normalize_compare_path(&join(root, name), caseless) == normalize_compare_path(path, caseless)
-}
-
 /// How many bytes are sent of a file of `size` from `offset` on: all, or what `ranges` hold.
 fn left_to_send(size: u64, offset: u64, ranges: Option<&[ByteRange]>) -> u64 {
     match ranges {
@@ -4292,6 +4287,9 @@ impl Conn {
         required_caps: &[&str],
     ) -> Result<Conn, ErrorBody> {
         header["protocol"] = json!(stream::STREAM_PROTOCOL);
+        if let Some(root) = &end.root {
+            header["root"] = json!(root);
+        }
         let (reader, writer, process, revoke_token): (
             BoxRead,
             BoxWrite,

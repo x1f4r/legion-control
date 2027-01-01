@@ -22,8 +22,9 @@ mod platform;
 pub mod rename;
 
 pub use archive::{
-    PackReport, PlacedFileMeta, RenamedEntry, UnpackReport, pack, unpack, unpack_filtered,
-    unpack_with_options, unpack_with_options_and_hashes, unpack_with_options_hashes_and_state,
+    PackReport, PlacedFileMeta, RenamedEntry, UnpackReport, check_unpack_name, pack, unpack,
+    unpack_filtered, unpack_with_options, unpack_with_options_and_hashes,
+    unpack_with_options_hashes_and_state,
 };
 pub use error::{Error, Result};
 pub use file::{
