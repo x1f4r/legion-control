@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 
 [features]
 default = []
@@ -42,58 +43,22 @@ path = "examples/link.rs"
 required-features = ["ssh"]
 
 [[test]]
+name = "resume"
+path = "tests/resume.rs"
+
+[[test]]
+name = "ssh"
+path = "tests/main.rs"
+required-features = ["ssh"]
+
+[[test]]
 name = "sshd"
 path = "tests/sshd.rs"
 required-features = ["ssh"]
 
 [[test]]
-name = "pairing"
-path = "tests/pairing.rs"
-required-features = ["ssh"]
-
-[[test]]
-name = "fleet_routes"
-path = "tests/fleet_routes.rs"
-required-features = ["ssh"]
-
-[[test]]
-name = "sealed_sessions"
-path = "tests/sealed_sessions.rs"
-required-features = ["ssh"]
-
-[[test]]
-name = "sealed_auth"
-path = "tests/sealed_auth.rs"
-required-features = ["testing"]
-
-[[test]]
 name = "ssh_bridge"
 path = "tests/ssh_bridge.rs"
-required-features = ["ssh"]
-
-[[test]]
-name = "fan_out_answers"
-path = "tests/fan_out_answers.rs"
-required-features = ["ssh"]
-
-[[test]]
-name = "content_reopen"
-path = "tests/content_reopen.rs"
-required-features = ["ssh"]
-
-[[test]]
-name = "relay_gate"
-path = "tests/relay_gate.rs"
-required-features = ["ssh"]
-
-[[test]]
-name = "relays_word"
-path = "tests/relays_word.rs"
-required-features = ["ssh"]
-
-[[test]]
-name = "ratchet_route_state"
-path = "tests/ratchet_route_state.rs"
 required-features = ["ssh"]
 
 [lints]

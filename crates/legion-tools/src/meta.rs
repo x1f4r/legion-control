@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use legion_core::policy::OWNER;
 use legion_core::proto::{Effect, ErrorBody, ErrorCode, PROTOCOL};
-use legion_core::{BUILD, Ctx, Door, NoArgs, Registry, ToolError, VERSION};
+use legion_core::{Ctx, Door, NoArgs, Registry, ToolError, VERSION};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -97,7 +97,7 @@ async fn version(ctx: &Ctx, _args: NoArgs) -> Result<Version, ToolError> {
     Ok(Version {
         name: "legion",
         version: VERSION,
-        build: BUILD,
+        build: legion_core::build(),
         install: crate::package::install_method(exe.as_deref()),
         protocol: PROTOCOL,
         node: ctx.node_name().to_owned(),
@@ -395,7 +395,7 @@ async fn doctor(ctx: &Ctx, args: DoctorArgs) -> Result<Doctor, ToolError> {
     let exe = legion_core::current_exe().ok();
     let legion = DoctorLegion {
         version: VERSION,
-        build: BUILD,
+        build: legion_core::build(),
         sequence: legion_update::compiled_sequence(),
         install: crate::package::install_method(exe.as_deref()),
     };

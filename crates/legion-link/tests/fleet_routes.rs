@@ -15,16 +15,15 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod common;
-
 use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{
-    current_user, find_sshd, find_tool, real_legion_bin_with_sshd, strict_tempdir, toml_literal,
+use crate::common::{
+    PUSH_TIMEOUT, current_user, find_sshd, find_tool, real_legion_bin_with_sshd, strict_tempdir,
+    toml_literal,
 };
 use legion_link::proto::ErrorCode;
 use legion_link::{
@@ -125,7 +124,7 @@ impl ManagedSshd {
              X11Forwarding no\n\
              PrintMotd no\n\
              LogLevel VERBOSE\n\
-             SetEnv HOME={home}\n",
+             SetEnv HOME={home} {PUSH_TIMEOUT}\n",
             host_key = host_key.display(),
             auth_keys = authorized_keys.display(),
             home = home_dir.display(),
@@ -166,7 +165,7 @@ impl ManagedSshd {
             .spawn()
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             if child.try_wait().unwrap().is_some() {
                 panic!(
@@ -190,7 +189,7 @@ impl ManagedSshd {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             if TcpStream::connect(("127.0.0.1", self.port)).is_err() {
                 break;
@@ -902,7 +901,7 @@ async fn real_two_sshd_relayed_streams_then_learn_switches_to_direct() {
         partial_put.flush().await.unwrap();
         // Wait until the bytes have crossed sshd -> tower -> pi onto disk before cancelling.
         let part_file = user_b.join("uploads/relayed.bin.legion-part");
-        let part_deadline = Instant::now() + Duration::from_secs(5);
+        let part_deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < part_deadline {
             if fs::metadata(&part_file).is_ok_and(|m| m.len() >= 48 * 1024) {
                 break;
@@ -911,23 +910,32 @@ async fn real_two_sshd_relayed_streams_then_learn_switches_to_direct() {
         }
         partial_put.cancel();
     }
-    // Wait briefly for target to flush partial file on cancel, then resume over relay.
+    // Wait briefly for target to flush partial file on cancel, then resume over relay. While the
+    // cancelled upload still holds the partial file, another one starts from 0 in its own.
     tokio::time::sleep(Duration::from_millis(150)).await;
     {
-        let mut resumed_put = link
-            .open_put(
-                "pi",
-                PutRequest {
-                    path: "~/uploads/relayed.bin".to_owned(),
-                    size: upload_payload.len() as u64,
-                    hash: upload_hash.clone(),
-                    mode: None,
-                    mtime: None,
-                    if_exists: PutIfExists::Replace,
-                },
-            )
-            .await
-            .unwrap();
+        let resume_deadline = Instant::now() + Duration::from_secs(60);
+        let mut resumed_put = loop {
+            let put = link
+                .open_put(
+                    "pi",
+                    PutRequest {
+                        path: "~/uploads/relayed.bin".to_owned(),
+                        size: upload_payload.len() as u64,
+                        hash: upload_hash.clone(),
+                        mode: None,
+                        mtime: None,
+                        if_exists: PutIfExists::Replace,
+                    },
+                )
+                .await
+                .unwrap();
+            if put.offset() > 0 || Instant::now() >= resume_deadline {
+                break put;
+            }
+            put.cancel();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
         assert_eq!(
             resumed_put.route(),
             &Route::Relay {

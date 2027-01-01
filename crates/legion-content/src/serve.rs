@@ -880,7 +880,7 @@ mod tests {
 
     use super::*;
     use crate::limit::ConcurrencyLimits;
-    use crate::tickets::{TicketConfig, TicketRequest};
+    use crate::tickets::TicketRequest;
 
     async fn collect_body(mut body: ContentBody) -> Result<Vec<u8>, std::io::Error> {
         let mut out = Vec::new();
@@ -1364,38 +1364,100 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn three_gib_sparse_file_reads_tail_without_memory_growth() {
-        use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sparse.bin");
-        let tail_bytes = b"LEGION-SPARSE-TAIL-END-MARKER-0123456789";
-        let total_size: u64 = 3 * 1024 * 1024 * 1024; // 3 GiB
-        let tail_offset = total_size - tail_bytes.len() as u64;
-        {
-            let mut f = std::fs::File::create(&path).unwrap();
-            f.set_len(total_size).unwrap();
-            std::io::Seek::seek(&mut f, SeekFrom::Start(tail_offset)).unwrap();
-            f.write_all(tail_bytes).unwrap();
+    /// A file of 3 GiB that is only its length and its last bytes. A real one costs a Windows
+    /// runner 20 s, because NTFS writes out every zero in front of them.
+    #[derive(Clone)]
+    struct HugeFile {
+        tail: &'static [u8],
+        read: Arc<AtomicUsize>,
+    }
+
+    impl HugeFile {
+        const SIZE: u64 = 3 * 1024 * 1024 * 1024;
+
+        fn tail_offset(&self) -> u64 {
+            Self::SIZE - self.tail.len() as u64
         }
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), total_size);
+    }
+
+    struct HugeReader {
+        file: HugeFile,
+        at: u64,
+        end: u64,
+    }
+
+    impl AsyncRead for HugeReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            while buf.remaining() > 0 && self.at < self.end {
+                let byte = match self.at.checked_sub(self.file.tail_offset()) {
+                    Some(index) => self.file.tail[index as usize],
+                    None => 0,
+                };
+                buf.put_slice(&[byte]);
+                self.at += 1;
+                self.file.read.fetch_add(1, Ordering::SeqCst);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl ContentSource for HugeFile {
+        fn open_range<'a>(
+            &'a self,
+            _ticket: &'a Ticket,
+            offset: u64,
+            length: Option<u64>,
+        ) -> Pin<Box<dyn Future<Output = Result<OpenedRange, OpenRangeError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let size = Self::SIZE;
+                if offset > size {
+                    return Err(OpenRangeError::OutOfRange { size });
+                }
+                let length = length.map_or(size - offset, |n| n.min(size - offset));
+                Ok(OpenedRange {
+                    size,
+                    offset,
+                    length,
+                    mtime: ContentTime::new(0, 0),
+                    file_id: Some(1),
+                    reader: Box::new(HugeReader {
+                        file: self.clone(),
+                        at: offset,
+                        end: offset + length,
+                    }),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tail_of_a_three_gib_file_is_all_that_is_read_of_it() {
+        let tail_bytes = b"LEGION-SPARSE-TAIL-END-MARKER-0123456789";
+        let read = Arc::new(AtomicUsize::new(0));
+        let file = HugeFile {
+            tail: tail_bytes,
+            read: Arc::clone(&read),
+        };
+        let total_size = HugeFile::SIZE;
+        let tail_offset = file.tail_offset();
 
         let tickets = Arc::new(TicketTable::new());
-        let source = Arc::new(DiskSource {
-            root: dir.path().to_path_buf(),
-            revoked: Arc::new(AtomicBool::new(false)),
-            denied: Arc::new(AtomicBool::new(false)),
-        });
+        let source = Arc::new(file);
         let issued = tickets
             .issue(TicketRequest {
                 holder: "h".to_owned(),
                 principal: "p".to_owned(),
                 machine: "tower".to_owned(),
-                path: "sparse.bin".to_owned(),
+                path: "huge.bin".to_owned(),
             })
             .unwrap();
 
-        // Open-ended read at the end of 3 GiB sparse file.
+        // Open-ended read at the end of the file.
         let mut h = HeaderMap::new();
         h.insert(
             RANGE,
@@ -1419,8 +1481,9 @@ mod tests {
             &format!("bytes {tail_offset}-{}/{total_size}", total_size - 1)
         );
         assert_eq!(collect_body(resp.into_body()).await.unwrap(), tail_bytes);
+        assert_eq!(read.load(Ordering::SeqCst), tail_bytes.len());
 
-        // Suffix read of last 40 bytes of 3 GiB sparse file.
+        // Suffix read of the last 40 bytes.
         h.insert(
             RANGE,
             HeaderValue::from_str(&format!("bytes=-{}", tail_bytes.len())).unwrap(),
@@ -1439,6 +1502,7 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(collect_body(resp.into_body()).await.unwrap(), tail_bytes);
+        assert_eq!(read.load(Ordering::SeqCst), 2 * tail_bytes.len());
     }
 
     #[tokio::test]
@@ -1653,12 +1717,7 @@ mod tests {
         denied.store(false, Ordering::Release);
 
         // 3) Hard absolute TTL expiring mid-stream -> aborts stream.
-        let short_tickets = Arc::new(TicketTable::with_config(TicketConfig {
-            sliding_ttl: Duration::from_millis(200),
-            absolute_ttl: Duration::from_millis(80),
-            ..TicketConfig::default()
-        }));
-        let t3 = short_tickets
+        let t3 = tickets
             .issue(TicketRequest {
                 holder: "h-ttl".to_owned(),
                 principal: "p".to_owned(),
@@ -1667,26 +1726,21 @@ mod tests {
             })
             .unwrap();
         let resp = handle_request(
-            &short_tickets,
+            &tickets,
             &source,
             &Method::GET,
             &t3.id,
             &t3.file_name,
             None,
             &HeaderMap::new(),
-            ServeOptions {
-                corp: CorpPolicy::SameOrigin,
-                liveness_check_bytes: 1024 * 1024,
-                liveness_check_interval: Duration::from_millis(20),
-                ..ServeOptions::default()
-            },
+            opts,
             StreamHooks::default(),
         )
         .await;
         let mut body = resp.into_body();
         let first = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
         assert!(first.unwrap().is_ok());
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tickets.outlive_absolute_ttl(&t3.key_hash);
         let err = collect_body(body).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }

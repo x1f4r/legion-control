@@ -9,6 +9,7 @@ const SHARED_DIM_MIN = 10;
 const ENDING_STEM_KEEP = 8;
 const GOOD_BREAK_MIN_RATIO = 0.6;
 
+const RE_PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
 const RE_SPACE = /^\s$/;
 const RE_EMPHASIS_SEP = /^[\s_\-.]$/;
 const RE_DIGIT_JOINER = /^[.:\-,]$/;
@@ -29,6 +30,8 @@ const GRAPHEME_SEGMENTER =
 export function toGraphemes(text) {
   const s = String(text ?? '');
   if (!s) return [];
+  // No two printable ASCII characters ever join, and most names are nothing else.
+  if (RE_PRINTABLE_ASCII.test(s)) return s.split('');
   if (GRAPHEME_SEGMENTER) {
     const out = [];
     for (const seg of GRAPHEME_SEGMENTER.segment(s)) {

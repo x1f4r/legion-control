@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use legion_core::policy::{Grant, Policy};
 use legion_core::proto::{Effect, ErrorBody, ErrorCode, EventKind, ToolSpec};
 use legion_core::{
-    Access, BoxFuture, Ctx, Paths, Registry, Tool, ToolError, input_schema, parse_args,
+    Access, BoxFuture, Ctx, LazySpec, Paths, Registry, Tool, ToolError, input_schema, parse_args,
 };
 use legion_os::OsError;
 use legion_os::detach::{
@@ -109,22 +109,30 @@ pub fn register(registry: &mut Registry) {
         wait,
     );
     registry.add(JobCancelTool {
-        spec: ToolSpec {
-            name: "job.cancel".to_owned(),
-            description: "Stop a running background job and its entire process tree. Asks the job supervisor to terminate the command cleanly and escalates to stopping the detached process group or systemd scope if it does not finish within a short grace period; set `force: true` to stop the detached handle immediately. Returns only once the job is gone or reports any surviving process ids. Any principal with the exec effect can cancel any visible job on this node. A caller without the exec effect may still cancel a transfer job they started themselves (matched by principal, pairing id when paired, and `kind: \"transfer\"`), and nothing else. Cancelling a job that already finished is not an error and returns its final state.".to_owned(),
-            effect: Effect::Exec,
-            input_schema: input_schema::<CancelArgs>(),
-        },
+        spec: LazySpec::new(
+            "job.cancel",
+            Effect::Exec,
+            "Stop a running background job and its entire process tree. Asks the job supervisor to terminate the command cleanly and escalates to stopping the detached process group or systemd scope if it does not finish within a short grace period; set `force: true` to stop the detached handle immediately. Returns only once the job is gone or reports any surviving process ids. Any principal with the exec effect can cancel any visible job on this node. A caller without the exec effect may still cancel a transfer job they started themselves (matched by principal, pairing id when paired, and `kind: \"transfer\"`), and nothing else. Cancelling a job that already finished is not an error and returns its final state.",
+            input_schema::<CancelArgs>,
+        ),
     });
 }
 
 struct JobCancelTool {
-    spec: ToolSpec,
+    spec: LazySpec,
 }
 
 impl Tool for JobCancelTool {
     fn spec(&self) -> &ToolSpec {
-        &self.spec
+        self.spec.get()
+    }
+
+    fn name(&self) -> &str {
+        self.spec.name()
+    }
+
+    fn effect(&self) -> Effect {
+        self.spec.effect()
     }
 
     fn authorize(
@@ -135,14 +143,14 @@ impl Tool for JobCancelTool {
         paths: &Paths,
         args: &Value,
     ) -> Result<Grant, ErrorBody> {
-        match policy.authorize(principal, &self.spec, paths) {
+        match policy.authorize(principal, self.spec.get(), paths) {
             Ok(grant) => Ok(grant),
             Err(denied) => {
                 // Only callers not explicitly denied `job.cancel` by name/glob may use the
                 // narrow owner exception, and only for a `kind: "transfer"` job whose recorded
                 // principal and pairing_id match the caller. Anything else returns the original
                 // denial so no information leaks about other jobs or principals.
-                if !policy.is_denied_by_name(principal, &self.spec.name)
+                if !policy.is_denied_by_name(principal, self.spec.name())
                     && let Some(id) = args.get("id").and_then(Value::as_str)
                     && validate_job_id(id).is_ok()
                 {
@@ -162,7 +170,7 @@ impl Tool for JobCancelTool {
 
     fn call<'a>(&'a self, ctx: &'a Ctx, args: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
-            let parsed = parse_args::<CancelArgs>(&self.spec.name, args)?;
+            let parsed = parse_args::<CancelArgs>(self.spec.name(), args)?;
             let out = cancel(ctx, parsed).await?;
             serde_json::to_value(&out).map_err(|error| {
                 ErrorBody::new(
@@ -1624,11 +1632,10 @@ async fn load_status_for_ctx(ctx: &Ctx, id: &str) -> Result<JobStatus, ErrorBody
     let dir = job_dir(ctx.paths().state_dir(), id);
     let dir_for_read = dir.clone();
     let id_for_read = id.to_owned();
-    let (record, boot, progress_file) = blocking("job.status", move || {
+    let (record, boot) = blocking("job.status", move || {
         let record = read_job_record(&dir_for_read, &id_for_read)?;
         let boot = procid::boot_id().ok();
-        let progress = read_progress_file(&dir_for_read);
-        Ok((record, boot, progress))
+        Ok((record, boot))
     })
     .await?;
     if !can_see_job(ctx, &record) {
@@ -1637,6 +1644,9 @@ async fn load_status_for_ctx(ctx: &Ctx, id: &str) -> Result<JobStatus, ErrorBody
 
     let now = jiff::Timestamp::now();
     let derived = derive_status_async(&dir, &record, boot.as_deref(), now).await;
+    // After the state: a job writes its last progress before it ends, so one that has ended never
+    // shows what was left to do a moment earlier.
+    let progress_file = read_progress_file(&dir);
     let title = progress_file
         .as_ref()
         .and_then(|pf| pf.title.clone())

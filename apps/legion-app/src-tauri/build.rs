@@ -4,6 +4,7 @@
 //! built-in placeholder page is written into `dist/` so the shell can be built and verified on its
 //! own.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io;
@@ -117,23 +118,14 @@ fn check_workspace_version(root_cargo: &Path) {
     }
 }
 
+/// Makes `dist/` hold the frontend and nothing else.
+///
+/// The app depends on every file in there, so one that is already right stays as it is: written
+/// again, it would have the whole app compiled once more for each other target and profile.
 fn stage_frontend(ui_dir: &Path, dist_dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dist_dir)?;
-    for entry in fs::read_dir(dist_dir)? {
-        let entry = entry?;
-        if entry.file_name() == ".gitkeep" {
-            continue;
-        }
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(&path)?;
-        } else {
-            fs::remove_file(&path)?;
-        }
-    }
-
+    let mut files = BTreeMap::new();
     if ui_dir.is_dir() {
-        copy_ui_tree(ui_dir, ui_dir, dist_dir)?;
+        read_ui_tree(ui_dir, Path::new(""), &mut files)?;
     } else {
         println!(
             "cargo:warning=apps/ui directory not found at {}; bundling built-in placeholder",
@@ -141,20 +133,37 @@ fn stage_frontend(ui_dir: &Path, dist_dir: &Path) -> io::Result<()> {
         );
     }
 
-    if !dist_dir.join("index.html").is_file() {
+    if !files.contains_key(Path::new("index.html")) {
         println!(
             "cargo:warning=apps/ui/index.html is not present yet; bundling built-in placeholder UI"
         );
-        fs::write(dist_dir.join("index.html"), PLACEHOLDER_HTML)?;
-        fs::write(dist_dir.join("placeholder.css"), PLACEHOLDER_CSS)?;
-        fs::write(dist_dir.join("placeholder.js"), PLACEHOLDER_JS)?;
+        for (name, contents) in [
+            ("index.html", PLACEHOLDER_HTML),
+            ("placeholder.css", PLACEHOLDER_CSS),
+            ("placeholder.js", PLACEHOLDER_JS),
+        ] {
+            files.insert(PathBuf::from(name), contents.as_bytes().to_vec());
+        }
     }
 
+    fs::create_dir_all(dist_dir)?;
+    remove_others(dist_dir, Path::new(""), &files)?;
+    for (name, contents) in &files {
+        let target = dist_dir.join(name);
+        if fs::read(&target).is_ok_and(|present| present == *contents) {
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&target, contents)?;
+    }
     Ok(())
 }
 
-fn copy_ui_tree(root: &Path, src: &Path, dst: &Path) -> io::Result<()> {
-    let mut entries = fs::read_dir(src)?.collect::<io::Result<Vec<_>>>()?;
+/// Reads what is below `dir` in the frontend, by its path from the top.
+fn read_ui_tree(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) -> io::Result<()> {
+    let mut entries = fs::read_dir(root.join(dir))?.collect::<io::Result<Vec<_>>>()?;
     entries.sort_by_key(|entry| entry.file_name());
 
     for entry in entries {
@@ -162,7 +171,7 @@ fn copy_ui_tree(root: &Path, src: &Path, dst: &Path) -> io::Result<()> {
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy();
 
-        if src == root && SKIPPED_TOP_LEVEL.contains(&name.as_ref()) {
+        if dir.as_os_str().is_empty() && SKIPPED_TOP_LEVEL.contains(&name.as_ref()) {
             continue;
         }
         if name.starts_with('.') {
@@ -172,15 +181,41 @@ fn copy_ui_tree(root: &Path, src: &Path, dst: &Path) -> io::Result<()> {
         println!("cargo:rerun-if-changed={}", path.display());
 
         let file_type = entry.file_type()?;
-        let target = dst.join(&file_name);
+        let relative = dir.join(&file_name);
         if file_type.is_dir() {
-            fs::create_dir_all(&target)?;
-            copy_ui_tree(root, &path, &target)?;
+            read_ui_tree(root, &relative, files)?;
         } else if file_type.is_file() {
-            fs::copy(&path, &target)?;
+            files.insert(relative, fs::read(&path)?);
         }
     }
 
+    Ok(())
+}
+
+/// Removes what an earlier build left in `dist/` and the frontend no longer has.
+fn remove_others(
+    dist_dir: &Path,
+    dir: &Path,
+    files: &BTreeMap<PathBuf, Vec<u8>>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(dist_dir.join(dir))? {
+        let entry = entry?;
+        let relative = dir.join(entry.file_name());
+        if relative == Path::new(".gitkeep") {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        let wanted = files.contains_key(&relative);
+        if !file_type.is_dir() {
+            if !(wanted && file_type.is_file()) {
+                fs::remove_file(entry.path())?;
+            }
+        } else if !wanted && files.keys().any(|name| name.starts_with(&relative)) {
+            remove_others(dist_dir, &relative, files)?;
+        } else {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
     Ok(())
 }
 

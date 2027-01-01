@@ -121,6 +121,7 @@ static TEST_FORCE_TIMEOUT_CPU_BUSY: AtomicU8 = AtomicU8::new(0);
 static BASELINE_INIT: OnceLock<u64> = OnceLock::new();
 static OBSERVED_BASELINE_BYTES: AtomicU64 = AtomicU64::new(0);
 static PEAK_WORKER_RSS_FOR_TEST: AtomicU64 = AtomicU64::new(0);
+static WORKER_RUNS_FOR_TEST: AtomicU64 = AtomicU64::new(0);
 static LARGEST_PICTURE_HEAP_CAP_FOR_TEST: AtomicU64 = AtomicU64::new(0);
 #[cfg(debug_assertions)]
 static TEST_SIMULATE_SANDBOX_UNAVAILABLE: std::sync::Mutex<Option<String>> =
@@ -322,6 +323,7 @@ pub(crate) async fn probe_worker_sandbox(cancel: CancellationToken) -> SandboxRe
 #[doc(hidden)]
 pub fn reset_peak_worker_rss_for_test() {
     PEAK_WORKER_RSS_FOR_TEST.store(0, Ordering::Release);
+    WORKER_RUNS_FOR_TEST.store(0, Ordering::Release);
     LARGEST_PICTURE_HEAP_CAP_FOR_TEST.store(0, Ordering::Release);
 }
 
@@ -329,6 +331,19 @@ pub fn reset_peak_worker_rss_for_test() {
 #[doc(hidden)]
 pub fn peak_worker_rss_for_test() -> u64 {
     PEAK_WORKER_RSS_FOR_TEST.load(Ordering::Acquire)
+}
+
+/// Test-only helper returning how many workers ended since the last
+/// [`reset_peak_worker_rss_for_test`]. A worker can end before its memory is first looked at, so
+/// a peak of zero does not say that none ran.
+#[doc(hidden)]
+pub fn worker_runs_for_test() -> u64 {
+    WORKER_RUNS_FOR_TEST.load(Ordering::Acquire)
+}
+
+fn note_worker_run(peak_rss_bytes: u64) {
+    PEAK_WORKER_RSS_FOR_TEST.fetch_max(peak_rss_bytes, Ordering::Relaxed);
+    WORKER_RUNS_FOR_TEST.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Test-only helper returning the largest heap cap a picture worker was launched with since the
@@ -522,6 +537,12 @@ pub(crate) fn effective_decode_timeout(default: Duration) -> Duration {
         0 => default,
         ms => Duration::from_millis(ms),
     }
+}
+
+/// How long a file waits for decode capacity. A test that gives decodes longer lets others wait for
+/// them as long, or a busy machine fails the ones that queue.
+pub(crate) fn effective_wait_timeout(default: Duration) -> Duration {
+    default.max(effective_decode_timeout(default))
 }
 
 /// Result of running one out-of-process image decode worker.
@@ -1536,7 +1557,7 @@ pub(crate) async fn run_thumb_worker(
     let output = run(options)
         .await
         .map_err(|err| map_worker_spawn_error("thumbnail worker", display_path, err))?;
-    PEAK_WORKER_RSS_FOR_TEST.fetch_max(output.peak_rss_bytes, Ordering::Relaxed);
+    note_worker_run(output.peak_rss_bytes);
 
     classify_worker_output(
         display_path,
@@ -1593,7 +1614,7 @@ pub(crate) async fn run_audio_tags_worker(
     let output = run(options)
         .await
         .map_err(|err| map_worker_spawn_error("audio tag worker", display_path, err))?;
-    PEAK_WORKER_RSS_FOR_TEST.fetch_max(output.peak_rss_bytes, Ordering::Relaxed);
+    note_worker_run(output.peak_rss_bytes);
 
     classify_audio_tags_output(
         display_path,
@@ -1646,7 +1667,7 @@ async fn run_capped_render_worker(
     let output = run(options)
         .await
         .map_err(|err| map_worker_spawn_error(kind, display_path, err))?;
-    PEAK_WORKER_RSS_FOR_TEST.fetch_max(output.peak_rss_bytes, Ordering::Relaxed);
+    note_worker_run(output.peak_rss_bytes);
     Ok(output)
 }
 

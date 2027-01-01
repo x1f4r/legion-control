@@ -15,16 +15,17 @@
 use std::env;
 use std::future::Future;
 use std::io::{Read, Write};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use legion_core::proto::{ErrorBody, EventKind};
+use legion_core::proto::{ErrorBody, ErrorCode, EventKind};
 use legion_core::{Call, CancellationToken, Door, EventSink, Node, Paths};
-use serde_json::Value;
+use legion_os::procid::{self, ProcessId};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 /// The variable that turns the test binary into a helper child.
 pub const HELPER: &str = "LEGION_TEST_HELPER";
@@ -41,141 +42,13 @@ pub fn main(tests: &[Test]) -> ExitCode {
     if let Ok(mode) = env::var(HELPER) {
         return helper(&mode, env::args().skip(1).collect());
     }
-    let options = match Options::parse(env::args().skip(1)) {
-        Ok(options) => options,
-        Err(problem) => {
-            eprintln!("error: {problem}");
-            return ExitCode::from(101);
-        }
-    };
-    let chosen: Vec<&Test> = tests
-        .iter()
-        .filter(|(name, _)| options.runs(name))
-        .collect();
-    if options.list {
-        for (name, _) in &chosen {
-            println!("{name}: test");
-        }
-        println!("\n{} tests, 0 benchmarks", chosen.len());
-        return ExitCode::SUCCESS;
-    }
-    println!("\nrunning {} tests", chosen.len());
-    let mut failed = Vec::new();
-    for (name, test) in &chosen {
-        let started = Instant::now();
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(test());
-        }));
-        let verdict = if outcome.is_ok() { "ok" } else { "FAILED" };
-        println!(
-            "test {name} ... {verdict} ({:.1}s)",
-            started.elapsed().as_secs_f64()
-        );
-        if outcome.is_err() {
-            failed.push(*name);
-        }
-    }
-    println!(
-        "\ntest result: {} passed, {} failed",
-        chosen.len() - failed.len(),
-        failed.len()
-    );
-    if failed.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        println!("failures: {}", failed.join(", "));
-        ExitCode::FAILURE
-    }
-}
-
-/// What the arguments a test binary is given ask for, as libtest reads them.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Options {
-    /// Name the tests instead of running them.
-    pub list: bool,
-    /// Only tests whose name contains one of these, or equals one with `exact`.
-    pub filters: Vec<String>,
-    /// Leave out tests whose name contains one of these.
-    pub skip: Vec<String>,
-    /// Filters must match a whole name.
-    pub exact: bool,
-    /// Only ignored tests were asked for, and none of these is.
-    pub only_ignored: bool,
-}
-
-impl Options {
-    /// Reads libtest's arguments. Options that change only how results are shown are accepted and
-    /// have no effect; one this runner does not know is an error, so a misread never passes as a
-    /// run of no tests.
-    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
-        const SHOWN: [&str; 9] = [
-            "--nocapture",
-            "--show-output",
-            "-q",
-            "--quiet",
-            "--include-ignored",
-            "--report-time",
-            "--ensure-time",
-            "--test",
-            "--no-capture",
-        ];
-        const WITH_VALUE: [&str; 6] = [
-            "--format",
-            "--test-threads",
-            "--logfile",
-            "--color",
-            "-Z",
-            "--shuffle-seed",
-        ];
-        let mut options = Options::default();
-        let mut args = args.into_iter();
-        while let Some(arg) = args.next() {
-            let (flag, inline) = match arg.split_once('=') {
-                Some((flag, value)) if arg.starts_with("--") => {
-                    (flag.to_owned(), Some(value.to_owned()))
-                }
-                _ => (arg.clone(), None),
-            };
-            match flag.as_str() {
-                "--list" => options.list = true,
-                "--exact" => options.exact = true,
-                "--ignored" => options.only_ignored = true,
-                "--skip" => {
-                    let value = inline
-                        .or_else(|| args.next())
-                        .ok_or("--skip needs a value")?;
-                    options.skip.push(value);
-                }
-                flag if SHOWN.contains(&flag) || flag == "--shuffle" => {}
-                flag if WITH_VALUE.contains(&flag) => {
-                    if inline.is_none() && args.next().is_none() {
-                        return Err(format!("{flag} needs a value"));
-                    }
-                }
-                flag if flag.starts_with('-') => return Err(format!("unknown option {flag}")),
-                _ => options.filters.push(arg),
-            }
-        }
-        Ok(options)
-    }
-
-    /// Whether the test called `name` is to run.
-    pub fn runs(&self, name: &str) -> bool {
-        let matches = |filter: &String| {
-            if self.exact {
-                name == filter
-            } else {
-                name.contains(filter.as_str())
-            }
-        };
-        !self.only_ignored
-            && (self.filters.is_empty() || self.filters.iter().any(matches))
-            && !self.skip.iter().any(|skip| name.contains(skip.as_str()))
-    }
+    legion_testkit::main(tests, |test| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(test());
+    })
 }
 
 /// The parts a helper child can play.
@@ -274,13 +147,12 @@ fn helper(mode: &str, args: Vec<String>) -> ExitCode {
             let _ignoring = stubborn.then(ignore_terminate);
             let mode = if stubborn { "stubborn" } else { "sleep" };
             let mut grandchild = spawn_helper(mode, &["60"]);
-            let line = format!("{} {}", std::process::id(), grandchild.id());
-            write_atomically(Path::new(&args[0]), &line);
+            write_processes(Path::new(&args[0]), &[std::process::id(), grandchild.id()]);
             let _ = writeln!(stdout, "started");
             let _ = stdout.flush();
             let _ = grandchild.wait();
         }
-        // Spawns a worker thread, writes "<pid> <worker_tid>" to the given file (on Linux), and
+        // Spawns a worker thread, writes `[pid, worker_tid]` to the given file (on Linux), and
         // sleeps so tests can verify thread IDs are refused without harming the process.
         "threaded" => {
             let own = std::process::id();
@@ -291,8 +163,8 @@ fn helper(mode: &str, args: Vec<String>) -> ExitCode {
             });
             let _ = ready_rx.recv();
             let worker_tid = find_other_linux_tid(own).unwrap_or(own);
-            let line = format!("{own} {worker_tid}");
-            write_atomically(Path::new(&args[0]), &line);
+            let ids = json!([own, worker_tid]).to_string();
+            write_atomically(Path::new(&args[0]), &ids);
             let _ = writeln!(stdout, "started");
             let _ = stdout.flush();
             std::thread::sleep(Duration::from_secs(60));
@@ -368,16 +240,23 @@ fn write_atomically(path: &Path, text: &str) {
     std::fs::rename(&partial, path).unwrap();
 }
 
-/// Waits until `path` exists and returns the process ids written in it.
-pub async fn read_pids(path: &Path) -> Vec<u32> {
+/// Writes down for [`read_written`] which running processes have these ids.
+pub fn write_processes(path: &Path, pids: &[u32]) {
+    let processes: Vec<ProcessId> = pids
+        .iter()
+        .map(|&pid| procid::of_pid(pid).unwrap().unwrap())
+        .collect();
+    write_atomically(path, &json!(processes).to_string());
+}
+
+/// Waits until `path` exists and returns what is written in it.
+pub async fn read_written<T: DeserializeOwned>(path: &Path) -> T {
     let text = wait_for(Duration::from_secs(60), || {
         std::fs::read_to_string(path).ok()
     })
     .await
     .unwrap_or_else(|| panic!("{} was never written", path.display()));
-    text.split_whitespace()
-        .map(|pid| pid.parse().unwrap())
-        .collect()
+    serde_json::from_str(&text).unwrap()
 }
 
 /// Polls `check` until it returns something or `limit` passes.
@@ -394,16 +273,23 @@ pub async fn wait_for<T>(limit: Duration, mut check: impl FnMut() -> Option<T>) 
     }
 }
 
-/// Whether a process with this id is running (a zombie is not).
-pub fn alive(pid: u32) -> bool {
-    matches!(legion_os::procid::of_pid(pid), Ok(Some(_)))
+/// Whether this very process is running (a zombie is not). The system gives the id of one that
+/// ended to another, so ids alone would take that one for it.
+pub fn alive(process: &ProcessId) -> bool {
+    procid::is_alive(process)
 }
 
 /// Waits a while for a process to be gone.
-pub async fn gone(pid: u32) -> bool {
-    wait_for(Duration::from_secs(30), || (!alive(pid)).then_some(()))
+pub async fn gone(process: &ProcessId) -> bool {
+    wait_for(Duration::from_secs(30), || (!alive(process)).then_some(()))
         .await
         .is_some()
+}
+
+/// Whether a child that the test has not waited for is running (a zombie is not). Until then its
+/// id belongs to no other process.
+pub fn child_runs(pid: u32) -> bool {
+    matches!(procid::of_pid(pid), Ok(Some(_)))
 }
 
 /// The events a call delivered, in order.
@@ -476,6 +362,39 @@ impl Fixture {
         let mut call = Call::new(Door::Mcp, tool, args);
         call.as_principal = Some(principal.to_owned());
         self.node.call(call).await
+    }
+
+    /// Calls a tool, cancels the call once the family of processes it starts is written down in
+    /// `pids`, and checks that they are gone: not after a while, but the moment the call returns.
+    pub async fn cancel_family(&self, tool: &str, args: Value, pids: &Path) {
+        // The least a tool waits before it gives up on a tree: on Unix a grace and as long again
+        // after the kill. Only an answer that late, on a busy machine, may be wrong and is repeated.
+        let waits = Duration::from_secs(if cfg!(windows) { 2 } else { 4 });
+        for tries in 1.. {
+            let cancel = CancellationToken::new();
+            let events = Events::default();
+            let call = self.call_with(tool, args.clone(), &events, cancel.clone());
+            let cancelling = async {
+                let family: Vec<ProcessId> = read_written(pids).await;
+                let asked = Instant::now();
+                cancel.cancel();
+                (family, asked)
+            };
+            let (result, (family, asked)) = tokio::join!(call, cancelling);
+            let took = asked.elapsed();
+            let left: Vec<&ProcessId> = family.iter().filter(|process| alive(process)).collect();
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Cancelled, "{error:?}");
+            assert_eq!(family.len(), 2);
+            if error.message.contains("stopped") && left.is_empty() {
+                return;
+            }
+            assert!(
+                took >= waits && tries < 5,
+                "{tool} answered {took:?} after the cancel with {left:?} running: {error:?}"
+            );
+            std::fs::remove_file(pids).unwrap();
+        }
     }
 
     /// Calls a tool as the owner, recording its events and cancelled by `cancel`.

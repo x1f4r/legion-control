@@ -3,9 +3,8 @@
 //! honest sync status, and file/dir swap resilience on real disk and redb.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
-mod safety_common;
+use crate::safety_common::*;
 use legion_sync::{IndexStore, MemberState, ProblemKind, RealFs, RedbIndexStore, SyncEngine};
-use safety_common::*;
 use std::fs;
 use std::path::Path;
 type E = SyncEngine<RealFs, RedbIndexStore>;

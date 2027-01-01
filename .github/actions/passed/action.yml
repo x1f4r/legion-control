@@ -1,0 +1,20 @@
+name: Remember that a job passed
+description: >-
+  Leaves a cache behind that is named after the contents of every file that concerns the job, so that
+  scripts/ci-plan.mjs leaves the job out of a later push to the same pull request that changes none
+  of them. The last step of a job. Needs a checkout.
+inputs:
+  key:
+    description: The name scripts/ci-plan.mjs has for it, or nothing outside a pull request
+    required: true
+runs:
+  using: composite
+  steps:
+    - if: ${{ github.event_name == 'pull_request' && inputs.key != '' }}
+      shell: bash
+      run: echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" > .passed
+    - if: ${{ github.event_name == 'pull_request' && inputs.key != '' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .passed
+        key: ${{ inputs.key }}

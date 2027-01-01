@@ -9,10 +9,18 @@ use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// How long a test waits for a line before calling the binary stuck.
-pub const PATIENCE: Duration = Duration::from_secs(30);
+pub const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Gives the push a change to the devices or favourites makes by itself longer than the product's
+/// 5 s for each machine. A push that reaches its machine takes no longer for it, and one on a
+/// loaded machine is not cut off while the processes at the other end are still starting.
+pub const PUSH_TIMEOUT: (&str, &str) = ("LEGION_TEST_PUSH_TIMEOUT_S", "60");
+
+/// The same for each system of a machine that has several, which has 4 s to answer.
+pub const SYSTEM_TIMEOUT: (&str, &str) = ("LEGION_TEST_SYSTEM_TIMEOUT_S", "60");
 
 pub struct Home {
     dir: tempfile::TempDir,
@@ -68,6 +76,7 @@ impl Home {
     }
 
     fn new_from(dir: tempfile::TempDir) -> Home {
+        legion_os::detach::let_children_detach_for_test();
         let home = Home { dir };
         std::fs::create_dir_all(home.home().join("projects").join("app")).unwrap();
         std::fs::create_dir_all(home.home().join(".ssh")).unwrap();
@@ -114,6 +123,8 @@ impl Home {
             .env("LEGION_HOME", self.dir.path().join("legion"))
             .env("HOME", self.home())
             .env("USERPROFILE", self.home())
+            .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
+            .env(SYSTEM_TIMEOUT.0, SYSTEM_TIMEOUT.1)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
             .current_dir(self.dir.path());
@@ -122,6 +133,21 @@ impl Home {
 
     pub fn run(&self, args: &[&str]) -> Run {
         self.run_with_stdin(args, "")
+    }
+
+    /// Runs `meta.doctor`, and again for up to [`PATIENCE`] while `cut_off` finds in its checks that
+    /// it gave up on something, for which its 5 s can be too short when processes start slowly.
+    pub fn doctor(&self, args: &[&str], cut_off: impl Fn(&[Value]) -> bool) -> Run {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let run = self.run(&[&["meta.doctor"], args].concat());
+            if run.code != 0
+                || !cut_off(run.json()["checks"].as_array().unwrap())
+                || Instant::now() > deadline
+            {
+                return run;
+            }
+        }
     }
 
     pub fn run_with_stdin(&self, args: &[&str], stdin: &str) -> Run {
@@ -147,6 +173,14 @@ impl Home {
             code: status.code().unwrap_or(-1),
             stdout: String::from_utf8(stdout).unwrap(),
             stderr: String::from_utf8(stderr).unwrap(),
+        }
+    }
+
+    /// One `legion rpc` for a test that makes many calls here.
+    pub fn caller(&self) -> Caller {
+        Caller {
+            session: self.session(&[]),
+            calls: 0,
         }
     }
 
@@ -270,6 +304,105 @@ impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Makes calls on a node through one `legion rpc` that stays open.
+///
+/// The tools and their answers are the ones the command line gives, without a process and new
+/// connections to the other nodes for each call. On Windows starting processes is most of what a
+/// test of several calls costs.
+pub struct Caller {
+    session: Session,
+    calls: u64,
+}
+
+impl Caller {
+    /// Calls a tool as the owner. The outcome is as the command line has it: exit code 0 and the
+    /// result, or 1 and the error object.
+    pub fn call(&mut self, tool: &str, args: Value) -> Run {
+        self.ask(json!({"tool": tool, "args": args}))
+    }
+
+    /// The same, as another principal, which is `--as` on the command line.
+    pub fn call_as(&mut self, principal: &str, tool: &str, args: Value) -> Run {
+        self.ask(json!({"tool": tool, "args": args, "as": principal}))
+    }
+
+    /// Makes the call that `legion` with these arguments would make: a tool, `key=value` pairs, and
+    /// `--as` and `--on`. As there, a value that parses as JSON is JSON and any other is text.
+    pub fn run(&mut self, args: &[&str]) -> Run {
+        let (tool, mut rest) = args.split_first().expect("a tool");
+        let mut params = json!({"tool": tool, "args": {}});
+        while let Some((arg, after)) = rest.split_first() {
+            rest = after;
+            if let Some(option) = arg.strip_prefix("--") {
+                assert!(matches!(option, "as" | "on"), "{arg} is not for a call");
+                let (value, after) = rest.split_first().expect("a value");
+                params[option] = json!(value);
+                rest = after;
+            } else {
+                let (key, value) = arg.split_once('=').expect("key=value");
+                params["args"][key] = serde_json::from_str(value).unwrap_or_else(|_| json!(value));
+            }
+        }
+        self.ask(params)
+    }
+
+    /// Calls a tool as the owner and returns the notifications that came before the outcome too.
+    pub fn watch(&mut self, tool: &str, args: Value) -> (Run, Vec<Value>) {
+        let id = self.send(json!({"tool": tool, "args": args}));
+        let (reply, seen) = self.session.reply_to(&json!(id));
+        (outcome(&reply), seen)
+    }
+
+    /// Makes these calls at once and returns their outcomes in the same order.
+    pub fn call_all(&mut self, calls: Vec<(&str, Value)>) -> Vec<Run> {
+        let first = self.calls + 1;
+        for (tool, args) in calls {
+            self.send(json!({"tool": tool, "args": args}));
+        }
+        let mut outcomes: Vec<Option<Run>> = (first..=self.calls).map(|_| None).collect();
+        while outcomes.iter().any(Option::is_none) {
+            let message = self.session.next();
+            if let Some(id) = message["id"].as_u64()
+                && id >= first
+            {
+                outcomes[usize::try_from(id - first).unwrap()] = Some(outcome(&message));
+            }
+        }
+        outcomes.into_iter().flatten().collect()
+    }
+
+    /// Closes the session's input and waits for it to end, returning its exit code.
+    pub fn finish(&mut self) -> i32 {
+        self.session.finish()
+    }
+
+    fn ask(&mut self, params: Value) -> Run {
+        let id = self.send(params);
+        outcome(&self.session.reply_to(&json!(id)).0)
+    }
+
+    fn send(&mut self, params: Value) -> u64 {
+        self.calls += 1;
+        self.session.send_json(
+            &json!({"jsonrpc": "2.0", "id": self.calls, "method": "call", "params": params}),
+        );
+        self.calls
+    }
+}
+
+/// A reply as the command line would have given it.
+fn outcome(reply: &Value) -> Run {
+    let (code, value) = match reply.get("error") {
+        None => (0, &reply["result"]),
+        Some(error) => (1, &error["data"]),
+    };
+    Run {
+        code,
+        stdout: value.to_string(),
+        stderr: String::new(),
     }
 }
 

@@ -2,15 +2,13 @@
 //! real btrfs directory, at exact operation boundaries.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod safety_common;
-
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use legion_sync::{FsCapabilities, FsErrorKind, IndexStore, SyncError, SyncFs};
 
-use safety_common::*;
+use crate::safety_common::*;
 
 #[cfg(unix)]
 const ATOMIC_REPLACE_OP: &str = "exchange_tmp_with_live";

@@ -14,6 +14,7 @@ import path from 'node:path';
 import { findDigitRuns, isNaturalBreak, toGraphemes } from '../lib/file-name.js';
 import {
   browserTest,
+  DEFAULT_WAIT_MS,
   launchBrowser,
   LEGION_BIN,
   setTheme,
@@ -73,27 +74,35 @@ function buildCapturesFixture(folder) {
   return expected;
 }
 
-function buildFiveThousandFixture(folder) {
+/** Creates many files without holding up the other tests of this process, which share its event loop. */
+async function writeFiles(folder, entries) {
   fs.mkdirSync(folder, { recursive: true });
-  for (let i = 1; i <= 5000; i += 1) {
-    const num = String(i).padStart(4, '0');
-    fs.writeFileSync(
-      path.join(folder, `Archive_Backup_2026_11_25_Node_Primary_Snapshot_${num}.txt`),
-      '',
+  for (let i = 0; i < entries.length; i += 100) {
+    await Promise.all(
+      entries.slice(i, i + 100).map(([name, text]) => fs.promises.writeFile(path.join(folder, name), text)),
     );
   }
 }
 
+const FIVE_THOUSAND = Array.from({ length: 5000 }, (_, i) => String(i + 1).padStart(4, '0'));
+
+function buildFiveThousandFixture(folder) {
+  return writeFiles(
+    folder,
+    FIVE_THOUSAND.map((num) => [`Archive_Backup_2026_11_25_Node_Primary_Snapshot_${num}.txt`, '']),
+  );
+}
+
 function buildMixedHeightFiveThousandFixture(folder) {
-  fs.mkdirSync(folder, { recursive: true });
-  for (let i = 1; i <= 5000; i += 1) {
-    const num = String(i).padStart(4, '0');
-    const name =
-      i % 2 === 1
+  return writeFiles(
+    folder,
+    FIVE_THOUSAND.map((num) => [
+      Number(num) % 2 === 1
         ? `m${num}_Quarterly_Production_Cluster_Rollout_Archive_Snapshot_Approved.txt`
-        : `m${num}_note.txt`;
-    fs.writeFileSync(path.join(folder, name), `entry ${num}\n`);
-  }
+        : `m${num}_note.txt`,
+      `entry ${num}\n`,
+    ]),
+  );
 }
 
 async function maybeShot(page, name) {
@@ -325,78 +334,194 @@ async function collectAllScrolledRows(page, scrollSelector, rowSelector, slotSel
   return Array.from(seen.values());
 }
 
-browserTest(
-  'long file names: real legion serve on phone & desktop, list & grid, dark & light, item sheet, hover, search, and 5,000-entry scroll',
-  { timeout: 180_000 },
-  async (_t, tracker) => {
-  assert.ok(fs.existsSync(LEGION_BIN), `Release binary not found at ${LEGION_BIN}`);
-  const root = makeWorkRoot();
-  const towerHome = path.join(root, 'tower-legion');
-  const towerUser = path.join(root, 'tower-user');
-  const capturesDir = path.join(towerUser, 'Captures');
-  const manyDir = path.join(towerUser, 'ManyFiles');
-  const mixedDir = path.join(towerUser, 'MixedHeights5000');
+// A name is dim up to where it starts to differ from its neighbours.
+async function readNameColors(page, slotSelector) {
+  return page.evaluate((sel) => {
+    const slot = [...document.querySelectorAll(sel)].find((el) => el.querySelector('.fn-dim'));
+    if (!slot) return null;
+    const dim = slot.querySelector('.fn-dim');
+    return {
+      primary: getComputedStyle(slot).color,
+      dim: getComputedStyle(dim).color,
+      primaryWeight: getComputedStyle(slot).fontWeight,
+      dimWeight: getComputedStyle(dim).fontWeight,
+    };
+  }, slotSelector);
+}
 
-  fs.mkdirSync(path.join(towerHome, 'config'), { recursive: true });
-  fs.mkdirSync(path.join(towerHome, 'state'), { recursive: true });
+const OPERATOR_POLICY = [
+  'default = "owner"',
+  '',
+  '[principals.ui]',
+  'role = "operator"',
+  '',
+  '[roles.operator]',
+  'allow = ["effect:read", "effect:write", "effect:exec", "effect:destroy", "effect:power"]',
+  'deny = ["effect:admin"]',
+  '',
+].join('\n');
 
-  const expectedCaptures = buildCapturesFixture(capturesDir);
-  buildFiveThousandFixture(manyDir);
-  buildMixedHeightFiveThousandFixture(mixedDir);
+// A role that may not see Legion's own folders has every entry checked against them, which takes a
+// debug build seconds for 5,000 entries. That check is not what the large folders are for.
+const OWNER_POLICY = 'default = "owner"\n\n[principals.ui]\nrole = "owner"\n';
 
-  const policy = [
-    'default = "owner"',
-    '',
-    '[principals.ui]',
-    'role = "operator"',
-    '',
-    '[roles.operator]',
-    'allow = ["effect:read", "effect:write", "effect:exec", "effect:destroy", "effect:power"]',
-    'deny = ["effect:admin"]',
-    '',
-  ].join('\n');
+/**
+ * One scene against its own `legion serve`, whose user has one folder filled by `build`. The scenes
+ * share nothing, so they run side by side.
+ */
+function longNamesTest(name, { folder, build, pinned = [], policy = OPERATOR_POLICY, extraArgs = [] }, run) {
+  browserTest(`long file names: ${name}`, async (_t, tracker) => {
+    assert.ok(fs.existsSync(LEGION_BIN), `Release binary not found at ${LEGION_BIN}`);
+    const root = makeWorkRoot();
+    const towerHome = path.join(root, 'tower-legion');
+    const towerUser = path.join(root, 'tower-user');
+    const dir = path.join(towerUser, folder);
+    fs.mkdirSync(path.join(towerHome, 'config'), { recursive: true });
+    fs.mkdirSync(path.join(towerHome, 'state'), { recursive: true });
+    const expected = await build(dir);
 
-  fs.writeFileSync(path.join(towerHome, 'config', 'node.toml'), 'name = "tower"\nsystem = "linux"\nbusy = "none"\n');
-  fs.writeFileSync(path.join(towerHome, 'config', 'policy.toml'), policy);
-  fs.writeFileSync(path.join(towerHome, 'config', 'fleet.toml'), '[machines.tower]\nssh = "tower.example"\n');
+    fs.writeFileSync(path.join(towerHome, 'config', 'node.toml'), 'name = "tower"\nsystem = "linux"\nbusy = "none"\n');
+    fs.writeFileSync(path.join(towerHome, 'config', 'policy.toml'), policy);
+    fs.writeFileSync(path.join(towerHome, 'config', 'fleet.toml'), '[machines.tower]\nssh = "tower.example"\n');
 
-  const tokenOut = JSON.parse(runLegion(['token.add', 'name=ui', 'principal=ui', '--json'], towerHome, towerUser));
-  assert.ok(tokenOut.token && tokenOut.token.startsWith('lgn_'));
+    const tokenArgs = ['token.add', 'name=ui', 'principal=ui', '--json'];
+    if (policy === OWNER_POLICY) tokenArgs.push('allow_owner=true');
+    const { token } = JSON.parse(runLegion(tokenArgs, towerHome, towerUser));
+    assert.ok(token && token.startsWith('lgn_'));
+    for (const label of pinned) {
+      runLegion(
+        ['fav.add', 'machine=tower', `path=${path.join(dir, label)}`, `label=${label}`, 'pinned=true', '--json'],
+        towerHome,
+        towerUser,
+      );
+    }
 
-  // Pin two long-named items so the Pinned strip on Files home & split-view left pane is exercised.
-  runLegion(
-    [
-      'fav.add',
-      'machine=tower',
-      `path=${path.join(capturesDir, 'Screen Recording 2026-11-25 at 14.01.12.mov')}`,
-      'label=Screen Recording 2026-11-25 at 14.01.12.mov',
-      'pinned=true',
-      '--json',
-    ],
-    towerHome,
-    towerUser,
-  );
-  runLegion(
-    [
-      'fav.add',
-      'machine=tower',
-      `path=${path.join(capturesDir, 'Screen Recording 2026-11-25 at 14.02.04.mov')}`,
-      'label=Screen Recording 2026-11-25 at 14.02.04.mov',
-      'pinned=true',
-      '--json',
-    ],
-    towerHome,
-    towerUser,
-  );
+    const server = await startLegionServer(towerHome, towerUser);
+    tracker.setServerStderr(server.getStderr);
+    const browser = await launchBrowser({ extraArgs });
+    const consoleErrors = [];
+    const pageErrors = [];
+    try {
+      await run({ url: server.url, token, browser, tracker, dir, expected, consoleErrors, pageErrors });
+      assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('\n')}`);
+      assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('\n')}`);
+    } finally {
+      await browser.close();
+      await server.stop();
+      await fs.promises.rm(root, { recursive: true, force: true });
+    }
+  });
+}
 
-  const server = await startLegionServer(towerHome, towerUser);
-  tracker.setServerStderr(server.getStderr);
-  const browser = await launchBrowser();
+// Runs in the page: what is blank between the mounted rows, and above and below them on screen.
+function measureBlankGap() {
+  const scroller = document.querySelector('main.main');
+  const list = document.querySelector('.list');
+  if (!scroller || !list) return { ok: false, reason: 'missing scroller/list' };
+  const sr = scroller.getBoundingClientRect();
+  const lr = list.getBoundingClientRect();
+  const visTop = Math.max(sr.top, lr.top + 1);
+  const visBottom = Math.min(sr.bottom, lr.bottom - 1);
+  const rows = [...list.querySelectorAll('.vlist-item')];
+  if (rows.length === 0) return { ok: false, reason: 'zero mounted rows' };
 
-  const consoleErrors = [];
-  const pageErrors = [];
+  let firstTop = Infinity;
+  let lastBottom = -Infinity;
+  let maxInternalGap = 0;
+  let prevBottom = null;
+  for (const el of rows) {
+    const r = el.getBoundingClientRect();
+    if (r.top < firstTop) firstTop = r.top;
+    if (r.bottom > lastBottom) lastBottom = r.bottom;
+    if (prevBottom !== null) {
+      const gap = r.top - prevBottom;
+      if (gap > maxInternalGap) maxInternalGap = gap;
+    }
+    prevBottom = r.bottom;
+  }
+  const topGap = visTop < visBottom ? Math.max(0, firstTop - visTop) : 0;
+  const bottomGap = visTop < visBottom ? Math.max(0, visBottom - lastBottom) : 0;
+  return {
+    ok: topGap <= 3 && bottomGap <= 3 && maxInternalGap <= 3,
+    mountedRows: rows.length,
+    topGap: Math.round(topGap * 10) / 10,
+    bottomGap: Math.round(bottomGap * 10) / 10,
+    maxInternalGap: Math.round(maxInternalGap * 10) / 10,
+    scrollTop: Math.round(scroller.scrollTop),
+    scrollHeight: Math.round(scroller.scrollHeight),
+    clientHeight: Math.round(scroller.clientHeight),
+  };
+}
 
-  try {
+/**
+ * Runs in the page: scrolls to one end of the list by ten screens at a time. Every stop is measured
+ * twice: within ten frames of the jump, while the new rows still have their estimated heights, and
+ * once their names are fitted and nothing moves any more.
+ */
+async function scrollAndMeasure({ down, endLabel, timeoutMs }) {
+  const scroller = document.querySelector('main.main');
+  const deadline = performance.now() + timeoutMs;
+  const stops = [];
+
+  // Without a frame rate limit a frame comes as soon as there is something to paint, so paint a dot.
+  const dot = document.body.appendChild(document.createElement('i'));
+  Object.assign(dot.style, { position: 'fixed', top: 0, left: 0, width: '1px', height: '1px' });
+  let frames = 0;
+  const frame = () => {
+    frames += 1;
+    dot.style.background = frames % 2 ? 'red' : 'blue';
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  };
+
+  const fitted = () => {
+    const { top, bottom } = scroller.getBoundingClientRect();
+    return [...document.querySelectorAll('.list a.row .fn-slot')].every((el) => {
+      const r = el.getBoundingClientRect();
+      return r.bottom <= top + 1 || r.top >= bottom - 1 || el.dataset.fnReady === '1';
+    });
+  };
+  const settle = async () => {
+    let last = '';
+    let still = 0;
+    while (still < 4 && performance.now() < deadline) {
+      await frame();
+      const now = JSON.stringify(window.__measureBlankGap());
+      still = now === last && fitted() ? still + 1 : 0;
+      last = now;
+    }
+  };
+
+  await settle();
+  while (performance.now() < deadline) {
+    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    if (down ? scroller.scrollTop < maxTop - 4 : scroller.scrollTop > 2) {
+      const step = scroller.clientHeight * 10;
+      scroller.scrollTop = Math.min(maxTop, Math.max(0, scroller.scrollTop + (down ? step : -step)));
+      let gap;
+      for (let n = 0; n < 10 && !gap?.ok; n += 1) {
+        await frame();
+        gap = window.__measureBlankGap();
+      }
+      stops.push(gap);
+      await settle();
+      stops.push(window.__measureBlankGap());
+    } else if (down && document.querySelector('.folder-pager')) {
+      await frame(); // The next page of names is on its way.
+    } else {
+      dot.remove();
+      return { reached: document.querySelector(`.list a.row[aria-label="${endLabel}"]`) !== null, stops };
+    }
+  }
+  return { reached: false, stops };
+}
+
+// Two long names in the Pinned strip of Files home and of the split view's left pane.
+const PINNED = ['Screen Recording 2026-11-25 at 14.01.12.mov', 'Screen Recording 2026-11-25 at 14.02.04.mov'];
+
+longNamesTest(
+  'phone list, grid, item sheet, viewer, search, recent and large text',
+  { folder: 'Captures', build: buildCapturesFixture, pinned: PINNED },
+  async ({ url, token, browser, tracker, dir: capturesDir, expected: expectedCaptures, consoleErrors, pageErrors }) => {
     // ── 1. Phone viewport (390x844) ────────────────────────────────────────────────────────────
     const phoneCtx = await browser.newContext({
       viewport: { width: 390, height: 844 },
@@ -409,7 +534,7 @@ browserTest(
       collectPage: pageErrors,
     });
 
-    await connectPage(phone, server.url, tokenOut.token, tracker);
+    await connectPage(phone, url, token, tracker);
 
     // Check Pinned strip on Files home (2-line tiles, unique visible texts, full aria-label).
     await phone.locator('nav.nav a', { hasText: 'Files' }).click();
@@ -470,7 +595,7 @@ browserTest(
     );
 
     // Open Captures folder on phone.
-    const capturesHref = `${server.url}/#/files/tower/${encodeURIComponent(capturesDir)}`;
+    const capturesHref = `${url}/#/files/tower/${encodeURIComponent(capturesDir)}`;
     await phone.goto(capturesHref, { waitUntil: 'domcontentloaded' });
     await tracker.waitForLocator(
       phone.locator('.grid a.cell[aria-label="IMG_20261125_140311.jpg"], .list a.row[aria-label="IMG_20261125_140311.jpg"]'),
@@ -483,19 +608,6 @@ browserTest(
       await showListBtn.click();
     }
     await waitForVisibleFitted(phone, '.list a.row .fn-slot', null, tracker);
-
-    const readNameColors = async (page, slotSelector) =>
-      page.evaluate((sel) => {
-        const slot = [...document.querySelectorAll(sel)].find((el) => el.querySelector('.fn-dim'));
-        if (!slot) return null;
-        const dim = slot.querySelector('.fn-dim');
-        return {
-          primary: getComputedStyle(slot).color,
-          dim: getComputedStyle(dim).color,
-          primaryWeight: getComputedStyle(slot).fontWeight,
-          dimWeight: getComputedStyle(dim).fontWeight,
-        };
-      }, slotSelector);
 
     await setTheme(phone, 'dark', tracker);
     const phoneListColorsDark = await readNameColors(phone, '.list a.row .title.fn-title');
@@ -739,7 +851,7 @@ browserTest(
 
     // Search results on phone: match highlight active, ZERO dimming (.fn-dim count == 0).
     await phone.goto(
-      `${server.url}/#/files/@search?m=tower&p=${encodeURIComponent(capturesDir)}&q=${encodeURIComponent('Quarterly')}`,
+      `${url}/#/files/@search?m=tower&p=${encodeURIComponent(capturesDir)}&q=${encodeURIComponent('Quarterly')}`,
       { waitUntil: 'domcontentloaded' },
     );
     await tracker.waitForFn(
@@ -770,7 +882,7 @@ browserTest(
     await maybeShot(phone, 'after-phone-search-dark');
 
     // Recent view on phone carries the opened report with full accessible name and fitted text.
-    await phone.goto(`${server.url}/#/files/@recent`, { waitUntil: 'domcontentloaded' });
+    await phone.goto(`${url}/#/files/@recent`, { waitUntil: 'domcontentloaded' });
     await tracker.waitForFn(
       phone,
       () =>
@@ -812,6 +924,13 @@ browserTest(
 
     await phoneCtx.close();
 
+  },
+);
+
+longNamesTest(
+  'desktop split view, list, grid and hover',
+  { folder: 'Captures', build: buildCapturesFixture, pinned: PINNED },
+  async ({ url, token, browser, tracker, dir: capturesDir, expected: expectedCaptures, consoleErrors, pageErrors }) => {
     // ── 2. Desktop viewport (1440x900) — split view, list & grid, dark & light, hover ──────────
     const deskCtx = await browser.newContext({
       viewport: { width: 1440, height: 900 },
@@ -823,7 +942,8 @@ browserTest(
       collectPage: pageErrors,
     });
 
-    await connectPage(desk, server.url, tokenOut.token, tracker);
+    await connectPage(desk, url, token, tracker);
+    const capturesHref = `${url}/#/files/tower/${encodeURIComponent(capturesDir)}`;
     await desk.goto(capturesHref, { waitUntil: 'domcontentloaded' });
     await tracker.waitForLocator(
       desk.locator('.split-right .grid a.cell[aria-label="IMG_20261125_140311.jpg"], .split-right .list a.row[aria-label="IMG_20261125_140311.jpg"]'),
@@ -970,8 +1090,31 @@ browserTest(
     });
     assert.deepEqual(cssLeak, [], `Found forbidden CSS truncation on file name elements: ${JSON.stringify(cssLeak)}`);
 
+    await deskCtx.close();
+  },
+);
+
+longNamesTest(
+  'only what is on screen of 5,000 entries is measured',
+  { folder: 'ManyFiles', build: buildFiveThousandFixture, policy: OWNER_POLICY },
+  async ({ url, token, browser, tracker, dir: manyDir, consoleErrors, pageErrors }) => {
     // ── 3. 5,000-entry folder: lazy on-screen measurement & scroll performance ─────────────────
-    await desk.goto(`${server.url}/#/files/tower/${encodeURIComponent(manyDir)}`, {
+    const deskCtx = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      colorScheme: 'dark',
+    });
+    const desk = tracker.attach(await deskCtx.newPage(), {
+      label: 'desktop',
+      collectConsole: consoleErrors,
+      collectPage: pageErrors,
+    });
+
+    await connectPage(desk, url, token, tracker);
+    // Come from the folder above, so the rows arrive in a list that is already on screen.
+    const parent = path.dirname(manyDir);
+    await desk.goto(`${url}/#/files/tower/${encodeURIComponent(parent)}`, { waitUntil: 'domcontentloaded' });
+    await waitForVisibleFitted(desk, '.split-right .list a.row .fn-slot', '.split-right .split-body', tracker);
+    await desk.goto(`${url}/#/files/tower/${encodeURIComponent(manyDir)}`, {
       waitUntil: 'domcontentloaded',
     });
     await tracker.waitForLocator(
@@ -1031,9 +1174,20 @@ browserTest(
 
     await deskCtx.close();
 
+  },
+);
+
+longNamesTest(
+  'no blank gap and no jump in 5,000 rows of mixed height',
+  {
+    folder: 'MixedHeights5000',
+    build: buildMixedHeightFiveThousandFixture,
+    policy: OWNER_POLICY,
+    extraArgs: ['--disable-frame-rate-limit'],
+  },
+  async ({ url, token, browser, tracker, dir: mixedDir, consoleErrors, pageErrors }) => {
     // ── 4. 5,000 mixed-height rows on phone (390x844): scroll end & back with zero blank gaps,
     //       zero jump on estimate correction above the viewport, and dynamic bottom inset toggle ─
-    tracker.setStep('phone 5,000 mixed-height virtual scroll + bottom inset');
     const vCtx = await browser.newContext({
       viewport: { width: 390, height: 844 },
       colorScheme: 'dark',
@@ -1044,8 +1198,9 @@ browserTest(
       collectPage: pageErrors,
     });
 
-    await connectPage(vPage, server.url, tokenOut.token, tracker);
-    await vPage.goto(`${server.url}/#/files/tower/${encodeURIComponent(mixedDir)}`, {
+    await vPage.addInitScript(`window.__measureBlankGap = ${measureBlankGap}`);
+    await connectPage(vPage, url, token, tracker);
+    await vPage.goto(`${url}/#/files/tower/${encodeURIComponent(mixedDir)}`, {
       waitUntil: 'domcontentloaded',
     });
     await tracker.waitForLocator(
@@ -1086,119 +1241,27 @@ browserTest(
       `Expected bounded DOM rows on phone, got ${mixedSample.mountedCount}`,
     );
 
-    const checkNoBlankGap = async (label) => {
-      const snap = await vPage.evaluate(() => {
-        const scroller = document.querySelector('main.main');
-        const list = document.querySelector('.list');
-        if (!scroller || !list) return { ok: false, reason: 'missing scroller/list' };
-        const sr = scroller.getBoundingClientRect();
-        const lr = list.getBoundingClientRect();
-        const visTop = Math.max(sr.top, lr.top + 1);
-        const visBottom = Math.min(sr.bottom, lr.bottom - 1);
-        const rows = [...list.querySelectorAll('.vlist-item')];
-        if (rows.length === 0) return { ok: false, reason: 'zero mounted rows' };
-
-        let firstTop = Infinity;
-        let lastBottom = -Infinity;
-        let maxInternalGap = 0;
-        let prevBottom = null;
-        for (const el of rows) {
-          const r = el.getBoundingClientRect();
-          if (r.top < firstTop) firstTop = r.top;
-          if (r.bottom > lastBottom) lastBottom = r.bottom;
-          if (prevBottom !== null) {
-            const gap = r.top - prevBottom;
-            if (gap > maxInternalGap) maxInternalGap = gap;
-          }
-          prevBottom = r.bottom;
-        }
-        const topGap = visTop < visBottom ? Math.max(0, firstTop - visTop) : 0;
-        const bottomGap = visTop < visBottom ? Math.max(0, visBottom - lastBottom) : 0;
-        return {
-          ok: topGap <= 3 && bottomGap <= 3 && maxInternalGap <= 3,
-          mountedRows: rows.length,
-          topGap: Math.round(topGap * 10) / 10,
-          bottomGap: Math.round(bottomGap * 10) / 10,
-          maxInternalGap: Math.round(maxInternalGap * 10) / 10,
-          scrollTop: Math.round(scroller.scrollTop),
-          scrollHeight: Math.round(scroller.scrollHeight),
-          clientHeight: Math.round(scroller.clientHeight),
-        };
-      });
+    const assertNoBlankGap = (snap, label) => {
       assert.ok(snap.ok, `Blank gap detected (${label}): ${JSON.stringify(snap)}`);
       assert.ok(
         snap.mountedRows <= 85,
         `Mounted DOM rows exceeded bound (${label}): ${snap.mountedRows}`,
       );
-      return snap;
+    };
+    const checkNoBlankGap = async (label) => {
+      assertNoBlankGap(await vPage.evaluate(() => window.__measureBlankGap()), label);
     };
 
     // Scroll all the way to the end of the 5,000 mixed-height rows, asserting zero blank gaps on
     // every scroll sample until `m5000_note.txt` is mounted and visible.
-    let downSamples = 0;
-    let reachedEnd = false;
-    for (let iter = 0; iter < 500; iter += 1) {
-      const state = await vPage.evaluate(() => {
-        const scroller = document.querySelector('main.main');
-        const pager = document.querySelector('.folder-pager');
-        const lastRow = document.querySelector('.list a.row[aria-label="m5000_note.txt"]');
-        const maxTop = scroller ? Math.max(0, scroller.scrollHeight - scroller.clientHeight) : 0;
-        return {
-          scrollTop: scroller ? scroller.scrollTop : 0,
-          maxTop,
-          clientHeight: scroller ? scroller.clientHeight : 0,
-          hasPager: Boolean(pager),
-          hasLastRow: Boolean(lastRow),
-        };
-      });
-
-      if (iter % 4 === 0 || state.hasLastRow) {
-        await checkNoBlankGap(`down step ${iter}`);
-        downSamples += 1;
-      }
-
-      if (!state.hasPager && state.hasLastRow && state.scrollTop >= state.maxTop - 4) {
-        reachedEnd = true;
-        break;
-      }
-
-      // Advance by ~2.5 viewports per step (large enough to load all 5,000 rows quickly while
-      // still testing continuous virtualization and page fetches).
-      await vPage.evaluate(() => {
-        const scroller = document.querySelector('main.main');
-        if (!scroller) return;
-        const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-        const step = Math.max(900, scroller.clientHeight * 2.5);
-        scroller.scrollTop = Math.min(maxTop, scroller.scrollTop + step);
-      });
-      await waitForLayoutSettled(vPage, 2);
-
-      // If we hit the current bottom while more pages are still loading, wait for scrollHeight
-      // to grow or the pager to finish (bounded wait, no fixed sleep).
-      const atCurrentBottom = await vPage.evaluate(() => {
-        const scroller = document.querySelector('main.main');
-        const pager = document.querySelector('.folder-pager');
-        if (!scroller || !pager) return null;
-        const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-        return scroller.scrollTop >= maxTop - 12 ? scroller.scrollHeight : null;
-      });
-      if (atCurrentBottom !== null) {
-        await tracker.waitForFn(
-          vPage,
-          (prevH) => {
-            const scroller = document.querySelector('main.main');
-            const pager = document.querySelector('.folder-pager');
-            return !pager || (scroller && scroller.scrollHeight > prevH + 20);
-          },
-          atCurrentBottom,
-          'next 500-row page to load during 5,000-row scroll',
-        );
-        await waitForLayoutSettled(vPage, 1);
-      }
-    }
-
-    assert.ok(reachedEnd, 'Should scroll all the way to m5000_note.txt with pager gone');
-    assert.ok(downSamples >= 10, `Expected at least 10 viewport samples on scroll down, got ${downSamples}`);
+    const down = await vPage.evaluate(scrollAndMeasure, {
+      down: true,
+      endLabel: 'm5000_note.txt',
+      timeoutMs: DEFAULT_WAIT_MS * 2,
+    });
+    down.stops.forEach((snap, i) => assertNoBlankGap(snap, `down sample ${i}`));
+    assert.ok(down.reached, `Should scroll all the way to m5000_note.txt with pager gone: ${JSON.stringify(down.stops.at(-1))}`);
+    assert.ok(down.stops.length >= 80, `Expected at least 80 samples on scroll down, got ${down.stops.length}`);
     await waitForVisibleFitted(vPage, '.list a.row .fn-slot', 'main.main', tracker);
     await checkNoBlankGap('at bottom (row 5000)');
 
@@ -1379,47 +1442,20 @@ browserTest(
     );
 
     // Finish scrolling all the way back to the very top (row 1) with zero blank gaps.
-    let reachedTop = false;
-    for (let iter = 0; iter < 400; iter += 1) {
-      const st = await vPage.evaluate(() => {
-        const scroller = document.querySelector('main.main');
-        const firstRow = document.querySelector('.list a.row[aria-label^="m0001_"]');
-        return {
-          scrollTop: scroller ? scroller.scrollTop : 0,
-          hasFirstRow: Boolean(firstRow),
-        };
-      });
-      if (iter % 4 === 0 || st.scrollTop <= 2) {
-        await checkNoBlankGap(`up step ${iter}`);
-      }
-      if (st.scrollTop <= 2 && st.hasFirstRow) {
-        reachedTop = true;
-        break;
-      }
-      await vPage.evaluate(() => {
-        const scroller = document.querySelector('main.main');
-        if (!scroller) return;
-        const step = Math.max(900, scroller.clientHeight * 2.5);
-        scroller.scrollTop = Math.max(0, scroller.scrollTop - step);
-      });
-      await waitForLayoutSettled(vPage, 2);
-    }
-    assert.ok(reachedTop, 'Should scroll cleanly back to row 1 (m0001_) at scrollTop 0');
+    const up = await vPage.evaluate(scrollAndMeasure, {
+      down: false,
+      endLabel: 'm0001_Quarterly_Production_Cluster_Rollout_Archive_Snapshot_Approved.txt',
+      timeoutMs: DEFAULT_WAIT_MS * 2,
+    });
+    up.stops.forEach((snap, i) => assertNoBlankGap(snap, `up sample ${i}`));
+    assert.ok(up.reached, `Should scroll cleanly back to row 1 (m0001_) at scrollTop 0: ${JSON.stringify(up.stops.at(-1))}`);
     await waitForVisibleFitted(vPage, '.list a.row .fn-slot', 'main.main', tracker);
     await checkNoBlankGap('back at top (row 1)');
 
     console.log(
-      `[virtual-list phone] 5,000 mixed-height rows: downSamples=${downSamples} jumpChecks=${jumpChecks} maxAnchorDrift=${maxAnchorDriftPx.toFixed(2)}px`,
+      `[virtual-list phone] 5,000 mixed-height rows: samples=${down.stops.length}+${up.stops.length} jumpChecks=${jumpChecks} maxAnchorDrift=${maxAnchorDriftPx.toFixed(2)}px`,
     );
 
     await vCtx.close();
-
-    assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('\n')}`);
-    assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('\n')}`);
-  } finally {
-    await browser.close();
-    await server.stop();
-    fs.rmSync(root, { recursive: true, force: true });
-  }
   },
 );

@@ -20,12 +20,13 @@
 //!
 //! Orientation is applied after downscaling in every case, as for JPEG.
 
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use image::{ImageDecoder as _, ImageFormat, ImageReader};
+use image::{ImageDecoder as _, ImageFormat};
 use legion_core::proto::{ErrorBody, ErrorCode};
 use legion_os::capped_alloc;
 use serde_json::json;
@@ -511,15 +512,14 @@ fn render_tiff_main(
 
     // The decoder reads IFD0 the same way the locator did; refuse a disagreement rather than
     // decode a picture of a size nobody admitted.
-    let mut reader = ImageReader::with_format(Cursor::new(&bytes[..]), ImageFormat::Tiff);
-    reader.limits(image_limits());
-    let decoder = reader.into_decoder().map_err(|err| {
-        ErrorBody::new(
-            ErrorCode::Failed,
-            format!("Cannot decode {}: {err}.", req.label.display()),
-        )
-        .with_hint("The TIFF may use a compression or colour layout this node cannot decode.")
-    })?;
+    let decoder = legion_pixels::open(Cow::Borrowed(&bytes[..]), ImageFormat::Tiff, image_limits())
+        .map_err(|err| {
+            ErrorBody::new(
+                ErrorCode::Failed,
+                format!("Cannot decode {}: {err}.", req.label.display()),
+            )
+            .with_hint("The TIFF may use a compression or colour layout this node cannot decode.")
+        })?;
     let (w, h) = decoder.dimensions();
     if (w, h) != (main.width, main.height) {
         return Err(ErrorBody::new(

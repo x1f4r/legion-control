@@ -2167,7 +2167,7 @@ mod tests {
             nvidia_gpu_cmd: counter_cmd.clone(),
             macos_gpu_cmd: counter_cmd,
             macos_battery_cmd: CommandSpec::argv("sh", ["-c", "exit 1"]),
-            timeout: Duration::from_millis(200),
+            timeout: Duration::from_secs(60),
         };
 
         let mut registry = Registry::new();
@@ -2179,9 +2179,8 @@ mod tests {
                 input_schema: input_schema::<InfoArgs>(),
             },
             cfg,
-            // Use a 5 s CPU sample interval so any accidental sleep fails deterministically
-            // even on slow CI runners, while a skipped sleep finishes well under 2 s.
-            sample_interval: Duration::from_secs(5),
+            // Far longer than any machine takes for the call, so that only the sleep can explain it.
+            sample_interval: Duration::from_secs(120),
         });
         let node = Arc::new(Node::new(Paths::under(dir.path()), registry));
 
@@ -2196,7 +2195,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(60),
             "memory-only call slept unexpectedly: {:?}",
             started.elapsed()
         );

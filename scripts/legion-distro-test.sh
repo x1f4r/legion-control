@@ -60,8 +60,8 @@ esac
 DOCKER_MOUNTS=(-v "${SCRIPT_DIR}/retry-fetch.sh:/opt/retry-fetch.sh:ro")
 DOCKER_ENV=()
 
-# Only CI sets these overrides for disposable pull request builds.
-if [[ ${GITHUB_EVENT_NAME:-} == pull_request ]]; then
+# Only scripts/ci-throwaway.sh sets these overrides, for builds that nobody installs.
+if [[ -n ${LEGION_DISPOSABLE_BUILD:-} ]]; then
   DOCKER_ENV+=(-e CARGO_PROFILE_RELEASE_LTO -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS -e CARGO_PROFILE_RELEASE_OPT_LEVEL)
 fi
 if [[ "$TARGET" == "pkgbuild" ]]; then

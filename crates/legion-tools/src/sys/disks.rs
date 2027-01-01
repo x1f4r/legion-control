@@ -46,6 +46,7 @@ pub(crate) async fn probe_disks_bounded(timeout: Duration) -> DiskProbe {
         &DISKS_SLOT,
         &LOCAL_DISKS_SLOT,
         timeout,
+        timeout,
         || {
             Disks::new_with_refreshed_list()
                 .ok()
@@ -65,7 +66,8 @@ pub(crate) async fn probe_disks_bounded(timeout: Duration) -> DiskProbe {
 async fn probe_disks_with_slots<F, L>(
     full_slot: &ProbeSlot,
     local_slot: &ProbeSlot,
-    timeout: Duration,
+    full_timeout: Duration,
+    local_timeout: Duration,
     full_probe: F,
     local_probe: L,
 ) -> DiskProbe
@@ -73,20 +75,24 @@ where
     F: FnOnce() -> Option<Vec<Disk>> + Send + 'static,
     L: FnOnce() -> Option<Vec<Disk>> + Send + 'static,
 {
-    match run_guarded_probe_outcome(full_slot, "disks", timeout, full_probe).await {
+    match run_guarded_probe_outcome(full_slot, "disks", full_timeout, full_probe).await {
         ProbeOutcome::Done(disks) => DiskProbe {
             disks: disks.unwrap_or_default(),
             timed_out: false,
             busy: false,
         },
         ProbeOutcome::TimedOut => {
-            let local =
-                match run_guarded_probe_outcome(local_slot, "local-disks", timeout, local_probe)
-                    .await
-                {
-                    ProbeOutcome::Done(disks) => disks.unwrap_or_default(),
-                    ProbeOutcome::Busy | ProbeOutcome::TimedOut => Vec::new(),
-                };
+            let local = match run_guarded_probe_outcome(
+                local_slot,
+                "local-disks",
+                local_timeout,
+                local_probe,
+            )
+            .await
+            {
+                ProbeOutcome::Done(disks) => disks.unwrap_or_default(),
+                ProbeOutcome::Busy | ProbeOutcome::TimedOut => Vec::new(),
+            };
             DiskProbe {
                 disks: local,
                 timed_out: true,
@@ -94,13 +100,17 @@ where
             }
         }
         ProbeOutcome::Busy => {
-            let local =
-                match run_guarded_probe_outcome(local_slot, "local-disks", timeout, local_probe)
-                    .await
-                {
-                    ProbeOutcome::Done(disks) => disks.unwrap_or_default(),
-                    ProbeOutcome::Busy | ProbeOutcome::TimedOut => Vec::new(),
-                };
+            let local = match run_guarded_probe_outcome(
+                local_slot,
+                "local-disks",
+                local_timeout,
+                local_probe,
+            )
+            .await
+            {
+                ProbeOutcome::Done(disks) => disks.unwrap_or_default(),
+                ProbeOutcome::Busy | ProbeOutcome::TimedOut => Vec::new(),
+            };
             DiskProbe {
                 disks: local,
                 timed_out: false,
@@ -314,8 +324,10 @@ mod tests {
             &full_slot,
             &local_slot,
             Duration::from_millis(60),
+            // The fallback does answer, but a busy machine takes its time to start a thread.
+            Duration::from_secs(60),
             move || {
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = release_rx.recv_timeout(Duration::from_secs(60));
                 Some(Vec::new())
             },
             move || Some(vec![fallback_clone]),

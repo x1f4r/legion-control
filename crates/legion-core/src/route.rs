@@ -199,7 +199,7 @@ pub trait Router: Send + Sync + 'static {
             match on {
                 Some(target) if target.single() != Some(here.as_str()) => Ok(vec![(
                     target.to_string(),
-                    node.registry().get(tool).map(|tool| tool.spec().effect),
+                    node.registry().get(tool).map(|tool| tool.effect()),
                 )]),
                 _ => Ok(vec![(here, Some(node.spec(tool)?.effect))]),
             }

@@ -385,7 +385,8 @@ async function shareClosed(page, timeoutMs = 10000) {
 }
 
 async function cardTitle(page) {
-  return (await page.locator('.share-card-title').first().textContent().catch(() => '')) || '';
+  const [title] = await page.locator('.share-card-title').allTextContents().catch(() => []);
+  return title ?? '';
 }
 
 async function waitCard(page, pattern, timeoutMs = 60000, { failOn = null } = {}) {

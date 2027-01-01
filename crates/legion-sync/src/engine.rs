@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use legion_xfer::{EntryKind, Hash, Timestamp};
 
@@ -4050,8 +4050,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         let caller_rejoining = meta.rejoining_peers.contains(caller_member);
         let refused_from_caller = self.refusal_summary_for_peer(caller_member)?;
         Ok(PeerHandshake {
-            folder_id: meta.folder_id,
-            member_id: meta.local_member,
+            folder_id: meta.folder_id.clone(),
+            member_id: meta.local_member.clone(),
             incarnation: meta.incarnation,
             snapshot_seq: meta.local_seq,
             head_fingerprint: meta.head_fingerprint,
@@ -4186,8 +4186,11 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         self.serve_fetch_file_range(caller_member, path, expected_hash, 0)
     }
 
-    fn check_serve_allowed(&self, caller_member: &str) -> Result<FolderMeta> {
-        let meta = self.meta()?;
+    fn check_serve_allowed(&self, caller_member: &str) -> Result<Arc<FolderMeta>> {
+        let meta = self
+            .store
+            .load_shared_meta()?
+            .ok_or_else(uninitialized_store_err)?;
         if !meta.members.contains(caller_member) {
             return Err(SyncError::Denied {
                 member: caller_member.to_string(),
@@ -4196,7 +4199,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         }
         if self.folder_problem.is_some() {
             return Err(SyncError::FolderUnavailable {
-                folder_id: meta.folder_id,
+                folder_id: meta.folder_id.clone(),
                 sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
             });
         }
@@ -4206,7 +4209,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 Some(m) if m.folder_id == meta.folder_id && m.member_id == meta.local_member => {}
                 _ => {
                     return Err(SyncError::FolderUnavailable {
-                        folder_id: meta.folder_id,
+                        folder_id: meta.folder_id.clone(),
                         sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
                     });
                 }
@@ -5094,10 +5097,14 @@ fn choose_fresh_incarnation(explicit: Option<u64>, avoid: Option<u64>) -> Result
 }
 
 fn load_folder_meta<S: IndexStore>(store: &S) -> Result<FolderMeta> {
-    store.load_meta()?.ok_or_else(|| SyncError::Storage {
+    store.load_meta()?.ok_or_else(uninitialized_store_err)
+}
+
+fn uninitialized_store_err() -> SyncError {
+    SyncError::Storage {
         context: "load folder metadata".to_string(),
         detail: "index store is uninitialized".to_string(),
-    })
+    }
 }
 
 /// Decision 2 rotation: mints a fresh incarnation and machine-local instance token while keeping

@@ -118,6 +118,7 @@ impl Member {
         let mut cfg = FolderConfig::new("docs", self.id.clone(), self.members.clone());
         cfg.ignore = self.ignore.clone();
         cfg.deletion_brake = self.brake;
+        let _skip = legion_sync::testing::skip_disk_flushes();
         let fs = RealFs::open(&self.root).unwrap();
         let store = RedbIndexStore::open(&self.db).unwrap();
         let token_dir = self

@@ -6,44 +6,33 @@
 //! memory caps without checking in binary media files.
 
 #![allow(
-    dead_code,
+    missing_docs,
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    reason = "shared across multiple integration test binaries"
+    reason = "only tests call these, and a failure to build a fixture fails the test"
 )]
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
-use image::{ExtendedColorType, ImageBuffer, ImageEncoder, Rgb, Rgba};
+use image::{ExtendedColorType, ImageEncoder};
+
+use crate::pictures::{crc32, jpeg, png, solid};
 
 pub fn encode_solid_jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
-    let img = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_pixel(width, height, Rgb(rgb));
-    let mut out = Vec::new();
-    JpegEncoder::new_with_quality(&mut out, 85)
-        .encode(&img, width, height, ExtendedColorType::Rgb8)
-        .expect("encode solid jpeg");
-    out
+    jpeg(&solid(width, height, &rgb), width, height, 85)
 }
 
 pub fn encode_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
-    let img = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_pixel(width, height, Rgb(rgb));
-    let mut out = Vec::new();
-    PngEncoder::new(&mut out)
-        .write_image(&img, width, height, ExtendedColorType::Rgb8)
-        .expect("encode solid png");
-    out
+    let pixels = solid(width, height, &rgb);
+    png(&pixels, width, height, ExtendedColorType::Rgb8)
 }
 
 pub fn encode_solid_rgba_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
-    let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_pixel(width, height, Rgba(rgba));
-    let mut out = Vec::new();
-    PngEncoder::new(&mut out)
-        .write_image(&img, width, height, ExtendedColorType::Rgba8)
-        .expect("encode solid rgba png");
-    out
+    let pixels = solid(width, height, &rgba);
+    png(&pixels, width, height, ExtendedColorType::Rgba8)
 }
 
 /// Builds a real, valid, deterministic ~10.2 MiB RGB PNG cover (1900x1900 pseudo-random pixels,
@@ -850,17 +839,6 @@ pub fn build_mp4(
 
 /// Builds a tiny 25000x25000 PNG decompression bomb (> 256 MiB estimated decode peak).
 pub fn build_png_decompression_bomb() -> Vec<u8> {
-    let crc32 = |bytes: &[u8]| -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        for &b in bytes {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-        !crc
-    };
     let mut data = vec![137, 80, 78, 71, 13, 10, 26, 10];
     let mut ihdr = b"IHDR".to_vec();
     ihdr.extend_from_slice(&25_000u32.to_be_bytes());

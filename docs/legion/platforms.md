@@ -270,10 +270,11 @@ in-place replacement and point at `apt` or `pacman` instead.
   until the interface reports ready (capturing dark and light screenshots); the full end-to-end
   pairing and SSH test (`apps/legion-app/e2e-android.sh`) runs against a real node and loopback
   `sshd` locally.
-- The iOS app is built for the simulator, installed and launched on a current iPhone and iPad
-  simulator in CI until the interface reports ready (verifying iCloud backup exclusion on the app
-  data directory and capturing dark and light screenshots on both), alongside an unsigned device
-  `.ipa`.
+- The iOS app is built for the simulator, installed and launched on a current iPhone or iPad
+  simulator in CI until the interface reports ready, verifying iCloud backup exclusion on the app
+  data directory and capturing screenshots. Pull requests that change the app take the iPhone and
+  `main` then the iPad. Both devices and an unsigned device `.ipa` run once a week, and for every
+  change to the Apple project.
 - The desktop app is bundled on Linux (`.deb` and AppImage), macOS (ad-hoc signed Apple Silicon
   `.app` and `.dmg`) and Windows (NSIS installer `.exe`), started once on each runner (silently
   installed first on Windows, under Xvfb on Linux), and verified to render until the interface

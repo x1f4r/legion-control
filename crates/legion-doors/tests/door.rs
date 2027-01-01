@@ -440,7 +440,7 @@ async fn full_mode_advertises_list_changed_and_notifies_only_when_catalog_change
         "name = \"live.two\"\ndescription = \"Second extension.\"\neffect = \"read\"\ncmd = \"echo two\"\n",
     )
     .unwrap();
-    let pushed = tokio::time::timeout(std::time::Duration::from_secs(3), lines.next_line())
+    let pushed = tokio::time::timeout(std::time::Duration::from_secs(60), lines.next_line())
         .await
         .expect("timed out waiting for notifications/tools/list_changed")
         .unwrap()

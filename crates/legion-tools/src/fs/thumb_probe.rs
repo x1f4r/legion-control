@@ -6,12 +6,13 @@
 //! and every extracted embedded image must pass the exact same header probe and decode limits as
 //! a top-level file.
 
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::{Cursor, Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 
 use image::metadata::Orientation;
-use image::{ImageFormat, ImageReader, Limits};
+use image::{ImageDecoder as _, ImageFormat, Limits};
 use legion_core::proto::{ErrorBody, ErrorCode};
 use serde_json::json;
 
@@ -374,15 +375,17 @@ pub(crate) fn probe_image_profile_with_source_size(
         let (sub, ww, wh) = parse_webp_header(path, bytes)?;
         (ww, wh, Some(sub))
     } else {
-        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-        reader.limits(image_limits());
-        let (ww, wh) = reader.into_dimensions().map_err(|err| {
-            ErrorBody::new(
-                ErrorCode::Failed,
-                format!("Cannot read image header of {}: {err}.", path.display()),
-            )
-            .with_hint("The image may be corrupted or exceed the thumbnail size and memory limits.")
-        })?;
+        let decoder =
+            legion_pixels::open(Cow::Borrowed(bytes), format, image_limits()).map_err(|err| {
+                ErrorBody::new(
+                    ErrorCode::Failed,
+                    format!("Cannot read image header of {}: {err}.", path.display()),
+                )
+                .with_hint(
+                    "The image may be corrupted or exceed the thumbnail size and memory limits.",
+                )
+            })?;
+        let (ww, wh) = decoder.dimensions();
         (ww, wh, None)
     };
 

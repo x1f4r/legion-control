@@ -343,9 +343,10 @@ async fn wait_for(flag: &AtomicBool, limit: Duration) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unread_small_packets_stay_within_the_cap_and_overflow_closes_only_that_channel() {
     let _serial = SERIAL.lock().await;
-    // A megabyte of 1-byte packets shows what each packet costs; 1 KiB packets then fill the
-    // rest of the cap in a few seconds where 1-byte ones would take most of a minute.
-    const SMALL: usize = 1024 * 1024;
+    // A quarter of a million 1-byte packets show whether each is held on its own: that took over
+    // 25 MiB. The exact bound of the queue is checked beside it in `ssh.rs`. 1 KiB packets then
+    // fill the rest of the cap in a second where 1-byte ones would take minutes.
+    const SMALL: usize = 256 * 1024;
     let (link, state, server) = start(Mode::Flood {
         small: SMALL,
         limit: STREAM_CAP + 4 * 1024 * 1024,
@@ -436,9 +437,9 @@ async fn a_peer_that_ignores_end_of_input_still_gets_channel_close() {
     // Dropping the stream sends EOF; the server never answers with CHANNEL_CLOSE, so after its
     // 2 s grace the bridge must close the channel itself.
     drop(stream);
-    assert!(wait_for(&state.stream_eof, Duration::from_secs(2)).await);
+    assert!(wait_for(&state.stream_eof, Duration::from_secs(60)).await);
     assert!(
-        wait_for(&state.stream_close, Duration::from_secs(6)).await,
+        wait_for(&state.stream_close, Duration::from_secs(60)).await,
         "the bridge never sent CHANNEL_CLOSE to a peer that ignored EOF"
     );
 

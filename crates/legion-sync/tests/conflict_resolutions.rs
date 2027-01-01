@@ -1,14 +1,12 @@
 //! Real-disk safety regression tests: conflicts resolved differently on three members.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod safety_common;
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use crate::safety_common::*;
 use legion_sync::{ConflictChoice, RealFs, RedbIndexStore, SyncEngine};
-use safety_common::*;
 
 type E = SyncEngine<RealFs, RedbIndexStore>;
 

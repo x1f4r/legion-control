@@ -139,7 +139,10 @@ $TransientFailurePatterns = @(
     '(^|[^0-9])(429|500|502|503|504)\)?\s*\(?(too many requests|internal server error|bad gateway|service unavailable|server unavailable|gateway timeout)',
     '(too many requests|internal server error|bad gateway|service unavailable|server unavailable|gateway timeout)',
     'curl: \((6|7|18|28|35|52|55|56|92)\)',
-    '0x800f0954|0x80072ee2|0x80072ee7|0x80072efd|0x80072efe|0x80072f78|0x802440'
+    '0x800f0954|0x80072ee2|0x80072ee7|0x80072efd|0x80072efe|0x80072f78|0x802440',
+    # .NET itself can fail with this while PowerShell writes down an error, about once in 4000
+    # starts on a fresh Windows machine. It takes the place of the error, which is lost.
+    'object synchronization method was called from an unsynchronized block of code'
 )
 
 $PermanentRefusalPatterns = @(

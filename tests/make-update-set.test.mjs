@@ -368,6 +368,10 @@ test('sequence and platform version derivation stay strictly monotonic', () => {
   assert.deepEqual(tauriBundleConfig({ baseVersion: '0.1.0', sequence: 202611250137, os: 'windows' }), {
     version: '0.1.0+seq202611250137',
   });
+  assert.deepEqual(tauriBundleConfig({ baseVersion: '0.1.0', sequence: 202611250137, os: 'windows', disposable: true }), {
+    version: '0.1.0+seq202611250137',
+    bundle: { windows: { nsis: { compression: 'none' } } },
+  });
 });
 
 test('validateCreateSequence refuses calendar sequences more than 24 hours ahead of UTC now', () => {

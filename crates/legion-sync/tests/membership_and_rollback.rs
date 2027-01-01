@@ -2,12 +2,10 @@
 //! different times, on real directories.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod safety_common;
-
 use std::fs;
 
+use crate::safety_common::*;
 use legion_sync::{IndexStore, SyncFs};
-use safety_common::*;
 
 /// pi has not yet heard that nas joined; it pulls records nas touched from tower.
 #[test]
@@ -294,7 +292,7 @@ fn m4_reinstall_while_other_member_off_resurrects() {
     // Tower is reinstalled: its folder (including its sync store) is kept, while its machine-local
     // instance token is wiped. Decision 2 rotates incarnation while keeping all deletion history.
     drop(tower);
-    let _ = fs::remove_dir_all(safety_common::token_store_dir(&t.join("tower"), "tower"));
+    let _ = fs::remove_dir_all(token_store_dir(&t.join("tower"), "tower"));
     let mut tower = open_real(&t.join("tower"), &t.join("tower.redb"), "tower", &all);
     assert!(!tower.is_index_damaged());
     assert_ne!(

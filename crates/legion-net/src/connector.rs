@@ -436,7 +436,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn collect_exit_info_bounds_total_wait_for_running_child_to_single_limit() {
         let pipe = Pipe::spawn_command(
             &[
@@ -449,7 +449,7 @@ mod tests {
         .unwrap();
         let (_stdin, _stdout, mut handle) = pipe.into_parts();
         let limit = Duration::from_millis(600);
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let (code, _stderr) = handle.collect_exit_info(limit).await;
         let elapsed = started.elapsed();
         assert_eq!(code, None);
@@ -457,9 +457,9 @@ mod tests {
             handle.stderr_task.is_some(),
             "collect_exit_info must not wait on or abort stderr_task while the child is still running"
         );
-        assert!(
-            elapsed < Duration::from_millis(1100),
-            "collect_exit_info waited twice ({elapsed:?}) for a single {limit:?} limit"
+        assert_eq!(
+            elapsed, limit,
+            "collect_exit_info must wait for its limit once, not twice"
         );
         handle.close(Duration::from_millis(50)).await;
     }

@@ -191,6 +191,10 @@ browserTest(
     assert.equal(await page.locator('.viewer').isVisible(), true);
 
     // 3. Controlled-clock timing: play -> stays visible at 2999 ms -> hides + inert + cursor-hidden at 3000 ms.
+    // The sample lasts 3 s, which a busy machine can use up before `K` below, so let it repeat.
+    await videoEl.evaluate((v) => {
+      v.loop = true;
+    });
     await page.locator('.viewer button[aria-label="Play"]').click();
     await page.locator('.viewer button[aria-label="Pause"]').waitFor({ timeout: 5000 });
     await page.evaluate(async () => {

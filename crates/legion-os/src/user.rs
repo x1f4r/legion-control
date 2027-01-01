@@ -277,6 +277,7 @@ mod windows_impl {
     use std::os::windows::ffi::OsStringExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::ptr::null_mut;
 
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
@@ -293,8 +294,8 @@ mod windows_impl {
     use windows::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_TERMINATE,
     };
-    use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::{HRESULT, PCWSTR, PWSTR};
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
 
     use crate::{OsError, Result};
 
@@ -436,10 +437,17 @@ mod windows_impl {
 
     #[allow(unsafe_code)]
     pub(super) fn known_folder_program_data() -> Option<PathBuf> {
+        // `KF_FLAG_DEFAULT`, which windows-sys gives another type than the parameter has.
+        const DEFAULT: u32 = 0;
+        let mut raw = PWSTR::null();
         // SAFETY: `SHGetKnownFolderPath` allocates a NUL-terminated UTF-16 string with the COM
-        // task allocator; the guard below frees it unconditionally via `CoTaskMemFree`.
-        let raw =
-            unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None) }.ok()?;
+        // task allocator and puts it in `raw`; a null token means the current user. The guard
+        // below frees the string unconditionally via `CoTaskMemFree`.
+        HRESULT(unsafe {
+            SHGetKnownFolderPath(&FOLDERID_ProgramData, DEFAULT, null_mut(), &mut raw.0)
+        })
+        .ok()
+        .ok()?;
         struct CoTaskStr(PWSTR);
         impl Drop for CoTaskStr {
             fn drop(&mut self) {

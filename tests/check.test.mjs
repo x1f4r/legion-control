@@ -25,12 +25,11 @@ function scratch(t) {
   // Without NODE_TEST_CONTEXT, which this test's own runner sets: a node --test that inherits it
   // reports to that runner instead of through its exit status, and then passes whatever failed.
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== 'NODE_TEST_CONTEXT'));
-  const run = (component, env = {}) => {
+  const run = (...args) => {
     fs.rmSync(calls, { force: true });
-    const args = component === undefined ? [path.join(root, 'scripts', 'check.sh')] : [path.join(root, 'scripts', 'check.sh'), component];
-    const result = spawnSync('bash', args, {
+    const result = spawnSync('bash', [path.join(root, 'scripts', 'check.sh'), ...args], {
       encoding: 'utf8',
-      env: { ...inherited, PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`, LEGION_TEST_CALLS: calls, LEGION_TEST_NODE: process.execPath, ...env },
+      env: { ...inherited, PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`, LEGION_TEST_CALLS: calls, LEGION_TEST_NODE: process.execPath },
     });
     return { ...result, calls: fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split('\n') : [] };
   };
@@ -56,130 +55,48 @@ test('the scripts leg checks syntax, invisible characters, media table sync, scr
     'node scripts/check-private-data.mjs',
   ]);
 
-  // One failing test stops the scripts leg and prevents later legs from running under `all`.
+  // One failing test fails the scripts leg.
   write('tests/planted.test.mjs', FAILING);
   const red = run('scripts');
   assert.notEqual(red.status, 0, red.stdout);
   assert.match(red.stdout, /planted in tests/);
-  const all = run('all');
-  assert.notEqual(all.status, 0, all.stdout);
-  assert.equal(all.calls.some((call) => call.startsWith('cargo ')), false, 'nothing after the failing leg runs');
 });
 
-test('the rust leg runs fmt, clippy, workspace tests, and the generated tool reference check', { skip: process.platform === 'win32' }, (t) => {
+// That a failure in either fails the whole run is up to check-rust-tests.mjs and its own tests.
+test('both legs together run side by side', { skip: process.platform === 'win32' }, (t) => {
+  const { run } = scratch(t);
+  assert.deepEqual(run('all').calls, [
+    'cargo fmt --all --check',
+    'node scripts/check-rust-tests.mjs --clippy --scripts --workspace',
+    'node scripts/legion-tools-doc.mjs --bin target/debug/legion --check',
+  ]);
+});
+
+test('the rust leg runs fmt, every test with Clippy beside them, and the generated tool reference check', { skip: process.platform === 'win32' }, (t) => {
   const { run } = scratch(t);
   const green = run('rust');
   assert.equal(green.status, 0, green.stderr);
   assert.deepEqual(green.calls, [
     'cargo fmt --all --check',
-    'cargo clippy --workspace --all-targets --locked -- -D warnings',
-    'cargo test --workspace --locked --no-fail-fast',
+    'node scripts/check-rust-tests.mjs --clippy --workspace',
     'node scripts/legion-tools-doc.mjs --bin target/debug/legion --check',
   ]);
-  const tests = run('rust-tests');
-  assert.equal(tests.status, 0, tests.stderr);
-  assert.deepEqual(tests.calls, green.calls.slice(2), 'rust-tests skips only fmt and clippy');
+});
+
+test('CI lints for every system at once, and runs only the tests on each', { skip: process.platform === 'win32' }, (t) => {
+  const { run } = scratch(t);
+  assert.deepEqual(run('rust-tests').calls, [
+    'node scripts/check-rust-tests.mjs --workspace',
+    'node scripts/legion-tools-doc.mjs --bin target/debug/legion --check',
+  ]);
+  assert.equal(run('rust-tests', '--scripts').calls[0], 'node scripts/check-rust-tests.mjs --scripts --workspace');
+  assert.equal(run('clippy').calls[0], 'cargo fmt --all --check');
 });
 
 test('an unknown component name is refused with usage and exit status 2', { skip: process.platform === 'win32' }, (t) => {
   const { run } = scratch(t);
   const bad = run('unknown');
   assert.equal(bad.status, 2);
-  assert.match(bad.stderr, /Usage: .* \[all\|scripts\|rust\|rust-tests\]/);
+  assert.match(bad.stderr, /Usage: .* \[all\|scripts\|rust\|rust-tests\|clippy\]/);
   assert.deepEqual(bad.calls, []);
-});
-
-test('parallel Cargo jobs preserve active targets and report failures after all suites run', { skip: process.platform === 'win32' }, (t) => {
-  const { run, write } = scratch(t);
-  write('scripts/check-rust-tests.mjs', fs.readFileSync(path.join(repository, 'scripts', 'check-rust-tests.mjs')));
-  write('bin/node', '#!/bin/sh\nif [ "$1" = scripts/check-rust-tests.mjs ]; then exec "$LEGION_TEST_NODE" "$@"; fi\n', 0o755);
-  const target = name => ({ name, kind: ['test'] });
-  const packages = [
-    { id: 'cli', name: 'cli', targets: [target('pairing'), target('shared'), target('transfer'), target('keep_open')] },
-    { id: 'link', name: 'link', targets: [target('pairing'), target('shared')] },
-  ];
-  const artifacts = [
-    ['cli', 'transfer'], ['cli', 'pairing'], ['cli', 'keep_open'], ['cli', 'shared'], ['link', 'shared'],
-  ].map(([package_id, name]) => JSON.stringify({
-    reason: 'compiler-artifact', profile: { test: true }, package_id, target: target(name), executable: name,
-  }));
-  write('bin/cargo', `#!/bin/sh
-printf '%s\\n' "$*" >> "$LEGION_TEST_CALLS"
-case "$*" in
-  "metadata "*) echo '${JSON.stringify({ packages })}' ;;
-  *--no-run*)
-    printf '%s\\n' '${artifacts.join('\n')}'
-    if [ -z "$TRUNCATE" ]; then echo '{"reason":"build-finished","success":true}'; fi ;;
-  *"--test pairing"*) exit 42 ;;
-esac
-`, 0o755);
-  const result = run('rust', { LEGION_TEST_JOBS: '2' });
-  assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /Failed: cargo test --workspace --test pairing/);
-  const prefix = 'test --workspace --locked --no-fail-fast ';
-  assert.deepEqual(result.calls.filter(call => call.startsWith(prefix)).slice(0, 3), [
-    prefix + '--test transfer', prefix + '--test pairing --exclude link', prefix + '--test keep_open',
-  ]);
-  assert.deepEqual(result.calls.filter(call => call.startsWith(prefix)).sort(), [
-    '--lib --bins', '--doc', '--test pairing --exclude link', '--test shared', '--test transfer', '--test keep_open',
-  ].map(args => prefix + args).sort());
-
-  const partial = run('rust', { LEGION_TEST_JOBS: '2', TRUNCATE: '1' });
-  assert.notEqual(partial.status, 0);
-  assert.match(partial.stderr, /Incomplete Cargo test build/);
-  assert.equal(partial.calls.some(call => call.startsWith(prefix)), false);
-});
-
-test('Windows shards run the full suite once and isolate the three deadline-sensitive suites', { skip: process.platform === 'win32' }, (t) => {
-  const { run, write } = scratch(t);
-  write('scripts/check-rust-tests.mjs', fs.readFileSync(path.join(repository, 'scripts', 'check-rust-tests.mjs')));
-  write('bin/node', '#!/bin/sh\nif [ "$1" = scripts/check-rust-tests.mjs ]; then exec "$LEGION_TEST_NODE" "$@"; fi\n', 0o755);
-  write('bin/cargo', `#!/bin/sh
-printf '%s\\n' "$*" >> "$LEGION_TEST_CALLS"
-case "$*" in
-  "metadata "*) echo '{"packages":[]}' ;;
-  *--no-run*)
-    for name in $TARGETS; do
-      printf '{"reason":"compiler-artifact","profile":{"test":true},"package_id":"cli","target":{"name":"%s","kind":["test"]},"executable":"test"}\\n' "$name"
-    done
-    echo '{"reason":"build-finished","success":true}' ;;
-  *"--test transfer") exit 42 ;;
-  *"--test review4_resilience") if [ -n "$FAIL_REVIEW" ]; then exit 42; fi ;;
-esac
-`, 0o755);
-  const resilience = 'review4_resilience review_probes';
-  const disk = 'review3_resilience review5_resilience review6_resilience real_disk simulator placement_races deletion_brake';
-  const check = (group, targets, component = 'rust', env = {}) => run(component, {
-    LEGION_TEST_JOBS: group === 'native' ? '3' : '1', LEGION_TEST_GROUP: group, TARGETS: targets, ...env,
-  });
-  const executed = result => result.calls.filter(call => call.includes('--no-fail-fast')).map(call => call.split('--no-fail-fast ')[1]);
-  for (const [group, targets, component] of [['disk', disk, 'rust'], ['resilience', resilience, 'rust-tests']]) {
-    const heavy = check(group, targets, component);
-    assert.equal(heavy.status, 0, heavy.stderr);
-    const selections = targets.split(' ').map(name => '--test ' + name);
-    assert.ok(heavy.calls.includes('test --workspace --locked --no-run --message-format=json-render-diagnostics ' + selections.join(' ')));
-    assert.deepEqual(executed(heavy).sort(), selections.sort());
-    const extra = check(group, targets + ' other', component);
-    assert.match(extra.stderr, /Unexpected disk test: other/);
-    assert.notEqual(extra.status, 0);
-    assert.deepEqual(executed(extra), []);
-  }
-  const failed = check('resilience', resilience, 'rust-tests', { FAIL_REVIEW: '1' });
-  assert.equal(failed.status, 1, failed.stderr);
-  assert.match(failed.stderr, /Failed: cargo test --workspace --test review4_resilience/);
-  assert.deepEqual(executed(failed), ['--test review4_resilience', '--test review_probes']);
-
-  for (const component of ['rust', 'rust-tests']) {
-    const native = check('native', `other ${disk} ${resilience} transfer pairing keep_open thumb_worker`, component);
-    assert.equal(native.status, 1, native.stderr);
-    assert.match(native.stderr, /Failed: cargo test --workspace --test transfer/);
-    assert.deepEqual(executed(native).slice(0, 3), ['--test transfer', '--test pairing', '--test keep_open']);
-    assert.deepEqual(executed(native).slice(3).sort(), ['--doc', '--lib --bins', '--test other', '--test thumb_worker']);
-  }
-  for (const group of ['native', 'disk', 'resilience']) {
-    const missing = check(group, 'review3_resilience');
-    assert.notEqual(missing.status, 0);
-    assert.match(missing.stderr, /Missing disk test/);
-    assert.deepEqual(executed(missing), []);
-  }
 });

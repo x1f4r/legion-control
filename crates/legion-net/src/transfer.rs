@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use legion_core::policy::Policy;
 use legion_core::{
-    Access, BoxFuture, Call, CancellationToken, Ctx, Door, EventSink, Node, Paths, Registry, Tool,
-    ToolError, input_schema, parse_args,
+    Access, BoxFuture, Call, CancellationToken, Ctx, Door, EventSink, LazySpec, Node, Paths,
+    Registry, Tool, ToolError, input_schema, parse_args,
 };
 use legion_os::atomic::{FileIdentity, WriteOptions, write_atomic};
 use legion_os::detach::{DetachOptions, spawn_detached};
@@ -140,33 +140,41 @@ fn transfer_input_schema() -> Value {
 /// Adds `fs.transfer`, which holds the fleet's session pool to reach the other ends.
 pub fn register(registry: &mut Registry, fleet: Fleet) {
     #[cfg(feature = "move-between-places")]
-    let description = "Copy or move a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); move removes each source file only after its destination copy is verified by hash (refused up front unless the caller may fs.remove the source); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent, deleted and removed without changing anything.".to_owned();
+    let description = "Copy or move a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); move removes each source file only after its destination copy is verified by hash (refused up front unless the caller may fs.remove the source); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent, deleted and removed without changing anything.";
     #[cfg(not(feature = "move-between-places"))]
-    let description = "Copy a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent and deleted without changing anything.".to_owned();
+    let description = "Copy a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent and deleted without changing anything.";
     registry.add(TransferTool {
-        spec: ToolSpec {
-            name: "fs.transfer".to_owned(),
+        spec: LazySpec::new(
+            "fs.transfer",
+            Effect::Write,
             description,
-            effect: Effect::Write,
-            input_schema: transfer_input_schema(),
-        },
+            transfer_input_schema,
+        ),
         fleet,
     });
 }
 
 struct TransferTool {
-    spec: ToolSpec,
+    spec: LazySpec,
     fleet: Fleet,
 }
 
 impl Tool for TransferTool {
     fn spec(&self) -> &ToolSpec {
-        &self.spec
+        self.spec.get()
+    }
+
+    fn name(&self) -> &str {
+        self.spec.name()
+    }
+
+    fn effect(&self) -> Effect {
+        self.spec.effect()
     }
 
     fn call<'a>(&'a self, ctx: &'a Ctx, args: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
-            let args = parse_args::<TransferArgs>(&self.spec.name, args)?;
+            let args = parse_args::<TransferArgs>(self.spec.name(), args)?;
             #[cfg(not(feature = "move-between-places"))]
             if args.move_source {
                 return Err(ErrorBody::new(

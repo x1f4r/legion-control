@@ -4,8 +4,6 @@
 //! hash-mismatch rescans, oldest-first deleted-history eviction, and idle fetch timeouts.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
-mod safety_common;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
@@ -14,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::safety_common::*;
 #[cfg(unix)]
 use legion_sync::RestoreStrategy;
 use legion_sync::{
@@ -25,7 +24,6 @@ use legion_sync::{
     SyncWrite, VersionKey, VersionVector,
 };
 use legion_xfer::{EntryKind, Hash, Timestamp};
-use safety_common::*;
 
 type E = SyncEngine<RealFs, RedbIndexStore>;
 

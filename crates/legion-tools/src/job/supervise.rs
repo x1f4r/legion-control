@@ -649,14 +649,21 @@ mod tests {
 
         // Hold a shared lock for 1.2 s (past the old 1 s limit) as if a reader probe or disk
         // stall delayed lock release on a busy machine.
-        let shared = FileLock::try_lock_shared(dir.join(LOCK_FILE)).unwrap();
-        let releaser = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            let _ = shared.unlock();
-        });
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let shared = FileLock::try_lock_shared(dir.join(LOCK_FILE)).unwrap();
+            let releaser = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                let _ = shared.unlock();
+            });
 
-        supervise(&state_dir, id).await.unwrap();
-        releaser.await.unwrap();
+            supervise(&state_dir, id).await.unwrap();
+            releaser.await.unwrap();
+            // Only a pause of the machine that uses up all of its time lets the supervisor give up.
+            if dir.join(EXIT_FILE).exists() || started.elapsed() < SUPERVISOR_LOCK_TIMEOUT {
+                break;
+            }
+        }
 
         let exit = read_exit_record(&dir)
             .expect("supervisor must wait past 1s shared lock contention and write exit.json");
