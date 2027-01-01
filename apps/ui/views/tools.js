@@ -355,12 +355,15 @@ export function ToolDetail({
     }
   }
 
+  function stop(e) {
+    // By the end of this press the button may say Run again.
+    e.preventDefault();
+    abortRef.current?.abort();
+  }
+
   function handleRun(dryOnly) {
+    if (running) return;
     setError(null);
-    if (running && abortRef.current) {
-      abortRef.current.abort();
-      return;
-    }
     const args = collectArgs();
     if (!args) return;
 
@@ -431,7 +434,7 @@ export function ToolDetail({
   }
 
   return html`
-    <div>
+    <div data-typed data-hold=${running || result !== null || events.length > 0 || undefined}>
       <p class="lede"><${CodeText} text=${descParts.first} /></p>
       ${descParts.rest
         ? html`
@@ -597,7 +600,8 @@ export function ToolDetail({
               `
             : null}
           <button
-            type="submit"
+            type=${running ? 'button' : 'submit'}
+            onClick=${running ? stop : undefined}
             class=${running ? 'btn danger' : danger ? 'btn danger' : 'btn primary'}
             disabled=${!canSubmit && !running}
           >

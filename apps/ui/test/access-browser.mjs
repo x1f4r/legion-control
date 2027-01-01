@@ -390,3 +390,67 @@ accessTest('a device list that did not arrive locks nobody out in words', PHONE,
   await page.getByText('did not list its devices').waitFor();
   assert.equal(await page.getByText('no longer let in').count(), 0);
 });
+
+accessTest('turning the phone waits for the sheet that is being filled in', PHONE, async (page, open) => {
+  await open('#/settings/custom-tools', 'multi');
+  await page.getByRole('button', { name: 'New tool' }).first().click();
+  const name = page.locator('.sheet input').first();
+  await name.fill('backup');
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.waitForTimeout(500);
+  assert.equal(await name.inputValue(), 'backup');
+  await page.keyboard.press('Escape');
+  await page.locator('.split').waitFor();
+});
+
+accessTest('Enter and a second click never stop a command, Stop does', DESK, async (page, open) => {
+  await page.addInitScript(() => {
+    window.aborts = 0;
+    const abort = AbortController.prototype.abort;
+    AbortController.prototype.abort = function (...args) {
+      if (window.__LEGION_MOCK_CALL_GATE__) window.aborts += 1;
+      return abort.apply(this, args);
+    };
+  });
+  const aborts = () => page.evaluate(() => window.aborts);
+  await open('#/machines/tower/command');
+  const line = page.getByLabel('Command', { exact: true });
+  await line.fill('sleep 9');
+  await holdAnswer(page, 'exec.run');
+  await page.getByRole('button', { name: 'Run', exact: true }).dblclick({ delay: 10 });
+  await page.getByRole('button', { name: 'Stop', exact: true }).waitFor();
+  await line.fill('ls');
+  await line.press('Enter');
+  await page.waitForTimeout(200);
+  assert.equal(await aborts(), 0);
+  assert.equal(await line.inputValue(), 'ls');
+  await page.getByRole('button', { name: 'Stop', exact: true }).click({ delay: 20 });
+  assert.equal(await aborts(), 1);
+});
+
+accessTest('the keyboard stays beside what it removed', DESK, async (page, open) => {
+  const focused = (selector) => page.waitForFunction((s) => document.activeElement?.matches(s), selector);
+  const confirm = async () => {
+    await page.locator('.sheet .btn.danger').focus();
+    await page.keyboard.press('Enter');
+    await page.locator('.sheet').waitFor({ state: 'detached' });
+  };
+  await open('#/settings/tokens', 'multi');
+  const remove = page.getByRole('button', { name: /^Remove / });
+  await remove.first().waitFor();
+  for (let left = (await remove.count()) - 1; left >= 0; left -= 1) {
+    await remove.first().focus();
+    await page.keyboard.press('Enter');
+    await confirm();
+    await page.waitForFunction((n) => document.querySelectorAll('button[aria-label^="Remove "]').length === n, left);
+    await focused(left > 0 ? 'button[aria-label^="Remove "]' : 'a, button, .scroll-container');
+  }
+  await open('#/settings/connections', 'multi');
+  await page.locator('a[href*="/incoming/"]').nth(1).focus();
+  await page.keyboard.press('Enter');
+  await page.getByRole('button', { name: 'Remove', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await confirm();
+  await settled(page, '#/settings/connections');
+  await focused('.split-right a.row');
+});

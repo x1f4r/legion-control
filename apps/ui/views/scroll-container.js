@@ -33,7 +33,7 @@ function useScrollPlace(ref, place) {
     leftBy.delete(place);
     // Only after Back: a tab bar or a screen that placed the focus itself keeps it.
     const focused = document.activeElement;
-    if (link && (focused === document.body || focused?.matches('.top .back'))) {
+    if (link && (focused === document.body || focused?.matches('.top .back, .scroll-container'))) {
       el.querySelector(`a[href="${CSS.escape(link)}"]`)?.focus({ preventScroll: true });
     }
     function onClick(e) {

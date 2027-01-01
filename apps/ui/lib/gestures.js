@@ -56,7 +56,7 @@ export function shouldIgnoreSwipeTarget(target, boundaryEl = null) {
   while (el && el !== boundaryEl) {
     if (el.nodeType === 1) {
       const tag = el.tagName ? el.tagName.toUpperCase() : '';
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'PRE') {
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'PRE' || tag === 'DIALOG') {
         return true;
       }
       if (el.dataset && el.dataset.noSwipe === 'true') {
@@ -73,6 +73,47 @@ export function shouldIgnoreSwipeTarget(target, boundaryEl = null) {
     el = el.parentElement;
   }
   return false;
+}
+
+const PRESSED = 'button, a[href], summary, input, select, textarea, [role="option"]';
+/** Two presses of a key closer than this are one that bounced. */
+const BOUNCE_MS = 300;
+
+/** What lies under a press, and what it says it does. */
+function pressOf(target) {
+  const el = target.closest?.(PRESSED) || (target.matches?.('.scrim, dialog') ? target : null);
+  return { el, says: el?.matches('button, a, summary') ? el.getAttribute('aria-label') || el.textContent : '' };
+}
+
+/**
+ * One press does one thing. A held Enter or Escape repeats, and a double click comes down a second
+ * time: by then something else can lie there, or the button says something else. Nobody chose that.
+ */
+export function guardPresses(win = window) {
+  let last = null;
+  const drop = (e) => {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  };
+  const onKey = (e) => {
+    if (e.repeat && (e.key === 'Escape' || (e.key === 'Enter' && !e.target.matches?.('textarea')))) drop(e);
+  };
+  const onClick = (e) => {
+    if (!e.isTrusted) return;
+    const now = { ...pressOf(e.target), at: e.timeStamp };
+    const before = last;
+    last = now;
+    if (!before || !now.el) return;
+    const same = before.el === now.el;
+    const again = e.detail > 1 || (e.detail === 0 && same && now.at - before.at < BOUNCE_MS);
+    if (again && !(same && before.says === now.says)) drop(e);
+  };
+  win.addEventListener('keydown', onKey, true);
+  win.addEventListener('click', onClick, true);
+  return () => {
+    win.removeEventListener('keydown', onKey, true);
+    win.removeEventListener('click', onClick, true);
+  };
 }
 
 /**

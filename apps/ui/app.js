@@ -43,10 +43,13 @@ import {
   isForegroundVisible,
   subscribeForegroundVisibility,
 } from './lib/resume.js';
+import { keepFocus } from './lib/focus.js';
+import { useWide } from './lib/layout.js';
 import { createThumbCache } from './lib/thumb-cache.js';
 import {
   classifyHorizontalSwipe,
   EDGE_BACK_ZONE_PX,
+  guardPresses,
   hasNativeEdgeBack,
   shouldIgnoreSwipeTarget,
   stepTab,
@@ -144,6 +147,9 @@ const PASSIVE_REFRESH_TOOLS = new Set([
   'sync.list',
 ]);
 
+/** What lies over the whole screen while it is open. */
+const OVERLAY = '.scrim, dialog[open], [aria-modal="true"]';
+
 function ConfirmSheet({ request, technical, onClose, onLateError }) {
   const [dryResult, setDryResult] = useState(null);
   const [dryError, setDryError] = useState(null);
@@ -206,7 +212,9 @@ function ConfirmSheet({ request, technical, onClose, onLateError }) {
       ? dryResult.would_send.map((addr) => `WoL packet -> ${addr}`)
       : [];
   // A busy machine refuses. The person has seen why, so the same button now offers to go ahead.
-  const force = realError?.code === 'busy' && request.onForce ? request.onForce : null;
+  // It cannot where a program on the machine asked not to be interrupted.
+  const force =
+    realError?.code === 'busy' && !realError.details?.inhibitors && request.onForce ? request.onForce : null;
 
   return html`
     <${Sheet} title=${request.title} onClose=${onClose} entry=${false}>
@@ -373,7 +381,7 @@ function App() {
     return loaded;
   });
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
-  const wide = viewportWidth >= 820;
+  const wide = useWide(viewportWidth);
   const [route, setRoute] = useState(() => parseRoute(window.location.hash));
   const [booting, setBooting] = useState(true);
   const [linkState, setLinkState] = useState(null);
@@ -865,7 +873,7 @@ function App() {
   }, [snapshot, folderChanges]);
 
   useEffect(() => {
-    const el = shellRef.current;
+    const el = shellRef.current?.parentElement;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -875,6 +883,10 @@ function App() {
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  useEffect(() => guardPresses(), []);
+  // Files places the focus itself, by the name of the file.
+  useEffect(() => keepFocus(shellRef.current, () => Boolean(filesRouteOf(routeRef.current))), []);
 
   useEffect(() => {
     function syncRoute() {
@@ -1894,7 +1906,10 @@ function App() {
   const commandRunsApi = useMemo(
     () => ({
       setDraft(machineName, patch) {
-        setCommandDrafts((prev) => ({ ...prev, [machineName]: { ...prev[machineName], ...patch } }));
+        setCommandDrafts((prev) => {
+          const now = prev[machineName] || {};
+          return { ...prev, [machineName]: { ...now, ...(typeof patch === 'function' ? patch(now) : patch) } };
+        });
       },
       appendRun(machineName, entry) {
         setCommandRunsByMachine((prev) => ({
@@ -2074,8 +2089,12 @@ function App() {
   const cancelPower = useCallback(
     async (machine) => {
       try {
-        await link.call('power.cancel', {}, { on: machine.name });
-        showToast(`${machine.name} stays on`);
+        const res = await link.call('power.cancel', {}, { on: machine.name });
+        if (res?.cancelled === false) {
+          showToast(`There was nothing left to cancel on ${machine.name}.`, { tone: 'error' });
+        } else {
+          showToast(`${machine.name} stays on`);
+        }
       } catch (err) {
         showToast(
           plainErrorMessage(err, `Could not cancel on ${machine.name}.`, {
@@ -2540,7 +2559,9 @@ function App() {
 
   // Horizontal gestures: between places, between a machine's sections, and back from the edge.
   function finishHorizontalSwipe(start, endX, endY) {
-    if (wide || !start) return;
+    if (wide || !start || document.querySelector('.scrim, dialog[open]')) return;
+    const selected = String(window.getSelection());
+    if (selected && selected !== start.selected) return;
 
     const dx = endX - start.x;
     const dy = endY - start.y;
@@ -2578,6 +2599,7 @@ function App() {
   }
 
   function onMainTouchStart(e) {
+    swipeRef.current = null;
     if (!e.touches || e.touches.length !== 1) {
       touchSwipeRef.current = null;
       return;
@@ -2597,6 +2619,7 @@ function App() {
       x: t.clientX,
       y: t.clientY,
       t: Date.now(),
+      selected: String(window.getSelection()),
       edgeBackOnly: ignored && allowEdgeBack,
     };
   }
@@ -2621,6 +2644,7 @@ function App() {
   }
 
   function onMainPointerDown(e) {
+    swipeRef.current = null;
     if (e.button > 0) return;
     const allowEdgeBack =
       !wide && !isRootPlace && !hasNativeEdgeBack() && e.clientX <= EDGE_BACK_ZONE_PX;
@@ -2631,6 +2655,7 @@ function App() {
       x: e.clientX,
       y: e.clientY,
       t: Date.now(),
+      selected: String(window.getSelection()),
       edgeBackOnly: ignored && allowEdgeBack,
     };
   }
@@ -2692,7 +2717,7 @@ function App() {
 
   const canJump = linkState?.ready && !booting && !pullDisabled && !musicOverlayOpen;
   const openJump = useCallback(() => {
-    if (!canJump || document.querySelector('.scrim, dialog[open], [aria-modal="true"]')) return;
+    if (!canJump || document.querySelector(OVERLAY)) return;
     // Escape removes the sheet before Back completes. Pushing now would immediately close Jump.
     if (closingOverlay.current) {
       window.addEventListener('popstate', openJump, { once: true });
@@ -3176,7 +3201,7 @@ function App() {
   `;
 
   return html`
-    <div ref=${shellRef} class="shell" onClick=${onShellClick}>
+    <div ref=${shellRef} class=${wide || viewportWidth < 820 ? 'shell' : 'shell narrow'} onClick=${onShellClick}>
       <${IconSprite} />
       ${startupUpdating
         ? html`<div class="startup-update" role="status" aria-live="polite">Updating…</div>`

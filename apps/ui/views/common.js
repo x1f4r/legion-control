@@ -486,6 +486,8 @@ export function SwipeRow({ actionLabel, onAction, actions = null, disabled = fal
     if (!start.dragging) {
       if (Math.abs(dx) < 8 || Math.abs(dx) < Math.abs(dy) * 1.2 || (!open && dx > 0)) return;
       start.dragging = true;
+      // Let go outside the row still ends it.
+      rowRef.current.setPointerCapture?.(e.pointerId);
       setMoving(true);
     }
     const width = actionsWidth();

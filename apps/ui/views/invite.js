@@ -471,7 +471,7 @@ export function InvitePage({
         ? until.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
         : until.toLocaleString([], { weekday: 'long', hour: 'numeric', minute: '2-digit' });
     return html`
-      <div class="invite-code">
+      <div class="invite-code" data-hold>
         ${expired
           ? html`
               <div class="invite-expired" role="status">

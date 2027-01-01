@@ -107,8 +107,8 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
     await press('Shift+Tab');
     assert.equal(await sheet.locator(':focus').innerText(), 'Cancel');
     await page.setViewportSize({ width: 819, height: 720 });
-    await page.locator('header.top h1', { hasText: 'Documents' }).waitFor();
     await press('Escape');
+    await page.locator('header.top h1', { hasText: 'Documents' }).waitFor();
     await focused('long-log.txt');
 
     tracker.setStep('Reverse a selection across the split view breakpoint');
