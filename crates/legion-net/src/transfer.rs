@@ -196,6 +196,7 @@ impl Tool for TransferTool {
                     MOVE_BETWEEN_PLACES_UNSUPPORTED,
                 ));
             }
+            check_exclude(&args.exclude)?;
             if args.background {
                 return start_background(ctx, args).await;
             }
@@ -210,6 +211,23 @@ impl Tool for TransferTool {
             })
         })
     }
+}
+
+/// Refuses more `exclude` patterns than names are sent at once: both ends are sent all of them in
+/// one header, which would be refused there for its length without a word about `exclude`.
+fn check_exclude(patterns: &[String]) -> Result<(), ErrorBody> {
+    let bytes: usize = patterns.iter().map(String::len).sum();
+    if patterns.len() <= BATCH_NAMES && bytes <= BATCH_BYTES {
+        return Ok(());
+    }
+    Err(ErrorBody::new(
+        ErrorCode::InvalidArgs,
+        format!(
+            "exclude has {} patterns of {bytes} bytes in all, and takes at most {BATCH_NAMES} patterns of {BATCH_BYTES} bytes.",
+            patterns.len()
+        ),
+    )
+    .with_hint("Use fewer, wider patterns, such as `cache/` for everything in folders of that name."))
 }
 
 /// How `fs.transfer` behaves when a destination entry already exists.
@@ -265,7 +283,8 @@ pub(crate) struct TransferArgs {
     #[serde(default)]
     pub(crate) checksum: bool,
     /// Globs of paths to leave out at both ends, relative to the tree; a trailing `/` matches
-    /// directories only. What is left out at the destination is never deleted.
+    /// directories only. What is left out at the destination is never deleted. At most 20000
+    /// patterns, and 4 MiB of them.
     #[serde(default)]
     pub(crate) exclude: Vec<String>,
     /// List and plan, and report what would be sent, deleted and removed, without changing anything.

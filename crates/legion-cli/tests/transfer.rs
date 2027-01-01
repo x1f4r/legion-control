@@ -216,6 +216,10 @@ fn main() -> ExitCode {
             "a_move_into_its_own_source_under_another_name_changes_nothing",
             a_move_into_its_own_source_under_another_name_changes_nothing,
         ),
+        (
+            "too_many_exclude_patterns_are_refused_by_name",
+            too_many_exclude_patterns_are_refused_by_name,
+        ),
         #[cfg(feature = "move-between-places")]
         (
             "crossing_moves_same_node_and_two_nodes_never_lose_data",
@@ -5403,6 +5407,42 @@ fn a_move_into_its_own_source_under_another_name_changes_nothing() {
         assert_eq!(names_in(&src), ["a", "sub"], "{what}");
         assert_eq!(names_in(&src.join("sub")), ["a"], "{what}");
     }
+}
+
+/// Every pattern goes to both ends, which would refuse the list without saying what it is a list of.
+fn too_many_exclude_patterns_are_refused_by_name() {
+    let (laptop, pi) = (node("laptop"), node("pi"));
+    fleet(&laptop, &[("pi", &pi, "node", vec![])]);
+    fs::create_dir(laptop.home().join("src")).unwrap();
+    for name in ["keep", "19999"] {
+        fs::write(laptop.home().join("src").join(name), b"x").unwrap();
+    }
+    // More than a command line holds.
+    let mut caller = laptop.caller();
+    let patterns = |count: usize| (0..count).map(|at| at.to_string()).collect::<Vec<_>>();
+    let args =
+        |exclude: Vec<String>| json!({"from": "~/src", "to": "pi:~/dst", "exclude": exclude});
+    let long = vec!["x".repeat(4 * 1024 * 1024 + 1)];
+    for (exclude, background) in [
+        (patterns(20_001), false),
+        (long, false),
+        (patterns(20_001), true),
+    ] {
+        let mut args = args(exclude);
+        args["background"] = json!(background);
+        let error = refused(&caller.transfer(args));
+        assert_eq!(error["code"], "invalid_args", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.starts_with("exclude has "), "{message}");
+        assert!(
+            error["hint"].as_str().unwrap().contains("wider patterns"),
+            "{error}"
+        );
+    }
+    assert!(stream_lines(&laptop).is_empty() && stream_lines(&pi).is_empty());
+    ok(&caller.transfer(args(patterns(20_000))));
+    assert_eq!(caller.finish(), 0);
+    assert_eq!(names_in(&pi.home().join("dst")), ["keep"]);
 }
 
 #[cfg(feature = "move-between-places")]
