@@ -222,6 +222,7 @@ notice of a field it does not know: it would answer a few ranges with the whole 
 the whole file, or, as a relay, pass them on for a caller that may only write. An operation it does
 not know it refuses with `unsupported`, as a relay or as a target, and a transfer then does without.
 For the same reason `ranges` in any other operation is refused with `invalid_args`.
+Only `blocks` of `stat` is a field: an answer without it is as good, and an older node is asked once.
 
 Using distinct `relay` and `tunnel` operations and greeting capabilities (`stream.relay`,
 `stream.tunnel`, `stream.relay.tunnel`) ensures older nodes fail cleanly with `unsupported` rather
