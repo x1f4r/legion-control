@@ -7,7 +7,8 @@ const press = (key, mods = {}) => ({ key, ctrlKey: true, ...mods });
 
 test('Ctrl shortcuts do on Windows and Linux what the macOS menu bar does', () => {
   assert.equal(shortcutCommand(press('1')), 'machines');
-  assert.equal(shortcutCommand(press('4')), 'actions');
+  assert.equal(shortcutCommand(press('3')), 'activity');
+  assert.equal(shortcutCommand(press('4')), null);
   assert.equal(shortcutCommand(press(',')), 'settings');
   assert.equal(shortcutCommand(press('W')), 'close');
   assert.equal(shortcutCommand(press('q')), 'close');

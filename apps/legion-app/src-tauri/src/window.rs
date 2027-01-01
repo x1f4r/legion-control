@@ -257,9 +257,10 @@ pub(crate) fn prepare<'a>(
     builder
 }
 
-/// Left and top inset of the close button on macOS.
+/// Where the close button sits on macOS: in the middle of the 38 px strip `styles.css` keeps free
+/// (`--titlebar`), as far from the left edge as from the top, and all three over the 76 px rail.
 #[cfg(target_os = "macos")]
-const TRAFFIC_LIGHTS: (f64, f64) = (18.0, 24.0);
+const TRAFFIC_LIGHTS: (f64, f64) = (12.0, 21.0);
 
 /// Puts the new window where it was, in its colours, and shows it.
 pub(crate) fn finish(window: &WebviewWindow) {

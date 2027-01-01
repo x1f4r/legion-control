@@ -7,7 +7,6 @@ const PLACES = {
   machines: '#/machines',
   files: '#/files',
   activity: '#/activity',
-  actions: '#/actions',
   settings: '#/settings',
   updates: '#/settings/about',
   pair: '#/settings/connections/pair',
@@ -15,7 +14,7 @@ const PLACES = {
 
 const ZOOM = { 'zoom-in': 1, 'zoom-out': -1, 'zoom-reset': 0 };
 
-const NUMBERED = ['machines', 'files', 'activity', 'actions'];
+const NUMBERED = ['machines', 'files', 'activity'];
 
 /**
  * The command a key press stands for where there is no menu bar to answer it, or null. Jump to is

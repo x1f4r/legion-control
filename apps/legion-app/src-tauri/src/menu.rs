@@ -14,13 +14,12 @@ const APP: [Option<(&str, &str, Option<&str>)>; 2] = [
     Some(("settings", "Settings…", Some("CmdOrCtrl+,"))),
     Some(("updates", "Check for Updates…", None)),
 ];
-const VIEW: [Option<(&str, &str, Option<&str>)>; 10] = [
+const VIEW: [Option<(&str, &str, Option<&str>)>; 9] = [
     Some(("jump", "Jump to…", Some("CmdOrCtrl+K"))),
     None,
     Some(("machines", "Machines", Some("CmdOrCtrl+1"))),
     Some(("files", "Files", Some("CmdOrCtrl+2"))),
     Some(("activity", "Activity", Some("CmdOrCtrl+3"))),
-    Some(("actions", "Actions", Some("CmdOrCtrl+4"))),
     None,
     Some(("zoom-in", "Larger", Some("CmdOrCtrl+="))),
     Some(("zoom-out", "Smaller", Some("CmdOrCtrl+-"))),
