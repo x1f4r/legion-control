@@ -31,8 +31,8 @@ use crate::transfers::desktop_share::DesktopShares;
 use crate::transfers::file_policy::{
     MAX_OPEN_EXTERNALLY_CACHE_AGE, MAX_OPEN_EXTERNALLY_CACHE_BYTES,
     MAX_OPEN_EXTERNALLY_CACHE_FILES, REFUSED_OPEN_HINT, REFUSED_OPEN_MESSAGE, can_open_file_name,
-    mime_for_file_name, place_file_without_overwrite, prune_cache_dir, sanitize_file_name,
-    validate_child_in_dir,
+    make_room_in_open_cache, mime_for_file_name, place_file_without_overwrite, prune_cache_dir,
+    sanitize_file_name, validate_child_in_dir,
 };
 #[cfg(any(windows, test))]
 use crate::transfers::local::shell_path_from_canonical;
@@ -245,12 +245,7 @@ impl TransferPlatform for DesktopTransferPlatform {
     ) -> BoxFuture<'a, Result<String, AppError>> {
         Box::pin(async move {
             let dir = if open_after_done {
-                prune_cache_dir(
-                    &self.cache_dir,
-                    MAX_OPEN_EXTERNALLY_CACHE_FILES.saturating_sub(1),
-                    MAX_OPEN_EXTERNALLY_CACHE_AGE,
-                    MAX_OPEN_EXTERNALLY_CACHE_BYTES,
-                );
+                make_room_in_open_cache(&self.cache_dir, part_path);
                 &self.cache_dir
             } else {
                 &self.downloads_dir
