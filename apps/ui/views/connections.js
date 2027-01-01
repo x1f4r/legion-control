@@ -2,7 +2,7 @@
 // machine it is on. Both are plain lists of names with one fact each; everything else about a
 // machine, a device or an invite is on its own page.
 
-import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { CodeText, Notice, SwipeRow } from './common.js';
 import {
   Facts,
@@ -397,7 +397,8 @@ function DevicePage({
     shown.current = false;
   }, []);
 
-  useEffect(() => {
+  // Before the page is painted, or it would wipe what someone quick has typed already.
+  useLayoutEffect(() => {
     setName(device?.name || '');
     setRole(device?.role || '');
     setAllowOwner(false);
