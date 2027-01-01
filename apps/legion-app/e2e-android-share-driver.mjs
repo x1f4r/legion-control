@@ -870,7 +870,7 @@ async function forceStopThenReopen(page) {
   launchApp();
   page = await reconnect();
   await shareOpen(page, 30000);
-  await waitCard(page, /^Android can no longer be read access to these files$/, 120000);
+  await waitCard(page, /^These files can no longer be read$/, 120000);
   assert.deepEqual(await barLabels(page), ['Close']);
   await shots(page, 'p5-withdrawn');
   const names = listNames('tower', 'Downloads');
@@ -902,7 +902,7 @@ async function videoAndPip(page) {
   await page.evaluate((dir) => {
     window.location.hash = `#/files/tower/${dir}`;
   }, path.dirname(video));
-  await page.locator('.list a.row', { hasText: 'clip.mp4' }).click();
+  await page.locator('a.file-row[data-entry-path$="/clip.mp4"]').click();
   const player = page.locator('video').first();
   await player.waitFor({ state: 'attached', timeout: 20000 });
   await page.evaluate(() => {
