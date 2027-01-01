@@ -2380,7 +2380,8 @@ impl Transfer<'_> {
             }
             return Ok(report);
         }
-        let (resumed, sent, done) = match self
+        let mut partial = partial;
+        let mut outcome = self
             .send_file(
                 from,
                 &target,
@@ -2390,37 +2391,52 @@ impl Transfer<'_> {
                 if_exists,
                 1,
             )
-            .await
+            .await;
+        let tried = ranges.is_some();
+        if tried
+            && let Err(error) = &outcome
+            && matches!(
+                error.code,
+                ErrorCode::Conflict
+                    | ErrorCode::Denied
+                    | ErrorCode::NotFound
+                    | ErrorCode::InvalidArgs
+                    | ErrorCode::Unsupported
+            )
         {
-            Err(error)
-                if ranges.is_some()
-                    && matches!(
-                        error.code,
-                        ErrorCode::Conflict
-                            | ErrorCode::Denied
-                            | ErrorCode::NotFound
-                            | ErrorCode::InvalidArgs
-                            | ErrorCode::Unsupported
-                    ) =>
-            {
-                // The destination could not make the file out of its own old one (it changed or
-                // went away meanwhile, or may not be read after all), so send the file as if there
-                // were none. What was sent in vain was sent all the same, and is counted.
-                let (resumed, _, done) = self
-                    .send_file(from, &target, source, None, None, if_exists, 2)
-                    .await?;
-                (resumed, self.sent.bytes.load(Ordering::Relaxed), done)
-            }
+            // The destination could not make the file out of its own old one (it changed or went
+            // away meanwhile, or may not be read after all), so send the file whole. What it may
+            // have left is continued like any other partial file, and like any other may turn out
+            // not to be the start of this one.
+            look["checksum"] = json!(false);
+            partial = self
+                .request::<StatReply>(&target, look)
+                .await
+                .ok()
+                .and_then(|there| there.partial)
+                .filter(|len| *len <= size);
+            outcome = self
+                .send_file(from, &target, source, partial, None, if_exists, 2)
+                .await;
+        }
+        let (resumed, mut sent, done) = match outcome {
             Err(error) if partial.is_some() && error.code == ErrorCode::Conflict => {
                 // What an earlier attempt left was not a prefix of this file (it changed since):
-                // the destination dropped it when the hash did not match, so start over once on
-                // attempt 2 with honest per-attempt byte progress.
-                self.sent.bytes.store(0, Ordering::Relaxed);
-                self.send_file(from, &target, source, None, None, if_exists, 2)
+                // the destination dropped it when the hash did not match, so start over once,
+                // as one more attempt with honest per-attempt byte progress.
+                let attempt = if tried { 3 } else { 2 };
+                if !tried {
+                    self.sent.bytes.store(0, Ordering::Relaxed);
+                }
+                self.send_file(from, &target, source, None, None, if_exists, attempt)
                     .await?
             }
             other => other?,
         };
+        if tried {
+            // What was sent in vain was sent all the same.
+            sent = self.sent.bytes.load(Ordering::Relaxed);
+        }
         if done.skipped {
             report.files_skipped = 1;
             return Ok(report);

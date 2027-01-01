@@ -848,6 +848,34 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
             file.seek(SeekFrom::Start(5 * 1024 * 1024)).unwrap();
             file.write_all(b"somebody else's").unwrap();
         }
+        // So it is here, and then the input ends before the block that is sent.
+        ("old-file-changes-and-stops", "put") if header.get("ranges").is_some() => {
+            let path = home.join(header["path"].as_str().unwrap().trim_start_matches("~/"));
+            let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.seek(SeekFrom::Start(700_000)).unwrap();
+            file.write_all(b"somebody else's").unwrap();
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut child_in = child.stdin.take().unwrap();
+            writeln!(child_in, "{header}").unwrap();
+            let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+            // The greeting and where to start, and for how it ended something else.
+            for _ in 0..2 {
+                println!("{}", replies.next().unwrap().unwrap());
+            }
+            input.read_exact(&mut vec![0; BLOCK]).unwrap();
+            drop(child_in);
+            assert!(replies.next().unwrap().unwrap().contains("error"));
+            child.wait().unwrap();
+            println!(
+                "{}",
+                json!({"error": {"code": "denied", "message": "It may not read that."}})
+            );
+            return ExitCode::from(1);
+        }
         // Its principal loses the right to read once the blocks were compared.
         ("loses-read", "put") if header.get("ranges").is_some() => {
             fs::write(
@@ -1811,6 +1839,9 @@ fn changed_blocks_are_never_taken_on_a_peers_word() {
         ("blocks-all-equal", whole),
         ("old-file-changes", whole + BLOCK as u64),
         ("loses-read", whole),
+        // The same, but not before 76 blocks of it were copied: they are continued, turn out not to
+        // be the new file's, and then everything is sent.
+        ("old-file-changes-and-stops", 2 * whole - 75 * BLOCK as u64),
     ] {
         let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
         fs::write(pi.home().join("lie.txt"), hashes(&new)).unwrap();
