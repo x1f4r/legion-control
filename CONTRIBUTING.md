@@ -36,7 +36,7 @@ one. What to look at when CI does something odd:
 - it did not run a test program again: the list and the run that passed it are in the log of the Rust
   job. The records are the `rust-passed-` caches;
 - a job was cancelled because GitHub had no machine: `.github/workflows/rerun-lost.yml` starts it again,
-  unless the pull request has a newer run.
+  unless the pull request has a newer commit by then.
 
 When you add or change a built-in tool or its schema, regenerate the tool reference before
 committing:

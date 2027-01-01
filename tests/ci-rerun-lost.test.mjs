@@ -22,23 +22,18 @@ test('a run with any other failure is left alone', () => {
   assert.deepEqual(lost([job('macOS', 'failure', [{}], ['The hosted runner lost communication with the server.'])]), []);
 });
 
-test('a run that a newer one of the same pull request replaced stays as it is', () => {
-  const run = { event: 'pull_request', workflow_id: 1, head_branch: 'fix', head_repository: { id: 7 }, run_number: 5 };
-  assert.equal(replaced(run, [run, { ...run, run_number: 6 }]), true);
-  assert.equal(replaced(run, [run, { ...run, run_number: 4 }]), false);
+test('a run for a commit that a newer one replaced stays as it is', () => {
+  const run = { event: 'pull_request', workflow_id: 1, head_branch: 'fix', head_sha: 'a', head_repository: { id: 7 }, run_number: 5 };
+  const newer = { ...run, head_sha: 'b', run_number: 6 };
+  assert.equal(replaced(run, [run, newer]), true);
+  assert.equal(replaced(newer, [run, newer]), false);
   for (const other of [{ workflow_id: 2 }, { head_branch: 'main' }, { head_repository: { id: 8 } }, { event: 'push' }]) {
-    assert.equal(replaced(run, [run, { ...run, run_number: 6, ...other }]), false);
+    assert.equal(replaced(run, [run, { ...newer, ...other }]), false);
   }
-  // One branch, two pull requests: each has a run for the commit, until the next push.
-  const two = { ...run, pull_requests: [{ number: 1 }, { number: 2 }], head_sha: 'a' };
-  assert.equal(replaced(two, [two, { ...two, run_number: 6 }]), false);
-  assert.equal(replaced(two, [two, { ...two, run_number: 7, head_sha: 'b' }]), true);
-  // Closed and opened again, or from a fork, where GitHub names no pull request.
-  for (const pull_requests of [[{ number: 1 }], [], undefined]) {
-    const one = { ...two, pull_requests };
-    assert.equal(replaced(one, [one, { ...one, run_number: 6 }]), true);
-  }
+  // The same commit in another pull request of the branch, whose runs do not cancel this one.
+  assert.equal(replaced(run, [run, { ...newer, head_sha: 'a' }]), false);
+  // The fork is gone.
+  assert.equal(replaced({ ...run, head_repository: null }, [{ ...newer, head_repository: { id: null } }]), true);
   // Runs on main do not cancel each other, and each commit there counts.
-  const push = { ...run, event: 'push', head_branch: 'main' };
-  assert.equal(replaced(push, [push, { ...push, run_number: 6 }]), false);
+  assert.equal(replaced({ ...run, event: 'push' }, [{ ...newer, event: 'push' }]), false);
 });
