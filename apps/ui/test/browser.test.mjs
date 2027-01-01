@@ -431,13 +431,13 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
 
   // On a phone the appearance controls are on Settings itself: live accent/text changes, no reload.
   await page.locator('header.top a[aria-label="Settings"]').click();
-  await page.getByRole('button', { name: 'Blue' }).click();
+  await page.getByRole('radio', { name: 'Blue' }).click();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.accent), 'blue');
   await page.getByRole('radio', { name: 'Large' }).click();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.text), 'large');
   await maybeShot(page, 'real-phone-dark-appearance');
-  await page.getByRole('button', { name: 'Green' }).click();
-  await page.getByRole('button', { name: 'Medium' }).click();
+  await page.getByRole('radio', { name: 'Green' }).click();
+  await page.getByRole('radio', { name: 'Medium' }).click();
 
   // Technical details is a switch on the same screen.
   await page.getByLabel(/Technical details/i).check();
