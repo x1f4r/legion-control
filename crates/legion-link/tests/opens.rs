@@ -150,3 +150,32 @@ async fn a_failure_from_before_a_resume_is_not_shared() {
     second.unwrap();
     assert_eq!(begun.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_first_request_joins_an_open_begun_ahead_of_it() {
+    let (link, begun) = link_to(vec![secs(2, true)]);
+    let started = Instant::now();
+    let first = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        call(&link).await.unwrap();
+        started.elapsed()
+    };
+    let ((), answered) = tokio::join!(link.warm("tower"), first);
+    assert_eq!(answered, Duration::from_secs(2));
+    assert_eq!(begun.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resume_ends_an_open_nobody_asked_for() {
+    let (link, begun) = link_to(vec![secs(10, false), secs(0, true)]);
+    let started = Instant::now();
+    let resumed = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        link.note_resumed();
+        call(&link).await.unwrap();
+        started.elapsed()
+    };
+    let ((), answered) = tokio::join!(link.warm("tower"), resumed);
+    assert_eq!(answered, Duration::from_secs(1));
+    assert_eq!(begun.load(Ordering::SeqCst), 2);
+}

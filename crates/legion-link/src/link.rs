@@ -749,6 +749,8 @@ struct LinkInner {
     /// Counts [`Link::note_resumed`] calls, so an open that straddles one can tell its session
     /// may predate the suspend.
     resume_epoch: std::sync::atomic::AtomicU64,
+    /// Ends an open nobody has asked for yet ([`Link::warm`]).
+    warming: Mutex<CancellationToken>,
     active_calls: Mutex<HashMap<String, CancellationToken>>,
     /// Learned nodes that rejected our device key with `device_removed_or_unknown`; bypassed in
     /// favour of a relay until the recorded deadline.
@@ -1039,6 +1041,7 @@ impl Link {
                 slots: Mutex::new(HashMap::new()),
                 retired: Mutex::new(Vec::new()),
                 resume_epoch: std::sync::atomic::AtomicU64::new(0),
+                warming: Mutex::new(CancellationToken::new()),
                 active_calls: Mutex::new(HashMap::new()),
                 unsynced_until: Mutex::new(HashMap::new()),
                 routes: Mutex::new(HashMap::new()),
@@ -5902,6 +5905,20 @@ impl Link {
         outcome
     }
 
+    /// Opens `node`'s direct session before anything asks for it, so the first request finds it open
+    /// or on its way. A failure is left for that request to meet, and a resume
+    /// ([`Link::note_resumed`]) ends the attempt.
+    pub async fn warm(&self, node: &str) {
+        self.ensure_reaper();
+        let cancel = CancellationToken::new();
+        *self
+            .inner
+            .warming
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = cancel.clone();
+        let _ = self.get_or_open(node, cancel).await;
+    }
+
     /// Closes any open session that has had no active calls for at least `idle_timeout`.
     pub async fn close_idle(&self) {
         close_idle_inner(&self.inner).await;
@@ -5972,6 +5989,11 @@ impl Link {
     pub fn note_resumed(&self) {
         // Counted before the pooled sessions are taken: see `install_or_retire`.
         self.inner.resume_epoch.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .warming
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cancel();
         let slots: Vec<Arc<NodeSlot>> = self
             .inner
             .slots

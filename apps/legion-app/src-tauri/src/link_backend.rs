@@ -1782,6 +1782,14 @@ impl Backend for LinkBackend {
         })
     }
 
+    fn warm(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Ok((link, Some(node))) = self.active_link_and_route_hint() {
+                link.warm(&node).await;
+            }
+        })
+    }
+
     fn note_resumed(&self) {
         let link = {
             let guard = self
@@ -2852,6 +2860,39 @@ mod tests {
             .err()
             .ok_or("expected error")?;
         assert_eq!(err.code, ErrorCode::InvalidArgs);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warming_opens_the_session_the_first_call_uses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let opens = Arc::new(AtomicUsize::new(0));
+        let scripted = scripted_opener(|_| serde_json::json!({ "ok": true }));
+        let counted: legion_link::SessionOpener = {
+            let opens = Arc::clone(&opens);
+            Arc::new(move |entry, key, cancel| {
+                opens.fetch_add(1, Ordering::SeqCst);
+                scripted(entry, key, cancel)
+            })
+        };
+        let backend = LinkBackend::with_opener(
+            AppStore::in_dir(dir.path()),
+            Some("/usr/bin/legion".to_owned()),
+            counted,
+        );
+        backend.warm().await;
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.active_operations(), 0);
+
+        let request = CallRequest {
+            id: None,
+            tool: "sys.info".to_owned(),
+            args: serde_json::json!({}),
+            on: Some(serde_json::json!(LOCAL_NODE_ID)),
+        };
+        backend.call(request, None).await?;
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
         Ok(())
     }
 

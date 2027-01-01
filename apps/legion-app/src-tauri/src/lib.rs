@@ -482,6 +482,15 @@ pub fn create_main_webview_window(app: &tauri::AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Connects to the active machine in the background, so that the interface's first question, once
+/// the web view has loaded it, finds the connection open or well on its way. Not on a phone: its
+/// first `Resumed` sets every session aside, and Android may still have to ask for the network.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn warm(backend: &Arc<dyn Backend>) {
+    let backend = Arc::clone(backend);
+    tauri::async_runtime::spawn(async move { backend.warm().await });
+}
+
 /// Starts the Tauri application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -581,6 +590,8 @@ pub fn run() {
         store.prepare_dir()?;
         let backend: Arc<dyn Backend> = Arc::new(LinkBackend::from_store(store.clone()));
         let content_server = Arc::new(AppContentServer::new(Arc::clone(&backend)));
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        warm(&backend);
 
         #[cfg(target_os = "android")]
         let platform: Arc<dyn TransferPlatform> = {
