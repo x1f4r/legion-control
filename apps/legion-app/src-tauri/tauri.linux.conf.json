@@ -9,6 +9,7 @@
         "bundleMediaFramework": true
       },
       "deb": {
+        "recommends": ["gstreamer1.0-libav", "gstreamer1.0-plugins-bad"],
         "desktopTemplate": "linux/legion-app.desktop"
       }
     }

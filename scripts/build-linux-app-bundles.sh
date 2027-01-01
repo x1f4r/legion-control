@@ -190,6 +190,7 @@ if [[ ! -e /opt/ready ]]; then
     file \
     gstreamer1.0-alsa \
     gstreamer1.0-gl \
+    gstreamer1.0-libav \
     gstreamer1.0-plugins-bad \
     gstreamer1.0-plugins-base \
     gstreamer1.0-plugins-good \
@@ -282,6 +283,8 @@ MEDIA_PLUGINS=(
   # Files and the formats in them.
   aom apetag avi flac flv icydemux id3demux isomp4 jpeg matroska mpegtsdemux mpg123 ogg opus
   opusparse subenc subparse theora videoparsersbad vorbis vpx wavparse
+  # H.264, HEVC, AAC and AC-3: what phones, cameras and most films use.
+  libav
 )
 for plugin in "${MEDIA_PLUGINS[@]}"; do
   cp "/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgst${plugin}.so" "$GSTREAMER_PLUGINS_DIR/"

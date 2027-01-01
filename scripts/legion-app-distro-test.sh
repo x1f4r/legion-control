@@ -157,7 +157,7 @@ if [[ -n "${LEGION_APP_APPIMAGE:-}" ]]; then
 
   step "Checking that the AppImage brings what plays sound and video"
   su -s /bin/bash me -c 'cd && ./legion-app.AppImage --appimage-extract "usr/lib/gstreamer-1.0/*"' >/dev/null
-  for plugin in autodetect coreelements isomp4 matroska mpg123 playback pulseaudio vpx; do
+  for plugin in autodetect coreelements isomp4 libav matroska mpg123 playback pulseaudio vpx; do
     test -f "/home/me/squashfs-root/usr/lib/gstreamer-1.0/libgst${plugin}.so" ||
       fail "the AppImage misses the GStreamer plugin ${plugin}, so a video would stop the app"
   done
