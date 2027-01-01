@@ -480,11 +480,11 @@ function DevicePage({
   }
 
   function askRemove() {
-    const alone = device.local_only || device.foreign;
+    const alone = device.local_only || device.foreign || device.unconfirmed;
     const now = device.unconfirmed
       ? 'It never finished pairing.'
       : `It loses access to ${alone ? node : 'your machines'}.`;
-    const off = alone || device.unconfirmed ? [] : others.filter((m) => !m.reachable && !m.asking).map((m) => m.name);
+    const off = alone ? [] : others.filter((m) => !m.reachable && !m.asking).map((m) => m.name);
     const more = [
       off.length ? `${joinNames(off)} ${off.length === 1 ? 'is' : 'are'} off and will let it in until settings are shared.` : '',
       isStrong(device.role) ? 'Devices it let in keep their access.' : '',
@@ -861,7 +861,8 @@ export function ConnectionsPage({
             const sent = await makeSure(from, () => sync(syncArgs(to, [document], 'send')), async () => {
               const now = summarizeSync(await sync({ direction: 'status', machines: [to] }));
               if (now.unreachable.includes(to)) throw null;
-              return !now.machines.some((m) => m.rows.some((r) => r.document === document)) && {};
+              // Devices that only the other one knows are not sent, and stay a difference.
+              return !now.machines.some((m) => m.rows.some((r) => r.document === document && r.move !== 'get')) && {};
             });
             const said = readCopies(sent);
             const failed = said.find((r) => r.bad && r.document);

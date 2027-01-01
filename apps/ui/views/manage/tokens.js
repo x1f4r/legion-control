@@ -15,9 +15,8 @@ const LASTS = [
   { value: '', label: 'Always' },
 ];
 
-/** The token that was just made: nobody can read it again, so it waits until someone has put it away. */
+/** The token that was just made, by who made it: nobody can read it again, so it waits until they put it away. */
 const fresh = keepState();
-const HERE = 'tokens';
 
 /** Whether `machine` has a token called `name`. */
 const hasToken = async (link, machine, name) =>
@@ -28,7 +27,8 @@ export function TokensScreen(props) {
   const machines = snapshot?.machines || [];
   const { reads, reload, change, waiting, pending } = useFleetRead({ capsStore, machines, tool: 'token.list', onRegisterRefresh });
   const [adding, setAdding] = useState(false);
-  const { made = null } = fresh.use(HERE, (state) => Boolean(state.made));
+  const me = nodeInfo?.whoami?.principal;
+  const { made = null } = fresh.use(me, (state) => Boolean(state.made));
 
   if (waiting) return html`<div class="manage"><${Waiting}>Reading the tokens…<//></div>`;
 
@@ -96,13 +96,13 @@ export function TokensScreen(props) {
             onClose=${() => setAdding(false)}
             onDone=${(machine, token) => {
               setAdding(false);
-              fresh.patch(HERE, { made: { machine, ...token } });
-              if (!fresh.watched(HERE)) sayLate(`${token.name} is made. Copy it under Access tokens.`);
+              fresh.patch(me, { made: { machine, ...token } });
+              if (!fresh.watched(me)) sayLate(`${token.name} is made. Copy it under Access tokens.`);
               reload([machine]);
             }}
             onFail=${(machine) => reload([machine])} />`
         : null}
-      ${made ? html`<${TokenSheet} made=${made} here=${link.kind === 'http' && made.machine === nodeInfo?.node} onClose=${() => fresh.patch(HERE, { made: null })} />` : null}
+      ${made ? html`<${TokenSheet} made=${made} here=${link.kind === 'http' && made.machine === nodeInfo?.node} onClose=${() => fresh.patch(me, { made: null })} />` : null}
     </div>
   `;
 }
@@ -142,7 +142,7 @@ function TokenForm({ link, tools, places, machines, node, taken, onClose, onDone
             async () => (await hasToken(link, machine, name)) && {},
           ),
         );
-        if (!made.token) throw { code: 'failed', message: `${name} was made, but the token itself did not arrive. Remove it and make another one.`, hint: null, machine };
+        if (!made.token) throw { code: 'failed', message: `${name} was made on ${machine}, but the token itself did not arrive. Remove it and make another one.`, hint: null, machine, unsure: true };
         onDone(machine, made);
       }}
     >
