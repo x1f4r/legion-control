@@ -25,7 +25,9 @@ pub use ctx::{Ctx, Door, Event, EventSink};
 pub use exe::{current_exe, record_current_exe, validate_recorded_exe};
 pub use node::{CANCEL_GRACE, Call, Node, VERSION, build, format_version_line, record_build};
 pub use paths::Paths;
-pub use policy::{Access, CreateKind, Grant, Place, Policy, ProtectedFilter, SECRET_LOCATIONS};
+pub use policy::{
+    Access, CreateKind, Grant, Place, Policy, ProtectedFilter, SECRET_LOCATIONS, Seen,
+};
 pub use registry::{DocumentInfo, Registry, SourceCheck, ToolSource, is_tool_name};
 pub use route::{
     ContentError, ContentRequest, Local, MachineEffects, OpenedContent, RouteOutcome, Router,

@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use legion_core::proto::{ErrorBody, ErrorCode, EventKind};
-use legion_core::{Access, CancellationToken, Ctx, Grant, Place, Registry, ToolError};
+use legion_core::{Access, CancellationToken, Ctx, Grant, Place, Registry, Seen, ToolError};
 use legion_os::OsError;
 use legion_os::lock::FileLock;
 use schemars::JsonSchema;
@@ -381,8 +381,12 @@ pub(crate) fn path_to_string(path: &Path) -> String {
 
 /// Formats a metadata modification time as RFC 3339 UTC to the millisecond.
 pub(crate) fn format_mtime(meta: &Metadata) -> Option<String> {
-    let modified = meta.modified().ok()?;
-    let timestamp = jiff::Timestamp::try_from(modified).ok()?;
+    format_time(meta.modified().ok()?)
+}
+
+/// Formats a file time the way [`format_mtime`] does.
+pub(crate) fn format_time(time: SystemTime) -> Option<String> {
+    let timestamp = jiff::Timestamp::try_from(time).ok()?;
     Some(timestamp.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 
@@ -593,6 +597,14 @@ impl OwnDirFilter {
     /// Whether `path` refers to Legion's own directories or a refused secret location.
     pub(crate) fn is_blocked(&self, path: &Path) -> bool {
         self.inner.is_blocked(path)
+    }
+
+    /// Like [`OwnDirFilter::is_blocked`] for an entry that was just read, or could not be.
+    pub(crate) fn is_blocked_seen(&self, path: &Path, seen: Option<Seen>) -> bool {
+        match seen {
+            Some(seen) => self.inner.blocked_seen(path, seen).is_some(),
+            None => self.inner.is_blocked(path),
+        }
     }
 
     /// Whether this filter has no protected locations to skip and no fail-closed condition.

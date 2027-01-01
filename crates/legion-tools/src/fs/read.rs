@@ -11,15 +11,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use legion_core::media::{Category, classify_path};
 use legion_core::proto::{Effect, ErrorBody, ErrorCode};
-use legion_core::{Access, CancellationToken, Ctx, Registry, ToolError};
+use legion_core::{Access, CancellationToken, Ctx, Registry, Seen, ToolError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{
     Encoding, EntryKind, MAX_REPLY_BYTES, OwnDirFilter, Progress, SortField, SortOrder,
-    cancelled_error, check_fs_path, compare_by_sort, format_blake3, format_mtime, is_hidden,
-    map_io_error, natural_cmp, path_to_string, platform, run_blocking,
+    cancelled_error, check_fs_path, compare_by_sort, format_blake3, format_mtime, format_time,
+    is_hidden, map_io_error, natural_cmp, path_to_string, platform, run_blocking,
 };
 
 const MAX_LIST_DEPTH: u32 = 8;
@@ -334,6 +334,15 @@ impl ListMetadata {
         }
     }
 
+    fn of(stat: &ChildStat) -> Self {
+        Self {
+            kind: stat.kind,
+            size: stat.size,
+            mtime: stat.modified.and_then(format_time),
+            mode: stat.mode.map(|mode| format!("{mode:04o}")),
+        }
+    }
+
     /// The open directory pins the parent, so paged lookups need only resolve the
     /// basename. Never follow the final entry if it is (or became) a symlink.
     #[cfg(target_os = "linux")]
@@ -638,6 +647,274 @@ fn list_dir_shallow_by_name(dir: &Path, walk: &mut ListWalk<'_>) -> Result<(), T
     Ok(())
 }
 
+/// What sorting and filtering a listing takes from one entry.
+struct ChildStat {
+    kind: EntryKind,
+    size: u64,
+    modified: Option<SystemTime>,
+    mode: Option<u32>,
+    hidden: bool,
+    seen: Seen,
+}
+
+impl ChildStat {
+    fn new(meta: &fs::Metadata) -> Self {
+        Self {
+            kind: EntryKind::from_file_type(meta.file_type()),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            mode: platform::unix_mode_bits(meta),
+            hidden: platform::is_hidden_attr(meta),
+            seen: Seen::from(meta),
+        }
+    }
+
+    /// Looks the name up in the open directory, which is faster than resolving its whole path.
+    #[cfg(target_os = "linux")]
+    fn at(dir: &fs::File, name: &OsStr) -> Option<Self> {
+        use rustix::fs::{AtFlags, FileType, statat};
+
+        let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+        let kind = linux_kind(FileType::from_raw_mode(stat.st_mode));
+        let seconds = Duration::from_secs(stat.st_mtime.unsigned_abs());
+        let modified = if stat.st_mtime < 0 {
+            SystemTime::UNIX_EPOCH.checked_sub(seconds)
+        } else {
+            SystemTime::UNIX_EPOCH.checked_add(seconds)
+        };
+        #[allow(clippy::unnecessary_cast)]
+        Some(Self {
+            kind,
+            size: stat.st_size as u64,
+            modified: modified
+                .and_then(|time| time.checked_add(Duration::from_nanos(stat.st_mtime_nsec as u64))),
+            mode: Some(stat.st_mode & 0o7777),
+            hidden: false,
+            seen: Seen {
+                is_symlink: kind == EntryKind::Symlink,
+                dev_ino: (stat.st_dev as u64, stat.st_ino as u64),
+            },
+        })
+    }
+}
+
+/// One entry of a directory that is listed in an order, or for a role, that needs every entry's
+/// metadata.
+struct StatChild {
+    name: String,
+    /// The name as it is, when `name` cannot say it.
+    raw_name: Option<OsString>,
+    stat: ChildStat,
+}
+
+/// A name in a directory, with what came with it: Windows tells the metadata of every entry while
+/// it lists them, and would have to open each to tell it again.
+type FoundName = (OsString, Option<fs::Metadata>);
+
+/// How many entries are worth a thread of their own.
+const STAT_CHUNK: usize = 2_000;
+const MAX_STAT_THREADS: usize = 4;
+
+/// A single level where the order or the role's protected places need every entry's metadata: reads
+/// the names first, then the metadata on a few threads, and builds only the returned page.
+fn list_dir_shallow_by_stat(dir: &Path, walk: &mut ListWalk<'_>) -> Result<(), ToolError> {
+    let (names, open_dir) = read_names(dir, walk.cancel)?;
+    *walk.visited = walk.visited.saturating_add(names.len());
+
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = names
+        .len()
+        .div_ceil(STAT_CHUNK)
+        .clamp(1, cores.min(MAX_STAT_THREADS));
+    let share = names.len().div_ceil(threads).max(1);
+    let rules = StatRules {
+        dir,
+        open_dir: open_dir.as_ref(),
+        include_hidden: walk.include_hidden,
+        categories: walk.categories,
+        own_dirs: walk.own_dirs,
+        cancel: walk.cancel,
+    };
+    let (mut children, blocked) = std::thread::scope(|scope| {
+        let mut shares = names.chunks(share);
+        let first = shares.next().unwrap_or_default();
+        let others: Vec<_> = shares
+            .map(|names| (names, scope.spawn(|| rules.read(names))))
+            .collect();
+        let (mut children, mut blocked) = rules.read(first);
+        for (names, other) in others {
+            let (more, skipped) = other.join().unwrap_or_else(|_| rules.read(names));
+            children.extend(more);
+            blocked.extend(skipped);
+        }
+        (children, blocked)
+    });
+    if walk.cancel.is_cancelled() {
+        return Err(cancelled_error("fs.list"));
+    }
+    walk.skipped.extend(blocked);
+    *walk.total = children.len();
+
+    let (sort, order) = (walk.sort, walk.order);
+    let page = select_and_sort_page(&mut children, walk.offset, walk.limit, |a, b| {
+        (a.stat.kind != EntryKind::Dir)
+            .cmp(&(b.stat.kind != EntryKind::Dir))
+            .then_with(|| {
+                compare_by_sort(
+                    sort,
+                    order,
+                    &a.name,
+                    &b.name,
+                    a.stat.modified,
+                    b.stat.modified,
+                    a.stat.size,
+                    b.stat.size,
+                )
+            })
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.raw_name.cmp(&b.raw_name))
+    });
+    for child in page {
+        if walk.cancel.is_cancelled() {
+            return Err(cancelled_error("fs.list"));
+        }
+        let raw_name = child.raw_name.as_deref();
+        let path = dir.join(raw_name.unwrap_or_else(|| OsStr::new(&child.name)));
+        let meta = if platform::IS_WINDOWS {
+            // A directory there can tell an old size of a file that is open or has several names.
+            fs::symlink_metadata(&path)
+                .ok()
+                .map(|meta| ListMetadata::new(&meta))
+        } else {
+            None
+        };
+        let meta = meta.unwrap_or_else(|| ListMetadata::of(&child.stat));
+        if !push_list_entry(walk, std::mem::take(&mut child.name), &path, meta, None) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Every name in `dir`, and on Linux the open directory they are in.
+fn read_names(
+    dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<(Vec<FoundName>, Option<fs::File>), ToolError> {
+    #[cfg(target_os = "linux")]
+    if let Some(found) = read_names_at_once(dir, cancel) {
+        return Ok(found);
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|error| map_io_error("list", dir, error))? {
+        if names.len().is_multiple_of(32) && cancel.is_cancelled() {
+            return Err(cancelled_error("fs.list"));
+        }
+        let Ok(entry) = entry else { continue };
+        let meta = platform::IS_WINDOWS
+            .then(|| entry.metadata().ok())
+            .flatten();
+        names.push((entry.file_name(), meta));
+    }
+    Ok((names, None))
+}
+
+#[cfg(target_os = "linux")]
+fn read_names_at_once(
+    dir: &Path,
+    cancel: &CancellationToken,
+) -> Option<(Vec<FoundName>, Option<fs::File>)> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let open = fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY)
+        .open(dir)
+        .ok()?;
+    let mut names = Vec::new();
+    let mut buffer = Vec::with_capacity(64 * 1024);
+    loop {
+        let read = read_name_batch(&open, &mut buffer, |name, _| {
+            names.push((name.to_owned(), None));
+            !(names.len().is_multiple_of(32) && cancel.is_cancelled())
+        });
+        match read {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) if names.is_empty() => return None,
+            Err(_) => break,
+        }
+    }
+    Some((names, Some(open)))
+}
+
+/// What decides which entries of one directory a listing holds.
+struct StatRules<'a> {
+    dir: &'a Path,
+    open_dir: Option<&'a fs::File>,
+    include_hidden: bool,
+    categories: Option<&'a [Category]>,
+    own_dirs: &'a OwnDirFilter,
+    cancel: &'a CancellationToken,
+}
+
+impl StatRules<'_> {
+    fn stat(&self, path: &Path, name: &OsStr, meta: Option<&fs::Metadata>) -> Option<ChildStat> {
+        if let Some(meta) = meta {
+            return Some(ChildStat::new(meta));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = self.open_dir {
+            return ChildStat::at(dir, name);
+        }
+        let _ = (self.open_dir, name);
+        fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| ChildStat::new(&meta))
+    }
+
+    /// The entries to list of `names`, and the protected ones left out.
+    fn read(&self, names: &[FoundName]) -> (Vec<StatChild>, Vec<String>) {
+        let mut children = Vec::with_capacity(names.len());
+        let mut blocked = Vec::new();
+        for (index, (name, meta)) in names.iter().enumerate() {
+            if index.is_multiple_of(32) && self.cancel.is_cancelled() {
+                break;
+            }
+            let path = self.dir.join(name);
+            let stat = self.stat(&path, name, meta.as_ref());
+            if self
+                .own_dirs
+                .is_blocked_seen(&path, stat.as_ref().map(|stat| stat.seen))
+            {
+                blocked.push(path_to_string(&path));
+                continue;
+            }
+            let Some(stat) = stat else { continue };
+            let hidden = stat.hidden || name.as_encoded_bytes().starts_with(b".");
+            if hidden && !self.include_hidden {
+                continue;
+            }
+            if let Some(wanted) = self.categories
+                && stat.kind != EntryKind::Dir
+                && (stat.kind != EntryKind::File
+                    || !wanted.contains(&classify_path(&path).category))
+            {
+                continue;
+            }
+            let text = name.to_string_lossy();
+            let raw_name = matches!(text, std::borrow::Cow::Owned(_)).then(|| name.clone());
+            children.push(StatChild {
+                name: text.into_owned(),
+                raw_name,
+                stat,
+            });
+        }
+        (children, blocked)
+    }
+}
+
 fn list_dir(dir: &Path, depth: u32, walk: &mut ListWalk<'_>) -> Result<(), ToolError> {
     if walk.cancel.is_cancelled() {
         return Err(cancelled_error("fs.list"));
@@ -652,6 +929,9 @@ fn list_dir(dir: &Path, depth: u32, walk: &mut ListWalk<'_>) -> Result<(), ToolE
         && walk.own_dirs.is_empty()
     {
         return list_dir_shallow_by_name(dir, walk);
+    }
+    if depth == 1 && walk.max_depth == 1 {
+        return list_dir_shallow_by_stat(dir, walk);
     }
 
     let read_dir = match fs::read_dir(dir) {
@@ -688,15 +968,15 @@ fn list_dir(dir: &Path, depth: u32, walk: &mut ListWalk<'_>) -> Result<(), ToolE
             continue;
         };
         let child_path = entry.path();
-        if walk.own_dirs.is_blocked(&child_path) {
+        let meta = fs::symlink_metadata(&child_path).ok();
+        if walk
+            .own_dirs
+            .is_blocked_seen(&child_path, meta.as_ref().map(Seen::from))
+        {
             walk.skipped.push(path_to_string(&child_path));
             continue;
         }
-        let meta = match fs::symlink_metadata(&child_path) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => continue,
-        };
+        let Some(meta) = meta else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
         if !walk.include_hidden && is_hidden(&name, &meta) {
             continue;
@@ -746,26 +1026,6 @@ fn list_dir(dir: &Path, depth: u32, walk: &mut ListWalk<'_>) -> Result<(), ToolE
             })
             .then_with(|| a.path.cmp(&b.path))
     };
-
-    if depth == 1 && walk.max_depth == 1 {
-        *walk.total = children.len();
-        let page = select_and_sort_page(&mut children, walk.offset, walk.limit, cmp_children);
-        for child in page {
-            if walk.cancel.is_cancelled() {
-                return Err(cancelled_error("fs.list"));
-            }
-            if !push_list_entry(
-                walk,
-                std::mem::take(&mut child.name),
-                &child.path,
-                ListMetadata::new(&child.meta),
-                child.media.take(),
-            ) {
-                break;
-            }
-        }
-        return Ok(());
-    }
 
     children.sort_by(cmp_children);
 
@@ -1373,6 +1633,33 @@ mod tests {
                 .collect();
             (summary, total)
         };
+
+        // Every order, whether or not it needs the metadata of all entries, lists the same ones.
+        let (by_name, total) = run_walk(SortField::Name, SortOrder::Asc, true, None, 0, 100);
+        for sort in [SortField::Modified, SortField::Size] {
+            for order in [SortOrder::Asc, SortOrder::Desc] {
+                let (full, full_total) = run_walk(sort, order, true, None, 0, 100);
+                assert_eq!(full_total, total);
+                let mut names = full.clone();
+                let mut expected = by_name.clone();
+                names.sort_by(|a, b| (&a.0, a.2).cmp(&(&b.0, b.2)));
+                expected.sort_by(|a, b| (&a.0, a.2).cmp(&(&b.0, b.2)));
+                assert_eq!(names, expected);
+                let (page, _) = run_walk(sort, order, true, None, 7, 11);
+                assert_eq!(page, full[7..18]);
+                if sort == SortField::Size {
+                    let sizes: Vec<u64> = full
+                        .iter()
+                        .filter(|entry| entry.1 != EntryKind::Dir)
+                        .map(|entry| entry.2)
+                        .collect();
+                    assert!(sizes.is_sorted_by(|a, b| match order {
+                        SortOrder::Asc => a <= b,
+                        SortOrder::Desc => a >= b,
+                    }));
+                }
+            }
+        }
 
         let img_cats = [Category::Image];
         for order in [SortOrder::Asc, SortOrder::Desc] {
