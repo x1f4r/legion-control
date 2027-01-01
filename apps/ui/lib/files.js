@@ -747,6 +747,7 @@ export function createThumbQueue({
   fit = 'cover',
   debounceMs = 24,
   batchGapMs = 30,
+  maxBatches = 2,
   schedule = (fn, ms) => setTimeout(fn, ms),
   cancel = (id) => clearTimeout(id),
 }) {
@@ -757,9 +758,11 @@ export function createThumbQueue({
   const retryCount = new Map();
   const retryTimers = new Map();
   let flushTimer = null;
+  let batchesOut = 0;
 
+  // While the batches out fill the line, rows wait here, where scrolling past still drops them.
   function scheduleFlush(delayMs) {
-    if (!alive || flushTimer !== null || !isVisible()) return;
+    if (!alive || flushTimer !== null || batchesOut >= maxBatches || !isVisible()) return;
     flushTimer = schedule(flush, delayMs);
   }
 
@@ -858,6 +861,7 @@ export function createThumbQueue({
     if (batch.length === 0) return;
 
     let activeBatch = batch;
+    batchesOut += 1;
     try {
       if (capsStore) {
         if (!capsStore.isKnown(machine)) {
@@ -918,6 +922,7 @@ export function createThumbQueue({
         thumbCache.set(key, { failed: true });
       }
     } finally {
+      batchesOut -= 1;
       if (alive && queue.size > 0 && isVisible()) {
         scheduleFlush(batchGapMs);
       }
