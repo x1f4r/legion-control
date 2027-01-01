@@ -1657,6 +1657,39 @@ impl Transfer<'_> {
         }
     }
 
+    /// Every folder below `from`, also those that `exclude` or an error left out of `source`: the
+    /// destination can be in one of them. An error if one of them may still be missing.
+    async fn every_folder(
+        &self,
+        from: &End,
+        exclude: &[String],
+        source: &Manifest,
+    ) -> Result<Vec<String>, ErrorBody> {
+        // Without hashes a file that cannot be read is listed as the file it is.
+        let whole = if exclude.is_empty() && source.skipped.is_empty() {
+            None
+        } else {
+            Some(self.manifest(from, false, &[]).await?)
+        };
+        let listed = whole.as_ref().unwrap_or(source);
+        if let Some(entry) = listed.skipped.first() {
+            return Err(ErrorBody::new(
+                ErrorCode::Failed,
+                format!(
+                    "{} on {} could not be listed ({}).",
+                    entry.path, from.machine, entry.reason
+                ),
+            )
+            .with_machine(from.machine.clone()));
+        }
+        Ok(listed
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Dir)
+            .map(|entry| entry.path.clone())
+            .collect())
+    }
+
     /// Up-front tree-move probe checking whether `to_dir` (or its nearest existing ancestor when
     /// `to_dir` does not exist yet) aliases `from_dir` or any subdirectory of `from_dir`. An error
     /// means that it could not be told, and never that they are distinct.
@@ -2902,24 +2935,23 @@ impl Transfer<'_> {
             .manifest(from, effective_checksum, &args.exclude)
             .await?;
         let mut proof_cache: HashMap<(String, String), DirPairProof> = HashMap::new();
+        let mut undecided: Option<String> = None;
         if args.move_source && !args.dry_run {
-            let source_subdirs: Vec<String> = source
-                .entries
-                .iter()
-                .filter(|e| e.kind == EntryKind::Dir)
-                .map(|e| e.path.clone())
-                .collect();
-            let probed = self
-                .probe_tree_root_upfront(
-                    from,
-                    &from.path,
-                    &source_subdirs,
-                    to,
-                    &to.path,
-                    !missing,
-                    &mut proof_cache,
-                )
-                .await;
+            let probed = match self.every_folder(from, &args.exclude, &source).await {
+                Ok(folders) => {
+                    self.probe_tree_root_upfront(
+                        from,
+                        &from.path,
+                        &folders,
+                        to,
+                        &to.path,
+                        !missing,
+                        &mut proof_cache,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
             match probed {
                 Ok(true) => return Err(same_file_move_error(from, to)),
                 Ok(false) => {}
@@ -2927,7 +2959,7 @@ impl Transfer<'_> {
                 // before each folder is looked at once more. Into a new directory nothing is, so
                 // there the copy is made and the source kept.
                 Err(error) if !missing => return Err(cannot_tell_apart_error(from, to, error)),
-                Err(_) => {}
+                Err(error) => undecided = Some(error.message),
             }
         }
         let dest = if missing {
@@ -3078,6 +3110,17 @@ impl Transfer<'_> {
         let mut renamed: Vec<RenamedEntry> = Vec::new();
         let mut unsafe_dirs: HashSet<String> = HashSet::new();
         let mut any_source_kept = false;
+        if let Some(reason) = &undecided {
+            // Keeps every folder of the source, the empty ones too, which no file speaks for below.
+            unsafe_dirs.insert(String::new());
+            skipped.push(SkippedEntry {
+                path: from.path.clone(),
+                reason: format!(
+                    "kept source because {} on {} and {} on {} could not be proven distinct ({reason})",
+                    from.path, from.machine, to.path, to.machine
+                ),
+            });
+        }
         for names in rounds {
             let budget = archive_budget(names, &listed);
             let done = self
@@ -3131,9 +3174,15 @@ impl Transfer<'_> {
                         } else {
                             join(&to.path, sub)
                         };
-                        let proof = self
-                            .prove_dir_pair(from, &from_sub, to, &to_sub, &mut proof_cache)
-                            .await;
+                        // That two folders are distinct does not make up for what could not be told
+                        // of the whole tree.
+                        let proof = match &undecided {
+                            Some(reason) => DirPairProof::Inconclusive(reason.clone()),
+                            None => {
+                                self.prove_dir_pair(from, &from_sub, to, &to_sub, &mut proof_cache)
+                                    .await
+                            }
+                        };
                         match proof {
                             DirPairProof::ProvenDistinct => {
                                 let Some(entry) = listed.get(rel.as_str()) else {

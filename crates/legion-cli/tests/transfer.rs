@@ -216,6 +216,11 @@ fn main() -> ExitCode {
             "a_move_into_its_own_source_under_another_name_changes_nothing",
             a_move_into_its_own_source_under_another_name_changes_nothing,
         ),
+        #[cfg(feature = "move-between-places")]
+        (
+            "a_move_that_cannot_be_told_from_its_source_keeps_all_of_it",
+            a_move_that_cannot_be_told_from_its_source_keeps_all_of_it,
+        ),
         (
             "too_many_exclude_patterns_are_refused_by_name",
             too_many_exclude_patterns_are_refused_by_name,
@@ -5394,6 +5399,7 @@ fn a_move_into_its_own_source_under_another_name_changes_nothing() {
     let unknown = "could not be checked whether the destination is a part of the source";
     for (mode, extra, folders, from, to, said) in [
         ("node", None, 1, twin, named, same),
+        ("node", None, 1, named, twin, same),
         // It could not be asked, or was no answer.
         ("few-probed", Some(0), 1, twin, named, unknown),
         ("inconclusive-probe", None, 1, named, twin, unknown),
@@ -5419,16 +5425,89 @@ fn a_move_into_its_own_source_under_another_name_changes_nothing() {
         }
         fs::create_dir_all(src.join("sub")).unwrap();
         fs::write(src.join("sub/a"), b"only here").unwrap();
+        // A folder that is left out of the move is still a part of the source.
+        for exclude in [json!([]), json!(["sub/"])] {
+            let error = refused(&transfer(
+                &laptop,
+                json!({"from": from, "to": format!("{to}/sub"), "move": true, "exclude": exclude}),
+                &[],
+            ));
+            let what = format!("{mode}, {folders} folders, without {exclude}: {error}");
+            assert!(error["message"].as_str().unwrap().contains(said), "{what}");
+            assert_eq!(fs::read(src.join("sub/a")).unwrap(), b"only here", "{what}");
+            assert_eq!(names_in(&src), ["a", "sub"], "{what}");
+            assert_eq!(names_in(&src.join("sub")), ["a"], "{what}");
+        }
+    }
+
+    // The destination is in a folder that can be entered and not listed. Root lists it, and then
+    // the marker is seen there.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fleet(&laptop, &[("twin", &laptop, "node", vec![])]);
+        let src = laptop.home().join("closed");
+        fs::create_dir_all(src.join("a")).unwrap();
+        fs::write(src.join("a/file"), b"x").unwrap();
+        fs::create_dir_all(src.join("hidden/sub")).unwrap();
+        fs::write(src.join("hidden/sub/a"), b"only here").unwrap();
+        let mode = |bits| {
+            fs::set_permissions(src.join("hidden"), fs::Permissions::from_mode(bits)).unwrap();
+        };
+        mode(0o311);
+        let listed = fs::read_dir(src.join("hidden")).is_ok();
         let error = refused(&transfer(
             &laptop,
-            json!({"from": from, "to": format!("{to}/sub"), "move": true}),
+            json!({"from": "twin:~/closed", "to": "~/closed/hidden/sub", "move": true}),
             &[],
         ));
-        let what = format!("{mode}, {folders} folders: {error}");
-        assert!(error["message"].as_str().unwrap().contains(said), "{what}");
-        assert_eq!(fs::read(src.join("sub/a")).unwrap(), b"only here", "{what}");
-        assert_eq!(names_in(&src), ["a", "sub"], "{what}");
-        assert_eq!(names_in(&src.join("sub")), ["a"], "{what}");
+        mode(0o755);
+        let message = error["message"].as_str().unwrap();
+        let said = if listed {
+            same
+        } else {
+            "hidden on twin could not be listed"
+        };
+        assert!(message.contains(said), "{error}");
+        assert_eq!(fs::read(src.join("hidden/sub/a")).unwrap(), b"only here");
+        assert_eq!(fs::read(src.join("a/file")).unwrap(), b"x");
+    }
+}
+
+/// Into a directory that is new nothing is replaced, so the copy is made where the source cannot be
+/// told from the destination. That each pair of folders is distinct must not remove it afterwards.
+#[cfg(feature = "move-between-places")]
+fn a_move_that_cannot_be_told_from_its_source_keeps_all_of_it() {
+    let laptop = node("laptop");
+    fleet(
+        &laptop,
+        &[("twin", &laptop, "few-probed", vec!["0".to_owned()])],
+    );
+    let src = laptop.home().join("src");
+    fs::create_dir_all(src.join("a")).unwrap();
+    fs::create_dir_all(src.join("empty")).unwrap();
+    // Not one beside the folders, which would keep the empty one too.
+    fs::write(src.join("a/file"), b"file").unwrap();
+    for to in ["~/src/dst", "~/elsewhere"] {
+        let moved = ok(&transfer(
+            &laptop,
+            json!({"from": "twin:~/src", "to": to, "move": true, "exclude": ["dst/"]}),
+            &[],
+        ));
+        assert_eq!(moved["source_removed"].as_u64().unwrap_or(0), 0, "{moved}");
+        assert!(
+            moved["skipped"].as_array().unwrap().iter().any(|entry| {
+                let reason = entry["reason"].as_str().unwrap();
+                entry["path"] == "~/src"
+                    && reason.contains("could not be proven distinct")
+                    && reason.contains("Too many folders")
+            }),
+            "{moved}"
+        );
+        for root in [src.clone(), laptop.home().join(&to[2..])] {
+            assert_eq!(fs::read(root.join("a/file")).unwrap(), b"file", "{moved}");
+            assert!(root.join("empty").is_dir(), "{moved}");
+        }
     }
 }
 
