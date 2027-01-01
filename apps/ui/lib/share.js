@@ -208,7 +208,7 @@ function firstChars(text, n) {
 }
 
 function itemsIcon(items) {
-  const cats = new Set(items.map((it) => categoryFromName(it?.name || '')));
+  const cats = new Set(items.map((it) => (it?.folder ? 'folder' : categoryFromName(it?.name || ''))));
   if (cats.size === 1) return entryIconName([...cats][0]);
   return 'doc';
 }
@@ -241,12 +241,13 @@ export function shareSummaryLines(summary) {
   };
 }
 
-/** Notes under the summary: what could not be read (T6) and the item limit (T7). */
+/** Notes under the summary: what could not be read (T6), folders an app leaves out, and the item limit (T7). */
 export function shareSummaryNotes(summary) {
   const notes = [];
   if (!summary) return notes;
   const skipped = Number(summary.skipped) || 0;
   if (skipped > 0) notes.push(`${listNames(summary.unread || []) || skipped} could not be read and will not be sent.`);
+  if (summary.folders > 0) notes.push('Folders are not included.');
   if (summary.truncated) notes.push('Only the first 500 items are included. Share the rest again.');
   return notes;
 }
@@ -262,12 +263,18 @@ function reasonOf(t) {
   return err?.reason || err?.details?.reason || null;
 }
 
-function listNames(names) {
-  if (names.length <= MAX_LISTED_NAMES) {
-    if (names.length <= 1) return names.join('');
-    return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
-  }
-  return `${names.slice(0, MAX_LISTED_NAMES).join(', ')} and ${names.length - MAX_LISTED_NAMES} more`;
+/** `count` is how many there are when `names` are not all of them. */
+function listNames(names, count = names.length) {
+  const shown = names.slice(0, MAX_LISTED_NAMES);
+  if (count > shown.length) return `${shown.join(', ')} and ${count - shown.length} more`;
+  if (shown.length <= 1) return shown.join('');
+  return `${shown.slice(0, -1).join(', ')} and ${shown.at(-1)}`;
+}
+
+/** Whether `saved` is `original` with the number a taken name gets, as "a (2).txt" is of "a.txt". */
+function isNumbered({ original, saved }) {
+  const parts = /^(.*) \(\d+\)(.*)$/s.exec(saved);
+  return Boolean(parts) && parts[1] + parts[2] === original;
 }
 
 /**
@@ -325,12 +332,20 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
       const name = summary?.items?.[index]?.name || noSpace.name;
       return { ...base, kind: 'no_space', name };
     }
-    if (k > 0) {
-      const names = failed.map((t) => {
-        const index = ids.indexOf(t.id);
-        return summary?.items?.[index]?.name || t.name;
-      });
-      return { ...base, kind: 'partial', failedNames: names };
+    // Of a folder, some files may have arrived.
+    if (k > 0 || failed.some((t) => t.unsent)) {
+      const names = failed.flatMap((t) => t.unsent?.names || [summary?.items?.[ids.indexOf(t.id)]?.name || t.name]);
+      const count = failed.reduce((sum, t) => sum + (t.unsent?.count || 1), 0);
+      const [only] = n === 1 ? failed : [];
+      return {
+        ...base,
+        ...(only && { k: only.unsent.total - only.unsent.count, n: only.unsent.total }),
+        kind: 'partial',
+        failedNames: names,
+        failedCount: count,
+        // Its error names the file and says what to do about it.
+        reason: count === 1 && errorOf(failed[0])?.named ? errorOf(failed[0]).message : '',
+      };
     }
     const codes = failed.map((t) => String(errorOf(t)?.code || '').toLowerCase());
     if (codes.every((c) => c === 'denied')) {
@@ -342,13 +357,11 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
 
   if (cancelled.length > 0) return { ...base, kind: 'stopped' };
 
-  const renamed = done
-    .map((t) => {
-      const index = ids.indexOf(t.id);
-      const original = summary?.items?.[index]?.name;
-      return original && t.name && t.name !== original ? { original, saved: t.name } : null;
-    })
-    .filter(Boolean);
+  const renamed = done.flatMap((t) => {
+    const original = summary?.items?.[ids.indexOf(t.id)]?.name;
+    const own = original && t.name && t.name !== original ? [{ original, saved: t.name }] : [];
+    return [...own, ...(t.renamed || []).map((each) => ({ ...each, inside: true }))];
+  });
   return { ...base, kind: 'done', renamed };
 }
 
@@ -408,8 +421,8 @@ export function shareView(screen, ctx = {}) {
     case 'empty': {
       let why = "The app you shared from didn't give Legion access to that.";
       if (screen.words) why = 'Legion can send files, not text or links.';
-      else if (ctx.takesFolders) why = 'This could not be read. Try again.';
-      else if (ctx.ownFiles) why = 'Legion can send files, not folders.';
+      else if (ctx.folders > 0) why = 'Legion can send files, not folders.';
+      else if (ctx.ownFiles) why = `${listNames(ctx.unread || []) || 'This'} could not be read. Try again.`;
       return problem('Nothing to send', why, [{ action: 'close', label: 'Close', primary: true }], nothing);
     }
     case 'no_machines':
@@ -501,24 +514,31 @@ export function shareView(screen, ctx = {}) {
     case 'done': {
       const renamed = Array.isArray(screen.renamed) ? screen.renamed : [];
       const size = screen.sizeKnown ? `, ${formatBytes(screen.totalBytes)}` : '';
+      // One file says its name in the sentence already.
+      const own = screen.n === 1 ? renamed.find((each) => !each.inside) : null;
       const sentence =
         screen.n === 1 && ctx.firstName
-          ? `${renamed.length === 1 ? renamed[0].saved : ctx.firstName} in ${folder}`
+          ? `${own && isNumbered(own) ? own.saved : ctx.firstName} in ${folder}`
           : `${screen.n} items${size} in ${folder}`;
-      let detail = '';
-      if (renamed.length === 1) {
-        // One file says its new name in the sentence above.
-        detail =
-          screen.n === 1
-            ? `${renamed[0].original} already existed there.`
-            : `${renamed[0].original} already existed there and was saved as ${renamed[0].saved}.`;
-      } else if (renamed.length > 1) {
-        detail = `${renamed.length} already existed there and were saved with a number in the name.`;
+      const details = [];
+      const taken = renamed.filter(isNumbered);
+      if (taken.length === 1) {
+        const [one] = taken;
+        details.push(`${one.original} already existed there${one === own ? '' : ` and was saved as ${one.saved}`}.`);
+      } else if (taken.length > 1) {
+        details.push(`${taken.length} already existed there and were saved with a number in the name.`);
+      }
+      const changed = renamed.filter((each) => !isNumbered(each));
+      if (changed.length === 1) {
+        const [one] = changed;
+        details.push(one === own ? `Saved as ${one.saved}.` : `${one.original} was saved as ${one.saved}.`);
+      } else if (changed.length > 1) {
+        details.push(`${changed.length} names can't be used on ${machine} and were changed.`);
       }
       return Object.assign(view, {
         title: `Sent to ${machine}`,
         sentence,
-        detail,
+        detail: details.join(' '),
         tone: 'good',
         bar: [
           { action: 'show_files', label: 'Show in Files' },
@@ -570,8 +590,8 @@ export function shareView(screen, ctx = {}) {
       ], final);
     case 'partial':
       return problem(
-        `${screen.k} of ${screen.n} sent`,
-        `${listNames(screen.failedNames || [])} couldn't be sent.`,
+        screen.k > 0 ? `${screen.k} of ${screen.n} sent` : `Only partly sent to ${machine}`,
+        screen.reason || `${listNames(screen.failedNames || [], screen.failedCount)} couldn't be sent.`,
         [
           { action: 'done', label: 'Done' },
           { action: 'retry', label: 'Try again', primary: true },

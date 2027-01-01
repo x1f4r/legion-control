@@ -62,11 +62,12 @@ export function uploadsEndedText(items) {
   if (ended.length === 0) return null;
   const sent = ended.filter((item) => item.state === 'done').length;
   const { machine } = ended[0];
+  const partly = ended.some((item) => item.unsent);
   const title =
     sent === ended.length
       ? `Sent to ${machine}`
       : sent === 0
-        ? `Not sent to ${machine}`
+        ? `${partly ? 'Only partly' : 'Not'} sent to ${machine}`
         : `${sent} of ${ended.length} sent to ${machine}`;
   return { title, body: ended.length === 1 ? ended[0].name : `${ended.length} items` };
 }

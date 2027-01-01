@@ -69,6 +69,7 @@ export function createIncoming({
           name: group.name,
           size: sizeOf(group),
           mime: group.folder ? null : group.files[0].file.type || null,
+          ...(group.folder && { folder: true }),
         })),
         textPreview: null,
         saveName: null,
