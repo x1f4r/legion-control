@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -182,18 +182,22 @@ pub fn hash_reader(reader: &mut impl Read) -> Result<(Hash, u64)> {
 /// Computes the BLAKE3 digest of a regular file on disk using constant memory without blocking on
 /// FIFOs or special files.
 pub fn hash_file(path: &Path) -> Result<Hash> {
-    let (mut file, meta) =
-        legion_os::open_regular::open_regular_read(path).map_err(|err| match err {
-            legion_os::open_regular::OpenRegularError::IsDirectory
-            | legion_os::open_regular::OpenRegularError::NotRegularFile => Error::Conflict {
-                path: path.to_path_buf(),
-                reason: "source path is not a regular file".to_string(),
-            },
-            legion_os::open_regular::OpenRegularError::Io(io_err) => classify_io(path, io_err),
-        })?;
+    let (mut file, meta) = open_to_hash(path)?;
     hash_open_file(&mut file, meta.len(), |_| Ok(()))
         .map(|(digest, _)| digest)
         .map_err(|error| classify_io(path, error))
+}
+
+/// Opens what [`hash_file`] hashes, for a caller that goes on with the same file afterwards.
+pub(crate) fn open_to_hash(path: &Path) -> Result<(File, Metadata)> {
+    legion_os::open_regular::open_regular_read(path).map_err(|err| match err {
+        legion_os::open_regular::OpenRegularError::IsDirectory
+        | legion_os::open_regular::OpenRegularError::NotRegularFile => Error::Conflict {
+            path: path.to_path_buf(),
+            reason: "source path is not a regular file".to_string(),
+        },
+        legion_os::open_regular::OpenRegularError::Io(io_err) => classify_io(path, io_err),
+    })
 }
 
 /// Hashes a freshly opened regular file, returning the digest and actual byte count.

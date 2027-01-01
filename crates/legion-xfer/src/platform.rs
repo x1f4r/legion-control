@@ -4,6 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use legion_os::atomic::{
     FileClaimIdentity, FileIdentity, RenameNoReplaceError, claim_identity_from_file,
@@ -102,6 +103,26 @@ pub(crate) fn open_claim_identity(file: &File) -> io::Result<FileClaimIdentity> 
     claim_identity_from_file(file)
 }
 
+/// Tells a file apart from any other, and from itself once it was written to: what it is, how long,
+/// and when it last changed.
+pub(crate) type FileState = (FileClaimIdentity, u64, Option<SystemTime>);
+
+/// The [`FileState`] of an open [`File`].
+pub(crate) fn open_file_state(file: &File) -> io::Result<FileState> {
+    let meta = file.metadata()?;
+    Ok((open_claim_identity(file)?, meta.len(), meta.modified().ok()))
+}
+
+/// The [`FileState`] of what `path` names, without following symlinks.
+pub(crate) fn symlink_file_state(path: &Path) -> io::Result<FileState> {
+    let meta = fs::symlink_metadata(path)?;
+    Ok((
+        symlink_claim_identity(path)?,
+        meta.len(),
+        meta.modified().ok(),
+    ))
+}
+
 /// Flushes directory metadata to durable storage on Unix after a rename or entry creation.
 #[cfg(unix)]
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
@@ -179,6 +200,19 @@ pub(crate) fn set_mode(path: &Path, mode: u32) -> Result<()> {
 /// No-op on platforms without POSIX permission bits.
 #[cfg(not(unix))]
 pub(crate) fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
+    Ok(())
+}
+
+/// [`set_mode`] of an open file, whatever its name means by now.
+#[cfg(unix)]
+pub(crate) fn set_open_mode(file: &File, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+/// No-op on platforms without POSIX permission bits.
+#[cfg(not(unix))]
+pub(crate) fn set_open_mode(_file: &File, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 

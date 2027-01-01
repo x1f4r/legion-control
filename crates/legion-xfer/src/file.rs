@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::blocks::{ByteRange, check_ranges, ranges_len};
 use crate::error::{Error, Result, classify_io};
-use crate::hash::{Hash, hash_file};
+use crate::hash::{Hash, hash_file, hash_open_file, open_to_hash};
 use crate::manifest::Timestamp;
 use crate::path::validate_target_filename;
 use crate::platform;
@@ -561,12 +561,13 @@ impl Drop for PutSession {
 #[derive(Default)]
 pub struct PutQuestions<'a> {
     /// For a reader that gives part of the file about to be replaced, which whoever sends the rest
-    /// must be allowed to read. Asked once the result is hashed, before the file is placed or the
-    /// hash is said to match or not. When it is refused, or would be when the input ends early,
-    /// nothing that holds the old file's bytes is left behind.
+    /// must be allowed to read. Asked once the result is hashed and `still_wanted` has answered,
+    /// before the file is placed or the hash is said to match or not. When it is refused, or would
+    /// be when the input ends early, nothing that holds the old file's bytes is left behind.
     pub may_read: Option<&'a mut dyn FnMut() -> Result<()>>,
-    /// Whether whoever sends the file still waits for it. Asked of a file that is whole and has the
-    /// right hash, immediately before it is placed. When it is refused, the partial file is kept.
+    /// Whether whoever sends the file still waits for it. Asked once the file is whole and hashed,
+    /// with nothing but quick checks between the answer and the file being placed. However long the
+    /// answer takes, only what was hashed is placed. When it is refused, the partial file is kept.
     pub still_wanted: Option<&'a mut dyn FnMut() -> Result<()>>,
 }
 
@@ -798,8 +799,13 @@ impl PutSession {
         // held until after hash verification and atomic placement finish.
         drop(file);
 
-        let actual_hash = hash_file(&self.partial)?;
-        // Hashing a big file takes long enough for the right to read to go meanwhile.
+        let (mut whole, meta) = open_to_hash(&self.partial)?;
+        let to_hash =
+            platform::open_file_state(&whole).map_err(|e| classify_io(&self.partial, e))?;
+        let (actual_hash, _) = hash_open_file(&mut whole, meta.len(), |_| Ok(()))
+            .map_err(|e| classify_io(&self.partial, e))?;
+        let wanted = still_wanted.map_or(Ok(()), |still_wanted| still_wanted());
+        // Hashing a big file, and the answer, take long enough for the right to read to go meanwhile.
         if let Some(may_read) = &mut may_read
             && let Err(refused) = may_read()
         {
@@ -814,6 +820,9 @@ impl PutSession {
                 actual: actual_hash,
             });
         }
+        // The partial file is whole and stays, so who asks again gets it placed without sending
+        // anything.
+        wanted?;
 
         let final_mode = match mode {
             Some(m) => m & 0o777,
@@ -824,18 +833,22 @@ impl PutSession {
                 .map(|m| m & 0o777)
                 .unwrap_or(0o644),
         };
-        if let Err(err) = platform::set_mode(&self.partial, final_mode) {
-            let _ = fs::remove_file(&self.partial);
-            self.release_canonical_lock(true);
-            self.committed = true;
-            return Err(err);
+        // It is placed by name, which others can write to or give to another file while it waits for
+        // an answer.
+        if platform::symlink_file_state(&self.partial).ok() != Some(to_hash) {
+            return Err(Error::Conflict {
+                path: self.partial.clone(),
+                reason: "the partial file changed after it was hashed".to_string(),
+            });
         }
-
-        // The last thing before the old file is gone. The partial file is whole and stays, so who
-        // asks again gets it placed without sending anything.
-        if let Some(still_wanted) = still_wanted {
-            still_wanted()?;
+        // Not before it is sure to be placed: a partial file that stays must stay private, and
+        // writable for the next attempt.
+        if let Err(err) = platform::set_open_mode(&whole, final_mode) {
+            self.discard();
+            return Err(classify_io(&self.partial, err));
         }
+        // Windows renames no open file.
+        drop(whole);
 
         let outcome = match place_file_with_state(
             &self.state_dir,
@@ -854,9 +867,9 @@ impl PutSession {
                             | Error::PermissionDenied { .. }
                     )
                 {
-                    let _ = fs::remove_file(&self.partial);
-                    self.release_canonical_lock(true);
-                    self.committed = true;
+                    self.discard();
+                } else {
+                    let _ = platform::set_mode(&self.partial, 0o600);
                 }
                 return Err(err);
             }
@@ -2568,6 +2581,122 @@ mod tests {
             numbered_candidate(Path::new("archive.tar.gz"), 4),
             PathBuf::from("archive.tar (4).gz")
         );
+    }
+
+    /// Sends `data` to `target` with mode 0444, running `asked` where it is asked whether the file
+    /// is still wanted. Gives the offset it went on from and how it ended.
+    fn put_read_only(
+        state: &Path,
+        target: &Path,
+        data: &[u8],
+        if_exists: IfExists,
+        mut asked: impl FnMut() -> Result<()>,
+    ) -> (u64, Result<PutOutcome>) {
+        let hash = hash_bytes(data);
+        let size = data.len() as u64;
+        let session = PutSession::open_with_state(state, target, size, hash, if_exists).unwrap();
+        let offset = session.offset();
+        let questions = PutQuestions {
+            still_wanted: Some(&mut asked),
+            ..PutQuestions::default()
+        };
+        // The disk, or a policy, can refuse another name than the one asked for.
+        let check_target = |_: &Path| {
+            Err(Error::Io {
+                path: None,
+                source: io::Error::other("the disk failed"),
+            })
+        };
+        let rest = &data[usize::try_from(offset).unwrap()..];
+        let ended = session.finish_asking(hash, rest, Some(0o444), check_target, questions);
+        (offset, ended)
+    }
+
+    fn gone() -> Result<()> {
+        Err(Error::Io {
+            path: None,
+            source: io::ErrorKind::BrokenPipe.into(),
+        })
+    }
+
+    /// A partial file that could not be opened for writing again would stop every later copy to
+    /// that name.
+    #[test]
+    fn a_partial_file_that_stays_is_private_and_can_be_continued() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let partial_is_private = |target: &Path| {
+            let meta = fs::symlink_metadata(part_path(target).unwrap()).unwrap();
+            let mode = platform::entry_mode(&meta);
+            assert!(mode.is_none_or(|mode| mode == 0o600), "{mode:?}");
+        };
+        let (wanted, newer) = (b"what was sent".as_slice(), b"and then changed".as_slice());
+        for next in [wanted, newer] {
+            let target = dir.path().join(format!("{}.bin", next.len()));
+            fs::write(&target, "old").unwrap();
+            let (_, ended) = put_read_only(&state, &target, wanted, IfExists::Replace, gone);
+            assert!(ended.is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"old");
+            partial_is_private(&target);
+
+            let (offset, ended) =
+                put_read_only(&state, &target, next, IfExists::Replace, || Ok(()));
+            ended.unwrap();
+            assert_eq!(offset, if next == wanted { 13 } else { 0 });
+            assert_eq!(fs::read(&target).unwrap(), next);
+            #[cfg(unix)]
+            assert_eq!(
+                platform::entry_mode(&fs::metadata(&target).unwrap()),
+                Some(0o444)
+            );
+        }
+
+        // It had its mode already when it could not be placed.
+        let target = dir.path().join("taken.bin");
+        fs::write(&target, "old").unwrap();
+        let (_, ended) = put_read_only(&state, &target, wanted, IfExists::Rename, || Ok(()));
+        assert!(matches!(ended, Err(Error::Io { .. })), "{ended:?}");
+        partial_is_private(&target);
+    }
+
+    #[test]
+    fn only_the_file_that_was_hashed_is_placed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let data = b"what was hashed";
+        let other = b"what was not   ";
+        type Change = fn(&Path, &[u8]);
+        let changes: [(&str, Change); 3] = [
+            ("written to", |partial, other| {
+                fs::write(partial, other).unwrap();
+            }),
+            ("replaced", |partial, other| {
+                let beside = partial.with_extension("new");
+                fs::write(&beside, other).unwrap();
+                // As like the one that was hashed as it can be made.
+                let hashed = fs::metadata(partial).unwrap().modified().unwrap();
+                let file = OpenOptions::new().write(true).open(&beside).unwrap();
+                file.set_modified(hashed).unwrap();
+                drop(file);
+                platform::replace_file(&beside, partial).unwrap();
+            }),
+            ("removed", |partial, _| fs::remove_file(partial).unwrap()),
+        ];
+        for (what, change) in changes {
+            let target = dir.path().join(format!("{what}.bin"));
+            fs::write(&target, "old").unwrap();
+            let (_, ended) = put_read_only(&state, &target, data, IfExists::Replace, || {
+                // Some file systems only count time in steps this long.
+                std::thread::sleep(Duration::from_millis(20));
+                change(&part_path(&target).unwrap(), other);
+                Ok(())
+            });
+            assert!(
+                matches!(ended, Err(Error::Conflict { .. })),
+                "{what}: {ended:?}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"old", "{what}");
+        }
     }
 
     #[test]
