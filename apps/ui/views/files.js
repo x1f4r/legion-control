@@ -1254,6 +1254,11 @@ function safeStorage() {
   }
 }
 
+/** This node takes what is on another machine for a file, unless it is told. */
+function favouriteKind(entry) {
+  return entry.kind === 'dir' ? 'dir' : 'file';
+}
+
 function freeSpace(machine) {
   const free = primaryDisk(machine?.sys?.disks)?.disk?.available;
   return free != null ? `${formatBytes(free)} free` : '';
@@ -4040,11 +4045,12 @@ function RecentView({
   onCheckRecents = null,
 }) {
   const reachableMap = useMemo(() => new Map((machines || []).map((m) => [m.name, Boolean(m.reachable)])), [machines]);
+  const on = (machines || []).filter((m) => m.reachable).map((m) => m.name).join('\n');
   useEffect(() => {
     if (typeof onCheckRecents === 'function') {
       onCheckRecents(recentFiles);
     }
-  }, [onCheckRecents, recentFiles]);
+  }, [onCheckRecents, recentFiles, on]);
 
   const recentMenu = useCallback(
     (item) => {
@@ -4753,6 +4759,7 @@ export function FilesView({
   };
 
   const refreshFilesHome = useCallback(async () => {
+    recentStatCacheRef.current.clear();
     setRecentFiles(readRecentFiles(safeStorage()));
     await Promise.all([
       loadFavourites({ forcePeers: true }),
@@ -4920,7 +4927,7 @@ export function FilesView({
           await link.call('fav.remove', { id: existing.id }, { on: localNode });
           return `Removed ${name} from Favourites.`;
         }
-        await link.call('fav.add', { machine, path: entry.path, pinned: false }, { on: localNode });
+        await link.call('fav.add', { machine, path: entry.path, kind: favouriteKind(entry), pinned: false }, { on: localNode });
         return `Starred ${name}.`;
       }),
     [changeFavourite, link, localNode],
@@ -4934,7 +4941,7 @@ export function FilesView({
           await link.call('fav.set', { id: existing.id, pinned: !existing.pinned }, { on: localNode });
           return existing.pinned ? `Unpinned ${label}.` : `Pinned ${label} to Files.`;
         }
-        await link.call('fav.add', { machine, path: entry.path, pinned: true }, { on: localNode });
+        await link.call('fav.add', { machine, path: entry.path, kind: favouriteKind(entry), pinned: true }, { on: localNode });
         return `Pinned ${entry.name || folderDisplayName(entry.path)} to Files.`;
       }),
     [changeFavourite, link, localNode],
@@ -4952,7 +4959,7 @@ export function FilesView({
     let error = null;
     for (const item of missing) {
       try {
-        await link.call('fav.add', { machine, path: item.path, pinned: false }, { on: localNode });
+        await link.call('fav.add', { machine, path: item.path, kind: favouriteKind(item), pinned: false }, { on: localNode });
         added += 1;
       } catch (err) {
         error ||= err;
