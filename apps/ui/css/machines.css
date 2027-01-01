@@ -234,3 +234,8 @@ a.machine:active {
     inset: calc((100% - var(--tap)) / 2) 0;
   }
 }
+
+/* A machine's Activity has no label row of its own: its first label stands level with the list's. */
+.split-body .activity:first-child > :first-child > .label {
+  margin-top: 0;
+}

@@ -45,6 +45,8 @@ const DETAIL_RETRY_MS = 3000;
 const LOG_TAIL_LINES = 500;
 const LOG_PAGE_BYTES = 65_536;
 const LOG_PAGES_PER_POLL = 16;
+/** How long a slower machine may still change which item a wide window opens with. */
+const SETTLE_MS = 700;
 
 const jobKey = (job) => `${job.machine || ''}:${job.id}`;
 
@@ -758,6 +760,7 @@ export function ActivityView({
   const flights = useRef(new Map());
   const depthRef = useRef(0);
   const openedRef = useRef('');
+  const firstShownRef = useRef(0);
   const localNode = nodeInfo?.node || 'this node';
   const technical = Boolean(settings?.technical);
   const canCancel = allowedSet ? allowedSet.has('job.cancel') : true;
@@ -866,10 +869,12 @@ export function ActivityView({
     : null;
   if (hasSelected || !wide) openedRef.current = '';
   else {
-    // A wide window opens with the first item. Once every machine has answered it stays with that
-    // one, so something newer never takes the page away from who is reading it.
-    selected = listed.find((job) => jobKey(job) === openedRef.current) || listed[0] || null;
-    openedRef.current = settled && selected ? jobKey(selected) : '';
+    // A wide window opens with the first item. After a moment for every machine to answer it stays
+    // with that one, so something newer never takes the page away from who is reading it.
+    if (listed.length > 0) firstShownRef.current ||= Date.now();
+    const stays = Date.now() - firstShownRef.current > SETTLE_MS;
+    selected = (stays && listed.find((job) => jobKey(job) === openedRef.current)) || listed[0] || null;
+    openedRef.current = selected ? jobKey(selected) : '';
   }
   const everything = useMemo(
     () => (jobs === null ? null : combineActivity(jobs, deviceTransfers)),

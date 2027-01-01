@@ -30,13 +30,18 @@ async function load(link, on) {
 async function work({ link, on, name, doing, run }) {
   const ctrl = new AbortController();
   works.patch(on, { ctrl, busy: { name, doing }, failure: null, output: null });
+  const late = (error = null) =>
+    works.watched(on) ||
+    sayLate(`${doing.replace('…', '')}${doing.startsWith('Running') ? ' for' : ''} ${name} did not work.`, error);
   try {
-    works.patch(on, { output: { name, ...(await run(ctrl.signal)) } });
+    const output = { name, ...(await run(ctrl.signal)) };
+    works.patch(on, { output });
+    if (output.failed) late();
     await load(link, on);
   } catch (error) {
     if (error?.code !== 'cancelled') {
       works.patch(on, { failure: { name, error } });
-      if (!works.watched(on)) sayLate(`${doing.replace('…', '')}${doing.startsWith('Running') ? ' for' : ''} ${name} did not work.`, error);
+      late(error);
     }
   } finally {
     works.patch(on, { ctrl: null, busy: null });
@@ -238,7 +243,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                             : null}
                         </span>
                       </div>
-                      ${failure?.name === p.name ? html`<${Notice} error=${failure.error} />` : null}
+                      ${failure?.name === p.name ? html`<${Notice} error=${failure.error} onDismiss=${() => works.patch(on, { failure: null })} />` : null}
                       ${said?.job
                         ? html`
                             <div class="item-more run-job" role="status">

@@ -78,7 +78,7 @@ function ServiceLog({ machine, service, link, reloadRef }) {
 
 export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRefresh = null }) {
   const [list, setList] = useState(() => seen.get(machine.name) || null);
-  const [found, setFound] = useState(null);
+  const [answer, setAnswer] = useState(null); // what a search brought: { needle, services } or { needle, error }
   const [filter, setFilter] = useState('');
   const [openKey, setOpenKey] = useState(null);
   const [busy, setBusy] = useState(null);
@@ -118,28 +118,25 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
     };
   }, [on]);
 
-  // The list holds the first services only. Past that, the machine does the searching.
+  // The list holds the first services only. Past that, the machine does the searching, again each
+  // time the list was read.
   useEffect(() => {
-    setFound(null);
     if (!needle || !list?.truncated) return undefined;
     let alive = true;
     const timer = window.setTimeout(() => {
       link
         .call('svc.list', { limit: LIST_LIMIT, filter: needle }, { on })
-        .then((res) => {
-          if (!alive) return;
-          setFound(Array.isArray(res?.services) ? res.services : []);
-          setListError(null);
-        })
-        .catch((error) => {
-          if (alive) setListError(error);
+        .then((res) => ({ needle, services: Array.isArray(res?.services) ? res.services : [] }))
+        .catch((error) => ({ needle, error }))
+        .then((next) => {
+          if (alive) setAnswer(next);
         });
     }, FILTER_WAIT_MS);
     return () => {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [needle, on, list?.truncated]);
+  }, [needle, on, list]);
 
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function') return undefined;
@@ -154,7 +151,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
       const updated = await link.call(tool, { name: svc.name, scope: svc.scope }, { on });
       const merge = (s) => (keyOf(s) === key ? { ...s, state: updated?.state || s.state } : s);
       setList((prev) => (prev ? { ...prev, services: prev.services.map(merge) } : prev));
-      setFound((prev) => (prev ? prev.map(merge) : prev));
+      setAnswer((prev) => (prev?.services ? { ...prev, services: prev.services.map(merge) } : prev));
       await load();
     } catch (error) {
       if (aliveRef.current) setFailure({ key, error });
@@ -165,11 +162,13 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
   }
 
   const all = list?.services || [];
+  const asked = needle && list?.truncated;
+  const hits = asked && answer?.needle === needle ? answer : null;
   const shown = !needle
     ? all
-    : found || all.filter((s) => `${s.name} ${s.description || ''}`.toLowerCase().includes(needle));
+    : hits?.services || all.filter((s) => `${s.name} ${s.description || ''}`.toLowerCase().includes(needle));
 
-  const searching = Boolean(needle && list?.truncated && !found);
+  const loadError = listError || hits?.error;
 
   // Every row here is a service; only who reads unit names needs the ending.
   const nameOf = (svc) => (technical ? svc.name : svc.name.replace(/\.service$/, ''));
@@ -188,14 +187,14 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
             />
           `
         : null}
-      ${listError ? html`<${Notice} error=${listError} onRetry=${list === null ? load : null} />` : null}
+      ${loadError ? html`<${Notice} error=${loadError} onRetry=${load} />` : null}
       ${list === null
-        ? listError
+        ? loadError
           ? null
           : html`<div class="empty late" role="status">Loading services</div>`
         : shown.length === 0
-          ? searching
-            ? listError
+          ? asked && !hits?.services
+            ? loadError
               ? null
               : html`<div class="empty late" role="status">Searching ${machine.name}</div>`
             : html`
@@ -253,7 +252,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
                             `
                           : null}
                       </div>
-                      ${failure?.key === key ? html`<${Notice} error=${failure.error} />` : null}
+                      ${failure?.key === key ? html`<${Notice} error=${failure.error} onDismiss=${() => setFailure(null)} />` : null}
                       ${open
                         ? html`
                             <div class="item-more">

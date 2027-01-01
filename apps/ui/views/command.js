@@ -220,7 +220,7 @@ export function CommandComposer({
 
   return html`
     <div class="composer">
-      ${state?.error ? html`<${Notice} error=${state?.error} />` : null}
+      ${state?.error ? html`<${Notice} error=${state.error} onDismiss=${() => onStateChange({ error: null })} />` : null}
       <form class="prompt" onSubmit=${submit}>
         <input
           ref=${inputRef}

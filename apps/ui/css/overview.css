@@ -658,7 +658,7 @@
   min-width: 5em;
   overflow: hidden;
   color: var(--dim);
-  font: 400 var(--text-sub)/20px var(--sans);
+  font: 400 var(--text-sub)/1.5 var(--sans);
   font-variant-numeric: tabular-nums;
   letter-spacing: normal;
   text-overflow: ellipsis;

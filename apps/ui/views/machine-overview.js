@@ -906,10 +906,7 @@ export function OverviewTab({
     setCatchingUp(false);
     streaksRef.current = new Map();
     setStreaks(streaksRef.current);
-    if (!machine.reachable || !link || !pollable) {
-      publishStatus(machine.name, null);
-      return undefined;
-    }
+    if (!machine.reachable || !link || !pollable) return undefined;
 
     let mounted = true;
     const attention = createAttentionTracker();
@@ -1041,13 +1038,14 @@ export function OverviewTab({
       unsubInput();
       unsubVis();
       attention.stop();
-      publishStatus(machine.name, null);
     };
   }, [machine.name, machine.reachable, link, capsStore, on, pollable]);
 
   useEffect(() => {
     publishStatus(machine.name, { stale, mode, lastFreshAt, sys: liveSys });
   }, [machine.name, stale, mode, lastFreshAt, liveSys]);
+  // The other tabs show the machine's state too, and nothing keeps these values fresh there.
+  useEffect(() => () => publishStatus(machine.name, null), [machine.name]);
 
   // The All programs sheet asks at once when it opens and when its sort changes.
   useEffect(() => {
