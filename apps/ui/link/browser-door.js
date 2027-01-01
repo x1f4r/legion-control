@@ -3,15 +3,24 @@
 
 const CACHE_PREFIX = 'legion-ui-';
 
-let registering = false;
+/** Takes back what `keepInterface` began. Null when it has not. */
+let stopKeeping = null;
 
 /** Installs the worker that keeps the interface. See sw.js for what it does and does not keep. */
 export function keepInterface({ nav = navigator, win = window } = {}) {
-  if (registering || !nav.serviceWorker || !win.isSecureContext) return;
-  registering = true;
+  if (stopKeeping || !nav.serviceWorker || !win.isSecureContext) return;
+  let timer = null;
+  let registered = null;
   const register = () => {
     // Out of the way of the first screen.
-    win.setTimeout(() => nav.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {}), 2_000);
+    timer = win.setTimeout(() => {
+      registered = nav.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
+    }, 2_000);
+  };
+  stopKeeping = () => {
+    win.removeEventListener('load', register);
+    win.clearTimeout(timer);
+    return registered;
   };
   if (win.document.readyState === 'complete') register();
   else win.addEventListener('load', register, { once: true });
@@ -19,8 +28,10 @@ export function keepInterface({ nav = navigator, win = window } = {}) {
 
 /** Removes the worker and what it kept, when the person removes the token from this browser. */
 export async function forgetInterface({ nav = navigator, store = globalThis.caches } = {}) {
-  registering = false;
+  const stopped = stopKeeping?.();
+  stopKeeping = null;
   try {
+    await stopped;
     await (await nav.serviceWorker?.getRegistration('/'))?.unregister();
     for (const name of (await store?.keys()) || []) {
       if (name.startsWith(CACHE_PREFIX)) await store.delete(name);
