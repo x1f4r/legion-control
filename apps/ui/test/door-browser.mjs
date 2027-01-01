@@ -210,7 +210,7 @@ doorTest('opens from what it kept, and never shows an old build while the machin
     tracker.setStep('the machine is away: the interface opens and says so');
     proxy.state.down = true;
     await page.reload();
-    await page.getByText(/last on/).first().waitFor();
+    await page.getByText('tower is off.').waitFor();
     assert.equal(await page.getByLabel('Token', { exact: true }).count(), 0, 'It must not ask for a token');
 
     tracker.setStep('a page left open over an update still gets the files of its own build');
@@ -226,7 +226,7 @@ doorTest('opens from what it kept, and never shows an old build while the machin
     await settle(page);
     proxy.state.down = true;
     await page.reload();
-    await page.getByText(/last on/).first().waitFor();
+    await page.getByText('tower is off.').waitFor();
     assert.equal(await page.title(), 'Updated', 'Away again, it is the new one that opens');
     proxy.state.down = false;
 
