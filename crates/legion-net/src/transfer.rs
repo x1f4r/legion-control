@@ -730,19 +730,22 @@ async fn start_background(ctx: &Ctx, mut args: TransferArgs) -> Result<Value, Er
         argv.push(home.to_string_lossy().into_owned());
     }
     let supervisor_cmd = CommandSpec::argv(exe, argv);
-    let handle = match spawn_detached(DetachOptions::new(supervisor_cmd).name(&created.id)).await {
-        Ok(handle) => handle,
+    match spawn_detached(DetachOptions::new(supervisor_cmd).name(&created.id)).await {
+        Ok(handle) => {
+            transfer_job::attach_transfer_detach(&state_dir, &created.id, handle.clone()).await?;
+            transfer_job::wait_transfer_supervisor_ready(&state_dir, &created.id, &handle).await?;
+        }
         Err(err) => {
             let message = format!("Could not launch the detached transfer supervisor: {err}.");
-            transfer_job::record_transfer_start_failure(&state_dir, &created.id, &message).await;
-            return Err(ErrorBody::new(ErrorCode::Failed, message)
-                .with_hint("Check `job.status` for the recorded failure details."));
+            let started =
+                transfer_job::record_transfer_start_failure(&state_dir, &created.id, &message)
+                    .await;
+            if started.is_none() {
+                return Err(ErrorBody::new(ErrorCode::Failed, message)
+                    .with_hint("Check `job.status` for the recorded failure details."));
+            }
         }
-    };
-
-    transfer_job::attach_transfer_detach(&state_dir, &created.id, handle.clone()).await?;
-    let _state =
-        transfer_job::wait_transfer_supervisor_ready(&state_dir, &created.id, &handle).await?;
+    }
 
     Ok(json!({
         "job": {
