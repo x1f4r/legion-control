@@ -270,6 +270,24 @@ browserTest('a job shows its newest output first, earlier output on request, and
   await page.locator('.job-head .state', { hasText: 'Stopped' }).waitFor();
 });
 
+browserTest('output can be copied where the browser gives no clipboard', async (t) => {
+  const page = await openFixture(t, DESK, 'machine=tower&job=bad', () => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined });
+    document.addEventListener('copy', () => {
+      window.copied = document.activeElement.value;
+    });
+    window.setup = (fx) => {
+      fx.logs.bad = 'one\ntwo\n';
+    };
+  });
+  const copy = page.getByRole('button', { name: 'Copy output' });
+  await copy.click();
+  await page.getByRole('button', { name: 'Copied' }).waitFor();
+  assert.equal(await page.evaluate(() => window.copied), 'one\ntwo');
+  assert.equal(await page.locator('textarea').count(), 0);
+  await copy.waitFor();
+});
+
 browserTest('a job that failed says why, and one that is gone says so', async (t) => {
   const page = await openFixture(t, PHONE, 'machine=tower&job=bad', () => {
     window.setup = (fx) => {

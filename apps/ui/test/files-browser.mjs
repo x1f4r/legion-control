@@ -1505,12 +1505,13 @@ browserTest(
           dy: glyph.top + glyph.height / 2 - (box.top + box.height / 2),
           rowDy: box.top + box.height / 2 - (row.top + row.height / 2),
           glyphRightInset: row.right - glyph.right,
+          textInset: Number.parseFloat(getComputedStyle(btn.closest('.act').querySelector('.row')).paddingRight),
           restColor: getComputedStyle(btn).color,
         };
       });
       assert.ok(Math.abs(geometry.dx) <= 0.5 && Math.abs(geometry.dy) <= 0.5, `glyph centred: ${JSON.stringify(geometry)}`);
       assert.ok(Math.abs(geometry.rowDy) <= 0.5, `button centred on the row: ${JSON.stringify(geometry)}`);
-      assert.ok(Math.abs(geometry.glyphRightInset - 14) <= 0.5, `glyph on the row's content edge: ${JSON.stringify(geometry)}`);
+      assert.ok(Math.abs(geometry.glyphRightInset - geometry.textInset) <= 0.5, `glyph on the row's content edge: ${JSON.stringify(geometry)}`);
       await page.locator(doneRow).hover();
       await page.waitForTimeout(200);
       assert.notEqual(
@@ -2134,7 +2135,7 @@ browserTest(
     await page.locator('.viewer img.viewer-img').waitFor({ timeout: 10_000 });
     await page.locator('.viewer-bar .bar4').getByRole('button', { name: 'Open in…' }).click();
     const sealBanner = page.locator('.viewer-open-banner.error');
-    await sealBanner.getByText('studio needs an update before it can pass a sealed connection along to tower.').waitFor({ timeout: 5_000 });
+    await sealBanner.getByText('studio needs a newer Legion to reach tower for you.').waitFor({ timeout: 5_000 });
     assert.doesNotMatch(await sealBanner.innerText(), /No app/);
     assert.equal(await sealBanner.locator('.btn.primary').count(), 0, 'a seal refusal never leads with a button');
     await sealBanner.getByRole('button', { name: 'Dismiss' }).click();
@@ -2149,7 +2150,7 @@ browserTest(
     await page.locator('.viewer').getByRole('button', { name: 'Open in another app' }).click();
     const sealCard = page.locator('.viewer .said');
     await sealCard.locator('strong', { hasText: "Couldn't reach this file" }).waitFor({ timeout: 5_000 });
-    await sealCard.getByText('studio needs an update before it can pass a sealed connection along to tower.').waitFor();
+    await sealCard.getByText('studio needs a newer Legion to reach tower for you.').waitFor();
     assert.doesNotMatch(await sealCard.innerText(), /No app/);
     await page.locator('.viewer').getByRole('button', { name: 'Try again' }).click();
     await page

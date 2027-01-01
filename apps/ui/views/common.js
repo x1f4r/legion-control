@@ -336,25 +336,42 @@ export function OlderMachineNote({ machine, version = null, build = null, missin
   `;
 }
 
+// A page over plain http has no clipboard of its own, and a browser may refuse it. Selecting the text
+// and asking for a copy still works there.
+async function writeClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const back = document.activeElement;
+    const field = document.createElement('textarea');
+    field.value = text;
+    field.readOnly = true;
+    field.className = 'sr-only';
+    document.body.append(field);
+    field.select();
+    const done = document.execCommand('copy');
+    field.remove();
+    back?.focus?.({ preventScroll: true });
+    return done;
+  }
+}
+
 export function CopyButton({ text, label = 'Copy', iconOnly = false }) {
   const [copied, setCopied] = useState(false);
 
   async function onCopy(e) {
     if (e) e.stopPropagation();
-    try {
-      await navigator.clipboard.writeText(String(text ?? ''));
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1400);
-    } catch {
-      // Clipboard may be unavailable in non-secure contexts; ignore silently.
-    }
+    if (!(await writeClipboard(String(text ?? '')))) return;
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1400);
   }
 
   const said = html`<span class="sr-only" role="status">${copied ? 'Copied' : ''}</span>`;
 
   if (iconOnly) {
     return html`
-      <button type="button" class="btn icon" aria-label=${label} title=${label} onClick=${onCopy}>
+      <button type="button" class="btn icon" aria-label=${copied ? 'Copied' : label} title=${label} onClick=${onCopy}>
         <${Icon} name=${copied ? 'check' : 'copy'} />
       </button>
       ${said}
@@ -363,7 +380,7 @@ export function CopyButton({ text, label = 'Copy', iconOnly = false }) {
 
   // Both words share one cell, so the button keeps its width when it answers.
   return html`
-    <button type="button" class="btn small copy" aria-label=${label} onClick=${onCopy}>
+    <button type="button" class="btn small copy" aria-label=${copied ? 'Copied' : label} onClick=${onCopy}>
       <span class=${copied ? 'copy-out' : ''} aria-hidden="true">${label}</span>
       <span class=${copied ? '' : 'copy-out'} aria-hidden="true">Copied</span>
     </button>
