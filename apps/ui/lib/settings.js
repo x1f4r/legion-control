@@ -1305,6 +1305,12 @@ export const PAGE_TITLES = {
   appearance: 'Appearance',
   refreshing: 'Machine list',
   about: 'Updates',
+  checkup: 'Check-up',
+  sync: 'Shared settings',
+  agents: 'AI agents',
+  tokens: 'Access tokens',
+  'custom-tools': 'Your tools',
+  history: 'History',
 };
 
 /** The title of a settings page; `#/settings/device` is where Connections begins. */

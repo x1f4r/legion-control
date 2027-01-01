@@ -6,8 +6,10 @@ import { Icon } from '../icons.js';
 import { CopyButton, Notice } from './common.js';
 import { Facts, ValueRow } from './connection-parts.js';
 import { ConnectionsPage } from './connections.js';
+import { ManageScreen } from '../lazy.js';
 import { SplitView } from './split-view.js';
-import { routeHref } from '../lib/route.js';
+import { findActionById, hasManageScreen } from '../lib/actions.js';
+import { FLEET_PAGES, routeHref } from '../lib/route.js';
 import {
   ACCENT_SWATCHES,
   describeRefreshing,
@@ -164,6 +166,7 @@ function UpdateSettings({
   onInstallUpdate,
   onSetAutoUpdate,
   onDismissUpdateNotice,
+  canUpdateNodes = false,
 }) {
   const [busy, setBusy] = useState('');
   const [error, setError] = useState(null);
@@ -261,6 +264,7 @@ function UpdateSettings({
             />
           `
         : null}
+      ${canUpdateNodes ? html`<${ValueRow} href="#/actions/update" title="Update your machines" />` : null}
     </div>
 
     ${summary.notes
@@ -320,6 +324,14 @@ export function SettingsView(props) {
   const page = asked || (wide ? 'connections' : null);
   const connections = connectionsValue(linkState, link);
 
+  const fleetPages = FLEET_PAGES.filter((id) =>
+    hasManageScreen(findActionById(id, props.tools, props.allowedSet, nodeInfo?.whoami), props.snapshot?.machines),
+  );
+  const canUpdateNodes = hasManageScreen(
+    findActionById('update', props.tools, props.allowedSet, nodeInfo?.whoami),
+    props.snapshot?.machines,
+  );
+
   function renderPage(which) {
     if (which === 'connections') {
       return html`
@@ -346,10 +358,30 @@ export function SettingsView(props) {
           onInstallUpdate=${props.onInstallUpdate}
           onSetAutoUpdate=${props.onSetAutoUpdate}
           onDismissUpdateNotice=${props.onDismissUpdateNotice}
+          canUpdateNodes=${canUpdateNodes}
         />
       `;
     }
-    return null;
+    if (!FLEET_PAGES.includes(which)) return null;
+    if (!fleetPages.includes(which)) {
+      return html`<div class="empty">${nodeInfo?.node || 'This machine'} does not offer this here.</div>`;
+    }
+    return html`
+      <${ManageScreen}
+        action=${which}
+        link=${link}
+        capsStore=${props.capsStore}
+        snapshot=${props.snapshot}
+        nodeInfo=${nodeInfo}
+        tools=${props.tools}
+        allowedSet=${props.allowedSet}
+        technical=${technical}
+        onRequestConfirm=${props.onRequestConfirm}
+        onRegisterRefresh=${props.onRegisterRefresh}
+        onRefreshFleet=${props.onRefreshFleet}
+        onEnsureAwake=${props.onEnsureAwake}
+      />
+    `;
   }
 
   const row = (which, value = '', warn = false) => html`
@@ -372,6 +404,9 @@ export function SettingsView(props) {
             ${row('connections', connections.value, connections.warn)} ${row('appearance')}
             ${row('refreshing', describeRefreshing(settings))}
             ${row('about', updatesValue(link, updateState))}
+            ${fleetPages.length > 0
+              ? html`<h2 class="label">All machines</h2>${fleetPages.map((id) => row(id))}`
+              : null}
           </nav>
         `}
         rightTitle=${page === 'connections' && route.sub
@@ -410,6 +445,14 @@ export function SettingsView(props) {
         <h2 class="label">Updates</h2>
         ${renderPage('about')}
       </section>
+      ${fleetPages.length > 0
+        ? html`
+            <section>
+              <h2 class="label">All machines</h2>
+              <nav class="list" aria-label="All machines">${fleetPages.map((id) => row(id))}</nav>
+            </section>
+          `
+        : null}
     </div>
   `;
 }

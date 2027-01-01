@@ -1143,7 +1143,9 @@ export function OverviewTab({
                   Wake ${machine.name}
                 </button>
               `
-            : null}
+            : !wakePending && !refused && !machine.canWake && allowedSet?.has('fleet.add')
+              ? html`<a class="btn" href=${routeHref({ section: 'actions', action: 'add-machine', item: machine.name })}>Set up waking</a>`
+              : null}
         </div>
         ${refused ? html`<${Notice} error=${machine.error} technical=${technical} />` : null}
         <${AboutSection} facts=${facts} technical=${technical} />

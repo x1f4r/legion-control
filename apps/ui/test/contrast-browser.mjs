@@ -34,8 +34,10 @@ browserTest('a contrast theme still shows what is chosen, on and full', async ()
         'none',
         'the system would paint a plate behind the text',
       );
+      const off = await look('.switch input:not(:checked)');
+      await page.locator('.switch input').first().click();
       const on = await look('.switch input:checked');
-      assert.notEqual(on.ground, (await look('.switch input:not(:checked)')).ground, colorScheme);
+      assert.notEqual(on.ground, off.ground, colorScheme);
       assert.notEqual(on.ground, (await look('.switch input:checked', '::after')).ground, colorScheme);
       const swatches = await page.locator('.swatch').evaluateAll((nodes) =>
         nodes.map((node) => getComputedStyle(node).backgroundColor));

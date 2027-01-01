@@ -1,7 +1,7 @@
 // What a person can do and where they can go: the actions behind `#/actions/<id>`, a machine's
 // power choices, and the index "Jump to" searches.
 
-import { routeHref } from './route.js';
+import { FLEET_PAGES, routeHref } from './route.js';
 import { unavailableReason } from './schema.js';
 
 /**
@@ -172,7 +172,7 @@ export function jumpIndex({
   }
   for (const a of actions) {
     if (a.kind !== 'screen' || !a.allowed) continue;
-    go(a.id, a.title, a.icon, { section: 'actions', action: a.id }, { group: 'Actions', home: Boolean(a.home), aliases: a.aliases });
+    go(a.id, a.title, a.icon, FLEET_PAGES.includes(a.id) ? { section: 'settings', page: a.id } : { section: 'actions', action: a.id }, { group: 'Actions', home: Boolean(a.home), aliases: a.aliases });
   }
   if (technical) {
     go('tools', 'All tools', 'actions', { section: 'actions', allTools: true }, { group: 'Actions', home: true });

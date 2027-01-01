@@ -207,7 +207,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
   // Fix the order once the first status pass ends, so nothing moves under the finger.
   useEffect(() => {
     if (!frozenOrder && machineList && shareOrderSettled(machineList, capsFor)) {
-      setFrozenOrder(rows.map((r) => r.name));
+      setFrozenOrder(shareMachineRows(machineList, capsFor).map((r) => r.name));
     }
   }, [frozenOrder, machineList, rows, capsFor]);
 
@@ -504,7 +504,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
                   deviceNoun=${deviceNoun}
                   onPick=${(name) => {
                     setPicked(name);
-                    if (!frozenOrder) setFrozenOrder(rows.map((r) => r.name));
+                    if (!frozenOrder) setFrozenOrder(shareMachineRows(machineList, capsFor).map((r) => r.name));
                   }}
                 />
                 <${FolderRow} dir=${dir} technical=${technical} />

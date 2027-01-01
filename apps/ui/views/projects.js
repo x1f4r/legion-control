@@ -235,6 +235,13 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                 })}
               </div>
             `}
+      ${projects !== null && may('proj.discover')
+        ? html`
+            <div class="page-actions">
+              <a class="btn" href=${routeHref({ section: 'actions', action: 'add-project', item: on })}>Add a project</a>
+            </div>
+          `
+        : null}
       ${menu
         ? html`
             <${Menu}

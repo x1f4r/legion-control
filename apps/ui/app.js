@@ -3315,6 +3315,8 @@ function App() {
                                 tools=${tools}
                                 allowedSet=${allowedSet}
                                 snapshot=${snapshot}
+                                onRefreshFleet=${() => refreshFleet(nodeInfo)}
+                                onEnsureAwake=${ensureAwakeMachine}
                                 settings=${settings}
                                 pairNotice=${pairNotice?.screen === 'connections' ? pairNotice.summary : null}
                                 onDismissPairNotice=${() => setPairNotice(null)}

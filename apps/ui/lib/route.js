@@ -3,7 +3,9 @@
 export const ROOT_SECTIONS = ['machines', 'files', 'activity'];
 /** A machine's sections, the same on every size. Power is a menu in its header, not a section. */
 export const MACHINE_TABS = ['overview', 'files', 'command', 'services', 'projects', 'activity'];
-export const SETTINGS_PAGES = ['device', 'connections', 'appearance', 'refreshing', 'about'];
+/** Pages of Settings that look after every machine. They are actions too, so either address opens them. */
+export const FLEET_PAGES = ['checkup', 'sync', 'agents', 'tokens', 'custom-tools', 'history'];
+export const SETTINGS_PAGES = ['device', 'connections', 'appearance', 'refreshing', 'about', ...FLEET_PAGES];
 
 function safeDecode(value) {
   try {
@@ -247,6 +249,9 @@ export function parseRoute(hash) {
         tool: segments[2] || null,
         action: null,
       };
+    }
+    if (FLEET_PAGES.includes(segments[1]) && !segments[2]) {
+      return { section: 'settings', page: segments[1], sub: null, item: null };
     }
     return {
       section: 'actions',

@@ -261,7 +261,7 @@ function assertSplitAligned(m, label, { expectRightContent = true, expectMatchin
     ['leftToolsRow', m.leftToolsRow],
     ['rightToolsRow', m.rightToolsRow],
     ['leftLabelRow', m.leftLabelRow],
-    ...(expectRightLabel ? [['rightLabelRow', m.rightLabelRow]] : []),
+    ...(expectRightLabel && expectLabels ? [['rightLabelRow', m.rightLabelRow]] : []),
   ]) {
     assert.ok(
       rowBox.scrollHeight <= rowBox.clientHeight + 1,
@@ -274,7 +274,9 @@ function assertSplitAligned(m, label, { expectRightContent = true, expectMatchin
   assertNear(m.leftTitleRow.height, m.rightTitleRow.height, 1, `${label} title row height`);
   assertNear(m.leftToolsRow.top, m.rightToolsRow.top, 1, `${label} tools row top`);
   assertNear(m.leftToolsRow.height, m.rightToolsRow.height, 1, `${label} tools row height`);
-  if (expectRightLabel) {
+  if (!expectLabels) {
+    assertNear(m.leftBody.top, m.rightBody.top, 1, `${label} body row top`);
+  } else if (expectRightLabel) {
     assertNear(m.leftLabelRow.top, m.rightLabelRow.top, 1, `${label} label row top`);
     assertNear(m.leftLabelRow.height, m.rightLabelRow.height, 1, `${label} label row height`);
     assertNear(m.leftBody.top, m.rightBody.top, 1, `${label} body row top`);

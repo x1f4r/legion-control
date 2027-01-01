@@ -3861,9 +3861,14 @@ export function FilesSearchView({
           ? html`
               <${FilesBlank}
                 icon="search"
-                actions=${hasActiveFilters && onClearFilters
-                  ? html`<button type="button" class="btn" onClick=${onClearFilters}>Clear filters</button>`
-                  : null}
+                actions=${html`
+                  ${hasActiveFilters && onClearFilters
+                    ? html`<button type="button" class="btn" onClick=${onClearFilters}>Clear filters</button>`
+                    : null}
+                  <a class="btn" href=${routeHref({ section: 'actions', action: 'text-search', item: machineOrder.length === 1 ? machineOrder[0] : null })}>
+                    Search inside files
+                  </a>
+                `}
               >
                 Nothing found. Try a shorter word or fewer filters.
               <//>

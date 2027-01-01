@@ -16,7 +16,6 @@ import {
 import { InvitePage } from './invite.js';
 import { PairFlow, usePairing } from './pair-flow.js';
 import { PairingAccess } from './start.js';
-import { ToolDetail } from './tools.js';
 import { describePlainPermissions } from '../lib/activity.js';
 import { formatRelativeTime } from '../lib/format.js';
 import { describeRoleAccess } from '../lib/schema.js';
@@ -103,121 +102,6 @@ function PairMachinePage({ link, linkState, pairingController, pairingState, onC
       screen="settings"
       footer=${html`<${PairingAccess} />`}
     />
-  `;
-}
-
-// ── Add a machine over SSH ───────────────────────────────────────────────────────────────────
-
-/** The few things most machines need; every other option of the tool is one tap away. */
-function AddMachinePage({ node, spec, link, snapshot, nodeInfo, technical, onRequestConfirm, onAdded }) {
-  const props = spec.input_schema?.properties || {};
-  const addressKey = ['ssh', 'host'].find((key) => props[key]) || null;
-  const [values, setValues] = useState({ name: '', address: '', mac: '' });
-  const [windows, setWindows] = useState(false);
-  const [everything, setEverything] = useState(technical || !addressKey);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
-
-  if (everything) {
-    return html`
-      <div class="settings-page">
-        <${ToolDetail}
-          tool=${spec}
-          allowed=${true}
-          initialTarget=${node || 'local'}
-          hideTargetPicker=${true}
-          nodeInfo=${nodeInfo}
-          machines=${snapshot?.machines || []}
-          runningJobs=${snapshot?.runningJobs || []}
-          link=${link}
-          technical=${technical}
-          onRequestConfirm=${onRequestConfirm}
-        />
-      </div>
-    `;
-  }
-
-  const name = values.name.trim();
-  const address = values.address.trim();
-
-  async function add() {
-    setBusy(true);
-    setError(null);
-    try {
-      const args = { name, [addressKey]: address };
-      if (values.mac.trim()) args.mac = values.mac.trim();
-      if (windows && props.os) args.os = 'windows';
-      await link.call('fleet.add', args, { on: node || undefined });
-      onAdded(name);
-    } catch (err) {
-      setError(err);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function onSubmit(e) {
-    e.preventDefault();
-    if (!name || !address || busy) return;
-    if (!(snapshot?.machines || []).some((m) => m?.name === name)) {
-      add();
-      return;
-    }
-    onRequestConfirm({
-      title: `Replace ${name}?`,
-      summary: `${node} already knows a machine called ${name}. Its address and settings are replaced.`,
-      confirmLabel: 'Replace',
-      danger: true,
-      onConfirm: add,
-    });
-  }
-
-  const field = (key, label, placeholder, extra = {}) => html`
-    <label class="field">
-      <span>${label}</span>
-      <input
-        type="text"
-        value=${values[key]}
-        placeholder=${placeholder}
-        autocomplete="off"
-        autocapitalize="off"
-        spellcheck="false"
-        disabled=${busy}
-        onInput=${(e) => setValues((prev) => ({ ...prev, [key]: e.target.value }))}
-        ...${extra}
-      />
-    </label>
-  `;
-
-  return html`
-    <form class="settings-page" onSubmit=${onSubmit}>
-      <p class="hint">${node} signs in to it over SSH with the keys it already has.</p>
-      ${field('name', 'Name', 'studio', { required: true })}
-      ${field('address', 'SSH address', addressKey === 'ssh' ? 'me@studio' : 'studio.example.net', {
-        required: true,
-      })}
-      ${props.mac ? field('mac', 'MAC address, if it should be woken', '02:00:00:00:00:01') : null}
-      ${props.os
-        ? html`
-            <label class="row switch row-switch">
-              <span class="title">It runs Windows</span>
-              <input
-                type="checkbox"
-                checked=${windows}
-                disabled=${busy}
-                onChange=${(e) => setWindows(e.target.checked)}
-              />
-            </label>
-          `
-        : null}
-      ${error ? html`<${Notice} error=${error} />` : null}
-      <div class="page-actions">
-        <button type="submit" class="btn primary" disabled=${busy || !name || !address}>
-          ${busy ? 'Adding…' : 'Add machine'}
-        </button>
-        <button type="button" class="btn" onClick=${() => setEverything(true)}>All options</button>
-      </div>
-    </form>
   `;
 }
 
@@ -771,7 +655,7 @@ export function ConnectionsPage({
   const isApp = link.kind === 'app';
   const node = nodeInfo?.node || linkState?.nodes?.[0]?.node || '';
   const canInvite = Boolean(findTool(tools, 'device.invite', allowedSet));
-  const addSpec = findTool(tools, 'fleet.add', allowedSet);
+  const canAdd = Boolean(findTool(tools, 'fleet.add', allowedSet));
   const canList = Boolean(findTool(tools, 'device.list', allowedSet));
   const canRemove = Boolean(findTool(tools, 'device.remove', allowedSet));
   const canSync = Boolean(findTool(tools, 'fleet.sync', allowedSet));
@@ -908,24 +792,6 @@ export function ConnectionsPage({
     `;
   }
 
-  if (route.sub === 'add' && addSpec) {
-    return html`
-      <${AddMachinePage}
-        node=${node}
-        spec=${addSpec}
-        link=${link}
-        snapshot=${snapshot}
-        nodeInfo=${nodeInfo}
-        technical=${technical}
-        onRequestConfirm=${onRequestConfirm}
-        onAdded=${(name) => {
-          setNotice(`${node} now knows ${name}.`);
-          window.location.hash = LIST_HREF;
-        }}
-      />
-    `;
-  }
-
   if (route.sub === 'node' && route.item) {
     const entry =
       nodes.find((n) => n.node === route.item) || relayed.find((n) => n.node === route.item) || null;
@@ -1044,7 +910,7 @@ export function ConnectionsPage({
                 : null}
               <div class="page-actions">
                 <a class="btn" href=${subHref('pair')}>Pair a machine</a>
-                ${addSpec ? html`<a class="btn" href=${subHref('add')}>Add over SSH</a>` : null}
+                ${canAdd ? html`<a class="btn" href="#/actions/add-machine">Add over SSH</a>` : null}
               </div>
             </section>
           `
@@ -1071,7 +937,7 @@ export function ConnectionsPage({
                 <button type="button" class="btn" disabled=${busy} onClick=${() => forget(node)}>
                   Forget this ${deviceNoun}
                 </button>
-                ${addSpec ? html`<a class="btn" href=${subHref('add')}>Add a machine over SSH</a>` : null}
+                ${canAdd ? html`<a class="btn" href="#/actions/add-machine">Add a machine</a>` : null}
               </div>
             </section>
           `}
