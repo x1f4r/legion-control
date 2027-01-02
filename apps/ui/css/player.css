@@ -1115,7 +1115,10 @@ button.video-setting:active,
 }
 
 @media (orientation: portrait) and (min-width: 600px) {
-  .music-cover-wrap,
+  .music-cover-wrap {
+    width: min(480px, 100%, max(140px, 100dvh - 400px - var(--safe-top) - var(--safe-bottom)));
+  }
+
   .music-meta-panel {
     width: min(480px, 100%);
   }

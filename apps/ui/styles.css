@@ -2634,6 +2634,12 @@ input[type="search"]::-webkit-search-cancel-button {
   background: var(--surface);
 }
 
+/* A sheet has the colour of the box, so there the words stand in line with the rest. */
+.sheet .notice.neutral {
+  padding-inline: 0;
+  background: none;
+}
+
 .notice strong {
   font-weight: 500;
 }
