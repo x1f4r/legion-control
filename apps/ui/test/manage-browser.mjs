@@ -489,7 +489,44 @@ manageTest('an update goes on while the person looks elsewhere', {}, async ({ pa
   await page.locator('.manage').waitFor({ state: 'detached' });
   await fail(page, 'meta.update');
   await letAnswer(page);
-  await page.locator('.toast-banner.error', { hasText: 'tower was not updated.' }).waitFor();
+  await page.locator('.toast-banner.error', { hasText: 'Updating tower did not work.' }).waitFor();
+});
+
+manageTest('an update waits for what is so now, and its failure is said though the machine went off', {}, async ({ page, open, button }) => {
+  await open('update');
+  await button('Update pi').waitFor();
+  await go(page, '#/settings/about');
+  await page.locator('.manage').waitFor({ state: 'detached' });
+  await page.evaluate(() => {
+    const held = new Promise((done) => (window.letAnswer = done));
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) => (tool === 'meta.update' ? held : null);
+  });
+  await go(page, '#/actions/update');
+  await button('Update pi').waitFor();
+  assert.ok(await button('Update pi').isDisabled());
+  assert.ok(await button('Update all').isDisabled());
+  await letAnswer(page);
+  await page.locator('.btn:enabled', { hasText: 'Update all' }).waitFor();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool, args, on }) =>
+      tool === 'meta.update' && on === 'pi' && !args.dry_run ? new Promise((_, no) => (window.refuse = no)) : null;
+  });
+  await button('Update pi').click();
+  await page.evaluate(() => window.__LEGION_MOCK__.setMachineReachable('pi', false));
+  await page.keyboard.press('Control+k');
+  await page.getByRole('option', { name: 'Check machines' }).click();
+  await page.locator('.manage .row', { hasText: 'pi' }).waitFor({ state: 'detached' });
+  await page.evaluate(() => window.refuse({ code: 'failed', message: 'The disk is full.', hint: null, machine: 'pi' }));
+  await page.locator('.manage .notice', { hasText: 'pi was not updated.' }).waitFor();
+});
+
+manageTest('what fails at one time is said one after the other', {}, async ({ page, open }) => {
+  await open('checkup');
+  await page.evaluate(async () => {
+    const { sayLate } = await import('/views/kept.js');
+    for (const name of ['pi', 'tower']) sayLate(`Updating ${name}`, { code: 'failed', message: 'The disk is full.' });
+  });
+  for (const name of ['pi', 'tower']) await page.locator('.toast-banner.error', { hasText: `Updating ${name} did not work.` }).waitFor();
 });
 
 manageTest('a search that was left goes on where it stopped', {}, async ({ page, open, button }) => {
@@ -537,19 +574,20 @@ manageTest('what an add changes on one machine is not shown for another', {}, as
   await page.getByText('No git folder there.').waitFor();
   await fail(page, 'proj.add');
   await letAnswer(page);
-  await page.locator('.toast-banner.error', { hasText: 'website was not added on tower.' }).waitFor();
+  await page.locator('.toast-banner.error', { hasText: 'Adding website on tower did not work.' }).waitFor();
   await page.getByText('No git folder there.').waitFor();
   assert.equal(await button('Add website').count(), 0);
 });
 
-manageTest('nothing is cloned before the machine said which names it has', {}, async ({ page, open, button, sheet }) => {
-  await open('checkup');
-  await holdAnswer(page, 'proj.list');
-  await go(page, '#/actions/add-project/tower');
+manageTest('a name that was given elsewhere since is not cloned over', {}, async ({ page, open, button, sheet }) => {
+  await open('add-project');
+  await page.evaluate(() => window.__LEGION_MOCK_CHANGE__('tower', 'proj.add', { name: 'fonts', path: '/home/me/fonts', repo: 'https://git.example/me/fonts.git' }));
   await button('Clone from an address').click();
-  await sheet.getByLabel('Address').fill('https://git.example/other/notes.git');
-  await sheet.getByText('Checking which names tower already has').waitFor();
-  assert.ok(await button('Clone', sheet).isDisabled());
+  await sheet.getByLabel('Address').fill('https://git.example/other/fonts.git');
+  await page.evaluate(() => (window.__LEGION_MOCK_CALLS__ = []));
+  await button('Clone', sheet).click();
+  await sheet.getByText('tower already has a project called fonts.').waitFor();
+  assert.deepEqual(await changes(page, 'proj.add', 'proj.clone'), []);
 });
 
 manageTest('a search for one machine does not show what others answered', {}, async ({ page, open, button }) => {
@@ -886,7 +924,7 @@ manageTest('what was known before a look that failed is not said as if it were n
 
   // Someone else gave the tool another meaning since its machine was asked what it offers.
   await open('custom-tools');
-  await page.evaluate(() => window.__LEGION_MOCK_DEFINE_TOOL__('tower', { name: 'custom.free_the_gpu', description: 'Wipes the disk.', effect: 'destroy', cmd: 'true', params: { which: { type: 'string', required: true } } }));
+  await page.evaluate(() => window.__LEGION_MOCK_CHANGE__('tower', 'ext.define', { name: 'custom.free_the_gpu', description: 'Wipes the disk.', effect: 'destroy', cmd: 'true', params: { which: { type: 'string', required: true } } }));
   await leaveAndReturn(page, '#/actions/custom-tools');
   await button(/Wipes the disk/).click();
   await sheet.getByText('Wipes the disk.').waitFor();
@@ -933,7 +971,7 @@ manageTest('a change that failed is said, and a second try of it is not let go e
 
 manageTest('what ends late leaves alone what was opened or typed since', {}, async ({ page, open, button, sheet }) => {
   await open('custom-tools');
-  await page.evaluate(() => window.__LEGION_MOCK_DEFINE_TOOL__('tower', { name: 'custom.hello', description: 'Says hello.', effect: 'read', cmd: 'echo hello' }));
+  await page.evaluate(() => window.__LEGION_MOCK_CHANGE__('tower', 'ext.define', { name: 'custom.hello', description: 'Says hello.', effect: 'read', cmd: 'echo hello' }));
   await leaveAndReturn(page, '#/actions/custom-tools');
   await button(/^Free the gpu/i).first().click();
   await button('Edit', sheet).click();

@@ -89,9 +89,9 @@ async function act({ link, on, technical, tool, svc }) {
     works.patch(on, { answer: merge(works.get(on).answer) });
     state = updated?.state;
   } catch (error) {
-    const title = `Could not ${ACTIONS[tool].label.toLowerCase()} ${nameOf(svc, technical)}`;
-    if (works.watched(on)) works.patch(on, { failure: { key, title: `${title}.`, error } });
-    else sayLate(`${title} on ${on}.`, error);
+    const what = `${ACTIONS[tool].doing.replace('…', '')} ${nameOf(svc, technical)}`;
+    if (works.watched(on)) works.patch(on, { failure: { key, title: error?.unsure ? what : `${what} did not work.`, error } });
+    else sayLate(`${what} on ${on}`, error);
   }
   // Also after a failure: a restart that failed can leave it stopped.
   await load(link, on);
@@ -144,7 +144,8 @@ function ServiceLog({ machine, service, link, reloadRef, isSilent }) {
   `;
 }
 
-export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRefresh = null }) {
+/** `away`: what is shown while the machine is off. What broke off with it is said above that. */
+export function ServicesTab({ machine, away = null, link, allowedSet, technical, onRegisterRefresh = null }) {
   const { filter = '', openKey = null } = view.use(machine.name);
   const setOpenKey = (key) => view.patch(machine.name, { openKey: key });
   const on = machine.name;
@@ -158,15 +159,15 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
   const needle = filter.trim().toLowerCase();
 
   useEffect(() => {
-    load(link, on);
-  }, [on]);
+    if (!away) load(link, on);
+  }, [on, !away]);
 
   const matches = (s) => `${s.name} ${s.description || ''}`.toLowerCase().includes(needle);
 
   // The list holds the first services only. Past that, the machine does the searching, again each
   // time the list was read.
   useEffect(() => {
-    if (!needle || !list?.truncated) return undefined;
+    if (away || !needle || !list?.truncated) return undefined;
     let alive = true;
     const timer = window.setTimeout(() => {
       callWithTimeout(link, 'svc.list', { limit: LIST_LIMIT, filter: needle }, { on }, READ_TIMEOUT_MS)
@@ -188,9 +189,9 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
   }, [needle, on, list]);
 
   useEffect(() => {
-    if (typeof onRegisterRefresh !== 'function') return undefined;
+    if (away || typeof onRegisterRefresh !== 'function') return undefined;
     return onRegisterRefresh(() => Promise.all([load(link, on), logReloadRef.current?.()]));
-  }, [onRegisterRefresh, on]);
+  }, [onRegisterRefresh, on, !away]);
 
   const all = list?.services || [];
   const asked = needle && list?.truncated;
@@ -204,13 +205,14 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
     html`
       <${Notice}
         title=${title}
-        error=${failure.error}
+        error=${title ? null : failure.error}
         hint=${title && plainErrorMessage(failure.error, '', { technical })}
         technical=${title ? true : technical}
         onDismiss=${() => works.patch(on, { failure: null })}
       />
     `;
 
+  if (away) return html`<div class="section">${failure ? failureNotice(failure.title) : null}${away}</div>`;
   return html`
     <div class="section">
       ${all.length >= FILTER_FROM || filter

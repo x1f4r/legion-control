@@ -37,7 +37,10 @@ It is quiet: a screen shows the thing it is about, and the chrome stays out of t
 - **Motion answers the person.** Presses answer at once, sheets and menus take 220 ms or less, and
   nothing moves on its own except a live value. Under reduced motion nothing moves.
 - **Waiting never jumps.** What is already known stays on screen while it refreshes. A first load
-  holds the layout the content will take, and says so in words only after 400 ms.
+  holds the layout the content will take, and says so in words only after 400 ms. What changes
+  something never goes by an answer from an earlier visit: it reads again first, or waits.
+- **Nothing ends unsaid.** A sheet whose machine takes long can be closed. Until the answer is there
+  the edge of the window says what goes on, and then what did not work and why.
 - **Every state is drawn:** loading, empty, one item, thousands, a name of 200 characters, off,
   waking, unreachable, stale, not allowed, an older Legion, failed and retrying. An empty screen
   says what belongs there and offers the one action that fills it.

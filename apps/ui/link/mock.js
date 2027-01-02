@@ -39,7 +39,7 @@ import {
 // carried out but whose answer never comes, "pi:policy.toml" for one document of a copy), and call
 // window.__LEGION_MOCK_RESPAWN__(machine, name) to replace a program's processes with new ones, or
 // window.__LEGION_MOCK_START_JOB__(machine, name) to start something there from elsewhere, or
-// window.__LEGION_MOCK_DEFINE_TOOL__(machine, definition) to save a tool there from elsewhere, or
+// window.__LEGION_MOCK_CHANGE__(machine, tool, args) to change something there from elsewhere, or
 // window.__LEGION_MOCK_ROLES__ to { tower: 'observer' } to change what this device may do there.
 
 const isoAgo = (sec) => new Date(Date.now() - sec * 1000).toISOString();
@@ -2764,7 +2764,7 @@ export function createMockLink(mode = '') {
     };
     window.__LEGION_MOCK_START_JOB__ = (machine, name) =>
       machines[machine].jobs.unshift({ id: `j-${name}`, name, state: 'running', created: isoAgo(1), command: `make ${name}`, duration_s: 1, logs: '' });
-    window.__LEGION_MOCK_DEFINE_TOOL__ = (machine, definition) => manage.answer(machine, 'ext.define', definition);
+    window.__LEGION_MOCK_CHANGE__ = (machine, tool, args) => manage.answer(machine, tool, args);
     window.__LEGION_MOCK_TRIGGER_WINDOW_HIDDEN__ = () => {
       if (mockImmersiveActive) {
         mockImmersiveActive = false;
