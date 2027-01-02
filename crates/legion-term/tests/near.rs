@@ -740,7 +740,7 @@ async fn a_cut_at_any_byte_changes_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_signal_and_a_close_into_a_dead_link_act_once() {
     for kind in [HoldKind::Pipes, HoldKind::Tty] {
-        // Given while nothing can be reached, and heard only by the second stream after that.
+        // Given while nothing can be reached.
         let far = Far::new(Program::writes(0));
         let viewer = Viewer::open(&far, start(kind), NearOptions::default()).await;
         let handle = viewer.handle();
@@ -752,35 +752,31 @@ async fn a_signal_and_a_close_into_a_dead_link_act_once() {
         assert!(handle.signal(SignalName::Int));
         assert!(handle.signal(SignalName::Term));
         far.dialer.refuse(None);
-        let mut cuts = 1;
-        far.breaks(move |_| {
-            let back = (cuts > 0).then_some(1);
-            cuts -= i32::from(cuts > 0);
-            Breaks {
-                back,
-                ..Breaks::default()
-            }
-        });
-        let back = {
-            let far = Arc::clone(&far);
-            async move {
-                sleep(MINUTE).await;
-                // Right behind the signals, whose acknowledgement is lost by that.
-                far.dialer.cut_all();
-                sleep(MINUTE).await;
-            }
-        };
-        back.await;
-        let signals = [SignalName::Hup, SignalName::Int, SignalName::Term];
+        // Done there by then, and nobody here has heard of it.
+        far.rules().mute = true;
+        sleep(MINUTE).await;
         let session = far.only();
-        session.viewer(VIEWER, |viewer| assert_eq!(viewer.signals, signals));
+        for _ in 0..3 {
+            session.viewer(VIEWER, |viewer| {
+                let all = [SignalName::Hup, SignalName::Int, SignalName::Term];
+                assert_eq!((&viewer.signals[..], viewer.done), (&all[..], 3));
+            });
+            far.dialer.cut_all();
+            sleep(MINUTE).await;
+        }
 
-        // And the same for the last thing one says.
+        // And the same for the last thing one says, with one cut before it and one behind it.
+        far.dialer.delay(10 * MS);
         far.dialer.cut_all();
-        assert!(soon(viewer.hold.close()).await);
+        let cut = async {
+            until(|| session.viewer(VIEWER, |viewer| viewer.closes > 0)).await;
+            far.dialer.cut_all();
+        };
+        let (heard, ()) = tokio::join!(soon(viewer.hold.close()), cut);
+        assert!(heard);
         session.viewer(VIEWER, |viewer| {
             assert_eq!((viewer.closes, viewer.done), (1, 4));
-            assert_eq!(viewer.signals, signals);
+            assert_eq!(viewer.signals.len(), 3);
         });
         assert_eq!(handle.state(), NearState::Ended);
         assert!(!handle.signal(SignalName::Int), "nobody hears it any more");
@@ -1250,14 +1246,15 @@ async fn a_stream_that_breaks_each_time_is_not_dialled_without_a_pause() {
     )
     .await
     .unwrap();
-    far.only().viewer(VIEWER, |viewer| viewer.epoch);
+    sleep(MS).await;
     far.dialer.cut_all();
     let since = Instant::now();
     far.only()
         .set(|inside| inside.title = Some("x".repeat(400)));
     sleep(20 * SECOND).await;
     let tried = watched.since(since);
-    assert!(tried.len() < 12, "{tried:?}");
+    assert!((6..12).contains(&tried.len()), "{tried:?}");
+    assert_eq!(far.opens().len(), tried.len() + 1, "each of them was there");
 }
 
 #[tokio::test(start_paused = true)]
