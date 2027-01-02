@@ -23,7 +23,7 @@ pub(crate) enum Kind {
     Dcs,
     /// `ESC _`: images of Kitty.
     Apc,
-    /// `ESC ^` and `ESC X`, which no terminal acts on.
+    /// `ESC ^` and `ESC X`, which hardly any terminal acts on. Some take them for `ESC _`.
     Note,
 }
 
@@ -37,7 +37,7 @@ impl Kind {
             Kind::Osc => b"\x1b]99999;",
             Kind::Dcs => b"\x1bPz",
             Kind::Apc => b"\x1b_z",
-            Kind::Note => b"\x1b^",
+            Kind::Note => b"\x1b^z",
         }
     }
 }
@@ -559,6 +559,25 @@ mod tests {
                 [('c', b"\x1b[6n".to_vec()), ('t', b"B".to_vec())],
                 "cut at {cut}"
             );
+        }
+    }
+
+    /// Who comes in the middle of a long text gets only the end of it, and that could look like the
+    /// start of a question if it stood at the start.
+    #[test]
+    fn the_rest_of_a_long_text_is_nothing_that_a_terminal_knows() {
+        for (start, other) in [
+            ("\x1b]2;", "\x1b]99999;"),
+            ("\x1bPq", "\x1bPz"),
+            ("\x1b_Ga=T;", "\x1b_z"),
+            ("\x1b^", "\x1b^z"),
+            ("\x1bX", "\x1b^z"),
+        ] {
+            let text = [start, &"a".repeat(2 * LONGEST)].concat();
+            let mut scan = Scan::default();
+            let mut input = text.as_bytes();
+            while scan.next(&mut input).is_some() {}
+            assert_eq!(scan.rest(), other.as_bytes(), "{start:?}");
         }
     }
 
