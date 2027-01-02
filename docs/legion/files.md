@@ -734,8 +734,10 @@ across sooner when others are off.
    that has it from someone else. Nothing else forces a rotation from outside; peer-triggered
    rotations are capped per peer at one per day and stop after three until a person confirms in
    status whether to keep honouring or ignore that peer. Until then such a record is refused, and
-   everything else from that peer still arrives. Two live machines alternating incarnations under one
-   member id are detected and refused rather than synced.
+   everything else from that peer still arrives. Rotations by such records are counted apart from
+   those by what a peer says that it received, as it may only pass on what someone else made up. Two
+   live machines alternating incarnations under one member id are detected and refused rather than
+   synced.
 3. **A file without history has no version, and wins nothing.** A file found on disk with no record
    — on first join of a folder that already holds files, or after `.legion-sync/index.redb` is
    missing or unreadable — carries an explicit unversioned provenance (`Unversioned`), not an empty

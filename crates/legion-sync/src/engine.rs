@@ -26,9 +26,9 @@ use crate::model::{
     MAX_FORCED_ROTATIONS_BEFORE_CONFIRM, MAX_HELD_BACK_ENTRIES, MAX_PAGE_BYTES, MAX_PAGE_RECORDS,
     MAX_PEER_PROBLEMS, MIN_MIGRATABLE_SCHEMA_VERSION, MemberId, MemberState, MemberStatus,
     PageLimit, PeerAckView, PeerCursor, PeerHandshake, PeerRefusalSummary,
-    PeerRollbackClaimDecision, ProblemKind, RecordProvenance, RecordsPage, RestoreStrategy,
-    SYNC_PROTOCOL_VERSION, SyncProblem, SyncProgress, random_incarnation_id, random_instance_token,
-    validate_member_id,
+    PeerRollbackClaimDecision, PeerRollbackClaimState, ProblemKind, RecordProvenance, RecordsPage,
+    RestoreStrategy, SYNC_PROTOCOL_VERSION, SyncProblem, SyncProgress, random_incarnation_id,
+    random_instance_token, validate_member_id,
 };
 use crate::path::{
     IgnoreMatcher, SYNC_INDEX_FILE, is_descendant_of, is_internal_sync_path, path_depth,
@@ -1197,6 +1197,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             match decision {
                 PeerRollbackClaimDecision::KeepHonouring => {
                     entry.rotations_since_confirm = 0;
+                    entry.rotations_by_record = 0;
                     entry.ignored = false;
                 }
                 PeerRollbackClaimDecision::IgnoreReports => {
@@ -1616,7 +1617,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             }) || hs.caller_acked.is_some_and(|v| {
                 view_proves_own_rollback(&self.store, &meta, &v).unwrap_or(false)
             }));
-        if own_rolled_back && self.recover_own_rollback(&peer_id, &meta, now)? {
+        if own_rolled_back && self.recover_own_rollback(&peer_id, &meta, false, now)? {
             meta = self.meta()?;
             initial_cursors = self.store.load_peer_cursors()?;
             hs = self.do_handshake(peer, &peer_id, &meta, &initial_cursors)?;
@@ -1845,7 +1846,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                     fingerprint: page.caller_acked_fingerprint,
                 };
                 if view_proves_own_rollback(&self.store, &local_meta, &page_view)?
-                    && self.recover_own_rollback(&peer_id, &local_meta, now)?
+                    && self.recover_own_rollback(&peer_id, &local_meta, false, now)?
                 {
                     continue;
                 }
@@ -1902,8 +1903,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 .records
                 .iter()
                 .any(|r| shows_lost_change(r, &local_meta))
-                && may_report_rollback(&local_meta, &peer_id, now)
-                && self.recover_own_rollback(&peer_id, &local_meta, now)?
+                && may_report_rollback(&local_meta, &peer_id, true, now)
+                && self.recover_own_rollback(&peer_id, &local_meta, true, now)?
             {
                 continue;
             }
@@ -3777,9 +3778,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             .meta()
             .ok()
             .and_then(|m| m.rollback_claims_by_peer.get(peer_id).cloned())
-            .is_some_and(|s| {
-                !s.ignored && s.rotations_since_confirm >= MAX_FORCED_ROTATIONS_BEFORE_CONFIRM
-            });
+            .is_some_and(|s| s.needs_confirm());
         let mut remove_problems = vec![
             peer_problem_key(peer_id, ProblemKind::DuplicateMemberId, ""),
             peer_problem_key(peer_id, ProblemKind::HeldBackLimitReached, ""),
@@ -3847,6 +3846,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         &mut self,
         peer_id: &str,
         meta: &FolderMeta,
+        by_record: bool,
         now: Timestamp,
     ) -> Result<bool> {
         let claim_state = meta
@@ -3859,7 +3859,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             return Ok(false);
         }
 
-        if claim_state.rotations_since_confirm >= MAX_FORCED_ROTATIONS_BEFORE_CONFIRM {
+        if rotations_of(&claim_state, by_record).0 >= MAX_FORCED_ROTATIONS_BEFORE_CONFIRM {
             let sentence = peer_rollback_confirm_sentence(peer_id);
             self.record_peer_problem(
                 peer_id,
@@ -3876,7 +3876,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             });
         }
 
-        if !may_report_rollback(meta, peer_id, now) {
+        if !may_report_rollback(meta, peer_id, by_record, now) {
             let sentence = format!(
                 "{peer_id} reported again within a day that this machine's copy went back in time; ignoring the repeat claim."
             );
@@ -3896,11 +3896,14 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         }
 
         let mut updated_state = claim_state;
-        updated_state.last_rotation_at = Some(now);
-        updated_state.rotations_since_confirm =
-            updated_state.rotations_since_confirm.saturating_add(1);
-        let reached_confirm_threshold =
-            updated_state.rotations_since_confirm >= MAX_FORCED_ROTATIONS_BEFORE_CONFIRM;
+        if by_record {
+            updated_state.last_rotation_by_record_at = Some(now);
+            updated_state.rotations_by_record += 1;
+        } else {
+            updated_state.last_rotation_at = Some(now);
+            updated_state.rotations_since_confirm += 1;
+        }
+        let reached_confirm_threshold = updated_state.needs_confirm();
 
         // Decision 2: rotate to a fresh incarnation and token while keeping every record, every
         // deletion, and every acknowledged version vector intact (never entering join mode). Any
@@ -4060,9 +4063,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             .meta()
             .ok()
             .and_then(|m| m.rollback_claims_by_peer.get(peer_id).cloned())
-            .is_some_and(|s| {
-                !s.ignored && s.rotations_since_confirm >= MAX_FORCED_ROTATIONS_BEFORE_CONFIRM
-            });
+            .is_some_and(|s| s.needs_confirm());
         if !needs_rollback_confirm && existing.iter().any(|(k, _)| k == &rate_key) {
             batch.remove_problems.push(rate_key);
         }
@@ -4989,9 +4990,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             .members
             .iter()
             .filter(|m| {
-                meta.rollback_claims_by_peer.get(*m).is_some_and(|s| {
-                    !s.ignored && s.rotations_since_confirm >= MAX_FORCED_ROTATIONS_BEFORE_CONFIRM
-                })
+                let claims = meta.rollback_claims_by_peer.get(*m);
+                claims.is_some_and(|s| s.needs_confirm())
             })
             .cloned()
             .collect();
@@ -5297,7 +5297,7 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
     config: &FolderConfig,
     extra_avoid_inc: Option<u64>,
     rekey_unacked_fork: bool,
-    rollback_claim_update: Option<(MemberId, crate::model::PeerRollbackClaimState)>,
+    rollback_claim_update: Option<(MemberId, PeerRollbackClaimState)>,
 ) -> Result<RecoveryReport> {
     // Without it this can be an empty place where a drive was, and everything would seem deleted.
     if fs.read_marker()?.is_none() {
@@ -5394,16 +5394,25 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
     Ok(report)
 }
 
+/// How often a peer had this member rotate until a person confirmed it, and when it last did, by
+/// records of it or by what it says that it received.
+fn rotations_of(s: &PeerRollbackClaimState, by_record: bool) -> (u32, Option<Timestamp>) {
+    if by_record {
+        (s.rotations_by_record, s.last_rotation_by_record_at)
+    } else {
+        (s.rotations_since_confirm, s.last_rotation_at)
+    }
+}
+
 /// Whether `peer_id` may have this member rotate now: once a day, three times until a person
 /// confirms it, and never if its reports are ignored.
-fn may_report_rollback(meta: &FolderMeta, peer_id: &str, now: Timestamp) -> bool {
+fn may_report_rollback(meta: &FolderMeta, peer_id: &str, by_record: bool, now: Timestamp) -> bool {
     meta.rollback_claims_by_peer.get(peer_id).is_none_or(|s| {
-        let within_a_day = s.last_rotation_at.is_some_and(|at| {
+        let (rotations, last) = rotations_of(s, by_record);
+        let within_a_day = last.is_some_and(|at| {
             now.secs >= at.secs && now.secs - at.secs < FORCED_ROTATION_COOLDOWN_SECS as i64
         });
-        !s.ignored
-            && s.rotations_since_confirm < MAX_FORCED_ROTATIONS_BEFORE_CONFIRM
-            && !within_a_day
+        !s.ignored && rotations < MAX_FORCED_ROTATIONS_BEFORE_CONFIRM && !within_a_day
     })
 }
 

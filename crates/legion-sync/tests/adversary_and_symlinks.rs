@@ -8,11 +8,13 @@ use std::fs;
 use std::io::{Cursor, Read};
 use std::sync::atomic::AtomicBool;
 
+use crate::histories::{back_up, restore};
 use crate::safety_common::*;
 use legion_sync::{
     FORCED_ROTATION_COOLDOWN_SECS, FetchOptions, HandshakeHello, IndexRecord, IndexStore,
     MAX_VERSION_COUNTER, MemberState, Peer, PeerAckView, PeerHandshake, PeerRollbackClaimDecision,
-    ProblemKind, RecordsPage, SYNC_PROTOCOL_VERSION, SyncError, VersionKey, VersionVector,
+    ProblemKind, RealFs, RecordsPage, RedbIndexStore, SYNC_PROTOCOL_VERSION, SyncEngine, SyncError,
+    VersionKey, VersionVector,
 };
 use legion_xfer::hash::hash_bytes;
 use legion_xfer::{EntryKind, Hash, Timestamp};
@@ -303,6 +305,74 @@ fn forged_changes_of_ours_have_us_rotate_three_times_at_most() {
     seen.dedup();
     assert_eq!(seen.len(), 1 + 3);
     assert_eq!(fs::read(t.join("tower/doc.txt")).unwrap(), b"original");
+}
+
+/// Pi passes on what Evil made up, and is not blamed for it when it reports a real restore.
+#[test]
+fn forged_changes_that_an_honest_member_passes_on_do_not_cost_it_its_report() {
+    let root = scratch();
+    let t = root.path();
+    let all = ["tower", "pi", "evil"];
+    let open = |member: &str| {
+        open_real(
+            &t.join(member),
+            &t.join(format!("{member}.redb")),
+            member,
+            &all,
+        )
+    };
+    let day = |n: u64| ts(n as i64 * 2 * FORCED_ROTATION_COOLDOWN_SECS as i64);
+    let pull = |to: &mut SyncEngine<RealFs, RedbIndexStore>, from: &_, at: Timestamp| {
+        let caller = to.meta().unwrap().local_member;
+        to.pull_from_peer(&EnginePeer::new(from, &caller), at)
+    };
+    let mut tower = open("tower");
+    let mut pi = open("pi");
+    fs::write(t.join("tower/doc.txt"), "original").unwrap();
+    tower.scan(day(0)).unwrap();
+    for n in 1..=4 {
+        let meta = tower.meta().unwrap();
+        let key = VersionKey::new("tower", meta.incarnation);
+        let version = VersionVector::singleton(key, meta.local_clock + 5);
+        let path = format!("forged {n}");
+        let record = file_record(&path, path.as_bytes(), version, "evil", n, day(n));
+        let page = RecordsPage {
+            incarnation: 7,
+            records: vec![record],
+            snapshot_seq: n,
+            has_more: false,
+            caller_acked: None,
+            caller_acked_fingerprint: None,
+            head_fingerprint: None,
+            chain_fingerprints: BTreeMap::new(),
+        };
+        let evil = LyingPeer {
+            id: "evil".into(),
+            incarnation: 7,
+            snapshot_seq: n,
+            caller_pulled: None,
+            caller_acked: None,
+            pages: RefCell::new(vec![page.clone(), page]),
+            payloads: [(path.clone(), path.into_bytes())].into(),
+        };
+        pi.pull_from_peer(&evil, day(n)).unwrap();
+        pull(&mut tower, &pi, day(n)).unwrap();
+        pull(&mut pi, &tower, day(n)).unwrap();
+        let rotated = tower.meta().unwrap().incarnation != meta.incarnation;
+        assert_eq!(rotated, n <= 3, "{n}");
+    }
+    drop(tower);
+    back_up(t, "tower");
+    let mut tower = open("tower");
+    fs::write(t.join("tower/doc.txt"), "lost week").unwrap();
+    tower.scan(day(6)).unwrap();
+    pull(&mut pi, &tower, day(6)).unwrap();
+    drop(tower);
+    restore(t, "tower");
+    let mut tower = open("tower");
+    pull(&mut tower, &pi, day(7)).unwrap();
+    let text = fs::read(t.join("tower/doc.txt")).unwrap();
+    assert_eq!(String::from_utf8(text).unwrap(), "lost week");
 }
 
 #[test]

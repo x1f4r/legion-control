@@ -582,9 +582,24 @@ pub struct PeerRollbackClaimState {
     /// this peer change nothing until the person confirms.
     #[serde(default)]
     pub rotations_since_confirm: u32,
+    /// The same two for records of this peer with a change of ours that we do not know. It may have
+    /// them from someone else, so they do not use up what it can report about itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rotation_by_record_at: Option<Timestamp>,
+    /// See [`Self::last_rotation_by_record_at`].
+    #[serde(default)]
+    pub rotations_by_record: u32,
     /// `true` when the person chose to ignore future rollback reports from this peer.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ignored: bool,
+}
+
+impl PeerRollbackClaimState {
+    /// Whether this peer had us rotate so often that it takes a person to allow more.
+    pub(crate) fn needs_confirm(&self) -> bool {
+        let most = self.rotations_since_confirm.max(self.rotations_by_record);
+        !self.ignored && most >= MAX_FORCED_ROTATIONS_BEFORE_CONFIRM
+    }
 }
 
 /// A person's response after one peer triggers [`MAX_FORCED_ROTATIONS_BEFORE_CONFIRM`] rollback
