@@ -16,6 +16,7 @@ pub enum Read {
     Osc(u64, String),
     /// The numbers in front of it, for those that see them as such, and the rest.
     Dcs(String, String),
+    /// Some take `ESC ^` and `ESC X` for it, too.
     Apc(String),
     /// Who are you, in the older form.
     Who,
@@ -32,12 +33,14 @@ const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
 
 pub type Reader = fn(&[u8]) -> Vec<Read>;
-pub const MAKES: [(&str, Reader); 5] = [
+pub const MAKES: [(&str, Reader); 7] = [
     ("kitty", kitty),
     ("xterm", xterm),
     ("xterm.js", xterm_js),
     ("st", st),
     ("urxvt", urxvt),
+    ("ghostty", ghostty),
+    ("mlterm", mlterm),
 ];
 
 pub fn does(reader: Reader, bytes: &[u8]) -> Vec<Does> {
@@ -144,6 +147,12 @@ struct Way {
     stays: bool,
     /// Its texts end at the first zero.
     zero_ends: bool,
+    /// Behind `ESC [ <number> u` it is still inside of that sequence.
+    goes_on: bool,
+    /// In front of what a text `ESC P` is about it passes over `<=>?` as well.
+    marks: bool,
+    /// A text that another sequence breaks off is whole.
+    takes_half: bool,
     number: fn(&str) -> Option<(u64, &str)>,
 }
 
@@ -153,6 +162,9 @@ fn xterm(bytes: &[u8]) -> Vec<Read> {
         second_set: false,
         stays: false,
         zero_ends: true,
+        goes_on: true,
+        marks: false,
+        takes_half: true,
         // It counts on in 32 bits, and needs no `;`.
         number: |text| {
             let (digits, rest) = split(text, |c| c.is_ascii_digit());
@@ -173,6 +185,9 @@ fn xterm_js(bytes: &[u8]) -> Vec<Read> {
         second_set: true,
         stays: false,
         zero_ends: false,
+        goes_on: false,
+        marks: false,
+        takes_half: true,
         number: |text| {
             let (digits, rest) = split(text, |c| c.is_ascii_digit());
             let number = digits.trim_start_matches('0');
@@ -200,17 +215,136 @@ fn st(bytes: &[u8]) -> Vec<Read> {
         second_set: true,
         stays: true,
         zero_ends: true,
-        // As `atoi` reads the first part.
-        number: |text| {
-            let (front, _) = text.split_once(';').unwrap_or((text, ""));
-            let rest = &text[front.len()..];
-            let front = front.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
-            let front = front.strip_prefix('+').unwrap_or(front);
-            let (digits, _) = split(front, |c| c.is_ascii_digit());
-            Some((digits.parse().unwrap_or(0), rest))
-        },
+        goes_on: false,
+        marks: false,
+        takes_half: true,
+        number: atoi,
     };
-    read(&String::from_utf8_lossy(bytes), &way)
+    // It can be told to read bytes instead of characters, and back.
+    let (off, on) = (b"\x1b%@", b"\x1b%G");
+    let (mut text, mut rest) = (String::new(), bytes);
+    while let Some(at) = find(rest, off) {
+        let (front, behind) = rest.split_at(at + off.len());
+        let until = find(behind, on).unwrap_or(behind.len());
+        text.push_str(&String::from_utf8_lossy(front));
+        text.extend(behind[..until].iter().map(|&byte| char::from(byte)));
+        rest = &behind[until..];
+    }
+    text.push_str(&String::from_utf8_lossy(rest));
+    read(&text, &way)
+}
+
+/// What `atoi` reads in the first part.
+fn atoi(text: &str) -> Option<(u64, &str)> {
+    let (front, _) = text.split_once(';').unwrap_or((text, ""));
+    let rest = &text[front.len()..];
+    let front = front.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let front = front.strip_prefix('+').unwrap_or(front);
+    let (digits, _) = split(front, |c| c.is_ascii_digit());
+    Some((digits.parse().unwrap_or(0), rest))
+}
+
+pub fn find(bytes: &[u8], wanted: &[u8]) -> Option<usize> {
+    bytes.windows(wanted.len()).position(|some| some == wanted)
+}
+
+/// Nothing cancels a sequence here. One byte of the second set begins a text where no letter is.
+fn mlterm(bytes: &[u8]) -> Vec<Read> {
+    let way = Way {
+        unseen: |_| false,
+        second_set: false,
+        stays: false,
+        zero_ends: true,
+        goes_on: false,
+        marks: true,
+        takes_half: false,
+        number: atoi,
+    };
+    let mut text = String::new();
+    for chunk in bytes.utf8_chunks() {
+        text.extend(chunk.valid().chars().filter(|c| !"\x18\x1a".contains(*c)));
+        for &byte in chunk.invalid() {
+            text.push_str(if byte == 0x90 { "\x1bP" } else { "\u{fffd}" });
+        }
+    }
+    read(&text, &way)
+}
+
+/// Where Ghostty is.
+enum Place {
+    Ground,
+    Escape,
+    Between,
+    Csi(Vec<u8>),
+    /// In a text, by the character that begins it.
+    Text(u8, Vec<u8>),
+}
+
+/// Ghostty reads characters only outside of sequences. Inside it looks at bytes, where one of the
+/// second set begins or ends something wherever it stands, but for the texts of `ESC ]`.
+fn ghostty(bytes: &[u8]) -> Vec<Read> {
+    let mut all = Vec::new();
+    let mut place = Place::Ground;
+    for &byte in bytes {
+        let is_osc = matches!(place, Place::Text(b']', _));
+        let next = match (&mut place, byte) {
+            (Place::Ground, ESC) => Place::Escape,
+            (Place::Ground, _) => continue,
+            (_, ESC) => Place::Escape,
+            (_, 0x18 | 0x1a) => Place::Ground,
+            (Place::Text(b']', _), BEL) => Place::Ground,
+            (_, 0x80..=0x9f) if !is_osc => match byte {
+                0x90 => Place::Text(b'P', Vec::new()),
+                0x9b => Place::Csi(Vec::new()),
+                0x9d => Place::Text(b']', Vec::new()),
+                0x98 | 0x9e | 0x9f => Place::Text(b'_', Vec::new()),
+                _ => Place::Ground,
+            },
+            (Place::Text(_, body), _) => {
+                body.push(byte);
+                continue;
+            }
+            (_, 0..=0x1f | 0x7f | 0xa0..) => continue,
+            (Place::Csi(body), b' '..=b'?') => {
+                body.push(byte);
+                continue;
+            }
+            (Place::Csi(body), _) => {
+                let mut read = Vec::new();
+                body.push(byte);
+                kitty_csi(body, 0, &mut read);
+                all.append(&mut read);
+                Place::Ground
+            }
+            (Place::Escape, b'[') => Place::Csi(Vec::new()),
+            (Place::Escape, b']' | b'P') => Place::Text(byte, Vec::new()),
+            (Place::Escape, b'_' | b'^' | b'X') => Place::Text(b'_', Vec::new()),
+            (Place::Escape | Place::Between, b' '..=b'/') => Place::Between,
+            (Place::Escape, b'Z') => {
+                all.push(Read::Who);
+                Place::Ground
+            }
+            _ => Place::Ground,
+        };
+        // Whatever ends a text, it counts.
+        if let Place::Text(kind, body) = std::mem::replace(&mut place, next) {
+            let body = String::from_utf8_lossy(&body).into_owned();
+            match kind {
+                b'_' => all.push(Read::Apc(body)),
+                b'P' => {
+                    let (numbers, rest) = split(&body, |c| ('0'..=';').contains(c));
+                    all.push(Read::Dcs(numbers.to_string(), rest.to_string()));
+                }
+                _ => {
+                    let (number, rest) = split(&body, |c| c.is_ascii_digit());
+                    if let (Ok(number), Some(rest)) = (number.parse(), rest.strip_prefix(';')) {
+                        all.push(Read::Osc(number, rest.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    all
 }
 
 /// It reads on through whatever does not belong, and a sequence inside of another one first.
@@ -364,7 +498,7 @@ fn read(text: &str, way: &Way) -> Vec<Read> {
                         // Anything else behind it begins a new sequence, and this one counts.
                         Some('\x1b') => {
                             escaped = rest.next_if_eq(&'\\').is_none();
-                            break true;
+                            break !escaped || way.takes_half;
                         }
                         Some('\x07') if kind == ']' => break true,
                         Some('\u{9c}') if way.second_set => break true,
@@ -385,7 +519,11 @@ fn read(text: &str, way: &Way) -> Vec<Read> {
                         }
                     }
                     'P' => {
-                        let (numbers, rest) = split(body, |c| matches!(c, '0'..=';'));
+                        let front = match way.marks {
+                            true => |c: &char| ('0'..='?').contains(c),
+                            false => |c: &char| ('0'..=';').contains(c),
+                        };
+                        let (numbers, rest) = split(body, front);
                         all.push(Read::Dcs(numbers.to_string(), rest.to_string()));
                     }
                     '_' => all.push(Read::Apc(body.to_string())),
@@ -432,6 +570,7 @@ fn read_csi(rest: &mut std::iter::Peekable<std::str::Chars<'_>>, way: &Way) -> O
             }
             ':' => below = true,
             ' '..='/' => between.push(c as u8),
+            'u' if way.goes_on && !first && (mark, &*between) == (0, &[]) => continue,
             '@'..='~' => {
                 let read = Read::Csi {
                     mark,
@@ -465,9 +604,17 @@ fn judge(read: Read) -> Option<Does> {
         Read::Apc(text) => match text.strip_prefix('G') {
             Some(text) => {
                 let (settings, _) = text.split_once(';').unwrap_or((text, ""));
-                let has = |one: &str| settings.split(',').any(|other| other.starts_with(one));
-                let quiet = settings.split(',').next_back() == Some("q=2");
-                has("a=q") || ((has("i=") || has("I=") || has("q=")) && !quiet)
+                let all: Vec<&str> = settings.split(',').collect();
+                // Konsole takes a number for the letter that it stands for.
+                let asks = ["a=q", "a=r", "a=113", "a=114"];
+                // What is wrong hides the next one from Ghostty. Images without a number are
+                // answered by Konsole.
+                let sound = all.iter().all(|one| one.as_bytes().get(1) == Some(&b'='));
+                let quiet = sound && all.last() == Some(&"q=2");
+                !quiet
+                    || all
+                        .iter()
+                        .any(|one| asks.iter().any(|a| one.starts_with(a)))
             }
             None => text.starts_with("25a1;"),
         },
@@ -496,8 +643,15 @@ fn judge(read: Read) -> Option<Does> {
                 // Before the second `;` it says what is meant, and behind it is what a notice says.
                 99 => parts.next().is_some_and(|settings| {
                     let mut settings = settings.split(':');
-                    settings.any(|one| one.starts_with("p=?") || one.starts_with("p=alive"))
+                    settings.any(|one| {
+                        let starts = |start: &&str| one.starts_with(*start);
+                        ["p=?", "p=alive", "c=1"].iter().any(starts)
+                    })
                 }),
+                // The commands of mlterm.
+                5379..=5383 => true,
+                // VTE has the question mark behind a name.
+                666 => parts.any(|part| part.ends_with('?')) || text.ends_with('?'),
                 1337 => ["Report", "RequestUpload", "Capabilities", "SendConductor"]
                     .iter()
                     .any(|key| text.starts_with(key)),
@@ -523,18 +677,23 @@ fn csi_asks(mark: u8, between: &[u8], last: u8, numbers: &[u64]) -> bool {
         .map_or(vec![0], |&n| vec![n, n & 0xffff_ffff]);
     let is = |some: &[u64]| first.iter().any(|number| some.contains(number));
     match (mark, between, last) {
-        (0 | b'>' | b'=', _, b'c') => is(&[0]),
+        (0 | b'<' | b'=' | b'>', _, b'c') => is(&[0]),
         (0 | b'?', _, b'n') => is(&[5, 6, 15, 25, 26, 53, 55, 75, 85, 996, 998]),
         (b'>', _, b'n') => is(&[5, 6]),
         (b'?', [], b'u' | b'S' | b'g') | (b'>', [], b'g') => true,
         (b'?', [], b'm') => is(&[4]),
-        (b'>', [], b'q') => is(&[0]),
-        (b'>', b" ", b'q') => is(&[100, 101]) || numbers.is_empty(),
-        (_, b"$", b'p') => true,
+        // `mlterm` looks at no number, and it and Konsole at nothing behind it.
+        (b'>', _, b'q') => true,
+        // In foot, and with `$` in all.
+        (b'?', [], b'p') | (_, b"$", b'p') => true,
+        // They have been reset, say VTE and `mlterm`.
+        (0, b"+", b'p') => true,
         (0, _, b't') => is(&[11, 13, 14, 15, 16, 18, 19, 20, 21]),
         (0, _, b'x') => is(&[0, 1]),
         (b'?', _, b'c') => is(&[0]),
-        (0, b"*", b'y' | b'z') | (0, b"$", b'w' | b'u') | (0, b"'", b'|') => true,
+        // Konsole looks at no mark.
+        (_, b"*", b'y') => true,
+        (0, b"*", b'z') | (0, b"$", b'w' | b'u') | (0, b"'", b'|' | b'w') => true,
         (0, b"#", b'R' | b'S' | b'|') => true,
         (_, _, b'h') => all().any(|mode| {
             let mode = if mark == b'?' { mode << 5 } else { mode };

@@ -665,7 +665,7 @@ fn output_that_means_harm_is_taken_for_what_it_is() {
 /// question in what passes, nor a text for the clipboard that was not named.
 #[test]
 fn no_terminal_of_another_make_answers_what_passes() {
-    const BITS: [&[u8]; 97] = [
+    const BITS: [&[u8]; 130] = [
         b"\x1b",
         b"[",
         b"]",
@@ -763,6 +763,40 @@ fn no_terminal_of_another_make_answers_what_passes() {
         b"2048",
         b"65536h",
         b"4294967307",
+        // Control characters of the second set as single bytes, and inside of letters.
+        b"\x90",
+        b"\x98",
+        b"\x9a",
+        b"\x9b",
+        b"\x9d",
+        b"\x9e",
+        b"\x9f",
+        b"\xe4\xb8\x90",
+        b"\xe4\xb8\x9a",
+        b"\xe4\xb8\x9b",
+        b"\xe4\xb8\x9c",
+        b"\xe4\xb8\x9f",
+        b"\x1b%@",
+        b"\x1b%G",
+        b"\x1bX",
+        b"u",
+        b"2u",
+        b"p",
+        b"+p",
+        b"1*y",
+        b"<",
+        b"=",
+        b"'w",
+        b"> q",
+        b"666;a?",
+        b"5380;",
+        b"99;c=1;",
+        b"i=1:c=1",
+        b"Ga=T;AAAA",
+        b"Ga=113",
+        b"a=T,",
+        b",",
+        b"\x18B00",
     ];
     let _turn = alone();
     let mut chance = Chance(4_711);
@@ -796,6 +830,9 @@ fn no_terminal_of_another_make_answers_what_passes() {
             let answers = all.iter().any(|one| matches!(one, makes::Does::Answers(_)));
             assert!(!answers, "{all:?} {}", what());
         }
+        // Nor does it look as if `rz` were asking for a file.
+        let asks_for_file = makes::find(&out, b"\x18B0").is_some();
+        assert!(!asks_for_file, "{}", bytes.escape_ascii());
     }
     // Most of it is no question, and is still there.
     assert!(passed > 100_000, "{passed}");
@@ -805,39 +842,82 @@ fn no_terminal_of_another_make_answers_what_passes() {
 #[test]
 fn terminals_of_other_makes_read_in_their_own_ways() {
     for (bytes, who) in [
-        (&b"\x1b]11;?\x07"[..], "kitty xterm xterm.js st urxvt"),
-        (b"\x1b]0000000011;?\x07", "xterm xterm.js st urxvt"),
+        (
+            &b"\x1b]11;?\x07"[..],
+            "kitty xterm xterm.js st urxvt ghostty mlterm",
+        ),
+        (
+            b"\x1b]0000000011;?\x07",
+            "xterm xterm.js st urxvt ghostty mlterm",
+        ),
         (b"\x1b]4294967307;#111;?\x07", "xterm urxvt"),
-        (b"\x1b] 11;?\x07", "st"),
-        (b"\x1b]52c;?\x07", "kitty xterm st"),
+        (b"\x1b] 11;?\x07", "st mlterm"),
+        (b"\x1b]52c;?\x07", "kitty xterm st mlterm"),
         (b"\x1b]1\xff1;?\x07", "xterm xterm.js"),
-        (b"\x1b]11;?\x00x\x07", "xterm st"),
-        (b"\x1b]11;\x18;?\x07", "kitty"),
-        (b"\x1b]11;\xc2\x9c;?\x07", "kitty xterm"),
-        (b"\x1b]11;?\x1b[m", "xterm xterm.js st"),
+        (b"\x1b]11;?\x00x\x07", "xterm st mlterm"),
+        (b"\x1b]11;\x18;?\x07", "kitty mlterm"),
+        (b"\x1b]11;\xc2\x9c;?\x07", "kitty xterm ghostty mlterm"),
+        (b"\x1b]11;?\x1b[m", "xterm xterm.js st ghostty"),
         (b"\x1b]11;\x80\x07", "urxvt"),
-        (b"\x1b]110;;?\x07", "kitty xterm xterm.js st urxvt"),
+        (
+            b"\x1b]110;;?\x07",
+            "kitty xterm xterm.js st urxvt ghostty mlterm",
+        ),
         (b"\xc2\x9b6n", "xterm.js st"),
-        (b"\x1b[?:2048h", "kitty urxvt"),
+        (b"\x1b[?:2048h", "kitty urxvt ghostty"),
         (b"\x1b[\n>18t", "urxvt"),
-        (b"\x1b[6$n", "kitty xterm xterm.js st urxvt"),
+        (b"\x1b[6$n", "kitty xterm xterm.js st urxvt ghostty mlterm"),
         (b"\x1b[1$8t", "urxvt"),
-        (b"\x1b[\x186n", "st urxvt"),
-        (b"\x1b[6\x18n", "urxvt"),
-        (b"\x1b[6 $n", "xterm xterm.js st urxvt"),
+        (b"\x1b[\x186n", "st urxvt mlterm"),
+        (b"\x1b[6\x18n", "urxvt mlterm"),
+        (b"\x1b[6 $n", "xterm xterm.js st urxvt mlterm"),
         (b"\x1b[6\x1b7n", "urxvt"),
-        (b"\x1b\x18[6n", "st"),
-        (b"\x1b[?2048;1h", "kitty xterm xterm.js st urxvt"),
-        (b"\x1b[65536h", "kitty xterm xterm.js st urxvt"),
+        (b"\x1b\x18[6n", "st mlterm"),
+        (
+            b"\x1b[?2048;1h",
+            "kitty xterm xterm.js st urxvt ghostty mlterm",
+        ),
+        (
+            b"\x1b[65536h",
+            "kitty xterm xterm.js st urxvt ghostty mlterm",
+        ),
         (b"\x1bP$qm\x07", "kitty"),
-        (b"\x1bP1$qm\x1b\\", "xterm xterm.js st"),
+        (b"\x1bP1$qm\x1b\\", "xterm xterm.js st ghostty mlterm"),
         (b"\x1bP1$t0\x1b\\", ""),
-        (b"\x1bP$t\x1b\\", "kitty xterm xterm.js st"),
+        (b"\x1bP$t\x1b\\", "kitty xterm xterm.js st ghostty mlterm"),
         (b"\x1b[6 5n", ""),
         (b"\x1b[1:8t", "urxvt"),
-        (b"\x1b]99;p=?;\x07", "kitty xterm xterm.js st urxvt"),
         (
-            b"\x1b]2;?\x07\x1b]99;;p=?\x07\x1b[31mtext\x1b_Ga=T;AA\x1b\\",
+            b"\x1b]99;p=?;\x07",
+            "kitty xterm xterm.js st urxvt ghostty mlterm",
+        ),
+        // Single bytes of the second set, by themselves and inside of letters.
+        (b"\x1bPz\x9b6n\x1b\\", "ghostty"),
+        (b"\x1b_z\xe4\xb8\x9b6n\x1b\\", "ghostty"),
+        (b"\x1b[1\x9b6n", "ghostty"),
+        (b"\x90$qm\x1b\\", "mlterm"),
+        (b"\x9b6n", ""),
+        (b"\x1b]2;\xe4\xb8\x9b6n\x07", ""),
+        (b"\x1b%@\xe4\xb8\x9a", "st"),
+        (b"\x1b%@\x1b%G\xe4\xb8\x9a", ""),
+        (b"\x1b[6un", "xterm"),
+        (b"\x1b[un", ""),
+        (b"\x1bP?$qm\x1b\\", "mlterm"),
+        (b"\x1b^Gi=1,a=q;AAAA\x1b\\", "ghostty"),
+        (b"\x1bXGi=1,a=q;AAAA\x1b\\", "ghostty"),
+        (
+            b"\x1b_Ga=T;AAAA\x1b\\",
+            "kitty xterm xterm.js st ghostty mlterm",
+        ),
+        (
+            b"\x1b_Gi=1,,q=2;AAAA\x1b\\",
+            "kitty xterm xterm.js st ghostty mlterm",
+        ),
+        (b"\x1b_Gi=1,q=2;AAAA\x1b\\", ""),
+        (b"\x1b[<0c", "kitty xterm xterm.js st urxvt ghostty mlterm"),
+        (b"\x1b[?6p", "kitty xterm xterm.js st urxvt ghostty mlterm"),
+        (
+            b"\x1b]2;?\x07\x1b]99;;p=?\x07\x1b[31mtext\x1b_Ga=T,q=2;AA\x1b\\",
             "",
         ),
     ] {
