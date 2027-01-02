@@ -5,7 +5,7 @@ import { MachineAway, UnreadNotice } from './common.js';
 import { ActivityDetail, ActivityGroups, stopJob, stoppingJob, useAction, useLiveTransferPolling } from './activity.js';
 import { useLastSaid } from './kept.js';
 import { leaveOverlay } from './menu.js';
-import { CommandComposer, CommandStream, hasCommandLine } from './command.js';
+import { commandAccess, CommandComposer, CommandStream, hasCommandLine } from './command.js';
 import { OverviewTab } from './machine-overview.js';
 import { ProjectsTab } from './projects.js';
 import { ServicesTab } from './services.js';
@@ -186,7 +186,7 @@ function MachineActivityTab({
         jobs=${jobs}
         includeMachine=${false}
         technical=${technical}
-        canCancel=${canCancel}
+        canStop=${() => canCancel}
         hrefForJob=${(job) =>
           routeHref({ section: 'machines', machine: machine.name, tab: 'activity', jobId: job.id })}
         onStopJob=${handleStop}
@@ -212,6 +212,7 @@ export function MachineDetail({
   onRegisterRefresh = null,
   nodeInfo,
   allowedSet,
+  allowedOnMachine,
   settings,
   files,
   projects = null,
@@ -223,6 +224,8 @@ export function MachineDetail({
   onCommandRunsChange,
 }) {
   const technical = Boolean(settings?.technical);
+  const allowedHere = allowedOnMachine(machine.name);
+  const allowedToRun = commandAccess(allowedHere);
   const current = MACHINE_TABS.includes(tab) ? tab : 'overview';
   const away = machine.reachable
     ? null
@@ -257,7 +260,7 @@ export function MachineDetail({
         machine=${machine}
         nodeInfo=${nodeInfo}
         link=${link}
-        allowedSet=${allowedSet}
+        allowedSet=${allowedHere}
         technical=${technical}
         wide=${wide}
         away=${away}
@@ -282,7 +285,7 @@ export function MachineDetail({
               machine=${machine}
               runs=${runs}
               technical=${technical}
-              allowedSet=${allowedSet}
+              allowedSet=${allowedToRun}
               nodeInfo=${nodeInfo}
               onOpenJob=${openJob}
             />
@@ -307,7 +310,7 @@ export function MachineDetail({
               <${CommandComposer}
                 machine=${machine}
                 link=${link}
-                allowedSet=${allowedSet}
+                allowedSet=${allowedToRun}
                 runs=${runs}
                 state=${commandRuns.drafts[machine.name]}
                 onStateChange=${onCommandRunsChange.setDraft}
@@ -330,7 +333,7 @@ export function MachineDetail({
         machine=${machine}
         away=${away}
         link=${link}
-        allowedSet=${allowedSet}
+        allowedSet=${allowedHere}
         technical=${technical}
         onRegisterRefresh=${onRegisterRefresh}
       />
@@ -345,7 +348,7 @@ export function MachineDetail({
         machine=${machine}
         away=${away}
         link=${link}
-        allowedSet=${allowedSet}
+        allowedSet=${allowedHere}
         onOpenJob=${openJob}
         onRegisterRefresh=${onRegisterRefresh}
       />
@@ -360,7 +363,7 @@ export function MachineDetail({
       machine=${machine}
       nodeInfo=${nodeInfo}
       link=${link}
-      allowedSet=${allowedSet}
+      allowedSet=${allowedHere}
       technical=${technical}
       jobId=${jobId}
       onObserveTransferJobs=${onObserveTransferJobs}

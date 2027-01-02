@@ -1049,3 +1049,16 @@ accessTest('the keyboard stays beside what it removed', DESK, async (page, open)
   await settled(page, '#/settings/connections');
   await focused('.split-right a.row');
 });
+
+accessTest('what a machine does not let this device do is not offered there', DESK, async (page, open) => {
+  await page.addInitScript(() => {
+    window.__LEGION_MOCK_ROLES__ = { pi: 'observer' };
+  });
+  await open('#/machines/pi', 'multi');
+  await page.locator('.power-button').click();
+  await page.getByText('Power controls are not allowed on this device').waitFor();
+  await open('#/actions', 'multi');
+  await page.getByRole('combobox').fill('restart');
+  await page.getByRole('option', { name: 'Restart studio' }).waitFor();
+  assert.equal(await page.getByRole('option', { name: 'Restart pi' }).count(), 0);
+});

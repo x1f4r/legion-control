@@ -31,7 +31,16 @@ export function JumpList({ index, allowedSet, onChoose, onClose = null, autoFocu
   const list = useRef(null);
   const [query, setQuery] = useState('');
   const typed = query.trim();
-  const found = useMemo(() => searchJump(index, query), [index, query]);
+  // Machines answer while this is open. What they add comes after what is listed already.
+  const listed = useRef({ query: null, ids: [] });
+  const found = useMemo(() => {
+    const entries = searchJump(index, query);
+    const { ids } = listed.current;
+    const place = (e) => (ids.includes(e.id) ? ids.indexOf(e.id) : ids.length);
+    if (listed.current.query === query) entries.sort((a, b) => place(a) - place(b));
+    listed.current = { query, ids: entries.map((e) => e.id) };
+    return entries;
+  }, [index, query]);
   const withFiles = (entries, words) =>
     words && (!allowedSet || allowedSet.has('fs.find'))
       ? [
@@ -154,8 +163,7 @@ export function JumpPage({ source, wide, onChoose }) {
 
 export function JumpDialog({ source, onChoose, onClose }) {
   const dialog = useRef(null);
-  // Pin the entries while open. A fleet refresh must not change what Enter opens.
-  const [index] = useState(() => jumpIndex(source));
+  const index = useMemo(() => jumpIndex(source), Object.values(source));
 
   useEffect(() => () => dialog.current?.close(), []);
   useLayoutEffect(() => {

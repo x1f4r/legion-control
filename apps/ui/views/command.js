@@ -4,6 +4,7 @@ import { html, useEffect, useRef } from '../vendor/preact-htm.js';
 import { callOffWork, Notice, runsOnceOn, useWaitingWork } from './common.js';
 import { sayLate } from './kept.js';
 import { friendlyJobName } from '../lib/activity.js';
+import { NOT_SAID } from '../lib/capabilities.js';
 import { ACTION_TIMEOUT_MS, callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { formatDurationMs } from '../lib/format.js';
 import { unavailableReason } from '../lib/schema.js';
@@ -359,6 +360,9 @@ function Run({ entry, machine, technical, onOpenJob }) {
 
 /** Whether `machine` has a line to type on. One that runs something keeps it: without the line, what runs is stopped. */
 export const hasCommandLine = (machine, allowedSet, draft) => machine.reachable || mayWake(machine, allowedSet) || Boolean(draft?.running);
+
+/** Until a machine said what this device may do there, a command can be typed: it may wait for the machine anyway. */
+export const commandAccess = (allowed) => (allowed === NOT_SAID ? null : allowed);
 
 /** Whether this device may run anything on a command line here. */
 export function mayCommand(allowedSet) {

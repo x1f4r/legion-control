@@ -91,7 +91,7 @@ function App() {
   const route = { section: 'activity', machine: params.get('machine'), jobId: params.get('job') };
   const jobless = { section: 'activity' };
   return html\`<div class="shell"><\${IconSprite} /><main class="main">
-    <\${ActivityView} route=\${route.jobId ? route : jobless} snapshot=\${snapshot} link=\${link} nodeInfo=\${{ node: 'tower' }}
+    <\${ActivityView} route=\${route.jobId ? route : jobless} snapshot=\${snapshot} link=\${link} allowedOnMachine=\${() => null} nodeInfo=\${{ node: 'tower' }}
       deviceTransfers=\${fx.transfers || none} wide=\${innerWidth >= 820} settings=\${{ technical: params.has('tech') }} /></main></div>\`;
 }
 if (window.setup) window.setup(fx);

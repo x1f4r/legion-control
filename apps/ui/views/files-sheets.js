@@ -24,6 +24,7 @@ import { isAnswerLost } from '../lib/errors.js';
 import { isFileNotFoundError } from '../lib/path-change.js';
 import { isOn } from '../lib/fleet.js';
 import { formatBytes, formatRelativeTime, primaryDisk, shortName } from '../lib/format.js';
+import { shareMachineStatus } from '../lib/share.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { mayWake } from '../lib/wake.js';
 import { useMenu } from './files-menu.js';
@@ -143,9 +144,13 @@ export function SendToSheet({
   useEffect(() => {
     if (!capsStore) return undefined;
     const unsub = capsStore.subscribe(() => setCapsRev((n) => n + 1));
-    if (sourceMachine) capsStore.ensure(sourceMachine).catch(() => {});
     return unsub;
-  }, [capsStore, sourceMachine]);
+  }, [capsStore]);
+  // Each machine says for itself whether this device may send there.
+  const askedFor = machines.filter((m) => m.reachable || m.name === sourceMachine).map((m) => m.name).join('\0');
+  useEffect(() => {
+    for (const name of askedFor.split('\0')) if (name) capsStore?.ensure(name).catch(() => {});
+  }, [capsStore, askedFor]);
 
   const sourceCaps = useMemo(
     () => (capsStore && sourceMachine ? capsStore.fileCapabilities(sourceMachine, { fallbackAllowedSet: allowedSet }) : caps),
@@ -153,16 +158,21 @@ export function SendToSheet({
   );
 
   // What can be chosen now, the machine it comes from last. The ones to wake first are listed below.
+  const takesFiles = (m) => shareMachineStatus(m, capsStore?.get(m.name)) !== 'unable';
   const ready = machines
     .filter((m) => m.reachable)
-    .sort((a, b) => Number(a.name === sourceMachine) - Number(b.name === sourceMachine));
+    .sort((a, b) => Number(takesFiles(b)) - Number(takesFiles(a)) || Number(a.name === sourceMachine) - Number(b.name === sourceMachine));
   const off = machines.filter((m) => !m.reachable);
 
   // Only files can be downloaded.
   const files = items.filter((item) => item.kind !== 'dir');
 
-  const defaultDest = ready[0]?.name || (caps?.hasDownload && files.length > 0 ? '__device__' : '');
+  const defaultDest = ready.find(takesFiles)?.name || (caps?.hasDownload && files.length > 0 ? '__device__' : '');
   const [dest, setDest] = useState(initialDest || defaultDest);
+  const isRefused = ready.some((m) => m.name === dest && !takesFiles(m));
+  useEffect(() => {
+    if (isRefused) setDest(defaultDest);
+  }, [isRefused]);
   const [destDirByMachine, setDestDirByMachine] = useState(() => (initialDest && initialDir ? { [initialDest]: initialDir } : {}));
   const [pickingFolder, setPickingFolder] = useState(false);
   const [browsePath, setBrowsePath] = useState('~');
@@ -525,9 +535,10 @@ export function SendToSheet({
           <//>
         `
       : null;
-  const destination = (value, { lead, title: name, sub = '', fact = null }) => ({
+  const destination = (value, { lead, title: name, sub = '', fact = null, disabled = false }) => ({
     value,
-    class: dest === value ? 'row picked' : 'row',
+    disabled,
+    class: disabled ? 'row off' : dest === value ? 'row picked' : 'row',
     label: html`
       ${lead}
       <span class="row-pair name-pair">
@@ -537,7 +548,7 @@ export function SendToSheet({
         </span>
         ${fact ? html`<span class="row-fact">${fact}</span>` : null}
       </span>
-      <span class="check" aria-hidden="true"></span>
+      ${disabled ? null : html`<span class="check" aria-hidden="true"></span>`}
     `,
   });
   const destinations = ready.map((m) =>
@@ -550,7 +561,8 @@ export function SendToSheet({
           : m.isLocalComputer && m.name !== 'This computer'
             ? 'This computer'
             : '',
-      fact: isOn(m) ? freeDiskPhrase(m) : 'Not reachable',
+      fact: !takesFiles(m) ? 'Look only' : isOn(m) ? freeDiskPhrase(m) : STANDING_WORDS.silent,
+      disabled: !takesFiles(m),
     }),
   );
   if (caps?.hasDownload && files.length > 0 && effectiveMode !== 'move') {

@@ -10,12 +10,13 @@ import {
 } from './lib/activity.js';
 import { createCache } from './lib/cache.js';
 import { withLimits } from './lib/call-limit.js';
-import { createCapabilitiesStore, isSameAccess } from './lib/capabilities.js';
+import { allowedOn, createCapabilitiesStore, isSameAccess } from './lib/capabilities.js';
 import { isAnswerLost, isCutOff, isPairingError, plainErrorMessage } from './lib/errors.js';
 import {
   ACTION_TIMEOUT_MS,
   callWithTimeout,
   hydrateFleetCache,
+  isOn,
   machineDot,
   pickShown,
   refreshFleetProgressive,
@@ -92,7 +93,7 @@ import { ActivityView } from './views/activity.js';
 import { CutOff, CutOffContext, MachineName, Notice, Sheet, useAskAgain, WakeSheet } from './views/common.js';
 import { FileNameSingle } from './views/file-name.js';
 import { sayLate, useSending } from './views/kept.js';
-import { CommandComposer, hasCommandLine, mayCommand } from './views/command.js';
+import { commandAccess, CommandComposer, hasCommandLine, mayCommand } from './views/command.js';
 import { MachineTabs, openTab } from './views/machine.js';
 import { goUp, leaveEntry, pushOver, watchDialogHistory } from './lib/history.js';
 import { MachinesView } from './views/machines.js';
@@ -468,6 +469,13 @@ function App() {
   );
   const allowedSetRef = useRef(allowedSet);
   allowedSetRef.current = allowedSet;
+  // What this device may do differs between machines.
+  const [capsRev, setCapsRev] = useState(0);
+  useEffect(() => capsStore.subscribe(() => setCapsRev((n) => n + 1)), [capsStore]);
+  const allowedOnMachine = useCallback(
+    (name) => allowedOn({ capsStore, nodeInfo, allowedSet }, name),
+    [capsStore, capsRev, nodeInfo, allowedSet],
+  );
   const wakeControllerRef = useRef(null);
 
   const deviceNoun = useMemo(
@@ -1566,12 +1574,16 @@ function App() {
     return capsStore.subscribe(read);
   }, [capsStore, sessionCache, toolsNode]);
 
-  // A list that could not be read is asked for again with each refresh the machine answers.
+  // What the machines on screen let this device do. A list that could not be read is asked for again
+  // with each refresh the machine answers.
+  const isForAll = jumpOpen || ['actions', 'activity'].includes(route.section);
   useEffect(() => {
-    if (refreshing) return;
-    const here = snapshot?.machines?.find((m) => m.thisNode);
-    if (here?.reachable && !capsStore.isKnown(here.name)) capsStore.ensure(here.name).catch(() => {});
-  }, [capsStore, snapshot, refreshing]);
+    for (const m of snapshot?.machines || []) {
+      const isShown = isForAll || m.thisNode || [route.machine, shownRef.current?.name, powerFor].includes(m.name);
+      const isDue = !capsStore.isKnown(m.name) && !(refreshing && capsStore.get(m.name).error);
+      if (isShown && isOn(m) && isDue) capsStore.ensure(m.name).catch(() => {});
+    }
+  }, [capsStore, snapshot, refreshing, isForAll, route.machine, powerFor]);
 
   // What this device may do can be changed on a machine while the app is open. The machine used first and
   // the one on screen are asked with each refresh; their screens follow only where something changed.
@@ -2201,7 +2213,8 @@ function App() {
         ensureAwakeMachine(machine, { kind: 'wake', immediate: true, forgettable: true });
         return;
       }
-      const canCancel = !allowedSetRef.current || allowedSetRef.current.has('power.cancel');
+      const allowed = allowedOnMachine(machine.name);
+      const canCancel = !allowed || allowed.has('power.cancel');
       openConfirm(
         powerRequest({
           machine,
@@ -2217,7 +2230,7 @@ function App() {
         }),
       );
     },
-    [link, ensureAwakeMachine, openConfirm, cancelPower, showToast, refreshFleet],
+    [link, allowedOnMachine, ensureAwakeMachine, openConfirm, cancelPower, showToast, refreshFleet],
   );
 
   useEffect(() => onOpenPower(setPowerFor), []);
@@ -2539,7 +2552,7 @@ function App() {
   const isPhoneCommand =
     inMachinePhone &&
     route.tab === 'command' &&
-    mayCommand(allowedSet) &&
+    mayCommand(commandAccess(allowedOnMachine(route.machine))) &&
     Boolean(selectedMachine && hasCommandLine(selectedMachine, allowedSet, commandDrafts[selectedMachine.name]));
   const filesRoute = useMemo(() => filesRouteOf(route), [route]);
   const isPhoneMachineFiles =
@@ -2876,6 +2889,7 @@ function App() {
     machines,
     tools,
     allowedSet,
+    allowedOnMachine,
     whoami: nodeInfo?.whoami || null,
     showOffline: settings.showOffline !== false,
     technical: Boolean(settings.technical),
@@ -3054,7 +3068,7 @@ function App() {
           <${CommandComposer}
             machine=${selectedMachine}
             link=${link}
-            allowedSet=${allowedSet}
+            allowedSet=${commandAccess(allowedOnMachine(selectedMachine.name))}
             runs=${commandRunsByMachine[selectedMachine.name]}
             state=${commandDrafts[selectedMachine.name]}
             onStateChange=${commandRunsApi.setDraft}
@@ -3383,6 +3397,7 @@ function App() {
                           onRegisterRefresh=${registerScreenRefresh}
                           nodeInfo=${nodeInfo}
                           allowedSet=${allowedSet}
+                          allowedOnMachine=${allowedOnMachine}
                           settings=${settings}
                           files=${filesView}
                           wakePendingSet=${wakePendingSet}
@@ -3402,7 +3417,7 @@ function App() {
                               snapshot=${snapshot}
                               link=${link}
                               nodeInfo=${nodeInfo}
-                              allowedSet=${allowedSet}
+                              allowedOnMachine=${allowedOnMachine}
                               settings=${settings}
                               wide=${wide}
                               deviceNoun=${deviceNoun}
@@ -3539,8 +3554,8 @@ function App() {
                     key=${powerMachine.name}
                     machine=${powerMachine}
                     link=${link}
-                    allowedSet=${allowedSet}
-                    whoami=${nodeInfo?.whoami || null}
+                    allowedSet=${powerMachine.reachable ? allowedOnMachine(powerMachine.name) : allowedSet}
+                    whoami=${(powerMachine.thisNode && nodeInfo?.whoami) || null}
                     technical=${Boolean(settings.technical)}
                     wakePending=${wakePendingSet.has(powerMachine.name)}
                     onChoose=${requestPower}

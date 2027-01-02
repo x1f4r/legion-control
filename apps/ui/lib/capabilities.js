@@ -53,6 +53,21 @@ export function parseUnknownFieldError(err) {
   return { field, expected };
 }
 
+/** What this device may do on a machine that has not said so yet: nothing is offered there. */
+export const NOT_SAID = new Set();
+
+/**
+ * The tools this device may use on `machine`, as that machine itself has it, or `NOT_SAID`. Null,
+ * where nobody knows, leaves it to the machine to refuse. `nodeInfo` and `allowedSet` are the
+ * machine used first and what it said at the start.
+ */
+export function allowedOn({ capsStore, nodeInfo, allowedSet }, machine) {
+  const entry = capsStore.get(machine);
+  if (entry.status === 'known') return entry.allowedSet || new Set(entry.toolMap.keys());
+  if (machine === nodeInfo?.node) return allowedSet;
+  return entry.error ? null : NOT_SAID;
+}
+
 function buildToolMap(tools) {
   const map = new Map();
   for (const spec of tools || []) {

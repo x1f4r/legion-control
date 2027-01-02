@@ -675,7 +675,7 @@ export function ActivityGroups({
   includeMachine = true,
   technical = false,
   deviceNoun = 'phone',
-  canCancel = false,
+  canStop = () => false,
   canControlTransfers = false,
   selectedKey = '',
   hideFirstLabel = false,
@@ -737,7 +737,7 @@ export function ActivityGroups({
                     selected=${selectedKey === key}
                     includeMachine=${includeMachine}
                     technical=${technical}
-                    canCancel=${canCancel}
+                    canCancel=${canStop(item)}
                     beforeTitle=${beforeTitle}
                     afterTitle=${afterTitle}
                     hasTwin=${isActiveJob(item) && group.items.some((other) => other !== item && nameOf(other) === nameOf(item))}
@@ -774,7 +774,7 @@ export function ActivityView({
   snapshot,
   link,
   nodeInfo,
-  allowedSet,
+  allowedOnMachine,
   settings,
   wide,
   deviceNoun = 'phone',
@@ -800,7 +800,7 @@ export function ActivityView({
   const localNode = nodeInfo?.node || 'this node';
   const technical = Boolean(settings?.technical);
   const [act, actionNotice] = useAction(technical);
-  const canCancel = allowedSet ? allowedSet.has('job.cancel') : true;
+  const canStop = (job) => allowedOnMachine(job.machine)?.has('job.cancel') ?? true;
   const canControlTransfers = typeof link?.transferControl === 'function';
 
   const targetNames = useMemo(() => {
@@ -988,7 +988,7 @@ export function ActivityView({
       nodeName=${localNode}
       jobId=${selected.id}
       link=${link}
-      allowedSet=${allowedSet}
+      allowedSet=${allowedOnMachine(selected.machine)}
       technical=${technical}
       showTitle=${showTitle}
       onObserveTransferJobs=${onObserveTransferJobs}
@@ -1017,7 +1017,7 @@ export function ActivityView({
               includeMachine=${targetNames.length + awayNames.length > 1}
               technical=${technical}
               deviceNoun=${deviceNoun}
-              canCancel=${canCancel}
+              canStop=${canStop}
               canControlTransfers=${canControlTransfers}
               selectedKey=${wide && selected ? jobKey(selected) : ''}
               hideFirstLabel=${wide}

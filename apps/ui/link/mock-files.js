@@ -93,6 +93,20 @@ export const FILES_EXTRA_TOOLS = [
     },
   },
   {
+    name: 'fs.write',
+    effect: 'write',
+    description: 'Write a file: create it, replace it, or append to it.',
+    input_schema: {
+      type: 'object',
+      required: ['path', 'content'],
+      properties: {
+        path: { type: 'string' },
+        content: { type: 'string' },
+        mode: { type: 'string', enum: ['create', 'overwrite', 'append'], default: 'create' },
+      },
+    },
+  },
+  {
     name: 'fs.copy',
     effect: 'write',
     description: 'Copy a file or folder on the same machine.',

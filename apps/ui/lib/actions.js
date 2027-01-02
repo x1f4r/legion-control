@@ -130,14 +130,15 @@ const POWER_ALIASES = {
 
 /**
  * Everything "Jump to" finds. `home` entries are listed before anything is typed; the rest appear
- * once the query names them. An entry has an `href` to open, a `power` choice to confirm, or a
- * `run` name the caller carries out.
+ * once the query names them. `allowedOnMachine(name)` are the tools this device may use there. An
+ * entry has an `href` to open, a `power` choice to confirm, or a `run` name the caller carries out.
  */
 export function jumpIndex({
   deviceNoun = 'device',
   machines = [],
   tools = [],
   allowedSet = null,
+  allowedOnMachine = () => allowedSet,
   whoami = null,
   showOffline = true,
   technical = false,
@@ -148,6 +149,10 @@ export function jumpIndex({
   const go = (id, title, icon, route, rest = {}) => add({ id, title, icon, href: routeHref(route), ...rest });
   const actions = resolveActions({ tools, allowedSet, whoami });
   const action = (id) => actions.find((a) => a.id === id && a.allowed) || null;
+  const offers = (machine, id) => {
+    const tool = actions.find((a) => a.id === id)?.tool;
+    return Boolean(tool) && (allowedOnMachine(machine.name)?.has(tool) ?? true);
+  };
   const listed = machines.filter((m) => showOffline || m.reachable || m.asking || m.status === 'asking');
 
   for (const m of listed) {
@@ -183,7 +188,7 @@ export function jumpIndex({
   }
 
   for (const m of listed) {
-    for (const c of powerChoices(m, { allowedSet }).items) {
+    for (const c of powerChoices(m, { allowedSet: m.reachable ? allowedOnMachine(m.name) : allowedSet }).items) {
       if (c.reason) continue;
       add({
         id: `p:${m.name}:${c.key}`,
@@ -194,10 +199,10 @@ export function jumpIndex({
       });
     }
     if (!m.reachable) continue;
-    if (action('browse')) go(`f:${m.name}`, `Files on ${m.name}`, 'files', { section: 'files', view: 'folder', machine: m.name }, { aliases: 'browse folders' });
-    if (action('command')) go(`c:${m.name}`, `Run a command on ${m.name}`, 'actions', { section: 'machines', machine: m.name, tab: 'command' }, { aliases: 'terminal shell' });
-    if (action('services')) go(`s:${m.name}`, `Services on ${m.name}`, 'gear', { section: 'machines', machine: m.name, tab: 'services' }, { aliases: 'daemon' });
-    if (action('projects')) go(`j:${m.name}`, `Projects on ${m.name}`, 'archive', { section: 'machines', machine: m.name, tab: 'projects' }, { aliases: 'git pull tasks' });
+    if (offers(m, 'browse')) go(`f:${m.name}`, `Files on ${m.name}`, 'files', { section: 'files', view: 'folder', machine: m.name }, { aliases: 'browse folders' });
+    if (offers(m, 'command')) go(`c:${m.name}`, `Run a command on ${m.name}`, 'actions', { section: 'machines', machine: m.name, tab: 'command' }, { aliases: 'terminal shell' });
+    if (offers(m, 'services')) go(`s:${m.name}`, `Services on ${m.name}`, 'gear', { section: 'machines', machine: m.name, tab: 'services' }, { aliases: 'daemon' });
+    if (offers(m, 'projects')) go(`j:${m.name}`, `Projects on ${m.name}`, 'archive', { section: 'machines', machine: m.name, tab: 'projects' }, { aliases: 'git pull tasks' });
     go(`a:${m.name}`, `Activity on ${m.name}`, 'activity', { section: 'machines', machine: m.name, tab: 'activity' }, { aliases: 'jobs' });
   }
 

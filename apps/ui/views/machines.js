@@ -250,6 +250,7 @@ export function MachinesView({
   onRegisterRefresh = null,
   nodeInfo,
   allowedSet,
+  allowedOnMachine,
   settings,
   files,
   projects = null,
@@ -424,6 +425,7 @@ export function MachinesView({
                 onRegisterRefresh=${onRegisterRefresh}
                 nodeInfo=${nodeInfo}
                 allowedSet=${allowedSet}
+                allowedOnMachine=${allowedOnMachine}
                 settings=${settings}
                 files=${files}
                 projects=${projects}
@@ -454,6 +456,7 @@ export function MachinesView({
         onRegisterRefresh=${onRegisterRefresh}
         nodeInfo=${nodeInfo}
         allowedSet=${allowedSet}
+        allowedOnMachine=${allowedOnMachine}
         settings=${settings}
         files=${files}
         wakePending=${Boolean(wakePendingSet?.has(selectedMachine.name))}
