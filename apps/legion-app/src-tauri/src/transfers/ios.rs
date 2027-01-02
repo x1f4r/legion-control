@@ -7,7 +7,8 @@
 //!   where it stays until its upload is done, cancelled or gone from the history, also across a
 //!   restart.
 //! - Transfers go on for as long as iOS lets an app run after it left the screen, then pause, and
-//!   resume when the app returns.
+//!   resume when the app returns. When all that is left waits for a silent machine, that time ends
+//!   early and a notification says so.
 
 use std::collections::HashSet;
 use std::fs;
@@ -33,6 +34,9 @@ use crate::transfers::{
     QueueNotificationSummary, TransferDirection, TransferManager, TransferPlatform,
     UploadByteSource,
 };
+
+/// The notification about transfers that wait for a silent machine.
+const WAITING_NOTICE: &str = "waiting";
 
 /// iOS and iPadOS implementation of [`TransferPlatform`].
 pub struct IosTransferPlatform {
@@ -149,6 +153,7 @@ impl IosTransferPlatform {
     /// The app is back, so transfers need no borrowed time and paused ones go on.
     pub fn entered_foreground(&self) {
         self.end_background();
+        ios_bridge::tell("withdrawNotice", json!({ "tag": WAITING_NOTICE }));
         if let Some(manager) = self.manager() {
             manager.resume_paused_for(PauseReason::Background);
         }
@@ -389,9 +394,17 @@ impl TransferPlatform for IosTransferPlatform {
     }
 
     fn on_queue_updated(&self, summary: QueueNotificationSummary) {
-        if summary.active_count == 0 && summary.cancelling_count == 0 {
-            self.end_background();
+        if summary.active_count > 0 || summary.cancelling_count > 0 {
+            return;
         }
+        // Without borrowed time iOS stops the app, and what waits for a silent machine with it.
+        if summary.can_pause && self.in_background.load(Ordering::Acquire) {
+            ios_bridge::tell(
+                "notify",
+                json!({ "tag": WAITING_NOTICE, "title": summary.title, "text": summary.detail }),
+            );
+        }
+        self.end_background();
     }
 
     fn on_transfer_completed(&self, transfer: &DeviceTransfer) {

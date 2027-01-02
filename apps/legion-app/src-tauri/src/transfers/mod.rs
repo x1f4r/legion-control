@@ -66,11 +66,17 @@ pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 /// How long a machine may keep a place without an answer while another one's work waits for it.
 const PLACE_PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
 
-/// How often a machine that fell silent is asked whether it is back.
-const SILENT_ASK_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 30_000 });
+/// How long a machine that fell silent is left alone at least before it is asked whether it is back.
+const SILENT_ASK_BREAK: Duration = Duration::from_millis(if cfg!(test) { 30 } else { 1_000 });
+
+/// How long that break gets while it stays silent.
+const SILENT_ASK_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 900 } else { 30_000 });
 
 /// How long its answer to that may take.
 const SILENT_ASK_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
+
+/// Said where nothing goes on without the app.
+const OPEN_TO_GO_ON: &str = "Open Legion to go on.";
 
 /// Maximum session-scoped upload handles retained in memory at once.
 const MAX_PICKED_UPLOAD_HANDLES: usize = 128;
@@ -974,6 +980,8 @@ pub struct TransferManager {
     /// each other's machine.
     cleanup_locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     schedule_notify: Notify,
+    /// Wakes the tasks that ask the machines in [`QueueState::silent`].
+    ask_silent: watch::Sender<()>,
     place_notify: Notify,
     cleanup_notify: Notify,
     scheduler_started: AtomicBool,
@@ -1226,6 +1234,7 @@ impl TransferManager {
             persist_lock: Mutex::new(0),
             cleanup_locks: Mutex::new(HashMap::new()),
             schedule_notify: Notify::new(),
+            ask_silent: watch::Sender::new(()),
             place_notify: Notify::new(),
             cleanup_notify: Notify::new(),
             scheduler_started: AtomicBool::new(false),
@@ -1243,9 +1252,11 @@ impl TransferManager {
     }
 
     /// Starts the background scheduler and cancellation-cleanup loops on the active Tokio runtime
-    /// and resumes any queued or cancelling transfers loaded from disk.
+    /// and resumes any queued or cancelling transfers loaded from disk. Called again for
+    /// what a person adds or resumes.
     pub fn start(self: &Arc<Self>) {
         if self.scheduler_started.swap(true, Ordering::SeqCst) {
+            self.ask_silent_machines();
             self.schedule_notify.notify_one();
             self.cleanup_notify.notify_one();
             return;
@@ -1407,9 +1418,16 @@ impl TransferManager {
         updated
     }
 
-    /// Notifies the queue that network meter status changed (e.g. from Android
+    /// Asks the machines that fell silent now whether they are back: a person or the network gave
+    /// a reason to expect it.
+    pub fn ask_silent_machines(&self) {
+        self.ask_silent.send_replace(());
+    }
+
+    /// Notifies the queue that the network or its meter status changed (e.g. from Android
     /// `ConnectivityManager`).
     pub fn on_network_changed(self: &Arc<Self>, unmetered_wifi: bool) {
+        self.ask_silent_machines();
         let mut to_cancel = Vec::new();
         let mut changed = false;
         {
@@ -4806,13 +4824,25 @@ impl TransferManager {
         }
     }
 
-    /// Asks a machine that fell silent now and then. What is queued for it goes on once it answers.
+    /// Asks a machine that fell silent now and then, and at [`Self::ask_silent_machines`]. What is
+    /// queued for it goes on once it answers.
     async fn ask_until_it_answers(self: Arc<Self>, machine: String) {
+        let mut wanted = self.ask_silent.subscribe();
+        let mut pause = SILENT_ASK_BREAK;
         loop {
-            tokio::select! {
+            let time_to_ask = async {
+                tokio::time::sleep(SILENT_ASK_BREAK).await;
+                tokio::time::timeout(pause, wanted.changed()).await.is_ok()
+            };
+            pause = tokio::select! {
                 () = self.shutdown_token.cancelled() => return,
-                () = tokio::time::sleep(SILENT_ASK_INTERVAL) => {}
-            }
+                // It, or the network here, may need a moment more.
+                is_wanted = time_to_ask => if is_wanted {
+                    SILENT_ASK_BREAK
+                } else {
+                    (pause * 2).min(SILENT_ASK_INTERVAL)
+                },
+            };
             let needed = {
                 let guard = self
                     .state
@@ -4822,8 +4852,15 @@ impl TransferManager {
                     r.transfer.machine == machine && r.transfer.state == TransferState::Queued
                 })
             };
-            if !needed || self.answers(&machine, &self.shutdown_token).await {
+            if !needed {
                 break;
+            }
+            tokio::select! {
+                is_back = self.answers(&machine, &self.shutdown_token) => if is_back {
+                    break;
+                },
+                // What was asked before the change may get no answer any more.
+                _ = wanted.changed() => wanted.mark_changed(),
             }
         }
         self.state
@@ -5400,8 +5437,14 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
             }
             n => format!("{n} transfers waiting"),
         };
+        // Once nothing else is at work either, a phone stops the app.
+        let detail = if active.is_empty() && cancelling.is_empty() {
+            OPEN_TO_GO_ON.to_owned()
+        } else {
+            format_progress_line(bytes_done, bytes_total)
+        };
         let only = (focus.len() == 1).then(|| first.id.clone());
-        (title, format_progress_line(bytes_done, bytes_total), only)
+        (title, detail, only)
     } else if active.len() == 1 {
         let t = active[0];
         let heading = match t.direction {
@@ -5733,6 +5776,8 @@ mod tests {
         cancel_mid_put_with_progress_remaining: usize,
         pub(super) drop_mid_put_no_progress: bool,
         stat_calls: AtomicUsize,
+        /// How often it was asked for its version, answered or not.
+        version_calls: AtomicUsize,
         put_requests: Mutex<Vec<Value>>,
         active_streams: AtomicUsize,
         max_concurrent_observed: AtomicUsize,
@@ -6227,6 +6272,9 @@ mod tests {
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
                                 let mut st = remote.lock().unwrap();
+                                if tool == "meta.version" {
+                                    st.version_calls.fetch_add(1, Ordering::SeqCst);
+                                }
                                 if st.silent || (st.hold_hash && tool == "fs.hash") {
                                     drop(st);
                                     line.clear();
@@ -7843,6 +7891,7 @@ mod tests {
         assert!(fs::metadata(mgr.part_path(&down)).unwrap().len() > 0);
         let summary = mgr.notification_summary();
         assert_eq!(summary.title, "3 transfers waiting for tower");
+        assert_eq!(summary.detail, "Open Legion to go on.");
         assert_eq!((summary.active_count, summary.paused_count), (0, 4));
         assert!(summary.can_pause && !summary.can_resume);
 
@@ -7863,6 +7912,82 @@ mod tests {
         let kept = wait_for_state(&mgr, &paused, |_| true).await;
         assert_eq!(kept.state, TransferState::Paused);
         assert_eq!(kept.paused_reason, Some(PauseReason::User));
+        mgr.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_machine_is_asked_at_once_when_wanted_but_never_without_a_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, tower, _) = silent_tower_and_pi(dir.path());
+        tower.lock().unwrap().silent = true;
+        let file = PickedUploadFile {
+            local_path: "/a".into(),
+            name: "a".into(),
+            size: 9,
+            mime: None,
+        };
+        let rec = new_upload_record("a".into(), "tower", "/up", file, "", false, None);
+        {
+            let mut guard = mgr.state.lock().unwrap();
+            guard.items.push(rec);
+            guard.silent.insert("tower".into());
+        }
+        let asker = tokio::spawn(Arc::clone(&mgr).ask_until_it_answers("tower".into()));
+        let asked = || {
+            let st = tower.lock().unwrap();
+            st.version_calls.swap(0, Ordering::SeqCst)
+        };
+
+        // Less and less often.
+        tokio::time::sleep(SILENT_ASK_INTERVAL * 5).await;
+        asked();
+        tokio::time::sleep(SILENT_ASK_INTERVAL * 20).await;
+        assert!((10..=20).contains(&asked()));
+
+        // However often it is wanted, a break lies between two tries.
+        for _ in 0..100 {
+            mgr.ask_silent_machines();
+            tokio::time::sleep(SILENT_ASK_BREAK / 10).await;
+        }
+        let often = asked();
+        assert!((5..=11).contains(&often), "{often}");
+
+        // Back right after a try that nobody answered.
+        tokio::time::sleep(SILENT_ASK_INTERVAL * 5).await;
+        asked();
+        while asked() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tower.lock().unwrap().silent = false;
+        mgr.ask_silent_machines();
+        tokio::time::sleep(SILENT_ASK_BREAK * 2).await;
+        assert!(asker.is_finished());
+        assert!(mgr.state.lock().unwrap().silent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_or_resumed_transfer_and_another_network_ask_the_silent_machines() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, _, _) = silent_tower_and_pi(dir.path());
+        mgr.start();
+        let mut wanted = mgr.ask_silent.subscribe();
+        let mut was_wanted = move || {
+            let was = wanted.has_changed().unwrap();
+            wanted.mark_unchanged();
+            was
+        };
+        let id = download(&mgr, "tower", "a").await;
+        assert!(was_wanted());
+        mgr.control(&id, TransferControlAction::Pause)
+            .await
+            .unwrap();
+        assert!(!was_wanted());
+        mgr.control(&id, TransferControlAction::Resume)
+            .await
+            .unwrap();
+        assert!(was_wanted());
+        mgr.on_network_changed(true);
+        assert!(was_wanted());
         mgr.shutdown();
     }
 

@@ -545,6 +545,25 @@ pub fn create_main_webview_window(app: &tauri::AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// The person is back in the app on a phone or tablet: what the system may have cut off meanwhile
+/// is set up anew, and the transfers go on.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn came_back(app: &tauri::AppHandle) {
+    if let Some(backend) = app.try_state::<SharedBackend>() {
+        backend.0.note_resumed();
+    }
+    if let Some(content) = app.try_state::<SharedContentServer>() {
+        content.0.on_app_resumed();
+    }
+    #[cfg(target_os = "ios")]
+    if let Some(platform) = app.try_state::<SharedIosTransferPlatform>() {
+        platform.0.entered_foreground();
+    }
+    if let Some(transfers) = app.try_state::<SharedTransfers>() {
+        transfers.0.ask_silent_machines();
+    }
+}
+
 /// Connects to the active machine in the background, so that the interface's first question, once
 /// the web view has loaded it, finds the connection open or well on its way. Not on a phone: its
 /// first `Resumed` sets every session aside, and Android may still have to ask for the network.
@@ -1046,16 +1065,7 @@ pub fn run() {
             ..
         } => {
             mobile_suspended.store(false, Ordering::Release);
-            if let Some(backend) = app_handle.try_state::<SharedBackend>() {
-                backend.0.note_resumed();
-            }
-            if let Some(content) = app_handle.try_state::<SharedContentServer>() {
-                content.0.on_app_resumed();
-            }
-            #[cfg(target_os = "ios")]
-            if let Some(platform) = app_handle.try_state::<SharedIosTransferPlatform>() {
-                platform.0.entered_foreground();
-            }
+            came_back(app_handle);
         }
         #[cfg(target_os = "ios")]
         RunEvent::WindowEvent {
@@ -1066,15 +1076,16 @@ pub fn run() {
             // (`sceneDidBecomeActive`) without entering background, `WindowEvent::Resumed` does
             // not fire; still recover the listener and resume background-paused transfers.
             if mobile_suspended.swap(false, Ordering::AcqRel) {
-                if let Some(backend) = app_handle.try_state::<SharedBackend>() {
-                    backend.0.note_resumed();
-                }
-                if let Some(content) = app_handle.try_state::<SharedContentServer>() {
-                    content.0.on_app_resumed();
-                }
-                if let Some(platform) = app_handle.try_state::<SharedIosTransferPlatform>() {
-                    platform.0.entered_foreground();
-                }
+                came_back(app_handle);
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        RunEvent::WindowEvent {
+            event: WindowEvent::Focused(true),
+            ..
+        } => {
+            if let Some(transfers) = app_handle.try_state::<SharedTransfers>() {
+                transfers.0.ask_silent_machines();
             }
         }
         RunEvent::ExitRequested { code, api, .. } => {
