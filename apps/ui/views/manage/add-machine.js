@@ -5,7 +5,7 @@ import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { canJoinFleet, machineProblems, makeSure, nameFromAddress, readMachineEntry, toMachineName } from '../../lib/manage.js';
 import { leaveScreen } from '../../lib/history.js';
 import { routeHref } from '../../lib/route.js';
-import { Notice, Sheet } from '../common.js';
+import { Notice, Sheet, UnreadNotice, useCutOff } from '../common.js';
 import { change, sayLate, useChanges, useReadAgain } from '../kept.js';
 import { FormSheet, TextField, Waiting } from './parts.js';
 
@@ -20,6 +20,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
   const [error, setError] = useState(null);
   const [form, setForm] = useState(null);
   const [joining, setJoining] = useState(null);
+  const cutOff = useCutOff();
   const alive = useRef(true);
   // The machine pressed last, which is the one whose sheet opens.
   const asked = useRef(null);
@@ -124,9 +125,9 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
 
   return html`
     <div class="manage">
-      ${error ? html`<${Notice} error=${error} onRetry=${load} />` : null}
+      ${error ? html`<${UnreadNotice} error=${error} onRetry=${load} alone=${!listed} />` : null}
       ${found === null
-        ? html`<${Waiting} rows=${2}>Looking on your tailnet…<//>`
+        ? error ? null : html`<${Waiting} rows=${2}>Looking on your tailnet…<//>`
         : nearby.length > 0
           ? html`
               <p class="label">On your tailnet</p>
@@ -134,7 +135,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
                 ${nearby.map(
                   (c) => html`
                     <div key=${c.ssh} class="row">
-                      <span class=${c.online ? 'dot' : 'dot off'} aria-hidden="true"></span>
+                      <span class=${c.online && !cutOff ? 'dot' : 'dot off'} aria-hidden="true"></span>
                       <span class="body">
                         <span class="title">${c.name}</span>
                         <span class="sub">${c.online ? osName(c.os) : `${osName(c.os)}, off`}</span>

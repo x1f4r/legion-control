@@ -34,9 +34,10 @@ import {
 import { buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
 import { TEXT_CHUNK_BYTES, textPage } from '../lib/text-reader.js';
 import { followTransfers } from '../lib/transfers.js';
+import { isSilence } from '../lib/fleet.js';
 import { formatBytePair, formatBytes, formatRelativeTime } from '../lib/format.js';
 import { createFullscreenController, formatSpeed, PLAYBACK_SPEEDS, queueNeighbors } from '../lib/player.js';
-import { Choices, Meter, Sheet, writeClipboard } from './common.js';
+import { Choices, CutOff, Meter, Sheet, useAskAgain, useCutOff, writeClipboard } from './common.js';
 import { FileNameSingle } from './file-name.js';
 import { sayLate } from './kept.js';
 import { MusicPlayer, VideoPlayer } from './player.js';
@@ -196,6 +197,7 @@ export function FilesViewer({
   link,
   capsStore = null,
   caps,
+  capsError = null,
   musicController = null,
   musicState = null,
   transitionFromRect = null,
@@ -294,6 +296,21 @@ export function FilesViewer({
   const mediaError = managedAudio ? (activeMusicMatches ? musicState.mediaError : null) : activeMedia.error;
 
   const activeText = textState.key === fileKey ? textState : {};
+  // Why the file did not come stays said while it is asked for again.
+  const unreadRef = useRef(null);
+  const isUnknown = caps?.known === false;
+  const isTextLoading = (category === 'text' || isExtensionlessProbe) && !activeText.first && !activeText.binary;
+  const failure = mediaError || activeText.error || (isUnknown ? capsError : null);
+  let unread = null;
+  if (failure) unread = isSilence(failure) && !(managedAudio && mediaError) ? failure : null;
+  else if (unreadRef.current?.key === fileKey && (isUnknown || mediaLoading || isTextLoading)) {
+    unread = unreadRef.current.error;
+  } else unreadRef.current = null;
+  useAskAgain(unread, () => {
+    unreadRef.current = { key: fileKey, error: unread };
+    askAnew();
+  });
+  const cutOff = useCutOff();
   const isViewerNotFound = isFileNotFoundError(mediaError) || isFileNotFoundError(activeText.error);
 
   useEffect(() => {
@@ -1028,8 +1045,19 @@ export function FilesViewer({
         });
         return true;
       }
-    } catch {
+    } catch (err) {
       if (signal?.aborted || activeFileKeyRef.current !== targetKey) return true;
+      if (isSilence(err)) {
+        setMediaState({
+          key: targetKey,
+          url: null,
+          loading: false,
+          error: classifyMintError(err),
+          isFreshAddress: false,
+          isMachinePreview: false,
+        });
+        return true;
+      }
     }
     return false;
   }
@@ -1167,7 +1195,7 @@ export function FilesViewer({
         })
         .catch((err) => {
           if (ctrl.signal.aborted || activeFileKeyRef.current !== targetKey) return;
-          setTextState(isExtensionlessProbe ? { key: targetKey, binary: true } : { key: targetKey, error: err });
+          setTextState(isExtensionlessProbe && !isSilence(err) ? { key: targetKey, binary: true } : { key: targetKey, error: err });
         });
     } else if (skipMediaPlayer) {
       // Known-unplayable formats (e.g. WMA, MIDI, AVI, WMV, FLV, RM) skip mounting a player
@@ -1357,8 +1385,9 @@ export function FilesViewer({
     capsStore,
   ]);
 
-  const useVideoPlayer = category === 'video' && !skipMediaPlayer && !mediaError;
-  const useMusicPlayer = category === 'audio' && !skipMediaPlayer && !mediaError;
+  const isAway = Boolean(unread || cutOff);
+  const useVideoPlayer = category === 'video' && !skipMediaPlayer && !mediaError && !(isAway && !mediaUrl);
+  const useMusicPlayer = category === 'audio' && !skipMediaPlayer && !mediaError && !(isAway && isUnknown);
   const usingCustomPlayer = useVideoPlayer || useMusicPlayer;
   const isViewerFullscreen = Boolean(
     fullscreenState.active && (fullscreenState.source === 'button' || fullscreenState.source === 'rotation'),
@@ -1468,6 +1497,12 @@ export function FilesViewer({
       musicController.retry();
       return;
     }
+    unreadRef.current = null;
+    askAnew();
+  }
+
+  function askAnew() {
+    if (isUnknown) capsStore?.ensure(machine).catch(() => {});
     recoveryRef.current = { key: fileKey, lastAttemptAt: 0, inFlight: false };
     pendingResumeRef.current = null;
     setRetryNonce((n) => n + 1);
@@ -2361,6 +2396,7 @@ export function FilesViewer({
       const failed = describeOpenError();
       return renderCard(failed.said, { hint: failed.hint, live: true, actions: failed.actions.slice(0, 2) });
     }
+    if (cutOff && (actions.length || isUnknown)) return html`<${CutOff} />`;
     return renderCard(said, { hint, actions });
   }
 
@@ -2452,6 +2488,8 @@ export function FilesViewer({
   }
 
   function renderWaiting() {
+    if (cutOff) return html`<${CutOff} />`;
+    if (unread) return renderErrorCard(unread);
     return html`<span class="viewer-wait" role="status"><span class="viewer-hidden-label">Loading…</span></span>`;
   }
 
@@ -2506,7 +2544,7 @@ export function FilesViewer({
       `;
     }
 
-    return renderFileCard(facts.join(', '));
+    return unread ? renderErrorCard(unread) : renderFileCard(facts.join(', '));
   }
 
   // One line over the content: the fetch for another app, why it failed, or a short confirmation.

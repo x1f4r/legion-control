@@ -3,7 +3,7 @@
 import { html, useState } from '../../vendor/preact-htm.js';
 import { describeTokenExpiry, describeTokenRights, makeSure, principalRole } from '../../lib/manage.js';
 import { formatRelativeTime } from '../../lib/format.js';
-import { Choices, CopyButton, Notice, QrCode, Sheet } from '../common.js';
+import { Choices, CopyButton, QrCode, Sheet, UnreadNotice } from '../common.js';
 import { OwnerSwitch } from '../connection-parts.js';
 import { change, keepState, sayLate, useChanges } from '../kept.js';
 import { describeUnread, usePolicies, withAccess } from './access.js';
@@ -170,7 +170,7 @@ function TokenForm({ link, tools, places, machines, node, taken, onClose, onMake
         <${Choices} className="seg" aria-labelledby="token-lasts" options=${LASTS} value=${lasts} onChange=${setLasts} />
       </div>
       ${error
-        ? html`<${Notice} error=${error} onRetry=${readRoles} />`
+        ? html`<${UnreadNotice} error=${error} onRetry=${readRoles} />`
         : roles?.length === 0
           ? html`<p>Only an owner can make a token.</p>`
           : roles

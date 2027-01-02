@@ -2,7 +2,7 @@
 
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { Choices, CopyButton, Notice, QrCode } from './common.js';
+import { Choices, CopyButton, Notice, QrCode, UnreadNotice } from './common.js';
 import { Facts, LIST_HREF, Outcome, OwnerSwitch, RoleChoice } from './connection-parts.js';
 import { sayLate } from './kept.js';
 import { describeRolePlain } from '../lib/activity.js';
@@ -81,9 +81,8 @@ export function InvitePage({
       return;
     }
     let alive = true;
-    setCatalog({ status: 'loading', node: targetNode, tools: [], error: null });
-    setTargetWhoami(null);
-    setTargetDevices([]);
+    // What a new try finds replaces what is there; another machine starts anew.
+    setCatalog((prev) => (prev.node === targetNode ? prev : { status: 'loading', node: targetNode, tools: [], error: null }));
 
     const toolsPromise = capsStore
       ? capsStore.ensure(targetNode).then(
@@ -102,9 +101,7 @@ export function InvitePage({
         .catch(() => null),
     ]).then(([toolsRes, whoamiRes]) => {
       if (!alive) return;
-      if (whoamiRes && (!whoamiRes.node || whoamiRes.node === targetNode)) {
-        setTargetWhoami(whoamiRes);
-      }
+      setTargetWhoami(whoamiRes && (!whoamiRes.node || whoamiRes.node === targetNode) ? whoamiRes : null);
       if (toolsRes.ok && toolsRes.list.length > 0) {
         setCatalog({ status: 'ready', node: targetNode, tools: toolsRes.list, error: null });
       } else {
@@ -188,7 +185,7 @@ export function InvitePage({
       return;
     }
     let alive = true;
-    setRolesStatus('loading');
+    setRolesStatus((prev) => (prev === 'failed' ? prev : 'loading'));
     setNodeRoles(null);
     setPolicy(null);
 
@@ -245,7 +242,7 @@ export function InvitePage({
     return () => {
       alive = false;
     };
-  }, [link, targetNode, targetToolsReady, hasAllowOwner, roleProp, hasDeviceRolesTool, canReadPolicy]);
+  }, [link, targetNode, targetToolsReady, hasAllowOwner, roleProp, hasDeviceRolesTool, canReadPolicy, attempt]);
 
   const roleOptions = useMemo(() => {
     if (Array.isArray(nodeRoles)) return nodeRoles;
@@ -564,10 +561,12 @@ export function InvitePage({
           ? html`<p class="hint" role="status">Asking ${where}…</p>`
           : catalog.status === 'error'
             ? html`
-                <${Notice}
+                <${UnreadNotice}
+                  error=${catalog.error || {}}
                   title=${`Could not read what ${where} supports right now.`}
                   hint=${technical && catalog.error?.message ? catalog.error.message : null}
                   onRetry=${tryAgain}
+                  alone=${true}
                 />
               `
             : html`<${Notice} title=${`${where} does not offer device invites for this account.`} />`}
@@ -609,7 +608,7 @@ export function InvitePage({
                   />
                 `
               : rolesStatus === 'failed'
-                ? html`<${Notice} error=${rolesError} onRetry=${tryAgain} />`
+                ? html`<${UnreadNotice} error=${rolesError} onRetry=${tryAgain} />`
               : roleOptions.length > 0
                 ? html`
                     <${RoleChoice}

@@ -90,14 +90,16 @@ export function defaultShareFolder({ machine, memory = null, whoami = null } = {
 // ── Machines ────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * How a machine stands for this share: `on`, `off`, `checking`, or `unable` (its role here has no
- * fs.write). A machine whose role is not known yet stays selectable; the send tells the truth.
+ * How a machine stands for this share: `on`, `off`, `checking`, `silent` (it did not answer
+ * but may be on), or `unable` (its role here has no fs.write). A machine whose role is not known
+ * yet stays selectable; the send tells the truth.
  */
 export function shareMachineStatus(machine, caps = null) {
   const allowed = caps?.allowedSet;
   if (caps?.known && allowed && typeof allowed.has === 'function' && !allowed.has(SHARE_WRITE_TOOL)) {
     return 'unable';
   }
+  if (machine?.unanswered) return 'silent';
   if (machine?.status === 'offline' || (machine?.reachable === false && !machine?.asking && machine?.status !== 'asking')) {
     return 'off';
   }
@@ -105,7 +107,7 @@ export function shareMachineStatus(machine, caps = null) {
   return 'on';
 }
 
-const STATUS_RANK = { on: 0, checking: 0, off: 1, unable: 2 };
+const STATUS_RANK = { on: 0, checking: 0, silent: 0, off: 1, unable: 2 };
 
 /**
  * Machine rows for the TO group: this computer is never listed, then reachable and able first,
@@ -136,7 +138,7 @@ export function shareMachineRows(machines, capsFor = () => null, frozenOrder = n
 /** True once no machine is still being asked for its status. */
 export function firstStatusPassEnded(machines) {
   const list = Array.isArray(machines) ? machines : [];
-  return list.length > 0 && !list.some((m) => m && (m.asking || m.status === 'asking'));
+  return list.length > 0 && !list.some((m) => m && !m.unanswered && (m.asking || m.status === 'asking'));
 }
 
 /**
@@ -172,6 +174,8 @@ export function machineSubLine(status, { deviceNoun = 'phone' } = {}) {
   switch (status) {
     case 'on':
       return 'On';
+    case 'silent':
+      return 'Not reachable';
     case 'off':
       return 'Off';
     case 'unable':
@@ -320,7 +324,7 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
       return { ...base, kind: 'sending', preparing: true, preparedBytes };
     }
     const stopping = active.length > 0 && active.every((t) => t.state === 'cancelling');
-    return { ...base, kind: 'sending', preparing: false, stopping, waiting: targetStatus === 'off' };
+    return { ...base, kind: 'sending', preparing: false, stopping, waiting: targetStatus === 'off' || targetStatus === 'silent' };
   }
 
   if (failed.length > 0) {

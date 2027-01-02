@@ -3,7 +3,7 @@
 import { html, useState } from '../../vendor/preact-htm.js';
 import { agentTitle, joinNames, makeSure, principalRole } from '../../lib/manage.js';
 import { shortAccess } from '../../lib/settings.js';
-import { Notice } from '../common.js';
+import { UnreadNotice } from '../common.js';
 import { Lines, OwnerSwitch } from '../connection-parts.js';
 import { change, useChanges } from '../kept.js';
 import { describeUnread, usePolicies, withAccess } from './access.js';
@@ -140,7 +140,7 @@ function ConnectSheet({ machine, agent, machines, link, tools, onClose }) {
       }}
     >
       ${error
-        ? html`<${Notice} error=${error} onRetry=${readRoles} />`
+        ? html`<${UnreadNotice} error=${error} onRetry=${readRoles} />`
         : roles && roles.length === 0
           ? html`<p>Only an owner can connect an agent.</p>`
           : roles && isKnown

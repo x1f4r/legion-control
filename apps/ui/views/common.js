@@ -1,10 +1,11 @@
 // Shared UI primitives: meters, notices, waiting and empty states, buttons that copy or ask twice,
 // output panes, swipe rows, menus, sheets, and the result viewer.
 
-import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { createContext, html, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import { machineRefused } from '../lib/activity.js';
 import { formatErrorForDisplay } from '../lib/errors.js';
+import { isSilence } from '../lib/fleet.js';
 import { openDialog } from '../lib/history.js';
 import { clampPct, cleanOutput, formatElapsed, meterLevel, tokenizeCode } from '../lib/format.js';
 import { classifyRowSwipe } from '../lib/gestures.js';
@@ -110,6 +111,7 @@ export function Loading({ label = 'Loading', rows = 4 }) {
     const timer = window.setTimeout(() => setSaid(true), 400);
     return () => window.clearTimeout(timer);
   }, []);
+  if (useCutOff()) return html`<${CutOff} />`;
   return html`
     <div class="loading">
       <p class="sr-only" role="status">${said ? label : ''}</p>
@@ -120,19 +122,56 @@ export function Loading({ label = 'Loading', rows = 4 }) {
   `;
 }
 
+/**
+ * Set by app.js while this device reaches no machine at all: what asks them again. Then the app says so
+ * once, and no screen repeats it for what it could not read. Null otherwise, and in a sheet, which
+ * covers where it is said.
+ */
+export const CutOffContext = createContext();
+export const useCutOff = () => useContext(CutOffContext) || null;
+
+/** Says that no machine can be reached: in place of what a screen has nothing of, or else as a bar below it. */
+export function CutOff({ bar = false }) {
+  const ask = useCutOff();
+  const [busy, setBusy] = useState(false);
+  const alive = useRef(true);
+  useEffect(() => () => {
+    alive.current = false;
+  }, []);
+  async function onClick() {
+    setBusy(true);
+    await ask();
+    if (alive.current) setBusy(false);
+  }
+  return html`
+    <div class=${bar ? 'cut-bar' : 'empty cut-off'} role="status">
+      <strong>No machine can be reached right now.</strong>
+      <button type="button" class="btn small" disabled=${busy} aria-busy=${busy ? 'true' : undefined} onClick=${onClick}>Try again</button>
+    </div>
+  `;
+}
+
 /** False where asking again brings the same answer. */
 export const canAskAgain = (error) => error.code !== 'denied' && error.code !== 'not_found';
 
 /**
  * While something could not be read, asks for it again, less and less often, so what was said about
- * it goes with its cause. Nothing is asked while nobody sees it.
+ * it goes with its cause. Nothing is asked while nobody sees it, or while no machine can be reached:
+ * then it is asked as soon as one can.
  */
 export function useAskAgain(error, ask) {
   const asking = Boolean(error) && canAskAgain(error);
+  const isSilent = asking && isSilence(error);
+  const context = useContext(CutOffContext);
+  const cutOff = Boolean(context);
+  const held = useRef(false);
   const askRef = useRef(ask);
   askRef.current = ask;
   useEffect(() => {
-    if (!asking) return undefined;
+    if (!asking || cutOff) {
+      held.current = asking;
+      return undefined;
+    }
     let timer = null;
     const later = (wait) => {
       timer = window.setTimeout(() => {
@@ -144,19 +183,29 @@ export function useAskAgain(error, ask) {
       window.clearTimeout(timer);
       if (!document.hidden) later(5000);
     };
+    if (held.current) askRef.current();
+    held.current = false;
     start();
     document.addEventListener('visibilitychange', start);
     return () => {
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', start);
     };
-  }, [asking]);
+  }, [asking, cutOff]);
+  // Whether it is that machine or this device is found out now.
+  useEffect(() => {
+    if (isSilent && context === null) window.dispatchEvent(new Event('legion:silent'));
+  }, [isSilent]);
 }
 
-/** Stands for what could not be read. `onAsk` asks without a sign of it, where that differs. */
-export function UnreadNotice({ error, onRetry, onAsk = onRetry, ...rest }) {
+/**
+ * Stands for what could not be read. `onAsk` asks without a sign of it, where that differs. `alone`:
+ * the screen has nothing else.
+ */
+export function UnreadNotice({ error, onRetry, onAsk = onRetry, alone = false, ...rest }) {
   useAskAgain(error, onAsk);
-  return html`<${Notice} ...${rest} error=${error} onRetry=${canAskAgain(error) ? onRetry : null} />`;
+  if (useCutOff() && isSilence(error)) return alone ? html`<${CutOff} />` : null;
+  return html`<${Notice} kind=${isSilence(error) ? 'neutral' : 'bad'} ...${rest} error=${error} onRetry=${canAskAgain(error) ? onRetry : null} />`;
 }
 
 /** An empty screen or list: what belongs here, and what can be done about it, as `{ label, href | onClick, primary }`. */
@@ -186,6 +235,7 @@ export function Empty({ title = null, icon = null, children = null, action = nul
 /** What stands in for anything of a machine that does not answer: why, and how to change that. */
 export function MachineAway({ machine, allowedSet, wakePending, technical = false, onEnsureAwake }) {
   const { name, canWake } = machine;
+  if (useCutOff()) return html`<${CutOff} />`;
   if (machine.status === 'asking' || machine.asking) {
     if (machine.unanswered) return html`<${Empty} title=${`Can't reach ${name} right now.`} />`;
     return html`<div class="empty late" role="status">Checking ${name}…</div>`;
@@ -833,7 +883,7 @@ export function Sheet({ title, onClose, children, className = '', entry = true, 
           onPointerCancel=${onGripUp}
         ></div>
         <h2 id=${titleId}>${title}</h2>
-        ${children}
+        <${CutOffContext.Provider} value=${null}>${children}<//>
       </div>
     </div>
   `;

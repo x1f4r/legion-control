@@ -4,7 +4,7 @@
 import { html, useCallback, useEffect, useLayoutEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { describeGaps, joinNames, unexplainedFailures } from '../../lib/manage.js';
 import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite, splitRoleDescription } from '../../lib/settings.js';
-import { Notice, Sheet } from '../common.js';
+import { CutOff, Notice, Sheet, UnreadNotice, useCutOff } from '../common.js';
 import { ChoiceList, Outcome } from '../connection-parts.js';
 import { sayLate, useReadAgain } from '../kept.js';
 
@@ -97,7 +97,7 @@ export function useFleetRead({ capsStore, machines, tool, args, optional, onRegi
     reads: shown,
     reload,
     /** Nothing has answered yet. */
-    waiting: enabled && (on.length > 0 ? settled.length === 0 : machines.some((m) => m.asking)),
+    waiting: enabled && (on.length > 0 ? settled.length === 0 : machines.some((m) => m.asking && !m.unanswered)),
     /** Some machines have answered and some have not. */
     pending: on.filter((name) => !settled.includes(name)),
   };
@@ -114,6 +114,7 @@ export function mayUse({ capsStore, allowedSet, nodeInfo }, machine, tool) {
 
 /** Rows in the shape of what is coming. They say so in words only when it takes a while. */
 export function Waiting({ rows = 3, children }) {
+  if (useCutOff()) return html`<${CutOff} />`;
   return html`
     <div class="manage-wait" role="status">
       ${Array.from({ length: rows }, (_, i) => html`<div key=${i} class="row" aria-hidden="true"><span class="body"><i></i><i></i></span></div>`)}
@@ -126,15 +127,21 @@ export function Waiting({ rows = 3, children }) {
 export function Gaps({ machines, reads, pending = [], onRetry = null, children = null }) {
   const lines = describeGaps(machines, reads);
   const failed = unexplainedFailures(machines, reads);
+  const cutOff = useCutOff();
+  const hasNothing = machines.length > 0 && ![...reads.values()].some((read) => read.value !== undefined);
+  const silent = cutOff ? [] : machines.filter((m) => m.unanswered && !m.reachable).map((m) => m.name);
+  if (silent.length) lines.push(`Can't reach ${joinNames(silent)} right now.`);
+  const waitsFor = cutOff ? [] : pending;
   return html`
+    ${cutOff && hasNothing ? html`<${CutOff} />` : null}
     ${failed.map(
       ({ machines: names, error }) =>
-        html`<${Notice} key=${names.join()} error=${{ ...error, machine: joinNames(names) }} onRetry=${onRetry && (() => onRetry(names))} />`,
+        html`<${UnreadNotice} key=${names.join()} error=${{ ...error, machine: joinNames(names) }} onRetry=${() => onRetry?.(names)} />`,
     )}
-    ${lines.length || pending.length || children
+    ${lines.length || waitsFor.length || children
       ? html`
           <div class="manage-gaps">
-            ${pending.length ? html`<p>Waiting for ${pending.join(', ')}…</p>` : null}
+            ${waitsFor.length ? html`<p>Waiting for ${waitsFor.join(', ')}…</p>` : null}
             ${lines.map((line) => html`<p key=${line}>${line}</p>`)}
             ${children}
           </div>

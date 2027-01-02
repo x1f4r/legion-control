@@ -4,7 +4,7 @@ import { html } from '../../vendor/preact-htm.js';
 import { plainErrorMessage } from '../../lib/errors.js';
 import { checkAction, checkLevel, checkTitle, joinNames, makeSure, summarizeCheckups } from '../../lib/manage.js';
 import { routeHref } from '../../lib/route.js';
-import { CodeText, Notice } from '../common.js';
+import { CodeText, Notice, useCutOff } from '../common.js';
 import { Outcome } from '../connection-parts.js';
 import { keepState, readAgain, sayLate } from '../kept.js';
 import { Gaps, Headline, mayUse, useFleetRead, Waiting } from './parts.js';
@@ -26,6 +26,7 @@ export function CheckupScreen(props) {
   });
   const { fixing = null, failed = null } = repairs.use(HERE, (state) => Boolean(state.fixing));
   const { runs, updating } = useUpdates();
+  const cutOff = useCutOff();
   const sum = summarizeCheckups(reads);
   const busy = [...reads.values()].some((r) => r.busy);
 
@@ -77,7 +78,7 @@ export function CheckupScreen(props) {
             <${Headline}
               level=${sum.bad ? 'bad' : sum.warn ? 'warn' : 'ok'}
               busy=${busy}
-              action=${html`
+              action=${!cutOff && html`
                 <button type="button" class="btn small" disabled=${busy} aria-busy=${busy ? 'true' : undefined} onClick=${() => reload()}>
                   Check again
                 </button>
@@ -174,7 +175,7 @@ export function CheckupScreen(props) {
         })}
       <//>
       <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload} />
-      ${checked === 0 && machines.every((m) => !m.reachable)
+      ${checked === 0 && machines.every((m) => !m.reachable && !m.asking)
         ? html`<div class="empty">${machines.length ? `${joinNames(machines.slice(0, 3).map((m) => m.name))} must be on to be checked.` : 'There is no machine to check yet.'}</div>`
         : null}
     </div>

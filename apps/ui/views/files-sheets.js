@@ -22,11 +22,12 @@ import {
 import { isAnswerLost } from '../lib/errors.js';
 import { isFileNotFoundError } from '../lib/path-change.js';
 import { sendWithinMachine } from '../lib/files-local.js';
+import { isOn } from '../lib/fleet.js';
 import { formatBytes, formatRelativeTime, primaryDisk } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { mayWake } from '../lib/wake.js';
 import { useMenu } from './files-menu.js';
-import { Choices, Notice, Sheet, writeClipboard } from './common.js';
+import { Choices, Notice, Sheet, UnreadNotice, writeClipboard } from './common.js';
 import { FileName, FileNameList, FileNameSingle } from './file-name.js';
 import { sayLate } from './kept.js';
 
@@ -565,7 +566,7 @@ export function SendToSheet({
   });
   const destinations = ready.map((m) =>
     destination(m.name, {
-      lead: html`<span class="dot" aria-hidden="true"></span>`,
+      lead: html`<span class=${isOn(m) ? 'dot' : 'dot off'} aria-hidden="true"></span>`,
       title: m.name,
       sub:
         m.name === sourceMachine
@@ -573,7 +574,7 @@ export function SendToSheet({
           : m.isLocalComputer && m.name !== 'This computer'
             ? 'This computer'
             : '',
-      fact: freeDiskPhrase(m),
+      fact: isOn(m) ? freeDiskPhrase(m) : 'Not reachable',
     }),
   );
   if (caps?.hasDownload && files.length > 0 && effectiveMode !== 'move') {
@@ -599,7 +600,7 @@ export function SendToSheet({
               : null}
 
             <p class="label">Browse ${formatPathForDisplay(browsePath, { technical })}</p>
-            ${browseError ? html`<${Notice} error=${browseError} onRetry=${() => setBrowseReads((n) => n + 1)} />` : null}
+            ${browseError ? html`<${UnreadNotice} error=${browseError} onRetry=${() => setBrowseReads((n) => n + 1)} />` : null}
             <${FileNameList} className="list" lines=${2}>
               ${parentFilePath(browsePath)
                 ? html`
@@ -687,7 +688,7 @@ export function SendToSheet({
                           <span class="dot off" aria-hidden="true"></span>
                           <span class="body">
                             <span class="title">${m.name}</span>
-                            <span class="sub" role="status">${waking ? 'Waking…' : m.asking ? 'Checking' : 'Off'}</span>
+                            <span class="sub" role="status">${waking ? 'Waking…' : m.unanswered ? 'Not reachable' : m.asking ? 'Checking' : 'Off'}</span>
                           </span>
                           ${onEnsureAwake && mayWake(m, allowedSet) && !waking
                             ? html`
@@ -1244,7 +1245,7 @@ function useSyncFiles({ syncFolder, localNode, link, folderChanges = null, onCha
     notice: error
       ? html`<${Notice} error=${error} />`
       : unread
-        ? html`<${Notice} error=${unread} onRetry=${() => setReads((n) => n + 1)} />`
+        ? html`<${UnreadNotice} error=${unread} onRetry=${() => setReads((n) => n + 1)} />`
         : files
           ? null
           : html`<p class="sheet-note late">Loading…</p>`,

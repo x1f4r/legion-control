@@ -324,7 +324,9 @@ export function groupActivity(items, nowMs = Date.now()) {
 export function formatMachineStatusPhrase(machine, nowMs = Date.now()) {
   if (!machine) return '';
   let phrase = '';
-  if (machine.status === 'asking' || machine.asking) {
+  if (machine.unanswered) {
+    phrase = 'Not reachable';
+  } else if (machine.status === 'asking' || machine.asking) {
     phrase = 'Checking…';
   } else if (!machine.reachable) {
     if (machine.lastSeenAt) {
@@ -376,15 +378,17 @@ export function machineRefused(machine) {
 export function formatMachinesHeaderSubtitle(machines, { cachedAt = null, nowMs = Date.now() } = {}) {
   const list = Array.isArray(machines) ? machines : [];
   if (list.length === 0) return '';
-  const on = list.filter((m) => m.reachable).length;
-  const asking = list.filter((m) => m.status === 'asking' || m.asking).length;
+  const silent = list.filter((m) => m.unanswered).length;
+  const on = list.filter((m) => m.reachable && !m.unanswered).length;
+  const asking = list.filter((m) => (m.status === 'asking' || m.asking) && !m.unanswered).length;
   const refused = list.filter(machineRefused).length;
-  const off = list.length - on - asking - refused;
+  const off = list.length - on - asking - refused - silent;
 
   const parts = [];
   if (on > 0) parts.push(`${on} ${on === 1 ? 'is' : 'are'} on`);
   if (off > 0) parts.push(`${off} ${off === 1 ? 'is' : 'are'} off`);
   if (refused > 0) parts.push(`${refused} without access`);
+  if (silent > 0) parts.push(`${silent} not reachable`);
   if (asking > 0) parts.push(on === 0 && off === 0 ? 'Checking machines…' : `checking ${asking}`);
 
   let text = parts.join(', ');

@@ -3,6 +3,7 @@
 // and Kept-in-sync folder detail.
 
 import { machineRefused } from '../lib/activity.js';
+import { isOn, isSilence, machineDot } from '../lib/fleet.js';
 import {
   html,
   useCallback,
@@ -1633,14 +1634,15 @@ function useMultiMachineThumbs({ itemsByMachine, enabled, link, capsStore = null
 
 // ── Thumbnail box (fixed size, zero layout shift) ────────────────────────────────────────────
 
-/** Says that a list could not be read. What was read before stays below it. A machine that is off is no fault. */
-function UnreadListNotice({ what, error, onRetry }) {
+/** Says that a list could not be read. What was read before stays below it. */
+function UnreadListNotice({ what, error, onRetry, alone = false }) {
   return html`<${UnreadNotice}
     error=${error}
     title=${`Could not read your ${what}.`}
     hint=${plainErrorMessage(error, '')}
-    kind=${error.code === 'unreachable' ? 'neutral' : 'bad'}
+    className=${isSilence(error) ? 'home-away' : ''}
     onRetry=${onRetry}
+    alone=${alone}
   />`;
 }
 
@@ -2128,7 +2130,7 @@ export function FilesHome({
       <div class="list">
         ${machines.map((m) => {
           const href = routeHref({ section: 'files', view: 'folder', machine: m.name, path: '~' });
-          const cls = ['row', m.reachable ? '' : 'off', wide && activeMachine === m.name ? 'selected' : '']
+          const cls = ['row', isOn(m) ? '' : 'off', wide && activeMachine === m.name ? 'selected' : '']
             .filter(Boolean)
             .join(' ');
           return html`
@@ -2144,7 +2146,7 @@ export function FilesHome({
                 onNavigate(href);
               }}
             >
-              <span class=${m.reachable ? 'dot' : 'dot off'} aria-hidden="true"></span>
+              <span class=${machineDot({ ...m, busy: false })} aria-hidden="true"></span>
               <span class="row-pair">
                 <span>
                   <span class="title"><${MachineName} name=${m.name} /></span>
@@ -2152,7 +2154,7 @@ export function FilesHome({
                     ? html`<span class="sub">This computer</span>`
                     : null}
                 </span>
-                <span class="row-fact">${m.reachable ? freeSpace(m) : formatMachineStateLine(m, Date.now(), { wakePending: wakePendingSet?.has(m.name) })}</span>
+                <span class="row-fact">${isOn(m) ? freeSpace(m) : formatMachineStateLine(m, Date.now(), { wakePending: wakePendingSet?.has(m.name) })}</span>
               </span>
             </a>
           `;
@@ -3425,6 +3427,7 @@ function FolderBrowser({
             ? html`
                 <${UnreadNotice}
                   error=${error}
+                  alone=${true}
                   technical=${technical}
                   deviceNoun=${deviceNoun}
                   onRetry=${() => runDirectoryFetch()}
@@ -3820,6 +3823,7 @@ export function FilesSearchView({
             technical=${technical}
             onRetry=${() => setSearchRev((n) => n + 1)}
             onAsk=${() => searchRef.current(again)}
+            alone=${totalMatches === 0 && !nothingYet}
           />`
         : null}
       ${nothingYet
@@ -3975,7 +3979,7 @@ function FavouritesView({
     [onOpenItemSheet],
   );
   const favLongPress = useItemLongPress(favMenu);
-  const notice = error ? html`<${UnreadListNotice} what="favourites" error=${error} onRetry=${onRetry} />` : null;
+  const notice = error ? html`<${UnreadListNotice} what="favourites" error=${error} onRetry=${onRetry} alone=${favourites.length === 0} />` : null;
   if (favourites.length === 0) {
     if (notice) return notice;
     if (!loaded) return html`<${Loading} label="Loading favourites" />`;
@@ -4230,7 +4234,7 @@ function SyncFolderView({
   if (error && !detail) {
     return error.code === 'not_found'
       ? html`<${Empty}>This folder is not kept in sync any more.<//>`
-      : html`<${UnreadNotice} error=${error} onRetry=${load} />`;
+      : html`<${UnreadNotice} className=${isSilence(error) ? 'home-away' : ''} error=${error} onRetry=${load} alone=${true} />`;
   }
   if (!detail) return html`<${Loading} label="Loading synced folder" />`;
 
@@ -4332,7 +4336,7 @@ function SyncFolderView({
       <div class="list">
         ${(detail.members || []).map((mem) => {
           const m = onlineMap.get(mem.machine);
-          const isOff = m ? !m.reachable : mem.state === 'waiting';
+          const isOff = m ? !isOn(m) : mem.state === 'waiting';
           const isBusy = !isOff && mem.state === 'syncing';
           const sentence =
             mem.sentence || (isOff ? 'Off' : isBusy ? 'Syncing…' : detail.paused ? 'Paused' : 'Up to date');
@@ -4467,7 +4471,7 @@ export function FilesView({
     link,
     enabled: Boolean(activeFolderMachine && (!activeMachineObj || activeMachineObj.reachable)),
   });
-  const { caps: viewerCaps } = useMachineCaps(capsStore, viewerMachine, {
+  const { caps: viewerCaps, entry: viewerCapsEntry } = useMachineCaps(capsStore, viewerMachine, {
     fallbackTools: tools,
     fallbackAllowedSet: allowedSet,
     link,
@@ -5894,6 +5898,7 @@ export function FilesView({
               moreSiblings=${viewerHasMore}
               link=${link}
               caps=${viewerCaps}
+              capsError=${viewerCapsEntry?.error}
               capsStore=${capsStore}
               musicController=${musicController}
               musicState=${musicState}
