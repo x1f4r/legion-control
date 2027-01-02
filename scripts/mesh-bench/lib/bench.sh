@@ -82,6 +82,15 @@ wait_for_links() {
   die "no packets pass these devices: ${waiting//$'\n'/ }"
 }
 
+# forget_questions: whoever has asked for the hardware address of a neighbour that was not there asks anew
+# with its next packet, and not a second after the last time. A real machine makes itself known when it
+# comes into a network.
+forget_questions() {
+  local space
+  # It fails if one of them has just been answered or given up, and then there is nothing to forget.
+  for space in $(ip netns list | cut -d' ' -f1); do ip -n "$space" neigh flush nud incomplete 2>/dev/null || true; done
+}
+
 # <rows> | report <metric> <unit> [<metric> <unit>...]: one line of JSON for each column. They are
 # printed once the whole case has succeeded.
 report() { python3 -I "$B/lib/report.py" "$CASE" "$PROFILE" "$@" >&3; }
@@ -105,6 +114,7 @@ route replace default via $gateway dev $to
 COMMANDS
   echo "$address $reach" >"$B/ns/laptop.address"
   wait_for_links laptop laptop-router cafe-router
+  forget_questions
 }
 
 # A machine falls asleep: none of its programs runs on, and nothing gets in or out, as on a laptop
@@ -123,7 +133,10 @@ net_sleep() {
 }
 net_wake() {
   has_machine "$1"
-  if ip netns exec "$1" nft list table netdev asleep >/dev/null 2>&1; then ip netns exec "$1" nft delete table netdev asleep; fi
+  if ip netns exec "$1" nft list table netdev asleep >/dev/null 2>&1; then
+    ip netns exec "$1" nft delete table netdev asleep
+    forget_questions
+  fi
   echo 0 >"$CGROUP/$1/cgroup.freeze"
 }
 

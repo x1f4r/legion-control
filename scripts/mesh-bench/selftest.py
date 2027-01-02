@@ -313,6 +313,7 @@ def sleep_checks(network, name):
     network.start("laptop", *PROBE, "tick", "tower", WEB, "sleeping")
     network.start("laptop", *PROBE, "beat", "/run/me/beats")
     network.serve("laptop", WEB)
+    network.start("tower", *PROBE, "tick", "laptop", WEB, "calling")
     time.sleep(0.5)
     before = network.probe("tower", "connect", "laptop", WEB)
     processes = need(NET, "exec", name, "laptop", "pgrep", "-f", "probe.py")
@@ -321,7 +322,9 @@ def sleep_checks(network, name):
     time.sleep(0.5)
     during = network.probe("tower", "connect", "laptop", WEB)
     answer = run(NET, "exec", name, "--root", "tower", "ping", "-n", "-c", "5", "-i", "0.2", "-W", "1", "laptop").stdout
-    time.sleep(max(0, asleep + 3 - time.monotonic()))
+    # After a while the router has forgotten the laptop, and asks for it once a second while tower calls.
+    need(NET, "exec", name, "--root", "relay", "ip", "-n", "laptop-router", "neigh", "flush", "dev", "lan0")
+    time.sleep(2.2)
     need(NET, "wake", name, "laptop")
     awake = time.monotonic()
     time.sleep(1)
@@ -333,6 +336,8 @@ def sleep_checks(network, name):
         again = [at - awake for at in times if at >= awake - 0.2]
         check(not still, f"{name}: its {what} stand still for {awake - asleep:.1f} s{f', but there were {len(still)}' if still else ''}")
         check(again and again[0] < 1, f"{name}: its {what} go on within {max(0, again[0]) * 1000:.0f} ms of waking" if again else f"{name}: its {what} do not go on")
+    calls = [at - awake for at, _ in network.probe("laptop", "ticks", "127.0.0.1", WEB, "calling") if at > awake - 0.2]
+    check(calls and calls[0] < 0.3, f"{name}: others get through to it again {f'{max(0, calls[0]) * 1000:.0f} ms after that' if calls else 'never'}")
     after = need(NET, "exec", name, "laptop", "pgrep", "-f", "probe.py")
     check(processes == after, f"{name}: they are the same processes as before")
     check(network.probe("tower", "connect", "laptop", WEB).get("open"), f"{name}: and it answers again")
