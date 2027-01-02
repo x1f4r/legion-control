@@ -1371,14 +1371,20 @@ pub fn write_partial_meta_in_state(
     hash: Hash,
 ) -> Result<()> {
     let meta_path = part_meta_state_path(state_dir, target);
-    write_partial_meta(&meta_path, size, hash, &part_path(target)?)
+    let file = platform::symlink_claim_identity(&part_path(target)?).ok();
+    write_partial_meta(&meta_path, size, hash, file)
 }
 
-fn write_partial_meta(meta_path: &Path, size: u64, hash: Hash, partial: &Path) -> Result<()> {
+fn write_partial_meta(
+    meta_path: &Path,
+    size: u64,
+    hash: Hash,
+    file: Option<FileClaimIdentity>,
+) -> Result<()> {
     if let Some(parent) = meta_path.parent() {
         fs::create_dir_all(parent).map_err(|e| classify_io(parent, e))?;
     }
-    let file = platform::symlink_claim_identity(partial)
+    let file = file
         .map(|id| format!(" {}", format_claim_identity(&id)))
         .unwrap_or_default();
     let text = format!("{size} {hash}{file}\n");
@@ -1552,14 +1558,16 @@ fn try_open_locked_partial(
             file.seek(SeekFrom::Start(0))
                 .map_err(|e| classify_io(partial, e))?;
             platform::set_mode(partial, 0o600)?;
-            write_partial_meta(meta_path, size, expected_hash, partial)?;
+            let which = platform::open_claim_identity(&file).ok();
+            write_partial_meta(meta_path, size, expected_hash, which)?;
             Ok(Some((part_lock, file, 0)))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let file =
                 platform::create_new_private(partial).map_err(|e| classify_io(partial, e))?;
             platform::set_mode(partial, 0o600)?;
-            write_partial_meta(meta_path, size, expected_hash, partial)?;
+            let which = platform::open_claim_identity(&file).ok();
+            write_partial_meta(meta_path, size, expected_hash, which)?;
             Ok(Some((part_lock, file, 0)))
         }
         Err(err) => Err(classify_io(partial, err)),
