@@ -279,6 +279,17 @@ class Compare(unittest.TestCase):
         self.assertEqual(self.states([ours(1020), *ssh], budget), ["ok"])
         self.assertEqual(self.states([ours(1021), *ssh], budget), ["MISS"], "the best run through ssh counts, and only in this profile")
         self.assertEqual(self.states([ours(1020)], budget), ["not measured"])
+        self.assertEqual(self.states([ours(1020), row("tar", metric="tiny")], budget), ["MISS"], "tar ran, but not as it has to")
+        self.assertEqual(self.states([row("mesh-copy", metric="tiny-out")], budget), ["MISS"], "ours ran without it, whatever ssh did")
+
+    def test_a_case_has_to_measure_what_it_is_compared_with_itself(self):
+        budget = {"case": "mesh-exec", "profile": "dsl", "metric": "output", "unit": "ms", "stat": "p50", "times": 1.25, "of": {"case": "mesh-exec", "metric": "copy-down"}, "why": ""}
+        ours = lambda metric, p50: row("mesh-exec", "dsl", metric, p50=p50)  # noqa: E731
+        other_way = [ours("input", 100), ours("copy-up", 100)]
+        self.assertEqual(self.states([ours("output", 125), ours("copy-down", 100), *other_way], budget), ["ok"])
+        self.assertEqual(self.states(other_way, budget), ["MISS"], "neither of the two")
+        self.assertEqual(self.states([ours("output", 90_000), *other_way], budget), ["MISS"], "nothing to hold it against")
+        self.assertEqual(self.states([ours("copy-down", 100), *other_way], budget), ["MISS"])
 
     def test_and_allow_something_more_than_the_other(self):
         budget = {"case": "mesh-udp", "profile": "lan", "metric": "down-delay-p99", "unit": "ms", "stat": "max", "times": 1, "plus": 10, "of": {"case": "udp", "metric": "down-delay-p99"}, "why": ""}
@@ -304,6 +315,8 @@ class Compare(unittest.TestCase):
         self.assertEqual(run(good), 0)
         self.assertEqual(run(good, "--all"), 1, "most budgets were not measured")
         self.assertEqual(run(good + json.dumps(row(p50=37))), 1)
+        one_way = "".join(json.dumps(row("mesh-exec", "dsl", metric, p50=100)) + "\n" for metric in ("input", "copy-up"))
+        self.assertEqual(run(one_way), 1, "the output of programs was not measured")
         self.assertEqual(run(json.dumps(row("ssh-cold", metric="time"))), 2, "nothing in it has a budget")
         self.assertEqual(run(""), 2)
         self.assertEqual(run(None), 2)

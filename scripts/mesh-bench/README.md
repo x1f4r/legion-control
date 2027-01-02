@@ -110,8 +110,8 @@ value of the result counts (`stat`), and the limit: `max`; or `round_trips` of t
 milliseconds; or `times` the value `of` another metric in the same profile, `plus` some more. `runs` is
 the least number of runs that says anything. `elsewhere` lists the budgets that take something else than
 this bench.
-`compare.py` fails on a miss, and on a case that ran without a metric it has a budget for. With `--all`
-it also fails on a budget that was not measured.
+`compare.py` fails on a miss, and on a case that ran without a metric that a budget names, be it the one that
+has the budget or the one it is compared with. With `--all` it also fails on a budget that was not measured.
 
 The cases the budgets name, for the programs that come with the mesh:
 

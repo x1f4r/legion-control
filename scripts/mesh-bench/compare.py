@@ -4,8 +4,9 @@
     compare.py <results> [budgets.json] [--all]
 
 Results are the lines run.sh printed, from as many runs as you like: each has to meet the budget. A
-case that was measured must have every metric its budget names. A budget whose case was not
-measured in that profile is listed, and is a miss only with --all.
+case that was measured must have every metric the budgets name, also as what another is compared with.
+A budget is listed, and is a miss only with --all, if its case, or the one it is compared with, was not
+measured in that profile.
 
 It ends with 0 when every budget that applies is met, 1 on a miss, and 2 when the files cannot be
 read or hold nothing that could be compared.
@@ -68,13 +69,16 @@ def compare(results, budgets, rtts):
             if (budget["case"], profile) not in measured:
                 yield "not measured", f"{name}: {budget['why']}"
                 continue
-            most = limit(budget, profile, rtts, results)
-            if most is None:
-                yield "not measured", f"{name}: there is no {budget['of']['case']} {profile} {budget['of']['metric']} to compare with"
-                continue
             rows = matching(results, budget["case"], profile, budget["metric"])
             if not rows:
                 yield "MISS", f"{name}: the case ran, but did not measure this"
+                continue
+            most = limit(budget, profile, rtts, results)
+            if most is None:
+                other = budget["of"]["case"]
+                state = "MISS" if (other, profile) in measured else "not measured"
+                yield state, f"{name}: there is no {other} {profile} {budget['of']['metric']} to compare with"
+                continue
             for row in rows:
                 found, unit = row[budget["stat"]], budget["unit"]
                 text = f"{name}: {budget['stat']} {found:g} {row['unit']}, at most {most:g} {unit} ({budget['why']})"
