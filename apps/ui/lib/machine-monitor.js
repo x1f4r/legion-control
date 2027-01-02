@@ -1166,8 +1166,10 @@ export function createTraceStore({
     if (!byMachine.has(machine)) touch(machine);
     const seriesMap = byMachine.get(machine);
     const samples = seriesMap.get(series) || [];
-    if (samples.length > 0 && samples[samples.length - 1].t >= t) return;
-    samples.push({ t, v: value, gapMs });
+    const last = samples[samples.length - 1];
+    if (last?.t >= t) return;
+    // An open Overview asks often, but once it is closed the next answer may take as long as before.
+    samples.push({ t, v: value, gapMs: last ? Math.max(gapMs, last.t + allowedGap(last) - t) : gapMs });
     prune(samples, t);
     seriesMap.set(series, samples);
   }
@@ -1254,9 +1256,10 @@ export function machineHeardAt(machine, { freshAt = 0, store = loadHistory } = {
 /** Whether those figures no longer stand for now. One without a sample left was heard before all of them. */
 export function isMachineOld(machine, nowMs = Date.now(), { store = loadHistory } = {}) {
   if (machine.unanswered) return true;
+  if (!machine.reachable) return false;
   const newest = newestSample(machine, store);
   if (newest) return !isSampleCurrent(newest, nowMs);
-  return Boolean(machine.reachable && machine.lastSeenAt) && nowMs - machine.lastSeenAt > HISTORY_WINDOW_MS;
+  return Boolean(machine.lastSeenAt) && nowMs - machine.lastSeenAt > HISTORY_WINDOW_MS;
 }
 
 function allowedGap(sample) {
@@ -1638,6 +1641,7 @@ export function createOverviewPoller({
   return {
     start,
     stop,
+    currentMode,
     refreshNow: ({ full = true } = {}) => runTick({ full }),
     noteInput,
     onVisibilityChange,

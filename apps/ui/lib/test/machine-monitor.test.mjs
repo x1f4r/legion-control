@@ -769,6 +769,15 @@ test('a fleet refresh adds one sample per reply, however often it is seen', () =
   assert.equal(isSampleCurrent(store.get('tower', 'cpu', 50_000).at(-1), 110_000), true);
 });
 
+test('a sample from an open Overview ends no wait that the refresh before it allowed', () => {
+  const store = createTraceStore();
+  store.push('tower', 'cpu', 0, 10, 180_000);
+  store.push('tower', 'cpu', 5_000, 10, 15_000);
+  const newest = store.get('tower', 'cpu').at(-1);
+  assert.equal(isSampleCurrent(newest, 180_000), true);
+  assert.equal(isSampleCurrent(newest, 180_001), false);
+});
+
 test('the figures shown of a machine are as old as its newest sample, and old once that is', () => {
   const store = createTraceStore({ windowMs: HISTORY_WINDOW_MS });
   const tower = { name: 'tower', reachable: true, lastSeenAt: 20_000 };

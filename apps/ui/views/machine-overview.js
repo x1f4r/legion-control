@@ -126,24 +126,28 @@ function publishStatus(machine, status) {
   for (const fn of statusListeners) fn(machine);
 }
 
-/** The time, once a second while `enabled` and the app is in front; nothing runs while hidden. */
+/**
+ * The time, once a second while `enabled` and the app is in front; nothing runs while hidden. All
+ * clocks beat on the full step, so two that stand side by side say the same.
+ */
 export function useNow(enabled, link = null, everyMs = 1000) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!enabled) return undefined;
     let id = null;
     const run = () => {
-      if (id !== null) clearInterval(id);
+      if (id !== null) clearTimeout(id);
       id = null;
       if (!isForegroundVisible(link)) return;
-      setNow(Date.now());
-      id = setInterval(() => setNow(Date.now()), everyMs);
+      const at = Date.now();
+      setNow(at);
+      id = setTimeout(run, everyMs - (at % everyMs));
     };
     run();
     const unsub = subscribeForegroundVisibility(link, run);
     return () => {
       unsub();
-      if (id !== null) clearInterval(id);
+      if (id !== null) clearTimeout(id);
     };
   }, [enabled, link, everyMs]);
   return now;
@@ -153,8 +157,11 @@ function pausedWords() {
   return `Paused. ${isTouchDevice() ? 'Tap' : 'Click'} to update.`;
 }
 
-/** "Busy, on for 3 days", or why the values on its Overview are not fresh. */
-export function MachineState({ machine, link = null }) {
+/**
+ * Whether what is shown of a machine no longer stands for now, and since when it is known. Its row
+ * and its head both ask here, so they turn old together and name one age.
+ */
+export function useMachineAge(machine, link = null) {
   const { name } = machine;
   const [status, setStatus] = useState(() => statusByMachine.get(name) || null);
   useEffect(() => {
@@ -165,19 +172,25 @@ export function MachineState({ machine, link = null }) {
     statusListeners.add(listener);
     return () => statusListeners.delete(listener);
   }, [name]);
+  useNow(true, link, 10_000);
+  const old = Boolean(status?.stale) || isMachineOld(machine);
+  useNow(old, link);
+  return { status, old, heardAt: old ? machineHeardAt(machine, { freshAt: status?.lastFreshAt }) : null };
+}
+
+/** "Busy, on for 3 days", or why the values on its Overview are not fresh. */
+export function MachineState({ machine, link = null }) {
+  const { status, old, heardAt } = useMachineAge(machine, link);
+  const cutOff = Boolean(useCutOff());
   const paused = status?.mode === 'paused';
-  const stale = Boolean(status?.stale || machine.unanswered) && !paused;
-  const beat = useNow(!paused, link, 10_000);
-  const old = stale || (!paused && isMachineOld(machine, beat));
-  const now = Math.max(beat, useNow(old, link));
-  const saidWhy = Boolean(useCutOff());
+  const silent = Boolean(status?.stale || machine.unanswered);
   const text = paused
     ? pausedWords()
     : old
-      ? formatStaleLine(machineHeardAt(machine, { freshAt: status?.lastFreshAt }), now, { saidWhy: saidWhy || !stale })
+      ? formatStaleLine(heardAt, Date.now(), { saidWhy: cutOff || !silent })
       : formatOverviewStateLine(status?.sys || machine.sys, { busy: machine.busy });
   return html`
-    <span class="machine-state" role=${paused || stale ? 'status' : undefined} title=${text} data-tauri-drag-region>${text}</span>
+    <span class="machine-state" role=${paused || silent ? 'status' : undefined} title=${text} data-tauri-drag-region>${text}</span>
   `;
 }
 
@@ -847,7 +860,6 @@ export function OverviewTab({
   const liveSysRef = useRef(liveSys);
   const liveSysOwnerRef = useRef(machine.name);
   const streaksRef = useRef(streaks);
-  const modeRef = useRef('live');
   const procsParamsRef = useRef({ limit: OVERVIEW_PROCS_LIMIT, sort: 'cpu' });
   const firstPaintRef = useRef(true);
   const on = targetFor(machine.name, nodeInfo?.node);
@@ -926,7 +938,6 @@ export function OverviewTab({
         if (mounted) setStale(nextStale);
       },
       onModeChange(nextMode) {
-        modeRef.current = nextMode;
         if (mounted) setMode(nextMode);
       },
       onCatchUpChange(next) {
@@ -983,7 +994,7 @@ export function OverviewTab({
         let infoOk = false;
         let procsOk = false;
         const at = Date.now();
-        const gapMs = 3 * (modeRef.current === 'relaxed' ? OVERVIEW_RELAXED_MS : OVERVIEW_POLL_MS);
+        const gapMs = 3 * (poller.currentMode() === 'relaxed' ? OVERVIEW_RELAXED_MS : OVERVIEW_POLL_MS);
         settled.forEach((res, i) => {
           const kind = kinds[i];
           if (kind === 'info') {

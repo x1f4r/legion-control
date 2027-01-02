@@ -365,6 +365,33 @@ overviewTest('not answering, then recovering', async ({ url, browser, tracker, e
   await ctx.close();
 });
 
+overviewTest('row and head name one age, and none while the machine answers', async ({ url, browser, tracker, errors }) => {
+  const { ctx, page } = await openPage(browser, tracker, errors, { viewport: { width: 1180, height: 760 }, clock: true, fleetRefresh: false });
+  await page.goto(`${url}/?mock#/machines/tower`, { waitUntil: 'domcontentloaded' });
+  await tracker.waitForLocator(page.locator('.ov-rows'), 'tower rows');
+  const said = async () => [
+    await page.locator('.machine.selected .machine-word').innerText(),
+    await page.locator('.machine-state').innerText(),
+  ];
+  // Long enough without input that it asks every 30 s instead of every 5.
+  for (let t = 0; t < 230; t += 5) {
+    await advance(page, 5_000);
+    for (const words of await said()) assert.doesNotMatch(words, /ago/, `after ${t + 5} s`);
+  }
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = ['sys.info', 'sys.procs', 'job.list', 'power.status'];
+  });
+  let aged = 0;
+  for (let t = 0; t < 120; t += 1) {
+    await advance(page, 1_000);
+    const [row, head] = (await said()).map((words) => words.match(/pdated (.* ago)/)?.[1]);
+    assert.equal(row, head);
+    if (row) aged += 1;
+  }
+  assert.ok(aged > 10, 'both said an age');
+  await ctx.close();
+});
+
 overviewTest('a machine whose tool list cannot be read', async ({ url, browser, tracker, errors }) => {
   const { ctx, page } = await openPage(browser, tracker, errors, { clock: true });
   await page.addInitScript(() => {
