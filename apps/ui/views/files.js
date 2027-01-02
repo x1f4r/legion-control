@@ -2006,7 +2006,13 @@ export function FilesHome({
     thumbCache,
   });
 
-  const unread = [readErrors.favourites && 'favourites', readErrors.sync && 'synced folders'].filter(Boolean);
+  // What was read before stays. That its machine is silent is said at the machine, not above the places.
+  const failed = [
+    { what: 'favourites', known: favourites !== NONE, error: readErrors.favourites },
+    { what: 'synced folders', known: syncFolders !== NONE, error: readErrors.sync },
+  ].filter(({ error }) => error);
+  const unread = failed.filter(({ known, error }) => !known || !isSilence(error));
+  useAskAgain(unread.length === 0 ? failed[0]?.error : null, onRetryRead);
   // What comes first on the page is given a moment, so the machines below it are not pushed away.
   const isComplete = [favourites !== NONE || readErrors.favourites, syncFolders !== NONE || readErrors.sync].every(Boolean);
 
@@ -2014,8 +2020,8 @@ export function FilesHome({
     <div class=${isComplete ? 'files-home' : 'files-home late'}>
       ${unread.length > 0
         ? html`<${UnreadListNotice}
-            what=${unread.join(' and ')}
-            error=${readErrors.favourites || readErrors.sync}
+            what=${unread.map(({ what }) => what).join(' and ')}
+            error=${unread[0].error}
             onRetry=${onRetryRead}
           />`
         : null}

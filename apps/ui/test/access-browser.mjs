@@ -609,6 +609,20 @@ for (const [hash, shape, there] of [
   });
 }
 
+accessTest('the places beside a folder stay where they are when their machine goes off', DESK, async (page, open) => {
+  await open('#/files/tower/~%2FPictures', 'multi');
+  const pinned = page.locator('.files-home .tile').first();
+  await pinned.waitFor();
+  const before = await pinned.boundingBox();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = async ({ on }) => {
+      if (!on || on === 'tower') throw { code: 'unreachable', message: 'Could not reach the server.', hint: null, machine: null };
+    };
+  });
+  await page.locator('.split-right').getByText('tower is off.').waitFor({ timeout: 20_000 });
+  assert.deepEqual(await pinned.boundingBox(), before);
+});
+
 accessTest('a file that did not come opens when its machine is back, and then says nothing of it', PHONE, async (page, open) => {
   const gate = (kind) =>
     page.evaluate((how) => {
