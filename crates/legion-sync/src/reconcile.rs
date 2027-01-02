@@ -926,10 +926,8 @@ fn reconcile_concurrent_versioned(
         let by_content = || {
             disjoint_histories
                 && older.hash.is_some()
-                && older.base_hash != older.hash
                 && newer.base_hash == older.hash
                 && derive_conflict_of(older, meta).is_none()
-                && derive_conflict_of(newer, meta).is_none()
         };
         newer.kind == EntryKind::File
             && older.kind == EntryKind::File
