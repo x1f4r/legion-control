@@ -29,8 +29,8 @@ const seen = new Map();
 /** The filter and the open log: a phone that is turned builds this screen anew. */
 const view = keepState();
 /**
- * What happens on each machine: `{ busy, failure, listError, answer }`. `answer` is what a search
- * brought, `{ needle, services }` or `{ needle, error }`.
+ * What happens on each machine: `{ busy, failure, listError, answer, said }`. `answer` is what a
+ * search brought, `{ needle, services }` or `{ needle, error }`; `said` is how the last action ended, to be heard.
  */
 const works = keepState();
 /** The newest reading of each machine. What an earlier one still brings is older and dropped. */
@@ -73,7 +73,8 @@ async function load(link, on) {
 async function act({ link, on, technical, tool, svc }) {
   if (works.get(on).busy) return;
   const key = keyOf(svc);
-  works.patch(on, { busy: { key, tool }, failure: null });
+  works.patch(on, { busy: { key, tool }, failure: null, said: '' });
+  let state = '';
   try {
     const updated = await link.call(tool, { name: svc.name, scope: svc.scope }, { on });
     const merge = (held) =>
@@ -82,13 +83,15 @@ async function act({ link, on, technical, tool, svc }) {
         : held;
     if (seen.has(on)) seen.set(on, merge(seen.get(on)));
     works.patch(on, { answer: merge(works.get(on).answer) });
+    state = updated?.state;
   } catch (error) {
     if (works.watched(on)) works.patch(on, { failure: { key, error } });
     else sayLate(`Could not ${ACTIONS[tool].label.toLowerCase()} ${nameOf(svc, technical)} on ${on}.`, error);
   }
   // Also after a failure: a restart that failed can leave it stopped.
   await load(link, on);
-  works.patch(on, { busy: null });
+  if (state) state = seen.get(on)?.services.find((s) => keyOf(s) === key)?.state || state;
+  works.patch(on, { busy: null, said: state && works.watched(on) ? `${nameOf(svc, technical)}: ${STATE_WORDS[state] || state}` : '' });
 }
 
 function ServiceLog({ machine, service, link, reloadRef }) {
@@ -130,7 +133,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
   const setOpenKey = (key) => view.patch(machine.name, { openKey: key });
   const on = machine.name;
   // Failures apart from each other: a list that loaded says nothing about the action that failed on a row.
-  const { busy = null, failure = null, listError = null, answer = null } = works.use(on, (w) => Boolean(w.busy));
+  const { busy = null, failure = null, listError = null, answer = null, said = '' } = works.use(on, (w) => Boolean(w.busy));
   const list = seen.get(on) || null;
   const [menu, setMenu] = useState(null);
   const logReloadRef = useRef(null);
@@ -279,6 +282,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
                 ? html`<p class="section-note">The first ${all.length}. Filter to find the rest.</p>`
                 : null}
             `}
+      <p class="sr-only" role="status">${said}</p>
       ${menu
         ? html`
             <${Menu}

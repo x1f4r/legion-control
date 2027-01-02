@@ -6,7 +6,7 @@ const open = [];
 // Never the number of an entry an earlier load of the page left behind.
 let lastId = Date.now();
 let leaving = false;
-// The address that took the place of another one while a sheet lay over it, as the next song's does.
+// The address that took the place of others while a sheet lay over them, as the next song's does.
 let moved = null;
 
 const shownId = () => globalThis.window?.history.state?.legionDialog || 0;
@@ -29,14 +29,16 @@ function leaveStale() {
 
 function onHash() {
   const from = window.history.state?.legionBelow;
-  if (from !== undefined && from !== window.location.hash) moved = { from, to: window.location.hash };
+  if (from !== undefined && (moved || from !== window.location.hash)) {
+    moved = { from: [...(moved?.from || []), from], to: window.location.hash };
+  }
 }
 
 /** What lies below a sheet still has the address from before. */
 function bringDown() {
-  if (moved && window.location.hash === moved.from) {
+  if (moved?.from.includes(window.location.hash)) {
     window.history.replaceState(window.history.state, '', moved.to);
-    for (const dialog of open) if (dialog.hash === moved.from) dialog.hash = moved.to;
+    for (const dialog of open) if (moved.from.includes(dialog.hash)) dialog.hash = moved.to;
   }
   if (window.history.state?.legionBelow === undefined) moved = null;
 }

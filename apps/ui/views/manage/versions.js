@@ -1,20 +1,20 @@
 // Update Legion: which version every machine runs, and bringing them all to the newest.
 
-import { html, useEffect } from '../../vendor/preact-htm.js';
-import { describeUpdate, makeSure, summarizeVersions } from '../../lib/manage.js';
-import { Notice } from '../common.js';
+import { html, useEffect, useState } from '../../vendor/preact-htm.js';
+import { describeUpdate, isTooOld, joinNames, makeSure, summarizeVersions, unexplainedFailures } from '../../lib/manage.js';
+import { Notice, UnreadNotice } from '../common.js';
 import { keepState, readAgain, sayLate } from '../kept.js';
 import { Gaps, Headline, mayUse, useFleetRead, Waiting } from './parts.js';
 
-/** The updates this app has started: `{ runs: { [machine]: { state, version, note, error } }, all }`. */
+/** The updates this app has started: `{ runs: { [machine]: { state, version, note, error } }, all, last }`. `last` is the machine updated last. */
 const updates = keepState();
 const HERE = 'versions';
 const isUpdating = ({ runs = {}, all = false }) => all || Object.values(runs).some((r) => r.state === 'busy');
 
-/** `{ runs, updating }`: shared by every screen that offers an update, so none runs twice. */
+/** `{ runs, all, last, updating }`: shared by every screen that offers an update, so none runs twice. */
 export function useUpdates() {
-  const { runs = {}, all = false } = updates.use(HERE, isUpdating);
-  return { runs, all, updating: isUpdating({ runs, all }) };
+  const { runs = {}, all = false, last = null } = updates.use(HERE, isUpdating);
+  return { runs, all, last, updating: isUpdating({ runs, all }) };
 }
 
 export async function update({ link, capsStore }, machine, next) {
@@ -29,6 +29,7 @@ export async function update({ link, capsStore }, machine, next) {
       return false;
     });
     put({ state: 'done', version: result?.installed_version, note: result?.note });
+    updates.patch(HERE, { last: machine });
     capsStore.invalidate(machine);
   } catch (error) {
     put({ state: 'failed', error });
@@ -43,7 +44,8 @@ export function VersionsScreen(props) {
   const machines = snapshot?.machines || [];
   const versions = useFleetRead({ capsStore, machines, tool: 'meta.version' });
   const checks = useFleetRead({ capsStore, machines, tool: 'meta.update', args: { dry_run: true } });
-  const { runs, all, updating } = useUpdates();
+  const { runs, all, last, updating } = useUpdates();
+  const [before] = useState(runs);
   useEffect(() => {
     const off = onRegisterRefresh?.(() => Promise.all([versions.reload(), checks.reload()]));
     return off;
@@ -58,6 +60,9 @@ export function VersionsScreen(props) {
   });
   const ready = rows.filter((r) => r.state === 'new' && mayUse(props, r.machine, 'meta.update') && r.run?.state !== 'done');
   const newest = rows.find((r) => r.next)?.next;
+  const unread = new Map(rows.filter((r) => r.problem && !r.run && !isTooOld(r.problem)).map((r) => [r.machine, { error: r.problem }]));
+  // What ended elsewhere was said there.
+  const updated = rows.find((r) => r.machine === last && r.run?.state === 'done' && r.run !== before[last]);
   const checking = rows.some((r) => r.state === 'checking');
   // Until every machine has said whether there is something for it, "all" would leave some out.
   const asking = versions.pending.length > 0 || checking;
@@ -98,17 +103,25 @@ export function VersionsScreen(props) {
             onRefreshFleet?.();
           }} />`)}
       </div>
+      <p class="sr-only" role="status">${updated ? `${last}: ${updatedTo(updated)}` : ''}</p>
+      ${unexplainedFailures(machines, unread).map(
+        // Every look asks the release server, which allows a few an hour: again only when someone wants it.
+        ({ machines: names, error }) => html`<${UnreadNotice} key=${names.join()} kind="neutral" error=${{ ...error, machine: joinNames(names) }}
+          onRetry=${() => checks.reload(names)} onAsk=${() => {}} />`,
+      )}
       <${Gaps} machines=${machines} reads=${versions.reads} pending=${versions.pending} onRetry=${versions.reload} />
     </div>
   `;
 }
+
+const updatedTo = ({ run, next }) => (run.version || next ? `Updated to ${run.version || next}` : 'Updated');
 
 /** `told`: the headline says already that machines are still checked. */
 function VersionRow({ row, can, locked, only, told, technical, onUpdate }) {
   const { machine, state, current, next, run } = row;
   const line =
     run?.state === 'done'
-      ? run.version || next ? `Updated to ${run.version || next}` : 'Updated'
+      ? updatedTo(row)
       : run?.state === 'busy'
         ? next ? `Updating to ${next}…` : 'Updating…'
         : state === 'package'
@@ -123,7 +136,7 @@ function VersionRow({ row, can, locked, only, told, technical, onUpdate }) {
         <span class="sub wrap">${line}${technical && row.build ? html` <span class="mono">${row.build.slice(0, 12)}</span>` : null}</span>
         ${run?.note ? html`<span class="sub wrap">${run.note}</span>` : null}
         ${run?.state === 'failed' ? html`<${Notice} error=${run.error} />` : null}
-        ${row.problem && !run ? html`<${Notice} error=${row.problem} kind="neutral" />` : null}
+        ${row.problem && !run && isTooOld(row.problem) ? html`<${Notice} error=${row.problem} kind="neutral" />` : null}
       </span>
       ${state === 'new' && can && run?.state !== 'done'
         ? html`

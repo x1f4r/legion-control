@@ -1393,7 +1393,8 @@ export function FilesViewer({
 
   const isAway = Boolean(unread || cutOff);
   const useVideoPlayer = category === 'video' && !skipMediaPlayer && !mediaError && !(isAway && !mediaUrl);
-  const useMusicPlayer = category === 'audio' && !skipMediaPlayer && !mediaError && !(isAway && isUnknown);
+  const hasSong = activeMusicMatches && !musicState.mediaLoading;
+  const useMusicPlayer = category === 'audio' && !skipMediaPlayer && !mediaError && !(isAway && isUnknown && !hasSong);
   const usingCustomPlayer = useVideoPlayer || useMusicPlayer;
   const isViewerFullscreen = Boolean(
     fullscreenState.active && (fullscreenState.source === 'button' || fullscreenState.source === 'rotation'),

@@ -763,7 +763,7 @@ let sheetSequence = 0;
  * of what it shows in place of its first page, which Escape and Back leave with `onBack`. The button that
  * opens a step has it as `data-step`, and gets the focus back after it.
  */
-export function Sheet({ title, onClose, children, className = '', entry = true, step = '', onBack = null }) {
+export function Sheet({ title, onClose, children, className = '', entry = true, isForm = false, step = '', onBack = null }) {
   const sheetRef = useRef(null);
   const [titleId] = useState(() => `sheet-title-${++sheetSequence}`);
   // The latest onClose, so a parent that re-renders (a screen refreshing underneath) never moves
@@ -835,7 +835,8 @@ export function Sheet({ title, onClose, children, className = '', entry = true, 
   }, [step]);
 
   // The press has to start on the scrim too, so that selecting text and letting go outside the sheet
-  // does not close it.
+  // does not close it. Nor does a press beside a form where something was typed: it would be lost.
+  const typed = useRef(false);
   const pressedScrim = useRef(false);
   const dragRef = useRef(null);
 
@@ -873,7 +874,7 @@ export function Sheet({ title, onClose, children, className = '', entry = true, 
         pressedScrim.current = e.target === e.currentTarget;
       }}
       onClick=${(e) => {
-        if (e.target === e.currentTarget && pressedScrim.current) onCloseRef.current();
+        if (e.target === e.currentTarget && pressedScrim.current && !(isForm && typed.current)) onCloseRef.current();
       }}
     >
       <div
@@ -883,6 +884,7 @@ export function Sheet({ title, onClose, children, className = '', entry = true, 
         aria-modal="true"
         aria-labelledby=${titleId}
         tabIndex="-1"
+        onInput=${() => { typed.current = true; }}
       >
         <div
           class="sheet-grip"

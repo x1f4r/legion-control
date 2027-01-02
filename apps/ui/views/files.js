@@ -87,6 +87,7 @@ import {
 import { FileName, FileNameList } from './file-name.js';
 import { FilesViewer } from './files-viewer.js';
 import { change, readAgain, sayLate, useChanges, useReadAgain } from './kept.js';
+import { goUp } from '../lib/history.js';
 import { canDropInto, sendWithinMachine } from '../lib/files-local.js';
 import { useFileDrag } from './files-drag.js';
 import { FolderPath, SelectSlot, folderOrder, nextAfterDelete, useFolderNavigation } from './folder-navigation.js';
@@ -3031,6 +3032,9 @@ function FolderBrowser({
     }
   }, [activeReturnTarget, ordered, renderLimit]);
 
+  // A path that was typed can be one of a file.
+  const isFile = error?.code === 'invalid_args' && /is not a directory\.$/.test(error.message || '');
+
   // When a folder route returns not_found on a reachable machine, walk up up to 6 ancestors
   // with fs.stat to offer the nearest existing parent folder.
   useEffect(() => {
@@ -3423,6 +3427,18 @@ function FolderBrowser({
                 <//>
               `;
             })()
+          : isFile
+            ? html`
+                <${Empty}
+                  icon="files"
+                  title=${`${baseFileName(path)} is not a folder`}
+                  action=${{
+                    label: `Go to ${formatPathForDisplay(parentFilePath(path) || '~', { technical })}`,
+                    primary: true,
+                    onClick: () => onNavigateFolder(machine, parentFilePath(path) || '~'),
+                  }}
+                />
+              `
           : error
             ? html`
                 <${UnreadNotice}
@@ -3436,7 +3452,7 @@ function FolderBrowser({
               `
             : null}
 
-      ${error?.code === 'denied' || isFileNotFoundError(error)
+      ${error?.code === 'denied' || isFileNotFoundError(error) || isFile
         ? null
         : loading
           ? html`<${Loading} label="Loading folder" />`
@@ -3783,6 +3799,14 @@ export function FilesSearchView({
   useEffect(() => {
     onResultCountChange?.({ count: totalMatches, machineCount: withMatches.length, more });
   }, [totalMatches, withMatches.length, more]);
+  // Once the person has stopped typing, not with every letter.
+  const [said, setSaid] = useState('');
+  useEffect(() => {
+    setSaid('');
+    if (isSearching || totalMatches === 0) return undefined;
+    const timer = window.setTimeout(() => setSaid(`${totalMatches}${more ? ' or more' : ''} found`), 1000);
+    return () => window.clearTimeout(timer);
+  }, [isSearching, totalMatches, more]);
 
   if (scopeMachine && !scope && machines.length > 0 && scopeMachine !== PENDING_LOCAL_MACHINE_NAME) {
     return html`<${Empty}>There is no machine called ${scopeMachine}.<//>`;
@@ -3815,6 +3839,7 @@ export function FilesSearchView({
 
   return html`
     <div>
+      <p class="sr-only" role="status">${said}</p>
       ${failed.length > 0
         ? html`<${UnreadNotice}
             error=${hits[again[0] || failed[0]].error}
@@ -4197,8 +4222,11 @@ function SyncFolderView({
   const [pauseError, setPauseError] = useState(null);
   const seqRef = useRef(0);
   const shownRef = useRef(true);
+  const stopped = useRef(false);
 
   const load = useCallback(() => {
+    // It is gone, and so is this screen in a moment.
+    if (stopped.current) return null;
     const seq = ++seqRef.current;
     return link.call('sync.status', { id: syncId }, { on: localNode }).then(
       (res) => {
@@ -4275,7 +4303,10 @@ function SyncFolderView({
       danger: true,
       canDryRun: false,
       async onConfirm() {
-        await change(localNode, `sync ${detail.id}`, () => link.call('sync.delete', { id: detail.id }, { on: localNode }));
+        await change(localNode, `sync ${detail.id}`, async () => {
+          await link.call('sync.delete', { id: detail.id }, { on: localNode });
+          stopped.current = true;
+        });
         // The sheet runs this once it has gone. Going while it is open would only lead back here.
         return onCloseSync;
       },
@@ -5623,7 +5654,7 @@ export function FilesView({
           onOpenOverlay=${filesActions.openSheet}
           onCloseSync=${() => {
             setSyncFolders((now) => now.filter((f) => f.id !== route.syncId));
-            navigateHref('#/files');
+            goUp('#/files');
           }}
         />
       `;

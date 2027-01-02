@@ -68,7 +68,7 @@ manageTest('every machine gets the newest Legion, and a package is left to its m
   await open('update');
   await page.getByText('updated by apt').waitFor();
   await button('Update all').click();
-  await page.getByText('Updated to 0.2.0').nth(1).waitFor();
+  await page.locator('.row').getByText('Updated to 0.2.0').nth(1).waitFor();
   assert.equal(await button(/^Update/).count(), 0);
 
   // All of them are all only once each has said whether there is something for it.
@@ -314,6 +314,50 @@ manageTest('a page that could not load offers to try again', {}, async ({ page, 
   await button('Try again').click();
   await button('Connect Codex on tower').waitFor();
   assert.equal(await button('Try again').count(), 0);
+});
+
+manageTest('a look for a newer Legion that failed is said once and can be tried again', {}, async ({ page, open, button }) => {
+  await open('history');
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = ['meta.update'];
+  });
+  await go(page, '#/settings/update');
+  await page.getByText('Could not look for a newer Legion', { exact: true }).waitFor();
+  assert.equal(await page.locator('.manage .notice').count(), 1);
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = [];
+  });
+  await button('Try again').press('Enter');
+  await button('Update all').waitFor();
+  assert.equal(await page.locator('.manage .notice').count(), 0);
+  // The focus goes on, but not to a button that a second Enter would press.
+  await page.waitForFunction(() => document.activeElement.matches('.scroll-container'));
+
+  // How one machine ended is there to be heard.
+  await button('Update tower').click();
+  await page.locator('[role=status].sr-only', { hasText: 'tower: Updated to 0.2.0' }).waitFor({ state: 'attached' });
+});
+
+manageTest('a press beside a form closes it only while nothing was typed', {}, async ({ page, open, button, sheet }) => {
+  await open('custom-tools');
+  const beside = () => page.locator('.scrim').click({ position: { x: 5, y: 5 } });
+  await button('New tool').click();
+  await beside();
+  await sheet.waitFor({ state: 'detached' });
+  await button('New tool').click();
+  await sheet.getByLabel('Name').fill('Lights out');
+  await beside();
+  await page.waitForTimeout(100);
+  assert.equal(await sheet.getByLabel('Name').inputValue(), 'Lights out');
+  await page.keyboard.press('Escape');
+  await sheet.waitFor({ state: 'detached' });
+
+  // What a tool asks for is a form too.
+  await page.locator('button.row').nth(1).click();
+  await sheet.locator('input').first().fill('kitchen');
+  await beside();
+  await page.waitForTimeout(100);
+  assert.equal(await sheet.locator('input').first().inputValue(), 'kitchen');
 });
 
 manageTest('a link to one machine leads back to where it was opened', {}, async ({ page, open, sheet }) => {
@@ -751,7 +795,7 @@ manageTest('an update from the check-up is the one Update Legion shows', {}, asy
   await go(page, '#/settings/update');
   await button('Update pi').waitFor();
   await letAnswer(page);
-  await page.getByText('Updated to 0.2.0').waitFor();
+  await page.locator('.row').getByText('Updated to 0.2.0').waitFor();
   assert.equal(await button('Update pi').count(), 0);
 });
 

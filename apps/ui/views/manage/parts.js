@@ -190,7 +190,7 @@ export function FormSheet({ title, submit, onSubmit, onClose, children, ready = 
     }
   }
   return html`
-    <${Sheet} title=${title} onClose=${busy ? () => {} : onClose} className="manage-sheet">
+    <${Sheet} title=${title} onClose=${busy ? () => {} : onClose} className="manage-sheet" isForm=${true}>
       <form ref=${form} onSubmit=${send} noValidate>
         <fieldset disabled=${busy || locked}>${children}</fieldset>
         <${Outcome} of=${error}><${Notice} error=${error} /><//>

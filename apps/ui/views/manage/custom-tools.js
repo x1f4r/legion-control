@@ -134,7 +134,7 @@ export function CustomToolsScreen(props) {
 
       ${running
         ? html`
-            <${Sheet} title=${technical ? running.tool.name : toolDisplayName(running.tool.name)} onClose=${() => working || setRunning(null)} className="manage-sheet">
+            <${Sheet} title=${technical ? running.tool.name : toolDisplayName(running.tool.name)} onClose=${() => working || setRunning(null)} className="manage-sheet" isForm=${true}>
               ${running.spec
                 ? html`<${ToolDetail} tool=${running.spec} allowed=${mayUse(props, running.machine, running.tool.name)}
                     initialTarget=${running.machine} hideTargetPicker=${true} nodeInfo=${nodeInfo} machines=${machines}
