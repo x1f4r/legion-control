@@ -257,6 +257,8 @@ function makeEntry(name, isLocal, listed, prev, { isLocalComputer = false, nodeN
         ? listed.mac || (Array.isArray(listed.wake_via) && listed.wake_via.length > 0)
         : prev?.canWake,
     ),
+    // Its entry in fleet.toml says more than an address, so no form here can change it.
+    byHand: listed ? Boolean(listed.via || listed.systems?.length > 1 || listed.systems?.[0]?.via === 'command') : Boolean(prev?.byHand),
     lastSeenAt: typeof prev?.lastSeenAt === 'number' ? prev.lastSeenAt : null,
     lastCheckedAt: typeof prev?.lastCheckedAt === 'number' ? prev.lastCheckedAt : null,
     sys: keepLive ? prev.sys || null : null,
