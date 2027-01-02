@@ -500,7 +500,7 @@ filesTabTest(
   'a tap counts although the row settles under the finger',
   PHONE,
   async ({ server, page, tracker }) => {
-    // Names are fitted in the next frame, so without one they stay as they are first shown.
+    // A name that comes into an open folder is fitted in the next frame, so without one it stays as it is first shown.
     await page.addInitScript(() => {
       const next = window.requestAnimationFrame.bind(window);
       let held = null;
@@ -512,22 +512,25 @@ filesTabTest(
         runs.forEach(next);
       };
     });
-    await page.goto(`${server.url}/?mock#/files/tower/~`, { waitUntil: 'domcontentloaded' });
-    const folder = page.locator('.list a.row', { hasText: 'Documents' });
-    await tracker.waitForLocator(folder, 'Documents row');
-    await page.evaluate(() => window.holdFrames());
-    await folder.click();
-
-    const name = page.locator('.list a.row', { hasText: 'README.md' }).locator('.fn-slot');
-    await tracker.waitForLocator(name, 'README.md row');
+    await page.goto(`${server.url}/?mock#/files/tower//home/me/Documents`, { waitUntil: 'domcontentloaded' });
+    await tracker.waitForLocator(page.locator('.list a.row .fn-slot[data-fn-ready="1"]', { hasText: 'README.md' }), 'README.md row');
+    await page.evaluate(() => {
+      window.holdFrames();
+      window.__LEGION_MOCK__.addExternalFile('tower', '/home/me/Documents', 'NEW.md');
+      const now = Date.now.bind(Date);
+      Date.now = () => now() + 11_000;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    const name = page.locator('.list a.row', { hasText: 'NEW.md' }).locator('.fn-slot');
+    await tracker.waitForLocator(name, 'NEW.md row');
     assert.equal(await name.getAttribute('data-fn-ready'), '0');
     const box = await name.boundingBox();
     await page.mouse.move(box.x + 20, box.y + box.height / 2);
     await page.mouse.down();
     await page.evaluate(() => window.releaseFrames());
-    await tracker.waitForLocator(page.locator('.list a.row .fn-slot[data-fn-ready="1"]', { hasText: 'README.md' }), 'fitted name');
+    await tracker.waitForLocator(page.locator('.list a.row .fn-slot[data-fn-ready="1"]', { hasText: 'NEW.md' }), 'fitted name');
     await page.mouse.up();
-    await tracker.waitForLocator(page.locator('.viewer'), 'viewer for README.md');
+    await tracker.waitForLocator(page.locator('.viewer'), 'viewer for NEW.md');
 
     // An icon becomes a picture whenever its thumbnail arrives, in a list and in a grid.
     const pressed = (selector) =>

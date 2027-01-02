@@ -203,8 +203,6 @@ function renderFittedLines(result, highlight = '') {
 // ── Per-list coordinator: ONE ResizeObserver + ONE IntersectionObserver per list ─────────────
 
 const FileNameListContext = createContext(null);
-/** More rows than a screen shows. */
-const FITTED_AT_ONCE = 30;
 
 function findScrollRoot(el) {
   if (!el || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return null;
@@ -232,7 +230,6 @@ export function FileNameList({
   const itemsRef = useRef(new Map()); // id -> entry
   const elToIdRef = useRef(new WeakMap()); // DOM Element -> id
   const visibleIdsRef = useRef(new Set());
-  const newIdsRef = useRef([]);
   const ioRef = useRef(null);
   const roRef = useRef(null);
   const rafRef = useRef(0);
@@ -474,19 +471,20 @@ export function FileNameList({
     };
   }, [scheduleMeasure]);
 
-  // The first names are fitted before they are painted, so that no row grows a moment later.
+  // What a list opens with is fitted before it is painted, so that no row grows a moment later.
   useLayoutEffect(() => {
-    for (const id of newIdsRef.current.slice(0, FITTED_AT_ONCE)) visibleIdsRef.current.add(id);
-    if (newIdsRef.current.length > 0) flushMeasure();
-    newIdsRef.current = [];
-  });
+    for (const [id, { el }] of itemsRef.current) {
+      if (!el || el.getBoundingClientRect().top > window.innerHeight) break;
+      visibleIdsRef.current.add(id);
+    }
+    flushMeasure();
+  }, []);
 
   const api = useMemo(
     () => ({
       register(entry) {
         const id = nextIdRef.current++;
         itemsRef.current.set(id, entry);
-        newIdsRef.current.push(id);
         if (entry.el) {
           elToIdRef.current.set(entry.el, id);
           roRef.current?.observe(entry.el);
