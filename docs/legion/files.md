@@ -757,8 +757,9 @@ across sooner when others are off.
    is not, both are kept. When the counters do not say that it is newer, as after a restore, all the
    changes that the other version names must be among them. Going back to an earlier content is a new
    change, too. If all 16 are in use and do not reach back far enough, the counters decide, except
-   that a member never lets a later count of its own that it does not know replace a file, and that
-   a member that learns that it was restored no longer trusts them for what it already has.
+   that a member never lets a later count of its own that it does not know replace a file, under
+   whichever incarnation it counted, and that a member that learns that it was restored no longer
+   trusts them for what it already has.
    Every edit also records the content hash it replaced and every deletion the hash it deleted
    (`base_hash`). They decide when one of the two records has no version, or both have one but not
    one change in common: a deletion whose deleted hash equals the other side's live content wins,
@@ -774,19 +775,20 @@ across sooner when others are off.
   `.legion-sync/marker.json` (folder id, member id, incarnation); a missing or mismatched marker
   stops without deleting or writing anything, whatever else is in the folder, and a missing one is
   never made again by itself: only rebuilding from disk does that, when a person asks for it. The
-  index is written before the first marker and says so until the marker is there, so a first start
-  that was interrupted goes on. Changes are found by watching the folder (inotify, FSEvents,
-  `ReadDirectoryChangesW`, incremental subtree scans) plus periodic full scans (with optional
-  checksum verification) and bin late-write checks. Still-changing files wait; unreadable paths are
-  skipped and never deleted. The outbound brake ignores hash-matched moves, holds unmatched
-  deletions for 30 seconds inside `.legion-sync/index.redb`, and pauses if distinct deletions over
-  10 minutes exceed 50 files and 25% of live files; a matching inbound brake looks ahead across
-  pending peer pages so the person confirms once for the whole batch. Both count everything that
-  went in those 10 minutes together, whether it was deleted here or by any other member, also after
-  a rotation, a rebuild, or when that member left, and what was confirmed counts no more. Both also
-  pause when a folder that had five or more files would lose every one of them. A folder of up to 50
-  files passes other deletions on at once, so if it is emptied in several scans, only what is still
-  held when the last files go waits for the answer.
+  marker is looked at once more right before a new one is written over it, in case the folder was
+  swapped in the meantime. The index is written before the first marker and says so until the marker
+  is there, so a first start that was interrupted goes on. Changes are found by watching the folder
+  (inotify, FSEvents, `ReadDirectoryChangesW`, incremental subtree scans) plus periodic full scans
+  (with optional checksum verification) and bin late-write checks. Still-changing files wait;
+  unreadable paths are skipped and never deleted. The outbound brake ignores hash-matched moves,
+  holds unmatched deletions for 30 seconds inside `.legion-sync/index.redb`, and pauses if distinct
+  deletions over 10 minutes exceed 50 files and 25% of live files; a matching inbound brake looks
+  ahead across pending peer pages so the person confirms once for the whole batch. Both count
+  everything that went in those 10 minutes together, whether it was deleted here or by any other
+  member, also after one of the two rotated, after a rebuild, or when that member left, and what was
+  confirmed counts no more. Both also pause when a folder that had five or more files would lose
+  every one of them. A folder of up to 50 files passes other deletions on at once, so if it is
+  emptied in several scans, only what is still held when the last files go waits for the answer.
 - **Three answers to the outbound brake.** The files were really deleted: the deletions go to the
   others. They were not: scan again. Or bring them back: this member forgets the missing files and
   reads the lists of the other members once more from the start. Versions decide like in any pull,
@@ -848,19 +850,31 @@ across sooner when others are off.
   are refused on both sides without losing data or blocking other files, and the folder is set up
   afresh from one healthy member). Per-path ancestry keeps 16 recent hashes, so a file without a
   version that is more than 16 edits behind stays as a conflict copy.
-- **One order after a restore loses an edit to the bin:** a member is restored from a backup, and
-  one file is then saved in 16 or more sessions, which takes as many restarts of Legion, while
-  another member is away that has an edit of this file from between the backup and the restore. If
-  that member got the edit from a third one, or gets the new version from a third one before the
-  restored one asks it, nobody notices the restore, and nothing in the two versions shows that they
-  parted. The one that counts more stays, and the other goes to the bin without a conflict copy. If
-  the restored member asks first, as a starting node does, both are kept. How often the file is
-  saved in one session does not matter. A virtual machine that is set back to a snapshot of its
-  memory goes on in the same session, so there a single save is enough.
-- **A conflict copy is on one machine first:** the member that meets two versions of a file makes the
-  copy, and the others get it from there. If that folder loses its files before anyone fetched the
-  copy, and no one else met both versions, that version is only in the bin of the member that made
-  it.
+- **After a restore, an old edit can end up in the bin only:** a member is restored from a backup,
+  and one file is then saved in 16 or more sessions, which takes as many restarts of Legion, or in
+  15 if that many came before the lost edit as well. Another member has an edit of this file from
+  between the backup and the restore. If it got that edit from a third member, or gets the new
+  version from a third one before it meets the restored one, neither notices the restore, and
+  nothing in the two versions shows that they parted. Once the new version counts more, it stays,
+  and the edit from before the restore goes to the bin without a conflict copy. If a member that has
+  the edit from the restored one itself meets it first, both are kept, and until the new version
+  counts more they always are. How often the file is saved in one session does not matter. A virtual
+  machine that is set back to a snapshot of its memory goes on in the same session, so there a
+  single save is enough.
+- **After a restore there can be copies of old versions:** if a file was saved in 16 or more
+  sessions between the backup and the restore, and the restored member was among those who saved it,
+  its newest version does not show any more that it was made on top of the one in the backup. What
+  looks the same could be an edit from after the restore, so the version of the backup, or one soon
+  after it, stays as a conflict copy.
+- **Lists from before changes had names:** a list of files that an earlier version of Legion wrote
+  has no names of changes. Until a file is saved again, the counters alone decide about it, so a
+  restore just after the update can lose one of two edits of it to the bin.
+- **A conflict copy is on one machine first:** the member that meets two versions of a file makes
+  the copy, and the others get it from there. If that folder loses its files before anyone fetched
+  the copy, and no one else met both versions, that version is only in the bin of the member that
+  made it. The same happens to a file that was moved, if the folder of the member that moved it
+  loses its files before anyone fetched the new name: the others have put the old one into their
+  bins by then.
 - **Going back to an old content can lose to what came after it:** two members can have a file
   without one change in common: after a rebuild, while missing files are brought back, or when a
   member was restored to a time before it knew the file. If one of them then writes the very content

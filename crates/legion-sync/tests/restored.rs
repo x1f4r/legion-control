@@ -487,15 +487,32 @@ fn only_a_restore_makes_a_version_from_long_ago_a_lost_one() {
 }
 
 /// Once all 16 sessions are from after the restore, they do not show any more that the lost version
-/// was never seen here, and it is taken for a replaced one.
+/// was never seen here, and it is taken for a replaced one. Pi has it from Studio, which is away, so
+/// nobody notices the restore, whoever asks first.
 #[test]
 #[ignore = "a limit: nothing that is sent tells this from a member that was away for 16 sessions"]
 fn limit_a_lost_edit_before_sixteen_days_of_new_ones() {
-    let root = asks_the_third_first(
-        |t, tower| save(t, tower, "x", "the lost week", 11),
-        |t, tower| save_day_after_day(t, tower, "today", 20, 40),
-    );
-    everyone_has(root.path(), &["the lost week", "today"]);
+    let root = scratch();
+    let t = root.path();
+    let [mut tower, mut studio, mut pi] = ALL.map(|m| open(t, m));
+    save(t, &mut tower, "x", "first", 0);
+    meet([&mut tower, &mut studio, &mut pi], 1);
+    drop(tower);
+    back_up(t, "tower");
+    let mut tower = open(t, "tower");
+    save(t, &mut tower, "x", "the lost week", 11);
+    pull(&mut studio, &tower, 30);
+    pull(&mut pi, &studio, 31);
+    drop(tower);
+    restore(t, "tower");
+    let mut tower = open(t, "tower");
+    save_day_after_day(t, &mut tower, "today", 16, 40);
+    for at in 91..94 {
+        pull(&mut tower, &pi, at);
+        pull(&mut pi, &tower, at);
+    }
+    meet([&mut studio, &mut pi, &mut tower], 94);
+    everyone_has(t, &["the lost week", "today"]);
 }
 
 /// A member that was away for long gets what was saved many times since, in one session or in more
