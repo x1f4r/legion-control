@@ -51,7 +51,7 @@ impl MachineKey {
                     ),
                 )
                 .with_hint(
-                    "If nobody else can have read it, take the right away (on Linux and macOS with `chmod 600`). Otherwise make a new key with `legion node restart --new-key`.",
+                    "If nobody else can have read it, take the right away (on Linux and macOS with `chmod 600`, and a list of rights on macOS with `chmod -N`). Otherwise make a new key with `legion node restart --new-key`.",
                 ));
             }
             Err(error) => {
@@ -236,7 +236,29 @@ mod tests {
         assert!(MachineKey::load(&paths).unwrap().is_some());
     }
 
-    /// On Windows a file is as private as its list of rights, which it gets before its name.
+    /// On macOS a list beside the mode can let others in, and `chmod 600` does not take it away.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_key_that_a_list_of_rights_opens_is_refused() {
+        let (_dir, paths) = home();
+        MachineKey::load_or_create(&paths).unwrap();
+        let chmod = |args: &[&str]| {
+            let mut chmod = std::process::Command::new("/bin/chmod");
+            let done = chmod.args(args).arg(place(&paths)).output().unwrap();
+            assert!(done.status.success(), "{done:?}");
+        };
+        chmod(&["+a", "everyone allow read"]);
+        chmod(&["600"]);
+        let error = MachineKey::load(&paths).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Denied);
+        assert!(error.message.contains("access control list"), "{error:?}");
+        assert!(error.hint.unwrap().contains("chmod -N"));
+        assert!(MachineKey::load_or_create(&paths).is_err());
+        chmod(&["-N"]);
+        assert!(MachineKey::load(&paths).unwrap().is_some());
+    }
+
+    /// On Windows a file is as private as its list of rights.
     #[cfg(windows)]
     #[test]
     fn a_key_that_others_can_read_is_refused() {

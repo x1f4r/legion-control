@@ -1,8 +1,9 @@
 //! Files that nobody but this account may read.
 //!
-//! On Unix that is the mode of the file and who owns it. On Windows it is a list of rights of its
-//! own, which the folder above does not change: full control for this account, the administrators and
-//! the system, and nothing for anybody else.
+//! On Unix that is the mode of the file and who owns it, and on macOS also a list of rights beside
+//! the mode, which a file may get from its folder and the mode does not show. On Windows it is a list
+//! of rights of its own, which the folder above does not change: full control for this account, the
+//! administrators and the system, and nothing for anybody else.
 
 use std::fs::File;
 use std::io;
@@ -22,13 +23,15 @@ pub fn write_private(path: &Path, bytes: &[u8], options: WriteOptions) -> Result
     )
 }
 
-/// Takes every right to a file or a folder from other accounts.
+/// Takes every right to a file or a folder from other accounts. What is made in such a folder from
+/// then on is out of their reach too.
 pub fn make_private(path: &Path) -> Result<()> {
     platform::make_private(path)
 }
 
-/// Who besides this account may read or change this open file, in words that end a sentence such as
-/// "others can read it: ". `None` if nobody can; an administrator always can.
+/// Who besides this account may read or change this open file or folder, in words that end a sentence
+/// such as "others can read it: ". `None` if nobody can; an administrator always can. The folders above
+/// it do not count.
 pub fn open_to_others(file: &File) -> io::Result<Option<String>> {
     platform::open_to_others(file)
 }
@@ -52,7 +55,12 @@ mod platform {
         };
         let folder = std::fs::metadata(path).map_err(failed)?.is_dir();
         let mode = if folder { 0o700 } else { 0o600 };
-        std::fs::set_permissions(path, Permissions::from_mode(mode)).map_err(failed)
+        std::fs::set_permissions(path, Permissions::from_mode(mode)).map_err(failed)?;
+        #[cfg(target_os = "macos")]
+        File::open(path)
+            .and_then(|file| super::access_list::clear(&file))
+            .map_err(failed)?;
+        Ok(())
     }
 
     pub(super) fn open_to_others(file: &File) -> io::Result<Option<String>> {
@@ -64,7 +72,114 @@ mod platform {
             )));
         }
         let mode = meta.permissions().mode() & 0o777;
-        Ok((mode & 0o077 != 0).then(|| format!("its mode is {mode:03o}")))
+        if mode & 0o077 != 0 {
+            return Ok(Some(format!("its mode is {mode:03o}")));
+        }
+        #[cfg(target_os = "macos")]
+        if super::access_list::allows_anything(file)? {
+            return Ok(Some(
+                "an access control list gives somebody a right to it".to_owned(),
+            ));
+        }
+        Ok(None)
+    }
+}
+
+/// The access control list that a file on macOS may have beside its mode. Its entries allow or deny
+/// something to an account or a group, and a folder can hand them on to everything made in it. On
+/// Linux the mode limits such a list, so there is nothing to look at.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod access_list {
+    use std::ffi::{c_int, c_uint, c_void};
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::ptr::null_mut;
+
+    /// `ACL_TYPE_EXTENDED` of `<sys/acl.h>`, the only kind there is.
+    const EXTENDED: c_uint = 0x100;
+    /// `ACL_FIRST_ENTRY` and `ACL_NEXT_ENTRY`.
+    const FIRST: c_int = 0;
+    const NEXT: c_int = -1;
+    /// `ACL_EXTENDED_DENY`. An entry of any other kind counts as one that allows.
+    const DENY: c_uint = 2;
+
+    unsafe extern "C" {
+        fn acl_init(count: c_int) -> *mut c_void;
+        fn acl_free(list: *mut c_void) -> c_int;
+        fn acl_get_fd_np(fd: c_int, kind: c_uint) -> *mut c_void;
+        fn acl_set_fd_np(fd: c_int, list: *mut c_void, kind: c_uint) -> c_int;
+        fn acl_get_entry(list: *mut c_void, which: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_uint) -> c_int;
+    }
+
+    /// A list that is freed once.
+    struct List(*mut c_void);
+
+    impl Drop for List {
+        fn drop(&mut self) {
+            // SAFETY: each `List` holds what one call has allocated.
+            unsafe { acl_free(self.0) };
+        }
+    }
+
+    /// The list of an open file, `None` if it has none.
+    fn of(file: &File) -> io::Result<Option<List>> {
+        // SAFETY: the descriptor is open as long as `file` is.
+        let list = unsafe { acl_get_fd_np(file.as_raw_fd(), EXTENDED) };
+        if !list.is_null() {
+            return Ok(Some(List(list)));
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            _ => Err(error),
+        }
+    }
+
+    /// Whether an entry allows something, to whomever: one for this account alone is of no use, as it
+    /// owns the file.
+    pub(super) fn allows_anything(file: &File) -> io::Result<bool> {
+        let Some(list) = of(file)? else {
+            return Ok(false);
+        };
+        let mut which = FIRST;
+        loop {
+            let mut entry = null_mut();
+            // SAFETY: `list` is a whole list. The entry points into it and is used before it is freed.
+            if unsafe { acl_get_entry(list.0, which, &mut entry) } != 0 {
+                return Ok(false);
+            }
+            which = NEXT;
+            let mut tag = 0;
+            // SAFETY: `entry` is the one that the call above has given.
+            if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if tag != DENY {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// Takes every entry out. Where there is no list, as on a disk that knows none, nothing is
+    /// changed.
+    pub(super) fn clear(file: &File) -> io::Result<()> {
+        if of(file)?.is_none() {
+            return Ok(());
+        }
+        // SAFETY: an empty list is allocated and freed by `List`.
+        let empty = unsafe { acl_init(0) };
+        if empty.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let empty = List(empty);
+        // SAFETY: the descriptor is open as long as `file` is, and the list is whole.
+        match unsafe { acl_set_fd_np(file.as_raw_fd(), empty.0, EXTENDED) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
     }
 }
 
@@ -303,6 +418,30 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
         make_private(&path).unwrap();
         assert_eq!(others(&path), None);
+    }
+
+    /// Only an entry that allows something opens a file, and a mode cannot take it away.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_access_control_list_opens_a_file_that_its_mode_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        write_private(&path, b"one", WriteOptions::default()).unwrap();
+        run("/bin/chmod", &["+a", "everyone deny delete"], &path);
+        assert_eq!(others(&path), None);
+        run("/bin/chmod", &["+a", "everyone allow read"], &path);
+        run("/bin/chmod", &["600"], &path);
+        assert!(others(&path).unwrap().contains("access control list"));
+        make_private(&path).unwrap();
+        assert_eq!(others(&path), None);
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run(program: &str, args: &[&str], path: &Path) {
+        let mut command = std::process::Command::new(program);
+        let done = command.args(args).arg(path).output().unwrap();
+        assert!(done.status.success(), "{done:?}");
     }
 
     #[cfg(unix)]
