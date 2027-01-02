@@ -31,14 +31,15 @@ import {
   revealLabel,
   viewerModeFromName,
 } from '../lib/files.js';
-import { buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
+import { classifyMintError, inspectFailedMedia, isLocalMediaUrl } from '../lib/media.js';
+import { buildFindItHref, findNearestExistingParent, isFileNotFoundError } from '../lib/path-change.js';
 import { TEXT_CHUNK_BYTES, textPage } from '../lib/text-reader.js';
 import { followTransfers } from '../lib/transfers.js';
 import { isSilence } from '../lib/fleet.js';
 import { afterSheets } from '../lib/history.js';
 import { formatBytePair, formatBytes, formatRelativeTime } from '../lib/format.js';
 import { createFullscreenController, formatSpeed, PLAYBACK_SPEEDS, queueNeighbors } from '../lib/player.js';
-import { Choices, CutOff, Meter, Sheet, useAskAgain, useCutOff, writeClipboard } from './common.js';
+import { Choices, CutOff, Meter, Sheet, useAskAgain, useCutOff, useLongWait, writeClipboard } from './common.js';
 import { FileNameSingle } from './file-name.js';
 import { sayLate } from './kept.js';
 import { MusicPlayer, VideoPlayer } from './player.js';
@@ -67,10 +68,6 @@ function waitAbortable(ms, signal) {
   });
 }
 
-function isLocalMediaUrl(url) {
-  return typeof url === 'string' && (url.startsWith('data:') || url.startsWith('blob:'));
-}
-
 function browserDecodesHeic() {
   if (typeof navigator === 'undefined') return false;
   const ua = String(navigator.userAgent || '');
@@ -80,62 +77,6 @@ function browserDecodesHeic() {
       !/Chrome|Chromium|Edg|Firefox|CriOS|FxiOS/i.test(ua)) ||
     (navigator.platform === 'MacIntel' && Number(navigator.maxTouchPoints || 0) > 1);
   return isAppleWebKit;
-}
-
-function contentTypeMatchesMedia(kind, contentType) {
-  if (typeof contentType !== 'string' || !contentType.trim()) return false;
-  const base = contentType.split(';')[0].trim().toLowerCase();
-  if (kind === 'image') return base.startsWith('image/');
-  if (kind === 'audio') return base.startsWith('audio/') || base === 'application/ogg';
-  if (kind === 'video') return base.startsWith('video/') || base === 'application/ogg';
-  return false;
-}
-
-function classifyMintError(err) {
-  if (err?.details?.reason === 'too_large_for_inline' || err?.status === 413) {
-    return {
-      code: 'too_large',
-      status: err?.status || 413,
-      message: err?.message || '',
-      hint: err?.hint || '',
-      details: err?.details || null,
-      machine: err?.machine || null,
-    };
-  }
-  if (err?.code === 'unsupported' || err?.code === 'needs_newer_legion') {
-    return {
-      code: err.code,
-      message: err.message || '',
-      hint: err.hint || '',
-      details: err.details || null,
-      machine: err.machine || null,
-    };
-  }
-  if (err?.code === 'denied') {
-    return {
-      code: 'denied',
-      message: err.message || "You're not allowed to open this file.",
-      hint: err.hint || '',
-      details: err.details || null,
-      machine: err.machine || null,
-    };
-  }
-  if (err?.code === 'not_found') {
-    return {
-      code: 'not_found',
-      message: err.message || '',
-      hint: err.hint || '',
-      details: err.details || null,
-      machine: err.machine || null,
-    };
-  }
-  return {
-    code: err?.code === 'timeout' ? 'timeout' : 'unreachable',
-    message: err?.message || '',
-    hint: err?.hint || '',
-    details: err?.details || null,
-    machine: err?.machine || null,
-  };
 }
 
 function safeStorage() {
@@ -320,40 +261,13 @@ export function FilesViewer({
       onFileNotFound(machine, path);
     }
     let cancelled = false;
-    const directParent = parentFilePath(path);
-    const statCall = (targetPath) =>
-      capsStore
-        ? capsStore.call('fs.stat', { path: targetPath }, { on: machine }).then((r) => r.value)
-        : link.call('fs.stat', { path: targetPath }, { on: machine });
-
-    (async () => {
-      let cur = directParent;
-      let parentExists = false;
-      let nearestParent = null;
-      for (let step = 0; step < 6 && cur; step += 1) {
-        try {
-          const st = await statCall(cur);
-          if (cancelled) return;
-          if (st) {
-            if (step === 0) parentExists = true;
-            nearestParent = cur;
-            break;
-          }
-        } catch {
-          if (cancelled) return;
-        }
-        const nextParent = parentFilePath(cur);
-        if (!nextParent || nextParent === cur) break;
-        cur = nextParent;
-      }
-      if (!cancelled) {
-        setNotFoundProbe({ key: fileKey, parentExists, nearestParent });
-      }
-    })();
+    findNearestExistingParent(link, machine, path).then((found) => {
+      if (!cancelled) setNotFoundProbe({ key: fileKey, parentExists: found === parentFilePath(path), nearestParent: found });
+    });
     return () => {
       cancelled = true;
     };
-  }, [isViewerNotFound, machine, path, fileKey, capsStore, link, onFileNotFound]);
+  }, [isViewerNotFound, machine, path, fileKey, link, onFileNotFound]);
   const activeHash = hashInfo.key === fileKey ? hashInfo.value : null;
   const activeOpen = openState.key === fileKey ? openState : makeIdleOpenState(fileKey);
 
@@ -1201,7 +1115,9 @@ export function FilesViewer({
         })
         .catch((err) => {
           if (ctrl.signal.aborted || activeFileKeyRef.current !== targetKey) return;
-          setTextState(isExtensionlessProbe && !isSilence(err) ? { key: targetKey, binary: true } : { key: targetKey, error: err });
+          // Without a known kind, a file that cannot be read as text is still a file. One that is gone is not.
+          const isCard = isExtensionlessProbe && !isSilence(err) && !['not_found', 'denied'].includes(err.code);
+          setTextState(isCard ? { key: targetKey, binary: true } : { key: targetKey, error: err });
         });
     } else if (skipMediaPlayer) {
       // Known-unplayable formats (e.g. WMA, MIDI, AVI, WMV, FLV, RM) skip mounting a player
@@ -1392,6 +1308,7 @@ export function FilesViewer({
   ]);
 
   const isAway = Boolean(unread || cutOff);
+  const longWait = useLongWait(!isAway && (isTextLoading || mediaLoading || Boolean(mediaUrl && shownImage !== mediaUrl)));
   const useVideoPlayer = category === 'video' && !skipMediaPlayer && !mediaError && !(isAway && !mediaUrl);
   const hasSong = activeMusicMatches && !musicState.mediaLoading;
   const useMusicPlayer = category === 'audio' && !skipMediaPlayer && !mediaError && !(isAway && isUnknown && !hasSong);
@@ -1578,113 +1495,6 @@ export function FilesViewer({
       if (p && typeof p.catch === 'function') p.catch(() => {});
     }
     return true;
-  }
-
-  async function inspectFailedMediaUrl(kind, expectedUrl, el, signal) {
-    const isMediaNetworkErr = kind !== 'image' && el?.error?.code === 2;
-
-    if (typeof link?.contentStatus === 'function') {
-      const st = await link.contentStatus(expectedUrl);
-      if (signal?.aborted) return null;
-      if (!st || typeof st !== 'object') {
-        return { confirmedDecode: false, code: 'unreachable', retryable: true, message: '' };
-      }
-      if (st.status === 413 || st.error_code === 'too_large_for_inline') {
-        return {
-          confirmedDecode: false,
-          code: 'too_large',
-          retryable: false,
-          status: st.status || 413,
-          errorCode: st.error_code || null,
-          message: st.error_message || '',
-        };
-      }
-      if (st.status === 403) {
-        return {
-          confirmedDecode: false,
-          code: 'denied',
-          retryable: false,
-          status: 403,
-          errorCode: st.error_code || null,
-          message: st.error_message || '',
-        };
-      }
-      if (st.status === 404 || st.status === 410 || st.ticket_live === false) {
-        return {
-          confirmedDecode: false,
-          code: 'not_found',
-          retryable: true,
-          status: st.status || null,
-          errorCode: st.error_code || null,
-          message: st.error_message || '',
-        };
-      }
-      if (
-        st.stream_failed ||
-        st.request_count === 0 ||
-        st.status === 429 ||
-        (typeof st.status === 'number' && st.status >= 500)
-      ) {
-        return {
-          confirmedDecode: false,
-          code: 'unreachable',
-          retryable: true,
-          status: st.status || null,
-          errorCode: st.stream_failed ? 'stream_failed' : st.error_code || null,
-          message: st.error_message || '',
-        };
-      }
-      if (
-        (st.status === 200 || st.status === 206) &&
-        !st.stream_failed &&
-        contentTypeMatchesMedia(kind, st.content_type)
-      ) {
-        if (isMediaNetworkErr) {
-          return { confirmedDecode: false, code: 'unreachable', retryable: true, errorCode: 'media_err_network', message: '' };
-        }
-        return { confirmedDecode: true, code: 'decode', retryable: false, message: '' };
-      }
-      return {
-        confirmedDecode: false,
-        code: 'unreachable',
-        retryable: true,
-        status: st.status || null,
-        errorCode: st.error_code || null,
-        message: st.error_message || '',
-      };
-    }
-
-    if (isLocalMediaUrl(expectedUrl)) {
-      return { confirmedDecode: true, code: 'decode', retryable: false, message: '' };
-    }
-
-    // Browser HTTP link: inspect the content URL with a HEAD request.
-    try {
-      const probe = await fetch(expectedUrl, { method: 'HEAD', signal });
-      if (signal?.aborted) return null;
-      if (probe.status === 413) {
-        return { confirmedDecode: false, code: 'too_large', retryable: false, status: 413, message: '' };
-      }
-      if (probe.status === 403) {
-        return { confirmedDecode: false, code: 'denied', retryable: false, status: 403, message: '' };
-      }
-      if (probe.status === 404 || probe.status === 410) {
-        return { confirmedDecode: false, code: 'not_found', retryable: true, status: probe.status, message: '' };
-      }
-      if (probe.status === 429 || probe.status >= 500) {
-        return { confirmedDecode: false, code: 'unreachable', retryable: true, status: probe.status, message: '' };
-      }
-      if (probe.ok && contentTypeMatchesMedia(kind, probe.headers.get('content-type'))) {
-        if (isMediaNetworkErr) {
-          return { confirmedDecode: false, code: 'unreachable', retryable: true, errorCode: 'media_err_network', message: '' };
-        }
-        return { confirmedDecode: true, code: 'decode', retryable: false, message: '' };
-      }
-      return { confirmedDecode: false, code: 'unreachable', retryable: true, status: probe.status, message: '' };
-    } catch {
-      if (signal?.aborted) return null;
-      return { confirmedDecode: false, code: 'unreachable', retryable: true, errorCode: 'network_error', message: '' };
-    }
   }
 
   function handlePipActiveChange(active) {
@@ -1936,8 +1746,9 @@ export function FilesViewer({
       sameFile && rec.lastAttemptAt > 0 && now - rec.lastAttemptAt < MEDIA_RECOVERY_WINDOW_MS;
     const canRefresh = Boolean(caps?.hasContentUrl && typeof link?.contentUrl === 'function');
     const signal = abortRef.current?.signal;
+    setMediaState((prev) => ({ ...prev, loading: true }));
 
-    const inspection = await inspectFailedMediaUrl(kind, expectedUrl, el, signal);
+    const inspection = await inspectFailedMedia(link, kind, expectedUrl, el, signal);
     if (!inspection || activeFileKeyRef.current !== expectedKey || activeMediaUrlRef.current !== expectedUrl) {
       return;
     }
@@ -1955,19 +1766,6 @@ export function FilesViewer({
       !recentlyTried &&
       canRefresh
     ) {
-      const savedTime =
-        el && typeof el.currentTime === 'number' && Number.isFinite(el.currentTime) && el.currentTime > 0
-          ? el.currentTime
-          : playbackRef.current.key === expectedKey
-            ? playbackRef.current.time
-            : 0;
-      const savedPlay =
-        kind !== 'image' &&
-        Boolean(
-          (playbackRef.current.key === expectedKey && playbackRef.current.wantPlay) ||
-            (el && !el.paused && !el.ended),
-        );
-
       recoveryRef.current = { key: expectedKey, lastAttemptAt: now, inFlight: true };
       try {
         let res = null;
@@ -2009,11 +1807,12 @@ export function FilesViewer({
         }
         mintedUrlRef.current = res.url;
         if (kind !== 'image') {
+          const last = playbackRef.current.key === expectedKey ? playbackRef.current : null;
           pendingResumeRef.current = {
             key: expectedKey,
             url: res.url,
-            time: savedTime,
-            play: savedPlay,
+            time: el?.currentTime > 0 ? el.currentTime : last?.time || 0,
+            play: Boolean(last?.wantPlay || (el && !el.paused && !el.ended)),
           };
         }
         setMediaState({
@@ -2044,7 +1843,7 @@ export function FilesViewer({
 
     // Confirmed picture decode failure: try a machine-made thumbnail preview before giving up.
     if (
-      inspection.confirmedDecode &&
+      inspection.code === 'decode' &&
       kind === 'image' &&
       caps?.hasThumb &&
       !mediaStateRef.current.isMachinePreview
@@ -2315,7 +2114,7 @@ export function FilesViewer({
 
   // Everything that is not the file itself: what it is, or why it cannot be shown, and what to do.
   let cardActions = null;
-  function renderCard(said, { hint = '', actions = [], track = null, live = false } = {}) {
+  function renderCard(said, { hint = '', actions = [], track = null } = {}) {
     cardActions = new Set(actions.map((a) => a.key));
     return html`
       <div class="said viewer-card">
@@ -2327,7 +2126,7 @@ export function FilesViewer({
         <strong class="name" role="heading" aria-level="2" aria-label=${name} title=${name}>
           <${FileNameSingle} name=${name} lines=${3} titleOnHover=${false} />
         </strong>
-        <p role=${live ? 'status' : null}>${said}</p>
+        <p role="status">${said}</p>
         ${hint ? html`<small>${hint}</small>` : null}
         ${track}
         ${actions.length
@@ -2395,13 +2194,12 @@ export function FilesViewer({
     if (staging) {
       return renderCard(openProgressLabel(), {
         track: renderOpenTrack(),
-        live: true,
         actions: activeOpen.status === 'paused' ? [ACTIONS.resume, ACTIONS.cancel] : [ACTIONS.cancel],
       });
     }
     if (activeOpen.status === 'error') {
       const failed = describeOpenError();
-      return renderCard(failed.said, { hint: failed.hint, live: true, actions: failed.actions.slice(0, 2) });
+      return renderCard(failed.said, { hint: failed.hint, actions: failed.actions.slice(0, 2) });
     }
     if (cutOff && (actions.length || isUnknown)) return html`<${CutOff} />`;
     return renderCard(said, { hint, actions });
@@ -2497,7 +2295,12 @@ export function FilesViewer({
   function renderWaiting() {
     if (cutOff) return html`<${CutOff} />`;
     if (unread) return renderErrorCard(unread);
-    return html`<span class="viewer-wait" role="status"><span class="viewer-hidden-label">Loading…</span></span>`;
+    return html`
+      <div class="viewer-wait" role="status">
+        <i></i>
+        ${longWait ? html`<p>Waiting for ${machine}…</p>` : html`<span class="viewer-hidden-label">Loading…</span>`}
+      </div>
+    `;
   }
 
   function renderStage() {

@@ -3,6 +3,7 @@
 // native/browser immersive full screen, and music listening screen with tags, covers & MediaSession.
 
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { useLongWait } from './common.js';
 import { VideoSettings } from './video-settings.js';
 import { Icon } from '../icons.js';
 import {
@@ -95,20 +96,6 @@ function readBufferedEnd(media) {
   } catch {
     return 0;
   }
-}
-
-// A wait this long is no longer a hiccup, so the screen says what it is waiting for.
-const WAIT_WORDS_MS = 6000;
-
-function useLongWait(waiting) {
-  const [long, setLong] = useState(false);
-  useEffect(() => {
-    setLong(false);
-    if (!waiting) return undefined;
-    const timer = window.setTimeout(() => setLong(true), WAIT_WORDS_MS);
-    return () => window.clearTimeout(timer);
-  }, [waiting]);
-  return waiting && long;
 }
 
 // ── Accessible position slider (drag previews under finger, commits ONE seek on release) ─────
@@ -286,7 +273,7 @@ function VolumeControl({ volume, muted, onToggleMute, onSetVolume, onInteract })
       <button
         type="button"
         class="btn icon player-btn"
-        aria-label=${effective === 0 ? 'Unmute' : 'Mute'}
+        aria-label="Mute"
         aria-pressed=${effective === 0 ? 'true' : 'false'}
         onClick=${(e) => {
           e.stopPropagation();
@@ -1123,7 +1110,7 @@ export function VideoPlayer({
         controller.setLoading(true);
         return;
       }
-      const loadingNext = !v || !mediaUrlRef.current || v.readyState < 1;
+      const loadingNext = !v || !mediaUrlRef.current || v.readyState < 1 || Boolean(v.error);
       if (loadingNext) {
         const nextWant = !wantPlayAfterSwapRef.current;
         wantPlayAfterSwapRef.current = nextWant;
@@ -1314,7 +1301,8 @@ export function VideoPlayer({
           await v.requestPictureInPicture();
         }
       } catch {
-        // Ignore platform rejections (e.g. metadata still loading).
+        // For example while the video has not begun to arrive.
+        showZoomChipFor('Picture in picture did not open.');
       }
       return;
     }
@@ -1323,10 +1311,10 @@ export function VideoPlayer({
         const nextMode = v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
         v.webkitSetPresentationMode(nextMode);
       } catch {
-        // Ignore WebKit presentation mode rejections.
+        showZoomChipFor('Picture in picture did not open.');
       }
     }
-  }, [link, syncAndroidPipConfig]);
+  }, [link, syncAndroidPipConfig, showZoomChipFor]);
 
   // The system clock advances between updates. Re-anchor it when playback changes.
   useEffect(() => {
@@ -1887,25 +1875,23 @@ export function VideoPlayer({
           wantPlayAfterSwapRef.current = false;
           pendingPlayIntentRef.current = null;
           setPendingPlayIntent(null);
-          if (!recovered) {
-            if (wantPlay) {
-              controller.setPlaying(true);
-              v.play().catch(() => {
-                controller.setPlaying(false);
-              });
-            } else if (pendingIntent === false) {
-              if (!v.paused) {
-                try {
-                  v.pause();
-                } catch {
-                  // Ignore pause errors.
-                }
-              }
+          if (wantPlay) {
+            controller.setPlaying(true);
+            v.play().catch(() => {
               controller.setPlaying(false);
-            } else {
-              // Preserve playback that already started before the queued loadedmetadata event fired.
-              controller.setPlaying(!v.paused && !v.ended);
+            });
+          } else if (pendingIntent === false) {
+            if (!v.paused) {
+              try {
+                v.pause();
+              } catch {
+                // Ignore pause errors.
+              }
             }
+            controller.setPlaying(false);
+          } else if (!recovered) {
+            // Preserve playback that already started before the queued loadedmetadata event fired.
+            controller.setPlaying(!v.paused && !v.ended);
           }
         }}
         onLoadedData=${(e) => {
@@ -1953,8 +1939,9 @@ export function VideoPlayer({
         onWaiting=${() => {
           if (mediaUrlRef.current) controller.onWaiting();
         }}
-        onStalled=${() => {
-          if (mediaUrlRef.current) controller.onWaiting();
+        onStalled=${(e) => {
+          // Nothing arrives, which matters only once what is there has been played.
+          if (mediaUrlRef.current && e.currentTarget.readyState < 3) controller.onWaiting();
         }}
         onSeeked=${(e) => {
           const v = e.currentTarget;
@@ -2007,8 +1994,12 @@ export function VideoPlayer({
           if (!mediaUrlRef.current || !e.currentTarget.getAttribute('src')) return;
           endHold2x();
           spaceHoldRef.current?.cancel?.();
+          const want = effectivePlayingRef.current;
           wantPlayAfterSwapRef.current = false;
           if (onMediaError && onMediaError(e.currentTarget) === true) return;
+          // It goes on, or does not, with the next address.
+          wantPlayAfterSwapRef.current = want;
+          setPendingPlayIntent(want);
           controller.setError(true);
         }}
       />
@@ -2067,7 +2058,7 @@ export function VideoPlayer({
 
       ${waiting
         ? html`
-            <div class="player-spinner" role="status" aria-label="Buffering">
+            <div class="player-spinner" role="status" aria-label="Loading">
               <span></span>
               ${longWait ? html`<p>Waiting for ${machine}…</p>` : null}
             </div>
@@ -2463,12 +2454,7 @@ export function MusicPlayer({
 
   const prevIsRestart = !queue.prev || shouldMusicPrevRestart(displayTime);
   const showNext = Boolean(queue.next);
-  const repeatLabel =
-    repeat === 'folder'
-      ? 'Repeat folder (tap for repeat one)'
-      : repeat === 'one'
-        ? 'Repeat one song (tap to turn off)'
-        : 'Repeat off (tap to repeat folder)';
+  const repeatLabel = { folder: 'Repeat folder', one: 'Repeat song' }[repeat] || 'Repeat';
 
   return html`
     <div
@@ -2549,7 +2535,7 @@ export function MusicPlayer({
               <button
                 type="button"
                 class=${shuffle ? 'btn icon music-mode-btn active' : 'btn icon music-mode-btn'}
-                aria-label=${shuffle ? 'Shuffle on' : 'Shuffle off'}
+                aria-label="Shuffle"
                 aria-pressed=${shuffle ? 'true' : 'false'}
                 onClick=${handleToggleShuffle}
               >

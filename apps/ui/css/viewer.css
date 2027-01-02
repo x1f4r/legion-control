@@ -269,12 +269,28 @@
 
 /* A first load says nothing for 400 ms, so a quick one never flickers. */
 .viewer-wait {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  animation: viewer-appear var(--move) var(--ease) 400ms backwards;
+}
+
+.viewer-wait i {
   width: 32px;
   height: 32px;
   border: 3px solid var(--line);
   border-top-color: var(--accent);
   border-radius: 50%;
-  animation: legion-spin 0.8s linear infinite, viewer-appear var(--move) var(--ease) 400ms backwards;
+  animation: legion-spin 0.8s linear infinite;
+}
+
+.viewer-wait p {
+  position: absolute;
+  top: calc(100% + 16px);
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  color: var(--dim);
+  overflow-wrap: anywhere;
 }
 
 @keyframes legion-spin {

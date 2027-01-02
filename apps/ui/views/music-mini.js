@@ -40,6 +40,8 @@ export function MiniPlayer({ musicState, musicController, onOpenScreen }) {
   // It stays on the last song, so that the button beside it does not take its place.
   const hasQueue = Boolean(musicState.queue?.next || musicState.queue?.prev);
   const busy = Boolean(musicState.stalled || musicState.mediaLoading);
+  // Why, and what to do about it, is on the song's own screen.
+  const under = musicState.mediaError ? 'Could not be played' : display.artist;
 
   function resetDragVisual() {
     const el = barRef.current;
@@ -144,6 +146,7 @@ export function MiniPlayer({ musicState, musicController, onOpenScreen }) {
       onPointerUp=${(e) => finishDrag(e, false)}
       onPointerCancel=${(e) => finishDrag(e, true)}
     >
+      <p class="sr-only" role="status">${musicState.mediaError ? `${display.title} could not be played.` : ''}</p>
       <div class="mini-player-progress" aria-hidden="true">
         <i style=${`transform:scaleX(${progress})`}></i>
       </div>
@@ -162,7 +165,7 @@ export function MiniPlayer({ musicState, musicController, onOpenScreen }) {
           <span class="mini-player-title" aria-label=${display.title} title=${display.title}>
             <${FileNameSingle} name=${display.title} lines=${1} titleOnHover=${false} />
           </span>
-          ${display.artist ? html`<span class="mini-player-artist">${display.artist}</span>` : null}
+          ${under ? html`<span class="mini-player-artist">${under}</span>` : null}
         </span>
       </button>
       <div class="mini-player-actions">

@@ -5,6 +5,7 @@
 // or unloads playback; dismissing the small player stops playback and revokes the stream.
 
 import { baseFileName, extractThumbMap, mimeFromName } from './files.js';
+import { classifyMintError, inspectFailedMedia, isLocalMediaUrl } from './media.js';
 import { pathMatchesTarget, rewriteMatchedPath } from './path-change.js';
 import {
   buildMediaQueue,
@@ -37,10 +38,6 @@ function safeStorage() {
   }
 }
 
-function isLocalMediaUrl(url) {
-  return typeof url === 'string' && (url.startsWith('data:') || url.startsWith('blob:'));
-}
-
 function defaultClock() {
   if (typeof window !== 'undefined' && window.__LEGION_TEST_PLAYER_CLOCK__) {
     return window.__LEGION_TEST_PLAYER_CLOCK__;
@@ -49,59 +46,6 @@ function defaultClock() {
     now: () => Date.now(),
     setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
     clearTimeout: (id) => globalThis.clearTimeout(id),
-  };
-}
-
-function contentTypeMatchesAudio(contentType) {
-  if (typeof contentType !== 'string' || !contentType.trim()) return false;
-  const base = contentType.split(';')[0].trim().toLowerCase();
-  return base.startsWith('audio/') || base === 'application/ogg';
-}
-
-function classifyMintError(err) {
-  if (err?.details?.reason === 'too_large_for_inline' || err?.status === 413) {
-    return {
-      code: 'too_large',
-      status: err?.status || 413,
-      message: err?.message || '',
-      hint: err?.hint || '',
-      details: err?.details || null,
-      machine: err?.machine || null,
-    };
-  }
-  if (err?.code === 'unsupported' || err?.code === 'needs_newer_legion') {
-    return {
-      code: err.code,
-      message: err.message || '',
-      hint: err.hint || '',
-      details: err.details || null,
-      machine: err.machine || null,
-    };
-  }
-  if (err?.code === 'denied') {
-    return {
-      code: 'denied',
-      message: err.message || "You're not allowed to open this file.",
-      hint: err.hint || '',
-      details: err.details || null,
-      machine: err.machine || null,
-    };
-  }
-  if (err?.code === 'not_found') {
-    return {
-      code: 'not_found',
-      message: err.message || '',
-      hint: err.hint || '',
-      details: err.details || null,
-      machine: err.machine || null,
-    };
-  }
-  return {
-    code: err?.code === 'timeout' ? 'timeout' : 'unreachable',
-    message: err?.message || '',
-    hint: err?.hint || '',
-    details: err?.details || null,
-    machine: err?.machine || null,
   };
 }
 
@@ -184,7 +128,7 @@ export function createMusicController({
   let mintedUrl = null;
   let mintInFlightKey = null;
   let autoPlayTarget = null; // { path, play: true } | null
-  let pendingResume = null; // { key, url, time, play } | null
+  let pendingResume = null; // { key, time, play } | null, with `url` where only that address counts
   let playbackTrack = { key: '', time: 0, wantPlay: false };
   let recovery = { key: '', lastAttemptAt: 0, inFlight: false };
   let windowHiddenPause = null;
@@ -589,6 +533,7 @@ export function createMusicController({
       setState({
         mediaUrl: null,
         mediaLoading: false,
+        playing: false,
         mediaError: { code: 'unsupported', message: '' },
       });
       return;
@@ -608,7 +553,8 @@ export function createMusicController({
           setState({
             mediaUrl: null,
             mediaLoading: false,
-            mediaError: { code: 'unreachable', message: 'Preview is not available right now.' },
+            playing: false,
+            mediaError: { code: 'unreachable', message: '' },
           });
           return;
         }
@@ -623,6 +569,7 @@ export function createMusicController({
         setState({
           mediaUrl: null,
           mediaLoading: false,
+          playing: false,
           mediaError: classifyMintError(err),
         });
       });
@@ -637,6 +584,8 @@ export function createMusicController({
       audioEl.playbackRate = state.playbackRate;
       audioEl.volume = state.volume;
       audioEl.muted = state.muted;
+      // Until the song begins to arrive, it is waited for.
+      if (audioEl.readyState < 1) startStallTimer();
     } else if (audioEl.hasAttribute('src')) {
       clearAudioElement();
     }
@@ -984,109 +933,6 @@ export function createMusicController({
     }
   }
 
-  async function inspectFailedAudioUrl(expectedUrl, el, signal) {
-    const isMediaNetworkErr = el?.error?.code === 2;
-    if (typeof link?.contentStatus === 'function') {
-      const st = await link.contentStatus(expectedUrl);
-      if (signal?.aborted) return null;
-      if (!st || typeof st !== 'object') {
-        return { confirmedDecode: false, code: 'unreachable', retryable: true, message: '' };
-      }
-      if (st.status === 413 || st.error_code === 'too_large_for_inline') {
-        return {
-          confirmedDecode: false,
-          code: 'too_large',
-          retryable: false,
-          status: st.status || 413,
-          errorCode: st.error_code || null,
-          message: st.error_message || '',
-        };
-      }
-      if (st.status === 403) {
-        return {
-          confirmedDecode: false,
-          code: 'denied',
-          retryable: false,
-          status: 403,
-          errorCode: st.error_code || null,
-          message: st.error_message || '',
-        };
-      }
-      if (st.status === 404 || st.status === 410 || st.ticket_live === false) {
-        return {
-          confirmedDecode: false,
-          code: 'not_found',
-          retryable: true,
-          status: st.status || null,
-          errorCode: st.error_code || null,
-          message: st.error_message || '',
-        };
-      }
-      if (
-        st.stream_failed ||
-        st.request_count === 0 ||
-        st.status === 429 ||
-        (typeof st.status === 'number' && st.status >= 500)
-      ) {
-        return {
-          confirmedDecode: false,
-          code: 'unreachable',
-          retryable: true,
-          status: st.status || null,
-          errorCode: st.stream_failed ? 'stream_failed' : st.error_code || null,
-          message: st.error_message || '',
-        };
-      }
-      if ((st.status === 200 || st.status === 206) && !st.stream_failed && contentTypeMatchesAudio(st.content_type)) {
-        if (isMediaNetworkErr) {
-          return {
-            confirmedDecode: false,
-            code: 'unreachable',
-            retryable: true,
-            errorCode: 'media_err_network',
-            message: '',
-          };
-        }
-        return { confirmedDecode: true, code: 'decode', retryable: false, message: '' };
-      }
-      return {
-        confirmedDecode: false,
-        code: 'unreachable',
-        retryable: true,
-        status: st.status || null,
-        errorCode: st.error_code || null,
-        message: st.error_message || '',
-      };
-    }
-
-    if (isLocalMediaUrl(expectedUrl)) {
-      return { confirmedDecode: true, code: 'decode', retryable: false, message: '' };
-    }
-
-    try {
-      const probe = await fetch(expectedUrl, { method: 'HEAD', signal });
-      if (signal?.aborted) return null;
-      if (probe.status === 413) return { confirmedDecode: false, code: 'too_large', retryable: false, status: 413, message: '' };
-      if (probe.status === 403) return { confirmedDecode: false, code: 'denied', retryable: false, status: 403, message: '' };
-      if (probe.status === 404 || probe.status === 410) {
-        return { confirmedDecode: false, code: 'not_found', retryable: true, status: probe.status, message: '' };
-      }
-      if (probe.status === 429 || probe.status >= 500) {
-        return { confirmedDecode: false, code: 'unreachable', retryable: true, status: probe.status, message: '' };
-      }
-      if (probe.ok && contentTypeMatchesAudio(probe.headers.get('content-type'))) {
-        if (isMediaNetworkErr) {
-          return { confirmedDecode: false, code: 'unreachable', retryable: true, errorCode: 'media_err_network', message: '' };
-        }
-        return { confirmedDecode: true, code: 'decode', retryable: false, message: '' };
-      }
-      return { confirmedDecode: false, code: 'unreachable', retryable: true, status: probe.status, message: '' };
-    } catch {
-      if (signal?.aborted) return null;
-      return { confirmedDecode: false, code: 'unreachable', retryable: true, errorCode: 'network_error', message: '' };
-    }
-  }
-
   function handleBeforeResumePlay(el) {
     const expectedKey = fileKeyOf(state.machine, state.path);
     const expectedUrl = state.mediaUrl;
@@ -1100,8 +946,9 @@ export function createMusicController({
     const canRefresh = Boolean(
       !isLocalMediaUrl(expectedUrl) && state.caps?.hasContentUrl && typeof link?.contentUrl === 'function',
     );
-    const savedTime =
-      el && typeof el.currentTime === 'number' && Number.isFinite(el.currentTime) && el.currentTime > 0
+    const savedTime = pendingResume
+      ? pendingResume.time
+      : el && typeof el.currentTime === 'number' && Number.isFinite(el.currentTime) && el.currentTime > 0
         ? el.currentTime
         : hidden.time > 0
           ? hidden.time
@@ -1155,8 +1002,8 @@ export function createMusicController({
     const canRefresh = Boolean(state.caps?.hasContentUrl && typeof link?.contentUrl === 'function');
     const signal = loadAbort?.signal;
 
-    const inspection = await inspectFailedAudioUrl(expectedUrl, el, signal);
-    if (!inspection || fileKeyOf(state.machine, state.path) !== expectedKey || state.mediaUrl !== expectedUrl) {
+    const inspection = await inspectFailedMedia(link, 'audio', expectedUrl, el, signal);
+    if (!inspection || recovery.inFlight || fileKeyOf(state.machine, state.path) !== expectedKey || state.mediaUrl !== expectedUrl) {
       return;
     }
 
@@ -1167,15 +1014,6 @@ export function createMusicController({
       !recentlyTried &&
       canRefresh
     ) {
-      const savedTime =
-        el && typeof el.currentTime === 'number' && Number.isFinite(el.currentTime) && el.currentTime > 0
-          ? el.currentTime
-          : playbackTrack.key === expectedKey
-            ? playbackTrack.time
-            : 0;
-      const savedPlay = Boolean(
-        (playbackTrack.key === expectedKey && playbackTrack.wantPlay) || (el && !el.paused && !el.ended),
-      );
       recovery = { key: expectedKey, lastAttemptAt: now, inFlight: true };
       try {
         const res = await link.contentUrl({ machine: state.machine, path: state.path, signal });
@@ -1196,7 +1034,7 @@ export function createMusicController({
         }
         if (expectedUrl && expectedUrl !== res.url) revokeContentUrlNow(expectedUrl);
         mintedUrl = res.url;
-        pendingResume = { key: expectedKey, url: res.url, time: savedTime, play: savedPlay };
+        pendingResume = { key: expectedKey, url: res.url, time: playbackTrack.time, play: playbackTrack.wantPlay };
         setState({ mediaUrl: res.url, mediaLoading: false, mediaError: null });
         syncAudioElementSrc(res.url);
       } catch (err) {
@@ -1231,7 +1069,7 @@ export function createMusicController({
 
   function applyPendingResume(expectedKey, expectedUrl, el) {
     const resume = pendingResume;
-    if (!resume || resume.key !== expectedKey || resume.url !== expectedUrl || !el) return false;
+    if (!resume || resume.key !== expectedKey || (resume.url && resume.url !== expectedUrl) || !el) return false;
     pendingResume = null;
     const duration = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : null;
     const targetTime =
@@ -1248,11 +1086,38 @@ export function createMusicController({
         // Ignore seek failures.
       }
     }
-    if (resume.play) {
-      const p = el.play();
-      if (p && typeof p.catch === 'function') p.catch(() => {});
-    }
+    if (resume.play) startAudio(el);
     return true;
+  }
+
+  /** A song that the system does not let play shows as paused. */
+  function startAudio(el) {
+    const url = state.mediaUrl;
+    el.play().catch(() => {
+      if (state.mediaUrl === url && !el.error) setState({ playing: false });
+    });
+  }
+
+  /** The song has not arrived, or its stream broke and another one is being asked for. */
+  function isAwaited() {
+    return !audioEl || !state.mediaUrl || audioEl.readyState < 1 || Boolean(audioEl.error);
+  }
+
+  /** Whether the song plays, or would if it had arrived. */
+  function isWanted() {
+    if (state.mediaError || audioEl?.error) return playbackTrack.wantPlay;
+    return Boolean(
+      (state.mediaUrl && audioEl && !audioEl.paused) ||
+        (autoPlayTarget?.play && (!autoPlayTarget.path || autoPlayTarget.path === state.path)),
+    );
+  }
+
+  /** What to do once the song is there. */
+  function playWhenReady(wanted) {
+    autoPlayTarget = { path: state.path, play: wanted };
+    playbackTrack.wantPlay = wanted;
+    if (pendingResume) pendingResume = { ...pendingResume, play: wanted };
+    setState({ playing: wanted });
   }
 
   function play() {
@@ -1279,9 +1144,9 @@ export function createMusicController({
       setState({ playing: true });
       return;
     }
-    if (!a || !state.mediaUrl || a.readyState < 1) {
-      autoPlayTarget = { path: state.path, play: true };
-      setState({ playing: true });
+    if (isAwaited()) {
+      playWhenReady(true);
+      if (state.mediaError) retry();
       return;
     }
     autoPlayTarget = null;
@@ -1309,8 +1174,8 @@ export function createMusicController({
       return;
     }
     const a = audioEl;
-    const loadingNext = !a || !state.mediaUrl || a.readyState < 1;
-    autoPlayTarget = loadingNext ? { path: state.path, play: false } : null;
+    if (isAwaited()) playWhenReady(false);
+    else autoPlayTarget = null;
     if (a && !a.paused) {
       try {
         a.pause();
@@ -1324,7 +1189,7 @@ export function createMusicController({
 
   function togglePlay() {
     if (!state.loaded) return;
-    if (usingNative) {
+    if (usingNative || state.mediaError) {
       if (state.playing) pause();
       else play();
       return;
@@ -1335,14 +1200,8 @@ export function createMusicController({
       setState({ playing: true });
       return;
     }
-    const loadingNext = !a || !state.mediaUrl || a.readyState < 1;
-    if (loadingNext) {
-      const currentWant = Boolean(
-        autoPlayTarget?.play && (!autoPlayTarget.path || autoPlayTarget.path === state.path),
-      );
-      const nextWant = !currentWant;
-      autoPlayTarget = { path: state.path, play: nextWant };
-      setState({ playing: nextWant });
+    if (isAwaited()) {
+      playWhenReady(!isWanted());
       return;
     }
     if (a.paused || a.ended) {
@@ -1364,15 +1223,15 @@ export function createMusicController({
       nativeAudio.command('seek', { positionMs: Math.round(clamped * 1000) }).catch(() => {});
       return;
     }
+    if (isAwaited()) {
+      playbackTrack.time = clamped;
+      pendingResume = { key: fileKeyOf(state.machine, state.path), time: clamped, play: state.playing };
+      setState({ currentTime: clamped });
+      return;
+    }
     setState({ pendingSeekTime: clamped, currentTime: clamped });
     startStallTimer();
-    if (audioEl) {
-      try {
-        audioEl.currentTime = clamped;
-      } catch {
-        // Ignore seek before ready.
-      }
-    }
+    audioEl.currentTime = clamped;
   }
 
   function prev() {
@@ -1423,17 +1282,13 @@ export function createMusicController({
       seek(0);
       return;
     }
-    const wantContinue = Boolean(
-      (state.mediaUrl && a && !a.paused) ||
-        (autoPlayTarget?.play && (!autoPlayTarget.path || autoPlayTarget.path === state.path)),
-    );
     openTrack({
       machine: state.machine,
       path: decision.entry.path,
       entry: decision.entry,
       siblings: state.siblings,
       caps: state.caps,
-      autoPlay: wantContinue,
+      autoPlay: isWanted(),
       preserveShuffleOrder: true,
     });
   }
@@ -1474,18 +1329,13 @@ export function createMusicController({
       return;
     }
     if (!state.queue.next) return;
-    const a = audioEl;
-    const wantContinue = Boolean(
-      (state.mediaUrl && a && !a.paused) ||
-        (autoPlayTarget?.play && (!autoPlayTarget.path || autoPlayTarget.path === state.path)),
-    );
     openTrack({
       machine: state.machine,
       path: state.queue.next.path,
       entry: state.queue.next,
       siblings: state.siblings,
       caps: state.caps,
-      autoPlay: wantContinue,
+      autoPlay: isWanted(),
       preserveShuffleOrder: true,
     });
   }
@@ -1579,7 +1429,8 @@ export function createMusicController({
 
   function retry() {
     if (!state.loaded || !state.machine || !state.path) return;
-    recovery = { key: fileKeyOf(state.machine, state.path), lastAttemptAt: 0, inFlight: false };
+    const key = fileKeyOf(state.machine, state.path);
+    recovery = { key, lastAttemptAt: 0, inFlight: false };
     pendingResume = null;
     if (usingNative) {
       openTrack({
@@ -1593,6 +1444,10 @@ export function createMusicController({
       });
       return;
     }
+    // It goes on where it stopped.
+    const { time, wantPlay } = playbackTrack;
+    if (time > 0) pendingResume = { key, time, play: wantPlay };
+    playWhenReady(wantPlay);
     mintTrackUrl(state.machine, state.path, state.caps);
   }
 
@@ -1662,7 +1517,8 @@ export function createMusicController({
       return;
     }
     clearStallTimer();
-    setState({ playing: false });
+    if (el.currentTime > 0) playbackTrack.time = el.currentTime;
+    setState({ mediaLoading: true, playing: playbackTrack.wantPlay });
     void handleAudioErrorAsync(expectedKey, expectedUrl, el);
   }
 
@@ -1672,6 +1528,7 @@ export function createMusicController({
       const expectedKey = fileKeyOf(state.machine, state.path);
       const expectedUrl = state.mediaUrl;
       if (!expectedUrl || !a.getAttribute('src')) return;
+      clearStallTimer();
       const dur = Number.isFinite(a.duration) && a.duration > 0 ? a.duration : state.entry?.duration_s || 0;
       const patch = { bufferedEnd: readBufferedEnd(a) };
       if (dur > 0) patch.duration = dur;
@@ -1705,9 +1562,7 @@ export function createMusicController({
         if (pendingAuto?.play && matchesTrack) {
           patch.playing = true;
           iosAudio?.activateSession?.();
-          a.play().catch(() => {
-            setState({ playing: false });
-          });
+          startAudio(a);
         } else if (pendingAuto && pendingAuto.play === false && matchesTrack) {
           if (!a.paused) {
             try {
@@ -1749,8 +1604,8 @@ export function createMusicController({
     },
     onPause(e) {
       const a = e.currentTarget;
-      if (!state.mediaUrl || !a.getAttribute('src')) return;
-      if (!a.error && pendingResume?.key !== fileKeyOf(state.machine, state.path)) {
+      if (!state.mediaUrl || !a.getAttribute('src') || a.error) return;
+      if (pendingResume?.key !== fileKeyOf(state.machine, state.path)) {
         playbackTrack.wantPlay = false;
         if (!a.ended && Number.isFinite(a.currentTime)) {
           playbackTrack.time = a.currentTime;
@@ -1817,9 +1672,7 @@ export function createMusicController({
           // Ignore seek errors.
         }
         setState({ currentTime: 0, playing: true });
-        a.play().catch(() => {
-          setState({ playing: false });
-        });
+        startAudio(a);
       } else if (action.action === 'advance' && action.entry) {
         openTrack({
           machine: state.machine,
@@ -1980,7 +1833,7 @@ export function createMusicController({
 
     playbackTrack = { key: nextKey, time: savedTime, wantPlay: wasPlaying };
     pendingResume =
-      savedTime > 0 ? { key: nextKey, time: savedTime, play: wasPlaying, showChip: false } : null;
+      savedTime > 0 ? { key: nextKey, time: savedTime, play: wasPlaying } : null;
     autoPlayTarget = wasPlaying ? { path: nextPath, play: true } : null;
     recovery = { key: nextKey, lastAttemptAt: 0, inFlight: false };
     windowHiddenPause = null;
