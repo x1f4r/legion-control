@@ -94,8 +94,10 @@ const QUEUE_FILE_VERSION: u32 = 1;
 /// when another process briefly holds a file lock on Windows).
 const DEFAULT_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
-/// How long a cancelled upload whose bytes were all sent asks whether the file is there already.
-const CANCELLED_UPLOAD_CHECK_LIMIT: Duration = Duration::from_secs(5);
+/// How long a cancelled upload whose bytes were all sent waits for the machine's answer, and then
+/// for whether the file is there.
+const CANCELLED_UPLOAD_CHECK_LIMIT: Duration =
+    Duration::from_millis(if cfg!(test) { 500 } else { 5_000 });
 
 /// Quick immediate retry backoffs inside [`TransferManager::control`] before surfacing a
 /// `Cancelling` removal failure to the UI and handing off to the background cleanup retry loop.
@@ -3974,11 +3976,22 @@ impl TransferManager {
                 },
             };
 
-            let mut put = match target
-                .link
-                .open_put_with_cancel(&target.link_node, req, cancel.clone())
-                .await
-            {
+            // Its own, because Cancel does not end it at once when only the answer is missing.
+            let put_cancel = CancellationToken::new();
+            let mut opening = std::pin::pin!(target.link.open_put_with_cancel(
+                &target.link_node,
+                req,
+                put_cancel.clone()
+            ));
+            let opened = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    put_cancel.cancel();
+                    opening.await
+                }
+                res = &mut opening => res,
+            };
+            let mut put = match opened {
                 Ok(put) => put,
                 Err(err) => {
                     if use_if_exists_fail
@@ -4242,7 +4255,15 @@ impl TransferManager {
                 return Err(WorkerStop::Failed(effective_err));
             }
 
-            match put.finish().await {
+            let mut finishing = std::pin::pin!(put.finish());
+            let finished = tokio::select! {
+                res = &mut finishing => res,
+                () = self.cancelled_without_answer(id, cancel) => {
+                    put_cancel.cancel();
+                    finishing.await
+                }
+            };
+            match finished {
                 Ok(done) => {
                     return Ok(WorkerOutcome {
                         bytes_total: done.size,
@@ -4360,6 +4381,25 @@ impl TransferManager {
             .map(str::trim)
             == Some(expected_hash);
         Ok(size_matches && hash_matches)
+    }
+
+    /// Ends once an upload whose bytes were all sent is stopped. After a Cancel the machine gets a
+    /// moment: it may be putting the file in its place right now, and its answer says so.
+    async fn cancelled_without_answer(&self, id: &str, cancel: &CancellationToken) {
+        cancel.cancelled().await;
+        let cancelling = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .items
+            .iter()
+            .any(|r| r.transfer.id == id && r.transfer.state == TransferState::Cancelling);
+        if cancelling {
+            tokio::select! {
+                () = tokio::time::sleep(CANCELLED_UPLOAD_CHECK_LIMIT) => {}
+                () = self.shutdown_token.cancelled() => {}
+            }
+        }
     }
 
     /// What came of a cancelled upload whose bytes had all been sent, if the file is there: only
@@ -5256,6 +5296,8 @@ mod tests {
         race_create_after_stat: std::collections::HashSet<String>,
         race_create_on_put_finish: std::collections::HashSet<String>,
         cancel_after_put_commit: bool,
+        /// How long it takes to put a received file in its place, whatever is cancelled meanwhile.
+        place_after: Duration,
         /// Keeps the answer to a finished upload back until the stream is cancelled.
         hold_put_answer: bool,
         /// Never answers whether a file is there.
@@ -5601,6 +5643,8 @@ mod tests {
                             let _ = server_out.write_all(format!("{err}\n").as_bytes()).await;
                             return;
                         }
+                        let place_after = remote.lock().unwrap().place_after;
+                        tokio::time::sleep(place_after).await;
                         let raced_exists = {
                             let mut st = remote.lock().unwrap();
                             if fail_if_exists {
@@ -9905,6 +9949,58 @@ mod tests {
             Some(payload_b.as_slice())
         );
 
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_upload_cancelled_while_its_file_is_put_in_place_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            advertise_cap_if_exists: true,
+            place_after: Duration::from_millis(200),
+            ..MockRemoteState::default()
+        }));
+        let platform = Arc::new(MockPlatform::new(dir.path()));
+        let mgr = TransferManager::with_options(
+            dir.path(),
+            Arc::new(MockBackend::new(Arc::clone(&remote))),
+            platform.clone(),
+            2,
+            Duration::from_secs(4),
+        );
+        let src = dir.path().join("photo.jpg");
+        fs::write(&src, vec![7u8; 100_000]).unwrap();
+        *platform.picked_files.lock().unwrap() = vec![PickedUploadFile {
+            local_path: src.to_string_lossy().into_owned(),
+            name: "photo.jpg".into(),
+            size: 100_000,
+            mime: None,
+        }];
+        let id = mgr
+            .enqueue_upload("tower".into(), "/home/me".into(), None)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let all_sent = async {
+            while mgr
+                .list()
+                .iter()
+                .any(|t| t.id == id && t.bytes_done < t.bytes_total)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), all_sent)
+            .await
+            .unwrap();
+        assert!(remote.lock().unwrap().uploaded.is_empty());
+        let ended = mgr
+            .control(&id, TransferControlAction::Cancel)
+            .await
+            .unwrap();
+        assert_eq!(ended.state, TransferState::Done);
+        assert_eq!(remote.lock().unwrap().uploaded.len(), 1);
         mgr.shutdown();
     }
 
