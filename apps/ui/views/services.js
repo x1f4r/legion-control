@@ -91,7 +91,7 @@ async function act({ link, on, technical, tool, svc }) {
   // Also after a failure: a restart that failed can leave it stopped.
   await load(link, on);
   if (state) state = seen.get(on)?.services.find((s) => keyOf(s) === key)?.state || state;
-  works.patch(on, { busy: null, said: state && `${nameOf(svc, technical)}: ${STATE_WORDS[state] || state}` });
+  works.patch(on, { busy: null, said: state && works.watched(on) ? `${nameOf(svc, technical)}: ${STATE_WORDS[state] || state}` : '' });
 }
 
 function ServiceLog({ machine, service, link, reloadRef }) {
