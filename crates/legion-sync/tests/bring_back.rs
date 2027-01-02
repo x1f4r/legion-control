@@ -233,6 +233,54 @@ fn what_is_gone_comes_back_from_the_others() {
     }
 }
 
+/// Whoever is asked first may have been away for long. The versions decide, not the order.
+#[test]
+fn what_comes_back_is_the_newest_that_anyone_has() {
+    for first in ["pi", "studio"] {
+        let root = scratch();
+        let t = root.path();
+        let [mut tower, mut studio, mut pi] = three_with(t, 12);
+        write(t, "studio/1", "edited while pi was away");
+        fs::remove_file(t.join("studio/2")).unwrap();
+        studio.scan(ts(10)).unwrap();
+        studio.scan(ts(50)).unwrap();
+        pull(&mut tower, &studio, 51).unwrap();
+        pull(&mut studio, &tower, 51).unwrap();
+        assert!(!t.join("tower/2").exists());
+
+        wipe(&t.join("tower"));
+        assert!(tower.scan(ts(60)).unwrap().brake_tripped);
+        tower.resolve_deletion_brake(BringBack, ts(61)).unwrap();
+        // Studio deleted one more that tower never heard of.
+        fs::remove_file(t.join("studio/3")).unwrap();
+        studio.scan(ts(62)).unwrap();
+        studio.scan(ts(100)).unwrap();
+        for from in [first, if first == "pi" { "studio" } else { "pi" }] {
+            let from = if from == "pi" { &pi } else { &studio };
+            pull(&mut tower, from, 101).unwrap();
+        }
+        let f = t.join("tower");
+        assert_eq!(read(&f, "1").unwrap(), "edited while pi was away");
+        assert_eq!(read(&f, "2"), None, "deleted on purpose");
+        assert_eq!(read(&f, "3"), None, "deleted on purpose");
+        assert_eq!(read(&f, "4").unwrap(), "file 4");
+
+        for at in [102, 103] {
+            pull(&mut pi, &tower, at).unwrap();
+            pull(&mut pi, &studio, at).unwrap();
+            pull(&mut studio, &tower, at).unwrap();
+            pull(&mut studio, &pi, at).unwrap();
+            pull(&mut tower, &pi, at).unwrap();
+            pull(&mut tower, &studio, at).unwrap();
+        }
+        for member in ALL {
+            let f = t.join(member);
+            assert_eq!(fs::read_dir(&f).unwrap().count(), 11, "{}", dump(&f));
+            assert_eq!(read(&f, "1").unwrap(), "edited while pi was away");
+        }
+    }
+}
+
 /// The list is empty until the files are back. That does not make the folder a new one.
 #[test]
 fn nothing_is_brought_back_into_the_place_of_a_drive_that_is_gone() {

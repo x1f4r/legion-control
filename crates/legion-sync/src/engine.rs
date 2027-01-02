@@ -1945,13 +1945,10 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             let page_incarnation = page.incarnation;
             let chain_fps = page.chain_fingerprints;
 
-            // What an earlier pull did of this page before it stopped, and when the list is read
-            // again, everything but the files that this member no longer knows.
+            // What an earlier pull did of this page before it stopped.
             let mut seq_results: BTreeMap<u64, bool> = BTreeMap::new();
             for r in &page.records {
-                let done = cursor.done_ahead.contains(&r.seq)
-                    || (r.seq <= cursor.seq
-                        && (r.deleted || self.store.get_record(&r.path)?.is_some()));
+                let done = cursor.done_ahead.contains(&r.seq);
                 seq_results.insert(r.seq, done);
             }
             page.records.retain(|r| !seq_results[&r.seq]);
@@ -2743,6 +2740,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             cursor.last_error = None;
             cursor.last_error_at = None;
             cursor.again_after = Some(contiguous_seq).filter(|again| *again < cursor.seq);
+            cursor.done_ahead = cursor.done_ahead.split_off(&(contiguous_seq + 1));
             if all_done && !page.has_more {
                 cursor.again_after = None;
                 cursor.done_ahead.clear();
@@ -2761,7 +2759,6 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             } else {
                 if contiguous_seq > cursor.seq {
                     cursor.seq = contiguous_seq;
-                    cursor.done_ahead = cursor.done_ahead.split_off(&(contiguous_seq + 1));
                     if let Some(&fp) = chain_fps.get(&contiguous_seq) {
                         cursor.head_fingerprint = Some(fp);
                     }
