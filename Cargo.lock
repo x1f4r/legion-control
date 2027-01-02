@@ -2429,6 +2429,7 @@ version = "0.2.1"
 dependencies = [
  "alacritty_terminal",
  "bytes",
+ "getrandom 0.4.4",
  "jiff",
  "legion-os",
  "legion-proto",
