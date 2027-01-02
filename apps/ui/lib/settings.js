@@ -1,5 +1,7 @@
 // Persistent UI preferences: appearance, density, machine card options, technical mode, refreshing.
 
+import { joinNames } from './manage.js';
+
 export const SETTINGS_KEY = 'legion.settings.v1';
 const LEGACY_THEME_KEY = 'legion.theme';
 
@@ -673,14 +675,6 @@ export function isInviteOwnerStrength({
   return false;
 }
 
-function joinNamesPlain(names) {
-  const list = (names || []).filter(Boolean);
-  if (list.length === 0) return '';
-  if (list.length === 1) return list[0];
-  if (list.length === 2) return `${list[0]} and ${list[1]}`;
-  return `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
-}
-
 /**
  * Plain-language summary of which fleet machines received this device right after pairing
  * and which will receive it at their next sync (distinguishing `partial` from `not_reached`).
@@ -705,7 +699,7 @@ export function formatPairSyncNotice(lastPaired, technical = false) {
   }
   if (synced.length === 0 && partialPeers.length === 0 && unreachedPeers.length === 0) return null;
 
-  const syncedNames = joinNamesPlain(synced);
+  const syncedNames = joinNames(synced);
   const title =
     synced.length > 0
       ? `Paired with ${node || 'this machine'} and shared with ${syncedNames}.`
@@ -721,8 +715,8 @@ export function formatPairSyncNotice(lastPaired, technical = false) {
 
   const parts = [];
   if (partialPeers.length > 0) {
-    const names = joinNamesPlain(partialPeers.map((p) => p.node));
-    let part = `${names} received removals, but not this device yet — it will get this device at the next sync.`;
+    const names = joinNames(partialPeers.map((p) => p.node));
+    let part = `${names} received removals, but not this device yet. That comes with the next sync.`;
     if (technical) {
       const reasons = partialPeers
         .filter((p) => p.reason)
@@ -734,7 +728,7 @@ export function formatPairSyncNotice(lastPaired, technical = false) {
     parts.push(part);
   }
   if (unreachedPeers.length > 0) {
-    const names = joinNamesPlain(unreachedPeers.map((p) => p.node));
+    const names = joinNames(unreachedPeers.map((p) => p.node));
     parts.push(`${names} did not answer and will get this device at the next sync.`);
   }
 
@@ -804,16 +798,14 @@ export const RESERVED_NAME_HINT =
 
 /**
  * Describes how this device reaches a machine for Settings -> Connections: `short` for its row,
- * `label` and `hint` for its page. Never exposes tool names when `technical` is false.
+ * `hint` for its page. Never exposes tool names when `technical` is false.
  */
 export function describeConnectionRoute(entry, technical = false) {
   if (entry?.via === 'local' || entry?.isLocalComputer) {
     return {
       kind: 'direct',
       short: 'This computer',
-      label: 'This computer',
       hint: null,
-      isWarning: false,
       isIdentityChanged: false,
     };
   }
@@ -834,9 +826,7 @@ export function describeConnectionRoute(entry, technical = false) {
     return {
       kind: 'identity_changed',
       short: 'Identity changed',
-      label: 'Identity changed',
       hint,
-      isWarning: true,
       isIdentityChanged: true,
     };
   }
@@ -846,11 +836,9 @@ export function describeConnectionRoute(entry, technical = false) {
     return {
       kind: 'not_synced',
       short: 'Not shared yet',
-      label: `not yet: ${introducer} has not passed this device on to it`,
       hint: technical
         ? `Run \`legion fleet.sync\` on ${introducer}.`
         : 'Ask the owner to sync the machines',
-      isWarning: false,
       isIdentityChanged: false,
     };
   }
@@ -860,9 +848,7 @@ export function describeConnectionRoute(entry, technical = false) {
     return {
       kind: 'relay',
       short: `Through ${via}`,
-      label: `through ${via}`,
       hint: null,
-      isWarning: false,
       isIdentityChanged: false,
     };
   }
@@ -870,9 +856,7 @@ export function describeConnectionRoute(entry, technical = false) {
   return {
     kind: 'direct',
     short: 'Direct',
-    label: 'directly',
     hint: null,
-    isWarning: false,
     isIdentityChanged: false,
   };
 }
@@ -883,7 +867,7 @@ export function describeConnectionRoute(entry, technical = false) {
 export function formatLearnRejectionTechnical(rejection) {
   if (!rejection || typeof rejection !== 'object' || !rejection.reason) return null;
   const code = rejection.code ? ` (${rejection.code})` : '';
-  const by = rejection.reported_by ? ` — reported by ${rejection.reported_by}` : '';
+  const by = rejection.reported_by ? ` (reported by ${rejection.reported_by})` : '';
   return `Direct route skipped${code}: ${rejection.reason}${by}`;
 }
 
@@ -1280,11 +1264,11 @@ export function formatInvitedDeviceSyncNotice(deviceName, summary, technical = f
     return {
       kind: 'neutral',
       title,
-      detail: `Received by ${joinNamesPlain(received)}.`,
+      detail: `Received by ${joinNames(received)}.`,
     };
   }
   if (received.length > 0 && pending.length > 0) {
-    let detail = `Received by ${joinNamesPlain(received)}. ${joinNamesPlain(pending)} will get it at the next sync.`;
+    let detail = `Received by ${joinNames(received)}. ${joinNames(pending)} will get it at the next sync.`;
     if (technical) {
       detail = `${detail} Run \`legion fleet.sync direction=push documents='["devices.toml"]'\` to sync now.`;
     }
@@ -1298,7 +1282,7 @@ export function formatInvitedDeviceSyncNotice(deviceName, summary, technical = f
     return {
       kind: 'warn',
       title,
-      detail: `${joinNamesPlain(pending)} will get it at the next sync.`,
+      detail: `${joinNames(pending)} will get it at the next sync.`,
     };
   }
   return {
