@@ -3486,3 +3486,79 @@ browserTest('Player: platform fullscreen exit with settings open leaves a single
     await server.stop();
   }
 });
+
+// Stands in for the app coming back after minutes away, with machines that do not answer (`__cut`).
+const AWAY_LINK = `
+export function createLink() {
+  const link = makeLink();
+  const silent = async (on) => {
+    if (window.__cut !== 'all' && (!on || window.__cut !== on)) return;
+    throw { code: 'unreachable', message: 'No answer.', hint: null, machine: on || null };
+  };
+  const call = link.call.bind(link);
+  link.call = async (tool, args = {}, opts = {}) => {
+    await silent(tool === 'fleet.ping' ? args.machines?.[0] : opts?.on);
+    return call(tool, args, opts);
+  };
+  const tools = link.tools.bind(link);
+  link.tools = async (opts = {}) => (await silent(opts?.on), tools(opts));
+  const contentUrl = link.contentUrl.bind(link);
+  link.contentUrl = async (file) => (await silent(file.machine), contentUrl(file));
+  link.invalidateSessions = async () => {};
+  return link;
+}`;
+
+browserTest('Player: a song that plays stays after coming back without a network, and one that never came says why', async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser({ autoplay: true });
+  try {
+    for (const cut of ['all', 'tower']) {
+      const open = async (hash, start = null) => {
+        const page = tracker.attach(await (await browser.newContext({ viewport: { width: 390, height: 844 } })).newPage());
+        page.setDefaultTimeout(8000);
+        await page.route('**/link/index.js', async (route) => {
+          const answer = await route.fetch();
+          const body = (await answer.text()).replace('export function createLink()', 'function makeLink()');
+          await route.fulfill({ response: answer, body: body + AWAY_LINK });
+        });
+        await page.clock.install();
+        await page.addInitScript((c) => (window.__cut = c), start);
+        await page.goto(`${server.url}/?mock=multi${hash}`);
+        return page;
+      };
+      const away = /can be reached right now|Can't reach tower right now/;
+
+      const page = await open('#/files/tower//home/me/Music/Album');
+      await page.locator('[data-entry-path]', { hasText: 'Morning Light' }).click();
+      await page.locator('.music-title').waitFor();
+      await page.waitForFunction(() => document.querySelector('audio[data-legion-music-audio]')?.src);
+      const show = (hidden) =>
+        page.evaluate((h) => {
+          Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (h ? 'hidden' : 'visible') });
+          Object.defineProperty(document, 'hidden', { configurable: true, get: () => h });
+          document.dispatchEvent(new Event('visibilitychange'));
+        }, hidden);
+      await show(true);
+      await page.evaluate((c) => (window.__cut = c), cut);
+      await page.clock.runFor(400_000);
+      await show(false);
+      for (let i = 0; i < 4; i += 1) {
+        await page.clock.runFor(2000);
+        await page.waitForTimeout(50);
+      }
+      assert.ok(await page.locator('.music-title').isVisible(), `${cut}: the player stays`);
+      assert.equal(await page.locator('.viewer').getByText(away).count(), 0);
+
+      const cold = await open('#/files?vm=tower&vp=%2Fhome%2Fme%2FMusic%2FAlbum%2F01%20-%20Morning%20Light.flac', cut);
+      for (let i = 0; i < 4; i += 1) {
+        await cold.clock.runFor(2000);
+        await cold.waitForTimeout(50);
+      }
+      await cold.locator('.viewer').getByText(away).waitFor();
+      assert.equal(await cold.locator('.music-title').count(), 0, `${cut}: nothing to play yet`);
+    }
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});

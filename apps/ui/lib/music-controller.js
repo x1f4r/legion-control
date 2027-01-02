@@ -686,7 +686,8 @@ export function createMusicController({
         shuffledPaths: state.queue.shuffledPaths,
         repeat: state.repeat,
       });
-      const mergedCaps = caps || state.caps;
+      // What the machine can do is asked again after a pause. Until then the last answer counts.
+      const mergedCaps = caps?.known === false && state.caps?.known ? state.caps : caps || state.caps;
       // Next/previous opens the song before the viewer follows its URL. Keep
       // the first request alive unless the file or cover options changed.
       const loadingTags =

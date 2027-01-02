@@ -1808,6 +1808,15 @@ test('reopening a track shares pending tags, but switching tracks cancels them a
   assert.equal(ctrl.getState().tags.title, 'New');
 });
 
+test('a playing song keeps what its machine can do while that is asked again', (t) => {
+  const ctrl = createMusicController({ storage: createMemoryStorage(), link: { contentUrl: async ({ path }) => ({ url: path }) } });
+  t.after(() => ctrl.dispose());
+  const caps = { known: true, hasContentUrl: true };
+  ctrl.openTrack({ machine: 'tower', path: '/a.wav', caps });
+  ctrl.openTrack({ machine: 'tower', path: '/a.wav', caps: { known: false } });
+  assert.equal(ctrl.getState().caps, caps);
+});
+
 test('createMusicController preserves started playback when loadedmetadata fires late, and respects explicit pause while loading', async () => {
   const clock = createFakeClock();
   const storage = createMemoryStorage();
