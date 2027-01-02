@@ -90,10 +90,13 @@ impl Drain {
             _ => format!("{failed} failed, {cancelled} cancelled. "),
         };
         Some(if summary.paused_count > 0 {
-            (
-                "Transfers paused",
-                format!("{missing}Open Legion to go on."),
-            )
+            // What waits for a silent machine nobody paused.
+            let title = if summary.can_pause {
+                "Not everything arrived"
+            } else {
+                "Transfers paused"
+            };
+            (title, format!("{missing}Open Legion to go on."))
         } else if failed > 0 {
             (
                 "Not everything arrived",
@@ -1212,6 +1215,16 @@ mod tests {
         assert_eq!(
             closing(1, 1, 0),
             said("Transfers paused", "1 failed. Open Legion to go on.")
+        );
+
+        // A silent machine is not a pause.
+        let mut drain = Drain::default();
+        drain.close(&queue(1, 0, 0, 0), &queue(1, 0, 0, 0));
+        let mut waiting = queue(0, 1, 0, 0);
+        waiting.can_pause = true;
+        assert_eq!(
+            drain.update(&waiting),
+            Some(said("Not everything arrived", "Open Legion to go on."))
         );
 
         let mut reopened = Drain::default();

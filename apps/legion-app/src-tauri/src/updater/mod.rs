@@ -147,6 +147,9 @@ pub const AUTO_INSTALL_HOURLY_FLOOR_SECS: i64 = 60 * 60;
 /// installation until a newer sequence arrives or the user taps "Try again".
 pub const MAX_AUTO_ROLLBACK_ATTEMPTS: u32 = 2;
 
+/// Said of a build without an update number (its sequence is 0), such as one made by hand.
+const NO_NUMBER_MESSAGE: &str = "This build does not update itself.";
+
 /// Plain-language headline shown when a new desktop build failed to start and was rolled back.
 pub const ROLLBACK_REASON: &str =
     "The new version did not start cleanly, so Legion kept the previous copy.";
@@ -1135,7 +1138,7 @@ impl UpdateManager {
         let seq_zero_disabled = current_sequence == 0;
         let can_self_install = !seq_zero_disabled && platform.can_self_install();
         let unsupported_reason = if seq_zero_disabled {
-            Some("This build has sequence 0, so self-updates are disabled.".to_owned())
+            Some(NO_NUMBER_MESSAGE.to_owned())
         } else {
             platform.unsupported_reason()
         };
@@ -1624,8 +1627,7 @@ impl UpdateManager {
             return Ok(self.update_state(|st| {
                 st.phase = "unsupported".to_owned();
                 st.can_self_install = false;
-                st.unsupported_reason =
-                    Some("This build has sequence 0, so self-updates are disabled.".to_owned());
+                st.unsupported_reason = Some(NO_NUMBER_MESSAGE.to_owned());
                 st.last_checked_at = Some(now_rfc3339_utc());
             }));
         }
@@ -3294,10 +3296,7 @@ impl UpdateManager {
         &self,
     ) -> Result<(AvailableUpdateInfo, u64, String, PathBuf), AppError> {
         if self.current_sequence == 0 {
-            return Err(AppError::new(
-                ErrorCode::Unsupported,
-                "This build has sequence 0, so self-updates are disabled.",
-            ));
+            return Err(AppError::new(ErrorCode::Unsupported, NO_NUMBER_MESSAGE));
         }
         let target = self
             .platform
@@ -3490,10 +3489,7 @@ impl UpdateManager {
         auto_triggered: bool,
     ) -> Result<(UpdateState, bool), AppError> {
         if self.current_sequence == 0 {
-            return Err(AppError::new(
-                ErrorCode::Unsupported,
-                "This build has sequence 0, so self-updates are disabled.",
-            ));
+            return Err(AppError::new(ErrorCode::Unsupported, NO_NUMBER_MESSAGE));
         }
 
         // Cancel any stalled background check immediately.
@@ -3839,10 +3835,7 @@ impl UpdateManager {
         background: bool,
     ) -> Result<UpdateState, AppError> {
         if self.current_sequence == 0 {
-            return Err(AppError::new(
-                ErrorCode::Unsupported,
-                "This build has sequence 0, so self-updates are disabled.",
-            ));
+            return Err(AppError::new(ErrorCode::Unsupported, NO_NUMBER_MESSAGE));
         }
 
         let _ = self.bump_generation();

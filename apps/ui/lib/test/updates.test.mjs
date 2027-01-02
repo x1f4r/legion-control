@@ -186,6 +186,7 @@ test('isSafeForAutoInstall only allows startup before interaction or silent Andr
       { id: '2', state: 'failed' },
       { id: '3', state: 'cancelled' },
       { id: '4', state: 'paused' },
+      { id: '5', state: 'queued', waiting: true },
     ]),
     0,
   );
@@ -319,9 +320,10 @@ test('describeUpdateSummary renders plain words, always-true Android copy, meter
     auto_update: true,
     can_self_install: false,
     current: { os: 'linux', install_kind: 'appimage', sequence: 0 },
-    unsupported_reason: 'This build has sequence 0, so self-updates are disabled.',
+    unsupported_reason: 'This build does not update itself.',
   });
-  assert.equal(seqZero.line, 'Updates disabled in this build');
+  assert.equal(seqZero.line, 'This build does not update itself');
+  assert.equal(seqZero.detail, '');
   assert.equal(seqZero.showAutoSwitch, false);
 });
 

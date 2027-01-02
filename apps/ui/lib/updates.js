@@ -18,12 +18,13 @@ export function shouldCheckOnResume(lastCheckedAt, nowMs = Date.now(), { phase }
 
 /**
  * Counts device transfers that represent active work blocking an app update:
- * `queued`, `running`, and `cancelling` (still stopping workers or deleting leftover files).
+ * `queued`, `running`, and `cancelling` (still stopping workers or deleting leftover files). What is
+ * only queued for a machine that gives no answer goes on after a restart too.
  */
 export function countActiveTransfers(transfers) {
   if (!Array.isArray(transfers)) return 0;
   return transfers.filter(
-    (t) => t && (t.state === 'running' || t.state === 'queued' || t.state === 'cancelling'),
+    (t) => t && (t.state === 'running' || (t.state === 'queued' && !t.waiting) || t.state === 'cancelling'),
   ).length;
 }
 
@@ -261,12 +262,10 @@ export function describeUpdateSummary(updateState, { doorKind = 'app', nodeName 
   if (phase === 'unsupported') {
     const isSeqZero = (updateState.current?.sequence || 0) === 0;
     return {
-      line: isSeqZero ? 'Updates disabled in this build' : 'Managed outside Legion',
-      detail:
-        updateState.unsupported_reason ||
-        (isSeqZero
-          ? 'This build has sequence 0, so self-updates are disabled.'
-          : 'This platform installs updates through its store.'),
+      line: isSeqZero ? 'This build does not update itself' : 'Managed outside Legion',
+      detail: isSeqZero
+        ? ''
+        : updateState.unsupported_reason || 'This platform installs updates through its store.',
       actionLabel: null,
       canAction: false,
       showCheck: false,

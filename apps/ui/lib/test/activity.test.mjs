@@ -309,6 +309,9 @@ test('transfer job and device transfer formatting uses plain words by default an
     'Removing what was copied.',
   );
   assert.equal(deviceTransferProblem({ ...cancellingDl, direction: 'upload', error: null }), '', 'what was sent stays');
+  const unread = { code: 'failed', message: 'The file to upload could no longer be read.' };
+  const failedUl = { direction: 'upload', name: 'a', machine: 'tower', state: 'failed', error: unread };
+  assert.equal(deviceTransferProblem(failedUl), unread.message, 'the file is not on tower');
   const inPart = { direction: 'upload', name: 'Trip', finished: '2026-07-01T14:16:00', unsent: { names: [], count: 22, total: 40 } };
   for (const state of ['cancelled', 'failed']) assert.match(formatPastTransferLine({ ...inPart, state }), /, 18 of 40 sent$/);
   assert.match(formatPastTransferLine({ ...inPart, state: 'failed', unsure: true }), /, at least 18 of 40 sent$/);

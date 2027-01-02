@@ -510,9 +510,10 @@ shareTest('a cancel while the machine is away says what was already sent', async
   await page.evaluate(() => window.__LEGION_MOCK_SHARE__.manual(true));
   await page.locator('.share-bar .btn.primary').click();
   await page.locator('.share-card').waitFor();
-  const away = { state: 'paused', pausedReason: 'stalled' };
+  const away = { state: 'queued', waiting: true };
   await applyState(page, [FIRST_DONE, away, away]);
-  await page.locator('.share-card-title', { hasText: "Couldn't reach pi" }).waitFor();
+  await page.locator('.share-card-title', { hasText: 'Waiting for pi' }).waitFor();
+  await page.waitForTimeout(700);
   await page.locator('.share-bar').getByRole('button', { name: 'Cancel' }).click();
   await page.locator('.share-card-title', { hasText: 'Stopped' }).waitFor();
   assert.equal(await page.locator('.share-card-line').innerText(), '1 of 3 were already sent and stay on pi.');

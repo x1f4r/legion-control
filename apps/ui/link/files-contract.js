@@ -40,7 +40,7 @@
  * @property {boolean} [canOpen] - Whether tapping the finished row opens the local file.
  * @property {{ code?: string, message: string, hint?: string, reason?: string, details?: object } | null} [openError] - Error if opening externally failed after finishing.
  * @property {boolean} [openExternally] - True when started by "Open in another app" into the cache.
- * @property {'user' | 'wifi_only' | 'background' | 'fgs_timeout' | 'stalled'} [pausedReason] - Why a paused transfer waits.
+ * @property {'user' | 'wifi_only' | 'background' | 'fgs_timeout'} [pausedReason] - Why a paused transfer waits.
  * @property {string} [batch] - Batch of uploads started together (a share, or several picked files):
  *   its members post one notification between them when the last one ends.
  * @property {{ names: string[], count: number, total: number } | null} [unsent] - Of a folder that

@@ -516,7 +516,10 @@ export function deviceTransferProblem(transfer, { deviceNoun = 'phone', technica
   if (!error) return fallback;
   const named =
     typeof error === 'object' ? { ...error, machine: error.machine || transfer.machine || null } : error;
-  return plainErrorMessage(named, fallback, { technical, deviceNoun });
+  const said = plainErrorMessage(named, fallback, { technical, deviceNoun });
+  // The row names its machine already, and a file of this device may be what it is about.
+  const prefix = `${transfer.machine}: `;
+  return said.startsWith(prefix) ? said.slice(prefix.length) : said;
 }
 
 /** The line under a past device-side transfer: "14:16 from tower, 310 KB", "14:16, 18 of 40 sent". */
