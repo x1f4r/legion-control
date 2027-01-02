@@ -588,6 +588,25 @@ manageTest('a name that was given elsewhere since is not cloned over', {}, async
   await button('Clone', sheet).click();
   await sheet.getByText('tower already has a project called fonts.').waitFor();
   assert.deepEqual(await changes(page, 'proj.add', 'proj.clone'), []);
+  await button('Cancel', sheet).click();
+  await page.evaluate(() => window.__LEGION_MOCK_CHANGE__('tower', 'proj.add', { name: 'website', path: '/home/me/website' }));
+  await button('Add website').click();
+  await page.getByText('website-2').waitFor();
+  assert.deepEqual((await changes(page, 'proj.add')).map((args) => args.name), ['website-2']);
+});
+
+manageTest('a clone stopped before its project is on the list does not begin', {}, async ({ page, open, button, sheet }) => {
+  await open('add-project');
+  await holdAnswer(page, 'proj.add');
+  await button('Clone from an address').click();
+  await sheet.getByLabel('Address').fill('https://git.example/me/fonts.git');
+  await button('Clone', sheet).click();
+  await button('Close', sheet).click();
+  await go(page, '#/machines/tower/projects');
+  await button('Stop fonts').click();
+  await letAnswer(page);
+  await page.locator('.item', { hasText: 'fonts' }).getByText('Not on this machine').waitFor();
+  assert.deepEqual(await changes(page, 'proj.clone'), []);
 });
 
 manageTest('a search for one machine does not show what others answered', {}, async ({ page, open, button }) => {

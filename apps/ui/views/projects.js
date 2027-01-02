@@ -3,7 +3,7 @@
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Loading, Notice, UnreadNotice } from './common.js';
 import { FileNameSingle } from './file-name.js';
-import { keepState, sayLate, useReadAgain } from './kept.js';
+import { failedTitle, keepState, sayLate, useReadAgain } from './kept.js';
 import { Menu, MoreButton } from './menu.js';
 import { plainErrorMessage } from '../lib/errors.js';
 import { callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
@@ -61,7 +61,7 @@ async function work({ link, on, name, doing, run, ctrl = reserve(on, name, doing
     await load(link, on);
   } catch (error) {
     if (error?.code !== 'cancelled') {
-      works.patch(on, { failure: { name, title: error?.unsure ? what : `${what} did not work.`, error } });
+      works.patch(on, { failure: { name, title: failedTitle(what, error), error } });
       late(error);
     }
   } finally {
@@ -76,12 +76,15 @@ async function work({ link, on, name, doing, run, ctrl = reserve(on, name, doing
 export async function cloneProject({ link, on, name, record = null }) {
   const doing = 'Cloning…';
   const ctrl = reserve(on, name, doing);
+  const free = () => works.patch(on, { ctrl: null, busy: null });
   try {
     await record?.();
   } catch (error) {
-    works.patch(on, { ctrl: null, busy: null });
+    free();
     throw error;
   }
+  // It can be stopped before it began.
+  if (ctrl.signal.aborted) return free();
   work({
     link,
     on,
