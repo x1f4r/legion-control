@@ -1310,6 +1310,13 @@ button.video-setting:active,
   height: 44px;
 }
 
+/* The title needs the room more than a button that does nothing. */
+@media (max-width: 300px) {
+  .mini-player-btn:disabled {
+    display: none;
+  }
+}
+
 .mini-player-spinner {
   width: 20px;
   height: 20px;
