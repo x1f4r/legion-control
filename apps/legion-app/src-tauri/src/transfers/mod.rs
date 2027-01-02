@@ -4138,17 +4138,13 @@ impl TransferManager {
             self.update_progress(id, resume_offset, total_size, None);
             self.maybe_broadcast_progress();
 
-            let mut source = self
-                .platform
-                .open_upload_source(local_path)
-                .await
-                .map_err(WorkerStop::Failed)?;
-            if resume_offset > 0 {
-                source
-                    .seek_to(resume_offset)
-                    .await
-                    .map_err(WorkerStop::Failed)?;
-            }
+            let mut source = match self.open_source(local_path, resume_offset, cancel).await {
+                Ok(source) => source,
+                Err(stop) => {
+                    put.cancel();
+                    return Err(stop);
+                }
+            };
 
             let mut buf = vec![0u8; COPY_BUF_BYTES];
             let mut sent = resume_offset;
@@ -4511,6 +4507,27 @@ impl TransferManager {
         }
     }
 
+    /// Opens the file to upload at `offset`, which a phone may have to read its way to.
+    async fn open_source(
+        &self,
+        local_path: &str,
+        offset: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Box<dyn UploadByteSource>, WorkerStop> {
+        let opening = async {
+            let mut source = self.platform.open_upload_source(local_path).await?;
+            if offset > 0 {
+                source.seek_to(offset).await?;
+            }
+            Ok(source)
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(WorkerStop::Interrupted),
+            source = opening => source.map_err(WorkerStop::Failed),
+        }
+    }
+
     async fn hash_upload_source(
         &self,
         id: &str,
@@ -4518,11 +4535,7 @@ impl TransferManager {
         cancel: &CancellationToken,
     ) -> Result<(u64, String), WorkerStop> {
         self.set_upload_phase(id, TransferPhase::Preparing, Some(0));
-        let mut source = self
-            .platform
-            .open_upload_source(local_path)
-            .await
-            .map_err(WorkerStop::Failed)?;
+        let mut source = self.open_source(local_path, 0, cancel).await?;
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; COPY_BUF_BYTES];
         let mut total: u64 = 0;
@@ -6065,6 +6078,8 @@ mod tests {
         next_content_id: Arc<AtomicU64>,
         live_content_uris: Arc<Mutex<HashMap<String, Vec<u8>>>>,
         open_error_once: Arc<Mutex<Option<AppError>>>,
+        /// How many upload sources open before one hangs.
+        sources_before_hang: AtomicUsize,
         supports_open_externally: bool,
         supports_open_downloads: bool,
         supports_show_in_folder: bool,
@@ -6096,6 +6111,7 @@ mod tests {
                 next_content_id: Arc::new(AtomicU64::new(1)),
                 live_content_uris: Arc::new(Mutex::new(HashMap::new())),
                 open_error_once: Arc::new(Mutex::new(None)),
+                sources_before_hang: AtomicUsize::new(usize::MAX),
                 supports_open_externally: true,
                 supports_open_downloads: true,
                 supports_show_in_folder: true,
@@ -6123,6 +6139,19 @@ mod tests {
         fn pick_upload_files(&self) -> BoxFuture<'_, Result<Vec<PickedUploadFile>, AppError>> {
             let files = self.picked_files.lock().unwrap().clone();
             Box::pin(async move { Ok(files) })
+        }
+
+        fn open_upload_source<'a>(
+            &'a self,
+            local_path: &'a str,
+        ) -> BoxFuture<'a, Result<Box<dyn UploadByteSource>, AppError>> {
+            Box::pin(async move {
+                if self.sources_before_hang.fetch_sub(1, Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                let source = FileUploadSource::open(Path::new(local_path)).await?;
+                Ok(Box::new(source) as Box<dyn UploadByteSource>)
+            })
         }
 
         fn release_upload_source<'a>(&'a self, local_path: &'a str) -> BoxFuture<'a, ()> {
@@ -10348,6 +10377,37 @@ mod tests {
                 .all(|t| t.state == TransferState::Cancelled && t.unsure)
         );
         mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_upload_whose_file_does_not_open_can_be_cancelled() {
+        for opened_before in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mgr, platform) = quick_manager(dir.path(), &Arc::default());
+            let hang = &platform.sources_before_hang;
+            hang.store(opened_before, Ordering::SeqCst);
+            let src = dir.path().join("photo.jpg");
+            fs::write(&src, vec![7u8; 1_000]).unwrap();
+            *platform.picked_files.lock().unwrap() = vec![PickedUploadFile {
+                local_path: src.to_string_lossy().into_owned(),
+                name: "photo.jpg".into(),
+                size: 1_000,
+                mime: None,
+            }];
+            let queued = mgr.enqueue_upload("tower".into(), "/home/me".into(), None);
+            let id = queued.await.unwrap().unwrap().id;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while hang.load(Ordering::SeqCst) != usize::MAX {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let cancel = mgr.control(&id, TransferControlAction::Cancel);
+            let ended = tokio::time::timeout(Duration::from_secs(2), cancel).await;
+            assert_eq!(ended.unwrap().unwrap().state, TransferState::Cancelled);
+            mgr.shutdown();
+        }
     }
 
     #[tokio::test]
