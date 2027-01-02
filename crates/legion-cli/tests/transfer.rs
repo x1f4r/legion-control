@@ -1970,11 +1970,6 @@ fn a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost() {
         // What only adds something changes no way.
         fs::remove_file(root.join("s/self")).unwrap();
         ok(&rpc.transfer(json!({"from": "~/self/s", "to": "~/self/alias/self"})));
-
-        // A file goes into a folder whose name ends in a backslash.
-        fs::create_dir(root.join("q\\")).unwrap();
-        ok(&rpc.transfer(json!({"from": "~/self/s/new", "to": "~/self/q\\"})));
-        assert_eq!(names_in(&root.join("q\\")), ["new"]);
     }
 
     // Into a new folder inside itself, where nothing is that a pattern in other letters could hide,
@@ -2400,7 +2395,7 @@ fn a_move_by_a_link_that_gives_way_takes_only_its_source() {
                 ("p/x", "-> ../other"),
             ],
         ),
-        // A backslash is a letter of a name here, also the last one.
+        // A backslash may be a letter of the name, and then `L` is another link.
         (
             &[
                 ("L", "-> data"),
@@ -2414,18 +2409,12 @@ fn a_move_by_a_link_that_gives_way_takes_only_its_source() {
             false,
             &[
                 ("L", "-> data"),
+                ("L\\", "-> data"),
                 ("data/", ""),
                 ("p/a", "a"),
                 ("p/in/b", "b"),
                 ("p/x", "-> a"),
             ],
-        ),
-        (
-            &[("q/a", "other"), ("q\\/x", "-> a"), ("s\\t/in/b", "b")],
-            "s\\t",
-            "q\\",
-            false,
-            &[("q/a", "other"), ("q\\/in/b", "b"), ("q\\/x", "-> a")],
         ),
         // The destination is named by a link that is replaced there, or moved with the source.
         (
@@ -2492,13 +2481,11 @@ fn a_move_by_a_link_that_gives_way_takes_only_its_source() {
                 let moved = ok(&transfer(&tower, args, &[]));
                 let want = owned(if dry_run { before } else { after });
                 assert_eq!(there(), want, "{from}: {moved}");
-                // A link that is kept since it leads elsewhere now is named.
+                // A link that is kept since it may be another one now is named.
                 let kept = !dry_run
-                    && (*from_name == "p/x/link"
+                    && (["L\\", "p/x/link"].contains(from_name)
                         || (*from_name == "L" && after.iter().any(|(path, _)| *path == "L")));
-                let said = moved["skipped"]
-                    .to_string()
-                    .contains("did not remove this link");
+                let said = moved["skipped"].to_string().contains("not removed: ");
                 assert_eq!(said, kept, "{from}: {moved}");
             }
         }

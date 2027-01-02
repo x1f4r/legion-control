@@ -1331,7 +1331,6 @@ impl Transfer<'_> {
         to: &End,
         args: &TransferArgs,
     ) -> Result<TransferReport, ErrorBody> {
-        let (from, to) = (&self.spelled_out(from).await, &self.spelled_out(to).await);
         // A file is read for its hash here. What its blocks hold comes with that, before it is known
         // whether there is anything to compare them with, as reading it again costs far more.
         let compare = may_compare(from, to, args.if_exists.into());
@@ -1358,25 +1357,6 @@ impl Transfer<'_> {
                 ),
             )
             .with_machine(from.machine.clone())),
-        }
-    }
-
-    /// `end` with its path written from `/` on, if it begins with `~`, holds a `\` and is on a Unix
-    /// system, as that system's answer tells. Only then is the `\` known to be a part of a name.
-    async fn spelled_out(&self, end: &End) -> End {
-        if !end.path.starts_with("~/") || !end.path.contains('\\') {
-            return end.clone();
-        }
-        let above = end.path.trim_end_matches('/').rfind('/').unwrap_or(1);
-        let stat = json!({"op": "stat", "path": end.path[..above]});
-        match self.request::<StatReply>(end, stat).await {
-            Ok(StatReply {
-                resolved_path: Some(real),
-                ..
-            }) if real.starts_with('/') && !real.contains(char::REPLACEMENT_CHARACTER) => {
-                end.with_path(join(&real, &end.path[above + 1..]))
-            }
-            _ => end.clone(),
         }
     }
 
@@ -3162,18 +3142,19 @@ impl Transfer<'_> {
             return Ok(report);
         }
         // Of a source named by a link, a move removes the link and leaves the emptied folder.
+        let named = from;
+        let from = real_from.as_ref().unwrap_or(from);
         let by_link = real_from.is_some() && args.move_source && source_stat.is_symlink;
         let link = if by_link {
             let arriving = match if_exists {
                 IfExists::Replace => &source.entries[..],
                 _ => &[],
             };
-            self.link_to_remove(from, to, &there, arriving).await?
+            self.link_to_remove(named, from, to, &there, arriving)
+                .await?
         } else {
             None
         };
-        let named = from;
-        let from = real_from.as_ref().unwrap_or(from);
         let to = real_to.as_ref().unwrap_or(to);
         // Removals that make room for an entry about to be sent as another kind go first; what
         // the destination has and the source does not goes only once everything new has arrived,
@@ -3584,15 +3565,21 @@ impl Transfer<'_> {
 
     /// Where the link `named` really is, as the folder it is in, that folder's identity and its name,
     /// asked before anything changes the way to it. None when it is at the destination where one of
-    /// `arriving` has its place, so it is not the caller's any more.
+    /// `arriving` has its place, so it is not the caller's any more. Without an identity where a `\`
+    /// may be a letter of a name, as it is on Unix: then another link may be meant.
     async fn link_to_remove(
         &self,
         named: &End,
+        real: &End,
         to: &End,
         there: &StatReply,
         arriving: &[Entry],
     ) -> Result<Option<(End, Option<FileIdentity>, String)>, ErrorBody> {
-        let path = named.path.trim_end_matches(separators(&named.path));
+        let unclear = |path: &str| path.contains('\\') && real.path.starts_with('/');
+        if unclear(&named.path) {
+            return Ok(Some((named.clone(), None, String::new())));
+        }
+        let path = named.path.trim_end_matches(['/', '\\']);
         let name = file_name(path);
         let above = named.with_path(path[..path.len() - name.len()].to_owned());
         let stat: StatReply = self
@@ -3612,8 +3599,9 @@ impl Transfer<'_> {
         {
             return Ok(None);
         }
-        let real = stat.resolved_path.unwrap_or(above.path);
-        Ok(Some((named.with_path(real), stat.file_id, name.to_owned())))
+        let above = stat.resolved_path.unwrap_or(above.path);
+        let id = stat.file_id.filter(|_| !unclear(&above));
+        Ok(Some((named.with_path(above), id, name.to_owned())))
     }
 
     /// Removes the link by which the caller named a source that has been moved, and says how many
@@ -3629,11 +3617,13 @@ impl Transfer<'_> {
             let stat = json!({"op": "stat", "path": end.path});
             self.request::<StatReply>(&end, stat).await
         };
-        if !above.path.contains(char::REPLACEMENT_CHARACTER) {
+        if let Some(id) = id
+            && !above.path.contains(char::REPLACEMENT_CHARACTER)
+        {
             let folder = look(above.clone()).await?;
             let link = above.with_path(join(&above.path, name));
             let now = look(link.clone()).await?;
-            let same_folder = id.zip(folder.file_id).is_some_and(|(a, b)| a.same_file(&b));
+            let same_folder = folder.file_id.is_some_and(|now| now.same_file(id));
             if same_folder && now.kind == "missing" {
                 return Ok(0);
             }
@@ -3647,7 +3637,7 @@ impl Transfer<'_> {
             &named.machine,
             vec![SkippedEntry {
                 path: named.path.clone(),
-                reason: "did not remove this link to the source, which was moved: what is there now may be another one".to_owned(),
+                reason: "not removed: it could not be made sure that this is still the link to the source, which was moved".to_owned(),
             }],
         ));
         Ok(0)
@@ -4507,25 +4497,15 @@ fn batches(names: &[String]) -> Vec<&[String]> {
     out
 }
 
-/// What separates the names in `path`. A path that begins with `/` is from a Unix system, where `\`
-/// is a letter like any other. One that begins with `~` does not tell, so there both separate.
-fn separators(path: &str) -> &'static [char] {
-    if path.starts_with('/') {
-        &['/']
-    } else {
-        &['/', '\\']
-    }
-}
-
 fn ends_in_separator(path: &str) -> bool {
-    path.ends_with(separators(path))
+    path.ends_with('/') || path.ends_with('\\')
 }
 
 /// The last part of a path as the caller wrote it, whichever separator the machine uses.
 fn file_name(path: &str) -> &str {
-    let trimmed = path.trim_end_matches(separators(path));
+    let trimmed = path.trim_end_matches(['/', '\\']);
     trimmed
-        .rsplit(separators(path))
+        .rsplit(['/', '\\'])
         .next()
         .filter(|name| !name.is_empty())
         .unwrap_or(trimmed)
@@ -4576,8 +4556,8 @@ fn cannot_tell_apart_error(from: &End, to: &End, error: ErrorBody) -> ErrorBody 
 
 /// Returns the parent directory of `path` in the path syntax the caller wrote.
 fn parent_dir_of(path: &str) -> String {
-    let trimmed = path.trim_end_matches(separators(path));
-    if let Some(pos) = trimmed.rfind(separators(path)) {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if let Some(pos) = trimmed.rfind(['/', '\\']) {
         let prefix = &trimmed[..pos];
         if prefix.is_empty() {
             return "/".to_owned();
@@ -4600,7 +4580,7 @@ fn parent_dir_of(path: &str) -> String {
 /// prefix (`~/...`, `/...`, or Windows drive path). For `~` paths, always uses forward slashes so
 /// reported paths are identical across Unix and Windows.
 fn replace_path_filename(path: &str, new_name: &str) -> String {
-    let trimmed = path.trim_end_matches(separators(path));
+    let trimmed = path.trim_end_matches(['/', '\\']);
     if trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
         let normalized = trimmed.replace('\\', "/");
         return match normalized.rfind('/') {
@@ -4608,7 +4588,7 @@ fn replace_path_filename(path: &str, new_name: &str) -> String {
             None => format!("~/{new_name}"),
         };
     }
-    match trimmed.rfind(separators(path)) {
+    match trimmed.rfind(['/', '\\']) {
         Some(pos) => {
             let sep = trimmed.as_bytes()[pos] as char;
             format!("{}{sep}{new_name}", &trimmed[..pos])
@@ -4620,17 +4600,17 @@ fn replace_path_filename(path: &str, new_name: &str) -> String {
 /// `dir` and `name`, which may be a path below it, joined with the separator `dir` already uses:
 /// Windows takes no other in a path that begins with `\\?\`.
 fn join(dir: &str, name: &str) -> String {
-    let (separator, name) = if dir.contains('\\') && !dir.contains('/') {
-        ("\\", name.replace('/', "\\"))
+    if dir.contains('\\') && !dir.contains('/') {
+        format!(
+            "{}\\{}",
+            dir.trim_end_matches('\\'),
+            name.replace('/', "\\")
+        )
+    } else if ends_in_separator(dir) {
+        format!("{dir}{name}")
     } else {
-        ("/", name.to_owned())
-    };
-    let separator = if ends_in_separator(dir) {
-        ""
-    } else {
-        separator
-    };
-    format!("{dir}{separator}{name}")
+        format!("{dir}/{name}")
+    }
 }
 
 type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
@@ -6118,12 +6098,10 @@ mod tests {
         assert_eq!(join("~", "a.txt"), "~/a.txt");
         assert_eq!(join(r"\\?\C:\me", "a/b.txt"), r"\\?\C:\me\a\b.txt");
         assert_eq!(join(r"\\?\C:\", "a/b.txt"), r"\\?\C:\a\b.txt");
-        // On Unix it is a letter like any other.
-        assert_eq!(join(r"/home/me/L\", "a/b.txt"), r"/home/me/L\/a/b.txt");
-        assert_eq!(file_name(r"/home/me/a\b"), r"a\b");
-        assert_eq!(file_name(r"/home/me/L\/"), r"L\");
-        assert_eq!(parent_dir_of(r"/home/me/a\b"), "/home/me");
-        assert_eq!(replace_path_filename(r"/home/me/a\b", "c"), "/home/me/c");
+        // A name from Unix may hold a `\`, and must not lead out of the folder there.
+        for from in [r"~/dl/..\evil.txt", r"/home/me/dl/..\evil.txt"] {
+            assert_eq!(join(r"C:\in", file_name(from)), r"C:\in\evil.txt");
+        }
     }
 
     /// A listing's usual bounds, with at most `entries` entries.
