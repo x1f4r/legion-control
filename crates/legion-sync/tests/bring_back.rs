@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use legion_sync::DeletionBrakeDecision::{BringBack, ConfirmDeleted};
 use legion_sync::{
-    FetchOptions, FileInstanceTokenStore, FsErrorKind, HandshakeHello,
+    FetchOptions, FileInstanceTokenStore, FolderMarker, FsErrorKind, HandshakeHello,
     InboundDeletionBrakeDecision, IndexStore, InstanceTokenStore, MemberState, PageLimit, Peer,
     PeerHandshake, ProblemKind, PullReport, RealFs, RecordProvenance, RecordsPage, RedbIndexStore,
     Result, SyncEngine, SyncError, SyncFs, VersionKey,
@@ -736,18 +736,31 @@ fn another_file_in_the_place_of_a_folder_deletes_nothing() {
     }
 }
 
+/// Another folder is in the place of `member`'s: one without a marker, one of another folder, or the
+/// same folder of another member. Returns what is there.
+fn another_folder(t: &Path, member: &str, whose: Option<(&str, &str)>) -> Vec<(String, Vec<u8>)> {
+    taken_away(t, member);
+    write(t, &format!("{member}/notes.txt"), "notes");
+    if let Some((folder, member_id)) = whose {
+        let marker = FolderMarker::new(folder.into(), member_id.into(), 7);
+        let fs = RealFs::open(t.join(member)).unwrap();
+        fs.write_marker(&marker).unwrap();
+    }
+    all_bytes(&t.join(member))
+}
+
 /// The drive is taken out just when another member shows that this one was restored from a backup,
-/// and so counts anew. That makes no marker either.
+/// and so counts anew. That makes no marker either, and takes no other folder for this one.
 #[test]
 fn a_folder_that_goes_away_while_it_counts_anew_gets_no_marker() {
-    struct TakesAway<'a>(EnginePeer<'a, RealFs, RedbIndexStore>, &'a Path);
+    type Other = Option<(&'static str, &'static str)>;
+    struct TakesAway<'a>(EnginePeer<'a, RealFs, RedbIndexStore>, &'a Path, Other);
     impl Peer for TakesAway<'_> {
         fn member_id(&self) -> &str {
             self.0.member_id()
         }
         fn handshake(&self, hello: &HandshakeHello) -> Result<PeerHandshake> {
-            taken_away(self.1, "tower");
-            write(self.1, "tower/notes.txt", "notes");
+            another_folder(self.1, "tower", self.2);
             self.0.handshake(hello)
         }
         fn records_since(
@@ -769,24 +782,130 @@ fn a_folder_that_goes_away_while_it_counts_anew_gets_no_marker() {
         }
     }
 
+    for whose in [None, Some(("other", "tower")), Some(("docs", "studio"))] {
+        let root = scratch();
+        let t = root.path();
+        let [tower, mut studio, _pi] = three_with(t, 5);
+        drop(tower);
+        back_up(t, "tower");
+        let mut tower = open(t, "tower");
+        write(t, "tower/lost", "lost");
+        tower.scan(ts(10)).unwrap();
+        pull(&mut studio, &tower, 11).unwrap();
+        drop(tower);
+        restore(t, "tower");
+        let mut tower = open(t, "tower");
+        let before = tower.meta().unwrap();
+        let peer = TakesAway(EnginePeer::new(&studio, "tower"), t, whose);
+        let refused = tower.pull_from_peer(&peer, ts(12));
+        let gone = matches!(refused, Err(SyncError::FolderUnavailable { .. }));
+        assert!(gone, "{whose:?}: {refused:?}");
+        assert_eq!(tower.meta().unwrap(), before, "{whose:?}");
+        let here = all_bytes(&t.join("tower"));
+        let marker = RealFs::open(t.join("tower")).unwrap().read_marker();
+        let theirs =
+            whose.map(|(folder, member)| FolderMarker::new(folder.into(), member.into(), 7));
+        assert_eq!(marker.unwrap(), theirs);
+        fs::remove_dir_all(t.join("tower")).unwrap();
+        fs::remove_dir_all(t.join("the drive")).unwrap();
+        fs::create_dir(t.join("tower")).unwrap();
+        let as_it_was = another_folder(t, "tower", whose);
+        assert_eq!(here, as_it_was, "{whose:?}");
+
+        // With its own folder it goes on.
+        fs::remove_dir_all(t.join("tower")).unwrap();
+        restore(t, "tower");
+        let mut tower = open(t, "tower");
+        pull(&mut tower, &studio, 13).unwrap();
+        assert_eq!(read(t, "tower/lost").unwrap(), "lost", "{whose:?}");
+    }
+}
+
+/// A copy of a whole folder names the member it is from. If its first start is interrupted, its marker
+/// names the new member already, and the index not yet.
+#[test]
+fn a_copied_folder_goes_on_after_its_first_start_was_interrupted() {
     let root = scratch();
     let t = root.path();
-    let [tower, mut studio, _pi] = three_with(t, 5);
+    let [tower, mut studio, _] = three_with(t, 3);
     drop(tower);
-    back_up(t, "tower");
-    let mut tower = open(t, "tower");
-    write(t, "tower/lost", "lost");
-    tower.scan(ts(10)).unwrap();
-    pull(&mut studio, &tower, 11).unwrap();
-    drop(tower);
-    restore(t, "tower");
-    let mut tower = open(t, "tower");
-    let studio = TakesAway(EnginePeer::new(&studio, "tower"), t);
-    let refused = tower.pull_from_peer(&studio, ts(12));
-    let gone = matches!(refused, Err(SyncError::FolderUnavailable { .. }));
-    assert!(gone, "{refused:?}");
-    let there = fs::read_dir(t.join("tower")).unwrap().count();
-    assert_eq!(there, 1, "{}", dump(&t.join("tower")));
+    let theirs = RealFs::open(t.join("tower")).unwrap().read_marker();
+    fs::create_dir(t.join("copy")).unwrap();
+    let copy = RealFs::open(t.join("copy")).unwrap();
+    copy.write_marker(&theirs.unwrap().unwrap()).unwrap();
+    for (path, bytes) in all_bytes(&t.join("tower")) {
+        fs::create_dir_all(t.join("copy").join(&path).parent().unwrap()).unwrap();
+        fs::write(t.join("copy").join(&path), bytes).unwrap();
+    }
+    fs::copy(t.join("tower.redb"), t.join("copy.redb")).unwrap();
+    let hooked = HookFs::new(&t.join("copy"));
+    hooked.add("write_marker", When::After, 1, || Act::Crash);
+    let config = || cfg("laptop", &["tower", "studio", "pi", "laptop"]);
+    let tokens = || token_store_for(&t.join("copy"), "laptop");
+    let index = || RedbIndexStore::open(t.join("copy.redb")).unwrap();
+    assert!(SyncEngine::open(config(), hooked, index(), tokens()).is_err());
+
+    assert_eq!(copy.read_marker().unwrap().unwrap().member_id, "laptop");
+    let mut laptop = SyncEngine::open(config(), copy, index(), tokens()).unwrap();
+    assert_eq!(laptop.meta().unwrap().local_member, "laptop");
+    write(t, "copy/new", "new");
+    assert_eq!(laptop.scan(ts(10)).unwrap().deleted, 0);
+    studio.add_member("laptop").unwrap();
+    pull(&mut studio, &laptop, 11).unwrap();
+    assert_eq!(read(t, "studio/new").unwrap(), "new");
+}
+
+/// The same while the files are counted that a new folder has, or the bin of one is read to make its
+/// list again.
+#[test]
+fn a_folder_that_is_swapped_while_it_is_looked_through_keeps_its_marker() {
+    for (rebuilt, whose) in [
+        (false, ("other", "tower")),
+        (false, ("docs", "studio")),
+        (true, ("other", "tower")),
+        (true, ("docs", "studio")),
+    ] {
+        let root = scratch();
+        let t = root.path().to_path_buf();
+        let folder = t.join("tower");
+        write(&t, "tower/here", "here");
+        let hooked = HookFs::new(&folder);
+        let index = RedbIndexStore::open(t.join("tower.redb")).unwrap();
+        let tokens = || token_store_for(&t.join("tower"), "tower");
+        let swap = {
+            let t = t.clone();
+            move || {
+                another_folder(&t, "tower", Some(whose));
+                Act::Continue
+            }
+        };
+        let refused = if rebuilt {
+            let mut tower = SyncEngine::open(cfg("tower", &ALL), hooked, index, tokens()).unwrap();
+            tower.scan(ts(1)).unwrap();
+            tower.fs().clear();
+            tower.fs().add("read_marker", When::After, 1, swap);
+            tower.rebuild_from_disk(ts(2)).err()
+        } else {
+            hooked.add("walk", When::After, 1, swap);
+            SyncEngine::open(cfg("tower", &ALL), hooked, index, tokens()).err()
+        };
+        let gone = matches!(refused, Some(SyncError::FolderUnavailable { .. }));
+        assert!(gone, "{rebuilt} {whose:?}: {refused:?}");
+        let marker = RealFs::open(&folder).unwrap().read_marker().unwrap();
+        assert_eq!(
+            marker,
+            Some(FolderMarker::new(whose.0.into(), whose.1.into(), 7))
+        );
+
+        // With its own folder it goes on.
+        fs::remove_dir_all(&folder).unwrap();
+        fs::rename(t.join("the drive"), &folder).unwrap();
+        let mut tower = open(&t, "tower");
+        tower.scan(ts(3)).unwrap();
+        let mut pi = open(&t, "pi");
+        pull(&mut pi, &tower, 4).unwrap();
+        assert_eq!(read(&t, "pi/here").unwrap(), "here", "{rebuilt} {whose:?}");
+    }
 }
 
 /// Fails as if the computer stopped before the token is written, or right after.
