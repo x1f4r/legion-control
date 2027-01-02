@@ -163,7 +163,8 @@ const PASSIVE_REFRESH_TOOLS = new Set([
 function ConfirmSheet({ request, technical, onClose, onLeft }) {
   // What the request says at first, until it looked at how things are now.
   const [seen, setSeen] = useState(null);
-  const { summary, jobs } = seen?.request === request ? seen : request;
+  const isSeen = seen?.request === request;
+  const { summary, jobs } = isSeen ? seen : request;
   useEffect(() => {
     request.look?.().then((now) => setSeen({ request, ...now }));
   }, [request]);
@@ -227,7 +228,7 @@ function ConfirmSheet({ request, technical, onClose, onLeft }) {
 
   return html`
     <${Sheet} title=${request.title} onClose=${onClose} entry=${false}>
-      <p role=${request.look ? 'status' : undefined}>${summary}</p>
+      <p class=${request.look && !isSeen ? 'late' : undefined} role=${request.look ? 'status' : undefined}>${summary}</p>
       ${jobs?.length > 0
         ? html`
             <div class="list">

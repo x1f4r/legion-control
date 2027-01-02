@@ -77,6 +77,7 @@ export function powerRequest({ machine, choice, link, onDone }) {
     title: copy.title,
     doing: copy.doing,
     summary: copy.summary,
+    jobs: machine.jobs,
     look: () => lookAtWork(link, [machine.name], describe),
     target: machine.name,
     targetName: machine.name,
