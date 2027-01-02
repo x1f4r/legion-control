@@ -140,6 +140,8 @@ one that is installed there, next to Tailscale, or one that somebody runs in a n
 It watches for ten minutes, and prints for both how often a minute they went to sleep and so had to be
 woken (`mesh-voluntary`), how often they were interrupted at work (`-involuntary`), and the percent of one
 CPU they took (`-cpu`). Watch both in one run, so that they have the same ten minutes, and use neither.
+Every program named has to run all the time, or there is no result: without the node, the guard alone would
+look better than Tailscale.
 
 ## What it does to the host
 

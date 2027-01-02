@@ -592,6 +592,7 @@ def check_wakeups():
         try:
             programs = f"{Path(sys.executable).name} -I {HERE}/lib/probe.py wake"
             result = run(RUN, "wan", "wakeups", "wakeups", "wakeups", "TIME=15", f"WATCH_known={programs}")
+            half = run(RUN, "wan", "wakeups", "TIME=1", f"WATCH_known={programs},no-such-program")
         finally:
             known.kill()
     rows = [(row["metric"], row["max"]) for row in map(json.loads, result.stdout.splitlines())]
@@ -600,6 +601,7 @@ def check_wakeups():
         check(len(found) == 3, f"wakeups: three runs{'' if len(found) == 3 else ': ' + result.stderr}")
         for value in found:
             near(value, wanted, f"wakeups: {metric}", unit)
+    check(half.returncode == 1 and not half.stdout and "no process runs 'no-such-program'" in half.stderr, "wakeups: if one of two programs is missing there is no result")
     for wrong, text in (([], "say what to watch"), (["WATCH_x=no-such-program"], "no process runs 'no-such-program'")):
         result = run(RUN, "wan", "wakeups", "TIME=1", *wrong)
         check(result.returncode == 1 and not result.stdout and text in result.stderr, f"wakeups: without a program there is no result, but: {text}")

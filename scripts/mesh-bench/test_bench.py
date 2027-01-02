@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -173,6 +174,27 @@ class Wakeups(unittest.TestCase):
         self.assertEqual(group.total, [48 + 100, 4 + 1, 4 + 50])
         ticks = wakeups.os.sysconf("SC_CLK_TCK")
         self.assertEqual(group.row(30), f"296.000 10.000 {100 * 54 / ticks / 30:.4f}")
+
+    def watch(self, *texts, meanwhile=lambda: None):
+        """Its row, or what it says when it gives up; `meanwhile` happens between its two looks."""
+        with (
+            contextlib.redirect_stderr(io.StringIO()),
+            unittest.mock.patch.object(wakeups.time, "sleep", lambda _: meanwhile()),
+            unittest.mock.patch.object(wakeups.time, "monotonic", iter(range(9)).__next__),
+        ):
+            try:
+                return wakeups.watch(self.proc, texts, 1)
+            except SystemExit as end:
+                return end.code
+
+    def test_every_program_of_a_group_has_to_run_all_the_time(self):
+        both = "legion guard,legion node run"
+        self.process(10, "/usr/local/bin/legion guard", 100, {10: (1000, 10)})
+        self.assertEqual(self.watch(both), "wakeups: no process runs 'legion node run'")
+        self.process(11, "legion node run", 200, {11: (2000, 20)})
+        self.assertRegex(self.watch(both, "legion guard"), r"^\S+ \S+ \S+ \S+ \S+ \S+$")
+        ends = lambda: self.process(11, "true", 0, {})  # noqa: E731
+        self.assertEqual(self.watch(both, meanwhile=ends), "wakeups: no process runs 'legion node run' any more")
 
     def test_it_says_so_if_a_program_does_not_run(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(SystemExit, "no process runs 'tailscaled'"):

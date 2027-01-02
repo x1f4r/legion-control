@@ -9,7 +9,8 @@ threads went to sleep and so had to be woken, how often a minute they were inter
 something to do, and the percent of one CPU they took.
 
 It looks at every process once a second. What a thread does between the last look and its end is not
-counted, nor is a process that is not there for any look.
+counted, nor is a process that is not there for any look. Every program named has to run at every look:
+without one of them the figures of its group would be too good.
 """
 
 import argparse
@@ -26,8 +27,8 @@ def words(proc, process):
     return [os.path.basename(first), *rest]
 
 
-def matches(command, programs):
-    return any(command[: len(wanted)] == wanted for wanted in programs)
+def is_one(command, program):
+    return command[: len(program)] == program
 
 
 def counters(proc, process):
@@ -51,7 +52,7 @@ class Group:
         self.programs = [program.split() for program in text.split(",") if program.strip()]
         if not self.programs:
             sys.exit(f"wakeups: '{text}' names no program")
-        self.processes, self.last, self.total = {}, {}, [0, 0, 0]
+        self.processes, self.missing, self.last, self.total = {}, [], {}, [0, 0, 0]
 
     def add(self, key, now, first):
         """Count on from the last look. Who was not there then began at zero, except at the first."""
@@ -65,7 +66,7 @@ class Group:
     def look(self, proc, processes, first=False):
         found = {}
         for process, command in processes.items():
-            if not matches(command, self.programs):
+            if not any(is_one(command, program) for program in self.programs):
                 continue
             try:
                 threads, ticks = counters(proc, process)
@@ -82,6 +83,7 @@ class Group:
         for process in self.processes.keys() - found.keys():
             print(f"wakeups: a process of '{self.text}' has ended: {self.processes[process]}", file=sys.stderr)
         self.processes = found
+        self.missing = [" ".join(program) for program in self.programs if not any(is_one(processes[process], program) for process in found)]
 
     def row(self, seconds):
         slept, interrupted, ticks = self.total
@@ -104,8 +106,8 @@ def watch(proc, texts, seconds):
     processes, start = running(proc), time.monotonic()
     for group in groups:
         group.look(proc, processes, first=True)
-        if not group.processes:
-            sys.exit(f"wakeups: no process runs '{group.text}'")
+        if group.missing:
+            sys.exit(f"wakeups: no process runs '{group.missing[0]}'")
         print(f"wakeups: '{group.text}' is {'; '.join(group.processes.values())}", file=sys.stderr)
     now = start
     while now < start + seconds:
@@ -113,9 +115,8 @@ def watch(proc, texts, seconds):
         processes, now = running(proc), time.monotonic()
         for group in groups:
             group.look(proc, processes)
-    for group in groups:
-        if not group.processes:
-            sys.exit(f"wakeups: no process runs '{group.text}' any more")
+            if group.missing:
+                sys.exit(f"wakeups: no process runs '{group.missing[0]}' any more")
     return " ".join(group.row(now - start) for group in groups)
 
 
