@@ -906,4 +906,6 @@ pub mod testing {
 }
 
 #[cfg(test)]
+mod game;
+#[cfg(test)]
 mod tests;
