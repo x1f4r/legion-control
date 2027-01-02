@@ -9,7 +9,7 @@ let leaving = false;
 // The address that took the place of another one while a sheet lay over it, as the next song's does.
 let moved = null;
 
-const shownId = () => window.history.state?.legionDialog || 0;
+const shownId = () => globalThis.window?.history.state?.legionDialog || 0;
 const isOpen = (id) => open.some((d) => d.id === id);
 
 function enter(dialog) {
