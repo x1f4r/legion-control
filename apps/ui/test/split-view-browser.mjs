@@ -763,3 +763,38 @@ edgeCaseTest(
     assert.ok(gap >= 0, `the title starts ${-gap}px inside the back button`);
   },
 );
+
+splitViewTest('heads stand over their columns with a mouse and a finger, and the title row keeps its height', async ({ server, browser, tracker, consoleErrors, pageErrors }) => {
+  for (const hasTouch of [false, true]) {
+    const ctx = await browser.newContext({ viewport: { width: 1180, height: 760 }, hasTouch });
+    await ctx.addInitScript(() => localStorage.setItem('legion.settings.v1', JSON.stringify({ textSize: 'large' })));
+    const page = tracker.attach(await ctx.newPage(), {
+      label: hasTouch ? 'finger' : 'mouse',
+      collectConsole: consoleErrors,
+      collectPage: pageErrors,
+    });
+    const edge = (selector, side) => page.locator(selector).first().evaluate((el, s) => {
+      const words = document.createRange();
+      words.selectNodeContents(el);
+      // The words that only a screen reader gets are not where a figure ends.
+      return Math.round((el.matches('.machine-figures') ? el : words).getBoundingClientRect()[s]);
+    }, side);
+    const titleHeight = () => page.locator('.split-right .split-title').evaluate((el) => el.getBoundingClientRect().height);
+
+    await page.goto(`${server.url}/?mock=multi#/files/tower/~/Documents`, { waitUntil: 'domcontentloaded' });
+    await page.locator('a[data-entry-path] .col-modified').first().waitFor();
+    assert.equal(
+      await edge('.file-heads .col-modified span', 'left'),
+      await edge('a[data-entry-path] .col-modified', 'left'),
+      'Modified stands over the dates',
+    );
+    const height = await titleHeight();
+
+    await page.goto(`${server.url}/?mock=multi#/machines/tower/services`, { waitUntil: 'domcontentloaded' });
+    await page.locator('.split-actions .btn').waitFor();
+    await page.locator('.machine-figures').first().waitFor();
+    assert.equal(await edge('.fleet-legend', 'right'), await edge('.machine-figures', 'right'), 'the legend ends with the figures');
+    assert.equal(await titleHeight(), height, 'the power button makes its row no taller');
+    await ctx.close();
+  }
+});
