@@ -119,7 +119,7 @@ struct State {
     here: Here,
     rights: Rights,
     /// What is wrong with fleet.json.
-    file: Option<String>,
+    file: Option<Unusable>,
     /// Why a list that counts is not on the disk yet.
     unwritten: Option<String>,
 }
@@ -141,8 +141,35 @@ struct Kept {
 /// What lies on the disk.
 enum Found {
     Nothing,
-    Unreadable(String),
+    Unusable(Unusable),
     Book(Arc<Book>),
+}
+
+/// Why fleet.json gives no book on a machine that had one.
+#[derive(Clone, PartialEq, Eq)]
+enum Unusable {
+    /// It is gone, or what stands in it is no book. [`PeerBook::adopt`] puts a new one in its place.
+    Lost(String),
+    /// It is there and cannot be read for now. A good book may stand in it, with blocks that nobody
+    /// else knows of, so nothing takes its place.
+    Closed(String),
+}
+
+impl Unusable {
+    fn why(&self) -> &str {
+        match self {
+            Unusable::Lost(why) | Unusable::Closed(why) => why,
+        }
+    }
+
+    fn hint(&self) -> String {
+        match self {
+            Unusable::Lost(_) => REPAIR.to_owned(),
+            Unusable::Closed(_) => format!(
+                "Make it a file that the account legion runs as can read, and everything is as it was. If that cannot be done, move it away, which ends the blocks that nobody signed. After that: {REPAIR}"
+            ),
+        }
+    }
 }
 
 impl PeerBook {
@@ -321,7 +348,7 @@ impl PeerBook {
         let state = self.state();
         let Some(fleet) = fleet else {
             return Err(match &state.file {
-                Some(why) => self.inner.unreadable(why),
+                Some(why) => self.inner.unusable(why),
                 None => no_fleet(),
             });
         };
@@ -350,7 +377,8 @@ impl PeerBook {
     /// The removals of the old list end, and so do requests that were answered. Blocks that nobody
     /// signed and open requests stay. With the fleet this machine is in already it is the same as
     /// [`take`](PeerBook::take), but for an error if the list cannot be written, and it repairs a
-    /// file that is lost or damaged.
+    /// file that is lost or damaged. One that only cannot be read for now stays as it is, with an
+    /// error.
     pub fn adopt(
         &self,
         fleet: &PeerKey,
@@ -367,8 +395,11 @@ impl PeerBook {
         let old = match &found {
             Found::Book(book) => Some(Arc::clone(book)),
             Found::Nothing => None,
-            // What is left of a damaged file still says which fleet this machine is in.
-            Found::Unreadable(_) => inner.salvage(&kept).map(|old| Arc::new(Book::new(old))),
+            // What is left of it still says which fleet this machine is in.
+            Found::Unusable(Unusable::Lost(_)) => {
+                inner.salvage(&kept).map(|old| Arc::new(Book::new(old)))
+            }
+            Found::Unusable(closed) => return Err(inner.unusable(closed)),
         };
         let moved = |from| Moved {
             from,
@@ -506,14 +537,14 @@ impl Inner {
                 kept.seen = None;
                 kept.unwritten = None;
                 return if self.lock().exists() {
-                    Found::Unreadable("it is missing".to_owned())
+                    Found::Unusable(Unusable::Lost("it is missing".to_owned()))
                 } else {
                     Found::Nothing
                 };
             }
             Err(why) => {
                 kept.seen = None;
-                return Found::Unreadable(why);
+                return Found::Unusable(Unusable::Closed(why));
             }
         };
         if kept.seen.as_ref().is_none_or(|(seen, _)| *seen != bytes) {
@@ -525,7 +556,7 @@ impl Inner {
         };
         let book = match book {
             Ok(book) => Arc::clone(book),
-            Err(why) => return Found::Unreadable(why.clone()),
+            Err(why) => return Found::Unusable(Unusable::Lost(why.clone())),
         };
         let book = match &kept.unwritten {
             Some((more, _)) if more.fleet() == book.fleet() => {
@@ -585,7 +616,7 @@ impl Inner {
         let mut book = match self.look(&mut kept) {
             Found::Book(book) => Book::clone(&book),
             Found::Nothing => return Err(no_fleet()),
-            Found::Unreadable(why) => return Err(self.unreadable(&why)),
+            Found::Unusable(why) => return Err(self.unusable(&why)),
         };
         let done = change(&mut book, &own)?;
         self.write(&mut kept, &book)?;
@@ -601,7 +632,7 @@ impl Inner {
         let mut book = match self.look(&mut kept) {
             Found::Book(book) => Book::clone(&book),
             Found::Nothing => return Err(no_fleet()),
-            Found::Unreadable(why) => return Err(self.unreadable(&why)),
+            Found::Unusable(why) => return Err(self.unusable(&why)),
         };
         if book.fleet() != list.list.fleet {
             return Err(ListError::OtherFleet.into());
@@ -667,7 +698,7 @@ impl Inner {
         let here = Here::read(&self.paths, &self.config);
         let (book, file) = match found {
             Found::Book(book) => (Some(Arc::clone(book)), None),
-            Found::Unreadable(why) => (None, Some(why.clone())),
+            Found::Unusable(why) => (None, Some(why.clone())),
             Found::Nothing => (None, None),
         };
         let unwritten = kept.unwritten.as_ref().map(|(_, why)| why.clone());
@@ -712,12 +743,12 @@ impl Inner {
             .unwrap_or_else(|| NodeName::from_host().to_string())
     }
 
-    fn unreadable(&self, why: &str) -> ErrorBody {
+    fn unusable(&self, file: &Unusable) -> ErrorBody {
         ErrorBody::new(
             ErrorCode::Failed,
-            format!("{} cannot be used: {why}.", self.file().display()),
+            format!("{} cannot be used: {}.", self.file().display(), file.why()),
         )
-        .with_hint(REPAIR)
+        .with_hint(file.hint())
     }
 }
 
@@ -775,9 +806,11 @@ impl Here {
 impl State {
     fn problems(&self, now: Timestamp) -> Vec<String> {
         let mut problems = Vec::new();
-        if let Some(why) = &self.file {
+        if let Some(file) = &self.file {
             problems.push(format!(
-                "This machine lets nobody in, because state/mesh/fleet.json cannot be used: {why}. {REPAIR}"
+                "This machine lets nobody in, because state/mesh/fleet.json cannot be used: {}. {}",
+                file.why(),
+                file.hint()
             ));
         }
         if let Err(error) = &self.here.own {

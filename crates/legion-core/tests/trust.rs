@@ -948,6 +948,93 @@ fn a_damaged_book_still_says_which_fleet_it_was() {
     assert_eq!(tower.moved().unwrap().from, fleet.fleet());
 }
 
+/// Nobody can read a file until this is dropped, and nothing in it is another one.
+struct Unreadable {
+    #[cfg(unix)]
+    file: PathBuf,
+    /// On Windows somebody has it open and lets nobody else, as a scanner or a backup does.
+    #[cfg(windows)]
+    _held: std::fs::File,
+}
+
+impl Unreadable {
+    /// `None` for root, who can read every file.
+    #[cfg(unix)]
+    fn make(file: &Path) -> Option<Unreadable> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let made = Unreadable {
+            file: file.to_owned(),
+        };
+        std::fs::read(file).is_err().then_some(made)
+    }
+
+    #[cfg(windows)]
+    fn make(file: &Path) -> Option<Unreadable> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut alone = std::fs::OpenOptions::new();
+        let held = alone.read(true).share_mode(0).open(file).unwrap();
+        assert!(std::fs::read(file).is_err());
+        Some(Unreadable { _held: held })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+#[test]
+fn a_fleet_json_that_cannot_be_read_for_now_is_replaced_by_nobody() {
+    let fleet = TestFleet::new(&["tower", "pi", "nas"]);
+    let other = TestFleet::new(&["studio"]);
+    let (pi, nas) = (fleet.key("pi"), fleet.key("nas"));
+    let file = fleet_json(&fleet, "tower");
+    let running = book(&fleet, "tower");
+    running.block(block(nas, &[], true)).unwrap();
+    let asked = running.ask(remove(pi, false), &call(&[])).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+
+    let Some(closed) = Unreadable::make(&file) else {
+        return;
+    };
+    // Whether a program knows the good book from before or has started only now.
+    for book in [&running, &book(&fleet, "tower")] {
+        let (ours, theirs) = (fleet.fleet(), other.fleet());
+        for error in [
+            book.adopt(&ours, fleet.signed(), false, &[], Door::Ssh),
+            book.adopt(&theirs, other.signed(), false, &[], Door::Ssh),
+            book.adopt(&theirs, other.signed(), true, &[], Door::Ssh),
+        ] {
+            let error = error.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Failed);
+            assert!(error.message.contains("cannot be read"), "{error:?}");
+            assert!(error.hint.unwrap().contains("move it away"));
+        }
+        book.reload();
+        assert_eq!(book.place(), Place::NoFleet);
+        assert!(says(&book.problems(), &["cannot be read", "move it away"]));
+    }
+    drop(closed);
+
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert!(running.reload());
+    for book in [&running, &book(&fleet, "tower")] {
+        assert_eq!(book.fleet(), Some(fleet.fleet()));
+        assert!(book.pin(&nas).is_none() && book.stolen(&[nas]));
+        assert_eq!(principal(book, &pi).as_deref(), Some("owner"));
+        assert_eq!(book.asked(), std::slice::from_ref(&asked));
+        assert_eq!(book.moved(), None);
+        // And now it is the daily thing again.
+        let took = book.adopt(&fleet.fleet(), fleet.signed(), false, &[], Door::Ssh);
+        assert!(!took.unwrap().new);
+        assert!(book.pin(&nas).is_none());
+    }
+}
+
 #[test]
 fn a_lost_key_is_nobody_and_says_what_to_do() {
     let fleet = TestFleet::new(&["tower", "pi"]);
