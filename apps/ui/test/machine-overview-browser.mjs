@@ -323,7 +323,7 @@ overviewTest('not answering, then recovering', async ({ url, browser, tracker, e
   });
   await resetCalls(page);
   await advance(page, 20_000);
-  const status = page.locator('.ov-status', { hasText: /^Not answering, last update \d+ s ago$/ });
+  const status = page.locator('.ov-status', { hasText: /^Not answering, updated \d+ s ago$/ });
   await tracker.waitForLocator(status, 'stale line');
   assert.equal(await page.locator('.ov-rows.stale-values').count(), 1);
   assert.equal(await page.locator('.ov-programs.stale-values').count(), 1, 'the program list keeps its last values, dimmed');
@@ -335,7 +335,7 @@ overviewTest('not answering, then recovering', async ({ url, browser, tracker, e
   assert.ok(fleetChecks.length >= 1, 'after three failed ticks the fleet re-checks the machine');
   await shot(page, 'phone-overview-stale');
 
-  // Hidden, the "last update" clock stops too.
+  // Hidden, the "updated" clock stops too.
   const shownBefore = await status.innerText();
   await page.evaluate(() => window.__setTestVisibility('hidden'));
   await advance(page, 10_000);

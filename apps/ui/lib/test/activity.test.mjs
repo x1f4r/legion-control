@@ -141,6 +141,7 @@ test('machine status phrases and header subtitle read in plain words', () => {
     'Last on 14 days ago',
   );
   assert.equal(formatMachineStatusPhrase({ reachable: false, lastSeenAt: null }, now), 'Off');
+  assert.equal(formatMachineStatusPhrase({ reachable: false, lastSeenAt: now - 5000 }, now), 'Off');
 
   assert.equal(
     formatMachinesHeaderSubtitle([

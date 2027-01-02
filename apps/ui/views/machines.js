@@ -5,9 +5,10 @@ import { html } from '../vendor/preact-htm.js';
 import { Empty, MachineName, Notice, PassingNote, Trace } from './common.js';
 import {
   formatMachineRowState,
-  isSampleCurrent,
+  isMachineOld,
   loadHistory,
   machineFigures,
+  machineHeardAt,
   machineLook,
   traceSpan,
 } from '../lib/machine-monitor.js';
@@ -42,13 +43,14 @@ function byNodeThenName(a, b) {
  * A machine that is on, or being asked. Both have the same shape, so an answer fills the row in
  * and moves nothing.
  */
-function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now }) {
+function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now: listNow, link }) {
   const asking = isAskingMachine(machine);
   const figures = asking ? null : machineFigures(machine.sys);
   const look = asking ? null : machineLook(machine.sys, { figures: showMetrics });
   // The words, the dot and the line age together: all three ask how long the last sample counts.
-  const newest = samples.length > 0 ? samples[samples.length - 1] : null;
-  const old = !asking && (Boolean(machine.unanswered) || (newest !== null && !isSampleCurrent(newest, now)));
+  const old = !asking && isMachineOld(machine, listNow);
+  // An age counts on by the second, as it does in the open machine's head beside it.
+  const now = Math.max(listNow, useNow(old, link));
   const cls = ['machine', asking ? 'asking' : '', old ? 'old' : '', showMetrics ? '' : 'plain', selected ? 'selected' : '']
     .filter(Boolean)
     .join(' ');
@@ -63,7 +65,7 @@ function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now 
         ${look ? html`<span class="machine-look">${look}</span>` : null}
       </span>
       <span class="machine-line">
-        <span class="machine-word">${formatMachineRowState(machine, now, { seenAt: old ? newest?.t : null })}</span>
+        <span class="machine-word">${formatMachineRowState(machine, now, { seenAt: old ? machineHeardAt(machine) : null })}</span>
         ${showMetrics && figures
           ? html`
               <span class="machine-figures">
@@ -85,7 +87,7 @@ function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now 
               amber=${look === 'Running hot'}
               windowMs=${windowMs}
               stepMs=${stepMs || undefined}
-              nowMs=${now}
+              nowMs=${listNow}
             />
           `
         : null}
@@ -179,6 +181,7 @@ function FleetRows({
                   windowMs=${windowMs}
                   stepMs=${refreshMs}
                   now=${now}
+                  link=${link}
                 />
               `,
             )}

@@ -181,7 +181,7 @@ function formatMachineWork(machine) {
 export function formatMachineRowState(machine, nowMs = Date.now(), { wakePending = false, seenAt = null } = {}) {
   if (!machine) return '';
   if (machine.unanswered) {
-    return machine.lastSeenAt ? `Last seen ${formatRelativeTime(machine.lastSeenAt, nowMs)}` : '';
+    return formatStaleLine(seenAt || machine.lastSeenAt, nowMs, { saidWhy: true });
   }
   if (isAsking(machine)) return 'Checking…';
   if (!machine.reachable) {
@@ -190,7 +190,7 @@ export function formatMachineRowState(machine, nowMs = Date.now(), { wakePending
     return machine.lastSeenAt ? formatRelativeTime(machine.lastSeenAt, nowMs) || '' : '';
   }
   // What it was doing back then is not what it is doing: say how old the figures are instead.
-  const text = Number.isFinite(seenAt) ? `Updated ${formatAge(nowMs - seenAt)}` : formatMachineWork(machine);
+  const text = seenAt ? formatStaleLine(seenAt, nowMs, { saidWhy: true }) : formatMachineWork(machine);
   if (!machine.isLocalComputer || machine.name === 'This computer') return text;
   return `This computer, ${text.charAt(0).toLowerCase()}${text.slice(1)}`;
 }
@@ -204,7 +204,7 @@ export function formatMachineStateLine(machine, nowMs = Date.now(), { wakePendin
     if (wakePending) return 'Waking…';
     if (machineRefused(machine)) return 'No access';
     const seen = machine.lastSeenAt ? formatRelativeTime(machine.lastSeenAt, nowMs) : '';
-    return seen ? `Off, last on ${seen}` : 'Off';
+    return seen && seen !== 'just now' ? `Off, last on ${seen}` : 'Off';
   }
   return formatOverviewStateLine(machine.sys, { busy: machine.busy });
 }
@@ -251,19 +251,15 @@ export function machineLook(sysInfo, { figures = true } = {}) {
   return storage?.look ? `Storage ${storage.pct}%` : null;
 }
 
-/** "20 s ago", "3 min ago" for the not-answering line. */
-export function formatAge(ms) {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return `${s} s ago`;
-  const min = Math.round(s / 60);
-  if (min < 60) return `${min} min ago`;
-  return `${formatDuration(s)} ago`;
-}
-
-export function formatStaleLine(lastFreshAt, nowMs = Date.now(), { saidWhy = false } = {}) {
-  const age = Number.isFinite(lastFreshAt) && lastFreshAt > 0 ? formatAge(nowMs - lastFreshAt) : null;
-  if (saidWhy) return age ? `Last update ${age}` : '';
-  return age ? `Not answering, last update ${age}` : 'Not answering';
+/** How old the figures shown of a machine are, in its row, its head and its Overview: "Updated 20 s ago". */
+export function formatStaleLine(heardAt, nowMs = Date.now(), { saidWhy = false } = {}) {
+  let age = null;
+  if (Number.isFinite(heardAt) && heardAt > 0) {
+    const s = Math.max(0, Math.round((nowMs - heardAt) / 1000));
+    age = s < 60 ? `${s} s ago` : formatRelativeTime(heardAt, nowMs);
+  }
+  if (saidWhy) return age ? `Updated ${age}` : '';
+  return age ? `Not answering, updated ${age}` : 'Not answering';
 }
 
 /** The hottest reported part, processor or a graphics card, or null. */
@@ -1244,6 +1240,23 @@ function traceEdge(newest, nowMs) {
 /** Whether a sample still stands for now, or its machine has gone quiet since. */
 export function isSampleCurrent(sample, nowMs = Date.now()) {
   return nowMs - sample.t <= allowedGap(sample);
+}
+
+function newestSample(machine, store) {
+  return store.get(machine.name, 'cpu').at(-1) || null;
+}
+
+/** When the figures shown of a machine were true. `freshAt` is a later answer only its Overview knows. */
+export function machineHeardAt(machine, { freshAt = 0, store = loadHistory } = {}) {
+  return Math.max(freshAt, newestSample(machine, store)?.t ?? machine.lastSeenAt ?? 0) || null;
+}
+
+/** Whether those figures no longer stand for now. One without a sample left was heard before all of them. */
+export function isMachineOld(machine, nowMs = Date.now(), { store = loadHistory } = {}) {
+  if (machine.unanswered) return true;
+  const newest = newestSample(machine, store);
+  if (newest) return !isSampleCurrent(newest, nowMs);
+  return Boolean(machine.reachable && machine.lastSeenAt) && nowMs - machine.lastSeenAt > HISTORY_WINDOW_MS;
 }
 
 function allowedGap(sample) {

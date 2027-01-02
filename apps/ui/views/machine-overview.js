@@ -28,7 +28,9 @@ import {
   formatOverviewStateLine,
   formatPendingPower,
   formatStaleLine,
+  isMachineOld,
   loadHistory,
+  machineHeardAt,
   mergeSysInfo,
   nextTimedOutStreaks,
   transientParts,
@@ -165,12 +167,14 @@ export function MachineState({ machine, link = null }) {
   }, [name]);
   const paused = status?.mode === 'paused';
   const stale = Boolean(status?.stale || machine.unanswered) && !paused;
-  const now = useNow(stale, link);
+  const beat = useNow(!paused, link, 10_000);
+  const old = stale || (!paused && isMachineOld(machine, beat));
+  const now = Math.max(beat, useNow(old, link));
   const saidWhy = Boolean(useCutOff());
   const text = paused
     ? pausedWords()
-    : stale
-      ? formatStaleLine(status?.lastFreshAt || machine.lastSeenAt, now, { saidWhy })
+    : old
+      ? formatStaleLine(machineHeardAt(machine, { freshAt: status?.lastFreshAt }), now, { saidWhy: saidWhy || !stale })
       : formatOverviewStateLine(status?.sys || machine.sys, { busy: machine.busy });
   return html`
     <span class="machine-state" role=${paused || stale ? 'status' : undefined} title=${text} data-tauri-drag-region>${text}</span>
@@ -1157,7 +1161,7 @@ export function OverviewTab({
     .filter((reason) => reason?.source !== 'job' || jobsSource.length === 0)
     .map(technical ? formatBusyReasonLine : busyReasonLabel)
     .filter(Boolean);
-  const statusLine = paused ? pausedWords() : showStale ? formatStaleLine(lastFreshAt || machine.lastSeenAt, statusNow, { saidWhy }) : null;
+  const statusLine = paused ? pausedWords() : showStale ? formatStaleLine(machineHeardAt(machine, { freshAt: lastFreshAt }), statusNow, { saidWhy }) : null;
 
   function openProgram(prog, startAt = 'detail') {
     setSelected({ prog, startAt });

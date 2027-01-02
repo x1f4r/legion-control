@@ -2042,6 +2042,7 @@ function App() {
           status: 'answering',
           asking: false,
           unanswered: false,
+          lastSeenAt: Date.now(),
           sys,
         };
       });
