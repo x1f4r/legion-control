@@ -842,6 +842,10 @@ across sooner when others are off.
   this file from between the backup and the restore, but got it from a third one, and so cannot tell
   that there was a restore. Nothing in the two versions then shows that they parted. The one that
   counts more stays, and the other goes to the bin without a conflict copy.
+- **A restored member can stay refused:** when another member hears from it first, and all it lost
+  were confirmations, neither can tell that it has to join again. Nothing is lost, and status says
+  which machine it waits for. It rarely happens when the restored member asks the others first, as a
+  starting node does.
 - **Power-loss durability by OS:** on Linux and macOS, every staged write, metadata update, marker
   write, bin write, directory creation (including nested ancestors), rename, atomic exchange, and
   unlink flushes file data and every touched parent directory with `fsync` (propagating errors)

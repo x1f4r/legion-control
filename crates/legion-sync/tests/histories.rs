@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use legion_sync::DeletionBrakeDecision::BringBack;
 use legion_sync::{
-    FetchOptions, HandshakeHello, InboundDeletionBrakeDecision, IndexStore, PageLimit, Peer,
-    PeerHandshake, PullReport, RealFs, RecordsPage, RedbIndexStore, Result, SyncEngine, SyncError,
-    SyncReader,
+    FetchOptions, HandshakeHello, InboundDeletionBrakeDecision, IndexStore, MemberState, PageLimit,
+    Peer, PeerHandshake, ProblemKind, PullReport, RealFs, RecordsPage, RedbIndexStore, Result,
+    SyncEngine, SyncError, SyncReader,
 };
 use legion_xfer::Hash;
 
@@ -333,8 +333,9 @@ pub(crate) fn restore(t: &Path, who: &str) {
     copy_all(&t.join(format!("backup-{who}")), t);
 }
 
-/// Lets everyone meet everyone over good links until nothing happens any more.
-fn settle(seed: u64, engines: &mut [Real], people: &Mutex<People>, mut at: i64) {
+/// Lets everyone meet everyone over good links until nothing happens any more. Returns whether they
+/// then agree: a restored member can stay refused, which files.md names as a limit.
+fn settle(seed: u64, engines: &mut [Real], people: &Mutex<People>, mut at: i64) -> bool {
     for round in 0..30 {
         at += 40;
         let mut quiet = round > 2;
@@ -354,20 +355,33 @@ fn settle(seed: u64, engines: &mut [Real], people: &Mutex<People>, mut at: i64) 
             answer(engine, at);
         }
         if quiet {
-            return;
+            return true;
         }
     }
     let states = engines.iter().map(|e| e.status_at(ts(at)).unwrap().state);
     let states: Vec<_> = states.collect();
+    let refused = |state: &MemberState| {
+        let problems = match state {
+            MemberState::Problem { problems, .. } => &problems[..],
+            _ => &[],
+        };
+        let mut kinds = problems.iter().map(|p| p.kind);
+        kinds.any(|kind| kind == ProblemKind::DuplicateMemberId)
+    };
+    if people.lock().unwrap().restored && states.iter().any(refused) {
+        println!("history {seed}: the restored member stays refused");
+        return false;
+    }
     let log = people.lock().unwrap().log.join("\n");
     panic!("history {seed} is never quiet: {states:#?}\n{log}");
 }
 
-fn check(t: &Path, seed: u64, people: &People) {
+fn check(t: &Path, seed: u64, people: &People, agree: bool) {
     let trees = ALL.map(|member| tree(&t.join(member)));
     let story = || format!("history {seed}\n{}\n{trees:#?}", people.log.join("\n"));
-    assert!(trees[0] == trees[1] && trees[1] == trees[2], "{}", story());
-    let here: BTreeSet<_> = trees[0].values().cloned().collect();
+    let same = trees[0] == trees[1] && trees[1] == trees[2];
+    assert!(same || !agree, "{}", story());
+    let here: BTreeSet<_> = trees.iter().flat_map(|t| t.values().cloned()).collect();
     for name in people.written.difference(&people.may_be_gone) {
         assert!(here.contains(name), "{name} is lost, {}", story());
     }
@@ -404,8 +418,8 @@ fn start(t: &Path) -> Vec<Real> {
     engines
 }
 
-fn some_path(rng: &mut Rng) -> String {
-    match rng.below(14) {
+fn some_path(rng: &mut Rng, paths: u64) -> String {
+    match rng.below(paths) {
         n if n % 3 == 0 => format!("d{}/f{n}", n % 2),
         n => format!("f{n}"),
     }
@@ -419,15 +433,56 @@ fn one_after_another(seed: u64) {
     let root = scratch();
     let t = root.path();
     let mut rng = Rng::new(seed);
+    // In every second history a member is restored, and its few paths meet again. It asks nobody
+    // first, or one, or both, and in half of these histories a member can be away.
+    let restored = seed.is_multiple_of(2).then(|| {
+        let backed_up = 5 + rng.below(25);
+        let at = backed_up + 4 + rng.below(25);
+        (
+            rng.below(3) as usize,
+            backed_up,
+            at,
+            (seed / 2 % 3) as usize,
+        )
+    });
+    let someone_away = seed / 6 % 2 == 1;
+    let paths = if restored.is_some() { 3 } else { 14 };
+    let mut away: Option<usize> = None;
     let mut engines: Vec<Option<Real>> = start(t).into_iter().map(Some).collect();
     let people = Mutex::new(People::default());
     let mut at = 0;
-    for _ in 0..70 {
+    // Soon after it, or what was lost then is overwritten on purpose before anyone looks.
+    let steps = restored.map_or(70, |(_, _, at, _)| at + 4 + rng.below(12));
+    for step in 0..steps {
         at += 1 + rng.below(20) as i64;
-        let who = rng.below(3) as usize;
+        if someone_away && rng.below(12) == 0 {
+            away = (away.is_none() && rng.below(2) == 0).then(|| rng.below(3) as usize);
+            let line = format!("away: {:?}", away.map(|a| ALL[a]));
+            people.lock().unwrap().log.push(line);
+        }
+        let mut who = rng.below(3) as usize;
+        let mut what = rng.below(38);
+        if let Some((member, backed_up, restored, _)) = restored {
+            match step {
+                _ if step == backed_up => (who, what) = (member, 100),
+                _ if step == restored => (who, what) = (member, 101),
+                // It has something to lose, and does something at once when it is back.
+                _ if step == backed_up + 1 || step == restored + 1 => (who, what) = (member, 0),
+                // The others have it one from the other, and the first is often away then.
+                _ if step == restored - 2 => (who, what) = ((member + 1) % 3, 110),
+                _ if step == restored - 1 => (who, what) = ((member + 2) % 3, 110),
+                _ => {}
+            }
+            if someone_away && step == restored && rng.below(2) == 0 {
+                away = Some((member + 1) % 3);
+            }
+        }
         let engine = engines[who].as_mut().unwrap();
-        match rng.below(40) {
-            0..=6 => write(t, who, &some_path(&mut rng), rng.below(8) == 0, &people),
+        match what {
+            0..=6 => {
+                let path = some_path(&mut rng, paths);
+                write(t, who, &path, rng.below(8) == 0, &people);
+            }
             7..=10 => delete(t, who, engine, rng.below(100), &people, at),
             11 => lose_everything(t, who, engine, &people, at),
             12..=14 => drop(engine.scan(ts(at))),
@@ -438,7 +493,7 @@ fn one_after_another(seed: u64) {
                 engine.recover().unwrap();
                 engines[who] = Some(engine);
             }
-            20 => {
+            100 => {
                 engines[who] = None;
                 back_up(t, ALL[who]);
                 engines[who] = Some(open(t, ALL[who]));
@@ -446,17 +501,20 @@ fn one_after_another(seed: u64) {
                 people.lock().unwrap().log.push(line);
             }
             // Once: a second time within a day a person is asked.
-            21 if t.join(format!("backup-{}", ALL[who])).exists()
-                && !people.lock().unwrap().restored =>
-            {
+            101 => {
                 engines[who] = None;
                 let gone = only_here(t, who);
                 restore(t, ALL[who]);
                 let mut engine = open(t, ALL[who]);
-                // It asks before it is asked, like a node that starts. A member that hears first
-                // that this one confirms less than before refuses it, and when it lost nothing but
-                // that, neither can tell that it has to join again.
-                for from in (0..3).filter(|from| *from != who) {
+                let first = rng.below(2) as usize;
+                let others = [(who + 1 + first) % 3, (who + 2 - first) % 3];
+                let asks = restored.map_or(0, |(_, _, _, asks)| asks);
+                let line = format!("{} is restored and asks {asks}", ALL[who]);
+                people.lock().unwrap().log.push(line);
+                for from in others.into_iter().take(asks) {
+                    if away == Some(from) || away == Some(who) {
+                        continue;
+                    }
                     let reader = engines[from].as_ref().unwrap().reader();
                     let names = [ALL[who], ALL[from]];
                     let _ = pull(&mut engine, &reader, names, calm(), 1024, at);
@@ -465,15 +523,21 @@ fn one_after_another(seed: u64) {
                 let mut people = people.lock().unwrap();
                 people.may_be_gone.extend(gone);
                 people.restored = true;
-                people.log.push(format!("{} is restored", ALL[who]));
             }
             _ => {
-                let from = (who + 1 + rng.below(2) as usize) % 3;
+                let from = match what {
+                    110 => (who + 2) % 3,
+                    _ => (who + 1 + rng.below(2) as usize) % 3,
+                };
+                if away == Some(who) || away == Some(from) {
+                    continue;
+                }
                 let reader = engines[from].as_ref().unwrap().reader();
                 let engine = engines[who].as_mut().unwrap();
                 let names = [ALL[who], ALL[from]];
                 let page = 1 + rng.below(8) as usize;
-                let pulled = pull(engine, &reader, names, until(&mut rng), page, at);
+                let until = if what == 110 { calm() } else { until(&mut rng) };
+                let pulled = pull(engine, &reader, names, until, page, at);
                 let pulled = pulled.map(|p| (p.applied, p.yielded));
                 let line = format!("{} pulls from {}: {pulled:?}", ALL[who], ALL[from]);
                 people.lock().unwrap().log.push(line);
@@ -482,8 +546,8 @@ fn one_after_another(seed: u64) {
         answer(engines[who].as_mut().unwrap(), at);
     }
     let mut engines: Vec<Real> = engines.into_iter().flatten().collect();
-    settle(seed, &mut engines, &people, at);
-    check(t, seed, &people.lock().unwrap());
+    let agree = settle(seed, &mut engines, &people, at);
+    check(t, seed, &people.lock().unwrap(), agree);
 }
 
 /// Every member writes, scans and pulls in a thread of its own, while the others read from it.
@@ -502,7 +566,7 @@ fn at_the_same_time(seed: u64) {
                 for _ in 0..40 {
                     let at = clock.fetch_add(1 + rng.below(4) as i64, Ordering::Relaxed);
                     match rng.below(18) {
-                        0..=3 => write(t, who, &some_path(&mut rng), rng.below(8) == 0, people),
+                        0..=3 => write(t, who, &some_path(&mut rng, 14), rng.below(8) == 0, people),
                         4..=5 => delete(t, who, engine, rng.below(100), people, at),
                         6 => drop(engine.scan(ts(at))),
                         n => {
@@ -526,8 +590,8 @@ fn at_the_same_time(seed: u64) {
             });
         }
     });
-    settle(seed, &mut engines, &people, clock.load(Ordering::Relaxed));
-    check(t, seed, &people.lock().unwrap());
+    let agree = settle(seed, &mut engines, &people, clock.load(Ordering::Relaxed));
+    check(t, seed, &people.lock().unwrap(), agree);
 }
 
 #[test]
