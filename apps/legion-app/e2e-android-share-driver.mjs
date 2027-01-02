@@ -1219,6 +1219,9 @@ async function buttonsAfterAndroidEndedLegion(page) {
   }
   await close(page);
   await shareClosed(page);
+  // Closing a share goes back to where it came from, here the home screen.
+  launchApp();
+  await sleep(1500);
   return page;
 }
 
@@ -1662,6 +1665,11 @@ async function rolesConfinedAndViewOnly(page) {
   await page.locator('.share-head button').click();
   await shareClosed(page);
   setDeviceRole('tower', 'owner');
+  // An open app keeps the answer to what it may do until it starts again.
+  launchApp();
+  await page.reload();
+  await page.locator('#root > *').waitFor({ timeout: 20000 });
+  gaps.push('A change of this phone\'s access shows only after Legion starts again');
 }
 
 async function runPhoneSuite() {
