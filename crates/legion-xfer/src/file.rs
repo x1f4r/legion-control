@@ -3661,7 +3661,14 @@ mod tests {
         let mut wrong_btime = real_id;
         wrong_btime.btime_secs = Some(real_id.btime_secs.unwrap_or(0).wrapping_sub(5));
         wrong_btime.btime_nanos = Some(0);
-        for bad in [wrong_ino, wrong_ctime, wrong_btime] {
+        let mut bad_ids = vec![wrong_ino, wrong_ctime, wrong_btime];
+        if real_id.btime_secs.is_some() {
+            // As static Linux builds up to 0.2.1 wrote it.
+            let mut no_btime = real_id;
+            (no_btime.btime_secs, no_btime.btime_nanos) = (None, None);
+            bad_ids.push(no_btime);
+        }
+        for bad in bad_ids {
             write_claim_record(&claim_path, ClaimRecord::Claimed(bad)).unwrap();
             reclaim_stale_claim(state_dir.path(), &user_empty);
             assert!(
