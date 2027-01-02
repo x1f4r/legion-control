@@ -3519,13 +3519,27 @@ fn a_deleted_file_takes_its_partial_file_along() {
     assert_eq!(report["skipped"], json!([]), "{report}");
     assert!(!sub.exists());
 
-    // One that this node has no record of is somebody's file, whatever its name.
-    fs::create_dir(&sub).unwrap();
-    fs::write(sub.join("f"), b"old").unwrap();
-    fs::write(sub.join("f.legion-part"), b"mine").unwrap();
-    let report = ok(&transfer(&laptop, args, &[]));
-    assert_eq!(report["deleted"], 1, "{report}");
-    assert_eq!(names_in(&sub), ["f.legion-part"]);
+    // One that this node has no record of is somebody's file, whatever its name, and so is one that
+    // took the place of a partial file there is a record of.
+    for (recorded, moved) in [(false, false), (true, false), (true, true)] {
+        let _ = fs::remove_dir_all(&sub);
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("f"), b"old").unwrap();
+        let part = sub.join("f.legion-part");
+        if recorded {
+            leave_part(&pi, "d/sub/f", &content[..500], 1000, hash);
+            match moved {
+                true => fs::rename(&part, pi.home().join("aside")).unwrap(),
+                // The new one may even get the number of the one that is gone.
+                false => fs::remove_file(&part).unwrap(),
+            }
+        }
+        fs::write(&part, b"mine").unwrap();
+        let report = ok(&transfer(&laptop, args.clone(), &[]));
+        assert_eq!(report["deleted"], 1, "{report}");
+        assert_eq!(names_in(&sub), ["f.legion-part"]);
+        assert_eq!(fs::read(&part).unwrap(), b"mine");
+    }
 }
 
 #[cfg(feature = "move-between-places")]

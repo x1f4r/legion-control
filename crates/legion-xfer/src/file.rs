@@ -26,10 +26,12 @@ const LOCK_RETRY_LIMIT: usize = 16;
 /// deleting handle closes within milliseconds; an error still there after this is a real one.
 const TRANSIENT_UNLINK_RACE_WINDOW: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PartialMeta {
     size: u64,
     hash: Hash,
+    /// Which file the partial one is. Records of older versions do not say.
+    file: Option<FileClaimIdentity>,
 }
 
 /// Default state directory used when callers invoke [`PutSession::open`] or [`resume_offset`]
@@ -1360,7 +1362,8 @@ pub fn sweep_stale_state(state_dir: &Path, max_age: Duration) -> usize {
     removed
 }
 
-/// Writes the partial metadata record (`{size} {hash}\n`) for `target` under `state_dir`.
+/// Writes the partial metadata record (`{size} {hash} {identity}\n`) for `target` under `state_dir`.
+/// The identity is that of the partial file, which must be there already to have one.
 pub fn write_partial_meta_in_state(
     state_dir: &Path,
     target: &Path,
@@ -1368,14 +1371,17 @@ pub fn write_partial_meta_in_state(
     hash: Hash,
 ) -> Result<()> {
     let meta_path = part_meta_state_path(state_dir, target);
-    write_partial_meta(&meta_path, size, hash)
+    write_partial_meta(&meta_path, size, hash, &part_path(target)?)
 }
 
-fn write_partial_meta(meta_path: &Path, size: u64, hash: Hash) -> Result<()> {
+fn write_partial_meta(meta_path: &Path, size: u64, hash: Hash, partial: &Path) -> Result<()> {
     if let Some(parent) = meta_path.parent() {
         fs::create_dir_all(parent).map_err(|e| classify_io(parent, e))?;
     }
-    let text = format!("{size} {hash}\n");
+    let file = platform::symlink_claim_identity(partial)
+        .map(|id| format!(" {}", format_claim_identity(&id)))
+        .unwrap_or_default();
+    let text = format!("{size} {hash}{file}\n");
     legion_os::atomic::write_atomic(
         meta_path,
         text.as_bytes(),
@@ -1392,10 +1398,15 @@ fn read_partial_meta(meta_path: &Path) -> Option<PartialMeta> {
     let mut parts = text.split_whitespace();
     let size: u64 = parts.next()?.parse().ok()?;
     let hash: Hash = parts.next()?.parse().ok()?;
+    let mut parts = parts.peekable();
+    let file = match parts.peek() {
+        Some(_) => Some(parse_claim_identity(&mut parts)?),
+        None => None,
+    };
     if parts.next().is_some() {
         return None;
     }
-    Some(PartialMeta { size, hash })
+    Some(PartialMeta { size, hash, file })
 }
 
 #[cfg(windows)]
@@ -1515,12 +1526,8 @@ fn try_open_locked_partial(
             if platform::symlink_file_identity(partial).is_ok_and(|id| id.nlink > 1) {
                 return Ok(None);
             }
-            let recorded = read_partial_meta(meta_path);
-            let same_source = recorded
-                == Some(PartialMeta {
-                    size,
-                    hash: expected_hash,
-                });
+            let same_source = read_partial_meta(meta_path)
+                .is_some_and(|recorded| recorded.size == size && recorded.hash == expected_hash);
             let existing_len = meta.len();
             if same_source && existing_len <= size {
                 let mut file = open_partial_again(partial)?;
@@ -1545,14 +1552,14 @@ fn try_open_locked_partial(
             file.seek(SeekFrom::Start(0))
                 .map_err(|e| classify_io(partial, e))?;
             platform::set_mode(partial, 0o600)?;
-            write_partial_meta(meta_path, size, expected_hash)?;
+            write_partial_meta(meta_path, size, expected_hash, partial)?;
             Ok(Some((part_lock, file, 0)))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let file =
                 platform::create_new_private(partial).map_err(|e| classify_io(partial, e))?;
             platform::set_mode(partial, 0o600)?;
-            write_partial_meta(meta_path, size, expected_hash)?;
+            write_partial_meta(meta_path, size, expected_hash, partial)?;
             Ok(Some((part_lock, file, 0)))
         }
         Err(err) => Err(classify_io(partial, err)),
@@ -1605,17 +1612,20 @@ pub fn part_path(target: &Path) -> Result<PathBuf> {
     })
 }
 
-/// Removes what an interrupted transfer to `target`, which is gone now, left beside it. Only a partial
-/// file that `state_dir` has a record of is known to be that: anybody can name a file like one. And it
-/// stays when a transfer is writing it.
+/// Removes what an interrupted transfer to `target`, which is gone now, left beside it. Only the very
+/// file that `state_dir` has a record of is known to be that: anybody can name a file like one, also
+/// after the partial file is gone. And it stays when a transfer is writing it.
 pub fn remove_recorded_part(state_dir: &Path, target: &Path) {
     let record = part_meta_state_path(state_dir, target);
     if let Ok(partial) = part_path(target)
         && record.exists()
         && let Ok(Some(_lock)) = try_lock_state_file(&part_lock_state_path(state_dir, target))
-        && let Some(recorded) = read_partial_meta(&record)
-        && fs::symlink_metadata(&partial)
-            .is_ok_and(|meta| meta.file_type().is_file() && meta.len() <= recorded.size)
+        && let Some(recorded) = read_partial_meta(&record).and_then(|recorded| recorded.file)
+        // Without a time of birth another file may have got the same number.
+        && recorded.btime_secs.is_some()
+        && fs::symlink_metadata(&partial).is_ok_and(|meta| meta.file_type().is_file())
+        && platform::symlink_claim_identity(&partial)
+            .is_ok_and(|id| id.nlink == 1 && id.matches_written_temp(&recorded))
     {
         let _ = fs::remove_file(&partial);
         let _ = fs::remove_file(&record);
