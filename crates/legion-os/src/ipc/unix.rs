@@ -285,6 +285,23 @@ fn folder_of(place: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// The folder in which every account may make one of its own.
+#[cfg(not(test))]
+fn shared_folder() -> PathBuf {
+    PathBuf::from("/tmp")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test has in its place, for the thread it runs in.
+    pub(super) static SHARED: std::cell::RefCell<PathBuf> = PathBuf::from("/tmp").into();
+}
+
+#[cfg(test)]
+fn shared_folder() -> PathBuf {
+    SHARED.with_borrow(PathBuf::clone)
+}
+
 /// Where the socket of `place` lies: there, or in `/tmp` under a name made from it if it is too long.
 fn address(place: &Path) -> PathBuf {
     let bytes = place.as_os_str().as_bytes();
@@ -292,7 +309,7 @@ fn address(place: &Path) -> PathBuf {
         return place.to_owned();
     }
     let hash = blake3::hash(bytes).to_hex();
-    Path::new("/tmp")
+    shared_folder()
         .join(format!("legion-{}", our_uid()))
         .join(format!("{}.sock", &hash[..16]))
 }

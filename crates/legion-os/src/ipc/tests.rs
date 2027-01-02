@@ -694,22 +694,50 @@ mod unix {
 
         #[tokio::test]
         async fn cannot_prepare_the_folder_for_long_paths() {
-            let folder = Path::new("/tmp/legion-0");
-            if !root("cannot_prepare_the_folder_for_long_paths") || folder.exists() {
+            if !root("cannot_prepare_the_folder_for_long_paths") {
                 return;
             }
-            fs::create_dir(folder).unwrap();
-            chown(folder, Some(OTHER), Some(OTHER)).unwrap();
+            // In place of `/tmp`, where this account may have its folder already.
+            let shared = open_folder();
+            fs::set_permissions(shared.path(), fs::Permissions::from_mode(0o1777)).unwrap();
+            crate::ipc::unix::SHARED.set(shared.path().to_owned());
+            let folder = shared.path().join("legion-0");
             let home = tempfile::tempdir().unwrap();
             let place = home.path().join("z".repeat(150)).join("sock");
-            let bound = LocalListener::bind(&place).map(|_| ());
-            fs::create_dir_all(place.parent().unwrap()).unwrap();
-            let asked = ask(&place).await.map(|_| ());
-            fs::remove_dir(folder).unwrap();
-            for outcome in [bound, asked] {
-                let error = outcome.unwrap_err();
-                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+
+            let ours = LocalListener::bind(&place).unwrap();
+            assert_eq!(ours.files[0].parent(), Some(&*folder));
+            ask(&place).await.unwrap();
+            ours.remove();
+            fs::remove_dir(&folder).unwrap();
+
+            // A folder of the other one, and a link that he made to one of ours.
+            let other = Some(OTHER);
+            fs::create_dir(&folder).unwrap();
+            chown(&folder, other, other).unwrap();
+            let in_his = [
+                LocalListener::bind(&place).map(drop),
+                ask(&place).await.map(drop),
+            ];
+            fs::remove_dir_all(&folder).unwrap();
+            let target = shared.path().join("ours");
+            fs::create_dir(&target).unwrap();
+            symlink(&target, &folder).unwrap();
+            std::os::unix::fs::lchown(&folder, other, other).unwrap();
+            let over_his = [
+                LocalListener::bind(&place).map(drop),
+                ask(&place).await.map(drop),
+            ];
+            for (outcomes, kind) in [
+                (in_his, io::ErrorKind::PermissionDenied),
+                (over_his, io::ErrorKind::NotADirectory),
+            ] {
+                for outcome in outcomes {
+                    let error = outcome.unwrap_err();
+                    assert_eq!(error.kind(), kind, "{error}");
+                }
             }
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
         }
     }
 }
