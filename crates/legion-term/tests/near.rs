@@ -972,6 +972,108 @@ async fn leaving_sends_what_was_typed_and_the_program_goes_on() {
     }
 }
 
+/// Nobody hears a goodbye on a dead link, so it takes its two seconds. But only what was still here is
+/// in doubt then. Who is told so without a reason may well say his last words a second time.
+#[tokio::test(start_paused = true)]
+async fn a_goodbye_that_nobody_hears_casts_no_doubt_on_what_arrived() {
+    // On a stream that is dead without a word, and on one that was asked for and is never answered.
+    for asked in [false, true] {
+        for (before, after, signal) in [
+            ("", "", false),
+            ("ls\n", "", false),
+            ("", "make\n", false),
+            ("ls\n", "make\n", false),
+            ("ls\n", "", true),
+        ] {
+            let far = Far::new(Program::writes(0));
+            let viewer = Viewer::open(&far, start(HoldKind::Tty), NearOptions::default()).await;
+            let handle = viewer.handle();
+            assert!(handle.try_input(before.as_bytes()));
+            sleep(MINUTE).await;
+            if asked {
+                far.rules().silent = true;
+                far.dialer.cut_all();
+            } else {
+                far.dialer.delay(HOUR);
+            }
+            sleep(SECOND).await;
+            assert_eq!(far.dialer.opened(), if asked { 2 } else { 1 });
+            assert!(handle.try_input(after.as_bytes()));
+            assert!(!signal || handle.signal(SignalName::Int));
+
+            let since = Instant::now();
+            let arrived = soon(viewer.hold.detach()).await;
+            let case = format!("{asked} {before:?} {after:?} {signal}");
+            assert_eq!(arrived, after.is_empty() && !signal, "{case}");
+            assert_eq!(since.elapsed().as_secs(), 2, "{case}");
+            assert_eq!(handle.state(), NearState::Detached, "{case}");
+            far.only().viewer(VIEWER, |viewer| {
+                assert_eq!(viewer.input, before.as_bytes(), "{case}");
+                assert_eq!((viewer.signals.len(), viewer.detached), (0, 0), "{case}");
+            });
+            far.check();
+        }
+    }
+
+    // Nothing is left here of what was thrown away, and yet it has not arrived.
+    let far = Far::new(Program::writes(0));
+    far.rules().watch = true;
+    let viewer = Viewer::start(&far, start(HoldKind::Tty), NearOptions::default());
+    assert!(viewer.hold.handle().try_input(b"make\n"));
+    soon(viewer.hold.opened()).await.unwrap();
+    far.dialer.delay(HOUR);
+    assert!(!soon(viewer.hold.detach()).await);
+    far.check();
+}
+
+/// Whatever the link does meanwhile: a yes is always right, and who gave nothing has lost nothing.
+#[tokio::test(start_paused = true)]
+async fn a_goodbye_never_says_more_than_is_known() {
+    let mut said = [0; 2];
+    for seed in 1..=500 {
+        let mut dice = Dice::new(seed);
+        let far = Far::new(Program::writes(0));
+        far.dialer.delay(MS * dice.below(40) as u32);
+        let mut where_to = Dice::new(1000 + seed);
+        far.breaks(move |_| match where_to.below(4) {
+            0 => Breaks::there(where_to.below(700)),
+            1 => Breaks::back(where_to.below(500)),
+            _ => Breaks::default(),
+        });
+        let viewer = Viewer::start(&far, start(HoldKind::Tty), NearOptions::default());
+        let handle = viewer.handle();
+        let (mut typed, mut signals) = (Vec::new(), Vec::new());
+        for step in 0..dice.below(8) {
+            match dice.below(12) {
+                0..=2 => {
+                    let line = format!("line {step}\n");
+                    if handle.try_input(line.as_bytes()) {
+                        typed.extend_from_slice(line.as_bytes());
+                    }
+                }
+                3 if handle.signal(SignalName::Int) => signals.push(SignalName::Int),
+                4 => far.dialer.cut_all(),
+                5 => far.dialer.delay(HOUR),
+                6 => far.rules().silent = true,
+                7 => far.rules().watch = step % 2 == 0,
+                _ => sleep(MS * dice.below(300) as u32).await,
+            }
+        }
+        let arrived = soon(viewer.hold.detach()).await;
+        said[usize::from(arrived)] += 1;
+        if typed.is_empty() && signals.is_empty() {
+            assert!(arrived, "{seed}");
+        } else if arrived {
+            far.only().viewer(VIEWER, |viewer| {
+                assert_eq!(viewer.input, typed, "{seed}");
+                assert_eq!(viewer.signals, signals, "{seed}");
+            });
+        }
+        far.check();
+    }
+    assert!(said.iter().all(|times| *times > 50), "{said:?}");
+}
+
 /// For how long the other side had nothing to say before somebody says his last words.
 const SILENT: [Duration; 4] = [Duration::ZERO, SECOND, Duration::from_secs(5), HOUR];
 

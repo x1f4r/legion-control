@@ -353,6 +353,7 @@ impl NearHold {
     /// Leaves the terminal, and the program goes on. Input and signals that are still here are sent
     /// first, and that is waited for: at most 2 s, one new connection included. `false` if it is not
     /// known whether all of it arrived, or if some was thrown away because this viewer may only look.
+    /// Whether the goodbye itself was heard makes no difference to that.
     ///
     /// A program on pipes has only this one viewer, and ends without it.
     pub async fn detach(self) -> bool {
@@ -362,8 +363,11 @@ impl NearHold {
         shared.out.notify_one();
         shared.kick.notify_one();
         let left = shared.until(|state| state.detached());
-        let arrived = timeout(GOODBYE, left).await.unwrap_or(false);
-        shared.state().leave(false);
+        let left = timeout(GOODBYE, left).await;
+        let mut state = shared.state();
+        // That nobody heard the goodbye casts no doubt on what arrived before it.
+        let arrived = left.unwrap_or_else(|_| state.nothing_lost());
+        state.leave(false);
         arrived
     }
 }
@@ -940,8 +944,12 @@ impl State {
 
     /// Once this side has left: whether all that was typed arrived.
     fn detached(&self) -> Option<bool> {
-        let arrived = || !self.lost && self.detached_by_this();
-        self.link.is_final().then(arrived)
+        self.link.is_final().then(|| self.nothing_lost())
+    }
+
+    /// Whether all that was typed is known to have arrived by now.
+    fn nothing_lost(&self) -> bool {
+        !self.lost && self.detached_by_this()
     }
 
     /// The caller said goodbye.
