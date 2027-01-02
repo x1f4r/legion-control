@@ -604,10 +604,17 @@ metered networks and resumes them automatically on unmetered Wi-Fi.
 A machine that falls silent during a transfer loses its place after 10 seconds when a file for
 another machine waits, and the open call ends after 45 seconds. The transfer then retries for 90
 seconds. If the machine still gives no answer, the transfer goes back to the queue with its part and
-says "Waiting for tower"; Legion asks the machine every 30 seconds and goes on once it answers, also
-after a restart. Such waiting does not keep a closed app or Android's foreground service running. A
-transfer fails after the 90 seconds if nothing for that machine had begun, neither a queued file nor
-its own batch, or if the machine answers but moves nothing in one more try.
+says "Waiting for tower". Legion asks the machine again after a few seconds, then less often, down
+to about every 30 seconds, and goes on once it answers, also after a restart. A new or resumed
+transfer, another network on a phone or tablet, and the return to Legion make it ask at once, though
+never twice within a second. A transfer fails after the 90 seconds if nothing for that machine had
+begun, neither a queued file nor its own batch, or if the machine answers but moves nothing in one
+more try.
+
+Such waiting keeps neither a closed app nor Android's foreground service running, and on an iPhone
+or iPad Legion gives back the time iOS lends it off the screen. Android's notification about
+transfers says "Open Legion to go on." then. An iPhone or iPad posts one with these words when it
+happens off the screen, and takes it away when Legion returns.
 
 ## The interface
 

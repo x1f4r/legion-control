@@ -154,15 +154,16 @@ object TransferBridge {
     try {
       cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-          pushNetworkState(context)
+          // Another network may reach a machine that gave no answer over the last one.
+          pushNetworkState(isUnmeteredWifi(context), isNew = true)
         }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-          pushNetworkState(context, capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+          pushNetworkState(capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
         }
 
         override fun onLost(network: Network) {
-          pushNetworkState(context, false)
+          pushNetworkState(false)
         }
       })
     } catch (e: Exception) {
@@ -174,9 +175,8 @@ object TransferBridge {
     }
   }
 
-  private fun pushNetworkState(context: Context, explicit: Boolean? = null) {
-    val unmetered = explicit ?: isUnmeteredWifi(context)
-    if (unmetered == lastUnmeteredWifi) return
+  private fun pushNetworkState(unmetered: Boolean, isNew: Boolean = false) {
+    if (unmetered == lastUnmeteredWifi && !isNew) return
     lastUnmeteredWifi = unmetered
     sendEvent(JSONObject().apply {
       put("event", "network_changed")
