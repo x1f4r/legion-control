@@ -612,6 +612,8 @@ for (const [hash, shape, there] of [
 accessTest('a connection says so where its access could not be read', DESK, async (page, open) => {
   await page.addInitScript(() => {
     window.__LEGION_MOCK_FAIL_TOOLS__ = ['tools'];
+    // What an owner may do is known without the list of tools.
+    window.__LEGION_MOCK_ROLES__ = { tower: 'operator', pi: 'operator' };
   });
   for (const name of ['tower', 'pi']) {
     await open(`#/settings/connections/node/${name}`, 'multi');
