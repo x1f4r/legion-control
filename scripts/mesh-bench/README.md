@@ -92,8 +92,8 @@ settings; `MACHINES=4` makes a network of four.
 - `$PROFILE`, `$RTT` (ms), `$RATE` (Mbit/s), `$LOSS` (%), `$WAY` and `${MACHINES[@]}` describe the network.
 
 Only what goes through `report` reaches the output, and only when the whole case has succeeded. A command
-that fails ends the case. Afterwards its programs are ended, and the homes, the added programs and the
-network are as they were before, so the next case of the same run starts like the first.
+that fails ends the case. Each case gets a new network, so nothing that one leaves behind, such as a program
+or a hole in a router, helps or harms the next case of the same run.
 
 ## Results and budgets
 

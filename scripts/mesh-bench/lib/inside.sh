@@ -30,21 +30,21 @@ shift
 for setting in "$@"; do export "${setting?}"; done
 export CASE
 
-rm -rf "$B/log"
-mkdir -p "$B/log"
+mkdir "$B/log"
 # The measurements alone go to the output, and only those of a case that succeeds: a part of the runs
 # would look like all of them. Whatever else a case prints is for the person watching.
 exec 4>&1 1>&2 3>"$B/results"
 
-# Nothing of a case lives on into the next one, whether it ends well, fails or is told to stop.
+# Whether the case ends well, fails or is told to stop. What it leaves in here goes with the network.
 finished=""
 end() {
   trap '' TERM INT HUP
   trap - EXIT
-  local log
+  local log machine
   (set +e; case_teardown) || say "the teardown of '$CASE' failed"
-  start_over
   if [[ -z "$finished" ]]; then
+    # A program that went on could write its log faster than this reads it.
+    for machine in "${MACHINES[@]}" relay; do stop "$machine"; done
     for log in "$B/log"/*; do
       [[ -s "$log" ]] || continue
       echo "--- $(basename "$log")"

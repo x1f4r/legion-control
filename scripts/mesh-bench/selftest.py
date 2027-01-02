@@ -433,7 +433,40 @@ def check_sizes():
         gone(network, f"{name} with four machines: `down`")
 
 
+# Ten packets from tower to laptop, from port 41414 to port 41414, and how many arrive.
+UNASKED = """
+# The router of laptop lets them in only if laptop has sent one there before, as in the case `opens`.
+case_run() {
+  start laptop listener python3 -c '
+import socket, sys
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("", 41414))
+if sys.argv[1] == "opens":
+    sock.sendto(b"", (sys.argv[2], 41414))
+print("listens", flush=True)
+sock.settimeout(2)
+count = 0
+try:
+    while sock.recv(100):
+        count += 1
+except TimeoutError:
+    print(count, "came")' "$CASE" "$(reach_of tower)"
+  until grep -q listens "$B/log/laptop-listener"; do sleep 0.02; done
+  on tower python3 -c '
+import socket, sys, time
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("", 41414))
+for _ in range(10):
+    time.sleep(0.02)
+    sock.sendto(b"unasked", (sys.argv[1], 41414))' "$(reach_of laptop)"
+  until grep -q came "$B/log/laptop-listener"; do sleep 0.1; done
+  sed -n "s/ came//p" "$B/log/laptop-listener" | report arrived packets
+}
+"""
+
 CASES = {
+    "opens": UNASKED,
+    "unasked": UNASKED,
     "untidy": """
 case_setup() {
   echo "this is not a result"
@@ -553,6 +586,11 @@ def check_cases():
         check(2_456_000 < sent < 2_462_000, f"cases: 2,456,000 bytes of UDP are counted as {sent:,} with what goes around them")
         left = rows.get(("tidy", "left"), {}).get("max")
         check(left == 0, f"cases: the second finds homes, programs and the network as new, and its setting{f' (check {left} in it failed)' if left else ''}")
+
+        for name in ("home", "move"):
+            result = run(command, name, "opens", "unasked")
+            found = {row["case"]: row["max"] for row in map(json.loads, result.stdout.splitlines())}
+            check(found == {"opens": 10, "unasked": 0}, f"cases: {name}: a hole that one case opens in a router is closed in the next: {found or result.stderr}")
 
         result = run(command, "move", "fails")
         check(result.returncode == 1 and not result.stdout, f"cases: one that fails ends with {result.returncode} and without a result")

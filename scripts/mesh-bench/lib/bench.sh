@@ -140,16 +140,3 @@ net_wake() {
   fi
   echo 0 >"$CGROUP/$1/cgroup.freeze"
 }
-
-# Every machine as it was when the network came up.
-start_over() {
-  local machine
-  for machine in "${MACHINES[@]}" relay; do
-    stop "$machine"
-    net_wake "$machine"
-    find "$B/home/$machine" -mindepth 1 -delete
-    install -d -m 755 -o "$BENCH_UID" -g "$BENCH_GID" "$B/home/$machine/tmp"
-  done
-  rm -rf "${B:?}/bin" && mkdir "$B/bin"
-  if [[ "$WAY" == move && "$(address_of laptop)" != 192.168.10.* ]]; then net_move laptop; fi
-}
