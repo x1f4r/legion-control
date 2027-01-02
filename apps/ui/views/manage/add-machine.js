@@ -2,10 +2,10 @@
 // and wake address are changed, and where it leaves the fleet.
 
 import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
-import { canJoinFleet, machineProblems, makeSure, nameFromAddress, readMachineEntry, toMachineName } from '../../lib/manage.js';
+import { canJoinFleet, LONG_MS, machineProblems, makeSure, nameFromAddress, readFrom, readMachineEntry, toMachineName } from '../../lib/manage.js';
 import { leaveScreen } from '../../lib/history.js';
 import { routeHref } from '../../lib/route.js';
-import { Notice, Sheet, UnreadNotice, useCutOff } from '../common.js';
+import { MachineName, Notice, Sheet, UnreadNotice, useCutOff } from '../common.js';
 import { change, sayLate, useChanges, useReadAgain } from '../kept.js';
 import { FormSheet, TextField, Waiting } from './parts.js';
 
@@ -24,6 +24,8 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
   const alive = useRef(true);
   // The machine pressed last, which is the one whose sheet opens.
   const asked = useRef(null);
+  const [opening, setOpening] = useState(null);
+  const askFor = (name) => setOpening((asked.current = name));
   useEffect(() => () => {
     alive.current = false;
   }, []);
@@ -32,7 +34,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
   async function read(tool, done, failed) {
     const mine = (turns.current[tool] = (turns.current[tool] || 0) + 1);
     const ifLast = (show) => (answer) => alive.current && mine === turns.current[tool] && show(answer);
-    await link.call(tool, {}, { on: node }).then(ifLast(done), ifLast(failed));
+    await readFrom(link, node, tool).then(ifLast(done), ifLast(failed));
   }
   const readList = () =>
     read('fleet.list', (r) => (setListed(r?.machines || []), setError(null)), setError);
@@ -53,24 +55,24 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
   }, [openItem?.name]);
 
   async function edit(machine) {
-    asked.current = machine.name;
+    askFor(machine.name);
     let entry = { found: false, simple: false, keep: {} };
     let unread = null;
     if (may('config.read')) {
       try {
-        const read = await link.call('config.read', { document: 'fleet.toml' }, { on: node });
+        const read = await readFrom(link, node, 'config.read', { document: 'fleet.toml' });
         entry = readMachineEntry(read?.content, machine.name);
       } catch (err) {
         unread = err;
       }
     }
     if (!alive.current || asked.current !== machine.name) return;
-    asked.current = null;
+    askFor(null);
     setForm({ machine, entry, unread });
   }
 
   function openNew(name = '', address = '') {
-    asked.current = null;
+    askFor(null);
     setForm({ machine: null, entry: null, name, address });
   }
 
@@ -82,22 +84,17 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
     discover();
     return readList();
   });
-  /** Calls `tool` for a machine, and then does `after`. When the answer is lost, `isDone` reads it from the list. */
-  const set = (tool, args, isDone, after) =>
-    change(node, `machine ${args.name}`, async () => {
-      await makeSure(
+  /** Calls `tool` for a machine. When the answer is lost, `isDone` reads it from the list. */
+  const set = (tool, args, isDone) =>
+    change(node, `machine ${args.name}`, () =>
+      makeSure(
         node,
         () => link.call(tool, args, { on: node }),
-        async () => isDone((await link.call('fleet.list', {}, { on: node })).machines.find((m) => m.name === args.name)),
-      );
-      after();
-    });
+        async () => isDone((await readFrom(link, node, 'fleet.list')).machines.find((m) => m.name === args.name)),
+      ),
+    );
 
-  const join = (args) =>
-    set('fleet.add', args, (m) => addressOf(m) === args.ssh && (m.mac || '') === (args.mac || ''), () => {
-      setForm(null);
-      setJoining(args.name);
-    });
+  const join = (args) => set('fleet.add', args, (m) => addressOf(m) === args.ssh && (m.mac || '') === (args.mac || ''));
 
   // A link straight to one machine is done once its form is gone.
   const LIST = routeHref({ section: 'settings', page: MACHINE_ACTION });
@@ -112,7 +109,8 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
       summary: `${node} no longer lists it. ${taken.length > 2 ? 'Your other machines do until you share settings. ' : ''}Nothing on ${name} is deleted, and it can be added again.`,
       confirmLabel: 'Remove',
       async onConfirm() {
-        await set('fleet.remove', { name }, (m) => !m, () => setForm((now) => (now === form ? null : now)));
+        await set('fleet.remove', { name }, (m) => !m);
+        setForm((now) => (now === form ? null : now));
         onRefreshFleet?.();
         return item ? () => window.location.replace(LIST) : null;
       },
@@ -138,7 +136,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
                     <div key=${c.ssh} class="row">
                       <span class=${c.online && !cutOff ? 'dot' : 'dot off'} aria-hidden="true"></span>
                       <span class="body">
-                        <span class="title">${c.name}</span>
+                        <span class="title"><${MachineName} name=${c.name} /></span>
                         <span class="sub">${c.online ? osName(c.os) : `${osName(c.os)}, off`}</span>
                       </span>
                       ${mayAdd
@@ -152,9 +150,12 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
             `
           : error
             ? null
-            : html`<p class="manage-gaps">${findError
-                ? 'Tailscale does not answer here, so machines cannot be found by themselves.'
-                : 'Every machine on your tailnet is already in the fleet.'}</p>`}
+            : findError && findError.code !== 'unsupported'
+              ? html`<${UnreadNotice} error=${findError} title=${`${node} could not look on your tailnet.`} kind="neutral" onRetry=${discover} />`
+              : html`<p class="manage-gaps">${findError
+                  ? 'Tailscale does not answer here, so machines cannot be found by themselves.'
+                  : 'Every machine on your tailnet is already in the fleet.'}</p>`}
+      ${!listed && !error && found ? html`<${Waiting} rows=${2}>Reading the fleet…<//>` : null}
       ${mayAdd
         ? html`<div class="manage-actions">
             <button type="button" class=${nearby.length ? 'btn' : 'btn primary'}
@@ -169,12 +170,12 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
               ${listed.map((m) => {
                 const body = html`
                   <span class="body">
-                    <span class="title">${m.name}</span>
+                    <span class="title"><${MachineName} name=${m.name} /></span>
                     <span class="sub">${describeEntry(m)}</span>
                   </span>
                 `;
                 return mayAdd || may('fleet.remove')
-                  ? html`<button key=${m.name} type="button" class=${isChanging(m.name) ? 'row off' : 'row'} disabled=${isChanging(m.name)} onClick=${() => edit(m)}>${body}</button>`
+                  ? html`<button key=${m.name} type="button" class=${isChanging(m.name) || opening === m.name ? 'row off' : 'row'} aria-busy=${opening === m.name ? 'true' : undefined} disabled=${isChanging(m.name)} onClick=${() => edit(m)}>${body}</button>`
                   : html`<div key=${m.name} class="row">${body}</div>`;
               })}
             </div>
@@ -185,7 +186,11 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
         ? html`<${MachineForm} key=${form.machine?.name || form.address} form=${form} taken=${taken} mayAdd=${mayAdd}
             locked=${Boolean(form.machine) && isChanging(form.machine.name)}
             onRemove=${form.machine && may('fleet.remove') ? () => remove(form.machine.name) : null}
-            onClose=${closeForm} onSave=${join} />`
+            onClose=${closeForm} onSave=${join}
+            onDone=${(name) => {
+              setForm(null);
+              setJoining(name);
+            }} />`
         : null}
       ${joining
         ? html`<${JoinSheet} key=${joining} name=${joining} link=${link} node=${node} mayInstall=${may('fleet.install')} maySync=${may('fleet.sync')}
@@ -214,7 +219,7 @@ function addressOf(machine) {
   return typeof first === 'string' ? first : '';
 }
 
-function MachineForm({ form, taken, mayAdd, locked, onRemove, onClose, onSave }) {
+function MachineForm({ form, taken, mayAdd, locked, onRemove, onClose, onSave, onDone }) {
   const { machine, entry } = form;
   const wasAddress = machine ? addressOf(machine) : form.address;
   const [address, setAddress] = useState(wasAddress || '');
@@ -240,15 +245,15 @@ function MachineForm({ form, taken, mayAdd, locked, onRemove, onClose, onSave })
   const show = tried ? problems : {};
   async function save() {
     setTried(true);
-    if (Object.keys(problems).length) return;
+    if (Object.keys(problems).length) return false;
     const args = { ...(entry?.keep || {}), name, ssh: address.trim() };
     if (mac.trim()) args.mac = mac.trim().replace(/-/g, ':').toLowerCase();
     if (machine?.wake_via?.length) args.wake_via = machine.wake_via;
-    await onSave(args);
+    return onSave(args);
   }
   return html`
     <${FormSheet} title=${machine ? machine.name : 'Add a machine'} submit=${machine ? 'Save' : 'Add'}
-      onSubmit=${save} onClose=${onClose} locked=${locked}>
+      onSubmit=${save} onClose=${onClose} onDone=${() => onDone(name)} locked=${locked}>
       <${TextField} label="Address" value=${address} placeholder="me@studio.example" inputmode="url" problem=${show.address}
         onInput=${(v) => {
           setAddress(v);
@@ -280,7 +285,7 @@ function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
     }
   }
   const probe = async () =>
-    (await link.call('fleet.ping', { machines: [name], timeout_s: 15 }, { on: node }))?.results?.[0];
+    (await readFrom(link, node, 'fleet.ping', { machines: [name], timeout_s: 15 }))?.results?.[0];
   async function ping() {
     put({ phase: 'ping' });
     try {
@@ -296,7 +301,7 @@ function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
       const result = await makeSure(node, () => link.call('fleet.install', { machine: name }, { on: node }), async () => {
         const answer = await probe();
         return answer?.reachable && { installed_version: answer.version };
-      });
+      }, LONG_MS);
       put({ phase: 'ready', version: result?.installed_version, note: result?.note, problems: result?.problems || [] });
     } catch (error) {
       put({ phase: 'silent', error, tried: true });

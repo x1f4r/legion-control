@@ -28,14 +28,8 @@ export function HistoryScreen({ item = null, capsStore, snapshot, tools, technic
     onRegisterRefresh,
   });
   const effects = useMemo(() => new Map((tools || []).map((t) => [t.name, t.effect])), [tools]);
-  const rows = useMemo(
-    () =>
-      mergeHistory(
-        [...reads].filter(([name]) => !machine || name === machine).map(([name, read]) => [name, read.value?.entries]),
-        { show, effects, limit: limit + 1 },
-      ),
-    [reads, machine, show, effects, limit],
-  );
+  const shown = [...reads].filter(([name]) => !machine || name === machine);
+  const rows = mergeHistory(shown.map(([name, read]) => [name, read.value?.entries]), { show, effects, limit: limit + 1 });
 
   if (waiting) return html`<div class="manage"><${Waiting} rows=${5}>Reading the history…<//></div>`;
 
@@ -62,13 +56,15 @@ export function HistoryScreen({ item = null, capsStore, snapshot, tools, technic
           </section>
         `,
       )}
-      ${rows.length === 0 && [...reads].some(([name, r]) => r.value && (!machine || name === machine))
-        ? html`<div class="empty">${show === 'failed' ? 'Nothing failed lately.' : 'Nothing was changed lately.'}</div>`
+      ${rows.length === 0 && shown.some(([, read]) => read.value)
+        ? html`<div class="empty">${show === 'failed' ? 'Nothing failed lately.' : show === 'all' ? 'Nothing was done lately.' : 'Nothing was changed lately.'}</div>`
         : null}
       ${rows.length > limit
         ? html`<div class="manage-actions centred"><button type="button" class="btn" onClick=${() => setLimit(limit + PAGE)}>Show more</button></div>`
         : null}
-      <${Gaps} machines=${machine ? all.filter((m) => m.name === machine) : all} reads=${reads} pending=${pending.filter((name) => !machine || name === machine)} onRetry=${reload} />
+      <${Gaps} machines=${machine ? all.filter((m) => m.name === machine) : all} reads=${reads} pending=${pending.filter((name) => !machine || name === machine)} onRetry=${reload}>
+        ${rows.length <= limit && shown.some(([, read]) => read.value?.entries?.length === DEPTH) ? html`<p>There is more from before, which is not shown here.</p>` : null}
+      <//>
     </div>
   `;
 }

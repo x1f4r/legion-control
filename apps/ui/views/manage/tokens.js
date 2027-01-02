@@ -1,7 +1,7 @@
 // Access tokens, which open Legion in a browser or over HTTP.
 
 import { html, useState } from '../../vendor/preact-htm.js';
-import { describeTokenExpiry, describeTokenRights, makeSure, principalRole } from '../../lib/manage.js';
+import { describeTokenExpiry, describeTokenRights, makeSure, principalRole, readFrom } from '../../lib/manage.js';
 import { formatRelativeTime } from '../../lib/format.js';
 import { Choices, CopyButton, QrCode, Sheet, UnreadNotice } from '../common.js';
 import { OwnerSwitch } from '../connection-parts.js';
@@ -25,7 +25,7 @@ const NEW = 'new token';
 
 /** Whether `machine` has a token called `name`. */
 const hasToken = async (link, machine, name) =>
-  (await link.call('token.list', {}, { on: machine })).tokens.some((t) => t.name === name);
+  (await readFrom(link, machine, 'token.list')).tokens.some((t) => t.name === name);
 
 export function TokensScreen(props) {
   const { link, capsStore, snapshot, nodeInfo, tools, onRequestConfirm, onRegisterRefresh } = props;
@@ -134,6 +134,7 @@ function TokenForm({ link, tools, places, machines, node, taken, onClose, onMake
     <${FormSheet}
       title="Make a token"
       submit="Make it"
+      quiet=${true}
       ready=${Boolean(name && chosen && !problem && !waiting && (!strong || allowOwner))}
       onClose=${onClose}
       onSubmit=${() => onMake(machine, name, async () => {

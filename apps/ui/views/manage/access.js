@@ -2,9 +2,9 @@
 
 import { useEffect, useState } from '../../vendor/preact-htm.js';
 import { plainErrorMessage } from '../../lib/errors.js';
-import { joinNames, makeSure, principalRole, withPrincipalRole } from '../../lib/manage.js';
+import { joinNames, makeSure, principalRole, readFrom, withPrincipalRole } from '../../lib/manage.js';
 
-const readPolicy = (link, machine) => link.call('config.read', { document: 'policy.toml' }, { on: machine });
+const readPolicy = (link, machine) => readFrom(link, machine, 'config.read', { document: 'policy.toml' });
 
 /** How long anyone waits for the roles of a machine that is not the one this is about. */
 const PATIENCE_MS = 3000;
