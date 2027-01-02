@@ -297,6 +297,41 @@ test('createAppLink state() keeps selected node unreachable with last known role
   }
 });
 
+test('createAppLink state() drops the answer about a machine that is no longer first', async () => {
+  const prevWindow = globalThis.window;
+  for (const towerAnswers of [true, false]) {
+    for (const change of ['select', 'forget']) {
+      let nodes = ['tower', 'pi'];
+      let settleTower;
+      const tower = new Promise((resolve, reject) => {
+        settleTower = towerAnswers ? () => resolve({ node: 'tower', role: 'owner' }) : () => reject({ code: 'unreachable', message: 'No answer.' });
+      });
+      globalThis.window = {
+        __TAURI__: {
+          core: {
+            invoke(command, payload) {
+              if (command === 'state') return Promise.resolve({ ready: true, nodes: nodes.map((node) => ({ node, via: 'ssh' })) });
+              if (command === 'call') return payload.on === 'tower' ? tower : Promise.resolve({ node: 'pi', role: 'owner' });
+              return Promise.resolve({});
+            },
+          },
+        },
+      };
+      try {
+        const link = createAppLink();
+        const asked = link.state();
+        await new Promise((r) => setTimeout(r, 5));
+        nodes = change === 'select' ? ['pi', 'tower'] : ['pi'];
+        settleTower();
+        assert.deepEqual((await asked).nodes.map((n) => n.node), nodes);
+      } finally {
+        if (prevWindow === undefined) delete globalThis.window;
+        else globalThis.window = prevWindow;
+      }
+    }
+  }
+});
+
 test('createAppLink wraps native update commands and live update watch channel', async () => {
   const prevWindow = globalThis.window;
   const seen = [];

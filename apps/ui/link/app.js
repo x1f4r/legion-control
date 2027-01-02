@@ -1348,6 +1348,19 @@ export function createAppLink() {
     return n?.node === LOCAL_PIPE_CONNECTION && n?.via === LOCAL_PIPE_CONNECTION;
   }
 
+  /**
+   * The connections now that the first machine of `base` answered or gave up, which can take a while.
+   * Null when another machine was put first meanwhile, or this one was forgotten.
+   */
+  async function stillFirst(base) {
+    const latest = await rawState().catch(() => base);
+    const was = base.nodes[0];
+    const is = latest?.nodes?.[0];
+    const isPipe = is?.via === LOCAL_PIPE_CONNECTION;
+    const same = was.via === LOCAL_PIPE_CONNECTION ? isPipe : !isPipe && is?.node === was.node;
+    return same ? latest : null;
+  }
+
   async function state() {
     try {
       const base = await rawState();
@@ -1373,6 +1386,8 @@ export function createAppLink() {
           call('meta.whoami', {}, { on: probeTarget }),
           call('meta.version', {}, { on: probeTarget }).catch(() => null),
         ]);
+        const latestRaw = await stillFirst(base);
+        if (!latestRaw) return state();
         if (!primaryIsLocalPipe && whoami?.node && whoami.node !== rawTargetNode) {
           throw {
             code: 'denied',
@@ -1389,17 +1404,9 @@ export function createAppLink() {
         selectedNode = machineKey(resolvedNodeName);
         const nodeNamePending = primaryIsLocalPipe && !localPipeNode;
         const checkedAt = new Date().toISOString();
-        const latestRaw = await rawState().catch(() => base);
         const latest = normalizeBackendState(latestRaw);
-        const nodes =
-          Array.isArray(latest?.nodes) && latest.nodes.length > 0
-            ? latest.nodes
-            : normalizeBackendState(base).nodes;
-        const currentPrimary =
-          nodes[0]?.node === resolvedNodeName ||
-          (primaryIsLocalPipe && nodes[0]?.via === LOCAL_PIPE_CONNECTION)
-            ? nodes[0]
-            : primary;
+        const nodes = latest.nodes;
+        const currentPrimary = nodes[0];
         const resolvedPrincipal = whoami.principal || currentPrimary.principal;
         const resolvedRole = whoami.role || currentPrimary.role;
         if (isRealMachineName(resolvedNodeName)) {
@@ -1447,12 +1454,16 @@ export function createAppLink() {
         };
       } catch (err) {
         const normalized = formatError(err);
+        const latestRaw = await stillFirst(base);
+        if (!latestRaw) return state();
+        const latest = normalizeBackendState(latestRaw);
         if (isPairingError(normalized)) {
           return {
-            ...normalizeBackendState(base),
+            ...latest,
             error: normalized,
           };
         }
+        const currentPrimary = latestRaw.nodes[0];
         // Selected machine did not answer: keep it selected and mark it unreachable with its
         // last known role ("as of <when>"), never substituting another node's identity.
         const resolvedNodeName = primaryIsLocalPipe ? localDisplayName() : rawTargetNode;
@@ -1462,16 +1473,16 @@ export function createAppLink() {
           ? readCachedNodeIdentity(resolvedNodeName)
           : null;
         const lastRole =
-          cached?.role || (primary.role && primary.role !== 'unknown' ? primary.role : null);
-        const lastPrincipal = cached?.principal || primary.principal || '';
-        const checkedAt = cached?.checkedAt || primary.role_checked_at || null;
+          cached?.role || (currentPrimary.role && currentPrimary.role !== 'unknown' ? currentPrimary.role : null);
+        const lastPrincipal = cached?.principal || currentPrimary.principal || '';
+        const checkedAt = cached?.checkedAt || currentPrimary.role_checked_at || null;
         const offlinePrimary = {
-          ...primary,
+          ...currentPrimary,
           node: resolvedNodeName,
           isLocalComputer: primaryIsLocalPipe,
           nodeNamePending,
           principal: lastPrincipal,
-          role: lastRole || primary.role || 'unknown',
+          role: lastRole || currentPrimary.role || 'unknown',
           reachable: false,
           whoamiStale: true,
           roleCheckedAt: checkedAt,
@@ -1486,15 +1497,14 @@ export function createAppLink() {
               }
             : null,
         };
-        const normalizedBase = normalizeBackendState(base);
-        const restNodes = (normalizedBase.nodes || []).filter(
+        const restNodes = latest.nodes.filter(
           (n) =>
             n.node !== resolvedNodeName &&
             n.node !== rawTargetNode &&
             !isRawLocalPipeEntry(n),
         );
         return {
-          ...normalizedBase,
+          ...latest,
           nodes: [offlinePrimary, ...restNodes],
         };
       }
