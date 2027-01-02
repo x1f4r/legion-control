@@ -1036,6 +1036,73 @@ fn a_fleet_json_that_cannot_be_read_for_now_is_replaced_by_nobody() {
 }
 
 #[test]
+fn a_fleet_json_of_another_legion_is_replaced_by_nobody() {
+    for (how, known, newer) in [
+        ("a field more", "\"v\":1,", "\"v\":1,\"more\":[],"),
+        ("another version", "\"v\":1,", "\"v\":2,"),
+        ("a new request", "\"do\":\"remove\"", "\"do\":\"rest\""),
+    ] {
+        let fleet = TestFleet::new(&["tower", "pi", "nas"]);
+        let other = TestFleet::new(&["studio"]);
+        let (pi, nas) = (fleet.key("pi"), fleet.key("nas"));
+        let file = fleet_json(&fleet, "tower");
+        let running = book(&fleet, "tower");
+        running.block(block(nas, &[], true)).unwrap();
+        let asked = running.ask(remove(pi, false), &call(&[])).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+
+        // Whoever writes the file puts the sum of all that follows at its head.
+        let (_, rest) = text.split_once("\",").unwrap();
+        let other_rest = rest.replacen(known, newer, 1);
+        assert_ne!(rest, other_rest, "{how}");
+        let sum = |rest: &str| {
+            let sum = blake3::hash(rest.as_bytes()).to_hex();
+            format!("{{\"sum\":\"{sum}\",{rest}")
+        };
+        assert_eq!(sum(rest), text);
+        let newer = sum(&other_rest);
+        write(&file, &newer);
+
+        for book in [&running, &book(&fleet, "tower")] {
+            let (ours, theirs) = (fleet.fleet(), other.fleet());
+            for error in [
+                book.adopt(&ours, fleet.signed(), false, &[], Door::Ssh),
+                book.adopt(&theirs, other.signed(), false, &[], Door::Ssh),
+                book.adopt(&theirs, other.signed(), true, &[], Door::Ssh),
+            ] {
+                let error = error.unwrap_err();
+                assert_eq!(error.code, ErrorCode::Failed, "{how}");
+                let hint = error.hint.unwrap();
+                assert!(hint.contains("legion meta.update"), "{how}: {hint}");
+                assert!(hint.contains("move it away"), "{how}: {hint}");
+            }
+            book.reload();
+            assert_eq!(book.place(), Place::NoFleet, "{how}");
+            assert!(book.pin(&pi).is_none() && book.pin(&nas).is_none());
+            let problems = book.problems();
+            assert!(
+                says(&problems, &["nobody in", "legion meta.update"]),
+                "{how}: {problems:?}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), newer, "{how}");
+
+        // A legion that knows it finds everything again.
+        write(&file, &text);
+        let updated = book(&fleet, "tower");
+        assert!(updated.pin(&nas).is_none() && updated.stolen(&[nas]));
+        assert_eq!(updated.asked(), [asked], "{how}");
+
+        // With one byte changed it is damaged like any other, and joining repairs it.
+        write(&file, &newer.replacen("\"moved\"", "\"mowed\"", 1));
+        let tower = book(&fleet, "tower");
+        let took = tower.adopt(&fleet.fleet(), fleet.signed(), false, &[], Door::Ssh);
+        took.unwrap();
+        assert_eq!(tower.place(), Place::Inside, "{how}");
+    }
+}
+
+#[test]
 fn a_lost_key_is_nobody_and_says_what_to_do() {
     let fleet = TestFleet::new(&["tower", "pi"]);
     let key = fleet.paths("tower").state_dir().join("mesh/key");

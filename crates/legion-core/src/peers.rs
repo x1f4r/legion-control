@@ -125,7 +125,7 @@ struct State {
 }
 
 /// The book in a file, or why it is none.
-type Read = Result<Arc<Book>, String>;
+type Read = Result<Arc<Book>, Unusable>;
 
 /// What is remembered from one reading of the file to the next.
 #[derive(Default)]
@@ -146,29 +146,37 @@ enum Found {
 }
 
 /// Why fleet.json gives no book on a machine that had one.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// Only one that is lost gets another in its place, by [`PeerBook::adopt`]. In the others a good
+/// book may stand, with blocks that nobody else knows of.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Unusable {
-    /// It is gone, or what stands in it is no book. [`PeerBook::adopt`] puts a new one in its place.
+    /// It is gone, or damaged.
     Lost(String),
-    /// It is there and cannot be read for now. A good book may stand in it, with blocks that nobody
-    /// else knows of, so nothing takes its place.
+    /// It is there and cannot be read for now.
     Closed(String),
+    /// It is whole, and this version does not know what it says, as after an update that was undone.
+    Unknown(String),
 }
 
 impl Unusable {
     fn why(&self) -> &str {
         match self {
-            Unusable::Lost(why) | Unusable::Closed(why) => why,
+            Unusable::Lost(why) | Unusable::Closed(why) | Unusable::Unknown(why) => why,
         }
     }
 
     fn hint(&self) -> String {
-        match self {
-            Unusable::Lost(_) => REPAIR.to_owned(),
-            Unusable::Closed(_) => format!(
-                "Make it a file that the account legion runs as can read, and everything is as it was. If that cannot be done, move it away, which ends the blocks that nobody signed. After that: {REPAIR}"
-            ),
-        }
+        let first = match self {
+            Unusable::Lost(_) => return REPAIR.to_owned(),
+            Unusable::Closed(_) => "Make it a file that the account legion runs as can read",
+            Unusable::Unknown(_) => {
+                "It is not damaged, and another version of legion wrote it: update this one with `legion meta.update`"
+            }
+        };
+        format!(
+            "{first}, and everything is as it was. If that cannot be done, move it away, which ends the blocks that nobody signed. After that: {REPAIR}"
+        )
     }
 }
 
@@ -377,8 +385,8 @@ impl PeerBook {
     /// The removals of the old list end, and so do requests that were answered. Blocks that nobody
     /// signed and open requests stay. With the fleet this machine is in already it is the same as
     /// [`take`](PeerBook::take), but for an error if the list cannot be written, and it repairs a
-    /// file that is lost or damaged. One that only cannot be read for now stays as it is, with an
-    /// error.
+    /// file that is lost or damaged. One that only cannot be read for now, or that another version of
+    /// legion wrote, stays as it is, with an error.
     pub fn adopt(
         &self,
         fleet: &PeerKey,
@@ -397,7 +405,7 @@ impl PeerBook {
             Found::Nothing => None,
             // What is left of it still says which fleet this machine is in.
             Found::Unusable(Unusable::Lost(_)) => inner.salvage(&kept).map(Arc::new),
-            Found::Unusable(closed) => return Err(inner.unusable(closed)),
+            Found::Unusable(why) => return Err(inner.unusable(why)),
         };
         let moved = |from| Moved {
             from,
@@ -554,7 +562,7 @@ impl Inner {
         };
         let book = match book {
             Ok(book) => Arc::clone(book),
-            Err(why) => return Found::Unusable(Unusable::Lost(why.clone())),
+            Err(why) => return Found::Unusable(why.clone()),
         };
         let book = match &kept.unwritten {
             Some((more, _)) if more.fleet() == book.fleet() => {

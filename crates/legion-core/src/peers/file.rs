@@ -12,15 +12,17 @@
 //! and never a person. One without a sum is taken if it has exactly the fields above.
 //!
 //! A version that adds a field takes this machine out of its fleet if it is undone and an older one
-//! runs again. So it has to go on writing the old form until it has shown that it works.
+//! runs again. So it has to go on writing the old form until it has shown that it works. Whatever
+//! form it writes, the sum stays as it is above: by it an older version sees that a file it does not
+//! know is whole, and leaves it to the version that knows it.
 
 use legion_wire::peers::{Block, Request, SignedList};
 use legion_wire::{PeerKey, VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::Moved;
 use super::book::{Book, Opened};
+use super::{Moved, Unusable};
 
 /// The most the file may hold: the list, every block and every request at their limits, twice.
 pub(super) const MOST: u64 = 16 * 1024 * 1024;
@@ -78,20 +80,22 @@ pub(super) fn write(book: &Book) -> Result<Vec<u8>, String> {
     Ok(text.into_bytes())
 }
 
-/// The book in these bytes, or what is wrong with them.
-pub(super) fn read(bytes: &[u8]) -> Result<Book, String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "it is no text".to_owned())?;
-    let whole;
-    let text = match summed(text) {
-        Some((sum, rest)) => {
-            if blake3::hash(rest.as_bytes()).to_hex().as_str() != sum {
-                return Err("it was changed or damaged after it was written".to_owned());
-            }
-            whole = format!("{{{rest}");
-            &whole
+/// The book in these bytes, or why they are none: [`Unusable::Lost`] if they are damaged, and
+/// [`Unusable::Unknown`] if their sum says that they are as legion wrote them.
+pub(super) fn read(bytes: &[u8]) -> Result<Book, Unusable> {
+    let lost = |why: &str| Unusable::Lost(why.to_owned());
+    let text = std::str::from_utf8(bytes).map_err(|_| lost("it is no text"))?;
+    match summed(text) {
+        Some((sum, rest)) if blake3::hash(rest.as_bytes()).to_hex().as_str() == sum => {
+            understand(&format!("{{{rest}")).map_err(Unusable::Unknown)
         }
-        None => text,
-    };
+        Some(_) => Err(lost("it was changed or damaged after it was written")),
+        None => understand(text).map_err(Unusable::Lost),
+    }
+}
+
+/// The book that the text says, without its sum.
+fn understand(text: &str) -> Result<Book, String> {
     let mut unknown = None;
     let mut reader = serde_json::Deserializer::from_str(text);
     let read: Reading = serde_ignored::deserialize(&mut reader, |path| {
@@ -287,7 +291,8 @@ mod tests {
         for version in [0, 2] {
             let mut other = value.clone();
             other["v"] = json!(version);
-            assert!(plain(&other).unwrap_err().contains("version"));
+            let error = plain(&other).unwrap_err();
+            assert!(matches!(&error, Unusable::Lost(why) if why.contains("version")));
         }
         // A list that nobody signed, and one that says to be of a fleet it is not signed by.
         let mut other = value.clone();
