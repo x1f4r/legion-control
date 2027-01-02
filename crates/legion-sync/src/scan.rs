@@ -12,7 +12,7 @@ use legion_xfer::{EntryKind, Hash, Timestamp};
 
 use crate::error::{FsErrorKind, Result, SyncError};
 use crate::model::{
-    DeletionBrake, DeletionBrakeConfig, DeletionWindowState, IndexRecord, MAX_ANCESTRY_HASHES,
+    DeletionBrake, DeletionBrakeConfig, DeletionWindowState, FolderMeta, IndexRecord, PeerCursor,
     PendingLocalDeletion, ProblemKind, RecordProvenance, SyncProblem,
 };
 use crate::path::{
@@ -101,6 +101,90 @@ pub enum SingleRescanOutcome {
     Unchanged,
     /// File is actively changing between looks and must wait.
     Unstable,
+}
+
+/// The files that are missing here and not yet passed on as deleted, by us or by someone else.
+pub(crate) fn pending_files<S: IndexStore>(store: &S, meta: &FolderMeta) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    for (path, pending) in &meta.pending_deletions {
+        if pending.old_record.kind == EntryKind::File
+            && store.get_record(path)?.is_some_and(|r| !r.deleted)
+        {
+            files.push(path.clone());
+        }
+    }
+    Ok(files)
+}
+
+/// What left this folder within the window of the brakes, whoever deleted it, and the most files
+/// that it had then. Were this member and the others counted apart, each could take its part unasked.
+#[derive(Default)]
+pub(crate) struct RecentlyGone {
+    pub(crate) paths: BTreeSet<String>,
+    pub(crate) files_before: usize,
+}
+
+pub(crate) fn recently_gone<S: IndexStore>(
+    store: &S,
+    window: Option<&DeletionWindowState>,
+    brake: DeletionBrakeConfig,
+    now: Timestamp,
+) -> Result<RecentlyGone> {
+    let mut gone = RecentlyGone::default();
+    let cursors = store.load_peer_cursors()?;
+    let by_others = cursors.values().map(|c| {
+        let files = c.inbound_window_start_live_files;
+        (files, &c.inbound_binned_in_window)
+    });
+    let by_us = window.map(|w| (w.window_start_live_files, &w.emitted_deletions));
+    for (files, deletions) in by_others.chain(by_us) {
+        for (path, at) in deletions {
+            let lately = now.secs >= at.secs && now.secs - at.secs <= brake.window_secs as i64;
+            // What is back is not gone.
+            if lately && store.get_record(path)?.is_none_or(|r| r.deleted) {
+                gone.paths.insert(path.clone());
+                gone.files_before = gone.files_before.max(files);
+            }
+        }
+    }
+    Ok(gone)
+}
+
+/// Counts anew after a person confirmed deletions, or the same ones would be asked about again.
+pub(crate) fn forget_recently_gone<S: IndexStore>(store: &S, batch: &mut StoreBatch) -> Result<()> {
+    for (member, cursor) in store.load_peer_cursors()? {
+        if !cursor.inbound_binned_in_window.is_empty() {
+            let cursor = batch.set_peer_cursors.entry(member).or_insert(cursor);
+            cursor.inbound_binned_in_window.clear();
+            cursor.inbound_window_start = None;
+            cursor.inbound_window_start_live_files = 0;
+        }
+    }
+    Ok(())
+}
+
+/// Keeps what others deleted here when the list of it goes with their `cursors`.
+pub(crate) fn keep_recently_gone<'a>(
+    meta: &mut FolderMeta,
+    cursors: impl IntoIterator<Item = &'a PeerCursor>,
+) {
+    for cursor in cursors {
+        let Some((_, oldest)) = cursor.inbound_binned_in_window.first() else {
+            continue;
+        };
+        let window = meta
+            .deletion_window
+            .get_or_insert_with(|| DeletionWindowState {
+                window_start: cursor.inbound_window_start.unwrap_or(*oldest),
+                window_start_live_files: 0,
+                emitted_deletions: Vec::new(),
+                recent_created_hashes: Vec::new(),
+            });
+        let files = cursor.inbound_window_start_live_files;
+        window.window_start_live_files = window.window_start_live_files.max(files);
+        let deletions = cursor.inbound_binned_in_window.iter().cloned();
+        window.emitted_deletions.extend(deletions);
+    }
 }
 
 struct PendingUpsert {
@@ -494,6 +578,24 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
         }
     }
 
+    // A file that came lately and is gone again is not where another one moved to.
+    let deleted_hashes: BTreeSet<Hash> = raw_deletes.iter().filter_map(|old| old.hash).collect();
+    if !deleted_hashes.is_empty() {
+        for (path, hash, at) in std::mem::take(&mut window.recent_created_hashes) {
+            let still_there = !deleted_hashes.contains(&hash)
+                || match fs.stat_live(&path) {
+                    Ok(found) => found.is_some(),
+                    Err(err) if err.is_crash() => return Err(err),
+                    Err(_) => false,
+                };
+            if still_there {
+                window.recent_created_hashes.push((path, hash, at));
+            } else {
+                brake_meta_dirty = true;
+            }
+        }
+    }
+
     let mut matched_move_deletes: Vec<IndexRecord> = Vec::new();
 
     // Cross-scan move recognition: if a previously pending deletion's content hash just appeared
@@ -578,15 +680,44 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
         }
     }
 
-    let effective_baseline = window.window_start_live_files.max(current_live_files);
+    // What is gone now and not yet passed on, and with it what went within the window already.
+    let missing: BTreeSet<String> = unmatched_file_deletes
+        .iter()
+        .map(|old| old.path.clone())
+        .chain(pending_files(store, &meta)?)
+        .collect();
+    let mut gone = RecentlyGone::default();
+    if brake_config.is_enabled() && !missing.is_empty() {
+        gone = recently_gone(store, Some(&window), brake_config, now)?;
+        gone.paths
+            .retain(|path| !seen_live_paths.contains(path.as_str()));
+        gone.paths.extend(missing.iter().cloned());
+    }
+    let total_window_deleted = gone.paths.len();
+    let effective_baseline = window
+        .window_start_live_files
+        .max(current_live_files)
+        .max(gone.files_before);
+    let would_empty = brake_config.would_empty(
+        total_window_deleted,
+        missing.len(),
+        current_live_files,
+        effective_baseline,
+    );
     let brake_active = !options.allow_mass_deletion
         && brake_config.is_enabled()
-        && effective_baseline > brake_config.min_deleted_files;
+        && (effective_baseline > brake_config.min_deleted_files || would_empty);
 
     let mut deletes: Vec<IndexRecord> = matched_move_deletes;
     if !brake_active {
         // Either the user confirmed the mass deletion, the brake is disabled, or the folder is
-        // small enough that the brake can never trip: emit all deletions immediately.
+        // small and keeps some of its files: emit all deletions immediately. The window remembers
+        // them, or a small folder emptied in several scans would pass the brake.
+        if brake_config.is_enabled() && !unmatched_file_deletes.is_empty() {
+            let passed_on = unmatched_file_deletes.iter().map(|d| (d.path.clone(), now));
+            window.emitted_deletions.extend(passed_on);
+            brake_meta_dirty = true;
+        }
         deletes.extend(unmatched_file_deletes);
         deletes.extend(dir_and_other_deletes);
         if !meta.pending_deletions.is_empty() {
@@ -604,6 +735,9 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
         if options.allow_mass_deletion {
             let confirmed_files = deletes.iter().filter(|d| d.kind == EntryKind::File).count();
             window.emitted_deletions.clear();
+            let mut counts_anew = StoreBatch::default();
+            forget_recently_gone(store, &mut counts_anew)?;
+            store.apply_batch(counts_anew)?;
             window.window_start = now;
             window.window_start_live_files = current_live_files.saturating_sub(confirmed_files);
             brake_meta_dirty = true;
@@ -648,19 +782,7 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
             }
         }
 
-        // Count distinct file deletions across BOTH pending deletions and already-emitted
-        // deletions in the rolling window against the window-start live file count!
-        let mut distinct_deleted_files: BTreeSet<&str> = BTreeSet::new();
-        for (p, _) in &window.emitted_deletions {
-            distinct_deleted_files.insert(p.as_str());
-        }
-        for (p, pd) in &meta.pending_deletions {
-            if pd.old_record.kind == EntryKind::File {
-                distinct_deleted_files.insert(p.as_str());
-            }
-        }
-        let total_window_deleted = distinct_deleted_files.len();
-        if brake_config.should_trip(total_window_deleted, effective_baseline) {
+        if would_empty || brake_config.should_trip(total_window_deleted, effective_baseline) {
             let mut sample_paths: Vec<String> = meta
                 .pending_deletions
                 .values()
@@ -797,19 +919,15 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
     let mut meta_dirty = kept_dirs_changed || brake_meta_dirty;
 
     for old in deletes {
+        let recent_hashes = old.ancestry_for(None);
         let mut version = old.provenance.into_version_vector();
         meta.bump_version(&mut version);
+        let edits = meta.edits_after(&old.edits);
         let seq = meta.next_seq();
         meta.record_change_mark(seq, now);
         meta_dirty = true;
 
         let base_hash = old.hash;
-        let mut recent_hashes = old.recent_hashes;
-        if let Some(h) = base_hash {
-            recent_hashes.retain(|x| *x != h);
-            recent_hashes.insert(0, h);
-            recent_hashes.truncate(MAX_ANCESTRY_HASHES);
-        }
 
         let rec = IndexRecord {
             path: old.path,
@@ -827,6 +945,7 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
             modified_by: meta.local_member.clone(),
             seq,
             recent_hashes,
+            edits,
             conflict_of: None,
             conflict_dismissed: false,
         };
@@ -846,6 +965,7 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
     {
         let is_new = prev.as_ref().is_none_or(|p| p.deleted);
         let is_unversioned_join = prev.is_none() && join_mode_active;
+        let mut edits = Vec::new();
         let provenance = if is_unversioned_join {
             // Decision 3: content found on disk with no prior history has no version and adds no
             // incarnation key.
@@ -855,6 +975,7 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
                 .as_ref()
                 .map_or_else(VersionVector::new, |p| p.provenance.to_version_vector());
             meta.bump_version(&mut version);
+            edits = meta.edits_after(prev.as_ref().map_or(&[], |p| &p.edits));
             RecordProvenance::Versioned(version)
         };
         let seq = meta.next_seq();
@@ -881,14 +1002,9 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
             None
         };
 
-        let mut recent_hashes = prev
+        let recent_hashes = prev
             .as_ref()
-            .map_or_else(Vec::new, |p| p.recent_hashes.clone());
-        if let Some(old_h) = base_hash {
-            recent_hashes.retain(|h| *h != old_h);
-            recent_hashes.insert(0, old_h);
-            recent_hashes.truncate(MAX_ANCESTRY_HASHES);
-        }
+            .map_or_else(Vec::new, |p| p.ancestry_for(hash));
 
         let conflict_dismissed = prev
             .as_ref()
@@ -914,6 +1030,7 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
             modified_by: meta.local_member.clone(),
             seq,
             recent_hashes,
+            edits,
             conflict_of: None,
             conflict_dismissed,
         };
@@ -979,18 +1096,14 @@ pub fn flush_settled_deletions<F: SyncFs, S: IndexStore>(
         .recent_created_hashes
         .retain(|(_, _, t)| now.secs >= t.secs && (now.secs - t.secs) <= settle_secs);
 
-    let effective_baseline = window.window_start_live_files.max(current_live_files);
     if brake_config.is_enabled() {
-        let mut distinct: BTreeSet<&str> = BTreeSet::new();
-        for (p, _) in &window.emitted_deletions {
-            distinct.insert(p.as_str());
-        }
-        for (p, pd) in &meta.pending_deletions {
-            if pd.old_record.kind == EntryKind::File {
-                distinct.insert(p.as_str());
-            }
-        }
-        if brake_config.should_trip(distinct.len(), effective_baseline) {
+        let mut gone = recently_gone(store, Some(&window), brake_config, now)?;
+        gone.paths.extend(pending_files(store, &meta)?);
+        let effective_baseline = window
+            .window_start_live_files
+            .max(current_live_files)
+            .max(gone.files_before);
+        if brake_config.should_trip(gone.paths.len(), effective_baseline) {
             let sample_paths = meta
                 .pending_deletions
                 .values()
@@ -1000,7 +1113,7 @@ pub fn flush_settled_deletions<F: SyncFs, S: IndexStore>(
                 .collect();
             meta.paused = true;
             meta.pending_brake = Some(DeletionBrake {
-                deleted_count: distinct.len(),
+                deleted_count: gone.paths.len(),
                 total_live_files: effective_baseline,
                 sample_paths,
             });
@@ -1097,17 +1210,13 @@ pub fn flush_settled_deletions<F: SyncFs, S: IndexStore>(
     let mut batch = StoreBatch::default();
     let count = deletes.len();
     for old in deletes {
+        let recent_hashes = old.ancestry_for(None);
         let mut version = old.provenance.into_version_vector();
         meta.bump_version(&mut version);
+        let edits = meta.edits_after(&old.edits);
         let seq = meta.next_seq();
         meta.record_change_mark(seq, now);
         let base_hash = old.hash;
-        let mut recent_hashes = old.recent_hashes;
-        if let Some(h) = base_hash {
-            recent_hashes.retain(|x| *x != h);
-            recent_hashes.insert(0, h);
-            recent_hashes.truncate(MAX_ANCESTRY_HASHES);
-        }
         let rec = IndexRecord {
             path: old.path,
             kind: old.kind,
@@ -1124,6 +1233,7 @@ pub fn flush_settled_deletions<F: SyncFs, S: IndexStore>(
             modified_by: meta.local_member.clone(),
             seq,
             recent_hashes,
+            edits,
             conflict_of: None,
             conflict_dismissed: false,
         };
@@ -1217,17 +1327,13 @@ pub fn rescan_single_path_with_force<F: SyncFs, S: IndexStore>(
             let mut main_record = None;
             for item in to_tombstone {
                 let is_main = item.path == clean;
+                let recent_hashes = item.ancestry_for(None);
                 let mut version = item.provenance.into_version_vector();
                 meta.bump_version(&mut version);
+                let edits = meta.edits_after(&item.edits);
                 let seq = meta.next_seq();
                 meta.record_change_mark(seq, now);
                 let base_hash = item.hash;
-                let mut recent_hashes = item.recent_hashes;
-                if let Some(h) = base_hash {
-                    recent_hashes.retain(|x| *x != h);
-                    recent_hashes.insert(0, h);
-                    recent_hashes.truncate(MAX_ANCESTRY_HASHES);
-                }
                 let rec = IndexRecord {
                     path: item.path,
                     kind: item.kind,
@@ -1244,6 +1350,7 @@ pub fn rescan_single_path_with_force<F: SyncFs, S: IndexStore>(
                     modified_by: meta.local_member.clone(),
                     seq,
                     recent_hashes,
+                    edits,
                     conflict_of: None,
                     conflict_dismissed: false,
                 };
@@ -1351,6 +1458,7 @@ pub fn rescan_single_path_with_force<F: SyncFs, S: IndexStore>(
                 .as_ref()
                 .map_or_else(VersionVector::new, |p| p.provenance.to_version_vector());
             meta.bump_version(&mut version);
+            let edits = meta.edits_after(prev_opt.as_ref().map_or(&[], |p| &p.edits));
             let seq = meta.next_seq();
             meta.record_change_mark(seq, now);
             let mode = disk_meta.mode.or_else(|| {
@@ -1372,14 +1480,9 @@ pub fn rescan_single_path_with_force<F: SyncFs, S: IndexStore>(
                 None
             };
 
-            let mut recent_hashes = prev_opt
+            let recent_hashes = prev_opt
                 .as_ref()
-                .map_or_else(Vec::new, |p| p.recent_hashes.clone());
-            if let Some(old_h) = base_hash {
-                recent_hashes.retain(|h| *h != old_h);
-                recent_hashes.insert(0, old_h);
-                recent_hashes.truncate(MAX_ANCESTRY_HASHES);
-            }
+                .map_or_else(Vec::new, |p| p.ancestry_for(hash));
             let conflict_dismissed = prev_opt
                 .as_ref()
                 .is_some_and(|p| !p.deleted && !is_kind_change && p.conflict_dismissed);
@@ -1404,6 +1507,7 @@ pub fn rescan_single_path_with_force<F: SyncFs, S: IndexStore>(
                 modified_by: meta.local_member.clone(),
                 seq,
                 recent_hashes,
+                edits,
                 conflict_of: None,
                 conflict_dismissed,
             };

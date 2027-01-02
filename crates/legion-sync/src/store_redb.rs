@@ -54,19 +54,27 @@ fn peer_path_key(peer: &str, path: &str) -> String {
 
 const META_KEY_SCHEMA: &str = "schema_version";
 const META_KEY_FOLDER: &str = "folder_meta";
+/// Counts the writes of `folder_meta`.
+const META_KEY_FOLDER_WRITES: &str = "folder_meta_writes";
 const META_KEY_PENDING_OP: &str = "pending_op";
 const META_KEY_LIVE_FILES: &str = "live_file_count";
 
 /// Durable [`IndexStore`] implementation backed by a single `redb` database file.
 pub struct RedbIndexStore {
-    db: Database,
+    db: Arc<Database>,
     schema_version: u32,
     path_label: String,
-    /// The stored `folder_meta` entry, decoded on first read. Only [`IndexStore::apply_batch`]
-    /// writes that entry, through `&mut self`, and it empties this first, so a value found here
-    /// always matches the table.
-    folder_meta: Mutex<Option<Arc<FolderMeta>>>,
+    /// The last `folder_meta` entry that was decoded, and after how many writes of it. It grows with
+    /// the folder, and every file served asks for it. Every reader compares the writes with what its
+    /// own transaction sees: emptying this around a write would for a moment show an older state to
+    /// one than to another, and a member whose numbers go back looks restored.
+    folder_meta: Arc<Mutex<Option<DecodedMeta>>>,
 }
+
+type DecodedMeta = (u64, Arc<FolderMeta>);
+
+/// Pages that `redb` keeps in memory. Its own default is a gigabyte for each folder.
+const CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -154,7 +162,7 @@ fn sync_parent_dir_if_exists(_path: &Path) -> Result<()> {
 
 fn open_database(path: &Path, flush: Flush) -> std::result::Result<Database, redb::DatabaseError> {
     match flush {
-        Flush::Disk => Database::open(path),
+        Flush::Disk => Database::builder().set_cache_size(CACHE_BYTES).open(path),
         #[cfg(feature = "testing")]
         Flush::Skip => page_cache_only::open(path, false),
     }
@@ -165,7 +173,7 @@ fn create_database(
     flush: Flush,
 ) -> std::result::Result<Database, redb::DatabaseError> {
     match flush {
-        Flush::Disk => Database::create(path),
+        Flush::Disk => Database::builder().set_cache_size(CACHE_BYTES).create(path),
         #[cfg(feature = "testing")]
         Flush::Skip => page_cache_only::open(path, true),
     }
@@ -192,7 +200,9 @@ mod page_cache_only {
             .truncate(false)
             .open(path)
             .map_err(redb::StorageError::from)?;
-        Database::builder().create_with_backend(PageCacheOnly(FileBackend::new(file)))
+        Database::builder()
+            .set_cache_size(super::CACHE_BYTES)
+            .create_with_backend(PageCacheOnly(FileBackend::new(file)))
     }
 
     impl StorageBackend for PageCacheOnly {
@@ -508,12 +518,22 @@ impl RedbIndexStore {
             }
 
             Ok(Self {
-                db,
+                db: Arc::new(db),
                 schema_version,
                 path_label: path_label.clone(),
-                folder_meta: Mutex::new(None),
+                folder_meta: Arc::default(),
             })
         })
+    }
+
+    /// Another view of the same open index, for reading beside the engine that writes it.
+    pub(crate) fn share(&self) -> Self {
+        Self {
+            db: self.db.clone(),
+            schema_version: self.schema_version,
+            path_label: self.path_label.clone(),
+            folder_meta: self.folder_meta.clone(),
+        }
     }
 
     /// Stamps `schema_version` directly into `META_TABLE` (intended for tests verifying
@@ -695,23 +715,11 @@ impl IndexStore for RedbIndexStore {
 
     fn load_shared_meta(&self) -> Result<Option<Arc<FolderMeta>>> {
         catch_redb(&self.path_label, || {
-            let mut decoded = self
-                .folder_meta
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if decoded.is_none() {
-                let txn = self
-                    .db
-                    .begin_read()
-                    .map_err(|e| storage_err("begin read", e))?;
-                let table = txn.open_table(META_TABLE).map_err(table_err)?;
-                *decoded = table
-                    .get(META_KEY_FOLDER)
-                    .map_err(|e| storage_err("read folder_meta", e))?
-                    .map(|g| decode_json("folder_meta", g.value()).map(Arc::new))
-                    .transpose()?;
-            }
-            Ok(decoded.clone())
+            let txn = self
+                .db
+                .begin_read()
+                .map_err(|e| storage_err("begin read", e))?;
+            self.meta_at(&txn)
         })
     }
 
@@ -1107,7 +1115,38 @@ impl IndexStore for RedbIndexStore {
     }
 }
 
+fn folder_meta_writes(table: &impl ReadableTable<&'static str, &'static [u8]>) -> Result<u64> {
+    table
+        .get(META_KEY_FOLDER_WRITES)
+        .map_err(|e| storage_err("read folder_meta_writes", e))?
+        .map_or(Ok(0), |g| decode_u64_le("folder_meta_writes", g.value()))
+}
+
 impl RedbIndexStore {
+    /// The `folder_meta` entry as `txn` sees it, which is what everyone else can read by then.
+    fn meta_at(&self, txn: &redb::ReadTransaction) -> Result<Option<Arc<FolderMeta>>> {
+        let table = txn.open_table(META_TABLE).map_err(table_err)?;
+        let writes = folder_meta_writes(&table)?;
+        let mut decoded = self
+            .folder_meta
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, meta)) = decoded.as_ref()
+            && *at == writes
+        {
+            return Ok(Some(meta.clone()));
+        }
+        let Some(stored) = table
+            .get(META_KEY_FOLDER)
+            .map_err(|e| storage_err("read folder_meta", e))?
+        else {
+            return Ok(None);
+        };
+        let meta = Arc::new(decode_json("folder_meta", stored.value())?);
+        *decoded = Some((writes, Arc::clone(&meta)));
+        Ok(Some(meta))
+    }
+
     fn records_since_inner(
         &self,
         caller_member: &str,
@@ -1120,8 +1159,9 @@ impl RedbIndexStore {
             .db
             .begin_read()
             .map_err(|e| storage_err("begin read", e))?;
+        // From the same moment as the records: the engine may write in between.
         let (incarnation, snapshot_seq, head_fingerprint) =
-            self.load_shared_meta()?.map_or((0, 0, None), |m| {
+            self.meta_at(&txn)?.map_or((0, 0, None), |m| {
                 (m.incarnation, m.local_seq, m.head_fingerprint)
             });
 
@@ -1225,12 +1265,6 @@ impl RedbIndexStore {
         if batch.is_empty() {
             return Ok(());
         }
-        if batch.folder_meta.is_some() {
-            *self
-                .folder_meta
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner) = None;
-        }
         let txn = self
             .db
             .begin_write()
@@ -1264,6 +1298,10 @@ impl RedbIndexStore {
                 meta_table
                     .insert(META_KEY_FOLDER, encoded.as_slice())
                     .map_err(|e| storage_err("write folder_meta", e))?;
+                let writes = folder_meta_writes(&meta_table)? + 1;
+                meta_table
+                    .insert(META_KEY_FOLDER_WRITES, writes.to_le_bytes().as_slice())
+                    .map_err(|e| storage_err("write folder_meta_writes", e))?;
             }
 
             for path in &batch.remove_records {

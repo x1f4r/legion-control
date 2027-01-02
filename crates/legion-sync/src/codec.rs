@@ -1,7 +1,7 @@
 //! Compact, versioned binary codec for durable index records and auxiliary tables.
 //!
 //! Format version 3 stores explicit [`RecordProvenance`] (`Unversioned` vs `Versioned`),
-//! `base_hash`, and short content hash ancestry (`recent_hashes`), while decoding format version 2
+//! `base_hash`, short content hash ancestry (`recent_hashes`) and `edits`, while decoding format version 2
 //! seamlessly for in-place schema migration.
 
 use std::collections::BTreeMap;
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use legion_xfer::{EntryKind, Hash, Timestamp};
 
 use crate::error::{Result, SyncError};
-use crate::model::{IndexRecord, RecordProvenance};
+use crate::model::{Edit, IndexRecord, RecordProvenance};
 use crate::version::{VersionKey, VersionVector};
 
 /// Legacy format version accepted during in-place schema migration from schema v5 to v6.
@@ -30,6 +30,7 @@ const FLAG_UNVERSIONED_OR_JOIN: u8 = 1 << 7;
 
 const FLAG2_CONFLICT_DISMISSED: u8 = 1 << 0;
 const FLAG2_HAS_BASE_HASH: u8 = 1 << 1;
+const FLAG2_HAS_EDITS: u8 = 1 << 2;
 
 /// Encodes `record` into a compact self-contained byte vector.
 pub fn encode_record(record: &IndexRecord) -> Vec<u8> {
@@ -75,6 +76,9 @@ pub fn encode_record(record: &IndexRecord) -> Vec<u8> {
     if record.base_hash.is_some() {
         flags2 |= FLAG2_HAS_BASE_HASH;
     }
+    if !record.edits.is_empty() {
+        flags2 |= FLAG2_HAS_EDITS;
+    }
     buf.push(flags2);
 
     write_str(&mut buf, &record.path);
@@ -118,6 +122,13 @@ pub fn encode_record(record: &IndexRecord) -> Vec<u8> {
     write_u32(&mut buf, record.recent_hashes.len());
     for hash in &record.recent_hashes {
         buf.extend_from_slice(hash.as_bytes());
+    }
+    if !record.edits.is_empty() {
+        write_u32(&mut buf, record.edits.len());
+        for edit in &record.edits {
+            buf.extend_from_slice(&edit.session.to_le_bytes());
+            buf.extend_from_slice(&edit.counter.to_le_bytes());
+        }
     }
 
     buf
@@ -225,6 +236,16 @@ pub fn decode_record(bytes: &[u8]) -> Result<IndexRecord> {
         recent_hashes.push(Hash::from_bytes(cur.read_array::<32>()?));
     }
 
+    let mut edits = Vec::new();
+    if version_byte == RECORD_CODEC_VERSION && (flags2 & FLAG2_HAS_EDITS) != 0 {
+        for _ in 0..cur.read_u32()? {
+            edits.push(Edit {
+                session: cur.read_u64()?,
+                counter: cur.read_u64()?,
+            });
+        }
+    }
+
     if version_byte == RECORD_CODEC_VERSION_V2 && base_hash.is_none() && provenance.is_versioned() {
         base_hash = recent_hashes.first().copied();
     }
@@ -252,6 +273,7 @@ pub fn decode_record(bytes: &[u8]) -> Result<IndexRecord> {
         modified_by,
         seq,
         recent_hashes,
+        edits,
         conflict_of,
         conflict_dismissed,
     })
@@ -387,6 +409,16 @@ mod tests {
             modified_by: "tower".to_string(),
             seq: 99,
             recent_hashes: vec![hash_bytes(b"v1"), hash_bytes(b"v0")],
+            edits: vec![
+                Edit {
+                    session: 7,
+                    counter: 9,
+                },
+                Edit {
+                    session: u64::MAX,
+                    counter: 1,
+                },
+            ],
             conflict_of: Some("docs/orig.txt".to_string()),
             conflict_dismissed: true,
         };
@@ -411,6 +443,7 @@ mod tests {
             modified_by: "tower".to_string(),
             seq: 100,
             recent_hashes: Vec::new(),
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         };
