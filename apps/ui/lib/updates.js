@@ -262,12 +262,10 @@ export function describeUpdateSummary(updateState, { doorKind = 'app', nodeName 
   if (phase === 'unsupported') {
     const isSeqZero = (updateState.current?.sequence || 0) === 0;
     return {
-      line: isSeqZero ? 'Updates disabled in this build' : 'Managed outside Legion',
-      detail:
-        updateState.unsupported_reason ||
-        (isSeqZero
-          ? 'This build has sequence 0, so self-updates are disabled.'
-          : 'This platform installs updates through its store.'),
+      line: isSeqZero ? 'This build does not update itself' : 'Managed outside Legion',
+      detail: isSeqZero
+        ? ''
+        : updateState.unsupported_reason || 'This platform installs updates through its store.',
       actionLabel: null,
       canAction: false,
       showCheck: false,

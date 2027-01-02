@@ -1181,7 +1181,7 @@ fleetConnectionsTest('update states in About and the notice after an update', as
   await p.getByRole('button', { name: 'Update now' }).waitFor();
 
   await p.goto(`${server.url}/?mock=multi,update-seq0,tech#/settings/about`, { waitUntil: 'domcontentloaded' });
-  await p.getByText('Updates disabled in this build').waitFor();
+  await p.getByText('This build does not update itself', { exact: true }).waitFor();
   await p.getByText('0 (updates disabled)').waitFor();
 
   // 13. Quiet unbordered one-time "Updated to 0.2.0 · What is new" notice on first screen, sheet, and dismiss.

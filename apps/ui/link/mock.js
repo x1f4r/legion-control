@@ -2594,7 +2594,7 @@ export function createMockLink(mode = '') {
           auto_update: true,
           can_self_install: !isUpdateDeb && !isUpdateSeq0,
           unsupported_reason: isUpdateSeq0
-            ? 'This build has sequence 0, so self-updates are disabled.'
+            ? 'This build does not update itself.'
             : null,
           manual_command: isUpdateDeb
             ? 'sudo apt-get install /home/me/.local/share/com.x1f4r.legion/updates/verified/legion-app_0.2.0_amd64.deb'
