@@ -1,7 +1,7 @@
 {
   "about": "Section 21 of the design of the mesh, as far as the bench can measure it. compare.py holds results against it; README.md says what each field means and how the cases measure.",
   "budgets": [
-    {"case": "mesh-call", "profile": ["lan", "wan", "far"], "metric": "open", "unit": "ms", "stat": "p50", "round_trips": 1, "plus": 15, "why": "a call on an open connection, from a new process"},
+    {"case": "mesh-call", "profile": ["lan", "wan", "far"], "metric": "open", "unit": "ms", "stat": "p50", "round_trips": 1, "plus": 15, "why": "legion meta.version on=tower on an open connection, from a new process"},
     {"case": "mesh-call", "profile": ["lan", "wan", "far"], "metric": "first", "unit": "ms", "stat": "p50", "round_trips": 4, "plus": 30, "why": "the first call to a machine"},
     {"case": "mesh-terminal", "profile": ["lan", "wan", "far"], "metric": "echo", "unit": "ms", "stat": "p50", "round_trips": 1, "plus": 2, "why": "from a key to its echo"},
     {"case": "mesh-terminal", "profile": ["wan", "far"], "metric": "attach", "unit": "ms", "stat": "p50", "round_trips": 2, "why": "the current screen of a session"},

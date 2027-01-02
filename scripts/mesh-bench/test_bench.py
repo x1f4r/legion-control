@@ -6,6 +6,7 @@ The networks themselves are checked by selftest.py, which needs root.
 import contextlib
 import io
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -347,6 +348,13 @@ class Settings(unittest.TestCase):
             budget = limits[case, metric]
             results = [row(other[0], profile, other[1], p50=100, p95=100, most=100)]
             self.assertAlmostEqual(compare.limit(budget, profile, profiles, results), most, msg=f"{case} {metric}")
+
+    def test_the_example_of_a_case_measures_the_call_the_budget_is_for(self):
+        """sys.info alone takes 250 ms, and would miss it whatever the mesh does."""
+        example = re.search(r'measure\.py" command .* -- (legion \S+ on=tower)', (HERE / "README.md").read_text())
+        why = next(budget["why"] for budget in BUDGETS["budgets"] if (budget["case"], budget["metric"]) == ("mesh-call", "open"))
+        self.assertEqual(example[1], "legion meta.version on=tower")
+        self.assertIn(example[1], why)
 
     def test_the_profiles_are_those_of_the_design(self):
         profiles = {line.split()[0]: line.split()[1:] for line in PROFILES.splitlines() if line and not line.startswith("#")}

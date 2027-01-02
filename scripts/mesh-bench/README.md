@@ -62,7 +62,7 @@ case_setup() {                             # optional: what it takes, not measur
   wait_udp laptop tower 41414
 }
 case_run() {                               # the measurement
-  on laptop python3 -I "$B/lib/measure.py" command --runs "${RUNS:-50}" -- legion sys.info on=tower |
+  on laptop python3 -I "$B/lib/measure.py" command --runs "${RUNS:-50}" -- legion meta.version on=tower |
     report open ms open-sent B open-received B
 }
 case_teardown() { :; }                     # optional: for anything outside the network
@@ -116,10 +116,10 @@ The cases the budgets name, for the programs that come with the mesh:
 
 | Case | Metrics |
 |---|---|
-| `mesh-call` | `open`, a call from a new process on an open connection; `first`, the first call |
+| `mesh-call` | `open`, the call `legion meta.version on=tower` from a new process on an open connection; `first`, the first one. `sys.info` is no measure of the way, as it needs 250 ms itself |
 | `mesh-terminal` | `echo` of a key; `attach`, the time and `attach-in`, the bytes until the screen is there |
 | `mesh-ctrl-c` | `prompt`, and `prompt-beside-copy` while a file is sent |
-| `beside` | `call-exec`, `call-hold` and `call-copy`, a call beside the endless output of a program, a folder copied through a program and a file copied by Legion; `transfer` of a file beside such a stream and `transfer-alone`. Each run counts the slower of the two directions |
+| `beside` | `call-exec`, `call-hold` and `call-copy`, the call of `mesh-call` beside the endless output of a program, a folder copied through a program and a file copied by Legion; `transfer` of a file beside such a stream and `transfer-alone`. Each run counts the slower of the two directions |
 | `mesh-exec` | `output`, 100 MB from a program, and `copy-down`, a file with the same 100 MB the same way; `input`, 100 MB into a program, and `copy-up` |
 | `mesh-udp` | `down-lost`, `up-lost`, `down-delay-p99` and `up-delay-p99`, as in `udp` |
 | `mesh-back` | `terminal` and `pipe`: from the network being up again to the first new byte |
