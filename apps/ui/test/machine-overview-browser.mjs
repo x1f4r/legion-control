@@ -812,3 +812,22 @@ for (const viewport of [DESKTOP, PHONE]) {
     await ctx.close();
   });
 }
+
+overviewTest('a link to the power menu waits for its button, and opens nothing where there is none', async ({ url, browser, tracker, errors }) => {
+  const { ctx, page } = await openPage(browser, tracker, errors, { viewport: DESKTOP });
+  await page.addInitScript(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = () => new Promise((resolve) => setTimeout(resolve, 700));
+  });
+  await page.goto(`${url}/?mock=multi#/machines/tower/power`, { waitUntil: 'domcontentloaded' });
+  await page.locator('.ov-waiting-words').waitFor();
+  assert.equal(await page.locator('dialog.menu').count(), 0, 'no menu while the machine is asked');
+  await page.locator('dialog.menu').getByRole('button', { name: 'Sleep' }).waitFor();
+  const gap = await page.evaluate(() =>
+    document.querySelector('.menu-box').getBoundingClientRect().top - document.querySelector('.power-button').getBoundingClientRect().bottom);
+  assert.ok(gap >= 0 && gap < 20, `the menu stands under its button: ${gap}px`);
+
+  await page.goto(`${url}/?mock=multi&again#/machines/laptop/power`, { waitUntil: 'domcontentloaded' });
+  await page.locator('.split-right').getByRole('button', { name: 'Wake' }).waitFor();
+  assert.equal(await page.locator('dialog.menu').count(), 0, 'its page says already what can be done');
+  await ctx.close();
+});

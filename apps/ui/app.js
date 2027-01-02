@@ -7,6 +7,7 @@ import { findActionById, hasManageScreen } from './lib/actions.js';
 import {
   formatMachinesHeaderSubtitle,
   friendlyJobName,
+  machineRefused,
 } from './lib/activity.js';
 import { createCache } from './lib/cache.js';
 import { withLimits } from './lib/call-limit.js';
@@ -401,6 +402,8 @@ function App() {
   const [jumpOpen, setJumpOpen] = useState(false);
   // The machine whose power menu is open.
   const [powerFor, setPowerFor] = useState(null);
+  // The machine whose power menu opens once it has answered, and has its button.
+  const [powerWanted, setPowerWanted] = useState(null);
   const [commandRunsByMachine, setCommandRunsByMachine] = useState({});
   // What is typed on a machine's command line stays with that machine.
   const [commandDrafts, setCommandDrafts] = useState({});
@@ -944,6 +947,7 @@ function App() {
       }
       // One change of the address can arrive twice. Only leaving the machine closes its menu.
       setPowerFor((open) => (open === next.machine ? open : null));
+      setPowerWanted((wanted) => (wanted === next.machine && next.tab === 'overview' ? wanted : null));
       setRoute(next);
     }
     function onPopState() {
@@ -2227,8 +2231,17 @@ function App() {
     window.history.replaceState(window.history.state, '', routeHref(plain));
     lastHashRef.current = window.location.hash;
     setRoute(plain);
-    setPowerFor(route.machine);
+    setPowerWanted(route.machine);
   }, [route]);
+
+  // What can be done about a machine that is off, silent or refuses stands on its page.
+  useLayoutEffect(() => {
+    if (!powerWanted || !snapshot?.machines?.length) return;
+    const machine = snapshot.machines.find((m) => m.name === powerWanted);
+    if (machine && !machine.reachable && !machine.unanswered && (machine.asking || machine.status === 'asking')) return;
+    setPowerWanted(null);
+    if (machine?.reachable && !machineRefused(machine)) setPowerFor(powerWanted);
+  }, [powerWanted, snapshot]);
 
   // On that screen already, such a link only opens the menu: nothing to go back from.
   function onShellClick(e) {
