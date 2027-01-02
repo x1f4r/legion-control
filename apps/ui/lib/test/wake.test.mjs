@@ -7,6 +7,7 @@ import {
   formatWakeContinueLine,
   WAKE_POLL_INTERVAL_MS,
   WAKE_TIMEOUT_MS,
+  watchWork,
 } from '../wake.js';
 
 function createFakeClock(startMs = 1_000_000) {
@@ -46,7 +47,7 @@ function createFakeClock(startMs = 1_000_000) {
   };
 }
 
-function makeHarness({ wakeAfterPings = 2, canWake = true, allowWake = true, onBackgroundComplete = null } = {}) {
+function makeHarness({ wakeAfterPings = 2, canWake = true, allowWake = true, onBackgroundComplete = null, onWakeFailed = null, onMachineAwake = null, wake = null } = {}) {
   const clock = createFakeClock();
   const calls = [];
   let pingCount = 0;
@@ -61,6 +62,7 @@ function makeHarness({ wakeAfterPings = 2, canWake = true, allowWake = true, onB
     async call(tool, args, opts) {
       calls.push({ tool, args, opts });
       if (tool === 'power.wake') {
+        if (wake) await wake();
         return { machine: args.machine, awake: false, sent_by: 'pi' };
       }
       if (tool === 'fleet.ping') {
@@ -82,6 +84,8 @@ function makeHarness({ wakeAfterPings = 2, canWake = true, allowWake = true, onB
     getLocalNode: () => 'pi',
     getAllowedSet: () => (allowWake ? new Set(['power.wake', 'fleet.ping']) : new Set(['fleet.ping'])),
     onBackgroundComplete,
+    onWakeFailed,
+    onMachineAwake,
   });
 
   return { clock, calls, controller, setReachable: (v) => { laptopReachable = v; } };
@@ -319,5 +323,95 @@ test('wake controller pauses polling and tick timers when hidden and resumes wit
   assert.equal(calls.filter((c) => c.tool === 'fleet.ping').length, 1, 'resuming must send exactly one immediate ping');
   const result = await p;
   assert.deepEqual(result, { awake: true, woke: true });
+
+  // Back after the time is over: it is asked before it is said not to answer.
+  laptopReachable = false;
+  const late = controller.ensureAwake('laptop', { kind: 'action', immediate: true });
+  await Promise.resolve();
+  visible = false;
+  controller.onVisibilityChange();
+  await clock.advance(WAKE_TIMEOUT_MS + 60_000);
+  laptopReachable = true;
+  visible = true;
+  controller.onVisibilityChange();
+  assert.deepEqual(await late, { awake: true, woke: true });
   controller.dispose();
+});
+
+test('Stop waiting calls off everything for that machine', async () => {
+  const { clock, controller } = makeHarness({ wakeAfterPings: 2 });
+  const ran = [];
+  const command = controller.ensureAwake('laptop', { kind: 'command', key: 'c', onContinue: () => { ran.push('command'); } });
+  const transfer = controller.ensureAwake('laptop', { kind: 'transfer', onContinue: () => { ran.push('transfer'); } });
+  await controller.confirmWake('laptop');
+  assert.equal(controller.waitingWork('c').machineName, 'laptop');
+
+  controller.stop('laptop');
+  assert.deepEqual(await Promise.all([command, transfer]), Array(2).fill({ awake: false, cancelled: true }));
+  assert.equal(controller.waitingWork('c'), null);
+  await clock.advance(WAKE_POLL_INTERVAL_MS * 3);
+  assert.deepEqual(ran, []);
+});
+
+test('work with a key waits once, in sight of whoever shows it, until it runs or is called off', async () => {
+  const announced = [];
+  const backgrounds = [];
+  let answer;
+  const { clock, controller } = makeHarness({
+    onBackgroundComplete: ({ kind }) => announced.push(kind),
+    onMachineAwake: () => new Promise((resolve) => { answer = resolve; }),
+  });
+  const work = (key) => ({ kind: 'command', key, onContinue: ({ inBackground }) => { backgrounds.push([key, inBackground]); } });
+  const seen = controller.ensureAwake('laptop', work('seen'));
+  assert.equal(controller.waitingWork('seen'), null, 'nothing waits before the person said yes');
+  await controller.confirmWake('laptop');
+  const left = controller.ensureAwake('laptop', work('left'));
+  const late = controller.ensureAwake('laptop', work('late'));
+  const unwatch = watchWork('seen', () => {});
+
+  controller.dismiss('laptop');
+  assert.equal(controller.getState().sheet, null);
+  assert.deepEqual(await controller.ensureAwake('laptop', work('seen')), { awake: false, waiting: true });
+
+  await clock.advance(WAKE_POLL_INTERVAL_MS * 2);
+  // The machine answered, and its work starts once the list of machines knows.
+  assert.ok(controller.waitingWork('seen'));
+  assert.deepEqual(await controller.ensureAwake('laptop', work('seen')), { awake: false, waiting: true });
+  controller.cancel('late');
+  assert.deepEqual(await late, { awake: false, cancelled: true });
+  answer();
+  await Promise.all([seen, left]);
+  assert.deepEqual(backgrounds, [['seen', false], ['left', true]]);
+  assert.deepEqual(announced, ['command']);
+  assert.equal(controller.waitingWork('seen'), null);
+  unwatch();
+});
+
+test('a wake that fails after its sheet was closed is told', async () => {
+  const failed = [];
+  let fail;
+  const { controller } = makeHarness({
+    onWakeFailed: (name) => failed.push(name),
+    wake: () => new Promise((_, reject) => { fail = () => reject(new Error('no')); }),
+  });
+  // With work that waits, the sheet comes back.
+  controller.ensureAwake('laptop', { kind: 'command', key: 'k', immediate: true });
+  controller.dismiss('laptop');
+  assert.equal(controller.getState().sheet, null);
+  fail();
+  await new Promise(setImmediate);
+  assert.equal(controller.getState().sheet.phase, 'error');
+  assert.deepEqual(failed, []);
+  controller.dismiss('laptop');
+  assert.equal(controller.waitingWork('k'), null);
+
+  // Without, one sentence says it, and it does not touch what was started since.
+  controller.ensureAwake('laptop', { kind: 'wake', immediate: true });
+  const first = fail;
+  controller.dismiss('laptop');
+  controller.ensureAwake('laptop', { kind: 'command', key: 'k' });
+  first();
+  await new Promise(setImmediate);
+  assert.deepEqual(failed, ['laptop']);
+  assert.equal(controller.getState().sheet.phase, 'prompt');
 });
