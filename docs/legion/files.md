@@ -569,7 +569,7 @@ The interface's content security policy grows by exactly what this needs: `img-s
   the folder in Legion), "Not sent to tower" with "Try again" when the machine could not be reached, or
   "2 of 3 sent to tower". "Try again" resends only what did not arrive, to the same folder, while
   Legion's process holds the share. On Android, a button pressed after that process ended changes
-  its notification to "Open Legion to go on.", also for Pause, Resume and Cancel, and what was
+  its notification to "Open Legion to go on." ("Open Legion to cancel." for Cancel), and what was
   pressed is done when Legion opens (a pause is over by then). A transfer that belongs to no batch posts such a notification when
   it fails, on desktops too: "a.bin not sent to tower" or "Couldn't download a.bin".
 
@@ -621,8 +621,8 @@ more try.
 
 Such waiting keeps neither a closed app nor Android's foreground service running, and on an iPhone
 or iPad Legion gives back the time iOS lends it off the screen. Android's notification about
-transfers says "Open Legion to go on." then. An iPhone or iPad posts one with these words when Legion
-leaves the screen or is off it already, and takes it away when Legion returns.
+transfers says "Open Legion to go on." then. An iPhone or iPad posts one with these words once that
+time is over, and takes it away when Legion returns.
 
 ## The interface
 

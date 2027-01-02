@@ -7,8 +7,8 @@
 //!   where it stays until its upload is done, cancelled or gone from the history, also across a
 //!   restart.
 //! - Transfers go on for as long as iOS lets an app run after it left the screen, then pause, and
-//!   resume when the app returns. When all that is left waits for a silent machine, that time ends
-//!   early. A notification says what did not arrive.
+//!   resume when the app returns. When the machine of all that is left falls silent meanwhile, that
+//!   time ends early. A notification says what did not arrive.
 
 use std::collections::HashSet;
 use std::fs;
@@ -142,17 +142,12 @@ impl IosTransferPlatform {
             .upgrade()
     }
 
-    /// The app is leaving the screen. Transfers that are moving go on while iOS allows it.
+    /// The app is leaving the screen, or only covered for a moment. What is unfinished goes on while
+    /// iOS allows it, and is said to wait once that is over: iOS shows no notification before.
     pub fn entered_background(&self) {
-        let Some(manager) = self.manager() else {
-            return;
-        };
-        if manager.has_active_work() {
-            if !self.in_background.swap(true, Ordering::AcqRel) {
-                ios_bridge::tell("beginBackground", json!({}));
-            }
-        } else if manager.has_unfinished_work() {
-            say_it_waits(&manager.notification_summary());
+        let busy = self.manager().is_some_and(|m| m.has_unfinished_work());
+        if busy && !self.in_background.swap(true, Ordering::AcqRel) {
+            ios_bridge::tell("beginBackground", json!({}));
         }
     }
 
