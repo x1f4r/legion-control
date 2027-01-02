@@ -155,13 +155,13 @@ up() {
 down() {
   local number
   for _ in {1..500}; do
-    held "$STATE/$1" || break
+    # Who has it after that builds another one.
+    if ! held "$STATE/$1"; then sweep; return 0; fi
     # It may have taken the directory just now, and not have written its number yet.
     if number="$(process_of "$1" supervisor __supervise)"; then kill -TERM "$number" 2>/dev/null || true; fi
     sleep 0.02
   done
-  if held "$STATE/$1"; then die "the supervisor of '$1' does not end"; fi
-  sweep
+  die "the supervisor of '$1' does not end"
 }
 
 # Enter a bench and run one of the commands of lib/inside.sh there. Should this side be killed, the

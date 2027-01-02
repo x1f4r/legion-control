@@ -259,6 +259,21 @@ class Compare(unittest.TestCase):
         self.assertEqual(run('{"case": "mesh-call"}\n'), 2)
 
 
+class Networks(unittest.TestCase):
+    def test_down_is_done_when_the_next_one_begins_at_that_moment(self):
+        # Taken, free, and taken again by somebody who has waited for that.
+        play = """
+            source "$1"
+            calls=0
+            held() { calls=$((calls + 1)); ((calls != 2)); }
+            process_of() { return 1; }
+            sweep() { :; }
+            down lan
+        """
+        result = subprocess.run(["bash", "-c", play, "-", str(HERE / "net.sh")], capture_output=True, text=True, check=False)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+
 class Settings(unittest.TestCase):
     def test_every_budget_can_be_compared(self):
         profiles = compare.round_trips(PROFILES)
