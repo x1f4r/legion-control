@@ -327,9 +327,11 @@ manageTest('a look for a newer Legion that failed is said once and can be tried 
   await page.evaluate(() => {
     window.__LEGION_MOCK_FAIL_TOOLS__ = [];
   });
-  await button('Try again').click();
+  await button('Try again').press('Enter');
   await button('Update all').waitFor();
   assert.equal(await page.locator('.manage .notice').count(), 0);
+  // The focus goes on, but not to a button that a second Enter would press.
+  await page.waitForFunction(() => document.activeElement.matches('.scroll-container'));
 
   // How one machine ended is there to be heard.
   await button('Update tower').click();
@@ -349,6 +351,13 @@ manageTest('a press beside a form closes it only while nothing was typed', {}, a
   assert.equal(await sheet.getByLabel('Name').inputValue(), 'Lights out');
   await page.keyboard.press('Escape');
   await sheet.waitFor({ state: 'detached' });
+
+  // What a tool asks for is a form too.
+  await page.locator('button.row').nth(1).click();
+  await sheet.locator('input').first().fill('kitchen');
+  await beside();
+  await page.waitForTimeout(100);
+  assert.equal(await sheet.locator('input').first().inputValue(), 'kitchen');
 });
 
 manageTest('a link to one machine leads back to where it was opened', {}, async ({ page, open, sheet }) => {

@@ -168,7 +168,6 @@ export function FormSheet({ title, submit, onSubmit, onClose, children, ready = 
   const [error, setError] = useState(null);
   const alive = useRef(true);
   const form = useRef(null);
-  const typed = useRef(false);
   useLayoutEffect(() => {
     // A keyboard that opens over the sheet hides what it asks for, so only a mouse gets the focus.
     if (window.matchMedia?.('(pointer: fine)').matches) form.current?.querySelector('input:not([type="radio"]), textarea')?.focus();
@@ -191,8 +190,8 @@ export function FormSheet({ title, submit, onSubmit, onClose, children, ready = 
     }
   }
   return html`
-    <${Sheet} title=${title} onClose=${busy ? () => {} : onClose} className="manage-sheet" held=${typed}>
-      <form ref=${form} onInput=${() => { typed.current = true; }} onSubmit=${send} noValidate>
+    <${Sheet} title=${title} onClose=${busy ? () => {} : onClose} className="manage-sheet" isForm=${true}>
+      <form ref=${form} onSubmit=${send} noValidate>
         <fieldset disabled=${busy || locked}>${children}</fieldset>
         <${Outcome} of=${error}><${Notice} error=${error} /><//>
         <div class="actions">
