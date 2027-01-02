@@ -810,14 +810,14 @@ textarea {
     overflow: hidden;
   }
 
-  /* A finger's targets reach over the line, so here it cuts nothing off. That takes the room for a
+  /* A finger's targets reach over this line, so it cuts nothing off. That takes the room for a
      scrollbar from it, and an empty box gives it back: as wide as beside the rows, or nothing. */
   @media (pointer: coarse) {
-    .split-label:not(:has(> .split-label-fact)) {
+    .split-right > .split-label {
       overflow: clip visible;
     }
 
-    .split-label:not(:has(> .split-label-fact))::after {
+    .split-right > .split-label::after {
       content: "";
       flex: none;
       overflow: hidden;

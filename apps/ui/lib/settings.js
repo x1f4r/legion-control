@@ -1192,7 +1192,7 @@ export function describePolicyRolePlain(
 const STANDARD_ROLE_ORDER = ['observer', 'editor', 'operator'];
 
 /**
- * Builds the list of selectable roles for "Let another device in" from `policy.toml` + `owner`
+ * Builds the list of selectable roles for "Let a device in" from `policy.toml` + `owner`
  * (fallback path when `device.roles` is not offered by the node).
  */
 export function extractInviteRoles(
