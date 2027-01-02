@@ -4,12 +4,13 @@
 // after three quiet minutes, and nothing after fifteen until the next click, key or touch.
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { Choices, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace, UnreadNotice, useCutOff } from './common.js';
+import { Choices, MachineName, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace, UnreadNotice, useCutOff } from './common.js';
 import { ActivityRow, notStopped, useAction } from './activity.js';
 import { sayLate } from './kept.js';
 import { formatFriendlyRelativeTime } from '../lib/activity.js';
 import { createAttentionTracker } from '../lib/attention.js';
 import { isSealRefusal } from '../lib/errors.js';
+import { ACTION_TIMEOUT_MS, callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { busyReasonLabel, formatBusyReasonLine, formatBytes, osLabel } from '../lib/format.js';
 import {
   ALL_PROGRAMS_LIMIT,
@@ -239,8 +240,7 @@ function ProgramSheet({
 
   // Asked straight from the list, there is nothing below the question.
   const leaveQuestion = () => {
-    if (sending) return;
-    if (startAt === 'confirm') return onClose();
+    if (sending || startAt === 'confirm') return onClose();
     setAsked(null);
     setStep('detail');
   };
@@ -270,8 +270,8 @@ function ProgramSheet({
     try {
       const args = { targets, force };
       const res = capsStore
-        ? (await capsStore.call('sys.kill', args, { on })).value
-        : await link.call('sys.kill', args, { on });
+        ? (await callWithTimeout(capsStore, 'sys.kill', args, { on }, ACTION_TIMEOUT_MS)).value
+        : await callWithTimeout(link, 'sys.kill', args, { on }, ACTION_TIMEOUT_MS);
       const items = Array.isArray(res?.results) ? res.results : [];
       if (!mountedRef.current) {
         if (res?.stopped === false || items.some((i) => i.status === 'still_running' || i.status === 'refused')) late();
@@ -325,7 +325,7 @@ function ProgramSheet({
   if (step === 'confirm' && stoppable && asked) {
     const confirm = stopConfirmText(asked, machine.name);
     return html`
-      <${Sheet} step="confirm" title=${title} onBack=${startAt === 'confirm' ? null : leaveQuestion} onClose=${sending ? () => {} : onClose}>
+      <${Sheet} step="confirm" title=${title} onBack=${startAt === 'confirm' ? null : leaveQuestion} onClose=${onClose}>
         <p>${confirm.question}</p>
         ${error ? html`<${Notice} error=${error} />` : null}
         <div class="actions">
@@ -352,7 +352,7 @@ function ProgramSheet({
   }
 
   return html`
-    <${Sheet} title=${title} onClose=${sending ? () => {} : onClose}>
+    <${Sheet} title=${title} onClose=${onClose}>
         <dl class=${technical ? 'ov-facts mono' : 'ov-facts'}>
           ${program.wholeCpuPct !== null
             ? html`
@@ -547,7 +547,7 @@ function AllProgramsSheet({ procs, sys, sort, sorts, onSort, onOpen, onClose }) 
                     <span class="row-pair">
                       <span class="body">
                         <span class="title proc-title">
-                          <span class="proc-name" title=${prog.name}>${prog.name}</span>
+                          <span class="proc-name" title=${prog.name}><${MachineName} name=${prog.name} /></span>
                           ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
                         </span>
                       </span>
@@ -734,7 +734,7 @@ function ProgramRow({ prog, cols, sort, canSwipeStop, leaving, onOpen }) {
       <span class="row-pair">
         <span class="body">
           <span class="title proc-title">
-            <span class="proc-name" title=${prog.name}>${prog.name}</span>
+            <span class="proc-name" title=${prog.name}><${MachineName} name=${prog.name} /></span>
             ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
           </span>
         </span>
@@ -795,7 +795,7 @@ function machineFacts(machine, sys, technical) {
 function AboutSection({ facts, busyWith = [], notReported = null, technical, onOpenNotReported = null }) {
   if (facts.length === 0 && busyWith.length === 0 && !notReported) return null;
   return html`
-    <p class="label">About</p>
+    <h2 class="label">About</h2>
     <dl class=${technical ? 'ov-facts mono' : 'ov-facts'}>
       ${busyWith.length > 0
         ? html`
@@ -928,8 +928,8 @@ export function OverviewTab({
 
     const call = (tool, args, opts = {}) =>
       capsStore
-        ? capsStore.call(tool, args, { on, ...opts })
-        : link.call(tool, args, { on, signal: opts.signal }).then((value) => ({ value, dropped: [] }));
+        ? callWithTimeout(capsStore, tool, args, { on, ...opts }, READ_TIMEOUT_MS)
+        : callWithTimeout(link, tool, args, { on, signal: opts.signal }, READ_TIMEOUT_MS).then((value) => ({ value, dropped: [] }));
 
     const poller = createOverviewPoller({
       isVisible: () => isForegroundVisible(link),
@@ -1105,7 +1105,8 @@ export function OverviewTab({
   }, []);
 
   const statusNow = useNow(stale && mode !== 'paused', link);
-  const saidWhy = Boolean(useCutOff());
+  // The head of a phone says "Not reachable".
+  const saidWhy = Boolean(useCutOff()) || machine.unanswered;
   const isHeard = !machine.unanswered;
   useEffect(() => {
     if (isHeard && stale) pollerRef.current?.refreshNow({ full: true });
@@ -1172,7 +1173,7 @@ export function OverviewTab({
     .filter((reason) => reason?.source !== 'job' || jobsSource.length === 0)
     .map(technical ? formatBusyReasonLine : busyReasonLabel)
     .filter(Boolean);
-  const statusLine = paused ? pausedWords() : showStale ? formatStaleLine(machineHeardAt(machine, { freshAt: lastFreshAt }), statusNow, { saidWhy }) : null;
+  const statusLine = paused ? pausedWords() : showStale && sys ? formatStaleLine(machineHeardAt(machine, { freshAt: lastFreshAt }), statusNow, { saidWhy }) : null;
 
   function openProgram(prog, startAt = 'detail') {
     setSelected({ prog, startAt });
@@ -1255,7 +1256,7 @@ export function OverviewTab({
 
   const programsSection = showPrograms
     ? html`
-        <p class="label ov-using-label">Using it now</p>
+        <h2 class="label ov-using-label">Using it now</h2>
         ${access.procsDenied
           ? html`
               <p class="ov-nothing">This device may not see what is running on ${machine.name}.</p>
@@ -1317,7 +1318,7 @@ export function OverviewTab({
   const jobsSection =
     jobsSource.length > 0 || stopNotice
       ? html`
-          <p class="label">Running now</p>
+          <h2 class="label">Running now</h2>
           ${stopNotice}
           <div class="list">
             ${jobsSource.map(

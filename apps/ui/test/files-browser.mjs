@@ -1730,7 +1730,7 @@ browserTest(
     await page.locator('.ov-line', { hasText: 'Memory' }).waitFor();
     await page.locator('.ov-line', { hasText: 'Storage' }).waitFor();
     assert.equal(
-      await page.locator('p.label', { hasText: 'Using it now' }).count(),
+      await page.locator('.label', { hasText: 'Using it now' }).count(),
       0,
       'Old machine Overview must omit "Using it now" when sys.procs lacks group',
     );

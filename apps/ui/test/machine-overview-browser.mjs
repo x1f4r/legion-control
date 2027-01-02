@@ -727,18 +727,20 @@ for (const viewport of [DESKTOP, PHONE]) {
     const row = page.locator('button.ov-prog', { hasText: 'cycles-render-worker' });
     await tracker.waitForLocator(row, 'long program row');
     const fit = await row.evaluate((el) => {
-      const name = el.querySelector('.proc-name');
+      const name = el.querySelector('.proc-name .host-name');
+      const start = name.firstElementChild;
       const count = el.querySelector('.proc-count');
       const title = el.querySelector('.proc-title').getBoundingClientRect();
       const box = count.getBoundingClientRect();
       return {
-        cut: name.scrollWidth > name.clientWidth,
+        cut: start.scrollWidth > start.clientWidth,
+        endInside: name.getBoundingClientRect().right <= box.left,
         countText: count.textContent,
         countWidth: box.width,
         countInside: box.left >= title.left - 0.5 && box.right <= title.right + 0.5,
       };
     });
-    assert.ok(fit.cut, `the long name is cut short: ${JSON.stringify(fit)}`);
+    assert.ok(fit.cut && fit.endInside, `the long name is cut before its end: ${JSON.stringify(fit)}`);
     assert.equal(fit.countText, '× 12');
     assert.ok(fit.countWidth > 10 && fit.countInside, `the count stays whole and visible: ${JSON.stringify(fit)}`);
 

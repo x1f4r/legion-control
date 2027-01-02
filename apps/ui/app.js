@@ -266,7 +266,7 @@ function ConfirmSheet({ request, technical, onClose, onLateError }) {
                 : null}
               ${commands.length > 0
                 ? html`
-                    <p class="label">Dry run commands</p>
+                    <h3 class="label">Dry run commands</h3>
                     <pre class="out wrap">${commands.join('\n')}</pre>
                   `
                 : !dryResult.would_refuse

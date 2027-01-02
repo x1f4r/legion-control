@@ -404,7 +404,7 @@ const TABS = [
       // Each section label counts its machines; the legend names the figures once for every row.
       assert.equal(await page.locator('.split-left .split-label-text').innerText(), '15 on');
       assert.equal(await page.locator('.split-left .split-label-fact').innerText(), 'Processor, memory, storage');
-      assert.equal(await page.locator('.split-left p.label').innerText(), '2 off');
+      assert.equal(await page.locator('.split-left h2.label').innerText(), '2 off');
       assert.equal(await page.locator('.split-left .machine-figures').count(), 15, 'every machine that is on has its figures');
     },
     expectRightFactAlignedWithList: false,

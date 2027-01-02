@@ -50,7 +50,7 @@ browserTest(
       await page.goto(`${server.url}/?mock=minimal#/machines/pi`, { waitUntil: 'domcontentloaded' });
       await page.getByText('Nothing much is running.').waitFor({ timeout: 10_000 });
       assert.equal(await page.locator('.ov-line, .meter, .trace').count(), 0, 'Minimal machine must render zero empty meters');
-      assert.equal(await page.locator('p.label', { hasText: /^Now$/ }).count(), 0, 'Now heading omitted when no rows exist');
+      assert.equal(await page.locator('.label', { hasText: /^Now$/ }).count(), 0, 'Now heading omitted when no rows exist');
       assert.equal(await page.locator('.machine-state').count(), 0, 'Phone already shows state in header subtitle');
       assert.equal(await page.locator('dt', { hasText: 'Status' }).count(), 0, 'About must not repeat Status');
       await captureShot(page, 'phone-minimal-overview');
