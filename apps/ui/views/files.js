@@ -1706,26 +1706,34 @@ function changeSearch(route, patch) {
   window.dispatchEvent(new HashChangeEvent('hashchange'));
 }
 
-/** When the first letter opened the results. Their own field goes on from there. */
-let searchOpenedAt = 0;
+/** Whose search was opened or left by typing, and when. The field that takes over goes on from there. */
+let typed = { machine: undefined, at: 0 };
 
 /**
  * The search of a folder, or of every machine: it asks while it is typed, wherever it stands.
  * `leaves`: the results are another screen with a field of its own.
+ * `returns`: beside the folder list, an emptied search gives back what stood there before.
  */
-function SearchField({ route, machine = null, path = null, name = null, label = null, leaves = false, onNavigate }) {
+function SearchField({ route, machine = null, path = null, name = null, label = null, leaves = false, returns = false, onNavigate }) {
   const open = route.view === 'search' && (route.machine || null) === machine;
   const asked = (open && route.query?.q) || '';
   const ref = useRef(null);
   useLayoutEffect(() => {
-    if (!open || Date.now() - searchOpenedAt > 1000 || document.activeElement !== document.body) return;
+    if (typed.machine !== machine || Date.now() - typed.at > 1000 || document.activeElement !== document.body) return;
     ref.current.focus({ preventScroll: true });
     ref.current.setSelectionRange(asked.length, asked.length);
   }, [open]);
 
   function search(q) {
-    searchOpenedAt = Date.now();
+    typed = { machine, at: Date.now() };
     onNavigate(routeHref({ section: 'files', view: 'search', machine, path, query: { q } }));
+    window.history.replaceState({ ...window.history.state, legionTyped: true }, '');
+  }
+  function change(q, composing) {
+    const { kinds = [], size, changed } = route.query || {};
+    if (q || composing || !returns || kinds.length || size || changed) return changeSearch(route, { q });
+    typed = { machine, at: Date.now() };
+    return window.history.state?.legionTyped ? window.history.back() : onNavigate(routeHref({ section: 'files', ...(machine && { view: 'folder', machine, path: route.path || '~' }) }));
   }
   const words = machine ? `Search in ${name}` : 'Search all machines';
   return html`
@@ -1738,7 +1746,7 @@ function SearchField({ route, machine = null, path = null, name = null, label = 
       aria-label=${words}
       onInput=${(e) => {
         const q = e.target.value;
-        if (open) changeSearch(route, { q });
+        if (open) change(q, e.isComposing);
         // Another field cannot go on with a letter that a keyboard is still putting together.
         else if (q.trim() && !(leaves && e.isComposing && window.matchMedia('(pointer: fine)').matches)) search(q);
       }}
@@ -5723,7 +5731,7 @@ export function FilesView({
   }
 
   function renderWideSplit() {
-    const leftTools = html`<${SearchField} route=${route} onNavigate=${navigateHref} />`;
+    const leftTools = html`<${SearchField} route=${route} returns=${true} onNavigate=${navigateHref} />`;
 
     const leftBody = html`
       <${FilesHome}
@@ -5778,6 +5786,7 @@ export function FilesView({
                   route=${route}
                   machine=${route.machine}
                   name=${folderDisplayName(route.path, { technical })}
+                  returns=${true}
                   onNavigate=${navigateHref}
                 />
               `}

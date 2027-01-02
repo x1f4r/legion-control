@@ -292,9 +292,22 @@ accessTest('files are searched as they are typed in a wide window, and the field
       [label, 'xbeach', 1],
       hash,
     );
+    // Emptied, it gives back what stood there, and the next word can be typed at once.
+    await page.keyboard.press('ControlOrMeta+a');
+    await page.keyboard.press('Backspace');
+    await page.waitForFunction((h) => decodeURIComponent(window.location.hash) === h, hash);
+    await page.getByRole('group', { name: 'Kind' }).waitFor({ state: 'detached' });
+    assert.equal(await page.evaluate(() => document.activeElement.ariaLabel), label);
+    await page.keyboard.type('notes', { delay: 20 });
+    await page.waitForFunction(() => window.location.hash.endsWith('q=notes'));
     await page.goBack();
     await page.waitForFunction((h) => decodeURIComponent(window.location.hash) === h, hash);
   }
+
+  // A search that was opened by its address goes to its folder.
+  await open('#/files/@search?m=tower&p=~&q=beach', 'multi');
+  await page.getByLabel('Search in Home').fill('');
+  await page.waitForFunction(() => decodeURIComponent(window.location.hash) === '#/files/tower/~');
 
   // A word that the keyboard is still putting together goes on in the results.
   const keyboard = await page.context().newCDPSession(page);
