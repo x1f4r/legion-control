@@ -1473,9 +1473,18 @@ impl TransferManager {
                 .map(|r| r.transfer.id.clone())
                 .collect()
         };
-        for id in target_ids {
-            let _ = self.control(&id, action).await;
+        self.control_all(target_ids, action).await;
+    }
+
+    /// Does `action` to all of `ids` at once: while one cancel waits for its machine, the next
+    /// upload in the queue would otherwise start.
+    async fn control_all(self: &Arc<Self>, ids: Vec<String>, action: TransferControlAction) {
+        let mut each = tokio::task::JoinSet::new();
+        for id in ids {
+            let mgr = Arc::clone(self);
+            each.spawn(async move { mgr.control(&id, action).await });
         }
+        while each.join_next().await.is_some() {}
     }
 
     /// Subscribes an IPC channel to live transfer queue snapshots, immediately sending the current
@@ -5249,6 +5258,8 @@ mod tests {
         cancel_after_put_commit: bool,
         /// Keeps the answer to a finished upload back until the stream is cancelled.
         hold_put_answer: bool,
+        /// Never answers whether a file is there.
+        hold_hash: bool,
         cancel_mid_put_once: bool,
         cancel_mid_put_no_progress: bool,
         cancel_mid_put_with_progress_remaining: usize,
@@ -5716,6 +5727,11 @@ mod tests {
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
                                 let mut st = remote.lock().unwrap();
+                                if st.hold_hash && tool == "fs.hash" {
+                                    drop(st);
+                                    line.clear();
+                                    continue;
+                                }
                                 if tool == "meta.version" {
                                     let os = if st.os.is_empty() { "linux" } else { st.os };
                                     ProtoResp::ok(req.id, json!({ "os": os }))
@@ -9945,6 +9961,53 @@ mod tests {
             assert_eq!(ended.state, ends_as);
             remote.lock().unwrap().uploaded.clear();
         }
+
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cancelling_everything_leaves_nothing_queued_while_one_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(MockPlatform::new(dir.path()));
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            hold_put_answer: true,
+            hold_hash: true,
+            ..MockRemoteState::default()
+        }));
+        let mgr = TransferManager::with_options(
+            dir.path(),
+            Arc::new(MockBackend::new(Arc::clone(&remote))),
+            platform.clone(),
+            1,
+            Duration::from_secs(4),
+        );
+        let src = dir.path().join("photo.jpg");
+        fs::write(&src, vec![7u8; 1_000]).unwrap();
+        for name in ["a.jpg", "b.jpg", "c.jpg"] {
+            *platform.picked_files.lock().unwrap() = vec![PickedUploadFile {
+                local_path: src.to_string_lossy().into_owned(),
+                name: name.into(),
+                size: 1_000,
+                mime: None,
+            }];
+            mgr.enqueue_upload("tower".into(), "/home/me".into(), None)
+                .await
+                .unwrap();
+        }
+        let sent = async {
+            while remote.lock().unwrap().uploaded.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), sent)
+            .await
+            .unwrap();
+
+        let cancel_all = mgr.handle_notification_action(TransferControlAction::Cancel, None);
+        let waits = tokio::time::timeout(Duration::from_millis(200), cancel_all).await;
+        assert!(waits.is_err(), "the first one is still asked about");
+        let states: Vec<_> = mgr.list().iter().map(|t| t.state).collect();
+        assert!(!states.contains(&TransferState::Queued), "{states:?}");
 
         mgr.shutdown();
     }
