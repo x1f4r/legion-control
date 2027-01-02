@@ -91,7 +91,7 @@ import { createLink } from './link/index.js';
 import { ActivityView } from './views/activity.js';
 import { CutOff, CutOffContext, MachineName, Notice, Sheet, useAskAgain, WakeSheet } from './views/common.js';
 import { FileNameSingle } from './views/file-name.js';
-import { sayLate, SLOW_MS } from './views/kept.js';
+import { sayLate, useSlow } from './views/kept.js';
 import { CommandComposer, mayCommand } from './views/command.js';
 import { MachineTabs, openTab } from './views/machine.js';
 import { goUp, leaveEntry, pushOver, watchDialogHistory } from './lib/history.js';
@@ -164,14 +164,7 @@ function ConfirmSheet({ request, technical, onClose }) {
   const [dryError, setDryError] = useState(null);
   const [realError, setRealError] = useState(null);
   const [busy, setBusy] = useState(null);
-  const [slow, setSlow] = useState(false);
-  useEffect(() => {
-    setSlow(false);
-    if (!busy) return undefined;
-    const timer = window.setTimeout(() => setSlow(true), SLOW_MS);
-    return () => window.clearTimeout(timer);
-  }, [busy]);
-  const isHeld = Boolean(busy) && !slow;
+  const slow = useSlow(busy);
   const shown = useRef(true);
   useEffect(() => () => {
     shown.current = false;
@@ -289,7 +282,7 @@ function ConfirmSheet({ request, technical, onClose }) {
         : null}
 
       <div class="actions">
-        <button type="button" class="btn" disabled=${isHeld} onClick=${onClose}>${busy && slow ? 'Close' : 'Cancel'}</button>
+        <button type="button" class="btn" disabled=${Boolean(busy) && !slow} onClick=${onClose}>${slow ? 'Close' : 'Cancel'}</button>
         ${technical && request.canDryRun && !dryResult
           ? html`
               <button type="button" class="btn" disabled=${Boolean(busy)}

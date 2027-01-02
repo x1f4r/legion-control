@@ -7,7 +7,7 @@ import { describeGaps, joinNames, readFrom, unexplainedFailures } from '../../li
 import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite, splitRoleDescription } from '../../lib/settings.js';
 import { CutOff, Notice, Sheet, UnreadNotice, useCutOff } from '../common.js';
 import { ChoiceList, Outcome } from '../connection-parts.js';
-import { sayLate, SLOW_MS, useReadAgain } from '../kept.js';
+import { sayLate, useReadAgain, useSlow } from '../kept.js';
 
 export { ChoiceList };
 
@@ -172,7 +172,7 @@ export function Headline({ level = 'ok', busy = false, children, action = null }
  */
 export function FormSheet({ title, submit, onSubmit, onClose, onDone = onClose, quiet = false, children, ready = true, locked = false }) {
   const [busy, setBusy] = useState(false);
-  const [slow, setSlow] = useState(false);
+  const slow = useSlow(busy);
   const [error, setError] = useState(null);
   const alive = useRef(true);
   const form = useRef(null);
@@ -187,9 +187,7 @@ export function FormSheet({ title, submit, onSubmit, onClose, onDone = onClose, 
     e.preventDefault();
     if (busy || locked || !ready) return;
     setBusy(true);
-    setSlow(false);
     setError(null);
-    const timer = setTimeout(() => setSlow(true), SLOW_MS);
     try {
       if ((await onSubmit()) === false) return;
       if (alive.current) onDone();
@@ -198,7 +196,6 @@ export function FormSheet({ title, submit, onSubmit, onClose, onDone = onClose, 
       if (alive.current) setError(err);
       else sayLate(`“${title}” did not work.`, err);
     } finally {
-      clearTimeout(timer);
       if (alive.current) setBusy(false);
     }
   }
@@ -209,7 +206,7 @@ export function FormSheet({ title, submit, onSubmit, onClose, onDone = onClose, 
         <fieldset disabled=${busy || locked}>${children}</fieldset>
         <${Outcome} of=${error}><${Notice} error=${error} /><//>
         <div class="actions">
-          <button type="button" class="btn" disabled=${isHeld} onClick=${onClose}>${busy && slow ? 'Close' : 'Cancel'}</button>
+          <button type="button" class="btn" disabled=${isHeld} onClick=${onClose}>${slow ? 'Close' : 'Cancel'}</button>
           <button type="submit" class="btn primary" disabled=${busy || locked || !ready}
             aria-busy=${busy ? 'true' : undefined}>
             ${submit}

@@ -28,7 +28,7 @@ import { mayWake } from '../lib/wake.js';
 import { useMenu } from './files-menu.js';
 import { Choices, Notice, Sheet, UnreadNotice, writeClipboard } from './common.js';
 import { FileName, FileNameList, FileNameSingle } from './file-name.js';
-import { sayLate, SLOW_MS } from './kept.js';
+import { sayLate, useSlow } from './kept.js';
 
 function safeStorage() {
   try {
@@ -45,7 +45,7 @@ function safeStorage() {
  */
 function useCommit(onClose) {
   const [busy, setBusy] = useState(false);
-  const [slow, setSlow] = useState(false);
+  const slow = useSlow(busy);
   const [error, setError] = useState(null);
   const shown = useRef(true);
   useLayoutEffect(() => () => {
@@ -57,16 +57,14 @@ function useCommit(onClose) {
     setError,
     close: busy && !slow ? () => {} : onClose,
     cancel: html`
-      <button type="button" class="btn" disabled=${busy && !slow} onClick=${onClose}>${busy && slow ? 'Close' : 'Cancel'}</button>
+      <button type="button" class="btn" disabled=${busy && !slow} onClick=${onClose}>${slow ? 'Close' : 'Cancel'}</button>
     `,
     closeIfShown: () => shown.current && onClose(),
     /** Whether `work` succeeded. `failed` says what did not happen, for when nobody sees the sheet. */
     async commit(failed, work) {
       if (busy) return false;
       setBusy(true);
-      setSlow(false);
       setError(null);
-      const timer = setTimeout(() => setSlow(true), SLOW_MS);
       try {
         await work();
         return true;
@@ -75,7 +73,6 @@ function useCommit(onClose) {
         else sayLate(failed, err);
         return false;
       } finally {
-        clearTimeout(timer);
         setBusy(false);
       }
     },
