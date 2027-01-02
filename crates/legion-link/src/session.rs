@@ -15,7 +15,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use legion_proto::{
@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::relay_gate::{Frame, FrameWriteError, RelayGate};
@@ -63,9 +64,10 @@ pub fn cancel_reply_timeout(hops: u32) -> Duration {
 const CLOSE_GRACE: Duration = Duration::from_millis(500);
 /// Bounded wait for process exit + stderr drain when a pipe closes unexpectedly.
 pub(crate) const EXIT_COLLECT_WAIT: Duration = Duration::from_secs(1);
-/// How long a request that broke off waits for the far side's last word, which says whether it was
-/// taken at all: a refusal can still be on its way when writing the request fails. Only for a
-/// session opened with [`Session::open_known`], as no other transport knows such a word.
+/// How long a session that broke off or is closed waits for the far side's last word, which says
+/// whether its requests were taken at all: a refusal can still be on its way when writing a request
+/// fails. Only for a session opened with [`Session::open_known`], as no other transport knows such a
+/// word.
 const LAST_WORD_WAIT: Duration = Duration::from_secs(2);
 
 /// Lifecycle handle for the underlying transport backing a [`Session`] (such as a child process
@@ -202,11 +204,16 @@ pub struct Session {
     transport: Arc<tokio::sync::Mutex<Option<BoxHandle>>>,
     stream_opener: Option<Arc<dyn crate::content::StreamOpener>>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
-    /// Cancelled once the far side says nothing more, so that nobody goes on writing to it.
+    /// Cancelled once the far side says nothing more or the session is closed, so that nobody goes on
+    /// writing to it.
     silent: CancellationToken,
+    /// Cancelled once the reader has told every call what became of it.
+    read_out: CancellationToken,
     /// Why the far side took nothing of what had no answer when it ended.
     refusal: Arc<Mutex<Option<ErrorBody>>>,
     last_word_wait: Duration,
+    /// Set when the session breaks off or is closed.
+    last_word_by: OnceLock<Instant>,
     tools_cache: tokio::sync::Mutex<HashMap<String, Effect>>,
     tool_cache: Mutex<Option<Arc<dyn ToolCache>>>,
     /// The hash the far side's list of tools goes by, as far as it is known.
@@ -475,8 +482,9 @@ impl Session {
         let transport_arc = Arc::new(tokio::sync::Mutex::new(handle));
         let silent = CancellationToken::new();
         let refusal = Arc::default();
+        let read_out = CancellationToken::new();
 
-        let reader_handle = tokio::spawn(reader_loop(
+        let reading = reader_loop(
             reader,
             machine.to_owned(),
             info.hello.version.clone(),
@@ -489,7 +497,12 @@ impl Session {
             silent.clone(),
             Arc::clone(&refusal),
             last_word_wait.max(EXIT_COLLECT_WAIT),
-        ));
+        );
+        let at_its_end = read_out.clone().drop_guard();
+        let reader_handle = tokio::spawn(async move {
+            reading.await;
+            drop(at_its_end);
+        });
 
         Session {
             machine: machine.to_owned(),
@@ -504,8 +517,10 @@ impl Session {
             stream_opener,
             reader_task: Mutex::new(Some(reader_handle)),
             silent,
+            read_out,
             refusal,
             last_word_wait,
+            last_word_by: OnceLock::new(),
             tools_cache: tokio::sync::Mutex::default(),
             tool_cache: Mutex::default(),
             tools_hash: Mutex::default(),
@@ -956,8 +971,15 @@ impl Session {
         &self,
         reply: &mut oneshot::Receiver<Result<Value, CallError>>,
     ) -> Option<Result<Value, CallError>> {
-        let waited = tokio::time::timeout(self.last_word_wait, reply).await;
-        waited.ok()?.ok()
+        timeout_at(self.last_word_by(), reply).await.ok()?.ok()
+    }
+
+    /// Until when the far side may still say what became of the calls. The time runs from the first
+    /// one who asks, so a session that broke off is not waited for once more when it is closed.
+    fn last_word_by(&self) -> Instant {
+        *self
+            .last_word_by
+            .get_or_init(|| Instant::now() + self.last_word_wait)
     }
 
     async fn send_cancel(&self, target_id: &Id) {
@@ -974,40 +996,57 @@ impl Session {
             return;
         };
         line.push('\n');
-        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        let sent = tokio::time::timeout(Duration::from_secs(2), async {
             let mut stdin_guard = self.stdin.lock().await;
             if let Some(writer) = stdin_guard.as_mut()
                 && writer.write_all(line.as_bytes()).await.is_ok()
             {
                 let _ = writer.flush().await;
             }
-        })
-        .await;
+        });
+        tokio::select! {
+            biased;
+            _ = sent => {}
+            () = self.silent.cancelled() => {}
+        }
     }
 
     /// Closes stdin to signal EOF, waits briefly for clean exit, and closes the underlying
     /// transport if it has not exited.
+    ///
+    /// No call outlives its session. One that still waits for its answer ends as
+    /// [`CallError::LostInFlight`], or as [`CallError::NotWritten`] if nothing of it was written or
+    /// if the far side still says in time that it took nothing
+    /// ([`TransportHandle::nothing_ran`]).
     pub async fn close(&self) {
         self.alive.store(false, Ordering::Release);
-        {
-            let mut guard = self.stdin.lock().await;
-            guard.take();
+        let last_word_by = self.last_word_by();
+        // Whoever is stuck writing gives the writer back.
+        self.silent.cancel();
+        self.stdin.lock().await.take();
+        if !self.last_word_wait.is_zero() {
+            // The reader finds out what became of the calls only while it has the transport to ask.
+            self.stop_reading(last_word_by).await;
         }
-        let handle = {
-            let mut guard = self.transport.lock().await;
-            guard.take()
-        };
+        let handle = self.transport.lock().await.take();
         if let Some(handle) = handle {
             handle.close(CLOSE_GRACE).await;
         }
-        let reader = self
-            .reader_task
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(task) = reader {
-            task.abort();
+        // What the far side said before it went away still counts.
+        self.stop_reading(Instant::now() + CLOSE_GRACE).await;
+    }
+
+    /// Ends the reader, and every call that it leaves without an answer. While there is such a call,
+    /// it may read on until this time.
+    async fn stop_reading(&self, by: Instant) {
+        if !lock(&self.pending).is_empty() {
+            let _ = timeout_at(by, self.read_out.cancelled()).await;
         }
+        if let Some(reader) = lock(&self.reader_task).take() {
+            reader.abort();
+        }
+        // A call whose entry is gone knows that no answer comes any more.
+        lock(&self.pending).clear();
     }
 
     fn dead_session_error(&self, after_write: bool) -> ErrorBody {

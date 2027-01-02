@@ -22,7 +22,9 @@ use legion_wire::{
     Code, Frame, FrameReader, FrameWriter, StreamIo, Zip, canonical_tools, tag, tools_hash,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
+};
 use tokio::task::JoinHandle;
 
 fn hello_of(node: &str) -> HelloResult {
@@ -85,6 +87,14 @@ async fn within<T>(what: &str, work: impl Future<Output = T>) -> T {
 }
 
 async fn call(session: &Session, args: Value) -> Result<Value, CallError> {
+    call_until(session, args, CancellationToken::new()).await
+}
+
+async fn call_until(
+    session: &Session,
+    args: Value,
+    cancel: CancellationToken,
+) -> Result<Value, CallError> {
     let params = CallParams {
         tool: "t.run".to_owned(),
         args,
@@ -93,7 +103,7 @@ async fn call(session: &Session, args: Value) -> Result<Value, CallError> {
         hops: 0,
     };
     session
-        .call(params, CancellationToken::new(), EventSink::discard(), None)
+        .call(params, cancel, EventSink::discard(), None)
         .await
 }
 
@@ -334,6 +344,39 @@ impl TransportHandle for Plain {
     }
 }
 
+/// A session over two pipes that know nothing of each other, and the end that the far side writes to.
+/// If it is not `known` who is there, they say hello first, as over ssh.
+async fn over_pipes<R, W>(
+    known: bool,
+    near: (R, W),
+    mut far_out: DuplexStream,
+) -> (Session, DuplexStream)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let ((reader, writer), hello) = (near, hello_of("tower"));
+    if known {
+        let session = Session::open_known(reader, writer, Box::new(Plain), "tower", None, hello);
+        return (session, far_out);
+    }
+    let hello = json!({"jsonrpc": "2.0", "id": 1, "result": hello});
+    let hello = format!("{hello}\n");
+    far_out.write_all(hello.as_bytes()).await.unwrap();
+    let limit = Duration::from_secs(5);
+    let cancel = CancellationToken::new();
+    let session = Session::open_transport(
+        reader,
+        writer,
+        Box::new(Plain),
+        "tower",
+        None,
+        limit,
+        cancel,
+    );
+    (session.await.unwrap(), far_out)
+}
+
 #[tokio::test(start_paused = true)]
 async fn over_ssh_a_write_that_failed_is_reported_at_once_as_before() {
     let (near, mut far) = tokio::io::duplex(1024);
@@ -368,15 +411,27 @@ async fn over_ssh_a_write_that_failed_is_reported_at_once_as_before() {
 #[tokio::test(start_paused = true)]
 async fn a_far_side_that_gives_no_reason_is_not_waited_for_longer_than_two_seconds() {
     let (session, far) = over_a_stream();
-    // It takes nothing more, and keeps the stream open without a word.
-    drop(far.recv);
-    let started = tokio::time::Instant::now();
-    let error = call(&session, large()).await.unwrap_err();
-    assert!(matches!(error, CallError::LostInFlight(_)), "{error:?}");
-    let took = started.elapsed();
+    let mut frames = FrameReader::new(far.recv);
+    let small = call(&session, json!({}));
+    let rest = async {
+        // It takes nothing more, and keeps the stream open without a word.
+        request(&mut frames).await.unwrap();
+        drop(frames);
+        let started = tokio::time::Instant::now();
+        let error = call(&session, large()).await.unwrap_err();
+        assert!(matches!(error, CallError::LostInFlight(_)), "{error:?}");
+        let two_seconds = Duration::from_secs(2)..Duration::from_millis(2500);
+        let took = started.elapsed();
+        assert!(two_seconds.contains(&took), "{took:?}");
+        // They were for the other call as well.
+        session.close().await;
+        let took = started.elapsed();
+        assert!(two_seconds.contains(&took), "{took:?}");
+    };
+    let (error, ()) = within("the other call", async { tokio::join!(small, rest) }).await;
     assert!(
-        (Duration::from_secs(2)..Duration::from_millis(2500)).contains(&took),
-        "{took:?}"
+        matches!(error, Err(CallError::LostInFlight(_))),
+        "{error:?}"
     );
     drop(far.send);
 }
@@ -395,6 +450,133 @@ async fn a_request_that_nobody_takes_ends_with_the_side_that_answers() {
     drop(far_out);
     let error = within("the call", asked).await.unwrap().unwrap_err();
     assert!(matches!(error, CallError::LostInFlight(_)), "{error:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_is_closed_still_hears_why_nothing_ran() {
+    let (session, far) = over_a_stream();
+    let far = async move {
+        let mut frames = FrameReader::new(far.recv);
+        request(&mut frames).await.unwrap();
+        // It takes nothing of the second request, and says only later that it took none at all.
+        drop(frames);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut out = FrameWriter::new(far.send, Zip::Off);
+        let _ = out.send(refusal(false)).await;
+        let _ = out.finish().await;
+    };
+    // As the pool does it with a session that is over, for the sake of the next call.
+    let close = async {
+        while session.is_alive() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        session.close().await;
+    };
+    let small = call(&session, json!({}));
+    let large = call(&session, large());
+    let (small, large, (), ()) = within("closing the session", async {
+        tokio::join!(small, large, far, close)
+    })
+    .await;
+    for (name, result) in [("small", small), ("large", large)] {
+        let Err(CallError::NotWritten(error)) = result else {
+            panic!("{name}: {result:?}");
+        };
+        assert_eq!(error.message, "All 64 places are taken.", "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_comes_while_the_session_is_closed_still_counts() {
+    for known in [true, false] {
+        let (from_far, far_out) = tokio::io::duplex(1024);
+        let (to_far, far_in) = tokio::io::duplex(1024);
+        let (session, mut far_out) = over_pipes(known, (from_far, to_far), far_out).await;
+        let far = async move {
+            let mut lines = BufReader::new(far_in).lines();
+            if !known {
+                lines.next_line().await.unwrap();
+            }
+            let asked = lines.next_line().await.unwrap().unwrap();
+            let asked: Value = serde_json::from_str(&asked).unwrap();
+            // It answers when it hears that nothing more is asked.
+            assert_eq!(lines.next_line().await.unwrap(), None);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let reply = json!({"jsonrpc": "2.0", "id": asked["id"], "result": {"done": true}});
+            let reply = format!("{reply}\n");
+            let _ = far_out.write_all(reply.as_bytes()).await;
+        };
+        let close = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            session.close().await;
+        };
+        let (reply, (), ()) = within("the call", async {
+            tokio::join!(call(&session, json!({})), far, close)
+        })
+        .await;
+        assert_eq!(reply.unwrap(), json!({"done": true}), "known: {known}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_call_outlives_its_session() {
+    for known in [true, false] {
+        // What the call does when the session is closed. The far side reads nothing and says nothing.
+        for (does, size) in [("waits", 0), ("writes", 4096), ("cancels", 900)] {
+            let (from_far, far_out) = tokio::io::duplex(1024);
+            let (to_far, mut far_in) = tokio::io::duplex(1024);
+            let (session, _far_out) = over_pipes(known, (from_far, to_far), far_out).await;
+            if !known {
+                far_in
+                    .read_buf(&mut Vec::with_capacity(1024))
+                    .await
+                    .unwrap();
+            }
+            let cancel = CancellationToken::new();
+            let text = json!({"text": "x".repeat(size)});
+            let first = async {
+                let result = call_until(&session, text, cancel.clone()).await;
+                (result, tokio::time::Instant::now())
+            };
+            let close = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if does == "cancels" {
+                    // There is no room left for saying so.
+                    cancel.cancel();
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let started = tokio::time::Instant::now();
+                session.close().await;
+                started
+            };
+            let second = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                match does {
+                    "writes" => Some(call(&session, json!({})).await),
+                    _ => None,
+                }
+            };
+            let name = format!("known: {known}, {does}");
+            let ((first, ended), started, second) =
+                within(&name, async { tokio::join!(first, close, second) }).await;
+            assert!(
+                matches!(first, Err(CallError::LostInFlight(_))),
+                "{name}: {first:?}"
+            );
+            // The one that waited for its turn to be written knows that it was not.
+            assert!(
+                matches!(second, None | Some(Err(CallError::NotWritten(_)))),
+                "{name}: {second:?}"
+            );
+            let limit = Duration::from_millis(if known { 2100 } else { 600 });
+            for (what, took) in [
+                ("the call", ended.duration_since(started)),
+                ("closing", started.elapsed()),
+            ] {
+                assert!(took <= limit, "{name}: {what} took {took:?}");
+            }
+        }
+    }
 }
 
 /// Numbers that are the same in every run.
