@@ -4,6 +4,7 @@
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { CodeText, CutOff, Loading, MachineName, Notice, PassingNote, SwipeRow, UnreadNotice, useCutOff } from './common.js';
+import { FileNameSingle } from './file-name.js';
 import {
   Facts,
   findTool,
@@ -21,7 +22,7 @@ import { PairFlow, usePairing } from './pair-flow.js';
 import { PairingAccess } from './start.js';
 import { describePlan, joinNames, makeSure, planRow, readCopies, readFrom, summarizeSync, syncArgs } from '../lib/manage.js';
 import { describePlainPermissions } from '../lib/activity.js';
-import { formatRelativeTime } from '../lib/format.js';
+import { formatRelativeTime, shortName } from '../lib/format.js';
 import { goUp } from '../lib/history.js';
 import { describeRoleAccess } from '../lib/schema.js';
 import {
@@ -338,8 +339,8 @@ function MachinePage({
           ['Status', reach === 'asking' ? null : REACH_WORD[reach]],
           ['Access', whoami ? `${describePlainPermissions(whoami, live.tools || tools)}${asOf(entry)}` : live.unread && reach === 'on' ? 'Could not be read' : null],
           ['Connection', change ? null : isFirst && route.kind !== 'relay' ? `${route.short}, used first` : route.short],
-          ['Learned from', entry.learned_from],
-          ['Signed in as', whoami?.principal || entry.principal],
+          ['Learned from', nameValue(entry.learned_from)],
+          ['Signed in as', nameValue(whoami?.principal || entry.principal)],
           technical && ['Role', whoami?.role || entry.role],
           technical && ['Via', entry.via],
           technical && ['Origin', entry.origin],
@@ -499,7 +500,7 @@ function DevicePage({
       own ? 'You would have to pair it again.' : '',
     ];
     onRequestConfirm({
-      title: `Remove ${device.name}?`,
+      title: `Remove ${shortName(device.name)}?`,
       summary: [own ? 'That is this device.' : '', now, ...more].filter(Boolean).join(' '),
       confirmLabel: 'Remove',
       danger: true,
@@ -655,6 +656,9 @@ function machineReach(entry, snapshot, nodeInfo) {
   if (!seen || seen.asking || seen.status === 'asking') return 'asking';
   return seen.reachable ? 'on' : 'off';
 }
+
+/** A name as a value on a page of its own. */
+const nameValue = (name) => name && html`<${FileNameSingle} name=${name} lines=${3} />`;
 
 const REACH_WORD = { on: 'On', off: 'Off', asking: 'Checking', silent: 'Not reachable' };
 
@@ -830,9 +834,9 @@ export function ConnectionsPage({
 
   function forget(name) {
     onRequestConfirm({
-      title: isApp ? `Forget ${name}?` : `Forget this ${deviceNoun}?`,
+      title: isApp ? `Forget ${shortName(name)}?` : `Forget this ${deviceNoun}?`,
       summary: isApp
-        ? `This ${deviceNoun} loses its connection to ${name} until you pair it again.`
+        ? `This ${deviceNoun} loses its connection to ${shortName(name)} until you pair it again.`
         : `This ${deviceNoun} will need a token again to connect.`,
       confirmLabel: isApp ? 'Forget connection' : `Forget this ${deviceNoun}`,
       danger: isApp,
@@ -863,7 +867,7 @@ export function ConnectionsPage({
       if (hereRef.current !== here) return;
       const document = 'devices.toml';
       onRequestConfirm({
-        title: `Share the device list with ${to}?`,
+        title: `Share the device list with ${shortName(to)}?`,
         summary: html`<${Lines} of=${describePlan(planRow(sum, to, { document, move: 'send' }), sum)} />`,
         confirmLabel: 'Share',
         danger: false,
@@ -1109,7 +1113,7 @@ export function ConnectionsPage({
       ${canList || canInvite
         ? html`
             <section>
-              <h2 class="label">Devices that can use ${node || 'this machine'}</h2>
+              <h2 class="label">Devices that can use ${shortName(node) || 'this machine'}</h2>
               ${devices.length > 0 || invites.length > 0
                 ? html`
                     <div class="list">
@@ -1117,7 +1121,7 @@ export function ConnectionsPage({
                         (inv) => html`
                           <div class="row value-row" key=${inv.id}>
                             <span class="row-pair">
-                              <span class="title" dir="auto">${inviteName(inv)}</span>
+                              <${FileNameSingle} className="title fn-title" name=${inviteName(inv)} lines=${2} />
                               <span class="value">Invite, ${inviteTimeLeft(inv.expires)}</span>
                             </span>
                             ${canRemove

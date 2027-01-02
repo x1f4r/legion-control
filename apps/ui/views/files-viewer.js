@@ -37,7 +37,7 @@ import { TEXT_CHUNK_BYTES, textPage } from '../lib/text-reader.js';
 import { followTransfers } from '../lib/transfers.js';
 import { isSilence } from '../lib/fleet.js';
 import { afterSheets } from '../lib/history.js';
-import { formatBytePair, formatBytes, formatRelativeTime } from '../lib/format.js';
+import { formatBytePair, formatBytes, formatRelativeTime, shortName } from '../lib/format.js';
 import { createFullscreenController, formatSpeed, PLAYBACK_SPEEDS, queueNeighbors } from '../lib/player.js';
 import { Choices, CutOff, Meter, Sheet, useAskAgain, useCutOff, useLongWait, writeClipboard } from './common.js';
 import { FileNameSingle } from './file-name.js';
@@ -2023,7 +2023,7 @@ export function FilesViewer({
     if (activeOpen.status === 'paused') {
       return activeOpen.pausedReason === 'wifi_only' ? 'Paused until Wi-Fi.' : 'Paused.';
     }
-    if (activeOpen.isWaiting) return `Waiting for ${machine}.`;
+    if (activeOpen.isWaiting) return `Waiting for ${shortName(machine)}.`;
     if (activeOpen.bytesTotal > 0) {
       const done = activeOpen.bytesDone > 0;
       return `Getting it ready… ${
@@ -2212,7 +2212,7 @@ export function FilesViewer({
     const probe = notFoundProbe.key === fileKey ? notFoundProbe : { parentExists: false, nearestParent: null };
     const findHref = buildFindItHref(machine, path, { searchRoot: probe.nearestParent || '~' });
     const where = directParent !== '~' ? `in ${formatPathForDisplay(directParent, { technical })} on` : 'on';
-    return renderCard(`No longer ${where} ${machine}.`, {
+    return renderCard(`No longer ${where} ${shortName(machine)}.`, {
       actions: [
         {
           key: 'find',
@@ -2284,14 +2284,14 @@ export function FilesViewer({
     if (sealCard) return renderFileCard(sealCard.body, again);
     if (err.code === 'unsupported' || err.code === 'needs_newer_legion') {
       return renderFileCard(
-        `Legion on ${machine} needs an update to ${verb} ${thing === 'picture' ? 'pictures' : thing} here.`,
+        `Legion on ${shortName(machine)} needs an update to ${verb} ${thing === 'picture' ? 'pictures' : thing} here.`,
         { hint },
       );
     }
     if (err.code === 'decode') {
       return renderFileCard(`This ${deviceNoun} can't ${verb} this kind of ${thing}.`, { hint });
     }
-    return renderFileCard(words(`Can't reach ${machine} right now.`), again);
+    return renderFileCard(words(`Can't reach ${shortName(machine)} right now.`), again);
   }
 
   function renderWaiting() {
@@ -2665,7 +2665,7 @@ export function FilesViewer({
                       ${[
                         ...facts,
                         effectiveEntry.mtime ? `changed ${formatRelativeTime(effectiveEntry.mtime)}` : null,
-                        `on ${machine}`,
+                        `on ${shortName(machine)}`,
                       ]
                         .filter(Boolean)
                         .join(', ')}

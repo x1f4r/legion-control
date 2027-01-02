@@ -11,7 +11,7 @@ import { formatFriendlyRelativeTime } from '../lib/activity.js';
 import { createAttentionTracker } from '../lib/attention.js';
 import { isSealRefusal } from '../lib/errors.js';
 import { ACTION_TIMEOUT_MS, callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
-import { busyReasonLabel, formatBusyReasonLine, formatBytes, osLabel } from '../lib/format.js';
+import { busyReasonLabel, formatBusyReasonLine, formatBytes, osLabel, shortName } from '../lib/format.js';
 import {
   ALL_PROGRAMS_LIMIT,
   OVERVIEW_POLL_MS,
@@ -235,7 +235,7 @@ function ProgramSheet({
 
   const protection = program.protection || null;
   const shown = asked || program;
-  const title = shown.count > 1 ? `${shown.name} × ${shown.count}` : shown.name;
+  const title = shown.count > 1 ? `${shortName(shown.name)} × ${shown.count}` : shortName(shown.name);
   const members = Array.isArray(program.members) ? program.members : [];
   const pidList = members.map((m) => m.pid).filter((p) => Number.isFinite(p));
   const liveTargets = stopSnapshot(program).targets;
@@ -348,7 +348,7 @@ function ProgramSheet({
             aria-busy=${sending ? 'true' : undefined}
             onClick=${() => sendStop(asked.targets, false)}
           >
-            ${confirm.button}
+            <span>${confirm.button}</span>
           </button>
         </div>
       <//>
@@ -388,7 +388,7 @@ function ProgramSheet({
           ${program.user
             ? html`
                 <dt>${technical ? 'user' : 'Running as'}</dt>
-                <dd>${program.user}</dd>
+                <dd>${shortName(program.user)}</dd>
               `
             : null}
           ${technical && program.cmd
@@ -572,7 +572,7 @@ function AllProgramsSheet({ procs, limit, sys, sort, sorts, onSort, onOpen, onCl
 function DisksSheet({ machine, sys, technical, onClose }) {
   const rows = allDiskRows(sys, { technical });
   return html`
-    <${Sheet} title=${`Storage on ${machine.name}`} onClose=${onClose}>
+    <${Sheet} title=${`Storage on ${shortName(machine.name)}`} onClose=${onClose}>
       <div class="ov-rows">
         <div class="ov-capacity">
           ${rows.map((row) => html`<${CapacityLine} key=${row.id} line=${row} />`)}
@@ -587,7 +587,7 @@ function DisksSheet({ machine, sys, technical, onClose }) {
 
 function NotReportedSheet({ machine, items, technical, onClose }) {
   return html`
-    <${Sheet} title=${`What ${machine.name} does not report`} onClose=${onClose}>
+    <${Sheet} title=${`What ${shortName(machine.name)} does not report`} onClose=${onClose}>
       <div class="list">
         ${items.map(
           (item) => html`

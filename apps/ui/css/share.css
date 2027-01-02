@@ -435,6 +435,10 @@
   text-align: center;
 }
 
+.share-bar .btn > span {
+  overflow-wrap: anywhere;
+}
+
 .share-live {
   position: absolute;
   width: 1px;

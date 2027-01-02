@@ -6,10 +6,11 @@ import { Icon } from '../icons.js';
 import { Choices, CopyButton, Notice } from './common.js';
 import { Facts, ValueRow } from './connection-parts.js';
 import { ConnectionsPage } from './connections.js';
-import { PaneName } from './file-name.js';
+import { FileNameSingle, PaneName } from './file-name.js';
 import { sayLate } from './kept.js';
 import { ManageScreen } from '../lazy.js';
 import { SplitView } from './split-view.js';
+import { shortName } from '../lib/format.js';
 import { findActionById, hasManageScreen } from '../lib/actions.js';
 import { FLEET_PAGES, PAGE_PARENTS, routeHref } from '../lib/route.js';
 import {
@@ -281,7 +282,7 @@ function UpdateSettings({
       rows=${[
         [updater ? 'This app' : 'Interface', version],
         [
-          nodeInfo?.node || 'Connected machine',
+          nodeInfo?.node ? html`<${FileNameSingle} name=${nodeInfo.node} lines=${2} />` : 'Connected machine',
           `${nodeInfo?.version || 'unknown'}${technical && nodeInfo?.build ? ` (${nodeInfo.build})` : ''}`,
         ],
         technical && ['Protocol', String(nodeInfo?.protocol ?? 1)],
@@ -305,8 +306,8 @@ function connectionsValue(linkState, link) {
     nodes.some((n) => n.identity_changed || isReservedNameConnection(n)) ||
     (linkState?.disagreements || []).length > 0;
   if (review) return { value: 'Needs review', warn: true };
-  if (link?.kind !== 'app') return { value: nodes[0]?.node || '', warn: false };
-  return { value: nodes.length === 1 ? nodes[0].node : '', warn: false };
+  if (link?.kind !== 'app') return { value: shortName(nodes[0]?.node), warn: false };
+  return { value: nodes.length === 1 ? shortName(nodes[0].node) : '', warn: false };
 }
 
 function updatesValue(link, updateState) {

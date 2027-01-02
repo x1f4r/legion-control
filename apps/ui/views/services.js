@@ -6,6 +6,7 @@ import { keepState, sayLate } from './kept.js';
 import { plainErrorMessage } from '../lib/errors.js';
 import { callWithTimeout, isSilence, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { Menu, MoreButton } from './menu.js';
+import { FileNameSingle } from './file-name.js';
 
 const FILTER_FROM = 9;
 const FILTER_WAIT_MS = 200;
@@ -263,7 +264,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
                         >
                           <span class=${machine.unanswered ? 'dot off' : DOTS[svc.state] || 'dot asking'} aria-hidden="true"></span>
                           <span class="body">
-                            <span class="title">${nameOf(svc, technical)}</span>
+                            <${FileNameSingle} className="title fn-title" name=${nameOf(svc, technical)} lines=${2} />
                             <span class="sub">${facts.join(', ')}</span>
                           </span>
                         </button>

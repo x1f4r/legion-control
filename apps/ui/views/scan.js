@@ -1,6 +1,7 @@
 // Scanning an invite with the camera of a computer. Phones have a scanner of their own.
 
 import { cameraProblem, readSquare, lumaBase64, openCamera, readPickedCamera, writePickedCamera } from '../lib/camera.js';
+import { shortName } from '../lib/format.js';
 import { inviteTargetNode } from '../lib/pairing.js';
 import { html, render, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Sheet } from './common.js';
@@ -109,7 +110,7 @@ function ScanSheet({ readFrame, openImage, onDone }) {
   // A picture can come from anyone, so its target is named before it is used.
   if (fromImage) {
     return html`
-      <${Sheet} title=${`Pair with ${inviteTargetNode(fromImage) || 'this machine'}?`} step="image" onBack=${() => setFromImage('')}
+      <${Sheet} title=${`Pair with ${shortName(inviteTargetNode(fromImage)) || 'this machine'}?`} step="image" onBack=${() => setFromImage('')}
         onClose=${() => onDone('')}>
         <div class="actions">
           <button type="button" class="btn" onClick=${() => setFromImage('')}>Cancel</button>

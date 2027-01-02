@@ -3,6 +3,7 @@
 import { html, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { routeHref } from '../lib/route.js';
 import { splitRoleDescription } from '../lib/settings.js';
+import { FileNameSingle } from './file-name.js';
 
 export const LIST_HREF = routeHref({ section: 'settings', page: 'connections' });
 
@@ -33,8 +34,8 @@ export function Facts({ rows }) {
   return html`
     <dl class="facts">
       ${shown.map(
-        ([name, value, opts]) => html`
-          <div key=${name}>
+        ([name, value, opts], i) => html`
+          <div key=${i}>
             <dt>${name}</dt>
             <dd class=${opts?.mono ? 'mono' : undefined}>${value}</dd>
           </div>
@@ -54,7 +55,7 @@ export function ValueRow({ href, title, value, warn = false, lead = null, select
     >
       ${lead}
       <span class="row-pair">
-        <span class="title" dir="auto">${title}</span>
+        <span class="title" dir="auto">${typeof title === 'string' ? html`<${FileNameSingle} name=${title} lines=${2} />` : title}</span>
         ${value ? html`<span class=${warn ? 'value warn' : 'value'}>${value}</span>` : null}
       </span>
       <span class="chev" aria-hidden="true">›</span>

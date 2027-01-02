@@ -5,6 +5,7 @@ import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../
 import { Icon } from '../icons.js';
 import { jumpIndex, searchJump } from '../lib/actions.js';
 import { routeHref } from '../lib/route.js';
+import { FileNameSingle } from './file-name.js';
 
 const GROUPS = ['Machines', 'Places', 'Actions'];
 
@@ -82,7 +83,7 @@ export function JumpList({ index, allowedSet, onChoose, onClose = null, autoFocu
         <span class="jump-mark" aria-hidden="true">
           ${entry.dot ? html`<span class=${entry.dot}></span>` : html`<${Icon} name=${entry.icon} />`}
         </span>
-        <span class=${entry.mono ? 'jump-name mono' : 'jump-name'}>${entry.title}</span>
+        <${FileNameSingle} className=${entry.mono ? 'jump-name mono' : 'jump-name'} name=${entry.title} lines=${2} />
         ${entry.detail ? html`<span class="jump-detail">${entry.detail}</span>` : null}
       </div>
     `;

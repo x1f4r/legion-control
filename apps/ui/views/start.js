@@ -4,6 +4,7 @@
 import { html, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import { READ_MS, within } from '../lib/errors.js';
+import { shortName } from '../lib/format.js';
 import { Notice } from './common.js';
 import { CommandLine, PairFlow, usePairing } from './pair-flow.js';
 
@@ -205,11 +206,11 @@ function TokenScreen({ link, linkState, onConnected }) {
   }
 
   return html`
-    <${StartPage} title=${`Connect to ${node}`} lede="This browser needs a token from it.">
+    <${StartPage} title=${`Connect to ${shortName(node)}`} lede="This browser needs a token from it.">
       <form class="pair" onSubmit=${onSubmit}>
         <ol class="steps">
           <li>
-            <p>On ${node}, run</p>
+            <p>On ${shortName(node)}, run</p>
             <${CommandLine} text="legion token.add phone phone" />
           </li>
           <li>
@@ -236,7 +237,7 @@ function TokenScreen({ link, linkState, onConnected }) {
           <summary>The token's role decides what this browser may do.</summary>
           <p>
             In the command, the first word names the token and the second says who it acts as.
-            ${node} keeps a record of what is done with it. Removing the token there locks this
+            ${shortName(node)} keeps a record of what is done with it. Removing the token there locks this
             browser out at once.
           </p>
         </details>

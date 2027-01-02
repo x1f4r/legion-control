@@ -8,6 +8,7 @@ import { Menu, MoreButton } from './menu.js';
 import { plainErrorMessage } from '../lib/errors.js';
 import { callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { routeHref } from '../lib/route.js';
+import { LONG_LINE, shortName } from '../lib/format.js';
 
 /** The last list of each machine, so coming back to it shows something at once. */
 const seen = new Map();
@@ -83,14 +84,14 @@ export function cloneProject({ link, on, name }) {
 export function projectFacts(project) {
   if (!project.present) {
     const elsewhere = project.elsewhere || [];
-    return elsewhere.length > 0 ? `On ${elsewhere.join(', ')}` : 'Not on this machine';
+    return elsewhere.length > 0 ? `On ${elsewhere.map((name) => shortName(name)).join(', ')}` : 'Not on this machine';
   }
   const git = project.status?.git;
   const changed = (git?.changed || 0) + (git?.staged || 0);
   return [
     git?.branch,
     changed > 0 ? `${changed} changed` : null,
-    project.path,
+    shortName(project.path, LONG_LINE),
   ]
     .filter(Boolean)
     .join(', ') || project.description || '';
@@ -214,7 +215,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
           ? null
           : html`<${Loading} label="Loading projects" from=${on} />`
         : projects.length === 0
-          ? html`<div class="empty">${machine.name} has no projects.</div>`
+          ? html`<div class="empty">${shortName(machine.name)} has no projects.</div>`
           : html`
               <div class="list" ref=${listRef}>
                 ${projects.map((p) => {
