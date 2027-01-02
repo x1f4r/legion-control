@@ -398,6 +398,7 @@ browserTest(
       await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
       await sheet.getByRole('button', { name: 'Stop waiting' }).click();
       await sheet.waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => !window.history.state?.legionDialog);
       await page.evaluate(() => { window.location.hash = '#/files'; });
       await page.locator('main .row', { hasText: 'laptop' }).last().click();
       await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
