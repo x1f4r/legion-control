@@ -1252,7 +1252,7 @@ export function OverviewTab({
 
   const programsSection = showPrograms
     ? html`
-        <h2 class="label ov-using-label">Using it now</h2>
+        <h2 class=${access.known ? 'label ov-using-label' : 'label ov-using-label late'}>Using it now</h2>
         ${access.procsDenied
           ? html`
               <p class="ov-nothing">This device may not see what is running on ${machine.name}.</p>
