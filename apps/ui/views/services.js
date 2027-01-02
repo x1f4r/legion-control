@@ -3,6 +3,7 @@
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Loading, Notice, UnreadNotice } from './common.js';
 import { failedTitle, keepState, sayLate } from './kept.js';
+import { NOT_SAID } from '../lib/capabilities.js';
 import { plainErrorMessage } from '../lib/errors.js';
 import { callWithTimeout, isSilence, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { Menu, MoreButton } from './menu.js';
@@ -152,7 +153,8 @@ export function ServicesTab({ machine, away = null, link, allowedSet, technical,
   const on = machine.name;
   // Failures apart from each other: a list that loaded says nothing about the action that failed on a row.
   const { busy = null, failure = null, listError = null, answer = null, said = '' } = works.use(on, (w) => Boolean(w.busy));
-  const list = seen.get(on) || null;
+  // The rows come with their buttons.
+  const list = allowedSet === NOT_SAID ? null : seen.get(on) || null;
   const [menu, setMenu] = useState(null);
   const logReloadRef = useRef(null);
   const may = (tool) => (allowedSet ? allowedSet.has(tool) : true);

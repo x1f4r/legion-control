@@ -4,10 +4,12 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  allowedOn,
   computeFileCapabilities,
   createCapabilitiesStore,
   describeMissingFeatures,
   makeNeedsNewerLegionError,
+  NOT_SAID,
   parseUnknownFieldError,
 } from '../capabilities.js';
 import {
@@ -593,4 +595,24 @@ test('checkAccess takes over access that changed, and asks for the list again on
   };
   assert.equal(await store.checkAccess('pi'), null);
   assert.equal(store.hasTool('pi', 'fs.find'), true, 'silence takes nothing away');
+});
+
+test('what a machine allowed last holds while it is asked again', async () => {
+  const store = createCapabilitiesStore({
+    tools: async () => NEW_TOOLS,
+    call: async (tool) => (tool === 'meta.whoami' ? { role: 'member', tools: ['fs.list'] } : { version: '1', build: 'b' }),
+  });
+  const allowed = () => allowedOn({ capsStore: store, nodeInfo: { node: 'tower' }, allowedSet: new Set() }, 'pi');
+  assert.equal(allowed(), NOT_SAID);
+  await store.ensure('pi');
+  const before = [...allowed()];
+
+  store.invalidate();
+  assert.deepEqual([...allowed()], before);
+  store.ensure('pi').catch(() => {});
+  assert.deepEqual([...allowed()], before);
+  await store.ensure('pi');
+  store.syncMachineMeta('pi', { version: '2', build: 'c', reachable: true });
+  assert.deepEqual([...allowed()], before);
+  store.dispose();
 });
