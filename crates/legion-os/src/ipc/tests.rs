@@ -92,6 +92,11 @@ async fn the_other_program() {
             // Without giving anything back to the system in an orderly way.
             std::process::exit(0);
         }
+        "a word" => {
+            writer.write_all(b"a word").await.unwrap();
+            writer.shutdown().await.unwrap();
+            std::process::exit(0);
+        }
         other => panic!("{other}"),
     }
 }
@@ -148,6 +153,36 @@ async fn the_last_words_of_a_program_arrive() {
         .unwrap();
     assert!(all == last_words(), "{} bytes came", all.len());
     assert!(child.wait().unwrap().success());
+}
+
+#[tokio::test]
+async fn a_program_that_left_before_it_was_let_in_is_still_heard() {
+    let home = tempfile::tempdir().unwrap();
+    let place = home.path().join("sock");
+    let listener = LocalListener::bind(&place).unwrap();
+    for _ in 0..5 {
+        let mut programs: Vec<_> = (0..3)
+            .map(|_| {
+                another_program("the_other_program", &place, "a word")
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        // What it says fits into the system, so it waits for nobody.
+        for program in &mut programs {
+            assert!(program.wait().unwrap().success());
+        }
+        for _ in &programs {
+            let (stream, _) = soon("a program", listener.accept()).await.unwrap();
+            let (mut reader, _writer) = stream.split();
+            let mut all = Vec::new();
+            soon("its word", reader.read_to_end(&mut all))
+                .await
+                .unwrap();
+            assert_eq!(all, b"a word");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

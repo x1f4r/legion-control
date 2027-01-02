@@ -13,7 +13,6 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::unix::UCred;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::{Instant, sleep, timeout};
 
@@ -85,13 +84,12 @@ impl Listener {
                     _ => return Err(error),
                 },
             };
-            // One that is gone already may have no identity any more, and needs no answer.
-            let Ok(peer) = stream.peer_cred() else {
-                continue;
-            };
-            if is_ours(&peer) {
+            if account(&stream).is_ok_and(|uid| uid == our_uid()) {
+                // macOS has no number any more for one that is gone already, whose last words still
+                // wait here.
+                let pid = stream.peer_cred().ok().and_then(|peer| peer.pid());
                 let peer = LocalPeer {
-                    pid: peer.pid().and_then(|pid| u32::try_from(pid).ok()),
+                    pid: pid.and_then(|pid| u32::try_from(pid).ok()),
                     elevated: false,
                 };
                 return Ok((Stream::new(stream), peer));
@@ -135,7 +133,9 @@ impl Stream {
             sleep(pause).await;
             pause = longer(pause);
         };
-        if is_ours(&socket.peer_cred()?) {
+        // On macOS this fails if it has closed the connection already. Nothing was said yet, so it
+        // counts as one that does not listen any more.
+        if socket.peer_cred()?.uid() == our_uid() {
             Ok(Stream::new(socket))
         } else {
             Err(foreign(&address))
@@ -347,6 +347,21 @@ fn our_uid() -> u32 {
     nix::unistd::Uid::effective().as_raw()
 }
 
-fn is_ours(peer: &UCred) -> bool {
-    peer.uid() == our_uid()
+/// The account of the program that connected, which is known also if it is gone by now.
+#[cfg(target_vendor = "apple")]
+#[allow(unsafe_code)]
+fn account(socket: &UnixStream) -> io::Result<u32> {
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: the socket is open, and both places are valid for a number.
+    let done = unsafe { libc::getpeereid(socket.as_raw_fd(), &raw mut uid, &raw mut gid) };
+    if done == 0 {
+        Ok(uid)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn account(socket: &UnixStream) -> io::Result<u32> {
+    socket.peer_cred().map(|peer| peer.uid())
 }

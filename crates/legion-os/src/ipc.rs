@@ -191,6 +191,7 @@ impl fmt::Debug for LocalStream {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalPeer {
     /// Its number, for messages only: it may be another program's by the time somebody looks.
+    /// macOS does not know it any more once the program has left.
     pub pid: Option<u32>,
     /// On Windows, whether it has the rights of an administrator.
     pub elevated: bool,
