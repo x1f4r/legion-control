@@ -477,7 +477,7 @@ function jobWord(job, technical) {
   return !technical && state.cls === 'done' ? { label: '', cls: 'done' } : state;
 }
 
-function jobTitle(job, technical) {
+export function jobTitle(job, technical) {
   return technical ? job.command || job.name || job.id : friendlyJobName(job);
 }
 
@@ -570,7 +570,7 @@ export function ActivityRow({
         ? html`
             <span class="act-ctl">${/* The pane beside it has its Stop. */ selected
               ? null
-              : html`<${ConfirmButton} icon="stop" label="Stop" of=${spoken} onConfirm=${stop} />`}</span>
+              : html`<${ConfirmButton} icon="stop" label="Stop" of=${hasTwin && where ? `${spoken} on ${job.machine}` : spoken} onConfirm=${stop} />`}</span>
           `
         : null}
     </div>
@@ -689,7 +689,7 @@ export function ActivityGroups({
   const groups = useMemo(() => groupActivity(combineActivity(jobs, deviceTransfers)), [jobs, deviceTransfers]);
 
   // What this device does itself is known before any machine answers.
-  const waiting = jobs === null ? html`<${Loading} label="Loading activity" from=${from} />` : null;
+  const waiting = jobs === null ? html`<${Loading} label="Loading activity" rows=${groups.length ? 1 : 4} from=${from} />` : null;
   if (groups.length === 0) return waiting || html`<${Empty} title=${emptyText} action=${emptyAction}>${emptyHint}<//>`;
 
   // Names are fitted against their neighbours, so the part that differs stays in sight.

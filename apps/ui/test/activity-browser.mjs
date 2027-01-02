@@ -209,9 +209,11 @@ browserTest('a name stays whole lines when Stop takes more room, and two of one 
   for (const device of [PHONE, { ...PHONE, viewport: { width: 320, height: 568 } }]) {
     const page = await openFixture(t, device, '', () => {
       window.setup = (fx) => {
-        fx.jobs.studio = [];
         fx.jobs.tower = [...Array(8).keys()].map((i) => ({ id: `n${i}`, name: `${i} holidays copied from the camera to our backups`.slice(0, 41 + i), state: 'running', created: '2026-01-02T03:04:05Z' }));
-        fx.jobs.tower.push(...[5, 7].map((s) => ({ id: `m${s}`, name: 'make', command: `make ${s}`, state: 'running', created: `2026-01-02T03:04:0${s}Z` })));
+        const make = (s) => ({ id: `m${s}`, name: 'make', command: `make ${s}`, state: 'running', created: `2026-01-02T03:04:0${s}Z` });
+        fx.jobs.tower.push(make(5), make(7));
+        // Started on both machines at once.
+        fx.jobs.studio = [make(5)];
       };
     });
     await page.locator('.act .fn-slot[data-fn-ready="1"]').nth(5).waitFor();
@@ -226,8 +228,8 @@ browserTest('a name stays whole lines when Stop takes more room, and two of one 
     }
     const heard = await page.locator('.act', { hasText: 'make' }).evaluateAll((rows) =>
       rows.flatMap((el) => [...el.querySelectorAll('[aria-label]')].map((e) => e.getAttribute('aria-label'))));
-    assert.equal(heard.length, 4);
-    assert.equal(new Set(heard).size, 4, heard.join(' | '));
+    assert.equal(heard.length, 6);
+    assert.equal(new Set(heard).size, 6, heard.join(' | '));
     for (const words of heard) assert.match(words, /make, started .*04:0[57]/);
     assert.ok(!(await page.locator('.act a[aria-label^="1 "]').getAttribute('aria-label')).includes('started'));
   }

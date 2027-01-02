@@ -176,6 +176,20 @@ overviewTest('a busy desktop with four disks', async ({ url, browser, tracker, e
   await ctx.close();
 });
 
+overviewTest('two running tasks of one name are heard apart', async ({ url, browser, tracker, errors }) => {
+  const { ctx, page } = await openPage(browser, tracker, errors);
+  await page.goto(`${url}/?mock=multi#/machines/tower`, { waitUntil: 'domcontentloaded' });
+  await tracker.waitForLocator(page.locator('.ov-rows'), 'tower rows');
+  await page.evaluate(() => window.__LEGION_MOCK_START_JOB__('tower', 'proj:web:build'));
+  await page.waitForTimeout(1100);
+  await page.evaluate(() => window.__LEGION_MOCK_START_JOB__('tower', 'PROJ:web:build'));
+  const stops = page.getByRole('button', { name: /^Stop Build for web, started / });
+  await tracker.waitForLocator(stops.nth(1), 'both tasks');
+  const heard = await stops.evaluateAll((all) => all.map((el) => el.getAttribute('aria-label')));
+  assert.equal(new Set(heard).size, 2, heard.join(' | '));
+  await ctx.close();
+});
+
 overviewTest('what a Mac does not report', async ({ url, browser, tracker, errors }) => {
   const { ctx, page } = await openPage(browser, tracker, errors);
   await page.goto(`${url}/?mock=mac#/machines/studio`, { waitUntil: 'domcontentloaded' });
