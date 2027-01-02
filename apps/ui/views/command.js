@@ -210,7 +210,7 @@ export function CommandComposer({
             message: `${machine.name} is off.`,
             hint: machine.canWake
               ? 'This device is not allowed to wake machines.'
-              : 'Wake-on-LAN is not set up for this machine.',
+              : 'Waking is not set up for this machine.',
           },
         });
       }

@@ -100,7 +100,7 @@ export function powerChoices(machine, { allowedSet = null, whoami = null, techni
   if (!machine.reachable) {
     if (wakePending) return { state: 'waking', items: [], pending: null };
     const wake = choice('power.wake', 'Wake', { machine: machine.name });
-    if (!machine.canWake) wake.reason = 'Wake-on-LAN is not set up for this machine';
+    if (!machine.canWake) wake.reason = 'Waking is not set up for this machine';
     return { state: 'off', items: [wake], pending: null };
   }
   // One power action at a time: until it has happened, calling it off is the only choice left.

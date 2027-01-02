@@ -1078,7 +1078,7 @@ fleetConnectionsTest('an unreachable node, disagreement, a refused route, and a 
   await p.goto(`${server.url}/?mock=fleet,aoff#/settings/connections`, {
     waitUntil: 'domcontentloaded',
   });
-  await p.locator('a.row', { hasText: 'Not answering' }).filter({ hasText: 'tower' }).click();
+  await p.locator('a.row', { hasText: 'Not reachable' }).filter({ hasText: 'tower' }).click();
   await p.getByText(/, as of /i).first().waitFor();
   await p.getByText('Off', { exact: true }).waitFor();
   await assertNoToolNames(p, 'offline selected node page plain');
