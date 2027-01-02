@@ -1162,7 +1162,7 @@ export function ConnectionsPage({
                   `
                 : incoming
                   ? html`<p class="hint">None yet.</p>`
-                  : listError
+                  : listError || !canList
                     ? null
                     : html`<${Loading} label=${`Asking ${node}`} rows=${2} />`}
               ${listError ? listFailed : null}
