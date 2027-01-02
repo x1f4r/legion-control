@@ -1102,6 +1102,7 @@ function App() {
       }
       setConfirmRequest({
         title: 'Update and restart now?',
+        doing: 'Installing the update',
         summary:
           'Something is still running in Legion. Installing the update will restart the app and interrupt it.',
         confirmLabel: 'Update now',
