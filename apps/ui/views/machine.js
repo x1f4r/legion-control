@@ -3,6 +3,7 @@
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { MachineAway, UnreadNotice } from './common.js';
 import { ActivityDetail, ActivityGroups, notStopped, stopJob, useAction, useLiveTransferPolling } from './activity.js';
+import { useLastSaid } from './kept.js';
 import { leaveOverlay } from './menu.js';
 import { CommandComposer, CommandStream } from './command.js';
 import { OverviewTab } from './machine-overview.js';
@@ -77,6 +78,9 @@ export function openTab(machine, tab) {
 
 // ── Activity on this machine ─────────────────────────────────────────────────────────────────
 
+const lastJobs = new Map();
+const NO_LIST = { jobs: null, truncated: false };
+
 function MachineActivityTab({
   machine,
   nodeInfo,
@@ -89,8 +93,7 @@ function MachineActivityTab({
   onRegisterRefresh = null,
   onRefreshFleet,
 }) {
-  const [jobs, setJobs] = useState(null);
-  const [truncated, setTruncated] = useState(false);
+  const [{ jobs, truncated }, setList] = useLastSaid(lastJobs, machine.name, NO_LIST);
   const [error, setError] = useState(null);
   const [act, actionNotice] = useAction(technical);
   const flightRef = useRef(null);
@@ -114,8 +117,7 @@ function MachineActivityTab({
       const list = Array.isArray(res?.jobs)
         ? res.jobs.map((j) => ({ ...j, machine: machine.name }))
         : [];
-      setJobs(list);
-      setTruncated(Boolean(res?.truncated));
+      setList({ jobs: list, truncated: Boolean(res?.truncated) });
       setError(null);
       if (onObserveTransferJobs && list.length > 0) {
         onObserveTransferJobs(list);

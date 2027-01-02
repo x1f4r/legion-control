@@ -87,12 +87,18 @@ import {
 } from './files-sheets.js';
 import { FileName, FileNameList } from './file-name.js';
 import { FilesViewer } from './files-viewer.js';
-import { change, readAgain, sayLate, useChanges, useReadAgain } from './kept.js';
+import { change, readAgain, sayLate, useChanges, useLastSaid, useReadAgain } from './kept.js';
 import { goUp } from '../lib/history.js';
 import { canDropInto, sendWithinMachine } from '../lib/files-local.js';
 import { useFileDrag } from './files-drag.js';
 import { FolderPath, SelectSlot, folderOrder, nextAfterDelete, useFolderNavigation } from './folder-navigation.js';
 import { SplitView } from './split-view.js';
+
+/** What each machine last said of them. */
+const lastFavourites = new Map();
+const lastSyncFolders = new Map();
+/** Not known yet, which is not the same as an empty list. */
+const NONE = Object.freeze([]);
 
 const PAGE_SIZE = 200;
 const NEXT_PAGE_SIZE = 500;
@@ -1990,9 +1996,11 @@ export function FilesHome({
   });
 
   const unread = [readErrors.favourites && 'favourites', readErrors.sync && 'synced folders'].filter(Boolean);
+  // What comes first on the page is given a moment, so the machines below it are not pushed away.
+  const isComplete = [favourites !== NONE || readErrors.favourites, syncFolders !== NONE || readErrors.sync].every(Boolean);
 
   return html`
-    <div class="files-home">
+    <div class=${isComplete ? 'files-home' : 'files-home late'}>
       ${unread.length > 0
         ? html`<${UnreadListNotice}
             what=${unread.join(' and ')}
@@ -4552,9 +4560,9 @@ export function FilesView({
         ? folderCaps
         : localCaps;
 
-  const [favourites, setFavourites] = useState([]);
-  const [syncFolders, setSyncFolders] = useState([]);
-  const [favouritesLoaded, setFavouritesLoaded] = useState(false);
+  const [favourites, setFavourites] = useLastSaid(lastFavourites, localNode, NONE);
+  const [syncFolders, setSyncFolders] = useLastSaid(lastSyncFolders, localNode, NONE);
+  const favouritesLoaded = favourites !== NONE;
   const [readErrors, setReadErrors] = useState({});
   const setReadError = (list, error) => setReadErrors((prev) => ({ ...prev, [list]: error }));
   const [recentFiles, setRecentFiles] = useState(() => readRecentFiles(safeStorage()));
@@ -4733,7 +4741,6 @@ export function FilesView({
       if (!localCaps.hasFav) {
         setReadError('favourites', null);
         setFavourites([]);
-        setFavouritesLoaded(true);
         return Promise.resolve();
       }
       if (forcePeers) {
@@ -4759,7 +4766,6 @@ export function FilesView({
             }
           }
           setFavourites(normalized);
-          setFavouritesLoaded(true);
 
           if (
             isRealMachineName(localNode) &&
@@ -4853,7 +4859,10 @@ export function FilesView({
 
   // One that has come on since can say which of its favourites are gone.
   const onNames = machines.filter((m) => m.reachable).map((m) => m.name).join('\n');
+  const heardNames = useRef(onNames);
   useEffect(() => {
+    if (heardNames.current === onNames) return;
+    heardNames.current = onNames;
     if (favouritesLoaded) loadFavourites();
   }, [onNames]);
 
@@ -5022,7 +5031,7 @@ export function FilesView({
       if (!now) return prev.filter((f) => f !== before && f.id !== before?.id);
       return before ? prev.map((f) => (f.id === now.id ? { ...f, ...now } : f)) : [now, ...prev.filter((f) => f.id !== now.id)];
     });
-  }, []);
+  }, [setFavourites]);
 
   /** One change at a time for each file. `change` gives the words for it, and the favourite as it is now or null. */
   const changeFavourite = useCallback(

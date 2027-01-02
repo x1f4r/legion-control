@@ -1,7 +1,7 @@
 // Work that outlives the screen that shows it. An update or a clone goes on while the person looks
 // at something else, so what it does and what came of it cannot live in the screen.
 
-import { useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 
 /** How long a form waits for a machine's answer before it can be closed without one. */
 const SLOW_MS = 3000;
@@ -55,10 +55,37 @@ export function keepState() {
   };
 }
 
+/**
+ * `useState` for what a machine last said, which `store` keeps under `key`: opened again, a screen
+ * begins with it and not empty, so nothing moves while the machine is asked again.
+ */
+export function useLastSaid(store, key, unknown) {
+  const [, count] = useState(0);
+  const last = () => (store.has(key) ? store.get(key) : unknown);
+  const say = useCallback(
+    (next) => {
+      store.set(key, typeof next === 'function' ? next(last()) : next);
+      count((n) => n + 1);
+    },
+    [store, key],
+  );
+  return [last(), say];
+}
+
 const readers = new Set();
+const fleetAnswers = new Map();
+
+/** What `useFleetRead` heard last, by `question` and then by machine. */
+export function answersTo(question) {
+  if (!fleetAnswers.has(question)) fleetAnswers.set(question, new Map());
+  return fleetAnswers.get(question);
+}
 
 /** Has every open screen that shows something of `machine` read it again. */
-export const readAgain = (machine) => Promise.allSettled([...readers].map((read) => read(machine)));
+export function readAgain(machine) {
+  for (const answers of fleetAnswers.values()) answers.delete(machine);
+  return Promise.allSettled([...readers].map((read) => read(machine)));
+}
 
 /** `read(machine)` is called once something on a machine was changed from anywhere in the app. */
 export function useReadAgain(read) {

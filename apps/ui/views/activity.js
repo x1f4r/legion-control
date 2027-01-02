@@ -5,7 +5,7 @@ import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm
 import { Icon } from '../icons.js';
 import { canAskAgain, ConfirmButton, Empty, Loading, Notice, Output, ProgressBar, UnreadNotice, useAskAgain, useCutOff } from './common.js';
 import { FileName, FileNameList, FileNameSingle, PaneName } from './file-name.js';
-import { keepState, sayLate } from './kept.js';
+import { keepState, sayLate, useLastSaid } from './kept.js';
 import { SplitView } from './split-view.js';
 import {
   combineActivity,
@@ -51,8 +51,10 @@ const LOG_PAGE_BYTES = 65_536;
 const LOG_PAGES_PER_POLL = 16;
 /** How long a slower machine may still change which item a wide window opens with. */
 const SETTLE_MS = 700;
+const NO_ANSWERS = {};
 /** The filter, and how far back the list goes. */
 const view = keepState();
+const lastAnswers = new Map();
 
 const jobKey = (job) => `${job.machine || ''}:${job.id}`;
 
@@ -785,7 +787,7 @@ export function ActivityView({
   onRefreshFleet,
 }) {
   // What each machine last said, and how its last answer went: `{ jobs, truncated, error }`.
-  const [answers, setAnswers] = useState({});
+  const [answers, setAnswers] = useLastSaid(lastAnswers, 'all', NO_ANSWERS);
   const [answered, setAnswered] = useState(null);
   const [settled, setSettled] = useState(false);
   const [deepening, setDeepening] = useState(false);
@@ -860,21 +862,22 @@ export function ActivityView({
     if (answered === targetKey && !isAsking) setSettled(true);
   }, [answered, targetKey, isAsking]);
 
+  const running = snapshot?.runningJobs || [];
+  const runningKey = running.map((job) => `${job.machine} ${job.id}`).sort().join();
   const jobs = useMemo(() => {
-    const known = targetNames.map((name) => answers[name]?.jobs).filter(Boolean);
-    const flat = known.flat();
+    // What runs is known from the list of machines before a machine says what ran before.
+    const flat = targetNames.flatMap((name) => answers[name]?.jobs || running.filter((job) => job.machine === name));
     // That nothing ran is not said before every machine has answered.
     return flat.length === 0 && !settled ? null : flat;
-  }, [answers, settled, targetKey]);
+  }, [answers, settled, targetKey, runningKey]);
 
   // The fleet hears of what starts elsewhere before this list does.
-  const running = snapshot?.runningJobs || [];
   useEffect(() => {
     if (!jobs) return;
     const listed = new Set(jobs.map((job) => `${job.machine} ${job.id}`));
     const news = running.filter((job) => !listed.has(`${job.machine} ${job.id}`)).map((job) => job.machine);
     for (const name of new Set(news)) if (targetNames.includes(name) && !flights.current.has(name)) ask(name);
-  }, [running.map((job) => `${job.machine} ${job.id}`).sort().join()]);
+  }, [runningKey]);
 
   // Only the machines with something running are asked again, and none while it still owes an answer.
   useLiveTransferPolling(

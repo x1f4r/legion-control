@@ -632,3 +632,49 @@ browserTest(
     }
   },
 );
+
+browserTest('a screen that is opened again stands still while its machines are asked', { timeout: 60_000 }, async () => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    await Promise.all(
+      [
+        ['#/files', '.files-home .label', 'Machines'],
+        ['#/activity', '.activity .label', 'Today'],
+        ['#/machines/tower', '.overview .label', 'Running now'],
+        ['#/machines/tower/activity', '.activity .label', 'Today'],
+        ['#/settings/connections', '.page-actions a', 'Let a device in'],
+        ['#/settings/tokens', '.manage-actions .btn', 'Make a token'],
+      ].map(async ([href, selector, hasText]) => {
+        const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+        const go = (to) => page.evaluate((hash) => { window.location.hash = hash; }, to);
+        const mark = page.locator(selector, { hasText }).first();
+        // In the page, by its place in what scrolls.
+        const place = async () => Math.round((await mark.boundingBox()).y);
+        await page.goto(`${server.url}/?mock=multi${href}`, { waitUntil: 'domcontentloaded' });
+        await mark.waitFor();
+        await page.waitForTimeout(1200);
+        const before = await place();
+        await go('#/settings/appearance');
+        await page.getByText('Spacing', { exact: true }).waitFor();
+        await page.evaluate(() => {
+          window.__LEGION_MOCK_CALL_GATE__ = () => new Promise((done) => { (window.held ||= []).push(done); });
+        });
+        await go(href);
+        await mark.waitFor();
+        await page.waitForTimeout(600);
+        assert.equal(await place(), before, `${href} while asking`);
+        await page.evaluate(() => {
+          window.__LEGION_MOCK_CALL_GATE__ = null;
+          for (const answer of window.held || []) answer();
+        });
+        await page.waitForTimeout(600);
+        assert.equal(await place(), before, `${href} after the answers`);
+        await page.close();
+      }),
+    );
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});

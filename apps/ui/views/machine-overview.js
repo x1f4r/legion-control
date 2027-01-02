@@ -6,7 +6,7 @@
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Choices, MachineName, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace, UnreadNotice, useCutOff } from './common.js';
 import { ActivityRow, jobTitle, notStopped, useAction } from './activity.js';
-import { sayLate, useSlow } from './kept.js';
+import { sayLate, useLastSaid, useSlow } from './kept.js';
 import { formatFriendlyRelativeTime } from '../lib/activity.js';
 import { createAttentionTracker } from '../lib/attention.js';
 import { isSealRefusal } from '../lib/errors.js';
@@ -117,6 +117,9 @@ export function overviewAccess(capsStore, machineName, allowedSet = null) {
 
 // ── The state beside the name of an open machine ─────────────────────────────────────────────
 
+/** The programs each machine last named, and the age at which they are drawn as old until it answers. */
+const lastPrograms = new Map();
+const OLD_ROWS_MS = 30_000;
 const statusByMachine = new Map(); // machine -> { stale, mode, lastFreshAt }
 const statusListeners = new Set();
 
@@ -378,7 +381,7 @@ function ProgramSheet({
             : null}
           ${program.earliestStartTime
             ? html`
-                <dt>${technical ? 'started' : 'Running since'}</dt>
+                <dt>${technical ? 'started' : 'Started'}</dt>
                 <dd>${formatFriendlyRelativeTime(program.earliestStartTime)}</dd>
               `
             : null}
@@ -837,7 +840,8 @@ export function OverviewTab({
 }) {
   const [, setCapsRev] = useState(0);
   const [liveSys, setLiveSys] = useState(() => machine.sys || null);
-  const [procsState, setProcsState] = useState(null); // { rows, sort, limit }
+  const [procsState, setProcsState] = useLastSaid(lastPrograms, machine.name, null); // { rows, sort, limit, at }
+  const openedAtRef = useRef(0);
   const [procsFailed, setProcsFailed] = useState(false);
   const [liveJobs, setLiveJobs] = useState(null);
   const [power, setPower] = useState(null); // { pending, fetchedAt }
@@ -908,7 +912,7 @@ export function OverviewTab({
   }, [drawsRows]);
 
   useEffect(() => {
-    setProcsState(null);
+    openedAtRef.current = Date.now();
     setProcsFailed(false);
     setLiveJobs(null);
     setPower(null);
@@ -1020,7 +1024,7 @@ export function OverviewTab({
           } else if (kind === 'procs') {
             if (res.status === 'fulfilled' && Array.isArray(res.value?.value?.procs)) {
               procsOk = true;
-              setProcsState({ rows: res.value.value.procs, sort: params.sort, limit: params.limit });
+              setProcsState({ rows: res.value.value.procs, sort: params.sort, limit: params.limit, at: Date.now() });
               setProcsFailed(false);
               setLeaving(new Set());
             } else if (res.status === 'rejected') {
@@ -1138,6 +1142,7 @@ export function OverviewTab({
   const missingFeatures = capsStore && machine?.name ? capsStore.missingFeatures(machine.name) : [];
   const canKill = access.kill && access.killTargets;
   const procRows = procsState?.rows || null;
+  const isFromBefore = procsState?.at < openedAtRef.current && Date.now() - procsState.at > OLD_ROWS_MS;
   const showPrograms = access.procsDenied || (access.procs && access.groupProcs && Boolean(sys || procRows));
   const tableOrder = twoCol;
   let busyPrograms = selectBusyPrograms(procRows || [], sys, { order: 'figure' });
@@ -1264,7 +1269,7 @@ export function OverviewTab({
               <p class="ov-nothing">This device may not see what is running on ${machine.name}.</p>
             `
           : html`
-              <div class=${`list ov-programs${procsFailed || paused || catchingUp ? ' stale-values' : ''}`}>
+              <div class=${`list ov-programs${procsFailed || paused || catchingUp || isFromBefore ? ' stale-values' : ''}`}>
                 ${procRows !== null && busyPrograms.length > 0
                   ? html`
                       <div class="ov-thead" role="presentation">
@@ -1317,12 +1322,14 @@ export function OverviewTab({
       `
     : null;
 
+  // The programs above it are given a moment, so that a Stop is not pushed from under a finger.
+  const waitsForPrograms = showPrograms && !access.procsDenied && procRows === null && !procsFailed;
   const jobsSection =
     jobsSource.length > 0 || stopNotice
       ? html`
-          <h2 class="label">Running now</h2>
+          <h2 class=${waitsForPrograms ? 'label late' : 'label'}>Running now</h2>
           ${stopNotice}
-          <div class="list">
+          <div class=${waitsForPrograms ? 'list late' : 'list'}>
             ${jobsSource.map(
               (job) => html`
                 <${ActivityRow}

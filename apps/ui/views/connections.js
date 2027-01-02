@@ -16,7 +16,7 @@ import {
   ValueRow,
 } from './connection-parts.js';
 import { InvitePage } from './invite.js';
-import { change, sayLate, useChanges, useReadAgain } from './kept.js';
+import { change, sayLate, useChanges, useLastSaid, useReadAgain } from './kept.js';
 import { PairFlow, usePairing } from './pair-flow.js';
 import { PairingAccess } from './start.js';
 import { describePlan, joinNames, makeSure, planRow, readCopies, readFrom, summarizeSync, syncArgs } from '../lib/manage.js';
@@ -701,6 +701,8 @@ function MachineRow({ entry, first, reach, disagreement, technical, busy, onForg
 }
 
 /** Back to the list. The page of something that is gone is not left behind in the history. */
+/** What each machine last said of the devices that can use it. */
+const lastDevices = new Map();
 const goToList = () => goUp(LIST_HREF);
 
 function inviteName(invite) {
@@ -734,12 +736,14 @@ export function ConnectionsPage({
   const [working, setWorking] = useState({});
   const [error, setError] = useState(null);
   const [notice, setNotice] = useState(null);
-  const [incoming, setIncoming] = useState(null);
+  /** Whether that is an answer of now, and not what was known from before. */
+  const [isHeard, setHeard] = useState(false);
   const [listError, setListError] = useState(null);
   const changing = useChanges();
 
   const isApp = link.kind === 'app';
   const node = nodeInfo?.node || linkState?.nodes?.[0]?.node || '';
+  const [incoming, setIncoming] = useLastSaid(lastDevices, node, null);
   const others = (snapshot?.machines || []).filter((m) => m.name !== node);
   const cutOff = useCutOff();
   const canInvite = Boolean(findTool(tools, 'device.invite', allowedSet));
@@ -773,6 +777,7 @@ export function ConnectionsPage({
       const list = await readFrom(link, node, 'device.list');
       if (!isLast()) return;
       setIncoming(list);
+      setHeard(true);
       setListError(null);
     } catch (err) {
       // What was known stays, with a word that it is not fresh.
@@ -785,7 +790,7 @@ export function ConnectionsPage({
     listError && html`<${UnreadNotice} error=${listError} title=${`${node} did not list its devices.`} hint=${null} kind="neutral" onRetry=${loadIncoming} />`;
 
   useEffect(() => {
-    setIncoming(null);
+    setHeard(false);
     setListError(null);
   }, [node]);
 
@@ -986,7 +991,7 @@ export function ConnectionsPage({
       <${DevicePage}
         key=${route.item}
         device=${device}
-        missing=${incoming
+        missing=${isHeard
           ? html`<div class="empty">This device is no longer let in.</div>`
           : listError
             ? listFailed

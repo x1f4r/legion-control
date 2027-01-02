@@ -7,17 +7,21 @@ import { describeGaps, joinNames, readFrom, unexplainedFailures } from '../../li
 import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite, splitRoleDescription } from '../../lib/settings.js';
 import { CutOff, Notice, Sheet, UnreadNotice, useCutOff } from '../common.js';
 import { ChoiceList, Outcome } from '../connection-parts.js';
-import { sayLate, useReadAgain, useSlow } from '../kept.js';
+import { answersTo, sayLate, useReadAgain, useSlow } from '../kept.js';
 
 export { ChoiceList };
+
+/** Machines that answer this close to each other are shown at once. */
+const TOGETHER_MS = 400;
 
 /**
  * Calls one read-only tool on every machine that is on. What is already known stays while it is
  * asked again, and each machine shows up as soon as it answers, below the ones that did before: what
- * is on the screen does not move away under a finger.
+ * is on the screen does not move away under a finger. Opened again, it begins with what they said.
  */
 export function useFleetRead({ capsStore, machines, tool, args = {}, onRegisterRefresh }) {
-  const [reads, setReads] = useState(() => new Map());
+  const question = `${tool} ${JSON.stringify(args)}`;
+  const [reads, setReads] = useState(() => new Map([...answersTo(question)].map(([name, value]) => [name, { value }])));
   const alive = useRef(true);
   const asked = useRef(new Set());
   const turns = useRef(new Map());
@@ -25,7 +29,7 @@ export function useFleetRead({ capsStore, machines, tool, args = {}, onRegisterR
   // Machines where something was changed since they last answered.
   const outdated = useRef(new Set());
   const latest = useRef(null);
-  latest.current = { capsStore, tool, args };
+  latest.current = { capsStore, tool, args, question };
   useEffect(() => () => {
     alive.current = false;
   }, []);
@@ -43,7 +47,7 @@ export function useFleetRead({ capsStore, machines, tool, args = {}, onRegisterR
     (names) =>
       Promise.all(
         names.map(async (name) => {
-          const { capsStore: store, tool: toolName, args: toolArgs } = latest.current;
+          const { capsStore: store, tool: toolName, args: toolArgs, question: asks } = latest.current;
           // An answer that was overtaken is from before the last change, so only the newest counts.
           const turn = (turns.current.get(name) || 0) + 1;
           turns.current.set(name, turn);
@@ -56,6 +60,7 @@ export function useFleetRead({ capsStore, machines, tool, args = {}, onRegisterR
           // What was there before a change is not shown as if it still were.
           if (read.error && outdated.current.has(name)) read.value = undefined;
           else if (!read.error) outdated.current.delete(name);
+          if (read.value !== undefined && alive.current) answersTo(asks).set(name, read.value);
           put(name, { busy: false, ...read });
         }),
       ),
@@ -89,12 +94,21 @@ export function useFleetRead({ capsStore, machines, tool, args = {}, onRegisterR
   const settled = on.filter((name) => reads.get(name)?.value !== undefined || reads.get(name)?.error);
   const still = order.current.filter((name) => settled.includes(name));
   order.current = [...still, ...settled.filter((name) => !still.includes(name))];
+  const isFull = settled.length === on.length;
+  const [isLate, setLate] = useState(false);
+  const isShown = useRef(reads.size > 0);
+  useEffect(() => {
+    if (settled.length === 0 || isFull || isLate) return undefined;
+    const timer = window.setTimeout(() => setLate(true), TOGETHER_MS);
+    return () => window.clearTimeout(timer);
+  }, [settled.length === 0, isFull, isLate]);
+  if (settled.length > 0 && (isFull || isLate)) isShown.current = true;
   const shown = new Map([...new Set([...order.current, ...on])].filter((name) => reads.has(name)).map((name) => [name, reads.get(name)]));
   return {
     reads: shown,
     reload,
-    /** Nothing has answered yet. */
-    waiting: on.length > 0 ? settled.length === 0 : machines.some((m) => m.asking && !m.unanswered),
+    /** Nothing has answered yet, or the first did only now and the others get a moment to come with it. */
+    waiting: on.length > 0 ? settled.length === 0 || !isShown.current : machines.some((m) => m.asking && !m.unanswered),
     /** Some machines have answered and some have not, or not even said whether they are on. */
     pending: machines
       .filter((m) => (m.reachable ? !settled.includes(m.name) : m.asking && !m.unanswered))
