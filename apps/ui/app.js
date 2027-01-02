@@ -885,6 +885,16 @@ function App() {
   }, []);
 
   useEffect(() => guardPresses(), []);
+  // A phone's keyboard lies over the page: what is typed in scrolls to where it shows.
+  useEffect(() => {
+    function onInsets() {
+      if (!document.documentElement.hasAttribute('data-keyboard')) return;
+      const field = document.activeElement;
+      if (field?.matches('input, textarea')) field.scrollIntoView({ block: 'nearest' });
+    }
+    window.addEventListener('legion-insets', onInsets);
+    return () => window.removeEventListener('legion-insets', onInsets);
+  }, []);
   // A folder and an open file place the focus themselves, by the name of the file.
   useEffect(() => {
     const isPlaced = () => {

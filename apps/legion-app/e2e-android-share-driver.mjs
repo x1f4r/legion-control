@@ -1268,62 +1268,145 @@ function adbShot(name) {
   log(`shot ${file}`);
 }
 
-async function sidewaysWithKeyboard(page) {
-  log('On its side, with the keyboard: the line to type on shows, and no bar at the bottom');
+async function keyboardCoversNoField(page) {
+  log('Upright and on its side: the field to type in shows over the keyboard, and no bar lies on it');
   const keyboard = () => /mInputShown=true/.test(shell('dumpsys input_method'));
   // The bar lies at the bottom; a wide window has the same links in a column at the side.
   const bar = () =>
     page.locator('nav.nav[aria-label="Main"]').evaluateAll((all) => all.some((el) => el.offsetWidth > el.offsetHeight));
+  const sheet = ':is([role="dialog"], dialog[open])';
+  const fromFilesMenu = (item) => async () => {
+    await page.getByRole('button', { name: 'More', exact: true }).first().click();
+    await page.locator(sheet).getByText(item, { exact: true }).first().click();
+    return page.locator(sheet).getByRole('textbox').first();
+  };
+  const fields = [
+    ['#/machines/tower/command', 'command', async () => page.getByRole('textbox', { name: 'Command' }).first()],
+    ['#/machines/tower/files', 'search', async () => page.getByRole('searchbox', { name: 'Search in Home' }).or(page.getByRole('textbox', { name: 'Search in Home' })).first()],
+    ['#/machines/tower/files', 'new folder', fromFilesMenu('New folder')],
+    ['#/machines/tower/files', 'go to folder', fromFilesMenu('Go to folder')],
+  ];
+  const faults = [];
   shell('settings put secure show_ime_with_hard_keyboard 1');
   launchApp();
-  for (const size of ['1080x1920', 'reset']) {
+  for (const [size, rotation] of [['reset', 0], ['1080x1920', 1], ['reset', 1]]) {
     shell(`wm size ${size}`);
-    shell('settings put system user_rotation 1');
+    shell(`settings put system user_rotation ${rotation}`);
     await sleep(3000);
     page = await reconnect();
-    for (const [hash, label, as] of [
-      ['#/machines/tower/command', 'Command', 'command'],
-      ['#/machines/tower/files', 'Search in Home', 'files'],
-    ]) {
+    const wide = await page.evaluate(() => `${innerWidth}x${innerHeight}`);
+    for (const [hash, label, open] of fields) {
+      const what = `${label} at ${wide}`;
       await page.evaluate((h) => { window.location.hash = h; }, hash);
-      const field = page.getByRole('textbox', { name: label }).or(page.getByRole('searchbox', { name: label })).first();
+      await sleep(1000);
+      const field = await open();
       await field.waitFor({ timeout: 20000 });
       await sleep(600);
-      const wide = await page.evaluate(() => `${innerWidth}x${innerHeight}`);
-      assert.equal(await bar(), false, `${hash} at ${wide}: the bar at the bottom shows`);
-      const under = await page.evaluate(() => {
-        const inset = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--safe-area-inset-top')) || 0;
-        return [...document.querySelectorAll('h1, .top button, .split-title button')]
-          .map((el) => ({ what: el.ariaLabel || el.textContent.trim(), top: el.getBoundingClientRect().top, seen: el.getClientRects().length > 0 }))
-          .filter((each) => each.seen && each.top < inset - 1);
-      });
-      assert.deepEqual(under, [], `${hash} at ${wide}: under the status bar`);
+      if (rotation) assert.equal(await bar(), false, `${what}: the bar at the bottom shows`);
       const at = await field.evaluate((el) => {
         const box = el.getBoundingClientRect();
         return [(box.left + box.width / 2) * devicePixelRatio, (box.top + box.height / 2) * devicePixelRatio];
       });
-      shell(`input tap ${at.map(Math.round).join(' ')}`);
+      // It may be open already, over the field.
+      if (!keyboard()) shell(`input tap ${at.map(Math.round).join(' ')}`);
       for (const deadline = Date.now() + 8000; !keyboard(); await sleep(300)) {
-        assert.ok(Date.now() < deadline, `${hash} at ${wide}: the keyboard did not open`);
+        assert.ok(Date.now() < deadline, `${what}: the keyboard did not open`);
       }
       await sleep(1200);
-      adbShot(`sideways-${as}-${wide}`);
+      adbShot(`keyboard-${label.replaceAll(' ', '-')}-${wide}`);
       const room = await field.evaluate((el) => {
         const box = el.getBoundingClientRect();
-        const view = window.visualViewport;
-        return { top: box.top, bottom: box.bottom, from: view.offsetTop, to: view.offsetTop + view.height, focus: document.activeElement === el };
+        // Android lays the keyboard over the page, which stays as high as it was.
+        const keys = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ime-inset-bottom')) || 0;
+        return { top: Math.round(box.top), bottom: Math.round(box.bottom), keyboardFrom: Math.round(innerHeight - keys), keys: Math.round(keys), focus: document.activeElement === el };
       });
-      log(`${label} at ${wide}: ${JSON.stringify(room)}`);
-      assert.ok(room.focus && room.top >= room.from - 1 && room.bottom <= room.to + 1, `${label} at ${wide} is not in view`);
-      assert.equal(await bar(), false, `${hash} at ${wide}: the bar shows with the keyboard`);
+      const fine = room.focus && room.keys > 50 && room.top >= 0 && room.bottom <= room.keyboardFrom + 1;
+      log(`${fine ? 'seen' : 'COVERED'}: ${what}: ${JSON.stringify(room)}`);
+      if (!fine) faults.push(`${what}: ${JSON.stringify(room)}`);
+      if (await bar()) faults.push(`${what}: the bar shows with the keyboard`);
       shell('input keyevent KEYCODE_BACK');
       await sleep(800);
+      for (let presses = 0; (await page.locator(sheet).count()) && presses < 3; presses += 1) {
+        shell('input keyevent KEYCODE_BACK');
+        await sleep(800);
+      }
     }
   }
   shell('settings put system user_rotation 0');
   shell('settings put secure show_ime_with_hard_keyboard 0');
   await sleep(1500);
-  return page;
+  assert.deepEqual(faults, [], 'the keyboard covers the field');
+  return reconnect();
+}
+
+async function sidewaysMenusAndCutout(page) {
+  log('On its side, the cutout left and right: menus, sheets and the column stay clear');
+  launchApp();
+  const faults = [];
+  // What can be read or pressed in `root` and lies under the status bar, the cutout or the gesture bar.
+  const under = (root) =>
+    page.evaluate((selector) => {
+      const css = getComputedStyle(document.documentElement);
+      const inset = (side) => parseFloat(css.getPropertyValue(`--safe-area-inset-${side}`)) || 0;
+      const safe = { top: inset('top'), left: inset('left'), right: innerWidth - inset('right'), bottom: innerHeight - inset('bottom') };
+      const box = document.querySelector(selector);
+      if (!box) return { missing: selector };
+      const bad = [...box.querySelectorAll('button, a, input, h1, h2, p, label')]
+        .filter((el) => el.checkVisibility() && el.getClientRects().length)
+        .map((el) => ({ what: (el.ariaLabel || el.textContent || el.placeholder || el.tagName).trim().slice(0, 40), at: el.getBoundingClientRect() }))
+        .filter(({ at }) => at.width > 1 && at.bottom > 0 && at.top < innerHeight)
+        // The edge of a button's 44 points may reach under the bar; its sign does not.
+        .filter(({ at }) => at.top < safe.top - 5 || at.left < safe.left - 1 || at.right > safe.right + 1)
+        .map(({ what, at }) => `${what} (${[at.left, at.top, at.right, at.bottom].map(Math.round)})`);
+      return { safe, bad };
+    }, root);
+  const check = async (what, root) => {
+    const got = await under(root);
+    log(`${what}: ${JSON.stringify(got)}`);
+    if (got.missing || got.bad.length) faults.push(`${what}: ${JSON.stringify(got.missing ? got : got.bad)}`);
+    adbShot(what.replace(/[ ,]+/g, '-'));
+  };
+  const open = ':is([role="dialog"], dialog[open])';
+  const leave = async () => {
+    // The first press may only put the keyboard away.
+    for (let presses = 0; (await page.locator(open).count()) && presses < 3; presses += 1) {
+      shell('input keyevent KEYCODE_BACK');
+      await sleep(1200);
+    }
+    assert.equal(await page.locator(open).count(), 0, 'Back does not close it');
+  };
+  for (const [rotation, side] of [[1, 'left'], [3, 'right']]) {
+    shell(`settings put system user_rotation ${rotation}`);
+    await sleep(2500);
+    page = await reconnect();
+    await page.evaluate(() => { window.location.hash = '#/machines/tower/files'; });
+    const more = page.getByRole('button', { name: 'More', exact: true }).first();
+    await more.waitFor({ timeout: 20000 });
+    await sleep(800);
+    await check(`cutout ${side}, column`, 'nav.nav[aria-label="Main"]');
+    await check(`cutout ${side}, page`, '#root');
+    await more.click();
+    await page.locator(open).first().waitFor({ timeout: 8000 });
+    await sleep(500);
+    await check(`cutout ${side}, files menu`, open);
+    await page.locator(open).getByText('New folder', { exact: true }).first().click();
+    await page.locator(open).getByRole('textbox').first().waitFor({ timeout: 8000 });
+    await sleep(800);
+    await check(`cutout ${side}, new folder sheet`, open);
+    await leave();
+    await page.evaluate(() => { window.location.hash = '#/machines/tower'; });
+    const power = page.getByRole('button', { name: /^Power,/ }).first();
+    await power.waitFor({ timeout: 20000 });
+    await power.click();
+    await page.locator(open).first().waitFor({ timeout: 8000 });
+    await sleep(500);
+    await check(`cutout ${side}, power menu`, open);
+    await leave();
+  }
+  shell('settings put system user_rotation 0');
+  await sleep(1500);
+  assert.deepEqual(faults, [], 'something lies under the status bar or the cutout');
+  return reconnect();
 }
 
 async function airplaneMode(page) {
@@ -1609,7 +1692,8 @@ async function runPhoneSuite() {
     rolesConfinedAndViewOnly,
     cancelNearTheEnd,
     stoppedWithoutAnAnswer,
-    sidewaysWithKeyboard,
+    sidewaysMenusAndCutout,
+    keyboardCoversNoField,
   ];
   // E2E_ONLY="airplaneMode,cancelNearTheEnd" runs only these, after pairing.
   const only = (process.env.E2E_ONLY || '').split(',').filter(Boolean);

@@ -688,6 +688,77 @@ browserTest('the head of a machine keeps the end of a long name on the smallest 
   }
 });
 
+browserTest('a keyboard covers no field that is typed in, upright or on the side', { timeout: 60_000 }, async () => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  const sheet = (page) => page.getByRole('dialog').getByRole('textbox').first();
+  const fromMore = (item) => async (page) => {
+    await page.getByRole('button', { name: 'More', exact: true }).first().click();
+    await page.getByRole('dialog').getByText(item, { exact: true }).click();
+    return sheet(page);
+  };
+  const fields = [
+    ['command', 'command', async (page) => page.getByRole('textbox', { name: 'Command' }).first()],
+    ['search', 'files', async (page) => page.getByPlaceholder('Search', { exact: true }).last()],
+    ['new folder', 'files', fromMore('New folder')],
+    ['go to folder', 'files', fromMore('Go to folder')],
+  ];
+  // As measured on Android: the page stays as high as it was, and the keyboard lies over it.
+  const phones = [
+    { width: 412, height: 915, keys: 336, top: 52, left: 0 },
+    { width: 732, height: 412, keys: 261, top: 28, left: 0 },
+    { width: 915, height: 412, keys: 261, top: 28, left: 50 },
+  ];
+  try {
+    for (const { width, height, keys, top, left } of phones) {
+      const context = await browser.newContext({ viewport: { width, height }, hasTouch: true, isMobile: true });
+      for (const [name, section, find] of fields) {
+        const page = await context.newPage();
+        await page.goto(`${server.url}/?mock=multi#/machines/tower/${section}`);
+        const insets = (ime) =>
+          page.evaluate(
+            ([t, l, k]) => {
+              const root = document.documentElement;
+              root.style.setProperty('--safe-area-inset-top', `${t}px`);
+              root.style.setProperty('--safe-area-inset-left', `${l}px`);
+              root.style.setProperty('--safe-area-inset-bottom', '24px');
+              root.style.setProperty('--ime-inset-bottom', `${k}px`);
+              root.toggleAttribute('data-keyboard', k > 0);
+              window.dispatchEvent(new Event('legion-insets'));
+            },
+            [top, left, ime],
+          );
+        await insets(0);
+        const field = await find(page);
+        await field.focus();
+        await insets(keys);
+        // A sheet slides in.
+        await page.waitForFunction(() => !document.querySelector('.sheet')?.getAnimations().length);
+        await waitForLayoutSettled(page);
+        const what = `${name} at ${width}x${height}`;
+        const at = await field.boundingBox();
+        assert.ok(at.y >= top && at.y + at.height <= height - keys, `${what}: ${JSON.stringify(at)}`);
+        assert.ok(await field.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === el;
+        }), `${what}: something lies over it`);
+        if (height > 500 && name === 'new folder') {
+          const create = await page.getByRole('button', { name: 'Create' }).boundingBox();
+          assert.ok(create.y + create.height <= height - keys, `${what}: its button is under the keyboard`);
+        }
+        await insets(0);
+        await waitForLayoutSettled(page);
+        assert.ok(await field.isVisible(), `${what}: gone with the keyboard`);
+        await page.close();
+      }
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
 browserTest('a phone on its side keeps titles, menus and sheets clear of its bar and its cutout', async () => {
   const server = await startStaticUiServer();
   const browser = await launchBrowser();
