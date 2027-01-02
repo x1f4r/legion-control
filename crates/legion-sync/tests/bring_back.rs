@@ -233,6 +233,42 @@ fn what_is_gone_comes_back_from_the_others() {
     }
 }
 
+/// The list is empty until the files are back. That does not make the folder a new one.
+#[test]
+fn nothing_is_brought_back_into_the_place_of_a_drive_that_is_gone() {
+    let root = scratch();
+    let t = root.path();
+    let [mut tower, mut studio, pi] = three_with(t, 5);
+    wipe(&t.join("tower"));
+    assert!(tower.scan(ts(10)).unwrap().brake_tripped);
+    tower.resolve_deletion_brake(BringBack, ts(11)).unwrap();
+    assert_eq!(tower.store().record_count().unwrap(), 0);
+
+    fs::rename(t.join("tower"), t.join("the drive")).unwrap();
+    fs::create_dir(t.join("tower")).unwrap();
+    let nothing_there = |what: &str| {
+        let there = fs::read_dir(t.join("tower")).unwrap().count();
+        assert_eq!(there, 0, "{what}: {}", dump(&t.join("tower")));
+    };
+    let refused = |result: Result<PullReport>| {
+        let gone = matches!(result, Err(SyncError::FolderUnavailable { .. }));
+        assert!(gone, "{result:?}");
+    };
+    refused(pull(&mut studio, &tower, 12));
+    refused(pull(&mut tower, &pi, 12));
+    nothing_there("after a pull");
+    refused(pull(&mut studio, &tower, 13));
+    drop(tower);
+    let mut tower = open(t, "tower");
+    refused(pull(&mut tower, &pi, 14));
+    nothing_there("after a restart");
+
+    fs::remove_dir(t.join("tower")).unwrap();
+    fs::rename(t.join("the drive"), t.join("tower")).unwrap();
+    pull(&mut tower, &pi, 15).unwrap();
+    assert_eq!(read(t, "tower/1").unwrap(), "file 1");
+}
+
 /// What comes back was acknowledged long ago. Taking that back would look like a restored backup.
 #[test]
 fn what_does_not_fit_yet_comes_back_later() {

@@ -482,7 +482,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                                 }
                                 None => {
                                     store.load_pending_op()?.is_some()
-                                        || (store.record_count()? > 0
+                                        || (!is_unused(&store, &existing)?
                                             && fs
                                                 .walk(&IgnoreMatcher::default())?
                                                 .entries
@@ -525,9 +525,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
 
                             match fs.read_marker()? {
                                 None => {
-                                    if store.record_count()? > 0
-                                        || store.load_pending_op()?.is_some()
-                                    {
+                                    if !is_unused(&store, &existing)? {
                                         folder_problem = Some(SyncProblem {
                                             path: String::new(),
                                             kind: ProblemKind::FolderMarkerMissing,
@@ -4368,16 +4366,14 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
             });
         }
-        // Check folder marker on disk when index is non-empty so an unmounted drive is never served.
-        if self.store.record_count()? > 0 {
-            match self.fs.read_marker()? {
-                Some(m) if m.folder_id == meta.folder_id && m.member_id == meta.local_member => {}
-                _ => {
-                    return Err(SyncError::FolderUnavailable {
-                        folder_id: meta.folder_id.clone(),
-                        sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
-                    });
-                }
+        // So that an unmounted drive is never served.
+        match self.fs.read_marker()? {
+            Some(m) if m.folder_id == meta.folder_id && m.member_id == meta.local_member => {}
+            _ => {
+                return Err(SyncError::FolderUnavailable {
+                    folder_id: meta.folder_id.clone(),
+                    sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
+                });
             }
         }
         Ok(meta)
@@ -4395,7 +4391,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             Some(m) if m.folder_id == meta.folder_id && m.member_id == meta.local_member => {
                 m.incarnation
             }
-            None if self.store.record_count()? == 0 && self.store.load_pending_op()?.is_none() => {
+            None if is_unused(&self.store, &meta)? => {
                 self.fs.ensure_internal_dirs()?;
                 self.fs.write_marker(&FolderMarker::new(
                     meta.folder_id.clone(),
@@ -5062,6 +5058,15 @@ fn prev_chain_fp_for(
             .then_some(cursor.head_fingerprint)
             .flatten()
     })
+}
+
+/// Whether this index has never held a file, so that a folder without a marker can be its new one.
+/// One that has no record now may have had them: bringing lost files back begins with that.
+fn is_unused<S: IndexStore>(store: &S, meta: &FolderMeta) -> Result<bool> {
+    Ok(meta.local_seq == 0
+        && store.record_count()? == 0
+        && store.load_pending_op()?.is_none()
+        && store.load_peer_cursors()?.values().all(|c| c.seq == 0))
 }
 
 fn recompute_peer_applied_ack(
