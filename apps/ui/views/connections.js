@@ -1121,7 +1121,7 @@ export function ConnectionsPage({
                         (inv) => html`
                           <div class="row value-row" key=${inv.id}>
                             <span class="row-pair">
-                              <${FileNameSingle} className="title fn-title" name=${inviteName(inv)} lines=${2} />
+                              <span class="title" dir="auto"><${FileNameSingle} name=${inviteName(inv)} lines=${2} /></span>
                               <span class="value">Invite, ${inviteTimeLeft(inv.expires)}</span>
                             </span>
                             ${canRemove
