@@ -1301,7 +1301,8 @@ export function VideoPlayer({
           await v.requestPictureInPicture();
         }
       } catch {
-        // Ignore platform rejections (e.g. metadata still loading).
+        // For example while the video has not begun to arrive.
+        showZoomChipFor('Picture in picture did not open.');
       }
       return;
     }
@@ -1310,10 +1311,10 @@ export function VideoPlayer({
         const nextMode = v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
         v.webkitSetPresentationMode(nextMode);
       } catch {
-        // Ignore WebKit presentation mode rejections.
+        showZoomChipFor('Picture in picture did not open.');
       }
     }
-  }, [link, syncAndroidPipConfig]);
+  }, [link, syncAndroidPipConfig, showZoomChipFor]);
 
   // The system clock advances between updates. Re-anchor it when playback changes.
   useEffect(() => {

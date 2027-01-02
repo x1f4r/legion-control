@@ -1871,6 +1871,7 @@ function FolderGridCell({
       class=${cls}
       href=${href}
       aria-label=${entry.name}
+      aria-description=${starred ? 'favourite' : undefined}
       title=${entry.name}
       data-thumb-path=${canThumb ? entry.path : undefined}
       data-entry-path=${entry.path}
@@ -2010,6 +2011,7 @@ export function FilesHome({
                   idx + 1 < pinned.length ? pinned[idx + 1].label || baseFileName(pinned[idx + 1].path) : null;
                 const hasTwin = pinned.some((o) => o !== item && o.machine === item.machine && (o.label || baseFileName(o.path)) === label);
                 const missing = isFavouriteMissing(item, reachableMap);
+                const where = missing ? missingReasonSubtitle(item) : hasTwin ? formatPathForDisplay(parentFilePath(item.path) || '~') : item.machine;
                 const href =
                   item.kind === 'dir'
                     ? routeHref({ section: 'files', view: 'folder', machine: item.machine, path: item.path })
@@ -2027,6 +2029,7 @@ export function FilesHome({
                     data-drop-machine=${item.machine}
                     data-drop-path=${item.kind === 'dir' && !missing ? item.path : undefined}
                     aria-label=${label}
+                    aria-description=${where}
                     title=${label}
                     onPointerDown=${(e) => pinnedLongPress.start(e, item)}
                     onPointerMove=${pinnedLongPress.move}
@@ -2061,9 +2064,7 @@ export function FilesHome({
                       lines=${2}
                       titleOnHover=${false}
                     />
-                    <span class="tile-where">
-                      ${missing ? missingReasonSubtitle(item) : hasTwin ? formatPathForDisplay(parentFilePath(item.path) || '~') : item.machine}
-                    </span>
+                    <span class="tile-where">${where}</span>
                   </a>
                 `;
               })}
@@ -2086,6 +2087,8 @@ export function FilesHome({
                     class=${selected ? 'row selected' : 'row'}
                     href=${href}
                     aria-label=${sf.name}
+                    aria-description=${syncFolderSub(sf)}
+                    aria-current=${selected ? 'page' : undefined}
                     title=${sf.name}
                     onClick=${(e) => {
                       e.preventDefault();
@@ -2123,6 +2126,7 @@ export function FilesHome({
               key=${m.name}
               class=${cls}
               href=${href}
+              aria-current=${wide && activeMachine === m.name ? 'page' : undefined}
               draggable=${false}
               data-drop-machine=${m.name}
               data-drop-path=${m.reachable ? '~' : undefined}
@@ -3883,6 +3887,7 @@ export function FilesSearchView({
                         <a
                           class="row file-row"
                           aria-label=${entry.name}
+                          aria-description=${[where, size].filter(Boolean).join(', ')}
                           title=${entry.name}
                           href=${entry.kind === 'dir'
                             ? routeHref({ section: 'files', view: 'folder', machine: mName, path: entry.path })
@@ -4015,6 +4020,7 @@ function FavouritesView({
             class=${missing ? 'row file-row missing' : 'row file-row'}
             href=${href}
             aria-label=${label}
+            aria-description=${sub}
             title=${label}
             onPointerDown=${(e) => favLongPress.start(e, item)}
             onPointerMove=${favLongPress.move}
@@ -4142,6 +4148,7 @@ function RecentView({
             class=${missing ? 'row file-row missing' : 'row file-row'}
             href=${routeHref({ section: 'files', view: 'recent', viewer: { machine: item.machine, path: item.path } })}
             aria-label=${label}
+            aria-description=${sub}
             title=${label}
             onPointerDown=${(e) => recentLongPress.start(e, item)}
             onPointerMove=${recentLongPress.move}
