@@ -532,8 +532,9 @@ export function formatPastTransferLine(transfer, technical = false) {
   const place = transfer?.direction !== 'upload' && transfer?.machine ? `from ${transfer.machine}` : '';
   const when = [formatClock(transfer?.finished || transfer?.created), place].filter(Boolean).join(' ');
   if (transfer?.state !== 'done') {
-    const { unsent } = transfer || {};
-    return unsent ? `${when}, ${unsent.total - unsent.count} of ${unsent.total} sent` : when;
+    const { unsent, unsure } = transfer || {};
+    if (unsent) return `${when}, ${unsure ? 'at least ' : ''}${unsent.total - unsent.count} of ${unsent.total} sent`;
+    return unsure ? `${when}, may have arrived` : when;
   }
   const size = transfer.bytes_total;
   return [

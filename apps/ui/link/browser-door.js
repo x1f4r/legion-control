@@ -65,15 +65,16 @@ export function uploadsEndedText(items) {
   const sent = ended.filter((item) => item.state === 'done').length;
   const { machine } = ended[0];
   const partly = ended.some((item) => item.unsent);
+  const unsure = ended.some((item) => item.unsure);
   const title =
     sent === ended.length
       ? `Sent to ${machine}`
       : sent > 0
-        ? `${sent} of ${ended.length} sent to ${machine}`
+        ? `${unsure ? 'At least ' : ''}${sent} of ${ended.length} sent to ${machine}`
         : partly
-          ? `Only partly sent to ${machine}`
+          ? `${unsure ? 'At least' : 'Only'} partly sent to ${machine}`
           : // Then a file may have arrived, and only the answer did not.
-            `${ended.every((item) => isLost(item.error)) ? "Couldn't reach" : 'Not sent to'} ${machine}`;
+            `${unsure || ended.every((item) => isLost(item.error)) ? "Couldn't reach" : 'Not sent to'} ${machine}`;
   return { title, body: ended.length === 1 ? ended[0].name : `${ended.length} items` };
 }
 

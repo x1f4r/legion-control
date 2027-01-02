@@ -336,7 +336,11 @@ test('finished states: done, renamed, unreachable, denied, view only, failed, go
   assert.equal(failed.error.code, 'failed');
 
   const gone = { state: 'failed', error: { code: 'not_found', reason: 'share_source_gone' } };
-  assert.equal(finished([{ state: 'done' }, gone, unreachable]).kind, 'gone', 'Withdrawn access wins: retrying cannot help');
+  // One more try helps while any of them can still be read.
+  const buttons = (state) => shareView(state, { machine: 'tower' }).bar.map((b) => b.action);
+  assert.deepEqual(buttons(finished([{ state: 'done' }, gone, unreachable])), ['done', 'retry']);
+  assert.deepEqual(buttons(finished([{ state: 'done' }, gone, gone])), ['done']);
+  assert.equal(finished([gone, unreachable, unreachable]).kind, 'unreachable');
   const goneInDetails = { state: 'failed', error: { code: 'not_found', details: { reason: 'share_source_gone' } } };
   assert.equal(finished([goneInDetails, goneInDetails, goneInDetails]).kind, 'gone');
 
@@ -348,6 +352,15 @@ test('finished states: done, renamed, unreachable, denied, view only, failed, go
   assert.equal(partial.kind, 'partial');
   assert.equal(partial.k, 1);
   assert.deepEqual(partial.failedNames, ['IMG_2042.jpg', 'IMG_2043.jpg']);
+
+  // Once cancelled, nothing is held that could be sent again, whatever failed before.
+  const inPartly = { ...unreachable, unsent: { names: ['trip/a'], count: 1, total: 2 } };
+  for (const states of [[inPartly, { state: 'cancelled' }, { state: 'done' }], [denied, denied, { state: 'cancelled' }], [gone, gone, gone]]) {
+    const off = deriveSendState({ summary: s, send: SEND, transfers: states.map((p, i) => transfer(`t${i}`, p)), cancelled: true });
+    assert.deepEqual([off.kind, buttons(off)], ['stopped', ['done']]);
+  }
+  const ending = deriveSendState({ summary: s, send: SEND, transfers: [transfer('t0', inPartly), transfer('t1', { state: 'running' }), transfer('t2')], cancelled: true });
+  assert.equal(shareView(ending, {}).title, 'Stopping');
 
   const stopped = finished([{ state: 'done' }, { state: 'cancelled' }, { state: 'cancelled' }]);
   assert.equal(stopped.kind, 'stopped');
@@ -490,6 +503,31 @@ test('a folder of which some files arrived says how many, and which did not', ()
   assert.deepEqual([stopped.title, stopped.sentence], ['10 of 100 sent', 'No space left.']);
   const two = view([failed({ names: ['trip/a'], count: 1, total: 2 }), transfer('t1', { state: 'failed', error: { code: 'denied' } })], ['trip', 'b']);
   assert.deepEqual([two.title, two.sentence], ['Only partly sent to tower', "trip/a and b couldn't be sent."]);
+});
+
+test('what may have arrived without an answer is not said to be missing', () => {
+  const view = (items, names = items.map((_, i) => `f${i}`)) => {
+    const transfers = items.map((item, i) => transfer(`t${i}`, { unsure: true, ...item }));
+    const { title, sentence } = shareView(
+      deriveSendState({ summary: summary(names, names.map(() => 1)), send: { ...SEND, ids: transfers.map((t) => t.id) }, transfers }),
+      { machine: 'tower' },
+    );
+    return `${title}. ${sentence}`;
+  };
+  const lost = { state: 'failed', error: { code: 'unreachable' } };
+  const no = { state: 'failed', error: { code: 'denied' }, unsure: false };
+  assert.equal(view([{ state: 'done', unsure: false }, lost]), 'At least 1 of 2 sent. f1 may not have arrived.');
+  assert.match(view([lost, no]), /^Couldn't reach tower\./);
+  assert.match(view([{ ...lost, unsent: { names: [], count: 2, total: 3 } }]), /^At least 1 of 3 sent\./);
+  assert.equal(view([{ state: 'cancelled' }]), 'Stopped. It may already be on tower.');
+  assert.equal(view([{ state: 'cancelled' }, { state: 'cancelled', unsure: false }]), 'Stopped. What was already sent stays on tower.');
+  assert.equal(view([{ state: 'done', unsure: false }, { state: 'cancelled' }]), 'Stopped. At least 1 of 2 were already sent and stay on tower.');
+});
+
+test('a button that could not do anything is left out', () => {
+  const actions = (screen, ctx) => shareView(screen, { machine: 'tower', ...ctx }).bar.map((b) => b.action);
+  assert.deepEqual(actions({ kind: 'done', n: 1, k: 1 }, { canList: false }), ['done']);
+  assert.deepEqual(actions({ kind: 'denied' }, { onlyMachine: true }), ['cancel']);
 });
 
 test('problem strings and the one way forward each offers', () => {

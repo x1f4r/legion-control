@@ -39,8 +39,6 @@ function storage() {
 /** How long after a press on Send the next one still belongs to it. */
 const DOUBLE_TAP_MS = 600;
 
-const RETRYABLE = new Set(['unreachable', 'failed', 'partial', 'no_space']);
-
 /** True when a share hidden while sending has since stopped on a problem the person must see. */
 async function needsPerson(link, summary) {
   if (typeof link.transfers !== 'function') return false;
@@ -181,6 +179,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
   const [frozenOrder, setFrozenOrder] = useState(null);
   const [send, setSend] = useState(() => (summary?.sent ? { ...summary.sent, notifications: true } : null));
   const [choosing, setChoosing] = useState(false);
+  const [cancelled, setCancelled] = useState(false);
   const [sendError, setSendError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [whoami, setWhoami] = useState({});
@@ -257,13 +256,13 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
   } else if (summary.kind !== 'files' || !(summary.count > 0)) {
     screen = { kind: 'empty', words: summary.kind !== 'files' };
   } else if (send && !choosing) {
-    if (sendError) {
+    if (sendError && !cancelled) {
       const code = String(sendError.code || '').toLowerCase();
       screen = code === 'not_found' ? { kind: 'gone' } : { kind: 'failed', error: sendError, n: summary.count, k: 0, resumable };
     } else {
       const caps = capsFor(send.machine);
       const canWrite = caps?.known && caps.allowedSet ? caps.allowedSet.has(SHARE_WRITE_TOOL) : targetWhoami?.tools ? targetWhoami.tools.includes(SHARE_WRITE_TOOL) : null;
-      screen = deriveSendState({ summary, send, transfers, targetStatus: targetRow?.status || 'on', canWrite });
+      screen = deriveSendState({ summary, send, transfers, targetStatus: targetRow?.status || 'on', canWrite, cancelled });
     }
   } else if (machineList && rows.length === 0) {
     screen = { kind: 'no_machines' };
@@ -274,6 +273,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
   }
 
   const firstName = summary?.items?.[0]?.name || '';
+  const targetTools = target ? capsFor(target) : null;
   const view = shareView(screen, {
     machine: target || '',
     dir,
@@ -285,6 +285,8 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     unread: summary?.unread,
     folders: summary?.folders,
     notifications: send?.notifications,
+    canList: !targetTools?.known || !targetTools.allowedSet || targetTools.allowedSet.has('fs.list'),
+    onlyMachine: !rows.some((r) => r.available && r.name !== target),
   });
   const inStatus = Boolean(send && !choosing) || screen.kind === 'empty' || screen.kind === 'no_machines' || screen.kind === 'no_writable';
 
@@ -397,7 +399,10 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
             if (stays && rootRef.current) finish({ hiddenAs: 'sending' });
             sayLate(`Sending to ${target} was not cancelled.`, err);
           });
-          if (stays) return;
+          if (stays) {
+            setCancelled(true);
+            return;
+          }
           finish({ leaveApp: true });
           return;
         }
@@ -702,9 +707,8 @@ function ShareProgress({ progress }) {
 }
 
 function StatusCard({ kind, view, technical }) {
-  const retryable = RETRYABLE.has(kind);
   return html`
-    <div class=${`share-card tone-${view.tone}`} data-kind=${kind} data-retryable=${retryable ? '1' : undefined}>
+    <div class=${`share-card tone-${view.tone}`} data-kind=${kind}>
       <div class=${kind === 'done' ? 'share-card-inner with-icon' : 'share-card-inner'} key=${kind}>
         ${kind === 'done'
           ? html`<span class="share-check" aria-hidden="true"><${Icon} name="check" /></span>`
