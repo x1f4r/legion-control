@@ -1107,7 +1107,9 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
             header.as_object_mut().unwrap().remove("ranges");
         }
         // Takes its file, and does not say that this went well.
-        ("says-not-ok", "put" | "patch") => {
+        ("says-not-ok" | "says-not-ok-of-a", "put" | "patch")
+            if behaviour == "says-not-ok" || header["name"] == "a" =>
+        {
             let mut child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -3288,6 +3290,8 @@ fn a_tree_is_whole_whatever_becomes_of_its_changed_blocks() {
         ("patch-too-slow", all + names.len() * BLOCK),
         ("keeps-old-file", all),
         ("says-not-ok", all + names.len() * BLOCK),
+        // The others that were sent at the same time still count.
+        ("says-not-ok-of-a", BIG + names.len() * BLOCK),
     ] {
         let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
         for name in names {
@@ -3297,7 +3301,13 @@ fn a_tree_is_whole_whatever_becomes_of_its_changed_blocks() {
         }
         fs::write(pi.home().join("d/extra"), b"extra").unwrap();
         let args = json!({"from": "~/d", "to": "pi:~/d", "delete": true});
-        let report = ok(&transfer(&laptop, args, &[]));
+        let (run, events) = laptop.caller().watch("fs.transfer", args);
+        let report = ok(&run);
+        let mut progress = events.iter().rev();
+        let last = progress.find(|event| event["params"]["kind"] == "progress");
+        let last = &last.unwrap()["params"]["data"];
+        assert_eq!(last["bytes_done"], all, "{behaviour}: {last}");
+        assert_eq!(last["bytes_total"], all, "{behaviour}: {last}");
         assert_eq!(report["files_sent"], names.len(), "{behaviour}: {report}");
         assert_eq!(report["bytes_sent"], sent, "{behaviour}: {report}");
         assert_eq!(names_in(&pi.home().join("d")), names, "{behaviour}");

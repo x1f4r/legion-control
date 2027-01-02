@@ -5740,11 +5740,19 @@ impl At<'_> {
         }
         let real_root =
             dunce::canonicalize(&root).map_err(|error| io_error("look at", &root, &error))?;
-        if !path.starts_with(real_root) {
+        if !without_verbatim(&path).starts_with(without_verbatim(&real_root)) {
             return Err(out_of_tree(&path));
         }
         Ok(path)
     }
+}
+
+/// `path` without the `\\?\` that Windows paths have before their drive when they are long, and only
+/// then: a file can have it where the directory above it does not.
+fn without_verbatim(path: &Path) -> &Path {
+    let plain = path.to_str().and_then(|text| text.strip_prefix(r"\\?\"));
+    let plain = plain.filter(|text| text.as_bytes().get(1) == Some(&b':'));
+    plain.map_or(path, Path::new)
 }
 
 fn out_of_tree(path: &Path) -> ErrorBody {
@@ -7506,6 +7514,53 @@ mod tests {
             waits < 60,
             "reusable RevokeWatchdog did not cancel abort_on_revoke after policy revocation"
         );
+    }
+
+    #[test]
+    fn long_windows_paths_compare_with_short_ones() {
+        for (path, plain) in [
+            (r"\\?\C:\d\f", r"C:\d\f"),
+            (r"C:\d\f", r"C:\d\f"),
+            (r"\\?\UNC\pi\d\f", r"\\?\UNC\pi\d\f"),
+            ("/d/f", "/d/f"),
+        ] {
+            assert_eq!(without_verbatim(Path::new(path)), Path::new(plain));
+        }
+    }
+
+    /// The tree has a short path and the file in it a long one, which Windows writes in another way.
+    #[test]
+    fn a_file_deep_in_a_tree_is_found_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let name = format!("{0}/{0}/f", "a".repeat(150));
+        let file = name
+            .split('/')
+            .fold(root.clone(), |path, part| path.join(part));
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"deep").unwrap();
+        let paths = Paths::under(dir.path().join("legion"));
+        let policy = ConfigStore::new(paths.config_dir())
+            .get::<Policy>()
+            .unwrap();
+        let at = At {
+            path: root.to_str().unwrap(),
+            name: Some(&name),
+        };
+        for (tool, effect, access) in [
+            ("fs.read", Effect::Read, Access::Read),
+            ("fs.write", Effect::Write, Access::Write),
+        ] {
+            let spec = ToolSpec {
+                name: tool.to_owned(),
+                description: String::new(),
+                effect,
+                input_schema: json!({"type": "object"}),
+            };
+            let grant = policy.authorize("owner", &spec, &paths).unwrap();
+            let found = at.check(&grant, access).unwrap();
+            assert_eq!(without_verbatim(&found), file);
+        }
     }
 
     #[test]
