@@ -3143,7 +3143,7 @@ input[type="search"]::-webkit-search-cancel-button {
   grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   gap: 0;
-  font: 500 12px/max(15px, 1.2em) var(--sans);
+  font: 500 var(--text-small)/max(15px, 1.2em) var(--sans);
   padding-block: 2px;
 }
 @container shell (max-width: 379px) {
