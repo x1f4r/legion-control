@@ -60,8 +60,8 @@ function fakeMachine(hooks = {}, os = 'linux') {
     },
     'fs.stat'({ path }) {
       check(path);
-      if (dirs.has(path)) return { path, size: 4096 };
-      return files.has(path) ? { path, size: files.get(path).length } : fail('not_found');
+      if (dirs.has(path)) return { path, kind: 'dir', size: 4096 };
+      return files.has(path) ? { path, kind: 'file', size: files.get(path).length } : fail('not_found');
     },
     'fs.read'({ path, offset = 0, length }) {
       if (!files.has(path)) fail('not_found');
@@ -434,6 +434,24 @@ test('trying a folder again counts only the empty folders that are still there',
   assert.ok(machine.dirs.has('~/trip/a') && machine.dirs.has('~/trip/b'));
 });
 
+test('a file in the place of an empty folder is not taken for it when trying again', async () => {
+  let refused = true;
+  const machine = fakeMachine({
+    before(c) {
+      if (refused && c.tool === 'fs.write') throw { code: 'denied', message: 'No.' };
+    },
+  });
+  const { uploads, settled } = start(machine);
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [{ path: 'trip/empty/' }, { file: fileOf('z', bytesOf(9)), path: 'trip/z' }] });
+  assert.equal((await settled(id)).state, 'failed');
+  refused = false;
+  machine.dirs.delete('~/trip/empty');
+  machine.files.set('~/trip/empty', bytesOf(3));
+  await uploads.transferControl(id, 'resume');
+  const { state, unsent } = await settled(id);
+  assert.deepEqual([state, unsent?.names], ['failed', ['trip/empty']]);
+});
+
 test('a file of a folder that can no longer be read is named', async () => {
   const { uploads, settled } = start(fakeMachine());
   const locked = fileOf('locked.raw', bytesOf(3));
@@ -781,6 +799,7 @@ test('names that differ only in case stay apart on a disk that merges them, and 
     [{ merges: true }, 'macos'],
     [{ merges: true }, 'linux'],
     [{ merges: true, before: deny('meta.version') }, 'macos'],
+    [{ merges: true, before: deny('fs.stat') }, 'linux'],
     [{ merges: true, before: deny('meta.version', 'fs.stat') }, 'macos'],
   ]) {
     const { found, item, dirs } = await send(hooks, os);
@@ -788,7 +807,7 @@ test('names that differ only in case stay apart on a disk that merges them, and 
     assert.ok(dirs.has('~/trip/C') && dirs.has('~/trip/c (2)'));
     assert.deepEqual(item.renamed.map((each) => each.saved), ['a (3)', 'a (2)', 'b (2)', '\u00e9 (2)', 'c (2)']);
   }
-  for (const hooks of [{}, { before: deny('meta.version') }, { before: deny('fs.stat') }]) {
+  for (const hooks of [{}, { before: deny('meta.version') }]) {
     const { found, item, dirs } = await send(hooks, 'linux');
     assert.deepEqual([found, item.renamed], [paths, undefined]);
     assert.ok(dirs.has('~/trip/C') && dirs.has('~/trip/c'));

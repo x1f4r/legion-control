@@ -33,8 +33,8 @@ pub const MAX_SHARE_ITEMS: usize = 500;
 /// Characters of shared text the share screen shows.
 const TEXT_PREVIEW_CHARS: usize = 280;
 
-/// Error reason for a shared file the system no longer lets Legion read (the process restarted, or
-/// the source went away).
+/// Error reason for a shared or picked file that Legion can no longer read (the process restarted,
+/// or the source went away).
 pub const SHARE_SOURCE_GONE: &str = "share_source_gone";
 
 /// Error reason for a shared file that could not be prepared because this device is out of space.
@@ -171,11 +171,12 @@ pub struct ShareSendResult {
     pub notifications: bool,
 }
 
-/// The one notification a batch posts when its last member ends.
+/// The one notification a batch posts when its last member ends, or a failed transfer that belongs
+/// to no batch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchNotice {
-    /// Batch identifier (the Retry action carries it back).
+    /// Batch or transfer identifier (the Retry action carries it back).
     pub batch: String,
     /// Machine the batch went to.
     pub machine: String,
@@ -295,6 +296,19 @@ pub fn share_source_gone_error() -> AppError {
         "Legion can no longer read this shared file.",
     )
     .with_hint("Share it again from the app it came from.")
+    .with_details(json!({ "reason": SHARE_SOURCE_GONE }))
+}
+
+/// The error a file to send reports once it can no longer be read.
+pub(super) fn source_gone_error(local_path: &str) -> AppError {
+    if is_share_path(local_path) {
+        return share_source_gone_error();
+    }
+    AppError::new(
+        ErrorCode::NotFound,
+        "This file can no longer be read. It was moved, changed or removed.",
+    )
+    .with_hint("Choose it again.")
     .with_details(json!({ "reason": SHARE_SOURCE_GONE }))
 }
 
@@ -737,7 +751,7 @@ impl TransferManager {
     }
 
     /// Retries batch `batch` from its notification: a share's batch is sent again to the same
-    /// place; a pick of several files resumes its failed members.
+    /// place; a pick of several files resumes its failed members, and a single transfer itself.
     pub async fn retry_batch(self: &Arc<Self>, batch: &str) {
         let share_target = lock(&self.shares)
             .shares
@@ -756,7 +770,7 @@ impl TransferManager {
             .items
             .iter()
             .filter(|r| {
-                r.transfer.batch.as_deref() == Some(batch)
+                (r.transfer.batch.as_deref() == Some(batch) || r.transfer.id == batch)
                     && r.transfer.state == TransferState::Failed
             })
             .map(|r| r.transfer.id.clone())
@@ -882,6 +896,58 @@ pub(super) fn folder_display_name(dir: &str) -> String {
         .to_owned()
 }
 
+/// How a person gets a file back that Legion can no longer read.
+fn bring_again(t: &DeviceTransfer) -> &'static str {
+    match &t.local_path {
+        Some(path) if !is_share_path(path) => "Choose it again.",
+        _ => "Share it again.",
+    }
+}
+
+/// Why nothing of a failed transfer arrived, and whether trying again can help.
+fn why_failed(t: &DeviceTransfer, noun: &str) -> (String, bool) {
+    match failure_kind(t.error.as_ref()) {
+        FailureKind::Unreachable => (format!("{} couldn't be reached.", t.machine), true),
+        FailureKind::Denied => {
+            let what = match t.direction {
+                TransferDirection::Upload => "add",
+                TransferDirection::Download => "read",
+            };
+            (format!("This {noun} can't {what} files there."), false)
+        }
+        FailureKind::SourceGone if noun == "computer" => {
+            ("Moved or removed on this computer.".to_owned(), false)
+        }
+        FailureKind::SourceGone => (
+            format!("Legion can no longer read it. {}", bring_again(t)),
+            false,
+        ),
+        FailureKind::Other => ("Open Legion to see why.".to_owned(), true),
+    }
+}
+
+/// The notification for a failed transfer that belongs to no batch.
+pub(super) fn failed_notice(t: &DeviceTransfer, noun: &str) -> BatchNotice {
+    let (text, retry) = why_failed(t, noun);
+    let (name, machine) = (&t.name, &t.machine);
+    let title = match t.direction {
+        TransferDirection::Download => format!("Couldn't download {name}"),
+        TransferDirection::Upload if t.unsure => {
+            format!("{name} may not have arrived on {machine}")
+        }
+        TransferDirection::Upload => format!("{name} not sent to {machine}"),
+    };
+    BatchNotice {
+        batch: t.id.clone(),
+        machine: machine.clone(),
+        dir: split_remote_dir(&t.path).0,
+        title,
+        text,
+        retry,
+        open_folder: false,
+    }
+}
+
 /// The one notification for a batch whose members have all ended, or `None` when the person
 /// stopped it themselves.
 fn batch_notice(batch: &str, members: &[&DeviceTransfer], noun: &str) -> Option<BatchNotice> {
@@ -914,19 +980,7 @@ fn batch_notice(batch: &str, members: &[&DeviceTransfer], noun: &str) -> Option<
         };
         (format!("Sent to {machine}"), text, false, true)
     } else if done.is_empty() {
-        let first = readable.unwrap_or(&failed[0]);
-        let (text, retry) = match failure_kind(first.error.as_ref()) {
-            FailureKind::Unreachable => (format!("{machine} couldn't be reached."), true),
-            FailureKind::Denied => (format!("This {noun} can't add files there."), false),
-            FailureKind::SourceGone if noun == "computer" => {
-                ("The files are no longer where they were.".to_owned(), false)
-            }
-            FailureKind::SourceGone => (
-                "Legion can no longer read it. Share again.".to_owned(),
-                false,
-            ),
-            FailureKind::Other => ("Open Legion to see why.".to_owned(), true),
-        };
+        let (text, retry) = why_failed(readable.unwrap_or(&failed[0]), noun);
         let title = if unsure {
             format!("May not have arrived on {machine}")
         } else {
@@ -935,11 +989,12 @@ fn batch_notice(batch: &str, members: &[&DeviceTransfer], noun: &str) -> Option<
         (title, text, retry, false)
     } else {
         let text = if readable.is_some() {
-            "Open Legion to retry the rest."
+            "Open Legion to retry the rest.".to_owned()
         } else if noun == "computer" {
-            "The other files are no longer where they were."
+            "The other files are no longer where they were.".to_owned()
         } else {
-            "Legion can no longer read the rest. Share it again."
+            let again = bring_again(failed[0]);
+            format!("Legion can no longer read the rest. {again}")
         };
         (
             format!(
@@ -948,7 +1003,7 @@ fn batch_notice(batch: &str, members: &[&DeviceTransfer], noun: &str) -> Option<
                 done.len(),
                 done.len() + failed.len()
             ),
-            text.to_owned(),
+            text,
             false,
             false,
         )
@@ -1740,7 +1795,7 @@ mod tests {
         assert_eq!(uploaded(&h, "/home/me/Downloads/clip.mp4"), None);
         wait_until("the notice", || !fresh.notices.lock().unwrap().is_empty()).await;
         let notice = fresh.notices.lock().unwrap()[0].clone();
-        assert_eq!(notice.text, "Legion can no longer read it. Share again.");
+        assert_eq!(notice.text, "Legion can no longer read it. Share it again.");
         assert!(!notice.retry);
 
         // Opening Legion again shows the share as sent, so the screen can say what happened.
@@ -1956,6 +2011,14 @@ mod tests {
             build_notification_summary(&lone).title,
             "Uploading a.jpg to tower"
         );
+        let mut rest = vec![
+            rec("t1", "a.jpg", Some("b1"), TransferState::Done),
+            rec("t2", "b.jpg", Some("b1"), TransferState::Running),
+        ];
+        rest[1].transfer.waiting = true;
+        let summary = build_notification_summary(&rest);
+        assert_eq!(summary.title, "Waiting for tower: b.jpg");
+        assert_eq!(summary.bytes_total, 10);
     }
 
     /// Item `i` of share `s-<batch>` as the queue records it.
@@ -2161,6 +2224,42 @@ mod tests {
         assert_eq!(
             words(&[&one, &maybe], "phone").0,
             "At least 1 of 2 sent to tower"
+        );
+
+        // One that belongs to no batch.
+        let alone = |t: &DeviceTransfer| {
+            let n = failed_notice(t, "phone");
+            (n.title, n.text, n.retry)
+        };
+        let mut lone = member("b.jpg", TransferState::Failed, err("unreachable", None));
+        lone.batch = None;
+        assert_eq!(
+            alone(&lone),
+            said(
+                "b.jpg not sent to tower",
+                "tower couldn't be reached.",
+                true
+            )
+        );
+        lone.error = err("not_found", Some(SHARE_SOURCE_GONE));
+        lone.local_path = Some("content://media/1".into());
+        assert_eq!(
+            alone(&lone),
+            said(
+                "b.jpg not sent to tower",
+                "Legion can no longer read it. Choose it again.",
+                false
+            )
+        );
+        lone.direction = TransferDirection::Download;
+        lone.error = err("denied", None);
+        assert_eq!(
+            alone(&lone),
+            said(
+                "Couldn't download b.jpg",
+                "This phone can't read files there.",
+                false
+            )
         );
 
         let cancelled = member("b.jpg", TransferState::Cancelled, None);

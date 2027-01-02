@@ -52,6 +52,8 @@ export function createIncoming({
   const share = {
     // Their person's own, not what another app gave away.
     ownFiles: true,
+    // Nothing is sent without the page.
+    mustStayOpen: true,
 
     async pending() {
       if (!held) return null;

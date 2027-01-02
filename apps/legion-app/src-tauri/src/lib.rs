@@ -227,8 +227,8 @@ fn should_defer_to_active_update(verify_only: bool) -> bool {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DesktopCloseOutcome {
-    /// Device transfers are active: keep the app alive hidden until the queue drains, and never
-    /// spawn an update supervisor while transfers run.
+    /// Device transfers are unfinished: keep the app alive hidden until nothing of the queue moves
+    /// any more and that is said, and never spawn an update supervisor while transfers run.
     HideForDrain,
     /// No active transfers remain and the detached close-time update supervisor was spawned.
     CloseWithUpdate,
@@ -248,8 +248,8 @@ pub(crate) fn desktop_close_active_ops(
 }
 
 /// Coordinates desktop window close between active transfers and close-time auto-updates:
-/// hides to drain if any transfer is active (`queued`, `running`, or `cancelling`, never spawning
-/// a supervisor), waits briefly for any mid-call passive background refresh to finish cleanly so
+/// hides to drain if any transfer is unfinished (`queued`, `running`, or `cancelling`, never
+/// spawning a supervisor), waits briefly for any mid-call passive background refresh to finish cleanly so
 /// installs run between poll ticks without cutting off an RPC, and only spawns the close-time
 /// update supervisor when both `!transfers.has_active_work()` and the native updater gate allow it.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -273,7 +273,7 @@ pub(crate) fn handle_desktop_close_request_with_timeout(
     transfers: &TransferManager,
     refresh_drain_timeout: Duration,
 ) -> DesktopCloseOutcome {
-    if transfers.has_active_work() {
+    if transfers.has_unfinished_work() {
         return DesktopCloseOutcome::HideForDrain;
     }
     let active_ops = desktop_close_active_ops(backend, transfers);
@@ -286,7 +286,7 @@ pub(crate) fn handle_desktop_close_request_with_timeout(
     if !backend.wait_for_background_refreshes_sync(refresh_drain_timeout) {
         return DesktopCloseOutcome::CloseNormally;
     }
-    if transfers.has_active_work() {
+    if transfers.has_unfinished_work() {
         return DesktopCloseOutcome::HideForDrain;
     }
     let active_ops_after = desktop_close_active_ops(backend, transfers);
@@ -560,6 +560,10 @@ fn came_back(app: &tauri::AppHandle) {
         platform.0.entered_foreground();
     }
     if let Some(transfers) = app.try_state::<SharedTransfers>() {
+        #[cfg(target_os = "android")]
+        transfers
+            .0
+            .resume_paused_for(transfers::PauseReason::FgsTimeout);
         transfers.0.ask_silent_machines();
     }
 }
@@ -686,9 +690,6 @@ pub fn run() {
                 transfers::android::AndroidTransferPlatform::new(app.handle().clone(), &data_dir)
                     .map_err(|err| std::io::Error::other(err.message))?;
             app.manage(SharedAndroidTransferPlatform(Arc::clone(&android_platform)));
-            if let Some(plugin) = app.try_state::<SharedAndroidTransferPlugin>() {
-                android_platform.attach_plugin(Arc::clone(&plugin.0));
-            }
             android_platform
         };
 
@@ -716,6 +717,10 @@ pub fn run() {
         #[cfg(target_os = "android")]
         if let Some(android_platform) = app.try_state::<SharedAndroidTransferPlatform>() {
             android_platform.0.attach_manager(&transfers);
+            // Kotlin speaks as soon as it is connected, so the queue has to hear it by then.
+            if let Some(plugin) = app.try_state::<SharedAndroidTransferPlugin>() {
+                android_platform.0.attach_plugin(Arc::clone(&plugin.0));
+            }
         }
         #[cfg(target_os = "ios")]
         if let Some(ios_platform) = app.try_state::<SharedIosTransferPlatform>() {

@@ -52,6 +52,7 @@ import java.util.concurrent.atomic.AtomicReference
 object TransferBridge {
   private const val TAG = "legion-transfers"
   private const val MAX_CHUNK_BYTES = 64 * 1024
+  private const val KEPT_EVENTS = "events"
 
   private class NoHandlerException(message: String) : IllegalStateException(message)
 
@@ -113,6 +114,23 @@ object TransferBridge {
       false
     }
   }
+
+  /** Keeps what [sendEvent] could not send, as Legion was not running, until it starts. */
+  fun keepForStart(context: Context, event: JSONObject) {
+    val kept = keptEvents(context)
+    val events = kept.getStringSet(KEPT_EVENTS, null).orEmpty() + event.toString()
+    kept.edit().putStringSet(KEPT_EVENTS, events).apply()
+  }
+
+  private fun sendKept(context: Context) {
+    val kept = keptEvents(context)
+    val events = kept.getStringSet(KEPT_EVENTS, null).orEmpty()
+    kept.edit().clear().apply()
+    events.forEach { sendEvent(JSONObject(it)) }
+  }
+
+  private fun keptEvents(context: Context) =
+    context.getSharedPreferences("legion_transfer_events", Context.MODE_PRIVATE)
 
   fun isUnmeteredWifi(context: Context): Boolean {
     return try {
@@ -191,6 +209,7 @@ object TransferBridge {
       }
       if (!opened) return false
       Log.i(TAG, "Connected to Rust transfer bridge (unmeteredWifi=$lastUnmeteredWifi)")
+      sendKept(context)
 
       while (true) {
         val line = inReader.readLine() ?: break

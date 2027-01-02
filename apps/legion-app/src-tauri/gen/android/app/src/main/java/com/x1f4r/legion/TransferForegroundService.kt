@@ -330,6 +330,8 @@ class TransferForegroundService : Service() {
       val direction = params.optString("direction", "download")
       val name = params.optString("name", "File")
       val localUri = params.optString("localUri", "").trim()
+      // What it said when this failed before.
+      cancelBatchNotification(context, transferId)
 
       // Decide notification tap behavior strictly on this device from the sanitized file name:
       // safe downloads always go through Intent.createChooser with device-derived MIME; refused
@@ -381,8 +383,9 @@ class TransferForegroundService : Service() {
 
     /**
      * Posts the one notification a batch (a share, or several picked files) gets when its last
-     * member ends. Rust writes the words; tapping opens the folder in Legion when everything
-     * arrived, otherwise Legion itself, and Retry sends the batch again to the same place.
+     * member ends, or a transfer that belongs to none when it fails. Rust writes the words;
+     * tapping opens the folder in Legion when everything arrived, otherwise Legion itself, and
+     * Retry sends the batch again to the same place.
      */
     fun notifyBatch(context: Context, params: JSONObject) {
       ensureChannels(context)
@@ -441,29 +444,39 @@ class TransferForegroundService : Service() {
 
     /** Batch [batch]'s Retry reached nobody, as Legion was not running. */
     fun askToOpenForBatch(context: Context, batch: String) =
-      askToOpen(context, batchNotificationId(batch))
+      askToOpen(context, "Open Legion to go on.", batchNotificationId(batch))
 
     /** Pause, Resume or Cancel reached nobody, as Legion was not running. */
-    fun askToOpenForTransfers(context: Context) =
-      askToOpen(context, ONGOING_NOTIFICATION_ID, PAUSED_NOTIFICATION_ID)
+    fun askToOpenForTransfers(context: Context, toCancel: Boolean) = askToOpen(
+      context,
+      if (toCancel) "Open Legion to cancel." else "Open Legion to go on.",
+      ONGOING_NOTIFICATION_ID,
+      PAUSED_NOTIFICATION_ID,
+    )
 
     /**
-     * Shows notifications [ids] again without their buttons. A tap on one opens Legion, which a
-     * button's receiver may not do.
+     * Shows notifications [ids] again with [text] and without their buttons. A tap on one opens
+     * Legion, which a button's receiver may not do.
      */
-    private fun askToOpen(context: Context, vararg ids: Int) {
+    private fun askToOpen(context: Context, text: String, vararg ids: Int) {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         ?: return
       for (shown in nm.activeNotifications) {
         if (shown.id !in ids) continue
         val notification = Notification.Builder.recoverBuilder(context, shown.notification)
-          .setContentText("Open Legion to go on.")
+          .setContentText(text)
           .setOnlyAlertOnce(true)
           .build()
         // The builder keeps the old buttons when it is given none.
         notification.actions = null
         notifySafely(context, nm, shown.id, notification)
       }
+    }
+
+    /** Legion is on screen again, where its transfers go on. */
+    fun cancelTimeoutNotice(context: Context) {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+      nm?.cancel(TIMEOUT_NOTIFICATION_ID)
     }
 
     private fun batchNotificationId(batch: String): Int =

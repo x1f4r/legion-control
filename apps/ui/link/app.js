@@ -2630,6 +2630,8 @@ export function createAppLink() {
     link.share = {
       // Said in another way than what an app on a phone gave away.
       ownFiles: desktopPlatform,
+      // iOS stops an app soon after it left the screen.
+      mustStayOpen: iosPlatform,
       pending: async () => {
         const held = await shareCall('share_pending');
         if (!held?.id) return null;

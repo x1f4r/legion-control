@@ -759,6 +759,7 @@ class MainActivity : TauriActivity() {
     PluginManager.activity = this
     TransferBridge.setActiveActivity(this)
     AudioBridge.setActiveActivity(this)
+    TransferForegroundService.cancelTimeoutNotice(this)
     attachedWebView?.let { syncBackNavigation(it) }
     reapplyImmersiveBarsIfActive()
     if (pipState.activeVideo) {

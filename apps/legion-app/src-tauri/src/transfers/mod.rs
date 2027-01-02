@@ -26,7 +26,7 @@ pub mod share;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{SeekFrom, Write};
+use std::io::{ErrorKind, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -525,13 +525,18 @@ pub struct FileUploadSource {
 impl FileUploadSource {
     /// Opens `path` as a streaming read-only upload source.
     pub async fn open(path: &Path) -> Result<Self, AppError> {
-        let meta = tokio::fs::metadata(path).await.map_err(|err| {
+        let refused = |err: std::io::Error| {
+            // Anything else, as a missing permission, may be over when it is tried again.
+            let code = match err.kind() {
+                ErrorKind::NotFound => ErrorCode::NotFound,
+                _ => ErrorCode::Failed,
+            };
             AppError::new(
-                ErrorCode::NotFound,
+                code,
                 format!("Could not read local file {}: {err}.", path.display()),
             )
-            .with_hint("Check that the selected file still exists and is readable.")
-        })?;
+        };
+        let meta = tokio::fs::metadata(path).await.map_err(refused)?;
         if !meta.is_file() {
             return Err(AppError::new(
                 ErrorCode::InvalidArgs,
@@ -539,12 +544,7 @@ impl FileUploadSource {
             )
             .with_hint("Pick a regular file to upload."));
         }
-        let file = AsyncFile::open(path).await.map_err(|err| {
-            AppError::new(
-                ErrorCode::Failed,
-                format!("Could not open local file {}: {err}.", path.display()),
-            )
-        })?;
+        let file = AsyncFile::open(path).await.map_err(refused)?;
         Ok(Self {
             file,
             size: meta.len(),
@@ -729,7 +729,8 @@ pub trait TransferPlatform: Send + Sync + 'static {
     /// called for members of a batch; [`Self::on_batch_finished`] covers those.
     fn on_transfer_completed(&self, _transfer: &DeviceTransfer) {}
 
-    /// Called once when every member of a batch has ended (drives the one batch notification).
+    /// Called once when every member of a batch has ended (drives the one batch notification), and
+    /// when a transfer that belongs to none has failed.
     fn on_batch_finished(&self, _notice: &BatchNotice) {}
 
     /// Hands over the share another app sent to Legion, if one is waiting (Android and iOS). With
@@ -1332,6 +1333,13 @@ impl TransferManager {
         summary.active_count > 0 || summary.cancelling_count > 0
     }
 
+    /// Like [`Self::has_active_work`], and also true for what only waits for a silent machine.
+    /// Nobody paused that, so a closing app says that it did not arrive.
+    pub fn has_unfinished_work(&self) -> bool {
+        let summary = self.notification_summary();
+        summary.can_pause || summary.cancelling_count > 0
+    }
+
     /// Returns true if any transfer is `queued`, `running`, `paused`, or `cancelling` (used on
     /// Android so the foreground service stays alive while transfers or cancel cleanup finish).
     pub fn has_unfinished_or_paused(&self) -> bool {
@@ -1526,7 +1534,7 @@ impl TransferManager {
             .collect()
     }
 
-    /// Resumes transfers previously paused for `reason` (used when iOS returns to foreground).
+    /// Resumes transfers previously paused for `reason` (used when the app is on screen again).
     pub fn resume_paused_for(&self, reason: PauseReason) {
         let mut changed = false;
         {
@@ -3278,7 +3286,7 @@ impl TransferManager {
                 let mut delete_part = false;
                 let mut delete_saved_path: Option<String> = None;
                 let mut pruned = Vec::new();
-                let mut should_mark_failed = false;
+                let mut failed: Option<DeviceTransfer> = None;
                 let mut is_cancelling = false;
 
                 {
@@ -3293,7 +3301,6 @@ impl TransferManager {
                         } else if !self.shutdown_token.is_cancelled()
                             && rec.transfer.state == TransferState::Running
                         {
-                            should_mark_failed = true;
                             rec.transfer.state = TransferState::Failed;
                             rec.transfer.paused_reason = None;
                             rec.transfer.rate = None;
@@ -3311,6 +3318,7 @@ impl TransferManager {
                             rec.finalized_in_cache = false;
                             // An upload's source stays held, as the upload can be retried. It
                             // goes when that is done or cancelled or leaves the history.
+                            failed = Some(rec.transfer.clone());
                             guard.failed_since_start += 1;
                             pruned = self.prune_finished_locked(&mut guard.items);
                         }
@@ -3323,7 +3331,7 @@ impl TransferManager {
                     self.schedule_notify.notify_one();
                     return;
                 }
-                if should_mark_failed {
+                if failed.is_some() {
                     if delete_part {
                         let _ = self.platform.delete_part_file(&self.part_path(id)).await;
                     }
@@ -3334,6 +3342,10 @@ impl TransferManager {
                 }
                 self.persist_locked_snapshot();
                 self.broadcast_state_change();
+                if let Some(alone) = failed.filter(|t| t.batch.is_none()) {
+                    let notice = share::failed_notice(&alone, &self.platform.device_noun());
+                    self.platform.on_batch_finished(&notice);
+                }
                 self.schedule_notify.notify_one();
             }
         }
@@ -3733,7 +3745,7 @@ impl TransferManager {
             )
             .await?;
 
-        if local_hash != remote_hash {
+        if remote_hash.is_some_and(|hash| hash != local_hash) {
             let _ = self.platform.delete_part_file(&part_path).await;
             return Err(WorkerStop::Failed(
                 AppError::new(
@@ -3770,13 +3782,15 @@ impl TransferManager {
         })
     }
 
+    /// The hash `machine` has of the file, or `None` for a role that may read it but not ask for
+    /// that.
     async fn fetch_remote_hash(
         &self,
         id: &str,
         machine: &str,
         remote_path: &str,
         cancel: &CancellationToken,
-    ) -> Result<String, WorkerStop> {
+    ) -> Result<Option<String>, WorkerStop> {
         let mut retry_started: Option<Instant> = None;
         let mut attempt: u32 = 0;
 
@@ -3816,10 +3830,13 @@ impl TransferManager {
                     if !self.take_place(id) {
                         self.wait_for_place(id, &mut retry_started, cancel).await?;
                     }
-                    return Ok(hash.to_owned());
+                    return Ok(Some(hash.to_owned()));
                 }
                 Err(err) => {
                     let app_err = AppError::from(err);
+                    if app_err.code == ErrorCode::Denied {
+                        return Ok(None);
+                    }
                     if self
                         .should_retry(id, &app_err, &mut retry_started, &mut attempt, cancel)
                         .await?
@@ -3946,13 +3963,14 @@ impl TransferManager {
                         break;
                     }
                     Err(app_err) => {
-                        let is_unknown_machine = app_err
-                            .details
-                            .as_ref()
-                            .and_then(|d| d.get("reason"))
-                            .and_then(Value::as_str)
-                            == Some(legion_link::REASON_UNKNOWN_MACHINE);
-                        if app_err.code == ErrorCode::NotFound && !is_unknown_machine {
+                        // A role may add files without looking. Then the machine itself refuses a
+                        // name that is taken, except for one known to be too old for that.
+                        let may_not_look = app_err.code == ErrorCode::Denied
+                            && target
+                                .link
+                                .stream_supports(&target.link_node, CAP_IF_EXISTS)
+                                != Some(false);
+                        if says_nothing_is_there(&app_err) || may_not_look {
                             return Ok((candidate_path, candidate_name, n));
                         }
                         if self
@@ -4127,18 +4145,20 @@ impl TransferManager {
                 return Err(WorkerStop::WifiOnlyPause);
             }
 
-            if sent_any_bytes
-                && self
-                    .verify_uploaded_destination(
-                        id,
-                        &initial.transfer.machine,
-                        &remote_path,
-                        total_size,
-                        &local_hash,
-                        cancel,
-                    )
-                    .await?
-            {
+            let there = if sent_any_bytes {
+                self.verify_uploaded_destination(
+                    id,
+                    &initial.transfer.machine,
+                    &remote_path,
+                    total_size,
+                    &local_hash,
+                    cancel,
+                )
+                .await?
+            } else {
+                Ok(false)
+            };
+            if matches!(there, Ok(true)) {
                 self.update_progress(id, total_size, total_size, None);
                 self.maybe_broadcast_progress();
                 return Ok(WorkerOutcome {
@@ -4190,8 +4210,21 @@ impl TransferManager {
             let mut put = match opened {
                 Ok(put) => put,
                 Err(err) => {
-                    if use_if_exists_fail
-                        && err.code == legion_link::proto::ErrorCode::Exists
+                    let exists =
+                        use_if_exists_fail && err.code == legion_link::proto::ErrorCode::Exists;
+                    if exists && let Err(unknown) = &there {
+                        // The name was free when this upload began, so the file is most likely its
+                        // own. Under another name all of it would be there twice.
+                        if self
+                            .should_retry(id, unknown, &mut retry_started, &mut attempt, cancel)
+                            .await?
+                        {
+                            continue;
+                        }
+                        self.set_answer_missing(id, true);
+                        return Err(WorkerStop::Failed(no_answer_error()));
+                    }
+                    if exists
                         && let Some((next_path, next_name)) = advance_upload_candidate(
                             &dir_prefix,
                             sep,
@@ -4390,7 +4423,7 @@ impl TransferManager {
             if let Some(err) = write_err {
                 let refused_by_gate = put.refused_by_gate();
                 let peer_err = put.read_error_after_write_failure().await;
-                if self
+                let there = self
                     .verify_uploaded_destination(
                         id,
                         &initial.transfer.machine,
@@ -4399,8 +4432,8 @@ impl TransferManager {
                         &local_hash,
                         cancel,
                     )
-                    .await?
-                {
+                    .await?;
+                if matches!(there, Ok(true)) {
                     self.update_progress(id, total_size, total_size, None);
                     self.maybe_broadcast_progress();
                     return Ok(WorkerOutcome {
@@ -4495,7 +4528,7 @@ impl TransferManager {
                         consecutive_cancelled_no_progress = 0;
                         continue;
                     }
-                    if self
+                    let there = self
                         .verify_uploaded_destination(
                             id,
                             &initial.transfer.machine,
@@ -4504,8 +4537,8 @@ impl TransferManager {
                             &local_hash,
                             cancel,
                         )
-                        .await?
-                    {
+                        .await?;
+                    if matches!(there, Ok(true)) {
                         self.update_progress(id, total_size, total_size, None);
                         self.maybe_broadcast_progress();
                         return Ok(WorkerOutcome {
@@ -4536,7 +4569,8 @@ impl TransferManager {
     }
 
     /// Checks whether `remote_path` already exists on `machine` with the exact `expected_size`
-    /// and BLAKE3 `expected_hash` that were uploaded.
+    /// and BLAKE3 `expected_hash` that were uploaded. The inner error is why nobody can tell, which
+    /// never means that the file is not there.
     ///
     /// Called whenever an upload ends without its final `ok` reply (on any route, direct or
     /// relayed) so a transfer whose bytes were already verified and renamed on the target is
@@ -4549,52 +4583,60 @@ impl TransferManager {
         expected_size: u64,
         expected_hash: &str,
         cancel: &CancellationToken,
-    ) -> Result<bool, WorkerStop> {
-        let asked = self.ask_destination(machine, remote_path, expected_size, expected_hash);
-        let there = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(WorkerStop::Interrupted),
-            timed = tokio::time::timeout(self.stall_timeout, self.patiently(id, asked)) => {
-                timed.ok().flatten()
+    ) -> Result<Result<bool, AppError>, WorkerStop> {
+        // Reading a large file takes the machine long, and meanwhile it says how far it is.
+        let heard = Notify::new();
+        let asked =
+            self.ask_destination(machine, remote_path, expected_size, expected_hash, || {
+                heard.notify_one()
+            });
+        let mut answer = std::pin::pin!(self.patiently(id, asked));
+        let there = loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(WorkerStop::Interrupted),
+                there = &mut answer => break there,
+                () = heard.notified() => {}
+                () = tokio::time::sleep(self.stall_timeout) => break Err(no_answer_error()),
             }
         };
-        if there.is_some() {
+        if there.is_ok() {
             self.set_answer_missing(id, false);
         }
-        Ok(there == Some(true))
+        Ok(there)
     }
 
-    /// Whether the file is at `remote_path`, or `None` when the machine does not say.
+    /// Whether the file is at `remote_path`, or why the machine does not say. `heard` is called
+    /// whenever it says how far it has read. Where a role may not ask for the hash, the size counts.
     async fn ask_destination(
         &self,
         machine: &str,
         remote_path: &str,
         expected_size: u64,
         expected_hash: &str,
-    ) -> Option<bool> {
-        let target = self.backend.content_target(machine).ok()?;
-        let answer = target
-            .link
-            .call_machine(
-                &target.link_node,
-                "fs.hash",
-                json!({ "path": remote_path }),
-                |_| {},
-            )
-            .await;
-        match answer.map_err(AppError::from) {
+        heard: impl Fn(),
+    ) -> Result<bool, AppError> {
+        let target = self.backend.content_target(machine)?;
+        let ask = |tool| {
+            let path = json!({ "path": remote_path });
+            target
+                .link
+                .call_machine(&target.link_node, tool, path, |_| heard())
+        };
+        let mut answer = ask("fs.hash").await.map_err(AppError::from);
+        let by_size = matches!(&answer, Err(err) if err.code == ErrorCode::Denied);
+        if by_size {
+            answer = ask("fs.stat").await.map_err(AppError::from);
+        }
+        match answer {
             Ok(routed) => {
                 let size = routed.value.get("size").and_then(Value::as_u64);
                 let hash = routed.value.get("hash").and_then(Value::as_str);
-                Some(size == Some(expected_size) && hash.map(str::trim) == Some(expected_hash))
+                Ok(size == Some(expected_size)
+                    && (by_size || hash.map(str::trim) == Some(expected_hash)))
             }
-            Err(err) if err.code == ErrorCode::NotFound => {
-                let reason = err.details.as_ref().and_then(|d| d.get("reason"));
-                let unknown_machine =
-                    reason.and_then(Value::as_str) == Some(legion_link::REASON_UNKNOWN_MACHINE);
-                (!unknown_machine).then_some(false)
-            }
-            Err(_) => None,
+            Err(err) if says_nothing_is_there(&err) => Ok(false),
+            Err(err) => Err(err),
         }
     }
 
@@ -4639,10 +4681,10 @@ impl TransferManager {
             .saturating_sub(waited)
             .max(CANCELLED_UPLOAD_LOOK);
         let t = &rec.transfer;
-        let asked = self.ask_destination(&t.machine, &t.path, t.bytes_total, hash);
+        let asked = self.ask_destination(&t.machine, &t.path, t.bytes_total, hash, || {});
         tokio::select! {
             () = self.shutdown_token.cancelled() => None,
-            there = tokio::time::timeout(limit, asked) => there.ok().flatten(),
+            there = tokio::time::timeout(limit, asked) => there.ok()?.ok(),
         }
     }
 
@@ -4663,7 +4705,15 @@ impl TransferManager {
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(WorkerStop::Interrupted),
-            source = opening => source.map_err(WorkerStop::Failed),
+            source = opening => source.map_err(|err: AppError| {
+                // It is this device that says so, not the machine.
+                let gone = matches!(err.code, ErrorCode::NotFound | ErrorCode::Denied);
+                WorkerStop::Failed(if gone && err.details.is_none() {
+                    share::source_gone_error(local_path)
+                } else {
+                    err
+                })
+            }),
         }
     }
 
@@ -5202,6 +5252,13 @@ fn no_answer_error() -> AppError {
     AppError::new(ErrorCode::Timeout, "The machine stopped answering.")
 }
 
+/// Whether the machine said that there is nothing at a path, and not that it is unknown itself.
+fn says_nothing_is_there(err: &AppError) -> bool {
+    let reason = err.details.as_ref().and_then(|d| d.get("reason"));
+    err.code == ErrorCode::NotFound
+        && reason.and_then(Value::as_str) != Some(legion_link::REASON_UNKNOWN_MACHINE)
+}
+
 fn is_transient_error(err: &AppError) -> bool {
     matches!(
         err.code,
@@ -5411,7 +5468,12 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
         .filter(|t| t.state == TransferState::Cancelling)
         .collect();
 
-    let (sending, batch_title) = share::sending_batch(items, &active).unzip();
+    // What only waits says so for itself, whatever else of its batch has arrived.
+    let moves = active.iter().any(|t| !t.waiting);
+    let (sending, batch_title) = moves
+        .then(|| share::sending_batch(items, &active))
+        .flatten()
+        .unzip();
     let focus: &[&DeviceTransfer] = if !active.is_empty() {
         sending.as_deref().unwrap_or(&active)
     } else if !resting.is_empty() {
@@ -5712,7 +5774,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use legion_link::proto::{
-        ErrorBody, ErrorCode as ProtoCode, HelloResult, PROTOCOL, Response as ProtoResp, VERSION,
+        ErrorBody, ErrorCode as ProtoCode, EventKind, EventParams, HelloResult, Notification,
+        PROTOCOL, Response as ProtoResp, VERSION, method,
     };
     use legion_link::{
         Link, LinkConfig, LinkOptions, NodeLink, RawStream, Session, SessionOpener, SshTarget,
@@ -5771,6 +5834,10 @@ mod tests {
         hold_put_answer: bool,
         /// Never answers whether a file is there.
         hold_hash: bool,
+        /// How often it says that it still reads, every 100 ms, before it answers with a hash.
+        reads_before_hash: usize,
+        /// Tools the role of this device does not include.
+        denied: Vec<&'static str>,
         cancel_mid_put_once: bool,
         cancel_mid_put_no_progress: bool,
         cancel_mid_put_with_progress_remaining: usize,
@@ -6271,6 +6338,26 @@ mod tests {
                                     .pointer("/args/path")
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
+                                let reads = match tool {
+                                    "fs.hash" => remote.lock().unwrap().reads_before_hash,
+                                    _ => 0,
+                                };
+                                for _ in 0..reads {
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                    let event = EventParams {
+                                        id: req.id.clone().unwrap(),
+                                        kind: EventKind::Progress,
+                                        data: json!({}),
+                                        machine: None,
+                                    };
+                                    let event = Notification::new(
+                                        method::EVENT,
+                                        serde_json::to_value(event).unwrap(),
+                                    );
+                                    let event = serde_json::to_string(&event).unwrap();
+                                    let _ =
+                                        server_out.write_all(format!("{event}\n").as_bytes()).await;
+                                }
                                 let mut st = remote.lock().unwrap();
                                 if tool == "meta.version" {
                                     st.version_calls.fetch_add(1, Ordering::SeqCst);
@@ -6283,6 +6370,14 @@ mod tests {
                                 if tool == "meta.version" {
                                     let os = if st.os.is_empty() { "linux" } else { st.os };
                                     ProtoResp::ok(req.id, json!({ "os": os }))
+                                } else if st.denied.contains(&tool) {
+                                    ProtoResp::error(
+                                        req.id,
+                                        legion_link::proto::RpcError::new(
+                                            -32000,
+                                            ErrorBody::new(ProtoCode::Denied, "not in this role"),
+                                        ),
+                                    )
                                 } else if tool == "fs.stat" {
                                     st.stat_calls.fetch_add(1, Ordering::SeqCst);
                                     if let Some(data) =
@@ -6485,6 +6580,7 @@ mod tests {
         open_error_once: Arc<Mutex<Option<AppError>>>,
         /// How many upload sources open before one hangs.
         sources_before_hang: AtomicUsize,
+        notices: Mutex<Vec<BatchNotice>>,
         supports_open_externally: bool,
         supports_open_downloads: bool,
         supports_show_in_folder: bool,
@@ -6517,6 +6613,7 @@ mod tests {
                 live_content_uris: Arc::new(Mutex::new(HashMap::new())),
                 open_error_once: Arc::new(Mutex::new(None)),
                 sources_before_hang: AtomicUsize::new(usize::MAX),
+                notices: Mutex::default(),
                 supports_open_externally: true,
                 supports_open_downloads: true,
                 supports_show_in_folder: true,
@@ -6721,6 +6818,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(transfer.id.clone());
+        }
+
+        fn on_batch_finished(&self, notice: &BatchNotice) {
+            self.notices.lock().unwrap().push(notice.clone());
         }
     }
 
@@ -7894,6 +7995,11 @@ mod tests {
         assert_eq!(summary.detail, "Open Legion to go on.");
         assert_eq!((summary.active_count, summary.paused_count), (0, 4));
         assert!(summary.can_pause && !summary.can_resume);
+        // A window closed now says that this did not arrive.
+        let updater = crate::updater::UpdateManager::for_app(dir.path(), None);
+        let backend = MockBackend::new(Arc::clone(&remote));
+        let closes = || crate::handle_desktop_close_request(&updater, &backend, &mgr);
+        assert_eq!(closes(), crate::DesktopCloseOutcome::HideForDrain);
 
         {
             let mut st = remote.lock().unwrap();
@@ -7912,6 +8018,8 @@ mod tests {
         let kept = wait_for_state(&mgr, &paused, |_| true).await;
         assert_eq!(kept.state, TransferState::Paused);
         assert_eq!(kept.paused_reason, Some(PauseReason::User));
+        // Nothing is left but what was paused on purpose.
+        assert_eq!(closes(), crate::DesktopCloseOutcome::CloseNormally);
         mgr.shutdown();
     }
 
@@ -11023,6 +11131,103 @@ mod tests {
                 mgr.shutdown();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_upload_nobody_can_tell_about_is_not_sent_under_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            advertise_cap_if_exists: true,
+            cancel_after_put_commit: true,
+            hold_hash: true,
+            ..MockRemoteState::default()
+        }));
+        let (mgr, platform, id) = upload_without_an_answer(dir.path(), &remote).await;
+        let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+        assert_eq!((ended.state, ended.unsure), (TransferState::Failed, true));
+        assert_eq!(remote.lock().unwrap().uploaded.len(), 1);
+        // It belongs to no batch, and still says that it failed.
+        let notices = platform.notices.lock().unwrap().clone();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].title, "photo.jpg may not have arrived on tower");
+        assert_eq!(notices[0].batch, id);
+
+        remote.lock().unwrap().hold_hash = false;
+        mgr.retry_batch(&id).await;
+        wait_for_state(&mgr, &id, |s| s == TransferState::Done).await;
+        assert_eq!(remote.lock().unwrap().uploaded.len(), 1);
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_checked_for_as_long_as_the_machine_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            advertise_cap_if_exists: true,
+            cancel_after_put_commit: true,
+            reads_before_hash: 12,
+            ..MockRemoteState::default()
+        }));
+        let (mgr, _, id) = upload_without_an_answer(dir.path(), &remote).await;
+        let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+        assert_eq!(ended.state, TransferState::Done, "{:?}", ended.error);
+        assert_eq!(remote.lock().unwrap().uploaded.len(), 1);
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_role_that_may_only_add_or_only_read_files_is_enough() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = "/home/me/photo.jpg".to_owned();
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            advertise_cap_if_exists: true,
+            cancel_after_put_commit: true,
+            denied: vec!["fs.hash"],
+            files: HashMap::from([(taken.clone(), vec![1; 10])]),
+            ..MockRemoteState::default()
+        }));
+        // Where the hash is not to be had, the size says whether an upload arrived.
+        let (mgr, _, id) = upload_without_an_answer(dir.path(), &remote).await;
+        let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+        assert_eq!(ended.state, TransferState::Done, "{:?}", ended.error);
+        mgr.shutdown();
+
+        // Where nothing may be asked, the machine itself refuses a name that is taken.
+        {
+            let mut st = remote.lock().unwrap();
+            st.uploaded.clear();
+            st.cancel_after_put_commit = false;
+            st.denied.push("fs.stat");
+        }
+        let (mgr, _, id) = upload_without_an_answer(dir.path(), &remote).await;
+        let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+        assert_eq!(ended.state, TransferState::Done, "{:?}", ended.error);
+        assert_eq!(ended.path, "/home/me/photo (2).jpg");
+
+        let download = mgr.enqueue_download("tower".into(), taken, None, Some(10), None, false);
+        let id = download.await.unwrap();
+        let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+        assert_eq!(ended.state, TransferState::Done, "{:?}", ended.error);
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_picked_file_that_is_gone_is_not_to_be_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, platform) = quick_manager(dir.path(), &Arc::default());
+        let path = dir.path().join("gone.txt").to_string_lossy().into_owned();
+        *platform.picked_files.lock().unwrap() = vec![PickedUploadFile {
+            local_path: path,
+            name: "gone.txt".into(),
+            size: 10,
+            mime: None,
+        }];
+        let queued = mgr.enqueue_upload("tower".into(), "/home/me".into(), None);
+        let id = queued.await.unwrap().unwrap().id;
+        let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+        let reason = ended.error.and_then(|err| err.reason);
+        assert_eq!(reason.as_deref(), Some(share::SHARE_SOURCE_GONE));
+        mgr.shutdown();
     }
 
     #[tokio::test]
