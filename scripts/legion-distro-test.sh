@@ -414,7 +414,8 @@ run_as_me '
   done
   test "$READY" -eq 1
   curl -fsS http://127.0.0.1:17117/v1/health | jq -e ".ok == true and .node == \"tower\"" >/dev/null
-  curl -fsS http://127.0.0.1:17117/ | grep -qi "<!doctype html>"
+  # Not `grep -q`: it leaves the pipe at the first match, and curl then fails to write the rest.
+  curl -fsS http://127.0.0.1:17117/ | grep -i "<!doctype html>" >/dev/null
 '
 
 EXEC_JSON="$(run_as_me 'legion exec.run cmd="printf distro-ok" --json')"
