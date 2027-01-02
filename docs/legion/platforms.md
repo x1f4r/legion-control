@@ -120,9 +120,9 @@ and any alternative here. An implementation gap stays open until it has an equiv
 - **Window and system.** The desktop window takes the theme chosen in Appearance, frame included, and
   opens where it was closed. Wayland keeps a window's place to itself, so there only the size comes
   back. Files from the system go to the same screen as Android's share sheet; folders are left out,
-  since a share carries files. An app that is not open gets no notice. A click on one opens Legion on
-  Windows and Linux. macOS shows notices under the name of Script Editor, which a click opens
-  instead, because its own need a signed app.
+  since a share carries files. An app that is not open gets no notice, and on
+  Windows and Linux a click on one shows Legion only while it still runs. macOS shows notices under
+  the name of Script Editor, which a click opens instead, because its own need a signed app.
 - **[Playback](player.md).** Desktop and browser music continues across views. Hiding or closing
   the desktop window pauses it. Browsers can suspend a tab. System controls and floating video
   depend on the actions and APIs exposed by the browser or embedded web view. Android also

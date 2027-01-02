@@ -1252,8 +1252,8 @@ impl TransferManager {
     }
 
     /// Starts the background scheduler and cancellation-cleanup loops on the active Tokio runtime
-    /// and resumes any queued or cancelling transfers loaded from disk. Every new or resumed
-    /// transfer comes through here.
+    /// and resumes any queued or cancelling transfers loaded from disk. Called again for
+    /// what a person adds or resumes.
     pub fn start(self: &Arc<Self>) {
         if self.scheduler_started.swap(true, Ordering::SeqCst) {
             self.ask_silent_machines();
