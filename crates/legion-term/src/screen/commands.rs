@@ -8,6 +8,7 @@ use super::canvas::{Canvas, Links, OTHERS, Page, SETS, TAB, close, line};
 use super::pen;
 use super::scan::{Kind, Piece};
 use super::sequence::{self, Csi};
+use super::snapshot::ALWAYS;
 
 /// The longest address of a link, as other terminals have it.
 const ADDRESS: usize = 2083;
@@ -23,12 +24,14 @@ const TITLE: usize = 1024;
 const TITLES: usize = 10;
 /// How many settings of the Kitty keyboard a program can put aside.
 const KEYBOARDS: usize = 8;
-/// How many modes are remembered that mean nothing here.
+/// How many modes are remembered that mean nothing here, besides the known ones.
 const MODES: usize = 64;
 
 /// Modes that exclude each other: what the mouse reports, and how.
 const MOUSE: [u16; 5] = [9, 1000, 1001, 1002, 1003];
 const MOUSE_FORM: [u16; 4] = [1005, 1006, 1015, 1016];
+/// Scrolling in the second screen with the wheel, which a viewer has to do.
+const WHEEL: u16 = 1007;
 
 impl Canvas {
     // Single characters and short sequences.
@@ -413,11 +416,22 @@ impl Canvas {
                         }
                     }
                 }
-                if self.modes.len() < MODES || self.modes.contains_key(&mode) {
+                if is_known(mode) || self.modes.contains_key(&mode) || self.room_for_mode() {
                     self.modes.insert(mode, on);
                 }
             }
         }
+    }
+
+    /// Whether one more mode that means nothing here can be remembered. One that is off makes room
+    /// for it, as it is in a new terminal.
+    fn room_for_mode(&mut self) -> bool {
+        let others = || self.modes.iter().filter(|(mode, _)| !is_known(**mode));
+        if others().count() < MODES {
+            return true;
+        }
+        let off = others().find(|(_, on)| !**on).map(|(mode, _)| *mode);
+        off.is_some_and(|mode| self.modes.remove(&mode).is_some())
     }
 
     /// Changes to the second screen, which is always empty at first. The cursor stays where it is.
@@ -600,6 +614,14 @@ impl Canvas {
         }
         self.links.bytes <= LINKS
     }
+}
+
+/// Whether a viewer acts on this mode, so that it must never be forgotten.
+fn is_known(mode: u16) -> bool {
+    mode == WHEEL
+        || [&ALWAYS[..], &MOUSE, &MOUSE_FORM]
+            .iter()
+            .any(|some| some.contains(&mode))
 }
 
 fn palette_index(text: &[u8]) -> Option<u16> {

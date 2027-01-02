@@ -20,7 +20,7 @@ const RESERVE: usize = 32 * 1024;
 
 /// Modes that are always named, since a program that ran here before may have left them on: keys of
 /// the cursor, the mouse, the focus, and marks around pasted text.
-const ALWAYS: [u16; 9] = [1, 9, 1000, 1002, 1003, 1004, 1005, 1006, 2004];
+pub(super) const ALWAYS: [u16; 9] = [1, 9, 1000, 1002, 1003, 1004, 1005, 1006, 2004];
 
 /// How many modes go into one sequence. Some terminals take no more than 16.
 const TOGETHER: usize = 16;

@@ -686,3 +686,36 @@ fn a_snapshot_looks_the_same_in_another_terminal() {
         }
     }
 }
+
+/// A program can name any number of modes that mean nothing. Those that a viewer acts on are kept
+/// all the same, or its terminal would paste without marks.
+#[test]
+fn modes_that_mean_nothing_push_out_none_that_do() {
+    let junk = |from: u16| -> String {
+        (from..from + 100)
+            .map(|mode| format!("\x1b[?{mode}h"))
+            .collect()
+    };
+    for reset in ["", "\x1bc", "\x1b[!p"] {
+        let mut screen = Screen::new(20, 3, 0);
+        screen.feed(junk(3000).as_bytes());
+        screen.feed(reset.as_bytes());
+        for mode in [1, 9, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004] {
+            screen.feed(format!("\x1b[?{mode}h").as_bytes());
+            assert!(screen.mode(mode), "{mode}");
+            let mut again = Screen::new(20, 3, 0);
+            again.feed(&screen.snapshot(0));
+            assert!(again.mode(mode), "{mode}");
+            screen.feed(format!("\x1b[?{mode}l").as_bytes());
+            assert!(!screen.mode(mode), "{mode}");
+        }
+        screen.feed(b"\x1b[?1007l");
+        assert!(!screen.mode(1007));
+        // Of the others there are never more than a few, and one that is off makes room.
+        screen.feed(junk(4000).replace('h', "l").as_bytes());
+        screen.feed(b"\x1b[?2027h");
+        let snapshot = screen.snapshot(0).escape_ascii().to_string();
+        assert_eq!(snapshot.contains("2027"), reset == "\x1bc");
+        assert!(snapshot.len() < 1000, "{snapshot}");
+    }
+}
