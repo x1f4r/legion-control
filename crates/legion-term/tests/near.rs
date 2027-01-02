@@ -972,6 +972,87 @@ async fn leaving_sends_what_was_typed_and_the_program_goes_on() {
     }
 }
 
+/// For how long the other side had nothing to say before somebody says his last words.
+const SILENT: [Duration; 4] = [Duration::ZERO, SECOND, Duration::from_secs(5), HOUR];
+
+/// What was typed last is still under way when nothing follows it. Who let go of the stream then,
+/// because the terminal was quiet for a while, would take it back.
+#[tokio::test(start_paused = true)]
+async fn leaving_a_quiet_terminal_loses_nothing() {
+    for silent in SILENT {
+        let far = Far::new(Program::writes(10));
+        far.dialer.delay(5 * MS);
+        let mut viewer = Viewer::open(&far, start(HoldKind::Tty), NearOptions::default()).await;
+        viewer.reach(10).await;
+        sleep(silent).await;
+        // No second stream can help.
+        far.dialer.refuse(Some(unreachable()));
+        assert!(viewer.hold.handle().try_input(b"make\n"));
+        assert!(soon(viewer.hold.detach()).await, "{silent:?}");
+        far.only().viewer(VIEWER, |viewer| {
+            assert_eq!((&viewer.input[..], viewer.detached), (&b"make\n"[..], 1));
+        });
+        far.check();
+    }
+}
+
+/// The holder waits until it knows that the end was taken, which may be late behind a pager.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_is_taken_late_is_acknowledged() {
+    for silent in SILENT {
+        for open in [start(HoldKind::Pipes), start_for_ssh()] {
+            let far = Far::new(Program::writes(10).exits(0));
+            far.dialer.delay(5 * MS);
+            let mut viewer = Viewer::open(&far, open, NearOptions::default()).await;
+            sleep(silent).await;
+            viewer.exit().await;
+            sleep(10 * SECOND).await;
+            assert!(far.only().now().heard_end, "{silent:?}");
+            assert_eq!(far.heard(tag::HOLD_ACK).last().unwrap().number, 11);
+            assert_eq!(far.dialer.opened(), 1);
+            far.check();
+        }
+    }
+}
+
+/// That the other side takes nothing more is known only when something is written. It has as long as
+/// always to say why, or how the program ended.
+#[tokio::test(start_paused = true)]
+async fn one_who_takes_nothing_more_is_still_heard_after_a_silence() {
+    for silent in SILENT {
+        let far = Far::new(Program::writes(0));
+        far.rules().stops = true;
+        let mut viewer = Viewer::open(&far, start(HoldKind::Pipes), NearOptions::default()).await;
+        sleep(silent).await;
+        let handle = viewer.handle();
+        assert!(handle.input(&mut Bytes::from_static(b"more")).await);
+        let ends = async {
+            sleep(SECOND).await;
+            far.only().exit(7);
+        };
+        let (exit, ()) = tokio::join!(viewer.exit(), ends);
+        assert_eq!((exit.code, viewer.aways.len()), (7, 0), "{silent:?}");
+        assert_eq!(far.dialer.opened(), 1);
+        far.check();
+
+        // And if it says nothing at all, the stream is no good any more.
+        let far = Far::new(Program::writes(0));
+        far.rules().stops = true;
+        let viewer = Viewer::open(&far, start(HoldKind::Pipes), NearOptions::default()).await;
+        far.rules().stops = false;
+        sleep(silent).await;
+        let handle = viewer.handle();
+        assert!(handle.input(&mut Bytes::from_static(b"more")).await);
+        sleep(1900 * MS).await;
+        assert_eq!((viewer.state(), far.dialer.opened()), (NearState::Live, 1));
+        sleep(200 * MS).await;
+        assert_eq!((viewer.state(), far.dialer.opened()), (NearState::Live, 2));
+        far.only()
+            .viewer(VIEWER, |viewer| assert_eq!(viewer.input, b"more"));
+        far.check();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn closing_waits_for_two_seconds_at_most() {
     // Nothing was started and nothing will be.

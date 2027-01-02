@@ -1973,15 +1973,23 @@ impl Driver {
         let stop = {
             let mut read = pin!(shared.read(&mut frames));
             let mut write = pin!(shared.write(&mut out, Frame::json(tag::OPEN, &open)));
-            let mut writing = true;
+            // Since when nothing is written any more.
+            let mut written_at = None;
             let mut restart = false;
             loop {
                 let (stage, heard) = {
                     let state = shared.state();
                     (state.stage, state.heard)
                 };
-                let wait = if !writing {
-                    Some((heard + SILENCE).saturating_duration_since(Instant::now()))
+                let wait = if let Some(at) = written_at {
+                    // What was written last is still on its way, however long the other side had
+                    // nothing to say before. Who leaves now takes it back.
+                    let silent_at = heard.max(at) + SILENCE;
+                    let wait = silent_at.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        break Stop::Cut { why: None, restart };
+                    }
+                    Some(wait)
                 } else if stage != Stage::Attached {
                     // A connection that is dead is ended by the node, and so is this stream. Only if
                     // nobody waits any longer may it be given up here: to the other side that looks
@@ -2004,8 +2012,8 @@ impl Driver {
                         },
                         other => other,
                     },
-                    written = &mut write, if writing => {
-                        writing = false;
+                    written = &mut write, if written_at.is_none() => {
+                        written_at = Some(Instant::now());
                         match written {
                             // What the other side still has to say is worth hearing in both cases.
                             Ok(()) | Err(WireError::Io(_)) => {}
@@ -2020,11 +2028,7 @@ impl Driver {
                         }
                     }
                     () = pause => {
-                        if !writing {
-                            if shared.state().heard.elapsed() >= SILENCE {
-                                break Stop::Cut { why: None, restart };
-                            }
-                        } else if shared.state().stage != Stage::Attached {
+                        if written_at.is_none() && shared.state().stage != Stage::Attached {
                             self.patience.step(STEP);
                             if self.patience.is_over() {
                                 break Stop::TooLate;
