@@ -1118,6 +1118,19 @@ button.row:active {
   min-width: 0;
 }
 
+/* Words beside a button stay whole. Where large text leaves them no room, the button goes below. */
+.row:has(> .btn.small) {
+  flex-wrap: wrap;
+}
+
+.row:has(> .btn.small) > .body {
+  flex-basis: 7em;
+}
+
+.row > .btn.small {
+  margin-inline-start: auto;
+}
+
 /* A name and its figure: side by side, or the figure under the name when both do not fit. */
 .row-pair {
   display: flex;

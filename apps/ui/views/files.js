@@ -4026,18 +4026,20 @@ function FavouritesView({
             }}
           >
             <${EntryThumb} entry=${{ ...item, name: label }} />
-            <span class="body">
-              <${FileName}
-                className="title fn-title"
-                name=${label}
-                before=${prevLabel}
-                after=${nextLabel}
-                lines=${2}
-                titleOnHover=${false}
-              />
-              <span class="sub">${sub}</span>
+            <span class="row-pair name-pair">
+              <span class="body">
+                <${FileName}
+                  className="title fn-title"
+                  name=${label}
+                  before=${prevLabel}
+                  after=${nextLabel}
+                  lines=${2}
+                  titleOnHover=${false}
+                />
+                <span class="sub">${sub}</span>
+              </span>
+              ${item.pinned && !missing ? html`<span class="row-fact">Pinned</span>` : null}
             </span>
-            ${item.pinned && !missing ? html`<span class="row-fact">Pinned</span>` : null}
           </a>
           <${RowMore}
             name=${label}
@@ -4142,18 +4144,20 @@ function RecentView({
             }}
           >
             <${EntryThumb} entry=${{ ...item, name: label }} />
-            <span class="body">
-              <${FileName}
-                className=${technical ? 'title mono fn-title' : 'title fn-title'}
-                name=${label}
-                before=${prevLabel}
-                after=${nextLabel}
-                lines=${2}
-                titleOnHover=${false}
-              />
-              <span class="sub">${sub}</span>
+            <span class="row-pair name-pair">
+              <span class="body">
+                <${FileName}
+                  className=${technical ? 'title mono fn-title' : 'title fn-title'}
+                  name=${label}
+                  before=${prevLabel}
+                  after=${nextLabel}
+                  lines=${2}
+                  titleOnHover=${false}
+                />
+                <span class="sub">${sub}</span>
+              </span>
+              ${item.openedAt && !missing ? html`<span class="row-fact">${formatRelativeTime(item.openedAt)}</span>` : null}
             </span>
-            ${item.openedAt && !missing ? html`<span class="row-fact">${formatRelativeTime(item.openedAt)}</span>` : null}
           </a>
           <${RowMore}
             name=${label}
