@@ -1,7 +1,7 @@
 // AI agents: the coding agents on each machine, and whether they may use Legion.
 
 import { html, useState } from '../../vendor/preact-htm.js';
-import { agentTitle, joinNames, makeSure, principalRole } from '../../lib/manage.js';
+import { agentTitle, joinNames, makeSure, principalRole, readFrom } from '../../lib/manage.js';
 import { shortAccess } from '../../lib/settings.js';
 import { UnreadNotice } from '../common.js';
 import { Lines, OwnerSwitch } from '../connection-parts.js';
@@ -15,7 +15,7 @@ const register = (link, machine, tool, args) =>
     machine,
     () => link.call(tool, args, { on: machine }),
     async () => {
-      const { agents } = await link.call('agent.list', {}, { on: machine });
+      const { agents } = await readFrom(link, machine, 'agent.list');
       const { registered } = agents.find((a) => a.agent === args.agent);
       if (registered === 'unknown') throw registered;
       return (registered === 'yes') === (tool === 'agent.add');
@@ -51,7 +51,7 @@ export function AgentsScreen(props) {
       ${withAgents.map(
         ({ machine, agents }) => html`
           <section key=${machine}>
-            <p class="label">${machine}</p>
+            <h2 class="label">${machine}</h2>
             <div class="list">
               ${agents.map((a) => {
                 const connected = a.registered === 'yes';
@@ -84,7 +84,7 @@ export function AgentsScreen(props) {
         ? html`<div class="empty">No Claude Code, Codex, Antigravity or OpenCode on ${without.length === 1 ? without[0] : 'these machines'}.</div>`
         : null}
       <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload}>
-        ${withAgents.length > 0 && without.length > 0 ? html`<p>No agent on ${without.join(', ')}.</p>` : null}
+        ${withAgents.length > 0 && without.length > 0 ? html`<p>No agent on ${joinNames(without)}.</p>` : null}
       <//>
       ${connecting
         ? html`<${ConnectSheet} ...${connecting} machines=${machines} link=${link} tools=${tools} onClose=${() => setConnecting(null)} />`
@@ -136,7 +136,6 @@ function ConnectSheet({ machine, agent, machines, link, tools, onClose }) {
             register(link, machine, 'agent.add', { agent, as, ...(strong ? { allow_owner: true } : {}) }),
           ),
         );
-        onClose();
       }}
     >
       ${error

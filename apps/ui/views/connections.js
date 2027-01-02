@@ -3,7 +3,7 @@
 // machine, a device or an invite is on its own page.
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
-import { CodeText, CutOff, Notice, PassingNote, SwipeRow, UnreadNotice, useCutOff } from './common.js';
+import { CodeText, CutOff, Loading, MachineName, Notice, PassingNote, SwipeRow, UnreadNotice, useCutOff } from './common.js';
 import {
   Facts,
   findTool,
@@ -19,7 +19,7 @@ import { InvitePage } from './invite.js';
 import { change, sayLate, useChanges, useReadAgain } from './kept.js';
 import { PairFlow, usePairing } from './pair-flow.js';
 import { PairingAccess } from './start.js';
-import { describePlan, joinNames, makeSure, planRow, readCopies, summarizeSync, syncArgs } from '../lib/manage.js';
+import { describePlan, joinNames, makeSure, planRow, readCopies, readFrom, summarizeSync, syncArgs } from '../lib/manage.js';
 import { describePlainPermissions } from '../lib/activity.js';
 import { formatRelativeTime } from '../lib/format.js';
 import { goUp } from '../lib/history.js';
@@ -70,7 +70,7 @@ function useNodeRoles({ link, node, tools, allowedSet, enabled }) {
     (async () => {
       if (hasTool) {
         try {
-          const found = normalizeNodeRoles(await link.call('device.roles', {}, { on: node }));
+          const found = normalizeNodeRoles(await readFrom(link, node, 'device.roles'));
           if (alive && found) {
             settle(found);
             return;
@@ -82,7 +82,7 @@ function useNodeRoles({ link, node, tools, allowedSet, enabled }) {
       }
       if (!canReadPolicy) return;
       try {
-        const res = await link.call('config.read', { document: 'policy.toml' }, { on: node });
+        const res = await readFrom(link, node, 'config.read', { document: 'policy.toml' });
         if (!alive || !res?.exists || typeof res.content !== 'string') return;
         settle(
           extractInviteRoles(parsePolicyForInvite(res.content), null, {
@@ -189,8 +189,7 @@ function MachinePage({
     setLive({ whoami: null, tools: null, unread: false });
     if (!name || ownWhoami) return undefined;
     let alive = true;
-    link
-      .call('meta.whoami', {}, { on: name })
+    readFrom(link, name, 'meta.whoami')
       .then((res) => {
         if (alive && res) setLive((prev) => ({ ...prev, whoami: res }));
       })
@@ -225,7 +224,7 @@ function MachinePage({
 
   const forgetButton = canForget
     ? html`
-        <button type="button" class="btn remove" disabled=${busy} onClick=${() => onForget(name)}>
+        <button type="button" class="btn remove" disabled=${Boolean(busy)} onClick=${() => onForget(name)}>
           Forget connection
         </button>
       `
@@ -252,7 +251,7 @@ function MachinePage({
               <${Facts} rows=${identityRows(change)} />
               ${conflicts.length > 0
                 ? html`
-                    <p class="label">Conflicting reports</p>
+                    <h2 class="label">Conflicting reports</h2>
                     <${Facts}
                       rows=${conflicts.map((c) => [
                         c.reported_by,
@@ -270,7 +269,8 @@ function MachinePage({
                       <button
                         type="button"
                         class="btn primary"
-                        disabled=${busy}
+                        disabled=${Boolean(busy)}
+                        aria-busy=${busy === 'accept' ? 'true' : undefined}
                         onClick=${() => onAccept(name, change.new_fingerprints || [])}
                       >
                         Accept new identity
@@ -282,7 +282,7 @@ function MachinePage({
                   : null}
                 ${onDismiss
                   ? html`
-                      <button type="button" class="btn" disabled=${busy} onClick=${() => onDismiss(name)}>
+                      <button type="button" class="btn" disabled=${Boolean(busy)} aria-busy=${busy === 'dismiss' ? 'true' : undefined} onClick=${() => onDismiss(name)}>
                         Dismiss
                       </button>
                     `
@@ -309,8 +309,8 @@ function MachinePage({
                       <button
                         type="button"
                         class="btn primary small"
-                        disabled=${busy}
-                        aria-busy=${busy ? 'true' : undefined}
+                        disabled=${Boolean(busy)}
+                        aria-busy=${busy === 'sync' ? 'true' : undefined}
                         onClick=${() => onSync(introducer, name)}
                       >
                         Share device list
@@ -362,7 +362,7 @@ function MachinePage({
       <div class="page-actions">
         ${!isFirst && !entry.relayedOnly && onSelect && !change && !reserved
           ? html`
-              <button type="button" class="btn" disabled=${busy} onClick=${() => onSelect(name)}>
+              <button type="button" class="btn" disabled=${Boolean(busy)} aria-busy=${busy === 'select' ? 'true' : undefined} onClick=${() => onSelect(name)}>
                 Use this machine first
               </button>
             `
@@ -419,7 +419,7 @@ function DevicePage({
   useEffect(() => {
     if (!waits) return undefined;
     let live = true;
-    link.call('config.read', { document: 'devices.toml' }, { on: node || undefined }).then(
+    readFrom(link, node, 'config.read', { document: 'devices.toml' }).then(
       (read) => live && setOnFile(recordedDeviceRole(read?.content, device.id) || device.role),
       () => live && setOnFile(''),
     );
@@ -457,14 +457,14 @@ function DevicePage({
   const maybeStrong = isStrong(onFile) || ![NO_ACCESS, ...roles].some((r) => r.name === onFile);
   /** The device as it is on file now, if it still is. */
   const lookUp = async () => {
-    const { devices = [] } = await link.call('device.list', {}, { on: node || undefined });
+    const { devices = [] } = await readFrom(link, node, 'device.list');
     return devices.find((d) => (device.id ? d.id === device.id : d.fingerprint === device.fingerprint));
   };
   async function run(what, args) {
     setError(null);
     setMissed('');
     const send = () =>
-      makeSure(node, () => link.call('device.set', args, { on: node || undefined }), async () => {
+      makeSure(node, () => link.call('device.set', args, { on: node }), async () => {
         const now = await lookUp();
         const isDone =
           now && (!args.role || now.role === args.role) && (!args.rename || now.name !== device.name) && (!args.confirm || !now.quarantined);
@@ -507,7 +507,7 @@ function DevicePage({
         const send = () =>
           makeSure(
             node,
-            () => link.call('device.remove', buildDeviceRemoveArgs(device), { on: node || undefined }),
+            () => link.call('device.remove', buildDeviceRemoveArgs(device), { on: node }),
             async () => !(await lookUp()) && { unsaid: true },
           );
         const res = await change(node, id, send, 'remove');
@@ -574,7 +574,7 @@ function DevicePage({
               </label>
               ${canSetRole && state.kind !== 'approve'
                 ? html`
-                    <p class="label">${others.length > 0 ? 'Access to all your machines' : 'Access'}</p>
+                    <h2 class="label">${others.length > 0 ? 'Access to all your machines' : 'Access'}</h2>
                     <${RoleChoice}
                       options=${options}
                       value=${role}
@@ -680,7 +680,7 @@ function MachineRow({ entry, first, reach, disagreement, technical, busy, onForg
   const row = html`
     <${ValueRow}
       href=${subHref('node', entry.node)}
-      title=${entry.node}
+      title=${html`<${MachineName} name=${entry.node} />`}
       value=${technical && !warn ? `${value}, ${entry.role || 'unknown role'}` : value}
       warn=${warn}
       lead=${html`
@@ -730,7 +730,8 @@ export function ConnectionsPage({
   onDisconnected,
   onConnected,
 }) {
-  const [busy, setBusy] = useState(false);
+  /** What is being done, by the page it was pressed on. */
+  const [working, setWorking] = useState({});
   const [error, setError] = useState(null);
   const [notice, setNotice] = useState(null);
   const [incoming, setIncoming] = useState(null);
@@ -758,6 +759,7 @@ export function ConnectionsPage({
   const here = `${route.sub || ''}/${route.item || ''}`;
   const hereRef = useRef(here);
   hereRef.current = here;
+  const busy = working[here] || null;
   useEffect(() => () => {
     hereRef.current = null;
   }, []);
@@ -768,7 +770,7 @@ export function ConnectionsPage({
     const mine = ++turn.current;
     const isLast = () => mine === turn.current && nodeRef.current === node;
     try {
-      const list = await link.call('device.list', {}, { on: node });
+      const list = await readFrom(link, node, 'device.list');
       if (!isLast()) return;
       setIncoming(list);
       setListError(null);
@@ -807,8 +809,8 @@ export function ConnectionsPage({
     onDisconnected().catch((err) => sayLate('Your connections could not be read again.', err));
 
   /** `late` says what did not happen when its page is gone by then. */
-  async function attempt(late, work) {
-    setBusy(true);
+  async function attempt(late, work, doing = 'forget') {
+    setWorking((now) => ({ ...now, [here]: doing }));
     setError(null);
     setNotice(null);
     try {
@@ -817,7 +819,7 @@ export function ConnectionsPage({
       if (hereRef.current === here) setError(err);
       else sayLate(late, err);
     } finally {
-      setBusy(false);
+      setWorking((now) => ({ ...now, [here]: null }));
     }
   }
 
@@ -849,9 +851,9 @@ export function ConnectionsPage({
   /** Looks first, as sending the list can also give the other machine another name. */
   function shareDeviceList(from, to) {
     const late = `${to} did not get the device list.`;
-    const sync = (args) => link.call('fleet.sync', args, { on: from });
+    const look = async () => summarizeSync(await readFrom(link, from, 'fleet.sync', { direction: 'status', machines: [to] }));
     return attempt(late, async () => {
-      const sum = summarizeSync(await sync({ direction: 'status', machines: [to] }));
+      const sum = await look();
       if (sum.unreachable.includes(to)) throw { code: 'unreachable', message: `${to} did not answer.`, hint: null, machine: to };
       if (hereRef.current !== here) return;
       const document = 'devices.toml';
@@ -862,10 +864,10 @@ export function ConnectionsPage({
         danger: false,
         onConfirm: async () => {
           let shared = false;
-          await attempt(late, async () => {
+          const share = async () => {
             const send = () =>
-              makeSure(from, () => sync(syncArgs(to, [document], 'send')), async () => {
-                const now = summarizeSync(await sync({ direction: 'status', machines: [to] }));
+              makeSure(from, () => link.call('fleet.sync', syncArgs(to, [document], 'send'), { on: from }), async () => {
+                const now = await look();
                 if (now.unreachable.includes(to)) throw null;
                 // Devices that only the other one knows are not sent, and stay a difference.
                 return !now.machines.some((m) => m.rows.some((r) => r.document === document && r.move !== 'get')) && {};
@@ -878,11 +880,12 @@ export function ConnectionsPage({
             shared = true;
             if (typeof link.learn === 'function') await link.learn().catch(() => {});
             await readAgain();
-          });
+          };
+          await attempt(late, share, 'sync');
           return shared && hereRef.current === here ? goToList : null;
         },
       });
-    });
+    }, 'sync');
   }
 
   const messages = html`
@@ -929,7 +932,17 @@ export function ConnectionsPage({
     `;
   }
 
-  if (route.sub === 'invite' && cutOff) return html`<${CutOff} />`;
+  /** Why a page of this machine cannot be shown, while that is so. */
+  const withheld = (may, words) =>
+    tools?.length && !may
+      ? html`<div class="empty">${words}</div>`
+      : machineReach({ node }, snapshot, nodeInfo) === 'off'
+        ? html`<div class="empty">${node} must be on to show this.</div>`
+        : html`<${Loading} label=${`Asking ${node}`} rows=${2} />`;
+
+  if (route.sub === 'invite') {
+    return cutOff ? html`<${CutOff} />` : withheld(canInvite, `This ${deviceNoun} may not let others use ${node}.`);
+  }
 
   if (route.sub === 'node' && route.item) {
     const entry =
@@ -946,19 +959,19 @@ export function ConnectionsPage({
         tools=${tools}
         canSyncFrom=${(name) => canSync && name === node}
         technical=${technical}
-        busy=${busy || changing(route.item, 'devices') !== null}
+        busy=${changing(route.item, 'devices') ? 'sync' : busy}
         onSelect=${onSelectNode
           ? (name) =>
               attempt(`${name} is not used first.`, async () => {
                 await onSelectNode(name);
                 if (hereRef.current === here) goToList();
-              })
+              }, 'select')
           : null}
         onAccept=${onAcceptIdentityChange
-          ? (name, prints) => attempt(`The new identity of ${name} was not accepted.`, () => onAcceptIdentityChange(name, prints))
+          ? (name, prints) => attempt(`The new identity of ${name} was not accepted.`, () => onAcceptIdentityChange(name, prints), 'accept')
           : null}
         onDismiss=${onDismissIdentityChange
-          ? (name) => attempt(`The report about ${name} is still there.`, () => onDismissIdentityChange(name))
+          ? (name) => attempt(`The report about ${name} is still there.`, () => onDismissIdentityChange(name), 'dismiss')
           : null}
         onForget=${forget}
         onSync=${shareDeviceList}
@@ -977,11 +990,7 @@ export function ConnectionsPage({
           ? html`<div class="empty">This device is no longer let in.</div>`
           : listError
             ? listFailed
-            : tools?.length && !canList
-              ? html`<div class="empty">This device may not see who can use ${node}.</div>`
-              : machineReach({ node }, snapshot, nodeInfo) === 'off'
-                ? html`<div class="empty">${node} must be on to show this.</div>`
-                : html`<div class="list-wait" aria-hidden="true"></div>`}
+            : withheld(canList, `This ${deviceNoun} may not see who can use ${node}.`)}
         node=${node}
         others=${others}
         tools=${tools}
@@ -1043,7 +1052,7 @@ export function ConnectionsPage({
                             reach=${machineReach(entry, snapshot, nodeInfo)}
                             disagreement=${disagreements.get(entry.node)}
                             technical=${technical}
-                            busy=${busy}
+                            busy=${busy === 'forget'}
                             onForget=${forget}
                           />
                         `,
@@ -1084,7 +1093,7 @@ export function ConnectionsPage({
                 ]}
               />
               <div class="page-actions">
-                <button type="button" class="btn" disabled=${busy} onClick=${() => forget(node)}>
+                <button type="button" class="btn" disabled=${Boolean(busy)} onClick=${() => forget(node)}>
                   Forget this ${deviceNoun}
                 </button>
                 ${canAdd ? html`<a class="btn" href="#/settings/add-machine">Add a machine</a>` : null}
@@ -1111,20 +1120,22 @@ export function ConnectionsPage({
                                   <button
                                     type="button"
                                     class="btn small"
-                                    disabled=${busy || changing(node, `invite ${inv.id}`) !== null}
+                                    disabled=${changing(node, `invite ${inv.id}`) !== null}
+                                    aria-busy=${changing(node, `invite ${inv.id}`) ? 'true' : undefined}
                                     aria-label=${`Cancel the invite for ${inviteName(inv)}`}
                                     onClick=${() =>
                                       attempt(`The invite for ${inviteName(inv)} still works.`, () =>
                                         change(node, `invite ${inv.id}`, () =>
                                           makeSure(
                                             node,
-                                            () => link.call('device.remove', buildDeviceRemoveArgs(inv), { on: node || undefined }),
+                                            () => link.call('device.remove', buildDeviceRemoveArgs(inv), { on: node }),
                                             async () => {
-                                              const { invites: now = [] } = await link.call('device.list', {}, { on: node || undefined });
+                                              const { invites: now = [] } = await readFrom(link, node, 'device.list');
                                               return !now.some((other) => other.id === inv.id);
                                             },
                                           ),
                                         ),
+                                        'cancel',
                                       )}
                                   >
                                     Cancel
@@ -1151,9 +1162,9 @@ export function ConnectionsPage({
                   `
                 : incoming
                   ? html`<p class="hint">None yet.</p>`
-                  : listError
+                  : listError || !canList
                     ? null
-                    : html`<div class="list-wait" aria-hidden="true"></div>`}
+                    : html`<${Loading} label=${`Asking ${node}`} rows=${2} />`}
               ${listError ? listFailed : null}
               ${canInvite
                 ? html`

@@ -424,17 +424,17 @@ test('formatPairSyncNotice describes synced and pending fleet machines without l
 });
 
 test('describeConnectionRoute and buildRelayedConnections render direct, relay, unsynced, and identity-changed routes cleanly', () => {
-  assert.equal(describeConnectionRoute({ node: 'tower', route: 'direct' }, false).label, 'directly');
+  assert.equal(describeConnectionRoute({ node: 'tower', route: 'direct' }, false).short, 'Direct');
   assert.equal(
-    describeConnectionRoute({ node: 'nas', route: 'relay', route_via: 'tower' }, false).label,
-    'through tower',
+    describeConnectionRoute({ node: 'nas', route: 'relay', route_via: 'tower' }, false).short,
+    'Through tower',
   );
 
   const unsyncedPlain = describeConnectionRoute(
     { node: 'studio', route: 'not_synced', learned_from: 'tower', route_via: 'tower' },
     false,
   );
-  assert.equal(unsyncedPlain.label, 'not yet: tower has not passed this device on to it');
+  assert.equal(unsyncedPlain.short, 'Not shared yet');
   assert.equal(unsyncedPlain.hint, 'Ask the owner to sync the machines');
   assert.ok(!unsyncedPlain.hint.includes('fleet.sync'));
 
@@ -454,7 +454,7 @@ test('describeConnectionRoute and buildRelayedConnections render direct, relay, 
     false,
   );
   assert.equal(changed.isIdentityChanged, true);
-  assert.equal(changed.label, 'Identity changed');
+  assert.equal(changed.short, 'Identity changed');
   assert.match(changed.hint, /tower reported a change for mini/);
 
   const changedPaired = describeConnectionRoute(
@@ -638,13 +638,13 @@ test('buildRelayedConnections attaches learn rejections and formats technical re
   assert.equal(byName.get('broken')?.learn_rejection?.code, 'malformed_endpoint');
 
   // Plain route line for relayed machine is short ("through tower").
-  assert.equal(describeConnectionRoute(byName.get('studio'), false).label, 'through tower');
+  assert.equal(describeConnectionRoute(byName.get('studio'), false).short, 'Through tower');
 
   // Technical details formats the rejection code, reason, and reporter.
   const tech = formatLearnRejectionTechnical(byName.get('studio').learn_rejection);
   assert.equal(
     tech,
-    'Direct route skipped (name_mismatch): studio calls itself someones-laptop. — reported by tower',
+    'Direct route skipped (name_mismatch): studio calls itself someones-laptop. (reported by tower)',
   );
   assert.equal(formatLearnRejectionTechnical(null), null);
 });
@@ -662,8 +662,7 @@ test('describeConnectionRoute and buildRelayedConnections never show Through or 
     false,
   );
   assert.equal(localRoute.kind, 'direct');
-  assert.equal(localRoute.label, 'This computer');
-  assert.equal(localRoute.isWarning, false);
+  assert.equal(localRoute.short, 'This computer');
 
   // Pending local name ("This computer") + fleet snapshot containing `this_node: true` ("studio"):
   // `studio` must never appear under relayed connections, and peer hops through `local` rewrite cleanly.
@@ -726,7 +725,7 @@ test('describeConnectionRoute and buildRelayedConnections never show Through or 
     resolvedRelayed.map((r) => [r.node, r.route_via]),
     [['pi', 'studio']],
   );
-  assert.equal(describeConnectionRoute(resolvedRelayed[0], false).label, 'through studio');
+  assert.equal(describeConnectionRoute(resolvedRelayed[0], false).short, 'Through studio');
 });
 
 test('describeIncomingDevice says in a word how each device stands', () => {

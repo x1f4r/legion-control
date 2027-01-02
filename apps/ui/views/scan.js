@@ -26,6 +26,7 @@ function ScanSheet({ readFrame, openImage, onDone }) {
   // Kept apart from what the camera sees, which changes with every look.
   const [imageProblem, setImageProblem] = useState('');
   const [fromImage, setFromImage] = useState('');
+  const [picking, setPicking] = useState(false);
   const doneRef = useRef(onDone);
   doneRef.current = onDone;
 
@@ -93,12 +94,15 @@ function ScanSheet({ readFrame, openImage, onDone }) {
   }, [camera, fromImage, readFrame]);
 
   async function pickImage() {
+    setPicking(true);
     setImageProblem('');
     try {
       const invite = await openImage();
       if (invite) setFromImage(invite);
     } catch (error) {
       if (error?.code !== 'cancelled') setImageProblem(error?.message || 'Could not read the image.');
+    } finally {
+      setPicking(false);
     }
   }
 
@@ -141,7 +145,7 @@ function ScanSheet({ readFrame, openImage, onDone }) {
         : null}
       <div class="actions">
         <button type="button" class="btn" onClick=${() => onDone('')}>Cancel</button>
-        <button type="button" class=${problem ? 'btn primary' : 'btn'} data-step="image" onClick=${pickImage}>Open an image</button>
+        <button type="button" class=${problem ? 'btn primary' : 'btn'} data-step="image" disabled=${picking} onClick=${pickImage}>Open an image</button>
       </div>
     <//>
   `;

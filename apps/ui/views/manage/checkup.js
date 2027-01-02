@@ -1,18 +1,18 @@
 // Check-up: what needs a look on every machine, with the repair where Legion knows one.
 
 import { html } from '../../vendor/preact-htm.js';
-import { plainErrorMessage } from '../../lib/errors.js';
-import { checkAction, checkLevel, checkTitle, joinNames, makeSure, summarizeCheckups } from '../../lib/manage.js';
+import { checkAction, checkLevel, checkTitle, joinNames, makeSure, readFrom, summarizeCheckups } from '../../lib/manage.js';
 import { routeHref } from '../../lib/route.js';
 import { CodeText, Notice, useCutOff } from '../common.js';
 import { Outcome } from '../connection-parts.js';
 import { keepState, readAgain, sayLate } from '../kept.js';
-import { Gaps, Headline, mayUse, useFleetRead, Waiting } from './parts.js';
+import { Failure, Gaps, Headline, mayUse, useFleetRead, Waiting } from './parts.js';
 import { update, useUpdates } from './versions.js';
 
-/** The repair that runs and the one that failed: `{ fixing: { id }, failed: { machine, id, title, error } }`. */
+/** By machine, the finding a repair runs for, and the repair that failed: `{ fixing: id, failed: { id, title, error } }`. */
 const repairs = keepState();
 const HERE = 'checkup';
+const findingId = (machine, check) => `${machine}:${check.id || check.name}`;
 
 export function CheckupScreen(props) {
   const { link, capsStore, snapshot, technical, onRegisterRefresh, onRefreshFleet, onRequestConfirm } = props;
@@ -24,7 +24,7 @@ export function CheckupScreen(props) {
     args: { quick: true },
     onRegisterRefresh,
   });
-  const { fixing = null, failed = null } = repairs.use(HERE, (state) => Boolean(state.fixing));
+  const repaired = repairs.use(HERE, (state) => Object.values(state).some((r) => r.fixing));
   const { runs, updating } = useUpdates();
   const cutOff = useCutOff();
   const sum = summarizeCheckups(reads);
@@ -35,21 +35,21 @@ export function CheckupScreen(props) {
       await update(props, machine, check.data?.newest?.version);
       return onRefreshFleet?.();
     }
-    const id = `${machine}:${check.id || check.name}`;
+    const id = findingId(machine, check);
     async function run() {
-      repairs.patch(HERE, { fixing: { id }, failed: null });
+      repairs.patch(HERE, { [machine]: { fixing: id } });
       let failure = null;
       try {
         await makeSure(machine, () => link.call(action.tool, action.args, { on: machine }), async () => {
-          const { checks } = await link.call('meta.doctor', { quick: true }, { on: machine });
-          return !checks.some((c) => `${machine}:${c.id || c.name}` === id && checkLevel(c) !== 'ok');
+          const { checks } = await readFrom(link, machine, 'meta.doctor', { quick: true });
+          return !checks.some((c) => findingId(machine, c) === id && checkLevel(c) !== 'ok');
         });
       } catch (error) {
-        failure = { machine, id, title: `${checkTitle(check)} on ${machine} was not repaired.`, error };
+        failure = { id, title: `${checkTitle(check)} on ${machine} was not repaired.`, error };
         if (!repairs.watched(HERE)) sayLate(failure.title, error);
       }
       readAgain(machine);
-      repairs.patch(HERE, { fixing: null, failed: failure });
+      repairs.patch(HERE, { [machine]: { failed: failure } });
     }
     if (action.tool !== 'meta.doctor') return run();
     return onRequestConfirm({
@@ -70,7 +70,7 @@ export function CheckupScreen(props) {
   const unsaid = Object.entries(runs)
     .filter(([m, { error }]) => error && !findings.get(m)?.some((c) => checkAction(c, m)?.tool === 'meta.update'))
     .map(([m, { error }]) => ({ title: `${m} was not updated.`, error }));
-  if (failed && !findings.has(failed.machine)) unsaid.push(failed);
+  for (const [m, { failed }] of Object.entries(repaired)) if (failed && !findings.get(m)?.some((c) => findingId(m, c) === failed.id)) unsaid.push(failed);
   return html`
     <div class="manage">
       ${checked > 0
@@ -100,10 +100,11 @@ export function CheckupScreen(props) {
       ${troubled.map(
         ({ machine, findings }) => html`
           <section key=${machine}>
-            <p class="label">${machine}</p>
+            <h2 class="label">${machine}</h2>
             <div class="list">
               ${findings.map((check) => {
-                const id = `${machine}:${check.id || check.name}`;
+                const id = findingId(machine, check);
+                const { fixing = null, failed } = repaired[machine] || {};
                 const found = checkAction(check, machine, { owner: props.nodeInfo?.whoami?.role === 'owner' });
                 const run = runs[machine];
                 const mine = found?.tool === 'meta.update' ? run : null;
@@ -125,7 +126,7 @@ export function CheckupScreen(props) {
                     ${action?.tool
                       ? html`
                           <button type="button" class="btn small" disabled=${fixing !== null || reads.get(machine).busy || (action.tool === 'meta.update' ? updating : run?.state === 'busy')}
-                            aria-busy=${fixing?.id === id || mine?.state === 'busy' ? 'true' : undefined}
+                            aria-busy=${fixing === id || mine?.state === 'busy' ? 'true' : undefined}
                             aria-label=${`${action.label}: ${checkTitle(check)} on ${machine}`}
                             onClick=${() => repair(machine, check, action)}>
                             ${action.label}
@@ -150,7 +151,7 @@ export function CheckupScreen(props) {
               ${sum.machines.map(
                 ({ machine, checks }) => html`
                   <section key=${machine}>
-                    <p class="label">${machine}</p>
+                    <h2 class="label">${machine}</h2>
                     <dl class="manage-facts">
                       ${checks.map(
                         (check, i) => html`
@@ -169,10 +170,7 @@ export function CheckupScreen(props) {
         : null}
 
       <${Outcome} of=${unsaid[0]?.error}>
-        ${unsaid.map(({ title, error }) => {
-          const why = plainErrorMessage(error, '', { technical });
-          return html`<${Notice} key=${title} title=${error.unsure ? why : title} hint=${error.unsure ? null : why} technical=${true} />`;
-        })}
+        ${unsaid.map(({ title, error }) => html`<${Failure} key=${title} title=${title} error=${error} technical=${technical} />`)}
       <//>
       <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload} />
       ${checked === 0 && machines.every((m) => !m.reachable && !m.asking)

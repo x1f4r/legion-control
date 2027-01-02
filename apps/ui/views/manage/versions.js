@@ -1,8 +1,8 @@
 // Update your machines: which version every machine runs, and bringing them all to the newest.
 
 import { html, useEffect, useState } from '../../vendor/preact-htm.js';
-import { describeUpdate, isTooOld, joinNames, makeSure, summarizeVersions, unexplainedFailures } from '../../lib/manage.js';
-import { Notice, UnreadNotice } from '../common.js';
+import { describeUpdate, isTooOld, joinNames, LONG_MS, makeSure, readFrom, summarizeVersions, unexplainedFailures } from '../../lib/manage.js';
+import { MachineName, Notice, UnreadNotice } from '../common.js';
 import { keepState, readAgain, sayLate } from '../kept.js';
 import { Gaps, Headline, mayUse, useFleetRead, Waiting } from './parts.js';
 
@@ -22,12 +22,12 @@ export async function update({ link, capsStore }, machine, next) {
   put({ state: 'busy' });
   try {
     const result = await makeSure(machine, () => link.call('meta.update', {}, { on: machine }), async (error) => {
-      const { version } = await link.call('meta.version', {}, { on: machine });
+      const { version } = await readFrom(link, machine, 'meta.version');
       if (version === next) return { installed_version: next };
       // What runs there can still be the old one. Only a download that took too long changed nothing.
-      if (error.code !== 'timeout') throw version;
+      if (error.code !== 'timeout' || error.silent) throw version;
       return false;
-    });
+    }, LONG_MS);
     put({ state: 'done', version: result?.installed_version, note: result?.note });
     updates.patch(HERE, { last: machine });
     capsStore.invalidate(machine);
@@ -106,7 +106,9 @@ export function VersionsScreen(props) {
       <p class="sr-only" role="status">${updated ? `${last}: ${updatedTo(updated)}` : ''}</p>
       ${unexplainedFailures(machines, unread).map(
         // Every look asks the release server, which allows a few an hour: again only when someone wants it.
+        // Where nothing else is going on, the headline says already what did not work.
         ({ machines: names, error }) => html`<${UnreadNotice} key=${names.join()} kind="neutral" error=${{ ...error, machine: joinNames(names) }}
+          title=${ready.length || checking ? `Could not look for a newer Legion on ${joinNames(names)}.` : null}
           onRetry=${() => checks.reload(names)} onAsk=${() => {}} />`,
       )}
       <${Gaps} machines=${machines} reads=${versions.reads} pending=${versions.pending} onRetry=${versions.reload} />
@@ -132,7 +134,7 @@ function VersionRow({ row, can, locked, only, told, technical, onUpdate }) {
   return html`
     <div class="row">
       <span class="body">
-        <span class="title">${machine}</span>
+        <span class="title"><${MachineName} name=${machine} /></span>
         <span class="sub wrap">${line}${technical && row.build ? html` <span class="mono">${row.build.slice(0, 12)}</span>` : null}</span>
         ${run?.note ? html`<span class="sub wrap">${run.note}</span>` : null}
         ${run?.state === 'failed' ? html`<${Notice} error=${run.error} />` : null}

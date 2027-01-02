@@ -160,8 +160,14 @@ manageTest('a machine is added, gets Legion over SSH, and can be removed', {}, a
   await sheet.getByText('Where is it?').waitFor();
   await page.keyboard.press('Escape');
   await sheet.waitFor({ state: 'detached' });
+  await fail(page, 'fleet.ping');
   await button('Add desk').click();
   await button('Add', sheet).click();
+  // Nobody has tried to reach it, so nothing is said about that.
+  await sheet.getByRole('heading', { name: 'desk is added', exact: true }).waitFor();
+  await fail(page);
+  await button('Try again', sheet).click();
+  await sheet.getByRole('heading', { name: 'desk is added but does not answer' }).waitFor();
   await button('Install Legion', sheet).click();
   await sheet.getByText('desk is ready').waitFor();
   await button('Done', sheet).click();
@@ -422,6 +428,12 @@ manageTest('a clone goes on in the Projects of its machine, with a way to stop i
   });
   await letAnswer(page);
   await page.locator('.toast-banner.error', { hasText: 'Cloning atlas-maps did not work.' }).waitFor();
+  // A wrong address can be put right under the same name.
+  await go(page, '#/actions/add-project/tower');
+  await button('Clone from an address').click();
+  await sheet.getByLabel('Address').fill('https://git.example/you/atlas-maps.git');
+  await sheet.getByText('~/projects/atlas-maps').waitFor();
+  assert.ok(await button('Clone', sheet).isEnabled());
 });
 
 manageTest('an update goes on while the person looks elsewhere', {}, async ({ page, open, button }) => {
@@ -489,7 +501,7 @@ manageTest('what an add changes on one machine is not shown for another', {}, as
   await page.getByText('No git folder there.').waitFor();
   await fail(page, 'proj.add');
   await letAnswer(page);
-  await page.locator('.toast-banner.error', { hasText: 'A project could not be added on tower.' }).waitFor();
+  await page.locator('.toast-banner.error', { hasText: 'website was not added on tower.' }).waitFor();
   await page.getByText('No git folder there.').waitFor();
   assert.equal(await button('Add website').count(), 0);
 });

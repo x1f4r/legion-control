@@ -2,7 +2,8 @@
 // the lines about machines left out, and small form pieces.
 
 import { html, useCallback, useEffect, useLayoutEffect, useRef, useState } from '../../vendor/preact-htm.js';
-import { describeGaps, joinNames, unexplainedFailures } from '../../lib/manage.js';
+import { plainErrorMessage } from '../../lib/errors.js';
+import { describeGaps, joinNames, readFrom, unexplainedFailures } from '../../lib/manage.js';
 import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite, splitRoleDescription } from '../../lib/settings.js';
 import { CutOff, Notice, Sheet, UnreadNotice, useCutOff } from '../common.js';
 import { ChoiceList, Outcome } from '../connection-parts.js';
@@ -10,14 +11,12 @@ import { sayLate, useReadAgain } from '../kept.js';
 
 export { ChoiceList };
 
-const AT_ONCE = 6;
-
 /**
  * Calls one read-only tool on every machine that is on. What is already known stays while it is
  * asked again, and each machine shows up as soon as it answers, below the ones that did before: what
  * is on the screen does not move away under a finger.
  */
-export function useFleetRead({ capsStore, machines, tool, args, optional, onRegisterRefresh, enabled = true }) {
+export function useFleetRead({ capsStore, machines, tool, args = {}, onRegisterRefresh }) {
   const [reads, setReads] = useState(() => new Map());
   const alive = useRef(true);
   const asked = useRef(new Set());
@@ -26,7 +25,7 @@ export function useFleetRead({ capsStore, machines, tool, args, optional, onRegi
   // Machines where something was changed since they last answered.
   const outdated = useRef(new Set());
   const latest = useRef(null);
-  latest.current = { capsStore, tool, args, optional };
+  latest.current = { capsStore, tool, args };
   useEffect(() => () => {
     alive.current = false;
   }, []);
@@ -40,39 +39,37 @@ export function useFleetRead({ capsStore, machines, tool, args, optional, onRegi
     });
   }, []);
 
-  const ask = useCallback(async (names) => {
-    const queue = [...names];
-    async function worker() {
-      while (queue.length > 0) {
-        const name = queue.shift();
-        const { capsStore: store, tool: toolName, args: toolArgs, optional: drop } = latest.current;
-        // An answer that was overtaken is from before the last change, so only the newest counts.
-        const turn = (turns.current.get(name) || 0) + 1;
-        turns.current.set(name, turn);
-        put(name, { busy: true });
-        const read = await store.call(toolName, toolArgs || {}, { on: name, optional: drop || [] }).then(
-          ({ value }) => ({ value, error: null }),
-          (error) => ({ error }),
-        );
-        if (turns.current.get(name) !== turn) continue;
-        // What was there before a change is not shown as if it still were.
-        if (read.error && outdated.current.has(name)) read.value = undefined;
-        else if (!read.error) outdated.current.delete(name);
-        put(name, { busy: false, ...read });
-      }
-    }
-    await Promise.all(Array.from({ length: Math.min(AT_ONCE, queue.length) }, worker));
-  }, [put]);
+  const ask = useCallback(
+    (names) =>
+      Promise.all(
+        names.map(async (name) => {
+          const { capsStore: store, tool: toolName, args: toolArgs } = latest.current;
+          // An answer that was overtaken is from before the last change, so only the newest counts.
+          const turn = (turns.current.get(name) || 0) + 1;
+          turns.current.set(name, turn);
+          put(name, { busy: true });
+          const read = await readFrom(store, name, toolName, toolArgs).then(
+            ({ value }) => ({ value, error: null }),
+            (error) => ({ error }),
+          );
+          if (turns.current.get(name) !== turn) return;
+          // What was there before a change is not shown as if it still were.
+          if (read.error && outdated.current.has(name)) read.value = undefined;
+          else if (!read.error) outdated.current.delete(name);
+          put(name, { busy: false, ...read });
+        }),
+      ),
+    [put],
+  );
 
   const on = machines.filter((m) => m.reachable).map((m) => m.name);
-  const key = enabled ? on.join('\n') : '';
+  const key = on.join('\n');
   useEffect(() => {
-    if (!enabled) return;
     for (const name of asked.current) if (!on.includes(name)) asked.current.delete(name);
     const fresh = on.filter((name) => !asked.current.has(name));
     for (const name of fresh) asked.current.add(name);
     ask(fresh);
-  }, [key, enabled, ask]);
+  }, [key, ask]);
 
   const reload = useCallback(
     (names) => ask(Array.isArray(names) ? names : key.split('\n').filter(Boolean)),
@@ -97,7 +94,7 @@ export function useFleetRead({ capsStore, machines, tool, args, optional, onRegi
     reads: shown,
     reload,
     /** Nothing has answered yet. */
-    waiting: enabled && (on.length > 0 ? settled.length === 0 : machines.some((m) => m.asking && !m.unanswered)),
+    waiting: on.length > 0 ? settled.length === 0 : machines.some((m) => m.asking && !m.unanswered),
     /** Some machines have answered and some have not, or not even said whether they are on. */
     pending: machines
       .filter((m) => (m.reachable ? !settled.includes(m.name) : m.asking && !m.unanswered))
@@ -143,13 +140,19 @@ export function Gaps({ machines, reads, pending = [], onRetry = null, children =
     ${lines.length || waitsFor.length || children
       ? html`
           <div class="manage-gaps">
-            ${waitsFor.length ? html`<p>Waiting for ${waitsFor.join(', ')}…</p>` : null}
+            ${waitsFor.length ? html`<p>Waiting for ${joinNames(waitsFor)}…</p>` : null}
             ${lines.map((line) => html`<p key=${line}>${line}</p>`)}
             ${children}
           </div>
         `
       : null}
   `;
+}
+
+/** What was not done, and why. When nobody knows whether it was, only that. */
+export function Failure({ title, error, technical }) {
+  const why = plainErrorMessage(error, '', { technical });
+  return html`<${Notice} title=${error.unsure ? why : title} hint=${error.unsure ? null : why} technical=${true} />`;
 }
 
 /** One line that says how things stand, before the details. */
@@ -162,9 +165,16 @@ export function Headline({ level = 'ok', busy = false, children, action = null }
   `;
 }
 
-/** A sheet with a form: Enter sends it, and it stays open with the reason when it fails. `locked`: what it is about is being changed. */
-export function FormSheet({ title, submit, onSubmit, onClose, children, ready = true, locked = false, danger = false }) {
+const SLOW_MS = 3000;
+
+/**
+ * A sheet with a form: Enter sends it, and it stays open with the reason when it fails. `onSubmit` says
+ * false when nothing was sent. `locked`: what it is about is being changed. When a machine takes long
+ * it can be closed, and what came of it is said then; `quiet`: a success is said elsewhere.
+ */
+export function FormSheet({ title, submit, onSubmit, onClose, onDone = onClose, quiet = false, children, ready = true, locked = false }) {
   const [busy, setBusy] = useState(false);
+  const [slow, setSlow] = useState(false);
   const [error, setError] = useState(null);
   const alive = useRef(true);
   const form = useRef(null);
@@ -179,24 +189,30 @@ export function FormSheet({ title, submit, onSubmit, onClose, children, ready = 
     e.preventDefault();
     if (busy || locked || !ready) return;
     setBusy(true);
+    setSlow(false);
     setError(null);
+    const timer = setTimeout(() => setSlow(true), SLOW_MS);
     try {
-      await onSubmit();
+      if ((await onSubmit()) === false) return;
+      if (alive.current) onDone();
+      else if (!quiet) sayLate(`“${title}” is saved.`);
     } catch (err) {
       if (alive.current) setError(err);
-      else sayLate('That was not saved.', err);
+      else sayLate(`“${title}” did not work.`, err);
     } finally {
+      clearTimeout(timer);
       if (alive.current) setBusy(false);
     }
   }
+  const isHeld = busy && !slow;
   return html`
-    <${Sheet} title=${title} onClose=${busy ? () => {} : onClose} className="manage-sheet" isForm=${true}>
+    <${Sheet} title=${title} onClose=${isHeld ? () => {} : onClose} className="manage-sheet" isForm=${true}>
       <form ref=${form} onSubmit=${send} noValidate>
         <fieldset disabled=${busy || locked}>${children}</fieldset>
         <${Outcome} of=${error}><${Notice} error=${error} /><//>
         <div class="actions">
-          <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
-          <button type="submit" class=${danger ? 'btn danger' : 'btn primary'} disabled=${busy || locked || !ready}
+          <button type="button" class="btn" disabled=${isHeld} onClick=${onClose}>${busy && slow ? 'Close' : 'Cancel'}</button>
+          <button type="submit" class="btn primary" disabled=${busy || locked || !ready}
             aria-busy=${busy ? 'true' : undefined}>
             ${submit}
           </button>
@@ -268,12 +284,12 @@ export function useRoles({ link, machine, tools }) {
     (async () => {
       let roles = null;
       try {
-        roles = normalizeNodeRoles(await link.call('device.roles', {}, { on: machine }));
+        roles = normalizeNodeRoles(await readFrom(link, machine, 'device.roles'));
       } catch (error) {
         if (error?.code !== 'unknown_tool') throw error;
       }
       if (!roles) {
-        const read = await link.call('config.read', { document: 'policy.toml' }, { on: machine });
+        const read = await readFrom(link, machine, 'config.read', { document: 'policy.toml' });
         roles = extractInviteRoles(parsePolicyForInvite(read?.content || ''), null, { tools });
       }
       if (live) setState({ machine, roles, error: null });

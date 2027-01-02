@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   containsTechnicalText,
   formatErrorForDisplay,
+  isAnswerLost,
   isTerminalHint,
   plainErrorMessage,
   plainMessageForCode,
@@ -22,7 +23,7 @@ test('formatErrorForDisplay produces the exact plain sentences and hides reasons
       },
       technical: false,
     });
-    assert.equal(plain.heading, "Can't reach studio right now.");
+    assert.equal(plain.heading, code === 'timeout' ? 'studio took too long.' : "Can't reach studio right now.");
     assert.equal(plain.detail, null);
     assert.equal(plain.machinePrefix, '');
 
@@ -155,4 +156,21 @@ test('plainErrorMessage strips technical hints and jargon in plain mode and pres
   assert.equal(containsTechnicalText('Unknown field `foo` in policy.toml'), true);
   assert.equal(containsTechnicalText('File could not be opened.'), false);
   assert.equal(plainMessageForCode('unreachable', { machine: 'studio' }), "Can't reach studio right now.");
+});
+
+test('a refusal says what was refused, not that Legion is old or the machine away', () => {
+  const said = (code, message, details) => plainErrorMessage({ code, message, details, machine: 'studio' });
+  assert.equal(
+    said('invalid_args', '"example.com/site" is not a repository proj.clone fetches from: it would be taken for an option.'),
+    'That is not the address of a repository. It starts with https://, ssh:// or git@.',
+  );
+  assert.equal(said('invalid_args', 'proj.add: studio has no such folder.'), 'studio has no such folder.');
+  assert.equal(said('invalid_args', 'proj.add: `name`: too long.'), "studio can't do that with these details.");
+  assert.equal(said('unsupported', 'Cannot query releases: `curl` is not installed or not on PATH.'), 'curl is not installed on studio.');
+  assert.equal(said('conflict', 'policy.toml already defines principal device:phone.'), 'Something on studio is in the way of that.');
+  assert.equal(said('conflict', 'studio is named in node.toml, so its name was left unchanged.'), 'Something on studio is in the way of that.');
+  assert.equal(said('conflict', 'devices.toml changed on this node before it could be replaced.'), 'It changed in the meantime. Try again.');
+  const clone = ['unreachable', 'site could not be cloned on studio.', { git: 'Could not resolve host' }];
+  assert.equal(said(...clone), 'site could not be cloned on studio.');
+  assert.equal(isAnswerLost({ code: clone[0], details: clone[2] }), false);
 });

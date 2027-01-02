@@ -146,9 +146,8 @@ export function Loading({ label = 'Loading', rows = 4, from = '' }) {
 export const CutOffContext = createContext();
 export const useCutOff = () => useContext(CutOffContext) || null;
 
-/** Says that no machine can be reached: in place of what a screen has nothing of, or else as a bar below it. */
-export function CutOff({ bar = false }) {
-  const ask = useCutOff();
+/** Asks again, and shows that it does for as long as `onAsk` takes. */
+function TryAgain({ onAsk }) {
   const [busy, setBusy] = useState(false);
   const alive = useRef(true);
   useEffect(() => () => {
@@ -156,13 +155,22 @@ export function CutOff({ bar = false }) {
   }, []);
   async function onClick() {
     setBusy(true);
-    await ask();
-    if (alive.current) setBusy(false);
+    try {
+      await onAsk();
+    } finally {
+      if (alive.current) setBusy(false);
+    }
   }
+  return html`<button type="button" class="btn small" disabled=${busy} aria-busy=${busy ? 'true' : undefined} onClick=${onClick}>Try again</button>`;
+}
+
+/** Says that no machine can be reached: in place of what a screen has nothing of, or else as a bar below it. */
+export function CutOff({ bar = false }) {
+  const ask = useCutOff();
   return html`
     <div class=${bar ? 'cut-bar' : 'empty cut-off'} role="status">
       <strong>No machine can be reached right now.</strong>
-      <button type="button" class="btn small" disabled=${busy} aria-busy=${busy ? 'true' : undefined} onClick=${onClick}>Try again</button>
+      <${TryAgain} onAsk=${ask} />
     </div>
   `;
 }
@@ -444,7 +452,7 @@ export function Notice({
                     </button>
                   `
                 : typeof onRetry === 'function'
-                  ? html`<button type="button" class="btn small" onClick=${onRetry}>Try again</button>`
+                  ? html`<${TryAgain} onAsk=${onRetry} />`
                   : null}
               ${typeof onDismiss === 'function'
                 ? html`
@@ -1038,7 +1046,7 @@ export function ResultView({ value, title = 'Result' }) {
   return html`
     <div>
       <div class="result-head">
-        <p class="label">${title}</p>
+        <h2 class="label">${title}</h2>
         <div class="result-tools">
           <button
             type="button"
@@ -1057,7 +1065,7 @@ export function ResultView({ value, title = 'Result' }) {
           ? fanOutEntries(value).map(
               (entry) => html`
                 <div key=${entry.machine}>
-                  <p class="label">${entry.machine}</p>
+                  <h2 class="label">${entry.machine}</h2>
                   ${entry.ok
                     ? html`<div class="list"><${ResultNode} node=${classifyResult(entry.value)} /></div>`
                     : html`<${Notice} error=${entry.error} />`}

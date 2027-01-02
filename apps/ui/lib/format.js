@@ -258,3 +258,10 @@ export function cleanOutput(text) {
     .map((line) => (line.includes('\r') ? line.split('\r').filter(Boolean).at(-1) || '' : line))
     .join('\n');
 }
+
+/** "a", "a and b", "a, b and c". */
+export function joinNames(names) {
+  const list = (names || []).filter(Boolean);
+  if (list.length < 2) return list[0] || '';
+  return `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
+}

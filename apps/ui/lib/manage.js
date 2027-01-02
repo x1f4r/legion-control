@@ -1,14 +1,12 @@
 // Pure helpers behind the screens in views/manage: check-up, versions, shared settings, machines,
 // agents, tokens, history and custom tools.
 
-// ── Reading one thing from every machine ────────────────────────────────────────────────────
+import { READ_MS, within } from './errors.js';
+import { joinNames } from './format.js';
 
-/** "a", "a and b", "a, b and c". */
-export function joinNames(names) {
-  const list = (names || []).filter(Boolean);
-  if (list.length < 2) return list[0] || '';
-  return `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
-}
+export { joinNames };
+
+// ── Reading one thing from every machine ────────────────────────────────────────────────────
 
 /**
  * Says which machines a fleet-wide screen does not cover, in as few lines as possible.
@@ -57,16 +55,27 @@ export function unexplainedFailures(machines = [], reads = new Map()) {
 /** Whether `error` leaves open what came of a call: it may have arrived, and its answer did not. */
 export const isLost = (error) => ['timeout', 'unreachable'].includes(error?.code) && error.details?.sent !== false;
 
+/** How long a screen waits for a change. */
+const CHANGE_MS = 90_000;
+/** Looking through a whole home folder takes its time. */
+export const SEARCH_MS = 5 * 60_000;
+/** So do a download and a setup over SSH. */
+export const LONG_MS = 15 * 60_000;
+
+/** What `tool` says on `machine`, which has to answer in time. `link` can be the capabilities store too. */
+export const readFrom = (link, machine, tool, args = {}, { ms = READ_MS, ...options } = {}) =>
+  within(ms, machine, (signal) => link.call(tool, args, { ...options, on: machine, signal }), options.signal);
+
 /**
  * Does `work` on `machine`. When its answer is lost, `look` says what came of it: what it finds stands
  * for the answer, false means it was not done, and when it throws nobody can say: the error is `unsure`.
  */
-export async function makeSure(machine, work, look) {
+export async function makeSure(machine, work, look, ms = CHANGE_MS) {
   try {
-    return await work();
+    return await within(ms, machine, work);
   } catch (error) {
     if (!isLost(error)) throw error;
-    const found = await look(error).catch(() => {
+    const found = await within(READ_MS, machine, () => look(error)).catch(() => {
       const message = `${machine} stopped answering, so it is not known whether that worked.`;
       throw { code: 'failed', message, hint: null, machine, unsure: true };
     });
@@ -134,7 +143,7 @@ export function checkAction(check, machine, { owner = false } = {}) {
 }
 
 /**
- * Splits every machine's checks into findings (worst first) and how many were fine. What a machine
+ * Splits every machine's checks into findings, worst first. What a machine
  * said before a check that failed does not count.
  */
 export function summarizeCheckups(reads) {
@@ -149,7 +158,7 @@ export function summarizeCheckups(reads) {
       .sort((a, b) => (checkLevel(a) === checkLevel(b) ? 0 : checkLevel(a) === 'bad' ? -1 : 1));
     bad += findings.filter((c) => checkLevel(c) === 'bad').length;
     warn += findings.filter((c) => checkLevel(c) === 'warn').length;
-    machines.push({ machine, findings, checks, fine: checks.length - findings.length });
+    machines.push({ machine, findings, checks });
   }
   return { machines, bad, warn, total: bad + warn };
 }
@@ -197,7 +206,7 @@ const DOCUMENT_TITLES = {
   'projects.toml': 'Projects',
 };
 
-export function documentTitle(name) {
+function documentTitle(name) {
   if (DOCUMENT_TITLES[name]) return DOCUMENT_TITLES[name];
   return String(name || '').replace(/^tools\.d\//, '').replace(/\.toml$/, '');
 }
@@ -591,10 +600,11 @@ export function agentTitle(agent) {
 export function describeTokenExpiry(token, nowMs = Date.now()) {
   if (token?.expired) return 'Expired';
   if (!token?.expires) return 'Never expires';
-  const days = Math.ceil((Date.parse(token.expires) - nowMs) / 86_400_000);
-  if (!Number.isFinite(days)) return '';
-  if (days <= 0) return 'Expired';
-  return days === 1 ? 'Expires tomorrow' : `Expires in ${days} days`;
+  const at = Date.parse(token.expires);
+  if (!Number.isFinite(at)) return '';
+  if (at <= nowMs) return 'Expired';
+  const days = Math.round((new Date(at).setHours(0, 0, 0, 0) - new Date(nowMs).setHours(0, 0, 0, 0)) / 86_400_000);
+  return days === 0 ? 'Expires today' : days === 1 ? 'Expires tomorrow' : `Expires in ${days} days`;
 }
 
 /** What a token may do, unless it stands for a principal of its own and so says nothing new. */
@@ -785,7 +795,7 @@ export function mergeHistory(logs, { show = 'changes', effects = new Map(), limi
       continue;
     }
     if (rows.length === limit) break;
-    rows.push({ ...words, key, id: `${entry.machine}:${entry.time}:${entry.tool}:${rows.length}`, count: 1, machine: entry.machine, at: entry.at, entries: [entry] });
+    rows.push({ ...words, key, id: `${entry.time}\n${key}`, count: 1, machine: entry.machine, at: entry.at, entries: [entry] });
   }
   return rows;
 }

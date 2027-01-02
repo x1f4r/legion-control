@@ -3,7 +3,7 @@
 // Rule: the interface asks each machine what it can do, per machine, and never sends a machine
 // something it has not said it understands. Not knowing yet means assuming the least.
 
-export const DEFAULT_CAPS_TIMEOUT_MS = 8_000;
+const DEFAULT_CAPS_TIMEOUT_MS = 8_000;
 const UNREACHABLE_COOLDOWN_MS = 2_000;
 
 /**
@@ -78,7 +78,7 @@ function isUnsupportedOrUnknown(err) {
   return code === 'unknown_tool' || code === 'unsupported';
 }
 
-function withBoundedWait(promise, { signal, timeoutMs, machine }) {
+function withBoundedWait(promise, { signal, timeoutMs, machine, onTimeout }) {
   if (signal?.aborted) {
     return Promise.reject({
       code: 'cancelled',
@@ -120,6 +120,7 @@ function withBoundedWait(promise, { signal, timeoutMs, machine }) {
         if (settled) return;
         settled = true;
         cleanup();
+        onTimeout();
         const secs = Math.max(1, Math.round(timeoutMs / 1000));
         reject({
           code: 'unreachable',
@@ -794,7 +795,8 @@ export function createCapabilitiesStore(link, options = {}) {
           if (inFlight.get(k)?.promise === rawPromise) {
             inFlight.delete(k);
           }
-          if (gen === generationOf(k)) {
+          // One that was given up on does not undo what a later one found.
+          if (gen === generationOf(k) && entries.get(k)?.status !== 'known') {
             const unreachable = isUnreachableError(err);
             entries.set(k, {
               ...makeUnknownEntry(k),
@@ -812,7 +814,9 @@ export function createCapabilitiesStore(link, options = {}) {
       inFlight.set(k, flight);
     }
 
-    return withBoundedWait(flight.promise, { signal, timeoutMs, machine: k });
+    // An answer that was lost never comes, so whoever asks next asks anew.
+    const onTimeout = () => inFlight.get(k) === flight && inFlight.delete(k);
+    return withBoundedWait(flight.promise, { signal, timeoutMs, machine: k, onTimeout });
   }
 
   /**

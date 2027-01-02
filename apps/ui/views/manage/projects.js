@@ -2,24 +2,24 @@
 
 import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { leaveScreenFor } from '../../lib/history.js';
-import { joinNames, makeSure, nameFoundProjects } from '../../lib/manage.js';
+import { joinNames, makeSure, nameFoundProjects, readFrom, SEARCH_MS } from '../../lib/manage.js';
 import { routeHref } from '../../lib/route.js';
-import { Notice, UnreadNotice } from '../common.js';
+import { UnreadNotice } from '../common.js';
 import { Outcome } from '../connection-parts.js';
 import { change, readAgain, sayLate, useChanges, useReadAgain } from '../kept.js';
 import { busyProject, cloneProject } from '../projects.js';
-import { FormSheet, Gaps, MachineSelect, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
+import { Failure, FormSheet, Gaps, MachineSelect, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
 
 /** Calls `tool` for a project. When the answer is lost, `isDone` reads it from the machine's list. */
 const set = (link, machine, tool, args, isDone) =>
   makeSure(
     machine,
     () => link.call(tool, args, { on: machine }),
-    async () => isDone((await link.call('proj.list', {}, { on: machine })).projects.find((p) => p.name === args.name)),
+    async () => isDone((await readFrom(link, machine, 'proj.list')).projects.find((p) => p.name === args.name)),
   );
 
 export function AddProjectScreen(props) {
-  const { item = null, inMachine = false, link, capsStore, snapshot, nodeInfo, onRequestConfirm, onRegisterRefresh } = props;
+  const { item = null, inMachine = false, link, capsStore, snapshot, nodeInfo, technical, onRequestConfirm, onRegisterRefresh } = props;
   const machines = snapshot?.machines || [];
   const on = machines.filter((m) => m.reachable);
   // Once shown, a machine stays the one this is about, also when it goes off.
@@ -29,6 +29,7 @@ export function AddProjectScreen(props) {
   const isOn = Boolean(shown?.reachable);
   const [folder, setFolder] = useState('~');
   const [found, setFound] = useState(null);
+  /** The project that was not added: `{ name, why }`. */
   const [error, setError] = useState(null);
   const [unseen, setUnseen] = useState(null);
   const [looking, setLooking] = useState(false);
@@ -38,7 +39,7 @@ export function AddProjectScreen(props) {
   const looked = useRef(folder);
   // Moves when another machine is shown, or none any more. What ends after that belongs elsewhere.
   const place = useRef(0);
-  const { reads, reload } = useFleetRead({ capsStore, machines, tool: 'proj.list' });
+  const { reads, reload, pending } = useFleetRead({ capsStore, machines, tool: 'proj.list' });
   const changing = useChanges();
   /** The path of the folder that is being added, or `all`. */
   const adding = changing(machine, 'projects');
@@ -50,7 +51,7 @@ export function AddProjectScreen(props) {
     setError(null);
     setLooking(true);
     try {
-      const { value } = await capsStore.call('proj.discover', { root: where.trim() || '~' }, { on: machine });
+      const { value } = await readFrom(capsStore, machine, 'proj.discover', { root: where.trim() || '~' }, { ms: SEARCH_MS });
       if (mine !== turn.current) return;
       setFound(value);
       setUnseen(null);
@@ -87,14 +88,16 @@ export function AddProjectScreen(props) {
         'projects',
         async () => {
           for (const p of projects) {
-            await set(link, machine, 'proj.add', { name: p.name, path: p.path, ...(p.repo ? { repo: p.repo } : {}) }, (now) => now?.path === p.path);
+            await set(link, machine, 'proj.add', { name: p.name, path: p.path, ...(p.repo ? { repo: p.repo } : {}) }, (now) => now?.path === p.path).catch((error) => {
+              throw { name: p.name, error };
+            });
           }
         },
         projects.length > 1 ? 'all' : projects[0].path,
       );
-    } catch (err) {
-      if (here === place.current) setError(err);
-      else sayLate(`A project could not be added on ${machine}.`, err);
+    } catch ({ name, error: why }) {
+      if (here === place.current) setError({ name, why });
+      else sayLate(`${name} was not added on ${machine}.`, why);
     }
   }
   function remove(project) {
@@ -127,14 +130,16 @@ export function AddProjectScreen(props) {
           enterkeyhint="search" onInput=${(e) => setFolder(e.currentTarget.value)} />
         <button type="submit" class="btn" disabled=${looking || !isOn} aria-busy=${looking ? 'true' : undefined}>Look</button>
       </form>
-      <${Outcome} of=${error}><${Notice} error=${error} /><//>
+      <${Outcome} of=${error}>
+        <${Failure} title=${`${error?.name} was not added.`} error=${error?.why} technical=${technical} />
+      <//>
       ${unseen && unseen.code !== unread?.code ? html`<${UnreadNotice} error=${unseen} onRetry=${() => look()} />` : null}
-      <${Gaps} machines=${shown ? [shown] : []} reads=${reads} onRetry=${refresh} />
+      <${Gaps} machines=${shown ? [shown] : []} reads=${reads} pending=${found ? pending.filter((name) => name === machine) : []} onRetry=${refresh} />
       ${!found
         ? shown?.reachable || (shown?.asking && !shown.unanswered) ? html`<${Waiting}>Looking for git folders…<//>` : null
         : fresh.length > 0
           ? html`
-              <p class="label label-row"><span>Found</span>${found.truncated ? html`<span class="label-fact">There may be more deeper down</span>` : null}</p>
+              <h2 class="label label-row"><span>Found</span>${found.truncated ? html`<span class="label-fact">There may be more deeper down</span>` : null}</h2>
               <div class="list">
                 ${fresh.map(
                   (p) => html`
@@ -167,7 +172,7 @@ export function AddProjectScreen(props) {
         : null}
       ${listed.length > 0
         ? html`
-            <p class="label">Already a project</p>
+            <h2 class="label">Already a project</h2>
             <div class="list">
               ${listed.map(
                 (p) => html`
@@ -210,18 +215,19 @@ function CloneForm({ machine: first, places, link, read, reload, onClose, onStar
   }, []);
   const clean = (text) => text.replace(/[^\w.-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '');
   // Adding a name that is known would change where that project comes from, so nothing is cloned
-  // before the machine has said which ones it knows.
+  // before the machine has said which ones it knows. One that is on no machine, after a clone from a
+  // wrong address, takes the right one.
   const { value: list, error: unread } = read(machine) || {};
   useEffect(() => {
     if (unread) reload([machine]);
   }, [machine]);
   const clash = unread
     ? `${machine} did not say which names it already has`
-    : (list?.projects || []).some((p) => p.name === name)
+    : (list?.projects || []).some((p) => p.name === name && (p.path || p.elsewhere?.length !== 0))
       ? `${machine} already has a project called ${name}`
       : null;
   return html`
-    <${FormSheet} title="Clone a project" submit="Clone" ready=${Boolean(repo.trim() && name && list && !clash)} onClose=${onClose}
+    <${FormSheet} title="Clone a project" submit="Clone" quiet=${true} ready=${Boolean(repo.trim() && name && list && !clash)} onClose=${onClose}
       onSubmit=${async () => {
         const busy = busyProject(machine);
         if (busy) throw { code: 'busy', message: `${machine} is still working on ${busy}.`, hint: null };

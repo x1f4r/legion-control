@@ -1,7 +1,7 @@
 // Your tools: commands saved under a name, which every door of Legion can then run.
 
 import { html, useRef, useState } from '../../vendor/preact-htm.js';
-import { buildToolDefinition, makeSure, parseAsks, toCommandLine, toolDisplayName, toToolName } from '../../lib/manage.js';
+import { buildToolDefinition, makeSure, parseAsks, readFrom, toCommandLine, toolDisplayName, toToolName } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
 import { change, useChanges } from '../kept.js';
 import { ToolDetail } from '../tools.js';
@@ -19,7 +19,7 @@ const EFFECTS = [
 
 /** What `machine` has saved as `name`, or null. */
 const readTool = (link, machine, name) =>
-  link.call('ext.show', { name }, { on: machine }).catch((error) => {
+  readFrom(link, machine, 'ext.show', { name }).catch((error) => {
     if (error?.code !== 'not_found') throw error;
     return null;
   });
@@ -46,7 +46,10 @@ export function CustomToolsScreen(props) {
   const [running, setRunning] = useState(null);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState(null);
+  /** The tool pressed last, until its sheet opens. */
   const asked = useRef(null);
+  const [opening, setOpening] = useState(null);
+  const askFor = (id) => setOpening((asked.current = id));
   const changing = useChanges();
   const isChanging = (machine, name) => changing(machine, `tool ${name}`) !== null;
   // Until a new one is in the list, the next could take its name and replace it.
@@ -63,15 +66,17 @@ export function CustomToolsScreen(props) {
   /** Asks for what a sheet shows. Only the tool pressed last opens one, and its row says a failure. */
   async function ask(machine, name, work) {
     const mine = `${machine}:${name}`;
-    asked.current = mine;
+    askFor(mine);
     setError(null);
     try {
       const show = await work();
       if (asked.current !== mine) return;
-      asked.current = null;
+      askFor(null);
       show();
     } catch (err) {
-      if (asked.current === mine) setError({ id: mine, err });
+      if (asked.current !== mine) return;
+      askFor(null);
+      setError({ id: mine, err });
     }
   }
   const open = (machine, tool) =>
@@ -82,7 +87,7 @@ export function CustomToolsScreen(props) {
     });
   const edit = (machine, name) =>
     ask(machine, name, async () => {
-      const shown = await link.call('ext.show', { name }, { on: machine });
+      const shown = await readFrom(link, machine, 'ext.show', { name });
       return () => setEditing({ machine, shown });
     });
 
@@ -91,11 +96,11 @@ export function CustomToolsScreen(props) {
       ${groups.map(
         ({ machine, tools, broken }) => html`
           <section key=${machine}>
-            <p class="label">${machine}</p>
+            <h2 class="label">${machine}</h2>
             <div class="list">
               ${tools.map(
                 (t) => html`
-                  <button key=${t.name} type="button" class=${isChanging(machine, t.name) ? 'row off' : 'row'} disabled=${isChanging(machine, t.name)} onClick=${() => open(machine, t)}>
+                  <button key=${t.name} type="button" class=${isChanging(machine, t.name) || opening === `${machine}:${t.name}` ? 'row off' : 'row'} aria-busy=${opening === `${machine}:${t.name}` ? 'true' : undefined} disabled=${isChanging(machine, t.name)} onClick=${() => open(machine, t)}>
                     <span class="body">
                       <span class="title">${technical ? t.name : toolDisplayName(t.name)}</span>
                       <span class="sub wrap">${t.description}</span>
@@ -125,7 +130,7 @@ export function CustomToolsScreen(props) {
       ${places.length > 0
         ? html`<div class=${empty ? 'manage-actions centred' : 'manage-actions'}>
             <button type="button" class="btn primary" disabled=${isAdding} aria-busy=${isAdding ? 'true' : undefined} onClick=${() => {
-              asked.current = null;
+              askFor(null);
               setEditing({ machine: places.includes(nodeInfo?.node) ? nodeInfo.node : places[0], shown: null });
             }}>New tool</button>
           </div>`
@@ -182,7 +187,6 @@ export function CustomToolsScreen(props) {
                 await work();
                 capsStore.invalidate(machine);
               });
-              setEditing(null);
             }} />`
         : null}
     </div>

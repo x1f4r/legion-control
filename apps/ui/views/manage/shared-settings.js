@@ -3,7 +3,7 @@
 
 import { html, useEffect, useState } from '../../vendor/preact-htm.js';
 import { plainErrorMessage } from '../../lib/errors.js';
-import { agreedSends, describePlan, describeRename, failedCopy, isLost, joinNames, planRow, planSync, readCopies, settleCopies, summarizeSync, syncArgs } from '../../lib/manage.js';
+import { agreedSends, describePlan, describeRename, failedCopy, joinNames, planRow, planSync, readCopies, readFrom, settleCopies, summarizeSync, syncArgs } from '../../lib/manage.js';
 import { Notice, Sheet, UnreadNotice } from '../common.js';
 import { Lines, Outcome } from '../connection-parts.js';
 import { keepState, readAgain, sayLate } from '../kept.js';
@@ -11,6 +11,8 @@ import { Gaps, Headline, Waiting } from './parts.js';
 
 /** By machine, how it stands and what runs: `{ sum, error, said, busy }`. */
 const works = keepState();
+/** How long a copy may take. */
+const COPY_MS = 120_000;
 /** Counts the looks: an answer that a later one overtook is from before the last change. */
 let looks = 0;
 
@@ -24,7 +26,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
 
   async function look() {
     const mine = ++looks;
-    const result = await link.call('fleet.sync', { direction: 'status' }, { on: node });
+    const result = await readFrom(link, node, 'fleet.sync', { direction: 'status' });
     const next = summarizeSync(result);
     if (mine === looks) put({ sum: next });
     return next;
@@ -58,19 +60,21 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
   useEffect(() => {
     refresh();
   }, [link, node]);
-  // What there was to choose from went with the comparison.
+  // As the last comparison has it: what was settled meanwhile is no choice any more.
+  const choice = sum?.machines
+    .flatMap(({ machine, rows }) => rows.map((row) => ({ machine, row })))
+    .find(({ machine, row }) => `${machine}:${row.document}` === choosing && row.move === 'choose');
   useEffect(() => {
-    if (!sum) setChoosing(null);
-  }, [!sum]);
+    if (!choice) setChoosing(null);
+  }, [!choice]);
   useEffect(() => onRegisterRefresh?.(refresh), [onRegisterRefresh, link, node]);
 
   /** One copy. Without an answer nobody knows, so every document counts as not copied until the next look. */
   async function copy(copies, machine, documents, move, options) {
     if (!documents.length) return;
     try {
-      copies.push(...readCopies(await link.call('fleet.sync', syncArgs(machine, documents, move, options), { on: node })));
+      copies.push(...readCopies(await readFrom(link, node, 'fleet.sync', syncArgs(machine, documents, move, options), { ms: COPY_MS })));
     } catch (error) {
-      if (!isLost(error)) throw error;
       const [from, on] = move === 'get' ? [machine, sum.here] : [sum.here, machine];
       copies.push(...documents.map((document) => failedCopy(document, from, on, error)));
     } finally {
@@ -114,7 +118,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
     const title = `${ROW_LABELS[row.move]} ${row.title.toLowerCase()}${row.move === 'send' ? ` to ${machine}` : row.move === 'get' ? ` from ${machine}` : ''}?`;
     ask(`${machine}:${row.document}`, title, ROW_LABELS[row.move], planRow(sum, machine, row));
   }
-  function keep(machine, row, move) {
+  function keep({ machine, row }, move) {
     setChoosing(null);
     act(`${machine}:${row.document}`, (copies) => copy(copies, machine, [row.document], move, { force: true }));
   }
@@ -173,7 +177,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
       ${(sum?.machines || []).map(
         ({ machine, rows }) => html`
           <section key=${machine}>
-            <p class="label">${sum.here} and ${machine}</p>
+            <h2 class="label">${sum.here} and ${machine}</h2>
             <div class="list">
               ${rows.map((row) => {
                 const id = `${machine}:${row.document}`;
@@ -189,7 +193,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
                           <button type="button" class="btn small" disabled=${busy !== null}
                             aria-busy=${busy === id ? 'true' : undefined}
                             aria-label=${`${label} ${row.title}, ${machine}`}
-                            onClick=${() => (row.move === 'choose' ? setChoosing({ machine, row }) : settle(machine, row))}>
+                            onClick=${() => (row.move === 'choose' ? setChoosing(id) : settle(machine, row))}>
                             ${label}
                           </button>
                         `
@@ -211,19 +215,19 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
           <//>`
         : null}
 
-      ${choosing && sum
+      ${choice
         ? html`
-            <${Sheet} title=${`Which ${choosing.row.title.toLowerCase()}?`} onClose=${() => setChoosing(null)} className="manage-sheet">
+            <${Sheet} title=${`Which ${choice.row.title.toLowerCase()}?`} onClose=${() => setChoosing(null)} className="manage-sheet">
               <p>
-                Changed on ${sum.here} and on ${choosing.machine}. The other copy is replaced and kept as a backup.
-                ${choosing.row.document === 'policy.toml' ? ' Both then follow the roles you keep.' : ''}
-                ${choosing.row.document === 'policy.toml' && hasOpenDevices(choosing.machine) ? ' A device that only the other one knows loses its access there until you share the paired devices.' : ''}
-                ${sum.renames[choosing.machine] ? ` If you keep ${sum.here}, ${describeRename(sum.renames[choosing.machine], choosing.machine)}` : ''}
+                Changed on ${sum.here} and on ${choice.machine}. The other copy is replaced and kept as a backup.
+                ${choice.row.document === 'policy.toml' ? ' Both then follow the roles you keep.' : ''}
+                ${choice.row.document === 'policy.toml' && hasOpenDevices(choice.machine) ? ' A device that only the other one knows loses its access there until you share the paired devices.' : ''}
+                ${sum.renames[choice.machine] ? ` If you keep ${sum.here}, ${describeRename(sum.renames[choice.machine], choice.machine)}` : ''}
               </p>
               <div class="actions">
-                ${[['send', sum.here], ['get', choosing.machine]].map(
+                ${[['send', sum.here], ['get', choice.machine]].map(
                   ([move, from]) => html`
-                    <button key=${move} type="button" class="btn" onClick=${() => keep(choosing.machine, choosing.row, move)}>Keep ${from}</button>
+                    <button key=${move} type="button" class="btn" disabled=${busy !== null && busy !== 'look'} onClick=${() => keep(choice, move)}>Keep ${from}</button>
                   `,
                 )}
               </div>

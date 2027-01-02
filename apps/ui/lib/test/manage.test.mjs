@@ -25,6 +25,7 @@ import {
   planSync,
   principalRole,
   readCopies,
+  readFrom,
   readMachineEntry,
   settleCopies,
   splitHits,
@@ -211,6 +212,16 @@ test('a lost answer is looked up, and only a refusal is believed at once', async
   // The reason stays: it can also be the machine's own, about another one it did not reach.
   assert.deepEqual(await sure(lost, async () => false), { code: 'timeout' });
   assert.equal((await sure(lost, lost)).unsure, true);
+  // One that says nothing at all is looked up too, in the end.
+  const never = () => new Promise(() => {});
+  assert.equal(await makeSure('pi', never, async () => 'found', 5), 'found');
+});
+
+test('a machine that never answers is waited for only so long, and the call is called off', async () => {
+  let given = null;
+  const link = { call: (tool, args, options) => ((given = options), new Promise(() => {})) };
+  const error = await readFrom(link, 'pi', 'fs.list', {}, { ms: 5 }).catch((err) => err);
+  assert.deepEqual([error.code, error.machine, given.on, given.signal.aborted], ['timeout', 'pi', 'pi', true]);
 });
 
 test('a machine that gets another name is told before and after, and only when something is sent', () => {
@@ -270,6 +281,9 @@ test('tokens say when they end and what they may do', () => {
   const now = Date.parse('2026-03-01T12:00:00Z');
   assert.equal(describeTokenExpiry({}, now), 'Never expires');
   assert.equal(describeTokenExpiry({ expires: '2026-03-02T11:00:00Z' }, now), 'Expires tomorrow');
+  const late = new Date(2026, 2, 1, 23, 0).getTime();
+  assert.equal(describeTokenExpiry({ expires: new Date(late + 1_800_000).toISOString() }, late), 'Expires today');
+  assert.equal(describeTokenExpiry({ expires: new Date(late + 7_200_000).toISOString() }, late), 'Expires tomorrow');
   assert.equal(describeTokenExpiry({ expires: '2026-03-13T12:00:00Z' }, now), 'Expires in 12 days');
   assert.equal(describeTokenExpiry({ expires: '2026-02-01T12:00:00Z' }, now), 'Expired');
   assert.equal(describeTokenRights({ name: 'tv', principal: 'token:tv' }), '');
