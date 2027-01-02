@@ -1206,7 +1206,7 @@ browserTest(
         'failing upload started toast',
       );
       const failToast = page.locator('.toast-banner.error', {
-        hasText: /Upload of Upload-\d+\.jpg failed\. Can't reach tower right now\./,
+        hasText: /Upload-\d+\.jpg may not have been uploaded\. Can't reach tower right now\./,
       });
       await tracker.waitForLocator(failToast, 'upload failure toast');
       await assertToastDoesNotCoverFirstRow(page, 'narrow failure toast');
