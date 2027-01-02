@@ -22,9 +22,13 @@
 //!   arguments when together they pass 16 KiB.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use legion_proto::ErrorCode;
 use legion_wire::secret::PREFIXES;
@@ -127,6 +131,134 @@ pub struct AuditLog {
     log: PathBuf,
     lock: PathBuf,
     config: PathBuf,
+    /// The refusals that were not written down one by one.
+    refused: Arc<Mutex<Refusals>>,
+}
+
+/// The event of a connection that was not let in. Anybody can cause one, and as many as he likes.
+const REFUSED: &str = "mesh.refused";
+/// How often one range of addresses gets a line about that.
+const REFUSED_EVERY: Duration = Duration::from_secs(60);
+/// How many ranges have lines of their own at a time. All others share one.
+const REFUSED_RANGES: usize = 64;
+
+/// Where a refused connection came from, as coarse as networks are given to one owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Range {
+    /// The first 24 bits of an IPv4 address.
+    V4([u8; 3]),
+    /// The first 48 bits of an IPv6 address.
+    V6([u8; 6]),
+    /// Through a relay, from nowhere that is known, or one range too many.
+    Other,
+}
+
+impl Range {
+    /// The range of the address under `from`, with a port or without.
+    fn of(args: &Value) -> Range {
+        let from = args.get("from").and_then(Value::as_str);
+        let address = from.and_then(|from| {
+            let with_port = from.parse::<SocketAddr>().map(|address| address.ip());
+            with_port.or_else(|_| from.parse::<IpAddr>()).ok()
+        });
+        match address.map(|address| address.to_canonical()) {
+            Some(IpAddr::V4(address)) => {
+                let [a, b, c, _] = address.octets();
+                Range::V4([a, b, c])
+            }
+            Some(IpAddr::V6(address)) => {
+                let [a, b, c, d, e, f, ..] = address.octets();
+                Range::V6([a, b, c, d, e, f])
+            }
+            None => Range::Other,
+        }
+    }
+}
+
+/// What was refused lately: one line a minute for each range, which says how many it stands for. So
+/// nobody can fill the disk by knocking, and every knock is still counted.
+#[derive(Debug, Default)]
+struct Refusals(HashMap<Range, Refused>);
+
+#[derive(Debug)]
+struct Refused {
+    /// When this range got its last line.
+    written: Instant,
+    /// How many came since, and the last of them.
+    waiting: Option<(u64, Entry)>,
+}
+
+impl Refusals {
+    /// Counts one more, and gives the lines to write now.
+    fn note(&mut self, range: Range, entry: Entry, now: Instant) -> Vec<Entry> {
+        let mut lines = self.due(now);
+        let full = self.0.len() >= REFUSED_RANGES;
+        let range = if full && !self.0.contains_key(&range) {
+            Range::Other
+        } else {
+            range
+        };
+        // Whoever reports it may have counted some already.
+        let count = entry.args.get("count").and_then(Value::as_u64).unwrap_or(1);
+        match self.0.get_mut(&range) {
+            Some(known) => {
+                let before = known.waiting.take().map_or(0, |(before, _)| before);
+                known.waiting = Some((before.saturating_add(count), entry));
+            }
+            None => {
+                let first = Refused {
+                    written: now,
+                    waiting: None,
+                };
+                self.0.insert(range, first);
+                lines.push(counted(entry, count));
+            }
+        }
+        lines
+    }
+
+    /// The lines whose minute is over.
+    fn due(&mut self, now: Instant) -> Vec<Entry> {
+        let mut lines = Vec::new();
+        self.0.retain(|range, known| {
+            if now.saturating_duration_since(known.written) < REFUSED_EVERY {
+                return true;
+            }
+            let Some((count, entry)) = known.waiting.take() else {
+                return false;
+            };
+            known.written = now;
+            lines.push((*range, counted(entry, count)));
+            true
+        });
+        in_order(lines)
+    }
+
+    /// Everything that was not written yet.
+    fn rest(&mut self) -> Vec<Entry> {
+        let waiting = self.0.drain().filter_map(|(range, known)| {
+            let (count, entry) = known.waiting?;
+            Some((range, counted(entry, count)))
+        });
+        in_order(waiting.collect())
+    }
+}
+
+/// The lines in the order in which they happened.
+fn in_order(mut lines: Vec<(Range, Entry)>) -> Vec<Entry> {
+    lines.sort_by(|(one, first), (other, second)| (&first.time, one).cmp(&(&second.time, other)));
+    lines.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// The line, and how many it stands for.
+fn counted(mut entry: Entry, count: u64) -> Entry {
+    if entry.args.is_null() {
+        entry.args = json!({});
+    }
+    if let Some(args) = entry.args.as_object_mut() {
+        args.insert("count".to_owned(), json!(count));
+    }
+    entry
 }
 
 /// Which entries [`AuditLog::tail`] returns; every field that is set must match.
@@ -249,6 +381,7 @@ impl AuditLog {
             log: paths.audit_log(),
             lock: paths.audit_lock(),
             config: paths.config_dir().to_owned(),
+            refused: Arc::default(),
         }
     }
 
@@ -298,6 +431,12 @@ impl AuditLog {
     /// `mesh.connect` or `term.close`. `principal` is the one it ran as, once that was known, and
     /// `args` what there is to say about it; of both the log keeps what it keeps of a call.
     ///
+    /// `mesh.refused` gets at most one line a minute for each range of addresses, with the field
+    /// `count`. The address is what `args` has under `from`, with a port or without, and everything
+    /// that came from elsewhere, such as through a relay, counts as one range. What could not be
+    /// written at once comes with the next event after that minute, whatever it is, or when nobody
+    /// has this log any more.
+    ///
     /// The event has happened whether it is written down or not, so a failure is said on stderr, as
     /// for a call.
     pub fn event(
@@ -311,7 +450,7 @@ impl AuditLog {
         let node = ConfigStore::new(&self.config)
             .get::<NodeFile>()
             .map_or_else(|_| NodeName::from_host(), |file| file.name_or_host());
-        let written = self.append(&Entry {
+        let entry = Entry {
             time: now(),
             principal: principal.map(str::to_owned),
             door: Door::Mesh,
@@ -323,13 +462,32 @@ impl AuditLog {
             duration: 0.0,
             args: redact(&args),
             message: None,
-        });
-        if let Err(error) = written {
-            let problem = format!(
-                "legion: {tool} could not be written to the audit log {}: {error}\n",
-                self.log.display()
-            );
-            let _ = io::stderr().write_all(problem.as_bytes());
+        };
+        let lines = if tool == REFUSED {
+            self.refused().note(Range::of(&args), entry, Instant::now())
+        } else {
+            let mut lines = self.refused().due(Instant::now());
+            lines.push(entry);
+            lines
+        };
+        self.append_all(&lines);
+    }
+
+    fn refused(&self) -> MutexGuard<'_, Refusals> {
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Appends what has happened, and says on stderr what could not be written.
+    fn append_all(&self, lines: &[Entry]) {
+        for entry in lines {
+            if let Err(error) = self.append(entry) {
+                let problem = format!(
+                    "legion: {} could not be written to the audit log {}: {error}\n",
+                    entry.tool,
+                    self.log.display()
+                );
+                let _ = io::stderr().write_all(problem.as_bytes());
+            }
         }
     }
 
@@ -424,6 +582,15 @@ impl AuditLog {
         }
         tail.entries.reverse();
         Ok(tail)
+    }
+}
+
+impl Drop for AuditLog {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.refused) == 1 {
+            let rest = self.refused().rest();
+            self.append_all(&rest);
+        }
     }
 }
 
@@ -1541,6 +1708,102 @@ mod tests {
                 "plain",
             ]
         );
+    }
+
+    fn refusal(from: &str, number: u64) -> (Range, Entry) {
+        let args = json!({"from": from, "n": number});
+        let mut entry = entry(REFUSED, "x", Outcome::Error(ErrorCode::Denied));
+        // In the order of their numbers, which is the one in which they are written.
+        entry.time = format!("{number:04}");
+        entry.args = args.clone();
+        (Range::of(&args), entry)
+    }
+
+    #[test]
+    fn a_range_of_addresses_gets_one_line_a_minute_that_counts_the_rest() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut refusals = Refusals::default();
+        let mut note = |from: &str, number: u64, seconds: u64| -> Vec<(u64, u64)> {
+            let (range, entry) = refusal(from, number);
+            let lines = refusals.note(range, entry, at(seconds));
+            let said = |line: &Entry, key: &str| line.args[key].as_u64().unwrap();
+            lines
+                .iter()
+                .map(|line| (said(line, "n"), said(line, "count")))
+                .collect()
+        };
+        // The same network with other ports and addresses, and one beside it.
+        assert_eq!(note("192.0.2.1:4000", 1, 0), [(1, 1)]);
+        assert_eq!(note("192.0.2.200", 2, 1), []);
+        assert_eq!(note("[::ffff:192.0.2.7]:1", 3, 59), []);
+        assert_eq!(note("198.51.100.1:4000", 4, 59), [(4, 1)]);
+        // The last one stands for those before it, once the minute is over.
+        assert_eq!(note("192.0.2.1:4000", 5, 60), [(3, 2)]);
+        assert_eq!(note("192.0.2.1:4000", 6, 119), []);
+        // Another range brings the line, and after a quiet minute the first one counts alone again.
+        assert_eq!(note("2001:db8::1", 7, 120), [(6, 2), (7, 1)]);
+        assert_eq!(note("2001:db8:0:ffff::1", 8, 121), []);
+        assert_eq!(note("192.0.2.1:4000", 9, 300), [(8, 1), (9, 1)]);
+        // What came through a relay, or from nowhere that can be read, is one range.
+        assert_eq!(note("relay", 10, 300), [(10, 1)]);
+        assert_eq!(note("", 11, 301), []);
+        let rest: Vec<u64> = refusals
+            .rest()
+            .iter()
+            .map(|line| line.args["n"].as_u64().unwrap())
+            .collect();
+        assert_eq!(rest, [11]);
+        assert!(refusals.due(at(1000)).is_empty());
+    }
+
+    #[test]
+    fn many_ranges_at_once_cannot_fill_the_log() {
+        let start = Instant::now();
+        let mut refusals = Refusals::default();
+        let (mut lines, mut counted) = (0, 0);
+        let mut add = |new: Vec<Entry>| {
+            lines += new.len();
+            for line in new {
+                counted += line.args["count"].as_u64().unwrap();
+            }
+        };
+        for number in 0..10_000 {
+            let from = format!("10.{}.{}.1:4000", number / 256, number % 256);
+            let (range, entry) = refusal(&from, number);
+            add(refusals.note(range, entry, start));
+        }
+        add(refusals.due(start + REFUSED_EVERY));
+        // One each for the first ones, and two for all the others.
+        assert_eq!((lines, counted), (REFUSED_RANGES + 2, 10_000));
+        assert!(refusals.0.len() <= REFUSED_RANGES + 1);
+    }
+
+    #[test]
+    fn a_log_writes_what_it_still_counts_before_it_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let log = AuditLog::new(&paths);
+        let refuse = |log: &AuditLog, count: u64| {
+            let args = json!({"from": "192.0.2.1:4000", "count": count});
+            log.event(REFUSED, None, None, Outcome::Error(ErrorCode::Denied), args);
+        };
+        let counts = || {
+            let tail = AuditLog::new(&paths)
+                .tail(10, &Filter::default(), &CancellationToken::new())
+                .unwrap();
+            let count = |entry: &Value| entry["args"]["count"].as_u64().unwrap();
+            tail.entries.iter().map(count).collect::<Vec<u64>>()
+        };
+        refuse(&log, 3);
+        refuse(&log, 4);
+        // Another handle counts with it.
+        let other = log.clone();
+        refuse(&other, 5);
+        drop(other);
+        assert_eq!(counts(), [3]);
+        drop(log);
+        assert_eq!(counts(), [3, 9]);
     }
 
     #[cfg(unix)]
