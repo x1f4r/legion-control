@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use legion_sync::DeletionBrakeDecision::BringBack;
 use legion_sync::{
-    FetchOptions, HandshakeHello, InboundDeletionBrakeDecision, IndexStore, MemberState, PageLimit,
-    Peer, PeerHandshake, ProblemKind, PullReport, RealFs, RecordsPage, RedbIndexStore, Result,
-    SyncEngine, SyncError, SyncReader,
+    FetchOptions, HandshakeHello, InboundDeletionBrakeDecision, IndexRecord, IndexStore,
+    MemberState, PageLimit, Peer, PeerHandshake, ProblemKind, PullReport, RealFs, RecordsPage,
+    RedbIndexStore, Result, SyncEngine, SyncError, SyncReader,
 };
 use legion_xfer::Hash;
 
@@ -196,21 +196,40 @@ struct People {
     deleted: BTreeMap<String, String>,
     /// Who touched a path. Only what one member alone did is certain to stay deleted.
     touched: BTreeMap<String, BTreeSet<usize>>,
+    /// The small contents that each member replaced at a path.
+    before: BTreeMap<(usize, String), Vec<String>>,
+    /// Contents that someone went back to. Others can have them from the first time, and lose them
+    /// to what came in between.
+    again: BTreeSet<String>,
     restored: bool,
     log: Vec<String>,
 }
 
-fn write(t: &Path, who: usize, path: &str, big: bool, people: &Mutex<People>) {
+/// Writes something new, or what this member had there before if `back` picks one of that.
+fn write(t: &Path, who: usize, path: &str, big: bool, back: Option<u64>, people: &Mutex<People>) {
     let file = t.join(ALL[who]).join(path);
     if file.is_dir() || fs::create_dir_all(file.parent().unwrap()).is_err() {
         return;
     }
     let mut people = people.lock().unwrap();
-    let name = format!("v{}", people.written.len());
-    if let Some(old) = tree(&t.join(ALL[who])).remove(path) {
-        people.may_be_gone.insert(old);
+    let old = tree(&t.join(ALL[who])).remove(path);
+    let before = people.before.entry((who, path.into())).or_default();
+    let back = back.and_then(|n| before.get(n as usize % before.len().max(1)).cloned());
+    if back.is_some() && back == old {
+        return;
     }
-    people.written.insert(name.clone());
+    if let Some(old) = &old
+        && fs::metadata(&file).is_ok_and(|m| m.len() < MIB as u64)
+    {
+        before.push(old.clone());
+    }
+    people.may_be_gone.extend(old);
+    let name = back.unwrap_or_else(|| format!("v{}", people.written.len()));
+    if !people.written.insert(name.clone()) {
+        people.may_be_gone.remove(&name);
+        people.deleted.remove(&name);
+        people.again.insert(name.clone());
+    }
     people.touched.entry(path.into()).or_default().insert(who);
     people
         .log
@@ -240,19 +259,21 @@ fn delete(t: &Path, who: usize, engine: &mut Real, pick: u64, people: &Mutex<Peo
     people.log.push(line);
 }
 
-/// What a machine has that is nowhere else, before it loses it.
-fn only_here(t: &Path, who: usize) -> Vec<String> {
+/// What a machine has that is nowhere else, or only from another time, before it loses it.
+fn only_here(t: &Path, who: usize, people: &Mutex<People>) -> Vec<String> {
+    let again = &people.lock().unwrap().again;
     let others = (0..3).filter(|other| *other != who);
     let elsewhere: BTreeSet<_> = others
         .flat_map(|other| tree(&t.join(ALL[other])).into_values())
         .collect();
     let here = tree(&t.join(ALL[who])).into_values();
-    here.filter(|name| !elsewhere.contains(name)).collect()
+    here.filter(|name| !elsewhere.contains(name) || again.contains(name))
+        .collect()
 }
 
 fn lose_everything(t: &Path, who: usize, engine: &mut Real, people: &Mutex<People>, at: i64) {
     let _ = engine.scan(ts(at));
-    let gone = only_here(t, who);
+    let gone = only_here(t, who, people);
     let here = tree(&t.join(ALL[who]));
     for path in here.keys() {
         fs::remove_file(t.join(ALL[who]).join(path)).unwrap();
@@ -355,6 +376,13 @@ fn settle(seed: u64, engines: &mut [Real], people: &Mutex<People>, mut at: i64) 
             answer(engine, at);
         }
         if quiet {
+            for engine in engines.iter() {
+                let mut all = |r: IndexRecord| {
+                    assert_eq!(r.edits.is_empty(), r.is_unversioned(), "{r:?}");
+                    Ok(true)
+                };
+                engine.store().scan_records_in_order(&mut all).unwrap();
+            }
             return true;
         }
     }
@@ -450,6 +478,7 @@ fn one_after_another(seed: u64) {
     let mut away: Option<usize> = None;
     let mut engines: Vec<Option<Real>> = start(t).into_iter().map(Some).collect();
     let people = Mutex::new(People::default());
+    let mut before_backup = BTreeMap::new();
     let mut at = 0;
     // Soon after it, or what was lost then is overwritten on purpose before anyone looks.
     let steps = restored.map_or(70, |(_, _, at, _)| at + 4 + rng.below(12));
@@ -481,7 +510,17 @@ fn one_after_another(seed: u64) {
         match what {
             0..=6 => {
                 let path = some_path(&mut rng, paths);
-                write(t, who, &path, rng.below(8) == 0, &people);
+                let back = (rng.below(4) == 0).then(|| rng.below(100));
+                // Going back is a change only if what was there in between was seen.
+                if back.is_some() {
+                    let _ = engine.scan(ts(at));
+                }
+                write(t, who, &path, rng.below(8) == 0, back, &people);
+                // More often than a version remembers what was before it.
+                for _ in 0..if rng.below(16) == 0 { 17 } else { 0 } {
+                    let _ = engine.scan(ts(at));
+                    write(t, who, &path, false, None, &people);
+                }
             }
             7..=10 => delete(t, who, engine, rng.below(100), &people, at),
             11 => lose_everything(t, who, engine, &people, at),
@@ -498,12 +537,14 @@ fn one_after_another(seed: u64) {
                 back_up(t, ALL[who]);
                 engines[who] = Some(open(t, ALL[who]));
                 let line = format!("{} is backed up", ALL[who]);
-                people.lock().unwrap().log.push(line);
+                let mut people = people.lock().unwrap();
+                people.log.push(line);
+                before_backup = people.before.clone();
             }
             // Once: a second time within a day a person is asked.
             101 => {
                 engines[who] = None;
-                let gone = only_here(t, who);
+                let gone = only_here(t, who, &people);
                 restore(t, ALL[who]);
                 let mut engine = open(t, ALL[who]);
                 let first = rng.below(2) as usize;
@@ -523,6 +564,10 @@ fn one_after_another(seed: u64) {
                 let mut people = people.lock().unwrap();
                 people.may_be_gone.extend(gone);
                 people.restored = true;
+                // It cannot go back to what it only had later.
+                people.before.retain(|(member, _), _| *member != who);
+                before_backup.retain(|(member, _), _| *member == who);
+                people.before.append(&mut before_backup);
             }
             _ => {
                 let from = match what {
@@ -566,7 +611,14 @@ fn at_the_same_time(seed: u64) {
                 for _ in 0..40 {
                     let at = clock.fetch_add(1 + rng.below(4) as i64, Ordering::Relaxed);
                     match rng.below(18) {
-                        0..=3 => write(t, who, &some_path(&mut rng, 14), rng.below(8) == 0, people),
+                        0..=3 => {
+                            let path = some_path(&mut rng, 14);
+                            let back = (rng.below(4) == 0).then(|| rng.below(100));
+                            if back.is_some() {
+                                let _ = engine.scan(ts(at));
+                            }
+                            write(t, who, &path, rng.below(8) == 0, back, people);
+                        }
                         4..=5 => delete(t, who, engine, rng.below(100), people, at),
                         6 => drop(engine.scan(ts(at))),
                         n => {
