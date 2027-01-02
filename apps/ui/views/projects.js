@@ -2,7 +2,7 @@
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Loading, Notice, UnreadNotice } from './common.js';
-import { keepState, sayLate } from './kept.js';
+import { keepState, sayLate, useReadAgain } from './kept.js';
 import { Menu, MoreButton } from './menu.js';
 import { routeHref } from '../lib/route.js';
 
@@ -104,6 +104,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
   useEffect(() => {
     load(link, on);
   }, [on]);
+  useReadAgain((name) => (name === on ? load(link, on) : null));
 
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function') return undefined;

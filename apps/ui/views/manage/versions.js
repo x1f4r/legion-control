@@ -3,7 +3,7 @@
 import { html, useEffect } from '../../vendor/preact-htm.js';
 import { describeUpdate, makeSure, summarizeVersions } from '../../lib/manage.js';
 import { Notice } from '../common.js';
-import { keepState, sayLate } from '../kept.js';
+import { keepState, readAgain, sayLate } from '../kept.js';
 import { Gaps, Headline, mayUse, useFleetRead, Waiting } from './parts.js';
 
 /** The updates this app has started: `{ runs: { [machine]: { state, version, note, error } }, all }`. */
@@ -11,7 +11,13 @@ const updates = keepState();
 const HERE = 'versions';
 const isUpdating = ({ runs = {}, all = false }) => all || Object.values(runs).some((r) => r.state === 'busy');
 
-async function update({ link, capsStore }, machine, next) {
+/** `{ runs, updating }`: shared by every screen that offers an update, so none runs twice. */
+export function useUpdates() {
+  const { runs = {}, all = false } = updates.use(HERE, isUpdating);
+  return { runs, all, updating: isUpdating({ runs, all }) };
+}
+
+export async function update({ link, capsStore }, machine, next) {
   const put = (run) => updates.patch(HERE, { runs: { ...updates.get(HERE).runs, [machine]: run } });
   put({ state: 'busy' });
   try {
@@ -28,6 +34,8 @@ async function update({ link, capsStore }, machine, next) {
     put({ state: 'failed', error });
     if (!updates.watched(HERE)) sayLate(`${machine} was not updated.`, error);
   }
+  // The next machine does not wait for this.
+  readAgain(machine);
 }
 
 export function VersionsScreen(props) {
@@ -35,8 +43,7 @@ export function VersionsScreen(props) {
   const machines = snapshot?.machines || [];
   const versions = useFleetRead({ capsStore, machines, tool: 'meta.version' });
   const checks = useFleetRead({ capsStore, machines, tool: 'meta.update', args: { dry_run: true } });
-  const state = updates.use(HERE, isUpdating);
-  const { runs = {}, all = false } = state;
+  const { runs, all, updating } = useUpdates();
   useEffect(() => {
     const off = onRegisterRefresh?.(() => Promise.all([versions.reload(), checks.reload()]));
     return off;
@@ -44,7 +51,7 @@ export function VersionsScreen(props) {
 
   if (versions.waiting) return html`<div class="manage"><${Waiting}>Asking each machine…<//></div>`;
 
-  const answered = [...versions.reads].filter(([, read]) => read.value || !read.error);
+  const answered = [...versions.reads].filter(([machine, read]) => read.value || runs[machine]);
   const rows = answered.map(([machine, read]) => {
     const check = checks.reads.get(machine);
     return { machine, build: read.value?.build, run: runs[machine], ...describeUpdate(read.value, check?.value, check?.error) };
@@ -62,7 +69,6 @@ export function VersionsScreen(props) {
     onRefreshFleet?.();
   }
 
-  const updating = isUpdating(state);
   return html`
     <div class="manage">
       ${rows.length > 0

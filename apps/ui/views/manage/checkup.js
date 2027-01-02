@@ -1,18 +1,21 @@
 // Check-up: what needs a look on every machine, with the repair where Legion knows one.
 
-import { html, useEffect } from '../../vendor/preact-htm.js';
+import { html } from '../../vendor/preact-htm.js';
+import { plainErrorMessage } from '../../lib/errors.js';
 import { checkAction, checkLevel, checkTitle, joinNames, makeSure, summarizeCheckups } from '../../lib/manage.js';
 import { routeHref } from '../../lib/route.js';
 import { CodeText, Notice } from '../common.js';
-import { keepState, sayLate } from '../kept.js';
+import { Outcome } from '../connection-parts.js';
+import { keepState, readAgain, sayLate } from '../kept.js';
 import { Gaps, Headline, mayUse, useFleetRead, Waiting } from './parts.js';
+import { update, useUpdates } from './versions.js';
 
-/** The repair that runs and the one that failed: `{ fixing: { machine, id }, failed: { id, error } }`. */
+/** The repair that runs and the one that failed: `{ fixing: { id }, failed: { machine, id, title, error } }`. */
 const repairs = keepState();
 const HERE = 'checkup';
 
 export function CheckupScreen(props) {
-  const { link, capsStore, snapshot, technical, onRegisterRefresh, onRequestConfirm } = props;
+  const { link, capsStore, snapshot, technical, onRegisterRefresh, onRefreshFleet, onRequestConfirm } = props;
   const machines = snapshot?.machines || [];
   const { reads, reload, waiting, pending } = useFleetRead({
     capsStore,
@@ -22,30 +25,29 @@ export function CheckupScreen(props) {
     onRegisterRefresh,
   });
   const { fixing = null, failed = null } = repairs.use(HERE, (state) => Boolean(state.fixing));
-  // Once a repair is over its machine is checked again, also when the screen was left meanwhile.
-  useEffect(() => fixing && (() => {
-    if (!repairs.get(HERE).fixing) reload([fixing.machine]);
-  }), [fixing]);
+  const { runs, updating } = useUpdates();
   const sum = summarizeCheckups(reads);
   const busy = [...reads.values()].some((r) => r.busy);
 
   async function repair(machine, check, action) {
+    if (action.tool === 'meta.update') {
+      await update(props, machine, check.data?.newest?.version);
+      return onRefreshFleet?.();
+    }
     const id = `${machine}:${check.id || check.name}`;
     async function run() {
-      repairs.patch(HERE, { fixing: { machine, id }, failed: null });
+      repairs.patch(HERE, { fixing: { id }, failed: null });
       let failure = null;
       try {
-        await makeSure(machine, () => link.call(action.tool, action.args, { on: machine }), async (error) => {
+        await makeSure(machine, () => link.call(action.tool, action.args, { on: machine }), async () => {
           const { checks } = await link.call('meta.doctor', { quick: true }, { on: machine });
-          const left = checks.some((c) => `${machine}:${c.id || c.name}` === id && checkLevel(c) !== 'ok');
-          // The old version can still be the one that runs, unless its download took too long.
-          if (left && action.tool === 'meta.update' && error.code !== 'timeout') throw left;
-          return !left;
+          return !checks.some((c) => `${machine}:${c.id || c.name}` === id && checkLevel(c) !== 'ok');
         });
       } catch (error) {
-        failure = { id, error };
-        if (!repairs.watched(HERE)) sayLate(`${checkTitle(check)} on ${machine} was not repaired.`, error);
+        failure = { machine, id, title: `${checkTitle(check)} on ${machine} was not repaired.`, error };
+        if (!repairs.watched(HERE)) sayLate(failure.title, error);
       }
+      readAgain(machine);
       repairs.patch(HERE, { fixing: null, failed: failure });
     }
     if (action.tool !== 'meta.doctor') return run();
@@ -62,6 +64,12 @@ export function CheckupScreen(props) {
 
   const troubled = sum.machines.filter((m) => m.findings.length > 0);
   const checked = sum.machines.length;
+  const findings = new Map(troubled.map((m) => [m.machine, m.findings]));
+  // What failed is said at its finding, or below when that is not on the list.
+  const unsaid = Object.entries(runs)
+    .filter(([m, { error }]) => error && !findings.get(m)?.some((c) => checkAction(c, m)?.tool === 'meta.update'))
+    .map(([m, { error }]) => ({ title: `${m} was not updated.`, error }));
+  if (failed && !findings.has(failed.machine)) unsaid.push(failed);
   return html`
     <div class="manage">
       ${checked > 0
@@ -80,7 +88,7 @@ export function CheckupScreen(props) {
                   ? `${sum.machines[0].machine} is fine`
                   : pending.length
                     ? `${checked} machines are fine so far`
-                    : `All ${checked} machines are fine`
+                    : `${checked === machines.length ? 'All ' : ''}${checked} machines are fine`
                 : sum.total === 1
                   ? 'One thing needs a look'
                   : `${sum.total} things need a look`}
@@ -96,22 +104,27 @@ export function CheckupScreen(props) {
               ${findings.map((check) => {
                 const id = `${machine}:${check.id || check.name}`;
                 const found = checkAction(check, machine, { owner: props.nodeInfo?.whoami?.role === 'owner' });
-                const action = found?.tool && !mayUse(props, machine, found.tool) ? null : found;
+                const run = runs[machine];
+                const mine = found?.tool === 'meta.update' ? run : null;
+                // An updated machine can go on with its old version for a while.
+                const isUpdated = mine?.state === 'done';
+                const action = isUpdated || (found?.tool && !mayUse(props, machine, found.tool)) ? null : found;
+                const problem = mine?.error || (failed?.id === id ? failed.error : null);
                 return html`
                   <div key=${id} class="row manage-finding">
                     <span class=${`manage-mark ${checkLevel(check)}`} aria-hidden="true"></span>
                     <span class="body">
                       <span class="title">${checkTitle(check)}</span>
-                      <span class="sub wrap"><${CodeText} text=${check.detail || ''} /></span>
-                      ${check.hint && (technical || !action?.tool)
+                      <span class="sub wrap"><${CodeText} text=${isUpdated ? `Updated${mine.version ? ` to ${mine.version}` : ''}` : check.detail || ''} /></span>
+                      ${check.hint && !isUpdated && (technical || !action?.tool)
                         ? html`<span class="sub wrap"><${CodeText} text=${check.hint} /></span>`
                         : null}
-                      ${failed?.id === id ? html`<${Notice} error=${failed.error} />` : null}
+                      ${problem ? html`<${Notice} error=${problem} />` : null}
                     </span>
                     ${action?.tool
                       ? html`
-                          <button type="button" class="btn small" disabled=${fixing !== null || reads.get(machine).busy}
-                            aria-busy=${fixing?.id === id ? 'true' : undefined}
+                          <button type="button" class="btn small" disabled=${fixing !== null || reads.get(machine).busy || (action.tool === 'meta.update' ? updating : run?.state === 'busy')}
+                            aria-busy=${fixing?.id === id || mine?.state === 'busy' ? 'true' : undefined}
                             aria-label=${`${action.label}: ${checkTitle(check)} on ${machine}`}
                             onClick=${() => repair(machine, check, action)}>
                             ${action.label}
@@ -154,6 +167,12 @@ export function CheckupScreen(props) {
           `
         : null}
 
+      <${Outcome} of=${unsaid[0]?.error}>
+        ${unsaid.map(({ title, error }) => {
+          const why = plainErrorMessage(error, '', { technical });
+          return html`<${Notice} key=${title} title=${error.unsure ? why : title} hint=${error.unsure ? null : why} technical=${true} />`;
+        })}
+      <//>
       <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload} />
       ${checked === 0 && machines.every((m) => !m.reachable)
         ? html`<div class="empty">${machines.length ? `${joinNames(machines.slice(0, 3).map((m) => m.name))} must be on to be checked.` : 'There is no machine to check yet.'}</div>`

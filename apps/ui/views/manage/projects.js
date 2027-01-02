@@ -6,7 +6,7 @@ import { joinNames, makeSure, nameFoundProjects } from '../../lib/manage.js';
 import { routeHref } from '../../lib/route.js';
 import { Notice } from '../common.js';
 import { Outcome } from '../connection-parts.js';
-import { sayLate } from '../kept.js';
+import { change, readAgain, sayLate, useChanges, useReadAgain } from '../kept.js';
 import { busyProject, cloneProject } from '../projects.js';
 import { FormSheet, Gaps, MachineSelect, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
 
@@ -30,18 +30,24 @@ export function AddProjectScreen(props) {
   const [folder, setFolder] = useState('~');
   const [found, setFound] = useState(null);
   const [error, setError] = useState(null);
-  const [busy, setBusy] = useState(null);
+  const [looking, setLooking] = useState(false);
   const [cloning, setCloning] = useState(false);
   const turn = useRef(0);
+  /** The folder that was looked in last. What is typed now is not meant yet. */
+  const looked = useRef(folder);
   // Moves when another machine is shown, or none any more. What ends after that belongs elsewhere.
   const place = useRef(0);
-  const { reads, reload, change } = useFleetRead({ capsStore, machines, tool: 'proj.list' });
+  const { reads, reload } = useFleetRead({ capsStore, machines, tool: 'proj.list' });
+  const changing = useChanges();
+  /** The path of the folder that is being added, or `all`. */
+  const adding = changing(machine, 'projects');
 
-  async function look(where = folder) {
+  async function look(where = looked.current) {
     if (!machine) return;
+    looked.current = where;
     const mine = ++turn.current;
     setError(null);
-    setBusy('look');
+    setLooking(true);
     try {
       const { value } = await capsStore.call('proj.discover', { root: where.trim() || '~' }, { on: machine });
       if (mine === turn.current) setFound(value);
@@ -51,55 +57,49 @@ export function AddProjectScreen(props) {
         setError(err);
       }
     } finally {
-      if (mine === turn.current) setBusy(null);
+      if (mine === turn.current) setLooking(false);
     }
   }
   useEffect(() => {
     setPicked(machine);
     setFound(null);
     setError(null);
-    if (isOn) look();
+    if (isOn) look(folder);
     return () => {
       turn.current += 1;
       place.current += 1;
     };
   }, [machine, isOn]);
-  // Adding looks again by itself, and a look before that would free its button too early.
-  const adding = busy !== null && busy !== 'look';
-  const refresh = () => (isOn && !adding ? Promise.all([look(), reload([machine])]) : null);
-  useEffect(() => onRegisterRefresh?.(refresh), [onRegisterRefresh, machine, isOn, folder, adding]);
-
-  /** Reads again what changed on the machine that was shown when `here` was taken. */
-  const again = (here) => Promise.all([here === place.current ? look() : null, reload([machine])]);
+  const refresh = () => (isOn ? Promise.all([look(), reload([machine])]) : null);
+  useEffect(() => onRegisterRefresh?.(refresh), [onRegisterRefresh, machine, isOn]);
+  useReadAgain((name) => (name === machine && isOn ? look() : null));
 
   async function add(projects) {
     const here = place.current;
-    setBusy(projects.length > 1 ? 'all' : projects[0].path);
     setError(null);
-    let failed = null;
     try {
-      for (const p of projects) {
-        await set(link, machine, 'proj.add', { name: p.name, path: p.path, ...(p.repo ? { repo: p.repo } : {}) }, (now) => now?.path === p.path);
-      }
+      await change(
+        machine,
+        'projects',
+        async () => {
+          for (const p of projects) {
+            await set(link, machine, 'proj.add', { name: p.name, path: p.path, ...(p.repo ? { repo: p.repo } : {}) }, (now) => now?.path === p.path);
+          }
+        },
+        projects.length > 1 ? 'all' : projects[0].path,
+      );
     } catch (err) {
-      failed = err;
+      if (here === place.current) setError(err);
+      else sayLate(`A project could not be added on ${machine}.`, err);
     }
-    await again(here);
-    // Only now: looking again takes the last reason away.
-    if (!failed) return;
-    if (here === place.current) setError(failed);
-    else sayLate(`A project could not be added on ${machine}.`, failed);
   }
   function remove(project) {
-    const here = place.current;
     onRequestConfirm({
       title: `Forget ${project.name} on ${machine}?`,
       summary: 'Its files stay where they are.',
       confirmLabel: 'Forget',
-      async onConfirm() {
-        await change(machine, () => set(link, machine, 'proj.remove', { name: project.name }, (now) => !now?.path));
-        if (here === place.current) await look();
-      },
+      onConfirm: () =>
+        change(machine, `project ${project.name}`, () => set(link, machine, 'proj.remove', { name: project.name }, (now) => !now?.path)),
     });
   }
 
@@ -116,12 +116,12 @@ export function AddProjectScreen(props) {
     <div class="manage">
       <form class="manage-filter" onSubmit=${(e) => {
         e.preventDefault();
-        look();
+        look(folder);
       }}>
         ${inMachine ? null : html`<${MachineSelect} names=${on.map((m) => m.name)} value=${machine} onChange=${setPicked} />`}
         <input class="input" aria-label="Folder to look in" value=${folder} autocapitalize="off" autocomplete="off" spellcheck=${false}
           enterkeyhint="search" onInput=${(e) => setFolder(e.currentTarget.value)} />
-        <button type="submit" class="btn" disabled=${busy !== null || !isOn} aria-busy=${busy === 'look' ? 'true' : undefined}>Look</button>
+        <button type="submit" class="btn" disabled=${looking || !isOn} aria-busy=${looking ? 'true' : undefined}>Look</button>
       </form>
       <${Outcome} of=${error && error.code !== unread?.code ? error : null}><${Notice} error=${error} /><//>
       <${Gaps} machines=${shown ? [shown] : []} reads=${reads} onRetry=${refresh} />
@@ -139,7 +139,7 @@ export function AddProjectScreen(props) {
                         <span class="sub"><bdi>${p.path}</bdi></span>
                       </span>
                       ${mayAdd
-                        ? html`<button type="button" class="btn small" disabled=${busy !== null || !list} aria-busy=${busy === p.path ? 'true' : undefined} aria-label=${`Add ${p.name}`} onClick=${() => add([p])}>
+                        ? html`<button type="button" class="btn small" disabled=${looking || adding !== null || !list} aria-busy=${adding === p.path ? 'true' : undefined} aria-label=${`Add ${p.name}`} onClick=${() => add([p])}>
                             Add
                           </button>`
                         : null}
@@ -155,7 +155,7 @@ export function AddProjectScreen(props) {
       ${mayAdd
         ? html`<div class="manage-actions">
             ${fresh.length > 1
-              ? html`<button type="button" class="btn primary" disabled=${busy !== null || !list} aria-busy=${busy === 'all' ? 'true' : undefined} onClick=${() => add(fresh)}>Add all ${fresh.length}</button>`
+              ? html`<button type="button" class="btn primary" disabled=${looking || adding !== null || !list} aria-busy=${adding === 'all' ? 'true' : undefined} onClick=${() => add(fresh)}>Add all ${fresh.length}</button>`
               : null}
             <button type="button" class="btn" onClick=${() => setCloning(true)}>Clone from an address</button>
           </div>`
@@ -172,7 +172,7 @@ export function AddProjectScreen(props) {
                       <span class="sub"><bdi>${p.path}</bdi></span>
                     </span>
                     ${mayUse(props, machine, 'proj.remove')
-                      ? html`<button type="button" class="btn small" aria-label=${`Forget ${p.name}`} onClick=${() => remove(p)}>Forget</button>`
+                      ? html`<button type="button" class="btn small" disabled=${Boolean(changing(machine, `project ${p.name}`))} aria-label=${`Forget ${p.name}`} onClick=${() => remove(p)}>Forget</button>`
                       : null}
                   </div>
                 `,
@@ -183,10 +183,11 @@ export function AddProjectScreen(props) {
       ${cloning
         ? html`<${CloneForm} machine=${machine} places=${on.map((m) => m.name)} link=${link} onClose=${() => setCloning(false)}
             read=${(name) => reads.get(name)} reload=${reload}
-            onStarted=${(name, project) => {
+            onStarted=${(name, project, isShown) => {
               setCloning(false);
               cloneProject({ link, on: name, name: project });
-              leaveScreenFor(routeHref({ section: 'machines', machine: name, tab: 'projects' }));
+              if (isShown) leaveScreenFor(routeHref({ section: 'machines', machine: name, tab: 'projects' }));
+              else readAgain(name);
             }} />`
         : null}
     </div>
@@ -198,6 +199,10 @@ function CloneForm({ machine: first, places, link, read, reload, onClose, onStar
   const [repo, setRepo] = useState('');
   const [name, setName] = useState('');
   const [named, setNamed] = useState(false);
+  const shown = useRef(true);
+  useEffect(() => () => {
+    shown.current = false;
+  }, []);
   const clean = (text) => text.replace(/[^\w.-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '');
   // Adding a name that is known would change where that project comes from, so nothing is cloned
   // before the machine has said which ones it knows.
@@ -216,7 +221,7 @@ function CloneForm({ machine: first, places, link, read, reload, onClose, onStar
         const busy = busyProject(machine);
         if (busy) throw { code: 'busy', message: `${machine} is still working on ${busy}.`, hint: null };
         await set(link, machine, 'proj.add', { name, repo: repo.trim() }, (now) => now?.repo === repo.trim());
-        onStarted(machine, name);
+        onStarted(machine, name, shown.current);
       }}>
       <${TextField} label="Address" value=${repo} placeholder="https://git.example/me/notes.git" inputmode="url"
         onInput=${(v) => {

@@ -85,7 +85,7 @@ import {
 } from './files-sheets.js';
 import { FileName, FileNameList } from './file-name.js';
 import { FilesViewer } from './files-viewer.js';
-import { sayLate } from './kept.js';
+import { change, readAgain, sayLate, useChanges, useReadAgain } from './kept.js';
 import { canDropInto, sendWithinMachine } from '../lib/files-local.js';
 import { useFileDrag } from './files-drag.js';
 import { FolderPath, SelectSlot, folderOrder, nextAfterDelete, useFolderNavigation } from './folder-navigation.js';
@@ -4174,14 +4174,13 @@ function SyncFolderView({
   onRegisterRefresh = null,
   onNavigateFolder,
   onRequestConfirm,
-  onSyncChanged,
   onOpenOverlay,
   onCloseSync,
 }) {
   const [detail, setDetail] = useState(null);
   const [error, setError] = useState(null);
   // What the switch was just set to, until the machine has answered.
-  const [wantedPause, setWantedPause] = useState(null);
+  const wanted = useChanges()(localNode, `sync ${syncId}`);
   const [pauseError, setPauseError] = useState(null);
   const seqRef = useRef(0);
   const shownRef = useRef(true);
@@ -4195,10 +4194,13 @@ function SyncFolderView({
         setDetail(res);
       },
       (err) => {
-        if (seq === seqRef.current) setError(err);
+        if (seq !== seqRef.current) return;
+        setError(err);
+        if (err?.code === 'not_found') setDetail(null);
       },
     );
   }, [link, syncId, localNode]);
+  useReadAgain((machine) => (machine === localNode ? load() : null));
 
   useEffect(() => {
     load();
@@ -4229,28 +4231,25 @@ function SyncFolderView({
     onOpenOverlay?.({
       kind,
       syncFolder: detail,
-      onChanged: () => {
-        load();
-        if (onSyncChanged) onSyncChanged();
-      },
+      onChanged: () => readAgain(localNode),
     });
   }
 
   async function togglePause(checked) {
-    setWantedPause(checked);
     setPauseError(null);
     try {
-      await link.call(checked ? 'sync.pause' : 'sync.resume', { id: detail.id }, { on: localNode });
-      // What was asked before the switch does not know of it.
-      seqRef.current += 1;
-      setDetail((prev) => ({ ...prev, paused: checked }));
-      load();
-      if (onSyncChanged) onSyncChanged();
+      await change(
+        localNode,
+        `sync ${detail.id}`,
+        async () => {
+          await link.call(checked ? 'sync.pause' : 'sync.resume', { id: detail.id }, { on: localNode });
+          setDetail((prev) => ({ ...prev, paused: checked }));
+        },
+        { paused: checked },
+      );
     } catch (err) {
       if (shownRef.current) setPauseError(err);
       else sayLate(`${detail.name} was not ${checked ? 'paused' : 'resumed'}.`, err);
-    } finally {
-      setWantedPause(null);
     }
   }
 
@@ -4263,8 +4262,7 @@ function SyncFolderView({
       danger: true,
       canDryRun: false,
       async onConfirm() {
-        await link.call('sync.delete', { id: detail.id }, { on: localNode });
-        if (onSyncChanged) onSyncChanged();
+        await change(localNode, `sync ${detail.id}`, () => link.call('sync.delete', { id: detail.id }, { on: localNode }));
         // The sheet runs this once it has gone. Going while it is open would only lead back here.
         return onCloseSync;
       },
@@ -4361,8 +4359,8 @@ function SyncFolderView({
           <span class="body"><span class="title">Pause syncing</span></span>
           <input
             type="checkbox"
-            disabled=${wantedPause !== null}
-            checked=${wantedPause ?? Boolean(detail.paused)}
+            disabled=${wanted !== null}
+            checked=${wanted?.paused ?? Boolean(detail.paused)}
             onChange=${(e) => togglePause(e.target.checked)}
           />
         </label>
@@ -4371,7 +4369,7 @@ function SyncFolderView({
 
       <div class="actions">
         <button type="button" class="btn" onClick=${() => openSyncSheet('sync-add')}>Add a machine</button>
-        <button type="button" class="btn" onClick=${confirmStopSync}>Stop syncing</button>
+        <button type="button" class="btn" disabled=${wanted !== null} onClick=${confirmStopSync}>Stop syncing</button>
       </div>
     </div>
   `;
@@ -4793,6 +4791,8 @@ export function FilesView({
     loadFavourites();
     loadSyncFolders();
   }, [loadFavourites, loadSyncFolders]);
+
+  useReadAgain((machine) => (machine === localNode ? loadSyncFolders() : null));
 
   // One that has come on since can say which of its favourites are gone.
   const onNames = machines.filter((m) => m.reachable).map((m) => m.name).join('\n');
@@ -5599,7 +5599,6 @@ export function FilesView({
           onRegisterRefresh=${onRegisterRefresh}
           onNavigateFolder=${navigateFolder}
           onRequestConfirm=${onRequestConfirm}
-          onSyncChanged=${loadSyncFolders}
           onOpenOverlay=${filesActions.openSheet}
           onCloseSync=${() => navigateHref('#/files')}
         />

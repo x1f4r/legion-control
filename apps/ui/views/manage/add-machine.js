@@ -6,7 +6,7 @@ import { canJoinFleet, machineProblems, makeSure, nameFromAddress, readMachineEn
 import { leaveScreen } from '../../lib/history.js';
 import { routeHref } from '../../lib/route.js';
 import { Notice, Sheet } from '../common.js';
-import { sayLate } from '../kept.js';
+import { change, sayLate, useChanges, useReadAgain } from '../kept.js';
 import { FormSheet, TextField, Waiting } from './parts.js';
 
 const MACHINE_ACTION = 'add-machine';
@@ -27,16 +27,19 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
     alive.current = false;
   }, []);
 
+  const turn = useRef(0);
   async function load() {
+    const mine = ++turn.current;
+    const isLast = () => alive.current && mine === turn.current;
     await Promise.all([
       link.call('fleet.list', {}, { on: node }).then(
-        (r) => alive.current && (setListed(r?.machines || []), setError(null)),
-        (err) => alive.current && setError(err),
+        (r) => isLast() && (setListed(r?.machines || []), setError(null)),
+        (err) => isLast() && setError(err),
       ),
       may('fleet.discover')
         ? link.call('fleet.discover', {}, { on: node }).then(
-            (r) => alive.current && (setFound(r?.candidates || []), setFindError(null)),
-            (err) => alive.current && (setFound([]), setFindError(err)),
+            (r) => isLast() && (setFound(r?.candidates || []), setFindError(null)),
+            (err) => isLast() && (setFound([]), setFindError(err)),
           )
         : setFound([]),
     ]);
@@ -74,21 +77,25 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
     setForm({ machine: null, entry: null, name, address });
   }
 
-  /** Calls `tool` for a machine. When the answer is lost, `isDone` reads it from the list. */
-  const change = (tool, args, isDone) =>
-    makeSure(
-      node,
-      () => link.call(tool, args, { on: node }),
-      async () => isDone((await link.call('fleet.list', {}, { on: node })).machines.find((m) => m.name === args.name)),
-    );
+  const changing = useChanges();
+  const isChanging = (name) => Boolean(changing(node, `machine ${name}`));
+  useReadAgain((machine) => (machine === node ? load() : null));
+  /** Calls `tool` for a machine, and then does `after`. When the answer is lost, `isDone` reads it from the list. */
+  const set = (tool, args, isDone, after) =>
+    change(node, `machine ${args.name}`, async () => {
+      await makeSure(
+        node,
+        () => link.call(tool, args, { on: node }),
+        async () => isDone((await link.call('fleet.list', {}, { on: node })).machines.find((m) => m.name === args.name)),
+      );
+      after();
+    });
 
-  async function join(args) {
-    await change('fleet.add', args, (m) => addressOf(m) === args.ssh && (m.mac || '') === (args.mac || ''));
-    if (!alive.current) return;
-    setForm(null);
-    setJoining(args.name);
-    load();
-  }
+  const join = (args) =>
+    set('fleet.add', args, (m) => addressOf(m) === args.ssh && (m.mac || '') === (args.mac || ''), () => {
+      setForm(null);
+      setJoining(args.name);
+    });
 
   // A link straight to one machine is done once its form is gone.
   const LIST = routeHref({ section: 'settings', page: MACHINE_ACTION });
@@ -103,9 +110,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
       summary: `${node} no longer lists it. ${taken.length > 2 ? 'Your other machines do until you share settings. ' : ''}Nothing on ${name} is deleted, and it can be added again.`,
       confirmLabel: 'Remove',
       async onConfirm() {
-        await change('fleet.remove', { name }, (m) => !m);
-        setForm(null);
-        load();
+        await set('fleet.remove', { name }, (m) => !m, () => setForm((now) => (now === form ? null : now)));
         onRefreshFleet?.();
         return item ? () => window.location.replace(LIST) : null;
       },
@@ -135,7 +140,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
                         <span class="sub">${c.online ? osName(c.os) : `${osName(c.os)}, off`}</span>
                       </span>
                       ${mayAdd
-                        ? html`<button type="button" class="btn small" aria-label=${`Add ${c.name}`}
+                        ? html`<button type="button" class="btn small" disabled=${isChanging(c.name)} aria-label=${`Add ${c.name}`}
                             onClick=${() => openNew(c.name, c.ssh)}>Add</button>`
                         : null}
                     </div>
@@ -167,7 +172,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
                   </span>
                 `;
                 return mayAdd || may('fleet.remove')
-                  ? html`<button key=${m.name} type="button" class="row" onClick=${() => edit(m)}>${body}</button>`
+                  ? html`<button key=${m.name} type="button" class=${isChanging(m.name) ? 'row off' : 'row'} disabled=${isChanging(m.name)} onClick=${() => edit(m)}>${body}</button>`
                   : html`<div key=${m.name} class="row">${body}</div>`;
               })}
             </div>
@@ -176,6 +181,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
 
       ${form
         ? html`<${MachineForm} key=${form.machine?.name || form.address} form=${form} taken=${taken} mayAdd=${mayAdd}
+            locked=${Boolean(form.machine) && isChanging(form.machine.name)}
             onRemove=${form.machine && may('fleet.remove') ? () => remove(form.machine.name) : null}
             onClose=${closeForm} onSave=${join} />`
         : null}
@@ -206,7 +212,7 @@ function addressOf(machine) {
   return typeof first === 'string' ? first : '';
 }
 
-function MachineForm({ form, taken, mayAdd, onRemove, onClose, onSave }) {
+function MachineForm({ form, taken, mayAdd, locked, onRemove, onClose, onSave }) {
   const { machine, entry } = form;
   const wasAddress = machine ? addressOf(machine) : form.address;
   const [address, setAddress] = useState(wasAddress || '');
@@ -222,7 +228,7 @@ function MachineForm({ form, taken, mayAdd, onRemove, onClose, onSave }) {
         ${form.unread ? html`<${Notice} error=${form.unread} />` : null}
         <div class="actions">
           <button type="button" class="btn" onClick=${onClose}>Close</button>
-          ${onRemove ? html`<button type="button" class="btn danger" onClick=${onRemove}>Remove</button>` : null}
+          ${onRemove ? html`<button type="button" class="btn danger" disabled=${locked} onClick=${onRemove}>Remove</button>` : null}
         </div>
       <//>
     `;
@@ -240,7 +246,7 @@ function MachineForm({ form, taken, mayAdd, onRemove, onClose, onSave }) {
   }
   return html`
     <${FormSheet} title=${machine ? machine.name : 'Add a machine'} submit=${machine ? 'Save' : 'Add'}
-      onSubmit=${save} onClose=${onClose}>
+      onSubmit=${save} onClose=${onClose} locked=${locked}>
       <${TextField} label="Address" value=${address} placeholder="me@studio.example" inputmode="url" problem=${show.address}
         onInput=${(v) => {
           setAddress(v);

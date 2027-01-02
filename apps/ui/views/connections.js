@@ -16,7 +16,7 @@ import {
   ValueRow,
 } from './connection-parts.js';
 import { InvitePage } from './invite.js';
-import { sayLate } from './kept.js';
+import { change, sayLate, useChanges, useReadAgain } from './kept.js';
 import { PairFlow, usePairing } from './pair-flow.js';
 import { PairingAccess } from './start.js';
 import { describePlan, joinNames, makeSure, planRow, readCopies, summarizeSync, syncArgs } from '../lib/manage.js';
@@ -390,13 +390,14 @@ function DevicePage({
   technical,
   link,
   onRequestConfirm,
-  onChanged,
   onRemoved,
 }) {
   const [name, setName] = useState(device?.name || '');
   const [role, setRole] = useState(device?.role || '');
   const [allowOwner, setAllowOwner] = useState(false);
-  const [busy, setBusy] = useState('');
+  const id = `device ${device?.id || device?.name}`;
+  /** What is being done to this device: `save`, `confirm` or `remove`. */
+  const busy = useChanges()(node, id);
   const [error, setError] = useState(null);
   const [missed, setMissed] = useState('');
   const shown = useRef(true);
@@ -443,7 +444,7 @@ function DevicePage({
   const options = canSetRole ? [...roles, NO_ACCESS] : [];
   const chosen = options.find((o) => o.name === role) || null;
   const ownerStrength = Boolean(chosen?.ownerStrength && role !== device.role);
-  const change = buildDeviceSetArgs(device, { name, role, ownerStrength, allowOwner });
+  const wanted = buildDeviceSetArgs(device, { name, role, ownerStrength, allowOwner });
 
   const isStrong = (name) => name === 'owner' || Boolean(roles.find((r) => r.name === name)?.ownerStrength);
   const maybeStrong = isStrong(onFile) || ![NO_ACCESS, ...roles].some((r) => r.name === onFile);
@@ -453,29 +454,26 @@ function DevicePage({
     return devices.find((d) => (device.id ? d.id === device.id : d.fingerprint === device.fingerprint));
   };
   async function run(what, args) {
-    setBusy(what);
     setError(null);
     setMissed('');
-    try {
-      const result = await makeSure(node, () => link.call('device.set', args, { on: node || undefined }), async () => {
+    const send = () =>
+      makeSure(node, () => link.call('device.set', args, { on: node || undefined }), async () => {
         const now = await lookUp();
         const isDone =
           now && (!args.role || now.role === args.role) && (!args.rename || now.name !== device.name) && (!args.confirm || !now.quarantined);
         return isDone && { ...now, unsaid: true };
       });
+    try {
+      const result = await change(node, id, send, what);
       const names = !args.role ? [] : result.unsaid ? others.map((m) => m.name) : missedByFleet(result);
       const text = names.length ? `${joinNames(names)} ${result.unsaid ? 'may not have got this' : 'did not get this yet'}` : '';
       if (shown.current) setMissed(text);
       else if (text) sayLate(`${result.name} was changed on ${node}. ${text}.`);
-      await onChanged();
       // One without an id is found by its name, which is another now.
       if (args.rename && !device.id && shown.current) window.location.replace(subHref('incoming', result.name));
     } catch (err) {
       if (shown.current) setError(err);
       else sayLate(`${device.name} was not changed.`, err);
-      onChanged();
-    } finally {
-      setBusy('');
     }
   }
 
@@ -496,25 +494,19 @@ function DevicePage({
       confirmLabel: 'Remove',
       danger: true,
       async onConfirm() {
-        setBusy('remove');
-        try {
-          const res = await makeSure(
+        const send = () =>
+          makeSure(
             node,
             () => link.call('device.remove', buildDeviceRemoveArgs(device), { on: node || undefined }),
             async () => !(await lookUp()) && { unsaid: true },
           );
-          const unsaid = res?.unsaid && !alone && others.length > 0;
-          return onRemoved(
-            unsaid
-              ? `${device.name} was removed here, but ${joinNames(others.map((m) => m.name))} may still let it in until settings are shared.`
-              : formatDeviceRemovedNotice(device, res),
-          );
-        } catch (err) {
-          onChanged();
-          throw err;
-        } finally {
-          setBusy('');
-        }
+        const res = await change(node, id, send, 'remove');
+        const unsaid = res?.unsaid && !alone && others.length > 0;
+        return onRemoved(
+          unsaid
+            ? `${device.name} was removed here, but ${joinNames(others.map((m) => m.name))} may still let it in until settings are shared.`
+            : formatDeviceRemovedNotice(device, res),
+        );
       },
     });
   }
@@ -557,7 +549,7 @@ function DevicePage({
               id="device-form"
               onSubmit=${(e) => {
                 e.preventDefault();
-                if (change) run('save', change);
+                if (wanted) run('save', wanted);
               }}
             >
               <label class="field">
@@ -614,7 +606,7 @@ function DevicePage({
       />
 
       <div class="page-actions">
-        ${change
+        ${wanted
           ? html`
               <button
                 type="submit"
@@ -732,6 +724,7 @@ export function ConnectionsPage({
   const [notice, setNotice] = useState(null);
   const [incoming, setIncoming] = useState(null);
   const [listError, setListError] = useState(false);
+  const changing = useChanges();
 
   const isApp = link.kind === 'app';
   const node = nodeInfo?.node || linkState?.nodes?.[0]?.node || '';
@@ -757,18 +750,22 @@ export function ConnectionsPage({
     hereRef.current = null;
   }, []);
 
+  const turn = useRef(0);
   async function loadIncoming() {
     if (!canList || !node) return;
+    const mine = ++turn.current;
+    const isLast = () => mine === turn.current && nodeRef.current === node;
     try {
       const list = await link.call('device.list', {}, { on: node });
-      if (nodeRef.current !== node) return;
+      if (!isLast()) return;
       setIncoming(list);
       setListError(false);
     } catch {
       // What was known stays, with a word that it is not fresh.
-      if (nodeRef.current === node) setListError(true);
+      if (isLast()) setListError(true);
     }
   }
+  useReadAgain((machine) => (machine === node ? loadIncoming() : null));
 
   const listFailed = html`
     <p class="hint">
@@ -858,12 +855,14 @@ export function ConnectionsPage({
         onConfirm: async () => {
           let shared = false;
           await attempt(late, async () => {
-            const sent = await makeSure(from, () => sync(syncArgs(to, [document], 'send')), async () => {
-              const now = summarizeSync(await sync({ direction: 'status', machines: [to] }));
-              if (now.unreachable.includes(to)) throw null;
-              // Devices that only the other one knows are not sent, and stay a difference.
-              return !now.machines.some((m) => m.rows.some((r) => r.document === document && r.move !== 'get')) && {};
-            });
+            const send = () =>
+              makeSure(from, () => sync(syncArgs(to, [document], 'send')), async () => {
+                const now = summarizeSync(await sync({ direction: 'status', machines: [to] }));
+                if (now.unreachable.includes(to)) throw null;
+                // Devices that only the other one knows are not sent, and stay a difference.
+                return !now.machines.some((m) => m.rows.some((r) => r.document === document && r.move !== 'get')) && {};
+              });
+            const sent = await change(to, 'devices', send);
             const said = readCopies(sent);
             const failed = said.find((r) => r.bad && r.document);
             if (failed) throw failed.error;
@@ -937,7 +936,7 @@ export function ConnectionsPage({
         tools=${tools}
         canSyncFrom=${(name) => canSync && name === node}
         technical=${technical}
-        busy=${busy}
+        busy=${busy || changing(route.item, 'devices') !== null}
         onSelect=${onSelectNode
           ? (name) =>
               attempt(`${name} is not used first.`, async () => {
@@ -985,9 +984,7 @@ export function ConnectionsPage({
         technical=${technical}
         link=${link}
         onRequestConfirm=${onRequestConfirm}
-        onChanged=${loadIncoming}
         onRemoved=${(text) => {
-          loadIncoming();
           if (hereRef.current !== here) return text && sayLate(text);
           setNotice(text || null);
           return goToList;
@@ -1102,19 +1099,21 @@ export function ConnectionsPage({
                                   <button
                                     type="button"
                                     class="btn small"
-                                    disabled=${busy}
+                                    disabled=${busy || changing(node, `invite ${inv.id}`) !== null}
                                     aria-label=${`Cancel the invite for ${inviteName(inv)}`}
                                     onClick=${() =>
-                                      attempt(`The invite for ${inviteName(inv)} still works.`, async () => {
-                                        await makeSure(
-                                          node,
-                                          () => link.call('device.remove', buildDeviceRemoveArgs(inv), { on: node || undefined }),
-                                          async () => {
-                                            const { invites: now = [] } = await link.call('device.list', {}, { on: node || undefined });
-                                            return !now.some((other) => other.id === inv.id);
-                                          },
-                                        ).finally(loadIncoming);
-                                      })}
+                                      attempt(`The invite for ${inviteName(inv)} still works.`, () =>
+                                        change(node, `invite ${inv.id}`, () =>
+                                          makeSure(
+                                            node,
+                                            () => link.call('device.remove', buildDeviceRemoveArgs(inv), { on: node || undefined }),
+                                            async () => {
+                                              const { invites: now = [] } = await link.call('device.list', {}, { on: node || undefined });
+                                              return !now.some((other) => other.id === inv.id);
+                                            },
+                                          ),
+                                        ),
+                                      )}
                                   >
                                     Cancel
                                   </button>

@@ -5,7 +5,7 @@ import { describeTokenExpiry, describeTokenRights, makeSure, principalRole } fro
 import { formatRelativeTime } from '../../lib/format.js';
 import { Choices, CopyButton, Notice, QrCode, Sheet } from '../common.js';
 import { OwnerSwitch } from '../connection-parts.js';
-import { keepState, sayLate } from '../kept.js';
+import { change, keepState, sayLate, useChanges } from '../kept.js';
 import { describeUnread, usePolicies, withAccess } from './access.js';
 import { ChoiceList, FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, useRoles, Waiting } from './parts.js';
 
@@ -15,7 +15,10 @@ const LASTS = [
   { value: '', label: 'Always' },
 ];
 
-/** The token that was just made, by who made it: nobody can read it again, so it waits until they put it away. */
+/**
+ * The token that was just made, by who made it: nobody can read it again, so it waits until they put
+ * it away, and no other one is made before (`making`, `made`).
+ */
 const fresh = keepState();
 
 /** Whether `machine` has a token called `name`. */
@@ -25,19 +28,22 @@ const hasToken = async (link, machine, name) =>
 export function TokensScreen(props) {
   const { link, capsStore, snapshot, nodeInfo, tools, onRequestConfirm, onRegisterRefresh } = props;
   const machines = snapshot?.machines || [];
-  const { reads, reload, change, waiting, pending } = useFleetRead({ capsStore, machines, tool: 'token.list', onRegisterRefresh });
+  const { reads, reload, waiting, pending } = useFleetRead({ capsStore, machines, tool: 'token.list', onRegisterRefresh });
   const [adding, setAdding] = useState(false);
   const me = nodeInfo?.whoami?.principal;
-  const { made = null } = fresh.use(me, (state) => Boolean(state.made));
+  const { made = null, making = false } = fresh.use(me, (state) => Boolean(state.made || state.making));
+  const changing = useChanges();
 
   if (waiting) return html`<div class="manage"><${Waiting}>Reading the tokens…<//></div>`;
 
   const groups = [...reads]
     .map(([machine, read]) => ({ machine, tokens: read.value?.tokens || [] }))
     .filter((g) => g.tokens.length > 0);
+  // Behind a sheet of its own the button stays as it is, as the focus goes back to it.
+  const isMaking = making && !adding && !made;
   const empty = groups.length === 0 && [...reads.values()].some((r) => r.value);
   // Making one sets what its name may do, so it waits until the names a machine already has are known.
-  const places = [...reads].filter(([m, read]) => read.value && mayUse(props, m, 'token.add')).map(([m]) => m);
+  const places = machines.map((m) => m.name).filter((m) => reads.get(m)?.value && mayUse(props, m, 'token.add'));
 
   function remove(machine, token) {
     onRequestConfirm({
@@ -45,7 +51,7 @@ export function TokensScreen(props) {
       summary: `Every browser that uses it is signed out of ${machine}.`,
       confirmLabel: 'Remove',
       onConfirm: () =>
-        change(machine, () =>
+        change(machine, `token ${token.name}`, () =>
           makeSure(
             machine,
             () => link.call('token.remove', { name: token.name }, { on: machine }),
@@ -53,6 +59,21 @@ export function TokensScreen(props) {
           ),
         ),
     });
+  }
+
+  /** Has `work` make a token, and shows it at once: whatever else goes wrong, it is shown only now. */
+  async function make(machine, name, work) {
+    fresh.patch(me, { making: true });
+    try {
+      await change(machine, `token ${name}`, async () => {
+        const token = await work();
+        setAdding(false);
+        fresh.patch(me, { made: { machine, ...token } });
+        if (!fresh.watched(me)) sayLate(`${name} is made. Copy it under Access tokens.`);
+      });
+    } finally {
+      fresh.patch(me, { making: false });
+    }
   }
 
   return html`
@@ -72,7 +93,7 @@ export function TokensScreen(props) {
                       </span>
                     </span>
                     ${mayUse(props, machine, 'token.remove')
-                      ? html`<button type="button" class="btn small" aria-label=${`Remove ${t.name} on ${machine}`} onClick=${() => remove(machine, t)}>Remove</button>`
+                      ? html`<button type="button" class="btn small" disabled=${Boolean(changing(machine, `token ${t.name}`))} aria-label=${`Remove ${t.name} on ${machine}`} onClick=${() => remove(machine, t)}>Remove</button>`
                       : null}
                   </div>
                 `,
@@ -86,28 +107,21 @@ export function TokensScreen(props) {
         : null}
       ${places.length > 0
         ? html`<div class=${empty ? 'manage-actions centred' : 'manage-actions'}>
-            <button type="button" class="btn primary" onClick=${() => setAdding(true)}>Make a token</button>
+            <button type="button" class="btn primary" disabled=${isMaking} aria-busy=${isMaking ? 'true' : undefined} onClick=${() => setAdding(true)}>Make a token</button>
           </div>`
         : null}
       <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload} />
       ${adding
         ? html`<${TokenForm} link=${link} tools=${tools} places=${places} machines=${machines} node=${nodeInfo?.node}
             taken=${Object.fromEntries(groups.map((g) => [g.machine, g.tokens.map((t) => t.name)]))}
-            onClose=${() => setAdding(false)}
-            onDone=${(machine, token) => {
-              setAdding(false);
-              fresh.patch(me, { made: { machine, ...token } });
-              if (!fresh.watched(me)) sayLate(`${token.name} is made. Copy it under Access tokens.`);
-              reload([machine]);
-            }}
-            onFail=${(machine) => reload([machine])} />`
+            onClose=${() => setAdding(false)} onMake=${make} />`
         : null}
       ${made ? html`<${TokenSheet} made=${made} here=${link.kind === 'http' && made.machine === nodeInfo?.node} onClose=${() => fresh.patch(me, { made: null })} />` : null}
     </div>
   `;
 }
 
-function TokenForm({ link, tools, places, machines, node, taken, onClose, onDone, onFail }) {
+function TokenForm({ link, tools, places, machines, node, taken, onClose, onMake }) {
   const [machine, setMachine] = useState(places.includes(node) ? node : places[0]);
   const [name, setName] = useState('');
   const [lasts, setLasts] = useState('30');
@@ -126,8 +140,7 @@ function TokenForm({ link, tools, places, machines, node, taken, onClose, onDone
       submit="Make it"
       ready=${Boolean(name && chosen && !problem && !waiting && (!strong || allowOwner))}
       onClose=${onClose}
-      onFail=${() => onFail(machine)}
-      onSubmit=${async () => {
+      onSubmit=${() => onMake(machine, name, async () => {
         // The name as it is: another token's would share, or change, what that one may do.
         const principal = chosen === 'owner' ? 'owner' : `token:${name}`;
         const args = { name, principal };
@@ -143,8 +156,8 @@ function TokenForm({ link, tools, places, machines, node, taken, onClose, onDone
           ),
         );
         if (!made.token) throw { code: 'failed', message: `${name} was made on ${machine}, but the token itself did not arrive. Remove it and make another one.`, hint: null, machine, unsure: true };
-        onDone(machine, made);
-      }}
+        return made;
+      })}
     >
       <${TextField} label="Name" value=${name} placeholder="work-laptop" problem=${problem}
         onInput=${(v) => setName(v.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+/, ''))} />

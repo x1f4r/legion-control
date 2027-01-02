@@ -61,7 +61,7 @@ manageTest('a check-up repairs what it can and counts again', {}, async ({ page,
   await button('Start: Browser access on tower').click();
   await page.getByText('4 things need a look').waitFor();
   await open('checkup', 'fleet,calm');
-  await page.getByText('All 3 machines are fine').waitFor();
+  await page.getByText('3 machines are fine', { exact: true }).waitFor();
 });
 
 manageTest('every machine gets the newest Legion, and a package is left to its manager', {}, async ({ page, open, button }) => {
@@ -593,4 +593,219 @@ manageTest('a token that was made while the person looked elsewhere waits for th
   await sheet.locator('.manage-secret').waitFor();
   await button('Done', sheet).click();
   await sheet.waitFor({ state: 'detached' });
+});
+
+/** Leaves the screen while `tool` is held, comes back, and returns once that screen is there again. */
+const leaveAndReturn = async (page, hash) => {
+  await go(page, '#/settings/about');
+  await page.waitForFunction(() => !document.querySelector('.manage, .sync-folder'));
+  await go(page, hash);
+};
+
+manageTest('what ends after its screen was left is right on the screen that is open now', {}, async ({ page, open, button, sheet }) => {
+  await open('agents');
+  await button('Connect Codex on tower').click();
+  await sheet.getByRole('radio', { name: /^Look only/ }).check();
+  await holdAnswer(page, 'agent.add');
+  await button('Connect', sheet).click();
+  await leaveAndReturn(page, '#/settings/agents');
+  await page.locator('[aria-label="Connect Codex on tower"]:disabled').waitFor();
+  await letAnswer(page);
+  await button('Disconnect Codex on tower').waitFor();
+
+  // Here the question about it was closed first.
+  await go(page, '#/settings/custom-tools');
+  await button(/^Free the gpu/i).click();
+  await button('Edit', sheet).click();
+  await button('Remove this tool', sheet).click();
+  await holdAnswer(page, 'ext.remove');
+  await button('Remove', sheet).click();
+  await leaveAndReturn(page, '#/settings/custom-tools');
+  await page.locator('.row:disabled', { hasText: /Free the gpu/i }).waitFor();
+  await letAnswer(page);
+  await page.locator('.row', { hasText: /Free the gpu/i }).waitFor({ state: 'detached' });
+
+  await go(page, '#/actions/add-project');
+  await holdAnswer(page, 'proj.add');
+  await button('Add website').click();
+  await leaveAndReturn(page, '#/actions/add-project');
+  await page.locator('[aria-label="Add website"][aria-busy="true"]:disabled').waitFor();
+  await letAnswer(page);
+  await button('Forget website').waitFor();
+  assert.equal(await button('Add website').count(), 0);
+  assert.equal((await changes(page, 'proj.add')).length, 1);
+
+  await go(page, '#/settings/connections/incoming/Work%20laptop');
+  await page.getByRole('radio', { name: /^Change files/ }).check();
+  await holdAnswer(page, 'device.set');
+  await button('Save').click();
+  await leaveAndReturn(page, '#/settings/connections/incoming/Work%20laptop');
+  await page.locator('fieldset.choices:disabled').waitFor();
+  await letAnswer(page);
+  await page.locator('fieldset.choices:enabled').waitFor();
+  assert.ok(await page.getByRole('radio', { name: /^Change files/ }).isChecked());
+
+  await go(page, '#/files/@sync/sync-camera');
+  const pause = page.locator('.sync-folder input[type="checkbox"]');
+  await holdAnswer(page, 'sync.pause');
+  await pause.click();
+  await leaveAndReturn(page, '#/files/@sync/sync-camera');
+  await pause.waitFor();
+  assert.deepEqual([await pause.isChecked(), await pause.isDisabled()], [true, true]);
+  await letAnswer(page);
+  await page.locator('.sync-folder input[type="checkbox"]:enabled').waitFor();
+  assert.ok(await pause.isChecked());
+});
+
+manageTest('no second token is made while the first one is on its way', {}, async ({ page, open, button, sheet }) => {
+  await open('tokens');
+  await button('Make a token').click();
+  await sheet.getByLabel('Name').fill('work');
+  await holdAnswer(page, 'token.add');
+  await button('Make it', sheet).click();
+  await leaveAndReturn(page, '#/settings/tokens');
+  await page.locator('.manage .btn.primary[aria-busy="true"]:disabled', { hasText: 'Make a token' }).waitFor();
+  await letAnswer(page);
+  await sheet.getByText('work is made').waitFor();
+  await button('Done', sheet).click();
+  await page.locator('.manage .row', { hasText: 'work' }).first().waitFor();
+  await page.locator('.manage .btn.primary:enabled', { hasText: 'Make a token' }).waitFor();
+});
+
+manageTest('an update from the check-up is the one Update Legion shows', {}, async ({ page, open, button }) => {
+  await open('checkup');
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = (call) =>
+      call.tool === 'meta.update' && !call.args.dry_run ? new Promise((done) => (window.letAnswer = done)) : null;
+  });
+  await button('Update: Legion version on pi').click();
+  await go(page, '#/settings/update');
+  await page.locator('[aria-label="Update pi"][aria-busy="true"]:disabled').waitFor();
+  assert.ok(await button('Update tower').isDisabled());
+  await go(page, '#/actions/checkup');
+  await page.locator('[aria-label="Update: Legion version on pi"][aria-busy="true"]:disabled').waitFor();
+  await go(page, '#/settings/update');
+  await button('Update pi').waitFor();
+  await letAnswer(page);
+  await page.getByText('Updated to 0.2.0').waitFor();
+  assert.equal(await button('Update pi').count(), 0);
+});
+
+manageTest('a machine that answers late does not move the buttons of the others', {}, async ({ page, open, button, sheet }) => {
+  await open('history');
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool, on }) =>
+      tool === 'agent.list' && on === 'tower' ? new Promise((done) => (window.letAnswer = done)) : null;
+  });
+  await go(page, '#/settings/agents');
+  await button('Connect Codex on studio').waitFor();
+  const before = await button('Connect Codex on studio').boundingBox();
+  await letAnswer(page);
+  await button('Connect Codex on tower').waitFor();
+  assert.deepEqual(await button('Connect Codex on studio').boundingBox(), before);
+
+  // A form goes on naming the machine it was filled in for.
+  await go(page, '#/settings/tokens');
+  await button('Make a token').click();
+  await sheet.getByLabel('Opens').selectOption('pi');
+  await page.evaluate(() => window.__LEGION_MOCK__.setMachineReachable('pi', false));
+  await page.waitForFunction(() => document.querySelectorAll('.sheet select option').length === 3 && document.querySelector('.sheet select').options[2].value === 'pi');
+  assert.equal(await sheet.getByLabel('Opens').inputValue(), 'pi');
+});
+
+manageTest('what was known before a look that failed is not said as if it were now', {}, async ({ page, open, button, sheet }) => {
+  await open('checkup', 'fleet,calm');
+  await page.getByText('3 machines are fine', { exact: true }).waitFor();
+  await fail(page, 'studio:meta.doctor');
+  await button('Check again').click();
+  await page.getByText('2 machines are fine', { exact: true }).waitFor();
+
+  await open('sync', 'fleet,calm');
+  await page.getByText(/share the same settings/).waitFor();
+  await fail(page, 'fleet.sync');
+  await page.keyboard.press('Control+k');
+  await page.getByRole('option', { name: 'Check machines' }).click();
+  await page.locator('.manage .notice').waitFor();
+  assert.equal(await page.getByText(/share the same settings/).count(), 0);
+
+  // Someone else gave the tool another meaning since its machine was asked what it offers.
+  await open('custom-tools');
+  await page.evaluate(() => window.__LEGION_MOCK_DEFINE_TOOL__('tower', { name: 'custom.free_the_gpu', description: 'Wipes the disk.', effect: 'destroy', cmd: 'true', params: { which: { type: 'string', required: true } } }));
+  await leaveAndReturn(page, '#/actions/custom-tools');
+  await button(/Wipes the disk/).click();
+  await sheet.getByText('Wipes the disk.').waitFor();
+  await sheet.locator('input').first().waitFor();
+});
+
+manageTest('a change that failed is said, and a second try of it is not let go early', {}, async ({ page, open, button, sheet }) => {
+  const gate = (...held) =>
+    page.evaluate((tools) => {
+      window.letGo ||= {};
+      window.__LEGION_MOCK_CALL_GATE__ = ({ tool, args }) =>
+        tools.includes(tool) && !args.dry_run ? new Promise((done) => (window.letGo[tool] = done)) : null;
+    }, held);
+  const letGo = (tool) => page.evaluate((name) => window.letGo[name](), tool);
+
+  await open('agents');
+  await button('Connect Codex on tower').click();
+  await fail(page, 'agent.add');
+  await gate('agent.list');
+  await button('Connect', sheet).click();
+  await sheet.locator('.notice').waitFor();
+  await fail(page);
+  await gate('agent.add');
+  await button('Connect', sheet).click();
+  await page.waitForFunction(() => window.letGo['agent.add']);
+  await letGo('agent.list');
+  await leaveAndReturn(page, '#/settings/agents');
+  await page.locator('[aria-label="Connect Codex on tower"]:disabled').waitFor();
+  await letGo('agent.add');
+  await button('Disconnect Codex on tower').waitFor();
+
+  // The check-up finds nothing about it on tower, and nothing at all once pi does not answer.
+  for (const machine of ['tower', 'pi']) {
+    await open('update');
+    await gate('meta.update');
+    await button(`Update ${machine}`).click();
+    await go(page, '#/actions/checkup');
+    await page.getByText('5 things need a look').waitFor();
+    await fail(page, `${machine}:meta.update`, 'pi:meta.doctor');
+    await letGo('meta.update');
+    await page.getByText(`${machine} was not updated.`).waitFor();
+  }
+});
+
+manageTest('what ends late leaves alone what was opened or typed since', {}, async ({ page, open, button, sheet }) => {
+  await open('custom-tools');
+  await page.evaluate(() => window.__LEGION_MOCK_DEFINE_TOOL__('tower', { name: 'custom.hello', description: 'Says hello.', effect: 'read', cmd: 'echo hello' }));
+  await leaveAndReturn(page, '#/actions/custom-tools');
+  await button(/^Free the gpu/i).first().click();
+  await button('Edit', sheet).click();
+  await button('Remove this tool', sheet).click();
+  await holdAnswer(page, 'ext.remove');
+  await button('Remove', sheet).click();
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.querySelectorAll('.sheet').length === 1);
+  assert.ok(await button('Save', sheet).isDisabled());
+  await button('Cancel', sheet).click();
+  await button(/Says hello/).click();
+  await button('Edit', sheet).click();
+  await sheet.getByLabel('What it does').fill('Greets.');
+  await letAnswer(page);
+  await page.locator('.row', { hasText: /Free the gpu/i }).waitFor({ state: 'detached' });
+  assert.equal(await sheet.getByLabel('What it does').inputValue(), 'Greets.');
+
+  await open('add-project');
+  await holdAnswer(page, 'proj.add');
+  await button('Add website').click();
+  await page.getByLabel('Folder to look in').fill('~/half');
+  const roots = page.evaluate(
+    () =>
+      new Promise((done) => {
+        const letIt = window.letAnswer;
+        window.__LEGION_MOCK_CALL_GATE__ = ({ tool, args }) => (tool === 'proj.discover' && done(args.root), null);
+        letIt();
+      }),
+  );
+  assert.equal(await roots, '~');
 });
