@@ -164,6 +164,7 @@ mod platform {
     };
 
     use super::OpenRegularError;
+    use crate::atomic::file_identity_from_file;
 
     pub(super) fn open(path: &Path, follow: bool) -> Result<(File, Metadata), OpenRegularError> {
         let open = |flags: u32| {
@@ -187,7 +188,14 @@ mod platform {
             if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
                 itself
             } else {
-                open(0)?
+                // A link may have taken its name meanwhile. While `itself` is open, no other file
+                // gets its identity.
+                let content = open(0)?;
+                let which = |file| file_identity_from_file(file).map_err(OpenRegularError::Io);
+                if !which(&content)?.same_file(&which(&itself)?) {
+                    return Err(OpenRegularError::NotRegularFile);
+                }
+                content
             }
         };
 

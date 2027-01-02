@@ -3012,11 +3012,8 @@ impl Transfer<'_> {
         );
         let (mut source, there) = match looked {
             (Ok((source, _)), Ok((there, _))) => (source, there),
-            (Err(error), _) | (_, Err(error)) => {
-                return match error.code {
-                    ErrorCode::Unreachable | ErrorCode::Timeout => Err(error),
-                    _ => Ok(None),
-                };
+            (source, there) => {
+                return first_gone([source.err(), there.err()]).map_or(Ok(None), Err);
             }
         };
         let as_listed = source.kind == "file"
@@ -4777,6 +4774,12 @@ fn changed(from: &End) -> ErrorBody {
 /// node sending costs no more than comparing does, and only `replace` has a file to take parts from.
 fn may_compare(from: &End, to: &End, if_exists: IfExists) -> bool {
     if_exists == IfExists::Replace && (from.remote || to.remote)
+}
+
+/// What an end that is gone said. The other may have refused the file before.
+fn first_gone(errors: [Option<ErrorBody>; 2]) -> Option<ErrorBody> {
+    let mut errors = errors.into_iter().flatten();
+    errors.find(|error| matches!(error.code, ErrorCode::Unreachable | ErrorCode::Timeout))
 }
 
 /// How many of `files` are compared at once.
@@ -7295,6 +7298,16 @@ mod tests {
             let files: Vec<&Entry> = files.iter().collect();
             assert_eq!(compared_at_once(&files), together, "{sizes:?}");
         }
+    }
+
+    #[test]
+    fn an_end_that_is_gone_is_noticed_whatever_the_other_says() {
+        let said = |code| Some(ErrorBody::new(code, "said"));
+        let (refused, gone) = (ErrorCode::Denied, ErrorCode::Timeout);
+        let found = |source, there| first_gone([source, there]).map(|error| error.code);
+        assert_eq!(found(said(refused), said(gone)), Some(gone));
+        assert_eq!(found(said(gone), None), Some(gone));
+        assert_eq!(found(said(refused), said(refused)), None);
     }
 
     #[test]
