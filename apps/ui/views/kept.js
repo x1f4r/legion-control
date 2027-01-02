@@ -3,6 +3,9 @@
 
 import { useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 
+/** How long a form waits for a machine's answer before it can be closed without one. */
+export const SLOW_MS = 3000;
+
 /** State by key, outside any screen. `use` shows it and redraws with every change. */
 export function keepState() {
   const kept = new Map();

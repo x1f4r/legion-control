@@ -672,7 +672,7 @@ function MachineRow({ entry, first, reach, disagreement, technical, busy, onForg
     value = 'Reports differ';
     warn = true;
   } else if (first && reach === 'off') {
-    value = 'Not answering';
+    value = 'Not reachable';
     warn = true;
   } else if (first) {
     value = 'Used first';

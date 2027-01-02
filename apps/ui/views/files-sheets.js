@@ -28,7 +28,7 @@ import { mayWake } from '../lib/wake.js';
 import { useMenu } from './files-menu.js';
 import { Choices, Notice, Sheet, UnreadNotice, writeClipboard } from './common.js';
 import { FileName, FileNameList, FileNameSingle } from './file-name.js';
-import { sayLate } from './kept.js';
+import { sayLate, SLOW_MS } from './kept.js';
 
 function safeStorage() {
   try {
@@ -39,12 +39,13 @@ function safeStorage() {
 }
 
 /**
- * What a sheet sends to a machine, one thing at a time. The sheet stays until the machine has
- * answered. Back closes it all the same, so then a failure is said at the edge of the window, and
- * a sheet opened since is left alone.
+ * What a sheet sends to a machine, one thing at a time. The sheet waits for the answer, and can be
+ * closed once that takes long. Then a failure is said at the edge of the window, and a sheet opened
+ * since is left alone.
  */
 function useCommit(onClose) {
   const [busy, setBusy] = useState(false);
+  const [slow, setSlow] = useState(false);
   const [error, setError] = useState(null);
   const shown = useRef(true);
   useLayoutEffect(() => () => {
@@ -54,13 +55,18 @@ function useCommit(onClose) {
     busy,
     error,
     setError,
-    close: busy ? () => {} : onClose,
+    close: busy && !slow ? () => {} : onClose,
+    cancel: html`
+      <button type="button" class="btn" disabled=${busy && !slow} onClick=${onClose}>${busy && slow ? 'Close' : 'Cancel'}</button>
+    `,
     closeIfShown: () => shown.current && onClose(),
     /** Whether `work` succeeded. `failed` says what did not happen, for when nobody sees the sheet. */
     async commit(failed, work) {
       if (busy) return false;
       setBusy(true);
+      setSlow(false);
       setError(null);
+      const timer = setTimeout(() => setSlow(true), SLOW_MS);
       try {
         await work();
         return true;
@@ -69,6 +75,7 @@ function useCommit(onClose) {
         else sayLate(failed, err);
         return false;
       } finally {
+        clearTimeout(timer);
         setBusy(false);
       }
     },
@@ -1031,7 +1038,7 @@ export function GoToFolderSheet({ machine, path, onGo, onClose }) {
 export function NewFolderSheet({ machine, parentPath, link, capsStore = null, folderChanges = null, onCreated, onClose }) {
   const field = useNameField();
   const [name, setName] = useState('');
-  const { busy, error, setError, close, closeIfShown, commit } = useCommit(onClose);
+  const { busy, error, setError, close, cancel, closeIfShown, commit } = useCommit(onClose);
 
   async function submit(e) {
     e.preventDefault();
@@ -1071,7 +1078,7 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
         </label>
         ${error ? html`<${Notice} error=${error} />` : null}
         <div class="actions">
-          <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
+          ${cancel}
           <button type="submit" class="btn primary" disabled=${busy || !name.trim()} aria-busy=${busy ? 'true' : undefined}>
             Create
           </button>
@@ -1084,7 +1091,7 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
 export function RenameSheet({ machine, entry, link, capsStore = null, folderChanges = null, onRenamed, onClose }) {
   const field = useNameField(entry?.kind !== 'dir');
   const [name, setName] = useState(entry?.name || baseFileName(entry?.path || ''));
-  const { busy, error, setError, close, closeIfShown, commit } = useCommit(onClose);
+  const { busy, error, setError, close, cancel, closeIfShown, commit } = useCommit(onClose);
 
   async function submit(e) {
     e.preventDefault();
@@ -1129,7 +1136,7 @@ export function RenameSheet({ machine, entry, link, capsStore = null, folderChan
         </label>
         ${error ? html`<${Notice} error=${error} />` : null}
         <div class="actions">
-          <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
+          ${cancel}
           <button type="submit" class="btn primary" disabled=${busy || !name.trim()} aria-busy=${busy ? 'true' : undefined}>
             Rename
           </button>
@@ -1359,7 +1366,7 @@ export function SyncAddMachineSheet({ syncFolder, localNode, machines, link, onC
   const candidates = (machines || []).filter((m) => !existing.has(m.name));
   const [machine, setMachine] = useState(candidates[0]?.name || '');
   const [path, setPath] = useState(`~/${syncFolder?.name || 'Synced'}`);
-  const { busy, error, close, closeIfShown, commit } = useCommit(onClose);
+  const { busy, error, close, cancel, closeIfShown, commit } = useCommit(onClose);
 
   async function submit(e) {
     e.preventDefault();
@@ -1397,7 +1404,7 @@ export function SyncAddMachineSheet({ syncFolder, localNode, machines, link, onC
               </label>
               ${error ? html`<${Notice} error=${error} />` : null}
               <div class="actions">
-                <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
+                ${cancel}
                 <button type="submit" class="btn primary" disabled=${busy} aria-busy=${busy ? 'true' : undefined}>
                   Add ${machine}
                 </button>

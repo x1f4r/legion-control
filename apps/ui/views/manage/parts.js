@@ -7,7 +7,7 @@ import { describeGaps, joinNames, readFrom, unexplainedFailures } from '../../li
 import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite, splitRoleDescription } from '../../lib/settings.js';
 import { CutOff, Notice, Sheet, UnreadNotice, useCutOff } from '../common.js';
 import { ChoiceList, Outcome } from '../connection-parts.js';
-import { sayLate, useReadAgain } from '../kept.js';
+import { sayLate, SLOW_MS, useReadAgain } from '../kept.js';
 
 export { ChoiceList };
 
@@ -164,8 +164,6 @@ export function Headline({ level = 'ok', busy = false, children, action = null }
     </div>
   `;
 }
-
-const SLOW_MS = 3000;
 
 /**
  * A sheet with a form: Enter sends it, and it stays open with the reason when it fails. `onSubmit` says

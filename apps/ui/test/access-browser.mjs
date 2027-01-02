@@ -52,6 +52,48 @@ accessTest('a press that bounces never forces a restart', DESK, async (page, ope
   assert.deepEqual(await calls(), [false, true]);
 });
 
+accessTest('access that changes on a machine shows at the next refresh', PHONE, async (page, open) => {
+  const give = (roles) =>
+    page.evaluate((next) => {
+      window.__LEGION_MOCK_ROLES__ = next;
+      window.dispatchEvent(new Event('online'));
+    }, roles);
+  const add = page.getByRole('button', { name: 'New folder' });
+  for (const machine of ['tower', 'studio']) {
+    await open(`#/files/${machine}//home/me`);
+    await page.locator('main .list .row', { hasText: 'Pictures' }).waitFor();
+    await page.getByRole('button', { name: 'More', exact: true }).first().click();
+    await add.waitFor();
+    await give({ [machine]: 'observer' });
+    await add.waitFor({ state: 'detached' });
+    await give({ [machine]: 'owner' });
+    await add.waitFor();
+  }
+  await open('#/machines/tower/command');
+  const field = page.getByRole('textbox', { name: 'Command', exact: true });
+  await field.waitFor();
+  await give({ tower: 'observer' });
+  await field.waitFor({ state: 'detached' });
+  await give({ tower: 'owner' });
+  await field.waitFor();
+});
+
+accessTest('a new folder can be left to a machine that takes long, and says later what came of it', PHONE, async (page, open) => {
+  await open('#/files/tower//home/me');
+  await page.locator('main .list .row', { hasText: 'Pictures' }).waitFor();
+  await holdAnswer(page, 'fs.mkdir');
+  await page.getByRole('button', { name: 'More', exact: true }).first().click();
+  await page.getByRole('button', { name: 'New folder' }).click();
+  await page.getByLabel('Folder name').fill('Trip');
+  await page.getByRole('button', { name: 'Create' }).click();
+  assert.ok(await page.getByRole('button', { name: 'Cancel' }).isDisabled());
+  await page.locator('.sheet .actions').getByRole('button', { name: 'Close' }).click();
+  await page.locator('.sheet').waitFor({ state: 'detached' });
+  await letAnswer(page);
+  await page.getByText('Folder created.').waitFor();
+  await page.locator('main .list .row', { hasText: 'Trip' }).waitFor();
+});
+
 accessTest('arrow keys pass through every section of a machine', DESK, async (page, open) => {
   await open('#/machines/tower');
   await page.getByRole('tab', { name: 'Overview' }).focus();

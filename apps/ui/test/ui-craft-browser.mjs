@@ -697,11 +697,24 @@ browserTest('a keyboard covers no field that is typed in, upright or on the side
     await page.getByRole('dialog').getByText(item, { exact: true }).click();
     return sheet(page);
   };
+  const pressed = (name) => async (page) => {
+    await page.getByRole('button', { name, exact: true }).first().click();
+    return sheet(page);
+  };
+  const machine = (tab) => `machines/tower/${tab}`;
   const fields = [
-    ['command', 'command', async (page) => page.getByRole('textbox', { name: 'Command' }).first()],
-    ['search', 'files', async (page) => page.getByPlaceholder('Search', { exact: true }).last()],
-    ['new folder', 'files', fromMore('New folder')],
-    ['go to folder', 'files', fromMore('Go to folder')],
+    ['command', machine('command'), async (page) => page.getByRole('textbox', { name: 'Command' }).first()],
+    ['search', machine('files'), async (page) => page.getByPlaceholder('Search', { exact: true }).last()],
+    ['new folder', machine('files'), fromMore('New folder')],
+    ['go to folder', machine('files'), fromMore('Go to folder')],
+    ['rename', machine('files'), async (page) => {
+      await page.locator('main .list .row', { hasText: 'Documents' }).dispatchEvent('contextmenu');
+      await page.getByRole('dialog').getByText('Rename', { exact: true }).click();
+      return page.getByLabel('New name');
+    }],
+    ['add a machine', 'settings/add-machine', pressed('Add by address')],
+    ['make a token', 'settings/tokens', pressed('Make a token')],
+    ['new tool', 'settings/custom-tools', pressed('New tool')],
   ];
   // As measured on Android: the page stays as high as it was, and the keyboard lies over it.
   const phones = [
@@ -714,7 +727,7 @@ browserTest('a keyboard covers no field that is typed in, upright or on the side
       const context = await browser.newContext({ viewport: { width, height }, hasTouch: true, isMobile: true });
       for (const [name, section, find] of fields) {
         const page = await context.newPage();
-        await page.goto(`${server.url}/?mock=multi#/machines/tower/${section}`);
+        await page.goto(`${server.url}/?mock=multi#/${section}`);
         const insets = (ime) =>
           page.evaluate(
             ([t, l, k]) => {
