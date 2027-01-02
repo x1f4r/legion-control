@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use legion_sync::{
-    FetchOptions, HandshakeHello, IndexRecord, IndexStore, MemberState, Peer, PeerHandshake,
-    PullReport, RealFs, RecordProvenance, RecordsPage, RedbIndexStore, SYNC_PROTOCOL_VERSION,
-    StoreBatch, SyncEngine, SyncError, SyncFs, SyncReader, VersionKey, VersionVector,
+    FetchOptions, FsErrorKind, HandshakeHello, IndexRecord, IndexStore, MemberState, Peer,
+    PeerHandshake, PullReport, RealFs, RecordProvenance, RecordsPage, RedbIndexStore,
+    SYNC_PROTOCOL_VERSION, StoreBatch, SyncEngine, SyncError, SyncFs, SyncReader, VersionKey,
+    VersionVector,
 };
 use legion_xfer::{EntryKind, Hash};
 
@@ -432,6 +433,39 @@ fn what_is_here_of_a_file_needs_no_space_again() {
     pi.fs_mut().free_space = Some(4 * MIB);
     pi.pull_from_peer(&tower, ts(2)).unwrap();
     assert!(is_here(t, "big", 8 * MIB));
+}
+
+/// The space can be gone between the two looks at it. What arrived is still known as a download then,
+/// or it would be taken for a person's file after a restart.
+#[test]
+fn what_is_here_of_a_file_stays_known_when_the_space_runs_out() {
+    let root = scratch();
+    let t = root.path();
+    let open = || open_hook(&t.join("pi"), &t.join("pi.redb"), "pi", &["tower", "pi"]);
+    let mut pi = open();
+    let tower = Link::new(&[("big", 8 * MIB)]).breaking_after(2 * MIB);
+    pi.pull_from_peer(&tower, ts(1)).unwrap_err();
+    let arrived = parts(t);
+    assert_eq!(arrived.len(), 1);
+
+    let hooks = pi.fs_mut();
+    hooks.clear();
+    hooks.add("available_space_for", When::Before, 2, || {
+        Act::Err(FsErrorKind::NoSpace)
+    });
+    assert_eq!(pi.pull_from_peer(&tower, ts(2)).unwrap().held_back, 1);
+    assert!(pi.fs_mut().all_fired());
+    assert_eq!(parts(t), arrived);
+    drop(pi);
+    let mut pi = open();
+    pi.recover().unwrap();
+    pi.scan(ts(3)).unwrap();
+    assert_eq!(parts(t), arrived, "{}", dump(&t.join("pi")));
+    let tower = Link::new(&[("big", 8 * MIB)]);
+    pi.pull_from_peer(&tower, ts(4)).unwrap();
+    assert!(is_here(t, "big", 8 * MIB));
+    assert!(tower.sent() < 7 * MIB, "{} sent", tower.sent());
+    assert!(parts(t).is_empty());
 }
 
 #[test]

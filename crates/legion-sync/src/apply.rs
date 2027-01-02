@@ -1928,7 +1928,9 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
                 target.size,
                 peer.member_id(),
             )? {
-                tmps_to_unregister.push(tmp_name);
+                if !is_partial(&tmp_name) {
+                    tmps_to_unregister.push(tmp_name);
+                }
                 out.held_back_local.push((remote_seq, path, prob));
                 continue;
             }
