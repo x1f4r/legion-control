@@ -2,13 +2,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use legion_sync::DeletionBrakeDecision::{BringBack, ConfirmDeleted};
 use legion_sync::{
-    InboundDeletionBrakeDecision, IndexStore, MemberState, ProblemKind, PullReport, RealFs,
-    RedbIndexStore, Result, SyncEngine, SyncError, SyncFs,
+    FetchOptions, HandshakeHello, InboundDeletionBrakeDecision, IndexStore, MemberState, PageLimit,
+    Peer, PeerHandshake, ProblemKind, PullReport, RealFs, RecordProvenance, RecordsPage,
+    RedbIndexStore, Result, SyncEngine, SyncError, SyncFs, VersionKey,
 };
+use legion_xfer::Hash;
 
 use crate::safety_common::*;
 
@@ -231,6 +235,97 @@ fn what_is_gone_comes_back_from_the_others() {
         let status = engine.status_at(ts(605)).unwrap();
         assert!(matches!(status.state, MemberState::UpToDate), "{status:?}");
     }
+}
+
+/// Until a file is back, a change at its place knows nothing of it.
+#[test]
+fn a_change_does_not_replace_what_is_not_back_yet() {
+    let root = scratch();
+    let t = root.path();
+    let [mut tower, mut studio, mut pi] = three_with(t, 6);
+    // Only the studio gets these, pi is away.
+    write(t, "tower/1", "newer 1");
+    write(t, "tower/2", "newer 2");
+    tower.scan(ts(10)).unwrap();
+    pull(&mut studio, &tower, 11).unwrap();
+    wipe(&t.join("tower"));
+    assert!(tower.scan(ts(20)).unwrap().brake_tripped);
+    tower.resolve_deletion_brake(BringBack, ts(21)).unwrap();
+
+    // One is written anew, and one is deleted after the old version of it came from pi.
+    write(t, "tower/1", "begun again");
+    tower.scan(ts(22)).unwrap();
+    pull(&mut tower, &pi, 23).unwrap();
+    assert_eq!(read(t, "tower/2").unwrap(), "file 2");
+    fs::remove_file(t.join("tower/2")).unwrap();
+    assert_eq!(tower.scan(ts(24)).unwrap().deleted, 1);
+
+    for at in 25..28 {
+        pull(&mut studio, &tower, at).unwrap();
+        pull(&mut tower, &studio, at).unwrap();
+        pull(&mut pi, &studio, at).unwrap();
+    }
+    for member in ALL {
+        let all = all_bytes(&t.join(member)).into_iter();
+        let live: Vec<_> = all
+            .filter(|(p, _)| !p.starts_with(".legion-sync"))
+            .collect();
+        for text in ["newer 1", "begun again", "newer 2"] {
+            let here = live.iter().any(|(_, bytes)| bytes == text.as_bytes());
+            assert!(here, "{text:?} at {member}: {}", dump(&t.join(member)));
+        }
+    }
+}
+
+/// Counters under the identity from before are still this member's own, and nobody else raises them.
+#[test]
+fn nobody_raises_the_counters_from_before_it_brought_back() {
+    struct Forger<'a>(EnginePeer<'a, RealFs, RedbIndexStore>, VersionKey);
+    impl Peer for Forger<'_> {
+        fn member_id(&self) -> &str {
+            self.0.member_id()
+        }
+        fn handshake(&self, hello: &HandshakeHello) -> Result<PeerHandshake> {
+            self.0.handshake(hello)
+        }
+        fn records_since(
+            &self,
+            incarnation: u64,
+            seq: u64,
+            limit: PageLimit,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<RecordsPage> {
+            let mut page = self.0.records_since(incarnation, seq, limit, cancel)?;
+            for record in page.records.iter_mut().filter(|r| r.path == "forged") {
+                if let RecordProvenance::Versioned(version) = &mut record.provenance {
+                    version.set(self.1.clone(), 1_000_000);
+                }
+            }
+            Ok(page)
+        }
+        fn fetch_file(
+            &self,
+            path: &str,
+            hash: Hash,
+            options: &FetchOptions,
+        ) -> Result<Box<dyn Read + Send>> {
+            self.0.fetch_file(path, hash, options)
+        }
+    }
+
+    let root = scratch();
+    let t = root.path();
+    let [mut tower, mut studio, _] = three_with(t, 6);
+    let before = tower.meta().unwrap().version_key();
+    wipe(&t.join("tower"));
+    assert!(tower.scan(ts(10)).unwrap().brake_tripped);
+    tower.resolve_deletion_brake(BringBack, ts(11)).unwrap();
+    assert_ne!(tower.meta().unwrap().version_key(), before);
+    write(t, "studio/forged", "forged");
+    studio.scan(ts(12)).unwrap();
+    let _ = tower.pull_from_peer(&Forger(EnginePeer::new(&studio, "tower"), before), ts(13));
+    assert!(t.join("tower/1").exists());
+    assert!(!t.join("tower/forged").exists());
 }
 
 /// Whoever is asked first may have been away for long. The versions decide, not the order.

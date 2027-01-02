@@ -19,7 +19,7 @@ use crate::path::{
     validate_sync_path,
 };
 use crate::traits::FsCapabilities;
-use crate::version::{VersionOrder, VersionVector};
+use crate::version::{VersionKey, VersionOrder, VersionVector};
 
 /// Read-only view of the local index needed to make a reconciliation decision.
 pub trait LocalIndexView {
@@ -172,7 +172,10 @@ fn validate_incoming_record_detailed(
         )));
     }
 
-    let own_key = meta.version_key();
+    let own_keys = [
+        meta.version_key(),
+        VersionKey::new(meta.local_member.clone(), meta.incarnation),
+    ];
     let mut prev_member: Option<&str> = None;
     let mut member_inc_count: usize = 0;
     let mut first_unknown_member: Option<(MemberId, String)> = None;
@@ -209,7 +212,7 @@ fn validate_incoming_record_detailed(
                         key.member
                     )));
                 }
-                if *key == own_key && counter > meta.local_clock {
+                if own_keys.contains(key) && counter > meta.local_clock {
                     return Err(RecordValidationError::Invalid(format!(
                         "peer raised this machine's own version counter to {counter}, above locally issued {}",
                         meta.local_clock

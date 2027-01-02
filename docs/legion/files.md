@@ -766,7 +766,8 @@ across sooner when others are off.
 - **Three answers to the outbound brake.** The files were really deleted: the deletions go to the
   others. They were not: scan again. Or bring them back: this member forgets the missing files and
   reads the lists of the other members once more from the start. Versions decide like in any pull,
-  so what comes back is the newest that the members it reaches have. Nobody else sees a deletion. A
+  so what comes back is the newest that the members it reaches have. What is written at the place of
+  a missing file before it is back does not replace it: both stay. Nobody else sees a deletion. A
   file that no other member has does not come back, and neither do deletions that were passed on
   before the brake; those files are in the bins of the others.
 - **Direct acknowledgements, pulling, and safe replacement.** Each member tracks per peer both its

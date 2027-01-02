@@ -41,7 +41,6 @@ use crate::scan::{
 };
 use crate::store_redb::RedbIndexStore;
 use crate::traits::{IndexStore, InstanceTokenStore, Peer, StoreBatch, SyncFs};
-use crate::version::VersionKey;
 
 /// Default record-count and wire-byte limit fetched per incremental page during
 /// [`SyncEngine::pull_from_peer`].
@@ -955,6 +954,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 batch.remove_records.push(path);
             }
         }
+        meta.version_incarnation = Some(choose_fresh_incarnation(None, Some(meta.incarnation))?);
         meta.pending_deletions.clear();
         meta.deletion_window = None;
         for (peer, mut cursor) in self.store.load_peer_cursors()? {
@@ -5316,7 +5316,7 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
     let mut meta = load_folder_meta(store)?;
     let old_member = meta.local_member.clone();
     let old_inc = meta.incarnation;
-    let old_own_key = VersionKey::new(old_member.clone(), old_inc);
+    let old_own_key = meta.version_key();
 
     let mut new_inc = choose_fresh_incarnation(None, Some(old_inc))?;
     while Some(new_inc) == extra_avoid_inc || new_inc == old_inc {
@@ -5358,6 +5358,7 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
     meta.instance_token = new_token;
     meta.local_seq = 0;
     meta.local_clock = 0;
+    meta.version_incarnation = None;
     meta.join_mode = false;
     meta.head_fingerprint = None;
     meta.unacked_change_marks.clear();

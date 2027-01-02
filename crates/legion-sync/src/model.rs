@@ -628,6 +628,10 @@ pub struct FolderMeta {
     pub local_seq: u64,
     /// Strictly monotonic per-incarnation logical clock used for version vector counters.
     pub local_clock: u64,
+    /// Counts this member's changes instead of `incarnation` since it forgot files. Otherwise its
+    /// next change would seem to know versions that are not back yet, and replace them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_incarnation: Option<u64>,
     /// Whether syncing is currently paused on this member.
     pub paused: bool,
     /// Active mass-deletion brake state awaiting user confirmation, if tripped.
@@ -685,6 +689,7 @@ impl FolderMeta {
             rejoining_peers: BTreeSet::new(),
             local_seq: 0,
             local_clock: 0,
+            version_incarnation: None,
             paused: false,
             pending_brake: None,
             join_mode: true,
@@ -744,9 +749,10 @@ impl FolderMeta {
         chain
     }
 
-    /// Returns this member's active `(local_member, incarnation)` [`VersionKey`].
+    /// Returns the [`VersionKey`] under which this member counts its changes.
     pub fn version_key(&self) -> VersionKey {
-        VersionKey::new(self.local_member.clone(), self.incarnation)
+        let incarnation = self.version_incarnation.unwrap_or(self.incarnation);
+        VersionKey::new(self.local_member.clone(), incarnation)
     }
 
     /// Allocates and returns the next sequence number within this incarnation.
@@ -761,7 +767,7 @@ impl FolderMeta {
         self.local_clock
     }
 
-    /// Advances `version` for this member's active `(local_member, incarnation)` key to strictly
+    /// Advances `version` for this member's active [`FolderMeta::version_key`] to strictly
     /// exceed both its previous value and `self.local_clock`, updating `self.local_clock` to match
     /// the issued counter so `self.local_clock` is always `>=` every counter issued locally.
     pub fn bump_version(&mut self, version: &mut VersionVector) -> u64 {
