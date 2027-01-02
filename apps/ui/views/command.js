@@ -207,7 +207,7 @@ export function CommandComposer({
       });
       if (!res?.awake && res?.canWake === false) {
         onStateChange({
-          error: {
+          error: res.silent ? { code: 'unreachable', machine: machine.name, message: `Can't reach ${machine.name} right now.` } : {
             code: 'unreachable',
             message: `${machine.name} is off.`,
             hint: machine.canWake

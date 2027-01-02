@@ -451,3 +451,40 @@ test('a wake whose answer is lost goes on asking, and the cause is kept for the 
   await clock.advance(WAKE_TIMEOUT_MS + WAKE_POLL_INTERVAL_MS);
   assert.deepEqual([controller.getState().sheet.phase, controller.getState().sheet.error], ['timeout', lost]);
 });
+
+test('what waits for a machine that is still asked goes on, asks to wake it, or ends, as it turns out', async () => {
+  const asking = { name: 'laptop', canWake: true, reachable: false, asking: true, status: 'asking' };
+  const off = { name: 'laptop', canWake: true, reachable: false, status: 'offline' };
+  let machine = asking;
+  const ran = [];
+  const controller = createWakeController({ link: { call: async () => ({}) }, clock: createFakeClock(), getMachines: () => [machine] });
+  const turnsOut = (next) => { machine = next; controller.onMachinesChange(); };
+  const run = () => controller.ensureAwake('laptop', { kind: 'command', key: 'k', onContinue: () => { ran.push('command'); } });
+
+  let command = run();
+  assert.equal(controller.getState().sheet, null);
+  assert.ok(controller.waitingWork('k'));
+  turnsOut({ ...off, reachable: true, status: 'answering' });
+  await command;
+  assert.deepEqual(ran, ['command']);
+
+  machine = asking;
+  command = run();
+  turnsOut({ ...asking, unanswered: true });
+  assert.deepEqual(await command, { awake: false, canWake: false, silent: true });
+  assert.equal((await run()).silent, true);
+
+  machine = asking;
+  command = run();
+  turnsOut(off);
+  assert.equal(controller.getState().sheet.phase, 'prompt');
+  turnsOut({ ...off, reachable: true, status: 'answering' });
+  await command;
+  assert.deepEqual(ran, ['command', 'command']);
+  assert.equal(controller.getState().sheet, null);
+
+  // A screen says itself how its machine stands.
+  machine = asking;
+  await controller.ensureAwake('laptop', { kind: 'screen', onContinue: () => { ran.push('screen'); } });
+  assert.equal(ran.at(-1), 'screen');
+});

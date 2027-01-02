@@ -4,9 +4,12 @@
 // files, sending or moving a file to or from it, running an action or a command on it).
 // Two waiters for the same machine share one wake and one sheet.
 //
+// What waits for a machine that is still being asked is held until that is known. A sheet only
+// says that a machine is off when it is.
+//
 // Work with a `key` (a command line, a tool form) waits at most once and shows where it was started.
 
-import { machineRefused } from './activity.js';
+import { machineRefused, machineStanding } from './activity.js';
 import { ACTION_TIMEOUT_MS, callWithTimeout } from './fleet.js';
 
 export const WAKE_POLL_INTERVAL_MS = 3_000;
@@ -209,14 +212,38 @@ export function createWakeController({
 
   async function finishAwake(entry) {
     if (entry.finished) return;
+    const wasOff = entry.phase !== 'checking';
     drop(entry);
     emit();
     // What was asked for starts now. What else there is to read about the machine comes after it.
-    onMachineAwake?.(entry.machineName);
+    if (wasOff) onMachineAwake?.(entry.machineName);
     // A screen that opens now takes the place of the one that shows the work.
     const leaving = entry.waiters.some((w) => !w.done && (w.kind === 'screen' || w.kind === 'files'));
     // None waits for another: a command may run for an hour.
     await Promise.allSettled(entry.waiters.map((waiter) => runWaiterOnce(waiter, leaving)));
+  }
+
+  /** Whether a machine is on got known: what waits for it goes on, asks whether to wake it, or ends. */
+  function onMachinesChange() {
+    for (const entry of [...entries.values()]) {
+      const machine = resolveMachine(entry.machineName);
+      const standing = machineStanding(machine);
+      if (standing === 'on') finishAwake(entry);
+      else if (entry.phase !== 'checking' || standing === 'asking') continue;
+      else if (standing === 'off' && mayWake(machine, getAllowedSet())) {
+        if (entry.immediate) startWaking(entry);
+        else {
+          entry.phase = 'prompt';
+          entry.visible = true;
+          showNext();
+          emit();
+        }
+      } else {
+        drop(entry);
+        for (const waiter of entry.waiters) callOff(waiter, { canWake: false, ...(standing === 'silent' && { silent: true }) });
+        emit();
+      }
+    }
   }
 
   async function pollOnce(entry) {
@@ -367,7 +394,8 @@ export function createWakeController({
   }
 
   /**
-   * Ensures `machine` is awake. If already reachable, runs `onContinue` immediately.
+   * Ensures `machine` is awake. If already reachable, runs `onContinue` immediately. So does opening
+   * one that is not known to be off: its screen says how it stands.
    * If off and wakeable (and allowed), opens or joins the shared wake sheet for that machine.
    */
   async function ensureAwakeImpl(machineOrName, options = {}) {
@@ -383,15 +411,17 @@ export function createWakeController({
     const key = options.key || null;
     if (key && works.has(key)) return { awake: false, waiting: true };
 
-    if (machine.reachable) {
+    const standing = machineStanding(machine);
+    if (machine.reachable || (standing !== 'off' && (kind === 'screen' || kind === 'files'))) {
       if (onContinue) {
         await onContinue({ woke: false, inBackground: false });
       }
-      return { awake: true, woke: false };
+      return { awake: Boolean(machine.reachable), woke: false };
     }
 
-    if (!mayWake(machine, getAllowedSet())) {
-      return { awake: false, canWake: false };
+    const isAsked = standing === 'asking';
+    if (!isAsked && (standing !== 'off' || !mayWake(machine, getAllowedSet()))) {
+      return { awake: false, canWake: false, ...(standing === 'silent' && { silent: true }) };
     }
 
     return new Promise((resolve) => {
@@ -415,6 +445,11 @@ export function createWakeController({
       if (existing && !existing.finished) {
         existing.waiters.push(waiter);
         waiter.entry = existing;
+        if (existing.phase === 'checking') {
+          existing.immediate ||= Boolean(options.immediate);
+          emit();
+          return;
+        }
         existing.visible = true;
         activeSheetMachine = machine.name;
         if (options.immediate && existing.phase !== 'waking') {
@@ -427,11 +462,12 @@ export function createWakeController({
 
       const entry = {
         machineName: machine.name,
-        phase: 'prompt', // 'prompt' | 'waking' | 'timeout' | 'error'
+        phase: isAsked ? 'checking' : 'prompt', // 'checking' | 'prompt' | 'waking' | 'timeout' | 'error'
         startedAt: null,
         elapsedS: 0,
         error: null,
-        visible: true,
+        visible: !isAsked,
+        immediate: Boolean(options.immediate),
         finished: false,
         pingInFlight: false,
         pollTimer: null,
@@ -440,8 +476,8 @@ export function createWakeController({
       };
       waiter.entry = entry;
       entries.set(machine.name, entry);
-      activeSheetMachine = machine.name;
-      if (options.immediate) {
+      if (!isAsked) activeSheetMachine = machine.name;
+      if (options.immediate && !isAsked) {
         startWaking(entry);
       } else {
         emit();
@@ -544,6 +580,7 @@ export function createWakeController({
     cancel,
     waitingWork,
     leaveScreen,
+    onMachinesChange,
     onVisibilityChange,
     getState,
     subscribe,

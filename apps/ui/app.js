@@ -2162,6 +2162,8 @@ function App() {
     };
   }, [wakeController, link]);
 
+  useEffect(() => wakeController.onMachinesChange(), [wakeController, snapshot]);
+
   const ensureAwakeMachine = useCallback(
     // One that is being woken already is waited for. Nothing asks again whether to wake it.
     (machine, options) =>
