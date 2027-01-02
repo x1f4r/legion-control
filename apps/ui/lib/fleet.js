@@ -1,6 +1,7 @@
 // Progressive fleet loading, independent per-machine timeouts, and non-secret local cache.
 
 import { lateError } from './call-limit.js';
+import { isPairingError } from './errors.js';
 import { firstSentence } from './format.js';
 import {
   isLocalConnectionName,
@@ -30,16 +31,6 @@ function makeTimeoutError(timeoutMs, machine) {
     hint: null,
     machine: machine || null,
   };
-}
-
-function isPairingError(err) {
-  const reason = err?.details?.reason;
-  return (
-    err?.code === 'denied' &&
-    (reason === 'device_removed_or_unknown' ||
-      reason === 'auth_failed' ||
-      reason === 'host_key_mismatch')
-  );
 }
 
 /** Whether a call ended without any word from a machine. Any other error is an answer. */
@@ -492,16 +483,19 @@ export async function refreshFleetProgressive({
     }
   }
 
-  let fatalError = null;
-  const capturePairingError = (fallback) => (err) => {
-    if (isPairingError(err) && !fatalError) fatalError = err;
-    return fallback;
+  // `here` refuses this device: the others can be asked all the same.
+  let refusal = null;
+  const noteRefusal = (err) => {
+    if (refusal || !isPairingError(err) || signal?.aborted) return;
+    refusal = err;
+    if (here) switchOff(here, err);
+    emit();
   };
 
   async function fetchMachineDetails(name, isLocal) {
     const on = name || undefined;
     const targetKey = () => (isLocal ? here : name);
-    const onErr = isLocal ? capturePairingError(undefined) : () => {};
+    const onErr = isLocal ? noteRefusal : () => {};
     const from = { on, isHere: isLocal };
     const tasks = [
       ask('sys.info', {}, from)
@@ -605,15 +599,14 @@ export async function refreshFleetProgressive({
 
   // Kick off local node details and fleet.list concurrently without waiting for any remote machine.
   const localPromise = fetchMachineDetails(here, true);
+  // Silent for the others: it does not say how they are, and would not ask them either.
   let listSilent = false;
-  const listPromise = ask('fleet.list', {}).catch((err) => {
-    listSilent = isSilence(err);
-    return capturePairingError(null)(err);
+  const listAnswer = await ask('fleet.list', {}).catch((err) => {
+    listSilent = isSilence(err) || isPairingError(err);
+    noteRefusal(err);
+    return null;
   });
-
-  const listAnswer = await listPromise;
   if (signal?.aborted) return null;
-  if (fatalError) throw fatalError;
   const answersByThen = answers;
   // A list that did not come does not say that the machines are gone.
   const fleetList = listAnswer || {
@@ -688,7 +681,7 @@ export async function refreshFleetProgressive({
         isLocalComputer: localIsDesktop,
         nodeNamePending: localPending,
       });
-      if (answeredByPeer && !localPending) {
+      if (answeredByPeer && !localPending && !refusal) {
         // Selected node did not answer `fleet.list`; probe it like any peer so if it is off it
         // settles cleanly into `offline` rather than staying `asking`.
         remoteNames.push(name);
@@ -753,7 +746,7 @@ export async function refreshFleetProgressive({
         pingEntry = await ping();
       } catch (err) {
         pingErr = err;
-        silent = isSilence(err);
+        silent = isSilence(err) || isPairingError(err);
       }
     }
     if (signal?.aborted) return;
@@ -761,10 +754,10 @@ export async function refreshFleetProgressive({
       const before = listSilent ? answersByThen : answers;
       try {
         // One answer can get lost. Where nothing is heard at all, asking twice only takes longer.
-        if (!asksDirectly && answers === 0) throw pingErr;
+        if (!asksDirectly && (answers === 0 || refusal)) throw pingErr;
         pingEntry = asksDirectly ? { ...(await ask('meta.version', {}, { on: name })), reachable: true } : await ping();
       } catch (err) {
-        if (isSilence(err)) {
+        if (isSilence(err) || (isPairingError(err) && !asksDirectly)) {
           unsure.push({ name, before, error: err });
           return;
         }
@@ -811,7 +804,6 @@ export async function refreshFleetProgressive({
 
   await Promise.all([localPromise, answeringPeerPromise, remotesPromise]);
   if (signal?.aborted) return null;
-  if (fatalError) throw fatalError;
 
   const markSilent = (isSilent) => {
     for (const [name, m] of map) if (isSilent(m)) map.set(name, { ...m, unanswered: true });
@@ -838,12 +830,12 @@ export async function refreshFleetProgressive({
   const hereIsOff = hereEntry?.reachable
     ? !hereAnswered && !hereEntry.isLocalComputer
     : hereEntry?.status === 'asking' || hereEntry?.asking;
-  if (hereIsOff) switchOff(here, null);
+  if (refusal || hereIsOff) switchOff(here, refusal);
   markSilent((m) => m.asking || (m.reachable && lost.has(m.name)));
 
   activeCachedAt = null;
   if (paintTimer !== null) clearTimeout(paintTimer);
-  const finalSnap = snapshot(true);
+  const finalSnap = { ...snapshot(true), error: refusal };
   if (typeof onUpdate === 'function') onUpdate(finalSnap);
   if (typeof onSettled === 'function') onSettled(finalSnap);
   return finalSnap;

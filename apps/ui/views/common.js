@@ -4,7 +4,7 @@
 import { createContext, html, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import { machineRefused } from '../lib/activity.js';
-import { formatErrorForDisplay } from '../lib/errors.js';
+import { formatErrorForDisplay, isPairingError } from '../lib/errors.js';
 import { isSilence } from '../lib/fleet.js';
 import { openDialog } from '../lib/history.js';
 import { clampPct, cleanOutput, formatElapsed, formatRelativeTime, meterLevel, shortName, tokenizeCode } from '../lib/format.js';
@@ -268,6 +268,8 @@ export function MachineAway({ machine, allowedSet, wakePending, technical = fals
   }
   if (wakePending) return html`<${Empty} title=${`${name} is waking up.`}>This can take a few minutes.<//>`;
   if (machineRefused(machine)) {
+    // Its reason says what helps, where it is about this device.
+    if (isPairingError(machine.error)) return html`<${Notice} error=${{ ...machine.error, machine: machine.name }} technical=${technical} />`;
     return html`
       <${Empty} title=${`${name} refused this device.`} />
       ${technical ? html`<${Notice} error=${machine.error} technical=${true} />` : null}

@@ -10,7 +10,9 @@
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import {
+  formatErrorForDisplay,
   isNoHandler,
+  isPairingError,
   isSealRefusal,
   keepLocalMark,
   plainErrorMessage,
@@ -2079,6 +2081,7 @@ export function FilesViewer({
     download: { key: 'download', label: 'Download', run: handleDownloadClick },
     reveal: { key: 'reveal', label: revealLabel(), run: handleReveal },
     retry: { key: 'retry', label: 'Try again', run: handleRetryMedia },
+    pair: { key: 'pair', label: 'Pair again', run: () => window.dispatchEvent(new CustomEvent('legion:open-pairing')) },
     resume: { key: 'resume', label: 'Resume now', run: handleResumeOpen },
     cancel: { key: 'cancel', label: 'Cancel', run: handleCancelOpen },
   };
@@ -2277,6 +2280,10 @@ export function FilesViewer({
     }
     if (isFileNotFoundError(err)) return renderNotFoundCard();
     if (err.code === 'too_large') return renderFileCard('Too large to show here.', { hint });
+    if (isPairingError(err)) {
+      const { detail } = formatErrorForDisplay({ error: err, ...here });
+      return renderFileCard(words(''), { hint: detail, actions: [ACTIONS.pair] });
+    }
     if (err.code === 'denied') {
       return renderFileCard(words("You're not allowed to open this file."), { hint, actions: [] });
     }

@@ -11,7 +11,7 @@ import {
 import { createCache } from './lib/cache.js';
 import { withLimits } from './lib/call-limit.js';
 import { createCapabilitiesStore, isSameAccess } from './lib/capabilities.js';
-import { isAnswerLost, isCutOff, plainErrorMessage } from './lib/errors.js';
+import { isAnswerLost, isCutOff, isPairingError, plainErrorMessage } from './lib/errors.js';
 import {
   ACTION_TIMEOUT_MS,
   callWithTimeout,
@@ -1347,7 +1347,7 @@ function App() {
             if (ctrl.signal.aborted) return;
             settled = finalSnap;
             // What went wrong is said until the fleet answers again, not taken away by every new try.
-            setFleetError(null);
+            setFleetError(finalSnap.error);
             if (link.kind !== 'mock') {
               const activeName = nodeInfoRef.current?.node || targetNode.node;
               if (isRealMachineName(activeName)) {
@@ -1398,7 +1398,7 @@ function App() {
         setBooting(false);
         return;
       }
-      if (nextState.error) {
+      if (nextState.error && !isPairingError(nextState.error)) {
         setFleetError(nextState.error);
         setBooting(false);
         return;

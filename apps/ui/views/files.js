@@ -56,7 +56,7 @@ import {
   pathMatchesTarget,
   rewriteMatchedPath,
 } from '../lib/path-change.js';
-import { plainErrorMessage } from '../lib/errors.js';
+import { isPairingError, plainErrorMessage } from '../lib/errors.js';
 import { joinNames } from '../lib/manage.js';
 import { createCoalescedRefetch, STALE_AFTER_MS } from '../lib/folder-changes.js';
 import { formatBytes, formatElapsed, formatRelativeTime, primaryDisk, shortName } from '../lib/format.js';
@@ -3395,7 +3395,7 @@ function FolderBrowser({
           `
         : null}
 
-      ${error?.code === 'denied'
+      ${error?.code === 'denied' && !isPairingError(error)
         ? html`
             <${Empty}
               icon="files"
