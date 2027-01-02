@@ -598,8 +598,8 @@ pub async fn unpair(
     node: String,
 ) -> Result<UnpairResult, AppError> {
     validate_label_size("Node name", &node)?;
+    let result = backend.0.unpair(node.clone()).await?;
     audio.0.on_machine_unpaired(&node).await;
-    let result = backend.0.unpair(node).await?;
     content.0.revoke_stale_pairings();
     Ok(result)
 }
