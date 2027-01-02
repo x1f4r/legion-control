@@ -32,6 +32,7 @@ import { baseFileName, revealLabel } from '../lib/files.js';
 import { formatBytes, formatElapsed } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { routeHref } from '../lib/route.js';
+import { isSourceGone } from '../lib/share.js';
 
 // How many past jobs each machine is asked for, and for how many more with each "Show older".
 const LIST_LIMITS = [50, 200, 500];
@@ -563,7 +564,7 @@ export function DeviceTransferRow({
 }) {
   const st = transfer.state;
   const moving = st === 'running' || st === 'queued';
-  const resumable = st === 'paused' || st === 'failed';
+  const resumable = st === 'paused' || (st === 'failed' && !isSourceGone(transfer));
   const live = moving || st === 'paused';
   const word = friendlyDeviceTransferState(transfer, technical);
   const title = formatDeviceTransferTitle(transfer, technical);

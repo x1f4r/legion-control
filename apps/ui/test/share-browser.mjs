@@ -482,6 +482,28 @@ shareTest('a cancelled folder says what has arrived, here and in Activity', asyn
   await ctx.close();
 });
 
+shareTest('a cancel after one folder failed in part offers no retry, which could send nothing any more', async ({ browser, tracker, errors }) => {
+  const { ctx, page } = await openShare(browser, tracker, errors, { flags: 'shareempty' });
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_SHARE__.manual(true);
+    const folder = (name) => ({ name, size: 8_000_000, folder: true });
+    window.__LEGION_MOCK_SHARE__.deliver({ kind: 'files', items: [folder('Trip'), folder('Work')] });
+  });
+  await waitForRows(page);
+  await page.locator('.share-bar .btn.primary').click();
+  await applyState(page, [
+    { state: 'failed', error: { code: 'failed', message: 'No.' }, unsent: { names: ['Trip/a'], count: 1, total: 2 } },
+    { state: 'running', phase: 'sending', bytes_done: 4_200_000 },
+  ]);
+  await page.waitForTimeout(700);
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await page.locator('.share-card-title', { hasText: 'Stopped' }).waitFor();
+  assert.equal(await page.locator('.share-card-line').innerText(), 'What was already sent stays on pi.');
+  assert.deepEqual(await page.locator('.share-bar .btn').allInnerTexts(), ['Done']);
+  await shot(page, 'phone-stopped-in-part');
+  await ctx.close();
+});
+
 shareTest('a cancel while the machine is away says what was already sent', async ({ browser, tracker, errors }) => {
   const { ctx, page } = await openShare(browser, tracker, errors);
   await waitForRows(page);

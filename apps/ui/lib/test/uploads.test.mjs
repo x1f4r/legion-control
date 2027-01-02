@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createIncoming } from '../../link/incoming.js';
+import { uploadsEndedText } from '../../link/browser-door.js';
 import { createUploads, groupUploads, numberedName, windowsName } from '../../link/uploads.js';
+import { deviceTransferProblem, formatDeviceTransferTitle, formatPastTransferLine } from '../activity.js';
+import { deriveSendState, shareView } from '../share.js';
 
 const MIB = 1024 * 1024;
 
@@ -73,8 +77,7 @@ function fakeMachine(hooks = {}, os = 'linux') {
       return {};
     },
     'fs.remove'({ path }) {
-      files.delete(path);
-      dirs.delete(path);
+      if (!files.delete(path) && !dirs.delete(path)) fail('not_found');
       return {};
     },
   };
@@ -621,6 +624,58 @@ test('trying again after the file took its name does not send it a second time',
   }
 });
 
+test('trying again while the machine is still away keeps to the name that may have arrived', async () => {
+  const sources = { small: ['x', 10], large: ['x', 2 * MIB], folder: ['x/a', 10] };
+  for (const [kind, [path, size]] of Object.entries(sources)) {
+    let down = false;
+    let armed = true;
+    const machine = fakeMachine({
+      before() {
+        if (down) throw offline;
+      },
+      after(c) {
+        if (armed && (c.args.to || (c.args.mode === 'create' && c.args.path)) === '~/x (2)') down = true;
+        if (down) throw offline;
+      },
+    });
+    // Someone else's.
+    if (kind === 'folder') machine.dirs.add('~/x');
+    else machine.files.set('~/x', Buffer.from(bytesOf(size, 7)));
+    const before = [...machine.files.keys()];
+    const { uploads, settled } = start(machine);
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [{ file: fileOf(path.split('/').at(-1), bytesOf(size)), path }] });
+    await settled(id);
+    await uploads.transferControl(id, 'resume');
+    assert.equal((await settled(id)).error.code, 'unreachable', kind);
+    down = false;
+    armed = false;
+    await uploads.transferControl(id, 'resume');
+    const item = await settled(id);
+    assert.deepEqual([item.state, item.path], ['done', '~/x (2)'], kind);
+    assert.deepEqual([...machine.files.keys()], [...before, path.replace('x', '~/x (2)')], kind);
+  }
+});
+
+test('a folder that was sent and could not be checked again is not said to be missing', async () => {
+  const no = { code: 'denied', message: 'No.' };
+  for (const [tool, problem, state] of [['fs.list', offline, 'failed'], ['fs.mkdir', no, 'done']]) {
+    let again = false;
+    const machine = fakeMachine({
+      before(c) {
+        if (again ? c.tool === tool : c.args.path === '~/docs/b') throw again ? problem : no;
+      },
+    });
+    const { uploads, settled } = start(machine);
+    const files = [{ path: 'docs/empty/' }, ...['a', 'b'].map((name) => ({ path: `docs/${name}`, file: fileOf(name, bytesOf(3)) }))];
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
+    assert.equal((await settled(id)).unsent.count, 1);
+    again = true;
+    await uploads.transferControl(id, 'resume');
+    const item = await settled(id);
+    assert.deepEqual([item.state, item.unsent, item.unsure], [state, null, state === 'failed'], tool);
+  }
+});
+
 test('an upload whose size the machine does not confirm is not done', async () => {
   for (const size of [10, 2 * MIB]) {
     for (const answer of [null, {}, { size: size - 1 }]) {
@@ -656,7 +711,7 @@ test('cancelling a folder makes no further folders, and ends as done only when a
   }
 });
 
-test('a role that may write but not look sends everything once, whichever answer is lost', async () => {
+test('a role that may write but not look sends everything whole, whichever answer is lost', async () => {
   const loose = [{ file: fileOf('film', bytesOf(2.5 * MIB)), path: 'film' }];
   const folder = [...loose, { file: fileOf('a', bytesOf(3)), path: 'a' }].map((each) => ({ ...each, path: `trip/${each.path}` }));
   for (const [files, there] of [[loose, ['~/film']], [folder, ['~/trip/a', '~/trip/film']]]) {
@@ -672,7 +727,8 @@ test('a role that may write but not look sends everything once, whichever answer
       const { uploads, settled } = start(machine);
       const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
       assert.equal((await settled(id)).state, 'done', `answer ${lost}`);
-      const arrived = [...machine.files].filter(([path]) => !path.includes('.legion-put-'));
+      // Nobody can say whose a small file is that took the name meanwhile, so it may be there twice.
+      const arrived = [...machine.files].filter(([path]) => !path.includes('.legion-put-') && path !== '~/trip/a (2)');
       assert.deepEqual(arrived.map(([path]) => path).sort(), there, `answer ${lost}`);
       for (const [path, bytes] of arrived) assert.ok(bytes.equals(Buffer.from(bytesOf(path.endsWith('a') ? 3 : 2.5 * MIB))), path);
       more = machine.calls.length > lost;
@@ -886,4 +942,239 @@ test('after a pause the remaining files go first, and the sent ones are checked 
   assert.equal(calls.filter((tool) => tool === 'fs.list').length, 3);
   // The folder itself, and the one file that was gone.
   assert.equal(calls.filter((tool) => tool === 'fs.stat').length, 2);
+});
+
+// Each step of an upload is hit by a fault, and what is on the disk is compared with what the person
+// reads in Activity, on the share screen and in the notification. `UPLOAD_FAULTS=all` tries every
+// fault, older machines and the roles in between, which takes minutes.
+const LOOKING = ['fs.stat', 'fs.read', 'fs.list'];
+const ALL_FAULTS = process.env.UPLOAD_FAULTS === 'all';
+const most = (all, few) => (ALL_FAULTS ? all : few);
+const ROLES = {
+  all: [],
+  'write only': [...LOOKING, 'fs.remove'],
+  ...(ALL_FAULTS && { 'no stat': ['fs.stat'], 'no read': ['fs.read'], 'no remove': ['fs.remove'], 'no look': LOOKING }),
+};
+const SENT = {
+  small: [['a.txt', 10]],
+  large: [['film.mkv', MIB + 9]],
+  folder: [['docs/a.txt', 10], ['docs/sub/film.mkv', MIB + 9], ['docs/empty/', null]],
+  several: [['a.txt', 10], ['docs/b.txt', 10], ['film.mkv', MIB + 9]],
+};
+const SOURCES = Object.fromEntries(
+  Object.entries(SENT).map(([kind, list]) => [
+    kind,
+    list.map(([path, size], i) => (size === null ? { path } : { path, bytes: Buffer.from(bytesOf(size, i + 1)), file: fileOf(path.split('/').at(-1), bytesOf(size, i + 1)) })),
+  ]),
+);
+const HITS = most(['request lost', 'answer lost', 'late', 'none'], ['answer lost']);
+const THEN = ['goes on', 'away', 'refused', 'pause', 'cancel', 'cancel, away', 'sign-out', 'sign-out, away'].filter((then) => ALL_FAULTS || !/goes on|pause|t, away/.test(then));
+const ENDED = ['done', 'failed', 'cancelled'];
+
+async function hitUpload({ kind, role, old, taken, hit, then, at, after = 'retry' }) {
+  const late = [];
+  let away = false;
+  let refused = false;
+  let calls = 0;
+  let happened = false;
+  const deny = (c) => {
+    if (ROLES[role].includes(c.tool)) throw { code: 'denied', message: 'No.' };
+  };
+  const land = (until) => {
+    for (const each of late.splice(0)) {
+      if (each.turn > until) late.push(each);
+      else try { machine.tools[each.tool](each.args); } catch { /* Nobody hears of it. */ }
+    }
+  };
+  const machine = fakeMachine({
+    old,
+    async before(c) {
+      c.turn = calls += 1;
+      land(c.turn);
+      if (away) throw offline;
+      deny(c);
+      if (refused && !happened) {
+        happened = true;
+        throw { code: 'denied', message: 'No.' };
+      }
+      if (c.turn !== at) return;
+      if (hit !== 'answer lost') await next();
+      if (hit === 'late') late.push({ ...c, turn: at + 2 });
+      if (hit !== 'none' && hit !== 'answer lost') throw offline;
+    },
+  });
+  async function call(...args) {
+    const turn = calls + 1;
+    const answer = machine.call(...args);
+    if (hit !== 'answer lost' || turn !== at) return answer;
+    await answer.catch(() => {});
+    await next();
+    throw offline;
+  }
+  const sources = SOURCES[kind];
+  const tops = [...new Set(sources.map(({ path }) => path.split('/')[0]))];
+  const mine = new Map();
+  if (taken) {
+    for (const source of sources) {
+      const [top, ...rest] = source.path.split('/');
+      if (rest.length > 0) machine.dirs.add(`~/${top}`);
+      else machine.files.set(`~/${top}`, Buffer.from(bytesOf(source.bytes.length, 77)));
+    }
+    for (const [path, bytes] of machine.files) mine.set(path, bytes);
+  }
+  const ended = [];
+  const uploads = createUploads({ call, wait: async () => {}, isHeld: (batch) => incoming.holds(batch), onSettled: (items) => ended.push(items) });
+  const incoming = createIncoming({ uploads, hash: () => '#/machines', mayNotify: () => false });
+  incoming.offer(sources.map(({ file, path }) => ({ file, path })));
+  const summary = await incoming.share.pending();
+  let sent = { ids: [] };
+  let cancelled = false;
+  let outAt = null;
+  async function next() {
+    away = then.endsWith('away');
+    refused = then === 'refused';
+    if (then === 'pause') for (const id of sent.ids) await uploads.transferControl(id, 'pause');
+    if (then.startsWith('cancel')) {
+      cancelled = true;
+      incoming.share.discard(summary.id);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    if (then.startsWith('sign-out')) {
+      incoming.clear();
+      uploads.clear();
+      outAt = calls;
+    }
+  }
+  const rest = async (states) => {
+    for (let quiet = 0, seen = -1, turns = 0; quiet < 4; seen = calls) {
+      if ((turns += 1) > 3_000) throw new Error(`It never ends: ${JSON.stringify({ kind, role, old, taken, hit, then, at, after })}`);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const items = await uploads.transfers();
+      quiet = seen === calls && items.every((item) => states.includes(item.state)) ? quiet + 1 : 0;
+    }
+  };
+  const wrong = [];
+  /** Which of the things sent are there, each under the name it was given. */
+  const judge = (items, when) => {
+    const screen = deriveSendState({ summary, send: { ids: sent.ids }, transfers: items, cancelled });
+    const view = shareView(screen, { machine: 'tower', dir: '~', firstName: tops[0], ownFiles: true, deviceNoun: 'browser' });
+    const note = (items.every((item) => ENDED.includes(item.state)) && uploadsEndedText(items)?.title) || '';
+    const say = (why, text) => wrong.push(`${when}: ${why}: "${text}"`);
+    const shared = `${view.title}. ${view.sentence} ${view.detail}`;
+    let allThere = true;
+    let whole = 0;
+    let some = false;
+    items.forEach((item, i) => {
+      const own = sources.filter(({ path }) => path.split('/')[0] === tops[i]);
+      const folder = own[0].path.includes('/');
+      const isThere = ({ path, bytes }, under) => {
+        const inside = [under, ...path.split('/').slice(1)].join('/').replace(/\/$/, '');
+        if (!bytes) return machine.dirs.has(inside);
+        const [, stem, end] = /^(.*?)(\.[a-z]+)$/.exec(inside);
+        return [...machine.files].some(([name, there]) => there.equals(bytes) && !mine.has(name) && name.startsWith(stem) && name.endsWith(end));
+      };
+      const count = own.filter((source) => isThere(source, item.path)).length;
+      const files = own.filter((source) => source.bytes && isThere(source, item.path)).length;
+      if (count === own.length) whole += 1;
+      else allThere = false;
+      if (files > 0) some = true;
+      const line = [formatDeviceTransferTitle(item), item.state, formatPastTransferLine(item), deviceTransferProblem(item, { deviceNoun: 'browser' })].join(' | ');
+      if (item.state === 'done') {
+        if (count < own.length) say('not there', line);
+        if (!folder && !machine.files.get(item.path)?.equals(own[0].bytes)) say('another name', line);
+        return;
+      }
+      const [, least, k] = /(at least )?(\d+) of \d+ sent/.exec(line) || [];
+      if (k !== undefined) {
+        if (least ? count < k : count !== Number(k)) say(`${count} there`, line);
+      } else if (files > 0 && item.state !== 'paused' && !/may have arrived/.test(line)) say(`${count} there`, line);
+    });
+    for (const [text, countOf] of [[shared, screen.kind], [note, 'note']]) {
+      if (!text || countOf === 'paused' || (countOf === 'note' && cancelled)) continue;
+      const [, least, k, n] = /(At least )?(\d+) of (\d+)/.exec(text) || [];
+      if (/^Sent to/.test(text)) {
+        if (!allThere) say('not all there', text);
+      } else if (k !== undefined && Number(n) === items.length && items.length > 1) {
+        if (least ? whole < k : whole !== Number(k)) say(`${whole} there`, text);
+      } else if (k === undefined && some && !/Couldn't reach|[Pp]artly|[Mm]ay|What was already sent/.test(text)) say(`something is there (${countOf})`, text);
+      if (/couldn't be sent|Only partly/.test(text) && allThere) say('all there', text);
+    }
+    for (const { action } of view.bar) {
+      if (action === 'retry' && !incoming.holds(sent.batch)) say('Try again cannot work', shared);
+    }
+    return view;
+  };
+  const copies = () => {
+    const count = (bytes) => [...machine.files].filter(([path, there]) => !path.includes('.legion-') && there.equals(bytes)).length;
+    return sources.some(({ bytes }) => bytes && count(bytes) > 1);
+  };
+  sent = await incoming.share.send({ id: summary.id, machine: 'tower', dir: '~' });
+  await rest([...ENDED, 'paused']);
+  if (outAt !== null) {
+    await rest(ENDED);
+    // Only what was left behind is still taken away.
+    const sends = ({ tool, args }) => tool === 'fs.mkdir' || (tool === 'fs.write' && args.content) || (tool === 'fs.move' && !args.to.includes('.legion-put-'));
+    if ((await uploads.transfers()).length > 0 || ended.length > 0 || machine.calls.slice(outAt).some(sends)) wrong.push('goes on after the sign-out');
+  } else {
+    let items = await uploads.transfers();
+    judge(items, 'first');
+    if (items.some((item) => item.state === 'paused' || item.state === 'failed')) {
+      away = after === 'cancel, away';
+      if (after === 'retry') {
+        for (const { id, state } of items) if (state === 'paused') await uploads.transferControl(id, 'resume');
+        if (items.some((item) => item.state === 'failed') && !cancelled) await incoming.share.send({ id: summary.id, machine: 'tower', dir: '~' });
+      } else {
+        cancelled = true;
+        await incoming.share.discard(summary.id);
+      }
+      await rest(ENDED);
+      items = await uploads.transfers();
+      judge(items, after);
+      if (after === 'retry' && !cancelled && items.some((item) => item.state !== 'done')) wrong.push(`does not arrive: ${JSON.stringify(items.map((item) => item.error))}`);
+    }
+  }
+  for (const [path, bytes] of mine) if (!machine.files.get(path)?.equals(bytes)) wrong.push(`${path} was overwritten`);
+  const mayRead = !ROLES[role].includes('fs.read');
+  if (copies() && mayRead) wrong.push('there twice');
+  return { wrong, calls };
+}
+
+/** As in a browser, and many times faster than what stands in for it. */
+class QuickReader {
+  async readAsDataURL(blob) {
+    this.result = `data:,${Buffer.from(await blob.arrayBuffer()).toString('base64')}`;
+    this.onload();
+  }
+}
+
+test('whatever goes wrong at whichever step of an upload, what the person reads is true', async (t) => {
+  globalThis.FileReader = QuickReader;
+  t.after(() => delete globalThis.FileReader);
+  const problems = new Map();
+  for (const kind of most(Object.keys(SENT), ['several'])) {
+    for (const role of Object.keys(ROLES)) {
+      for (const old of most([false, true], [false])) {
+        for (const taken of most([false, true], [true])) {
+          const { calls } = await hitUpload({ kind, role, old, taken, hit: 'none', then: 'goes on', at: 0 });
+          const jobs = [];
+          for (const hit of HITS) {
+            for (const then of THEN) {
+              for (const after of then.startsWith('cancel') || then.startsWith('sign') || then === 'goes on' ? ['retry'] : most(['retry', 'cancel', 'cancel, away'], ['cancel'])) {
+                for (let at = 1; at <= calls; at += 1) jobs.push({ kind, role, old, taken, hit, then, at, after });
+              }
+            }
+          }
+          while (jobs.length > 0) {
+            await Promise.all(
+              jobs.splice(0, 50).map(async (each) => {
+                const { wrong } = await hitUpload(each);
+                for (const one of wrong) problems.set(one, JSON.stringify(each));
+              }),
+            );
+          }
+        }
+      }
+    }
+  }
+  assert.deepEqual([...problems], []);
 });

@@ -86,11 +86,10 @@ export function createIncoming({
       // Another drop may take the place of this share while it waits below.
       const sending = held;
       const again = sending.sent?.machine === machine && sending.sent.dir === dir;
-      for (const item of await uploadsOf(sending)) {
-        if (sending.gone) break;
-        if (again && item.state === 'failed') await uploads.transferControl(item.id, 'resume');
-        if (!again && item.state !== 'done') await uploads.transferControl(item.id, 'cancel');
-      }
+      const items = await uploadsOf(sending);
+      if (sending.gone) throw notHeld();
+      const unfinished = items.filter(({ state }) => (again ? state === 'failed' : state !== 'done'));
+      await Promise.all(unfinished.map(({ id: each }) => uploads.transferControl(each, again ? 'resume' : 'cancel')));
       if (sending.gone) throw notHeld();
       if (!again) {
         const { ids, batch } = await uploads.upload({ machine, dir, files: sending.files });
@@ -102,10 +101,11 @@ export function createIncoming({
 
     async discard(id) {
       if (held?.id !== id) return;
-      for (const item of await uploadsOf(letGo())) {
-        // A folder that arrived in part stays listed as that, and can still be tried again.
-        if (!item.unsent && item.state !== 'done' && item.state !== 'cancelled') await uploads.transferControl(item.id, 'cancel');
-      }
+      const items = await uploadsOf(letGo());
+      // A folder that arrived in part stays listed as that, and can still be tried again.
+      const left = items.filter((item) => !item.unsent && item.state !== 'done' && item.state !== 'cancelled');
+      // All at once: while one waits for its machine, the others would go on.
+      await Promise.all(left.map((item) => uploads.transferControl(item.id, 'cancel')));
     },
 
     watch(listener) {

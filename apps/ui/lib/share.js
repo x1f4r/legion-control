@@ -259,6 +259,9 @@ function reasonOf(t) {
   return err?.reason || err?.details?.reason || null;
 }
 
+/** Whether this device can no longer read what `transfer` was to send, so that trying again cannot help. */
+export const isSourceGone = (transfer) => reasonOf(transfer) === 'share_source_gone';
+
 /** `count` is how many there are when `names` are not all of them. */
 function listNames(names, count = names.length) {
   const shown = names.slice(0, MAX_LISTED_NAMES);
@@ -279,9 +282,10 @@ function isNumbered({ original, saved }) {
 /**
  * Reads where a sent share stands from the device's transfer list. `send` is `{ ids, machine, dir }`
  * (item order). Returns `{ kind, ... }` with kind one of: sending, paused, wifi, paused_android,
- * done, unreachable, denied, view_only, failed, gone, partial, stopped, no_space.
+ * done, unreachable, denied, view_only, failed, gone, partial, stopped, no_space. Once the person
+ * `cancelled` it, it only ends: nothing of it is held any more that could be sent again.
  */
-export function deriveSendState({ summary = null, send, transfers = [], targetStatus = 'on', canWrite = null } = {}) {
+export function deriveSendState({ summary = null, send, transfers = [], targetStatus = 'on', canWrite = null, cancelled: calledOff = false } = {}) {
   const ids = Array.isArray(send?.ids) ? send.ids : [];
   const byId = new Map((Array.isArray(transfers) ? transfers : []).map((t) => [t?.id, t]));
   const members = ids.map((id) => byId.get(id)).filter(Boolean);
@@ -299,15 +303,17 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
     0,
   );
   const sizeKnown = summary ? Boolean(summary.sizeKnown) : true;
-  const base = { n, k, totalBytes, sentBytes, sizeKnown: sizeKnown && totalBytes > 0 };
+  const unsure = [...failed, ...cancelled].some((t) => t.unsure);
+  const base = { n, k, totalBytes, sentBytes, sizeKnown: sizeKnown && totalBytes > 0, unsure };
   // Of a single folder, its files count.
   const [folder] = n === 1 ? members : [];
   if (folder?.unsent) Object.assign(base, { k: folder.unsent.total - folder.unsent.count, n: folder.unsent.total });
 
   if (active.length > 0 || missing > 0 || members.length === 0) {
-    const running = active.filter((t) => t.state === 'running' || t.state === 'queued' || t.state === 'cancelling');
-    if (running.length === 0 && active.length > 0) {
-      const reasons = active.map((t) => t.pausedReason || 'user');
+    const running = active.filter((t) => t.state === 'running' || t.state === 'queued');
+    const paused = active.filter((t) => t.state === 'paused');
+    if (!calledOff && running.length === 0 && paused.length > 0) {
+      const reasons = paused.map((t) => t.pausedReason || 'user');
       if (reasons.includes('fgs_timeout')) return { ...base, kind: 'paused_android' };
       if (reasons.includes('wifi_only')) return { ...base, kind: 'wifi' };
       if (reasons.includes('stalled')) return { ...base, kind: 'unreachable', resumable: true };
@@ -323,12 +329,14 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
       }, 0);
       return { ...base, kind: 'sending', preparing: true, preparedBytes };
     }
-    const stopping = active.length > 0 && active.every((t) => t.state === 'cancelling');
+    const stopping = calledOff || (active.length > 0 && active.every((t) => t.state === 'cancelling'));
     return { ...base, kind: 'sending', preparing: false, stopping, waiting: targetStatus === 'off' || targetStatus === 'silent' };
   }
 
-  if (failed.length > 0) {
-    if (failed.some((t) => reasonOf(t) === 'share_source_gone')) return { ...base, kind: 'gone' };
+  if (failed.length > 0 && !calledOff) {
+    const inPart = k > 0 || failed.some((t) => t.unsent);
+    const readable = failed.filter((t) => !isSourceGone(t));
+    if (readable.length === 0 && !inPart) return { ...base, kind: 'gone' };
     const noSpace = failed.find((t) => reasonOf(t) === 'no_space');
     if (noSpace) {
       const index = ids.indexOf(noSpace.id);
@@ -336,7 +344,7 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
       return { ...base, kind: 'no_space', name };
     }
     // Of a folder, some files may have arrived.
-    if (k > 0 || failed.some((t) => t.unsent)) {
+    if (inPart) {
       const names = failed.flatMap((t) => t.unsent?.names || [summary?.items?.[ids.indexOf(t.id)]?.name || t.name]);
       const count = failed.reduce((sum, t) => sum + (t.unsent?.count || 1), 0);
       return {
@@ -346,18 +354,25 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
         failedCount: count,
         // It names the one file, or why the machine takes no more.
         error: names.length === 0 || (count === 1 && errorOf(failed[0])?.named) ? errorOf(failed[0]) : null,
+        final: readable.length === 0,
       };
     }
-    const codes = failed.map((t) => String(errorOf(t)?.code || '').toLowerCase());
+    const codes = readable.map((t) => String(errorOf(t)?.code || '').toLowerCase());
+    if (codes[unsure ? 'some' : 'every']((c) => UNREACHABLE_CODES.has(c))) return { ...base, kind: 'unreachable' };
+    if (unsure) return { ...base, kind: 'failed', error: errorOf(readable.find((t) => t.unsure) || readable[0]) };
     if (codes.every((c) => c === 'denied')) {
       return { ...base, kind: canWrite === false ? 'view_only' : 'denied' };
     }
-    if (codes.every((c) => UNREACHABLE_CODES.has(c))) return { ...base, kind: 'unreachable' };
-    return { ...base, kind: 'failed', error: errorOf(failed[0]) };
+    return { ...base, kind: 'failed', error: errorOf(readable[0]) };
   }
 
-  // Of several things, a folder may have arrived in part.
-  if (cancelled.length > 0) return { ...base, kind: 'stopped', inPart: n > 1 && cancelled.some((t) => t.unsent) };
+  const ended = [...failed, ...cancelled];
+  if (ended.length > 0) {
+    // Of several things, a folder may have arrived in part.
+    const several = ids.length > 1 || Boolean(summary?.items?.[0]?.folder);
+    const unknown = unsure && base.k === 0;
+    return { ...base, kind: 'stopped', inPart: several && (unknown || (ids.length > 1 && ended.some((t) => t.unsent))) };
+  }
 
   const renamed = done.flatMap((t) => {
     const original = summary?.items?.[ids.indexOf(t.id)]?.name;
@@ -408,9 +423,15 @@ export function shareView(screen, ctx = {}) {
   const problem = (title, sentence, bar, extra = {}) =>
     Object.assign(view, { title, sentence, bar, tone: 'bad', announce: title, assertive: true, back: 'hide', ...extra });
   const final = { back: 'close' };
+  const elsewhere = [
+    { action: 'cancel', label: 'Cancel' },
+    ...(ctx.onlyMachine ? [] : [{ action: 'choose_machine', label: 'Change machine', primary: true }]),
+  ];
   // Nothing went wrong: there is only nothing to do here.
   const nothing = { ...final, tone: 'neutral' };
 
+  // What the last answer was missing for may be there too.
+  const atLeast = screen?.unsure ? 'At least ' : '';
   const reason = () =>
     plainErrorMessage(screen.error, 'Something went wrong on this machine.', {
       technical: Boolean(ctx.technical),
@@ -547,7 +568,7 @@ export function shareView(screen, ctx = {}) {
         detail: details.join(' '),
         tone: 'good',
         bar: [
-          { action: 'show_files', label: 'Show in Files' },
+          ...(ctx.canList === false ? [] : [{ action: 'show_files', label: 'Show in Files' }]),
           { action: 'done', label: 'Done', primary: true },
         ],
         back: 'done',
@@ -564,19 +585,13 @@ export function shareView(screen, ctx = {}) {
       return problem(
         `This ${noun} can't add files to ${folder} on ${machine}`,
         ctx.role ? `Its access there: ${shortAccess(ctx.role)}.` : '',
-        [
-          { action: 'cancel', label: 'Cancel' },
-          { action: 'choose_machine', label: 'Change machine', primary: true },
-        ],
+        elsewhere,
       );
     case 'view_only':
-      return problem(`This ${noun} can only look at ${machine}`, '', [
-        { action: 'cancel', label: 'Cancel' },
-        { action: 'choose_machine', label: 'Change machine', primary: true },
-      ]);
+      return problem(`This ${noun} can only look at ${machine}`, '', elsewhere);
     case 'failed':
       return problem(
-        `Couldn't send to ${machine}`,
+        screen.unsure ? `May not have arrived on ${machine}` : `Couldn't send to ${machine}`,
         reason(),
         [
           { action: 'cancel', label: 'Cancel' },
@@ -585,21 +600,29 @@ export function shareView(screen, ctx = {}) {
         { code: ctx.technical ? screen.error?.code || '' : '' },
       );
     case 'gone':
-      if (ctx.ownFiles) {
-        return problem('These files are no longer where they were', '', [], final);
-      }
-      return problem('These files can no longer be read', 'Share them again from the app you were in.', [], final);
+      return problem(
+        'These files can no longer be read',
+        ctx.ownFiles ? 'Choose them again.' : 'Share them again from the app you were in.',
+        [],
+        final,
+      );
     case 'partial':
       return problem(
-        screen.k > 0 ? `${screen.k} of ${screen.n} sent` : `Only partly sent to ${machine}`,
-        screen.error ? reason() : `${listNames(screen.failedNames || [], screen.failedCount)} couldn't be sent.`,
-        [
-          { action: 'done', label: 'Done' },
-          { action: 'retry', label: 'Try again', primary: true },
-        ],
+        screen.k > 0 ? `${atLeast}${screen.k} of ${screen.n} sent` : `${screen.unsure ? 'At least' : 'Only'} partly sent to ${machine}`,
+        screen.error
+          ? reason()
+          : `${listNames(screen.failedNames || [], screen.failedCount)} ${screen.unsure ? 'may not have arrived' : "couldn't be sent"}.`,
+        screen.final
+          ? [{ action: 'done', label: 'Done', primary: true }]
+          : [
+              { action: 'done', label: 'Done' },
+              { action: 'retry', label: 'Try again', primary: true },
+            ],
+        screen.final ? final : {},
       );
     case 'stopped': {
-      const stay = screen.k > 0 ? `${screen.k} of ${screen.n} were already sent and stay on ${machine}.` : '';
+      let stay = screen.unsure ? `It may already be on ${machine}.` : '';
+      if (screen.k > 0) stay = `${atLeast}${screen.k} of ${screen.n} were already sent and stay on ${machine}.`;
       return Object.assign(view, {
         title: 'Stopped',
         sentence: screen.inPart ? `What was already sent stays on ${machine}.` : stay,

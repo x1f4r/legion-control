@@ -43,6 +43,10 @@
  * @property {'user' | 'wifi_only' | 'background' | 'fgs_timeout' | 'stalled'} [pausedReason] - Why a paused transfer waits.
  * @property {string} [batch] - Batch of uploads started together (a share, or several picked files):
  *   its members post one notification between them when the last one ends.
+ * @property {{ names: string[], count: number, total: number } | null} [unsent] - Of a folder that
+ *   ended with only some of its files there: how many are not, and the names of those refused.
+ * @property {boolean} [unsure] - True when it ended without an answer to its last step, so that more
+ *   may have arrived than is known.
  * @property {'preparing' | 'sending'} [phase] - While an upload runs: `preparing` is the check of the
  *   file before any byte is sent (`bytes_done` stays 0), then `sending`.
  * @property {number} [phase_bytes] - Bytes of the file checked so far while `phase` is `preparing`.
@@ -125,15 +129,3 @@
  *   Trigger light native tactile feedback (`'tick'` for state transitions, `'tap'` reserved).
  *   Present only on Android and iOS/iPadOS; absent on desktop and browser.
  */
-
-export const DEVICE_TRANSFER_STATES = Object.freeze([
-  'queued',
-  'running',
-  'paused',
-  'cancelling',
-  'done',
-  'failed',
-  'cancelled',
-]);
-
-export const DEVICE_TRANSFER_ACTIONS = Object.freeze(['pause', 'resume', 'cancel']);

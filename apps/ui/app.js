@@ -521,7 +521,7 @@ function App() {
         ? plainErrorMessage(errObj, '', { technical: Boolean(settingsRef.current?.technical), deviceNoun })
         : '';
       const detail = detailText ? ` ${detailText}` : '';
-      if (isAnswerLost(item.error)) return `${name} may not have been ${verb.toLowerCase()}ed.${detail}`;
+      if (item.unsure || isAnswerLost(item.error)) return `${name} may not have been ${verb.toLowerCase()}ed.${detail}`;
       return `${verb} of ${name} failed.${detail}`;
     }
     return `${failedList.length} transfers failed.`;

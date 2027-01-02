@@ -430,8 +430,8 @@ export function createFolderChangesStore({
     const newlyCompletedUploads = [];
     for (const item of list) {
       if (!item || item.direction !== 'upload' || !item.id) continue;
-      // Of a folder that failed, some files are there.
-      if ((item.state === 'done' || item.unsent) && prevStates.get(item.id) !== item.state) {
+      // Of a folder that failed, some files are there, and what nobody could tell may be.
+      if ((item.state === 'done' || item.unsent || item.unsure) && prevStates.get(item.id) !== item.state) {
         newlyCompletedUploads.push(item);
       }
     }
