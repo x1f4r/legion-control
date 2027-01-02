@@ -28,6 +28,7 @@ import {
   transferProgressWord,
 } from '../lib/activity.js';
 import { ACTION_TIMEOUT_MS, callWithTimeout, DETAIL_TIMEOUT_MS, READ_TIMEOUT_MS } from '../lib/fleet.js';
+import { plainErrorMessage } from '../lib/errors.js';
 import { baseFileName, revealLabel } from '../lib/files.js';
 import { formatBytes, formatElapsed } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
@@ -124,11 +125,11 @@ export function useLiveTransferPolling(jobs, link, reload, key = '') {
 
 /**
  * Runs what a button asked for, and gives the notice for when it did not work. That one stays until
- * it is read or the next try: the list loading again says nothing about it. Whoever has left the
- * screen by then hears `late` and the reason at the edge of the window.
+ * it is read or the next try: the list loading again says nothing about it. It says `title` and the
+ * reason, and so does the edge of the window to whoever has left the screen by then.
  */
-export function useAction() {
-  const [error, setError] = useState(null);
+export function useAction(technical = false) {
+  const [failure, setFailure] = useState(null);
   const hereRef = useRef(true);
   useEffect(
     () => () => {
@@ -136,16 +137,19 @@ export function useAction() {
     },
     [],
   );
-  async function run(act, late) {
-    setError(null);
+  async function run(act, title) {
+    setFailure(null);
     try {
       await act();
     } catch (err) {
-      if (hereRef.current) setError(err);
-      else sayLate(late, err);
+      if (hereRef.current) setFailure({ title, error: err });
+      else sayLate(title, err);
     }
   }
-  return [run, error ? html`<${Notice} error=${error} onDismiss=${() => setError(null)} />` : null];
+  if (!failure) return [run, null];
+  const { title, error } = failure;
+  const why = plainErrorMessage(error, '', { technical });
+  return [run, html`<${Notice} title=${title} error=${error} hint=${why} technical=${true} onDismiss=${() => setFailure(null)} />`];
 }
 
 /** Stops a job. One that holds on through it is still running, and that is no success. */
@@ -156,7 +160,7 @@ export async function stopJob(link, id, on) {
 
 /** What to say about a job that could not be stopped, once its list is gone. */
 export function notStopped(job, machine) {
-  return `Could not stop ${friendlyJobName(job)} on ${machine}.`;
+  return `Could not stop ${friendlyJobName(job, 100)} on ${machine}.`;
 }
 
 /** The answer about one job names its command in another way than the list does. */
@@ -214,7 +218,7 @@ export function ActivityDetail({
   const [status, setStatus] = useState(null);
   const [log, setLog] = useState({ text: '', start: 0, loaded: false });
   const [error, setError] = useState(null);
-  const [act, actionNotice] = useAction();
+  const [act, actionNotice] = useAction(technical);
   const [stopping, setStopping] = useState(false);
   const [fetchingEarlier, setFetchingEarlier] = useState(false);
   const readerRef = useRef(null);
@@ -258,10 +262,10 @@ export function ActivityDetail({
       clearTimer();
       let wait = DETAIL_POLL_MS;
       try {
-        const [answer, output] = await Promise.allSettled([
-          callWithTimeout(link, 'job.status', { id: jobId }, { on }, READ_TIMEOUT_MS),
-          reader.follow(),
-        ]);
+        const asked = callWithTimeout(link, 'job.status', { id: jobId }, { on }, READ_TIMEOUT_MS);
+        // The first answer shows at once, also when the output takes its time.
+        asked.then((st) => alive && setStatus((prev) => prev || st)).catch(() => {});
+        const [answer, output] = await Promise.allSettled([asked, reader.follow()]);
         if (!alive) return;
         if (answer.status === 'rejected') throw answer.reason;
         const st = answer.value;
@@ -472,7 +476,7 @@ function jobWord(job, technical) {
 }
 
 function jobTitle(job, technical) {
-  return technical ? job.command || job.name || job.id : friendlyJobName(job);
+  return technical ? job.command || job.name || job.id : friendlyJobName(job, Infinity);
 }
 
 /** How something past went stands in one place on every row: in front of when it was. */
@@ -541,7 +545,7 @@ export function ActivityRow({
         href=${href}
         aria-current=${selected ? 'true' : undefined}
         aria-label=${[title, live ? '' : word.label, sub, reason].filter(Boolean).join(', ')}
-        title=${technical ? title : friendlyJobName(job, Infinity)}
+        title=${title}
       >
         <span class="body">
           <${FittedTitle} title=${title} technical=${technical} before=${beforeTitle} after=${afterTitle} />
@@ -683,11 +687,11 @@ export function ActivityGroups({
   if (groups === null) return html`<${Loading} label="Loading activity" />`;
   if (groups.length === 0) return html`<${Empty} title=${emptyText} action=${emptyAction}>${emptyHint}<//>`;
 
-  // Only file names are fitted against their neighbours, so the part that differs stays in sight.
+  // Names are fitted against their neighbours, so the part that differs stays in sight.
   const nameOf = (item) => {
     if (!item) return null;
     if (item._transfer) return formatDeviceTransferTitle(item._transfer, technical);
-    return item.kind === 'transfer' ? jobTitle(item, technical) : null;
+    return jobTitle(item, technical);
   };
 
   return html`
@@ -750,7 +754,7 @@ function searchText(item, technical) {
         item._transfer.machine,
         friendlyDeviceTransferState(item._transfer, technical).label,
       ]
-    : [friendlyJobName(item), item.machine, jobWord(item, technical).label, technical && item.command];
+    : [friendlyJobName(item, Infinity), item.machine, jobWord(item, technical).label, technical && item.command];
   const state = isActiveJob(item) ? 'Running' : item.state === 'succeeded' ? 'Finished' : '';
   return [...words, state].filter(Boolean).join(' ').toLowerCase();
 }
@@ -779,8 +783,8 @@ export function ActivityView({
 }) {
   // What each machine last said, and how its last answer went: `{ jobs, truncated, error }`.
   const [answers, setAnswers] = useState({});
+  const [answered, setAnswered] = useState(null);
   const [settled, setSettled] = useState(false);
-  const [act, actionNotice] = useAction();
   const [deepening, setDeepening] = useState(false);
   const { filter = '', depth = 0 } = view.use('list');
   const flights = useRef(new Map());
@@ -789,6 +793,7 @@ export function ActivityView({
   const firstShownRef = useRef(0);
   const localNode = nodeInfo?.node || 'this node';
   const technical = Boolean(settings?.technical);
+  const [act, actionNotice] = useAction(technical);
   const canCancel = allowedSet ? allowedSet.has('job.cancel') : true;
   const canControlTransfers = typeof link?.transferControl === 'function';
 
@@ -836,7 +841,7 @@ export function ActivityView({
   useEffect(() => {
     let isLast = true;
     load(targetNames).then(() => {
-      if (isLast) setSettled(true);
+      if (isLast) setAnswered(targetKey);
     });
     return () => {
       isLast = false;
@@ -844,6 +849,12 @@ export function ActivityView({
       flights.current.clear();
     };
   }, [targetKey, localNode, route.jobId, transferStartSeq]);
+
+  // A machine that is still being looked for may have something to add.
+  const isAsking = (snapshot?.machines || []).some((m) => m.asking && !m.unanswered);
+  useEffect(() => {
+    if (answered === targetKey && !isAsking) setSettled(true);
+  }, [answered, targetKey, isAsking]);
 
   const jobs = useMemo(() => {
     const known = targetNames.map((name) => answers[name]?.jobs).filter(Boolean);
@@ -1030,7 +1041,7 @@ export function ActivityView({
       rightTitle=${selected
         ? html`
             <span class="pane-title-words" data-tauri-drag-region>
-              <span class="pane-title-text" data-tauri-drag-region>${selected.state ? html`<${MachineName} name=${friendlyJobName(selected)} />` : 'Activity'}</span>
+              <span class="pane-title-text" data-tauri-drag-region>${selected.state ? html`<${MachineName} name=${friendlyJobName(selected, Infinity)} />` : 'Activity'}</span>
               <span class="machine-state" data-tauri-drag-region>${selected.machine}</span>
             </span>
           `

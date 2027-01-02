@@ -297,6 +297,9 @@ test('splitNameEnding handles normal files, extensionless names, dotfiles, and m
   const s4 = splitNameEnding(dotWithExt);
   assert.equal(dotWithExt.slice(s4.dotIndex).join(''), '.local');
   assert.equal(dotWithExt.slice(s4.endingStart).join(''), 'oduction.local');
+
+  // A dot in the middle of a command or a sentence starts no ending.
+  assert.equal(splitNameEnding(toGraphemes('tar czf all.tar.gz /home/me/photos')).dotIndex, -1);
 });
 
 test('shared lead >= 10 dims snapped to natural break even when full name fits', () => {

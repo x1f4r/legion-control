@@ -92,7 +92,7 @@ function MachineActivityTab({
   const [jobs, setJobs] = useState(null);
   const [truncated, setTruncated] = useState(false);
   const [error, setError] = useState(null);
-  const [act, actionNotice] = useAction();
+  const [act, actionNotice] = useAction(technical);
   const flightRef = useRef(null);
   const on = machine.name;
   const canCancel = allowedSet ? allowedSet.has('job.cancel') : true;
