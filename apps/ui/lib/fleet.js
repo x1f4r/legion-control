@@ -158,6 +158,7 @@ export function serializeFleetCache(node, machines, now = Date.now()) {
       version: m.version || null,
       build: m.build || null,
       canWake: Boolean(m.canWake),
+      byHand: m.byHand || '',
       reachable: Boolean(m.reachable),
       lastSeenAt: typeof m.lastSeenAt === 'number' ? m.lastSeenAt : null,
       lastCheckedAt: typeof m.lastCheckedAt === 'number' ? m.lastCheckedAt : now,
@@ -206,6 +207,7 @@ export function hydrateFleetCache(cached, expectedNode = null) {
         system: m.system || null,
         latencyMs: null,
         canWake: Boolean(m.canWake),
+        byHand: m.byHand || '',
         lastSeenAt: typeof m.lastSeenAt === 'number' ? m.lastSeenAt : null,
         lastCheckedAt:
           typeof m.lastCheckedAt === 'number'
@@ -226,7 +228,7 @@ export function hydrateFleetCache(cached, expectedNode = null) {
   };
 }
 
-function makeEntry(name, isLocal, listed, prev, { isLocalComputer = false, nodeNamePending = false } = {}) {
+function makeEntry(name, isLocal, prev, { isLocalComputer = false, nodeNamePending = false } = {}) {
   const keepLive = prev && !prev.fromCache && prev.status === 'answering';
   const keepOff = prev && prev.status === 'offline' && !isLocal;
   return {
@@ -252,13 +254,8 @@ function makeEntry(name, isLocal, listed, prev, { isLocalComputer = false, nodeN
     build: prev?.build || null,
     system: prev?.system || null,
     latencyMs: keepLive ? prev.latencyMs ?? null : null,
-    canWake: Boolean(
-      listed
-        ? listed.mac || (Array.isArray(listed.wake_via) && listed.wake_via.length > 0)
-        : prev?.canWake,
-    ),
-    // Its entry in fleet.toml says more than an address, so no form here can change it.
-    byHand: listed ? Boolean(listed.via || listed.systems?.length > 1 || listed.systems?.[0]?.via === 'command') : Boolean(prev?.byHand),
+    canWake: Boolean(prev?.canWake),
+    byHand: prev?.byHand || '',
     lastSeenAt: typeof prev?.lastSeenAt === 'number' ? prev.lastSeenAt : null,
     lastCheckedAt: typeof prev?.lastCheckedAt === 'number' ? prev.lastCheckedAt : null,
     sys: keepLive ? prev.sys || null : null,
@@ -345,7 +342,7 @@ export async function refreshFleetProgressive({
   if (here && !map.has(here)) {
     map.set(
       here,
-      makeEntry(here, true, null, null, {
+      makeEntry(here, true, null, {
         isLocalComputer: localIsDesktop,
         nodeNamePending: localPending,
       }),
@@ -403,7 +400,7 @@ export async function refreshFleetProgressive({
     if (prevKey && prevKey !== realName) {
       map.delete(prevKey);
     }
-    const base = existingReal || pendingEntry || makeEntry(realName, true, null, null);
+    const base = existingReal || pendingEntry || makeEntry(realName, true, null);
     const reachable = Boolean(pendingEntry?.reachable || existingReal?.reachable);
     const status =
       pendingEntry?.status === 'answering' || existingReal?.status === 'answering'
@@ -449,7 +446,7 @@ export async function refreshFleetProgressive({
     const isSelected = key === here;
     const prev =
       map.get(key) ||
-      makeEntry(key, isSelected, null, null, {
+      makeEntry(key, isSelected, null, {
         isLocalComputer: isSelected && localIsDesktop,
         nodeNamePending: isSelected && localPending,
       });
@@ -620,7 +617,7 @@ export async function refreshFleetProgressive({
   // A list that did not come does not say that the machines are gone.
   const fleetList = listAnswer || {
     node: here,
-    machines: Array.from(map.values(), (m) => ({ name: m.name, this_node: m.name === here, mac: m.canWake })),
+    machines: Array.from(map.values(), (m) => ({ name: m.name, this_node: m.name === here, mac: m.canWake, via: m.byHand })),
   };
 
   // If the link learned the local node's real name during fleet.list (or a local-pipe fleet.list
@@ -682,14 +679,13 @@ export async function refreshFleetProgressive({
     if (isSelected) {
       map.set(name, {
         ...(prev ||
-          makeEntry(name, true, listed, null, {
+          makeEntry(name, true, null, {
             isLocalComputer: localIsDesktop,
             nodeNamePending: localPending,
           })),
         thisNode: true,
         isLocalComputer: localIsDesktop,
         nodeNamePending: localPending,
-        canWake: Boolean(listed.mac || (listed.wake_via && listed.wake_via.length > 0)),
       });
       if (answeredByPeer && !localPending) {
         // Selected node did not answer `fleet.list`; probe it like any peer so if it is off it
@@ -698,20 +694,25 @@ export async function refreshFleetProgressive({
       }
     } else if (isAnsweringPeer) {
       map.set(name, {
-        ...makeEntry(name, false, listed, prev),
+        ...makeEntry(name, false, prev),
         thisNode: false,
         isLocalComputer: false,
         nodeNamePending: false,
-        canWake: Boolean(listed.mac || (listed.wake_via && listed.wake_via.length > 0)),
       });
     } else {
-      const nextEntry = makeEntry(name, false, listed, prev);
+      const nextEntry = makeEntry(name, false, prev);
       nextEntry.thisNode = false;
       nextEntry.isLocalComputer = false;
       nextEntry.nodeNamePending = false;
       map.set(name, nextEntry);
       remoteNames.push(name);
     }
+    const isSpecial = listed.via || listed.systems?.length > 1 || listed.systems?.[0]?.via === 'command';
+    Object.assign(map.get(name), {
+      canWake: Boolean(listed.mac || listed.wake_via?.length > 0),
+      // Whose fleet.toml says more about it than an address, so that no form here can change it.
+      byHand: isSpecial ? answeringNode : '',
+    });
   }
   emit();
 

@@ -277,10 +277,9 @@ export function MachineAway({ machine, allowedSet, wakePending, technical = fals
   if (!canWake) {
     const setUp = { label: 'Set up waking', href: routeHref({ section: 'actions', action: 'add-machine', item: name }) };
     const canAdd = allowedSet?.has('fleet.add');
-    const here = canAdd && allowedSet.has('config.read') && !machine.byHand;
     return html`
-      <${Empty} title=${title} action=${here && setUp}>
-        ${last} Waking it from here is not set up.${canAdd && !here ? ' Its wake address has to be added to fleet.toml by hand.' : ''}
+      <${Empty} title=${title} action=${canAdd && allowedSet.has('config.read') && !machine.byHand && setUp}>
+        ${last} Waking it from here is not set up.${canAdd && machine.byHand ? ` Its wake address has to be added by hand, in fleet.toml on ${machine.byHand}.` : ''}
       <//>
     `;
   }

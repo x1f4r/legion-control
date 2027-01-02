@@ -394,7 +394,7 @@ manageTest('waking is set up only where it can be, and else it says where', {}, 
   // Two systems: nothing here can change that, so nothing is offered.
   await mock('mock.js', "target: 'nas.example' }", "target: 'nas.example' }, { name: 'windows', via: 'ssh', target: 'nas.example' }");
   await openNas();
-  await page.getByText('Its wake address has to be added to fleet.toml by hand.').waitFor();
+  await page.getByText('Its wake address has to be added by hand, in fleet.toml on tower.').waitFor();
   assert.equal(await setUp.count(), 0);
   await open('add-machine');
   await button(/^nas/).click();

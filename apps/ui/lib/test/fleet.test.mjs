@@ -36,6 +36,7 @@ test('serializeFleetCache keeps only non-secret machine fields and hydrateFleetC
         system: null,
         version: null,
         canWake: true,
+        byHand: 'tower',
         lastSeenAt: 1699990000000,
       },
     ],
@@ -59,6 +60,7 @@ test('serializeFleetCache keeps only non-secret machine fields and hydrateFleetC
   assert.equal(hydrated.machines[1].status, 'offline');
   assert.equal(hydrated.machines[1].asking, false);
   assert.equal(hydrated.machines[1].canWake, true);
+  assert.equal(hydrated.machines[1].byHand, 'tower');
   assert.equal(hydrated.machines[1].lastSeenAt, 1699990000000);
 
   // Different node does not reuse another node's cached fleet.
@@ -280,7 +282,7 @@ test('a device that reaches nothing keeps what it knew, says so, and sees every 
     const up = new Set();
     const link = partlyUp(up, { app });
     let last = null;
-    const before = [known('tower'), known('pi', { canWake: true }), known('nas')];
+    const before = [known('tower'), known('pi', { canWake: true }), known('nas', { byHand: 'tower' })];
     await assert.rejects(
       refreshFleetProgressive({ link, localNode: 'tower', initialMachines: before, onUpdate: (snap) => { last = snap; } }),
       { code: 'unreachable', message: 'No machine can be reached right now.', details: { reason: 'cut_off' } },
@@ -291,6 +293,7 @@ test('a device that reaches nothing keeps what it knew, says so, and sees every 
     // They were on, and nobody hears them now.
     assert.ok(last.machines.every((m) => m.unanswered && !isOn(m)));
     assert.equal(last.machines.find((m) => m.name === 'pi').canWake, true);
+    assert.deepEqual(last.machines.map((m) => m.byHand).sort(), ['', '', 'tower']);
 
     ['tower', 'pi'].forEach((name) => up.add(name));
     const back = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines: last.machines });
