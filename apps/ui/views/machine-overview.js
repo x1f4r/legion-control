@@ -4,7 +4,7 @@
 // after three quiet minutes, and nothing after fifteen until the next click, key or touch.
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { canAskAgain, Choices, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace } from './common.js';
+import { Choices, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace, UnreadNotice, useCutOff } from './common.js';
 import { ActivityRow, notStopped, useAction } from './activity.js';
 import { sayLate } from './kept.js';
 import { formatFriendlyRelativeTime } from '../lib/activity.js';
@@ -164,12 +164,13 @@ export function MachineState({ machine, link = null }) {
     return () => statusListeners.delete(listener);
   }, [name]);
   const paused = status?.mode === 'paused';
-  const stale = Boolean(status?.stale) && !paused;
+  const stale = Boolean(status?.stale || machine.unanswered) && !paused;
   const now = useNow(stale, link);
+  const saidWhy = Boolean(useCutOff());
   const text = paused
     ? pausedWords()
     : stale
-      ? formatStaleLine(status.lastFreshAt, now)
+      ? formatStaleLine(status?.lastFreshAt || machine.lastSeenAt, now, { saidWhy })
       : formatOverviewStateLine(status?.sys || machine.sys, { busy: machine.busy });
   return html`
     <span class="machine-state" role=${paused || stale ? 'status' : undefined} title=${text} data-tauri-drag-region>${text}</span>
@@ -1084,6 +1085,11 @@ export function OverviewTab({
   }, []);
 
   const statusNow = useNow(stale && mode !== 'paused', link);
+  const saidWhy = Boolean(useCutOff());
+  const isHeard = !machine.unanswered;
+  useEffect(() => {
+    if (isHeard && stale) pollerRef.current?.refreshNow({ full: true });
+  }, [isHeard]);
 
   const facts = machineFacts(machine, sys, technical);
 
@@ -1146,7 +1152,7 @@ export function OverviewTab({
     .filter((reason) => reason?.source !== 'job' || jobsSource.length === 0)
     .map(technical ? formatBusyReasonLine : busyReasonLabel)
     .filter(Boolean);
-  const statusLine = paused ? pausedWords() : showStale ? formatStaleLine(lastFreshAt || null, statusNow) : null;
+  const statusLine = paused ? pausedWords() : showStale ? formatStaleLine(lastFreshAt || machine.lastSeenAt, statusNow, { saidWhy }) : null;
 
   function openProgram(prog, startAt = 'detail') {
     setSelected({ prog, startAt });
@@ -1223,7 +1229,7 @@ export function OverviewTab({
         : sys
           ? null
           : infoError || capsError
-            ? html`<${Notice} error=${infoError || capsError} technical=${technical} onRetry=${canAskAgain(infoError || capsError) ? () => pollerRef.current?.refreshNow({ full: true }) : null} />`
+            ? html`<${UnreadNotice} error=${infoError || capsError} technical=${technical} alone=${true} onRetry=${() => pollerRef.current?.refreshNow({ full: true })} />`
             : html`<${ReadingsPlaceholder} machineName=${machine.name} />`}
   `;
 

@@ -4,7 +4,7 @@
 import { html, useEffect, useState } from '../../vendor/preact-htm.js';
 import { plainErrorMessage } from '../../lib/errors.js';
 import { agreedSends, describePlan, describeRename, failedCopy, isLost, joinNames, planRow, planSync, readCopies, settleCopies, summarizeSync, syncArgs } from '../../lib/manage.js';
-import { Notice, Sheet } from '../common.js';
+import { Notice, Sheet, UnreadNotice } from '../common.js';
 import { Lines, Outcome } from '../connection-parts.js';
 import { keepState, readAgain, sayLate } from '../kept.js';
 import { Gaps, Headline, Waiting } from './parts.js';
@@ -33,7 +33,8 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
   async function act(id, work) {
     const { busy: before } = works.get(node);
     if (before && (before !== 'look' || id === 'look')) return;
-    put({ busy: id, error: null, said: [] });
+    // What could not be compared is said until it was, not taken away by every new try.
+    put(id === 'look' && !works.get(node).sum ? { busy: id } : { busy: id, error: null, said: [] });
     const copies = [];
     let broke = null;
     try {
@@ -127,7 +128,11 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
   return html`
     <div class="manage">
       <${Outcome} of=${error || said[0]}>
-        ${error ? html`<${Notice} error=${error} onRetry=${refresh} />` : null}
+        ${!error
+          ? null
+          : sum
+            ? html`<${Notice} error=${error} onRetry=${refresh} />`
+            : html`<${UnreadNotice} error=${error} onRetry=${refresh} alone=${true} />`}
         ${said.map(
           (r) => html`<${Notice} key=${r.title} title=${r.title} kind=${r.bad ? 'bad' : 'neutral'}
             hint=${r.error ? plainErrorMessage(r.error, '', { technical }) : r.hint} technical=${true} />`,

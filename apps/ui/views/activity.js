@@ -3,7 +3,7 @@
 
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { canAskAgain, ConfirmButton, Empty, Loading, Notice, Output, ProgressBar, useAskAgain } from './common.js';
+import { canAskAgain, ConfirmButton, Empty, Loading, Notice, Output, ProgressBar, UnreadNotice, useAskAgain, useCutOff } from './common.js';
 import { FileName, FileNameList } from './file-name.js';
 import { keepState, sayLate } from './kept.js';
 import { SplitView } from './split-view.js';
@@ -330,7 +330,7 @@ export function ActivityDetail({
     ? null
     : error.code === 'not_found'
       ? html`<${Empty} title="This is no longer in the history">${machineName} keeps only its latest activity.<//>`
-      : html`<${Notice} error=${error} onRetry=${() => pollRef.current?.()} />`;
+      : html`<${UnreadNotice} error=${error} onRetry=${() => pollRef.current?.()} alone=${!status} />`;
 
   if (!status) return html`<div>${notice || html`<${Loading} label="Loading activity" rows=${2} />`}</div>`;
 
@@ -919,6 +919,7 @@ export function ActivityView({
   const silent = settled ? targetNames.filter((name) => answers[name]?.error) : [];
   const again = silent.filter((name) => canAskAgain(answers[name].error));
   useAskAgain(answers[again[0]]?.error, () => load(again));
+  const saidWhy = Boolean(useCutOff());
   const nothingCame = silent.length > 0 && silent.length === targetNames.length && !everything?.length;
   const hasOlder = depth < LIST_LIMITS.length - 1 && targetNames.some((name) => answers[name]?.truncated);
   const filterInput = html`
@@ -957,7 +958,7 @@ export function ActivityView({
       ${actionNotice}
       ${!wide && canFilter ? html`<div class="act-filter">${filterInput}</div>` : null}
       ${nothingCame
-        ? html`<${Notice} error=${answers[again[0] || silent[0]].error} onRetry=${again.length > 0 ? () => load(again) : null} />`
+        ? html`<${UnreadNotice} error=${answers[again[0] || silent[0]].error} onRetry=${() => load(again)} alone=${true} />`
         : html`
             <${ActivityGroups}
               jobs=${shownJobs}
@@ -977,7 +978,7 @@ export function ActivityView({
               onOpenTransfer=${onOpenTransfer}
               onShowTransferInFolder=${onShowTransferInFolder}
             />
-            ${silent.length > 0
+            ${silent.length > 0 && !saidWhy
               ? html`<p class="act-silent" role="status">Could not read ${listNames(silent)}, so this may be out of date.</p>`
               : null}
             ${hasOlder

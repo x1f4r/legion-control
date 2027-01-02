@@ -4,6 +4,7 @@
 import { html, useState } from '../vendor/preact-htm.js';
 import { findActionById } from '../lib/actions.js';
 import { formatMachineStatusPhrase } from '../lib/activity.js';
+import { machineDot } from '../lib/fleet.js';
 import { routeHref } from '../lib/route.js';
 import { mayWake } from '../lib/wake.js';
 import { MachineName, Notice } from './common.js';
@@ -18,7 +19,7 @@ function MachinePicker({ machines, hrefFor = null, onPick, emptyText }) {
       ${machines.map((m) => {
         const row = html`
           <span
-            class=${m.reachable ? (m.busy ? 'dot busy' : 'dot') : 'dot off'}
+            class=${machineDot(m)}
             aria-hidden="true"
           ></span>
           <span class="body">

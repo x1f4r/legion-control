@@ -176,6 +176,13 @@ function FieldInput({ field, value, onChange, errors, path = field.name, idPrefi
   `;
 }
 
+/** What is added to the name of a machine that is not simply on. */
+function howItStands(m) {
+  if (m.unanswered) return ' (not reachable)';
+  if (m.status === 'asking' || m.asking) return ' (checking)';
+  return m.reachable ? '' : ' (off)';
+}
+
 export function ToolDetail({
   tool,
   allowed,
@@ -508,13 +515,7 @@ export function ToolDetail({
                   ${localNode === 'This computer' ? 'This computer' : `${localNode} (this machine)`}
                 </option>
                 ${remoteMachines.map((m) => {
-                  const suffix =
-                    m.status === 'asking' || m.asking
-                      ? ' (checking)'
-                      : !m.reachable
-                        ? ' (off)'
-                        : '';
-                  return html`<option key=${m.name} value=${m.name}>${m.name}${suffix}</option>`;
+                  return html`<option key=${m.name} value=${m.name}>${m.name}${howItStands(m)}</option>`;
                 })}
                 ${machineNames.length > 1
                   ? html`
@@ -551,12 +552,6 @@ export function ToolDetail({
             <fieldset class="chips" aria-label="Select target machines" disabled=${locked}>
               ${machineList.map((m) => {
                 const active = multiTargets.includes(m.name);
-                const stateHint =
-                  m.name === localNode || m.reachable
-                    ? ''
-                    : m.status === 'asking' || m.asking
-                      ? ' (checking)'
-                      : ' (off)';
                 return html`
                   <button
                     type="button"
@@ -565,7 +560,7 @@ export function ToolDetail({
                     aria-pressed=${active ? 'true' : 'false'}
                     onClick=${() => toggleMulti(m.name)}
                   >
-                    ${m.name}${stateHint}
+                    ${m.name}${m.name === localNode && !m.unanswered ? '' : howItStands(m)}
                   </button>
                 `;
               })}

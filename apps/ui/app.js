@@ -13,6 +13,7 @@ import { createCapabilitiesStore } from './lib/capabilities.js';
 import { isAnswerLost, isCutOff, plainErrorMessage } from './lib/errors.js';
 import {
   hydrateFleetCache,
+  machineDot,
   pickShown,
   refreshFleetProgressive,
   serializeFleetCache,
@@ -85,7 +86,7 @@ import { createWakeController, mayWake, setDefaultWakeController } from './lib/w
 import { ActionsView, FilesDock, FilesView, FilesViewer, loadOtherViews, ManageScreen, SettingsView } from './lazy.js';
 import { createLink } from './link/index.js';
 import { ActivityView } from './views/activity.js';
-import { MachineName, Notice, readable, Sheet, WakeSheet } from './views/common.js';
+import { CutOff, CutOffContext, MachineName, Notice, readable, Sheet, useAskAgain, WakeSheet } from './views/common.js';
 import { sayLate } from './views/kept.js';
 import { CommandComposer, mayCommand } from './views/command.js';
 import { MachineTabs, openTab } from './views/machine.js';
@@ -1867,7 +1868,13 @@ function App() {
       onlineAtRef.current = Date.now();
       if (checkVisible()) refreshFleet(nodeInfo);
     };
+    // Also when it is not: that tells a machine that is off from a device without a network.
+    const onSilent = () => {
+      if (checkVisible()) refreshFleet(nodeInfo, { background: true });
+    };
     window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onSilent);
+    window.addEventListener('legion:silent', onSilent);
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
@@ -1876,6 +1883,8 @@ function App() {
       unsubNativeResume();
       unsubNativeSuspend();
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onSilent);
+      window.removeEventListener('legion:silent', onSilent);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
@@ -2031,6 +2040,7 @@ function App() {
           reachable: true,
           status: 'answering',
           asking: false,
+          unanswered: false,
           sys,
         };
       });
@@ -2071,7 +2081,7 @@ function App() {
           ...prev,
           machines: (prev.machines || []).map((m) =>
             m.name === machineName
-              ? { ...m, reachable: true, status: 'answering', asking: false, error: null, reason: null }
+              ? { ...m, reachable: true, status: 'answering', asking: false, unanswered: false, error: null, reason: null }
               : m,
           ),
         };
@@ -2697,6 +2707,13 @@ function App() {
     swipeRef.current = null;
   }
 
+  const askFleet = useCallback(() => {
+    triggerLearnInBackground();
+    return refreshFleet(nodeInfoRef.current, { forceOffline: true });
+  }, [refreshFleet, triggerLearnInBackground]);
+  const cutOff = isCutOff(fleetError);
+  useAskAgain(cutOff ? fleetError : null, () => refreshFleet(nodeInfoRef.current, { background: true }));
+
   const handlePullRefresh = useCallback(async () => {
     if (typeof screenRefreshRef.current === 'function') {
       await screenRefreshRef.current();
@@ -2723,9 +2740,8 @@ function App() {
       await refreshFleet(nodeInfoRef.current, { forceOffline: true });
       return;
     }
-    await refreshFleet(nodeInfoRef.current, { forceOffline: true });
-    triggerLearnInBackground();
-  }, [link, capsStore, checkUpdatesQuietly, mergeBackendState, refreshFleet, triggerLearnInBackground]);
+    await askFleet();
+  }, [link, capsStore, checkUpdatesQuietly, mergeBackendState, refreshFleet, askFleet]);
 
   const pullDisabled = Boolean(
     confirmRequest ||
@@ -2905,18 +2921,10 @@ function App() {
 
     if (inMachinePhone) {
       const m = selectedMachine;
-      const asking = m?.status === 'asking' || m?.asking;
-      const cutOff = isCutOff(fleetError);
-      const dot = asking ? 'asking' : !m?.reachable || cutOff ? 'off' : m.busy ? 'busy' : '';
       return subHeader(route.machine, {
         className: 'with-tabs',
-        // Of one that never answered, the page itself says it.
-        fact: !m || (cutOff && asking)
-          ? null
-          : cutOff && m.reachable
-            ? 'Not reachable right now'
-            : formatMachineStateLine(m, Date.now(), { wakePending: wakePendingSet.has(m.name) }),
-        before: m || !snapshot ? html`<span class=${`dot ${dot}`.trim()} aria-hidden="true"></span>` : null,
+        fact: !m || cutOff ? null : formatMachineStateLine(m, Date.now(), { wakePending: wakePendingSet.has(m.name) }),
+        before: m || !snapshot ? html`<span class=${machineDot(m)} aria-hidden="true"></span>` : null,
         after: html`
           <${PowerButton} machine=${m} />
           ${m || !snapshot ? html`<${MachineTabs} machineName=${route.machine} tab=${route.tab} />` : null}
@@ -2945,7 +2953,7 @@ function App() {
       return rootHeader('Activity');
     }
 
-    return rootHeader('Machines', isCutOff(fleetError) ? null : formatMachinesHeaderSubtitle(machines, { cachedAt: snapshot?.cachedAt ?? null }));
+    return rootHeader('Machines', cutOff ? null : formatMachinesHeaderSubtitle(machines, { cachedAt: snapshot?.cachedAt ?? null }));
   }
 
   function renderDock() {
@@ -3262,6 +3270,7 @@ function App() {
               />
             `
           : html`
+              <${CutOffContext.Provider} value=${cutOff ? askFleet : null}>
               <div class=${appClasses}>
                 ${renderHeader()}
                 ${!inFolderTitle && banner}
@@ -3283,7 +3292,7 @@ function App() {
                     ? html`
                         <${MachinesView}
                           snapshot=${snapshot}
-                          error=${fleetError}
+                          error=${cutOff ? null : fleetError}
                           pairNotice=${pairNotice?.screen === 'machines' ? pairNotice.summary : null}
                           onDismissPairNotice=${() => setPairNotice(null)}
                           updateState=${updateState}
@@ -3306,12 +3315,7 @@ function App() {
                           files=${filesView}
                           wakePendingSet=${wakePendingSet}
                           onEnsureAwake=${ensureAwakeMachine}
-                          onRefresh=${() => {
-                            const p = refreshFleet(nodeInfo, { forceOffline: true });
-                            triggerLearnInBackground();
-                            return p;
-                          }}
-                          onAskAgain=${() => refreshFleet(nodeInfo, { background: true })}
+                          onRefresh=${askFleet}
                           onUpdateMachineSys=${handleUpdateMachineSys}
                           commandRuns=${{ byMachine: commandRunsByMachine, drafts: commandDrafts }}
                           onCommandRunsChange=${commandRunsApi}
@@ -3443,6 +3447,7 @@ function App() {
                               />
                             `}
                 <//>
+                ${cutOff ? html`<${CutOff} bar=${true} />` : null}
                 ${renderDock()}
                 ${showMiniPlayer
                   ? html`
@@ -3472,6 +3477,7 @@ function App() {
                   />
                 `}
               </div>
+              <//>
             `}
       ${!musicState.usingNative
         ? html`

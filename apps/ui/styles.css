@@ -357,7 +357,7 @@ textarea {
   position: relative;
   height: 100%;
   display: grid;
-  grid-template: "bar" auto "main" minmax(0, 1fr) "dock" auto "mini" auto "nav" auto / minmax(0, 1fr);
+  grid-template: "bar" auto "main" minmax(0, 1fr) "cut" auto "dock" auto "mini" auto "nav" auto / minmax(0, 1fr);
 }
 
 /* The top of a screen says where you are and, at most, one more thing. */
@@ -479,7 +479,7 @@ textarea {
 /* A small screen with large text can need more than there is: the head then scrolls in itself, so
    nothing lies over its tabs. */
 .app:has(> .top.with-tabs) {
-  grid-template-rows: minmax(0, auto) minmax(0, 1fr) auto auto auto;
+  grid-template-rows: minmax(0, auto) minmax(0, 1fr) auto auto auto auto;
 }
 
 .main {
@@ -534,6 +534,39 @@ textarea {
 
 .main.command-stream > .pull-indicator + :not(.empty) {
   margin-top: auto;
+}
+
+/* The one place that says no machine can be reached. Where a screen has nothing else to show it
+   stands in the middle of it instead, and then once: a list and what is open beside it are one. */
+.cut-bar {
+  grid-area: cut;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px var(--pad);
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.app.standalone .cut-bar {
+  padding-bottom: calc(8px + var(--safe-bottom));
+}
+
+.cut-bar strong {
+  min-width: 0;
+  font: 500 var(--text-sub)/1.35 var(--sans);
+}
+
+.cut-bar .btn {
+  flex: none;
+}
+
+.app:has(.main .cut-off) > .cut-bar,
+.cut-off ~ .cut-off,
+.split-left:has(.cut-off) ~ .split-right .cut-off,
+.split-left:has(~ .split-right .home-away) .home-away {
+  display: none;
 }
 
 /* Words that only appear when a wait has lasted long enough to need them. */
@@ -604,7 +637,7 @@ textarea {
 /* Wide: the bar becomes a rail at the side, and a list can sit beside its detail. */
 @container shell (min-width: 820px) {
   .app {
-    grid-template: "nav bar" auto "nav main" minmax(0, 1fr) "nav dock" auto "nav mini" auto / minmax(var(--rail), max-content) minmax(0, 1fr);
+    grid-template: "nav bar" auto "nav main" minmax(0, 1fr) "nav cut" auto "nav dock" auto "nav mini" auto / minmax(var(--rail), max-content) minmax(0, 1fr);
   }
 
   .app.standalone {

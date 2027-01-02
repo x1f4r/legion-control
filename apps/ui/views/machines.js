@@ -2,7 +2,7 @@
 // floor of its row; a machine that is off has no line.
 
 import { html } from '../vendor/preact-htm.js';
-import { Empty, MachineName, Notice, PassingNote, Trace, UnreadNotice } from './common.js';
+import { Empty, MachineName, Notice, PassingNote, Trace } from './common.js';
 import {
   formatMachineRowState,
   isSampleCurrent,
@@ -12,7 +12,7 @@ import {
   traceSpan,
 } from '../lib/machine-monitor.js';
 import { machineRefused } from '../lib/activity.js';
-import { isCutOff } from '../lib/errors.js';
+import { isOn, machineDot } from '../lib/fleet.js';
 import { routeHref } from '../lib/route.js';
 import { formatPairSyncNotice } from '../lib/settings.js';
 import { mayWake } from '../lib/wake.js';
@@ -48,7 +48,7 @@ function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now 
   const look = asking ? null : machineLook(machine.sys, { figures: showMetrics });
   // The words, the dot and the line age together: all three ask how long the last sample counts.
   const newest = samples.length > 0 ? samples[samples.length - 1] : null;
-  const old = !asking && newest !== null && !isSampleCurrent(newest, now);
+  const old = !asking && (Boolean(machine.unanswered) || (newest !== null && !isSampleCurrent(newest, now)));
   const cls = ['machine', asking ? 'asking' : '', old ? 'old' : '', showMetrics ? '' : 'plain', selected ? 'selected' : '']
     .filter(Boolean)
     .join(' ');
@@ -63,7 +63,7 @@ function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now 
         ${look ? html`<span class="machine-look">${look}</span>` : null}
       </span>
       <span class="machine-line">
-        <span class="machine-word">${formatMachineRowState(machine, now, { seenAt: old ? newest.t : null })}</span>
+        <span class="machine-word">${formatMachineRowState(machine, now, { seenAt: old ? newest?.t : null })}</span>
         ${showMetrics && figures
           ? html`
               <span class="machine-figures">
@@ -257,7 +257,6 @@ export function MachinesView({
   wakePendingSet,
   onEnsureAwake,
   onRefresh,
-  onAskAgain,
   onUpdateMachineSys,
   commandRuns,
   onCommandRunsChange,
@@ -276,7 +275,7 @@ export function MachinesView({
   // Asked and answering machines share one list in one order: an answer never moves a row.
   const onMachines = shown.filter((m) => m.reachable || isAskingMachine(m)).sort(byNodeThenName);
   const offMachines = shown.filter((m) => !m.reachable && !isAskingMachine(m));
-  const answering = onMachines.filter((m) => m.reachable).length;
+  const answering = onMachines.filter(isOn).length;
   const refused = offMachines.filter(machineRefused);
   const away = offMachines.filter((m) => !machineRefused(m));
   const shownOff = showOffline ? away : [];
@@ -287,15 +286,9 @@ export function MachinesView({
     route.machine && !selectedMachine && machines.length > 0
       ? html`<${Empty}>There is no machine called ${route.machine}.<//>`
       : null;
-  const cutOff = isCutOff(error);
-  const errorNotice = !error
-    ? null
-    : cutOff
-      ? html`<${UnreadNotice} error=${error} title=${error.message} onRetry=${onRefresh} onAsk=${onAskAgain} />`
-      : html`<${Notice} error=${error} />`;
   const hasTopBanner = Boolean(error || rolledBack || justUpdated || syncBanner);
 
-  const onWords = cutOff ? '' : answering > 0 ? `${answering} on` : 'Checking';
+  const onWords = answering > 0 ? `${answering} on` : onMachines.some((m) => !m.unanswered) ? 'Checking' : '';
   const offWords = `${away.length} off`;
   const legend = showMetrics && onMachines.length > 0 ? html`<${FiguresLegend} />` : null;
   // In the split view the first section's label sits in the pane's own label row.
@@ -310,7 +303,7 @@ export function MachinesView({
 
   const listColumn = html`
     <section class="machine-list">
-      ${errorNotice}
+      ${error ? html`<${Notice} error=${error} />` : null}
       ${rolledBack
         ? html`
             <${Notice}
@@ -381,13 +374,6 @@ export function MachinesView({
       : null;
 
     const selectedWakePending = selectedMachine ? Boolean(wakePendingSet?.has(selectedMachine.name)) : false;
-    const dotClass = selectedMachine
-      ? isAskingMachine(selectedMachine)
-        ? 'dot asking'
-        : !selectedMachine.reachable || cutOff
-          ? 'dot off'
-          : 'dot'
-      : 'dot off';
 
     return html`
       <${SplitView}
@@ -407,10 +393,10 @@ export function MachinesView({
         onLeftRefresh=${onRefresh}
         rightTitle=${selectedMachine
           ? html`
-              <span class=${dotClass} aria-hidden="true"></span>
+              <span class=${machineDot(selectedMachine)} aria-hidden="true"></span>
               <span class="pane-title-words" data-tauri-drag-region>
                 <span class="pane-title-text" data-tauri-drag-region><${MachineName} name=${selectedMachine.name} /></span>
-                ${selectedMachine.reachable && !cutOff
+                ${selectedMachine.reachable
                   ? html`<${MachineState} key=${selectedMachine.name} machine=${selectedMachine} link=${link} />`
                   : null}
               </span>
@@ -453,8 +439,6 @@ export function MachinesView({
   }
 
   if (route.machine && selectedMachine) {
-    // Nothing is known of it yet, and nothing can be asked.
-    if (cutOff && isAskingMachine(selectedMachine)) return errorNotice;
     return html`
       <${MachineDetail}
         machine=${selectedMachine}

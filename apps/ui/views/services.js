@@ -232,7 +232,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
                           aria-expanded=${open ? 'true' : 'false'}
                           onClick=${() => setOpenKey(open ? null : key)}
                         >
-                          <span class=${DOTS[svc.state] || 'dot asking'} aria-hidden="true"></span>
+                          <span class=${machine.unanswered ? 'dot off' : DOTS[svc.state] || 'dot asking'} aria-hidden="true"></span>
                           <span class="body">
                             <span class="title">${nameOf(svc, technical)}</span>
                             <span class="sub">${facts.join(', ')}</span>

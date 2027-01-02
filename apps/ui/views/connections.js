@@ -3,7 +3,7 @@
 // machine, a device or an invite is on its own page.
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
-import { CodeText, Notice, PassingNote, SwipeRow } from './common.js';
+import { CodeText, CutOff, Notice, PassingNote, SwipeRow, UnreadNotice, useCutOff } from './common.js';
 import {
   Facts,
   findTool,
@@ -47,30 +47,36 @@ import {
   shortAccess,
 } from '../lib/settings.js';
 
-/** The roles `node` has, as its own words: from the node, else read from its policy. Null when neither answered. */
+/** The roles `node` has, as its own words: from the node, else read from its policy. */
 function useNodeRoles({ link, node, tools, allowedSet, enabled }) {
   const [roles, setRoles] = useState([]);
+  const [rolesFailed, setRolesFailed] = useState(null);
   const [attempt, setAttempt] = useState(0);
   const hasTool = Boolean(findTool(tools, 'device.roles'));
   const canReadPolicy = Boolean(findTool(tools, 'config.read', allowedSet));
 
   useEffect(() => {
     setRoles([]);
+    setRolesFailed(null);
   }, [node]);
 
   useEffect(() => {
     if (!enabled || !node) return undefined;
     let alive = true;
+    const settle = (found, error = null) => {
+      setRoles(found);
+      setRolesFailed(error);
+    };
     (async () => {
       if (hasTool) {
         try {
           const found = normalizeNodeRoles(await link.call('device.roles', {}, { on: node }));
           if (alive && found) {
-            setRoles(found);
+            settle(found);
             return;
           }
-        } catch {
-          if (alive && !canReadPolicy) setRoles(null);
+        } catch (error) {
+          if (alive && !canReadPolicy) settle([], error);
           // Otherwise read the policy instead.
         }
       }
@@ -78,15 +84,15 @@ function useNodeRoles({ link, node, tools, allowedSet, enabled }) {
       try {
         const res = await link.call('config.read', { document: 'policy.toml' }, { on: node });
         if (!alive || !res?.exists || typeof res.content !== 'string') return;
-        setRoles(
+        settle(
           extractInviteRoles(parsePolicyForInvite(res.content), null, {
             allowOwner: true,
             tools,
             technical: false,
           }),
         );
-      } catch {
-        if (alive) setRoles(null);
+      } catch (error) {
+        if (alive) settle([], error);
       }
     })();
     return () => {
@@ -94,7 +100,7 @@ function useNodeRoles({ link, node, tools, allowedSet, enabled }) {
     };
   }, [link, node, enabled, hasTool, canReadPolicy, tools, attempt]);
 
-  return { roles: roles || [], rolesFailed: !roles, readRoles: () => setAttempt((n) => n + 1) };
+  return { roles, rolesFailed, readRoles: () => setAttempt((n) => n + 1) };
 }
 
 // ── Pair a machine ───────────────────────────────────────────────────────────────────────────
@@ -585,7 +591,7 @@ function DevicePage({
         : null}
 
       ${rolesFailed && mayChoose && state.kind !== 'approve'
-        ? html`<${Notice} title=${`${node} did not say which roles it has`} onRetry=${readRoles} />`
+        ? html`<${UnreadNotice} error=${rolesFailed} title=${`${node} did not say which roles it has.`} hint=${null} onRetry=${readRoles} />`
         : null}
 
       <${Facts}
@@ -633,19 +639,20 @@ function DevicePage({
 
 // ── The list ─────────────────────────────────────────────────────────────────────────────────
 
-/** Whether a machine answers, from the last look at the fleet: 'on', 'off' or 'asking'. */
+/** Whether a machine answers, from the last look at the fleet: 'on', 'off', 'asking' or 'silent'. */
 function machineReach(entry, snapshot, nodeInfo) {
-  if (nodeInfo?.node === entry.node && typeof nodeInfo.reachable === 'boolean') {
-    return nodeInfo.reachable ? 'on' : 'off';
-  }
   const seen = (snapshot?.machines || []).find(
     (m) => m?.name === entry.node || (entry.via === 'local' && m?.this_node),
   );
+  if (seen?.unanswered) return 'silent';
+  if (!seen && nodeInfo?.node === entry.node && typeof nodeInfo.reachable === 'boolean') {
+    return nodeInfo.reachable ? 'on' : 'off';
+  }
   if (!seen || seen.asking || seen.status === 'asking') return 'asking';
   return seen.reachable ? 'on' : 'off';
 }
 
-const REACH_WORD = { on: 'On', off: 'Off', asking: 'Checking' };
+const REACH_WORD = { on: 'On', off: 'Off', asking: 'Checking', silent: 'Not reachable' };
 
 function MachineRow({ entry, first, reach, disagreement, technical, busy, onForget }) {
   const route = describeConnectionRoute(entry, technical);
@@ -674,7 +681,7 @@ function MachineRow({ entry, first, reach, disagreement, technical, busy, onForg
       warn=${warn}
       lead=${html`
         <span
-          class=${reach === 'on' ? 'dot' : `dot ${reach}`}
+          class=${reach === 'on' ? 'dot' : reach === 'asking' ? 'dot asking' : 'dot off'}
           role="img"
           aria-label=${REACH_WORD[reach]}
         ></span>
@@ -723,12 +730,13 @@ export function ConnectionsPage({
   const [error, setError] = useState(null);
   const [notice, setNotice] = useState(null);
   const [incoming, setIncoming] = useState(null);
-  const [listError, setListError] = useState(false);
+  const [listError, setListError] = useState(null);
   const changing = useChanges();
 
   const isApp = link.kind === 'app';
   const node = nodeInfo?.node || linkState?.nodes?.[0]?.node || '';
   const others = (snapshot?.machines || []).filter((m) => m.name !== node);
+  const cutOff = useCutOff();
   const canInvite = Boolean(findTool(tools, 'device.invite', allowedSet));
   const canAdd = Boolean(findTool(tools, 'fleet.add', allowedSet));
   const canList = Boolean(findTool(tools, 'device.list', allowedSet));
@@ -759,24 +767,20 @@ export function ConnectionsPage({
       const list = await link.call('device.list', {}, { on: node });
       if (!isLast()) return;
       setIncoming(list);
-      setListError(false);
-    } catch {
+      setListError(null);
+    } catch (err) {
       // What was known stays, with a word that it is not fresh.
-      if (isLast()) setListError(true);
+      if (isLast()) setListError(err);
     }
   }
   useReadAgain((machine) => (machine === node ? loadIncoming() : null));
 
-  const listFailed = html`
-    <p class="hint">
-      ${node} did not list its devices.
-      <button type="button" class="btn small" onClick=${loadIncoming}>Try again</button>
-    </p>
-  `;
+  const listFailed =
+    listError && html`<${UnreadNotice} error=${listError} title=${`${node} did not list its devices.`} hint=${null} kind="neutral" onRetry=${loadIncoming} />`;
 
   useEffect(() => {
     setIncoming(null);
-    setListError(false);
+    setListError(null);
   }, [node]);
 
   useEffect(() => {
@@ -920,6 +924,8 @@ export function ConnectionsPage({
       />
     `;
   }
+
+  if (route.sub === 'invite' && cutOff) return html`<${CutOff} />`;
 
   if (route.sub === 'node' && route.item) {
     const entry =

@@ -4,7 +4,7 @@ import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { leaveScreenFor } from '../../lib/history.js';
 import { joinNames, makeSure, nameFoundProjects } from '../../lib/manage.js';
 import { routeHref } from '../../lib/route.js';
-import { Notice } from '../common.js';
+import { Notice, UnreadNotice } from '../common.js';
 import { Outcome } from '../connection-parts.js';
 import { change, readAgain, sayLate, useChanges, useReadAgain } from '../kept.js';
 import { busyProject, cloneProject } from '../projects.js';
@@ -30,6 +30,7 @@ export function AddProjectScreen(props) {
   const [folder, setFolder] = useState('~');
   const [found, setFound] = useState(null);
   const [error, setError] = useState(null);
+  const [unseen, setUnseen] = useState(null);
   const [looking, setLooking] = useState(false);
   const [cloning, setCloning] = useState(false);
   const turn = useRef(0);
@@ -50,11 +51,13 @@ export function AddProjectScreen(props) {
     setLooking(true);
     try {
       const { value } = await capsStore.call('proj.discover', { root: where.trim() || '~' }, { on: machine });
-      if (mine === turn.current) setFound(value);
+      if (mine !== turn.current) return;
+      setFound(value);
+      setUnseen(null);
     } catch (err) {
       if (mine === turn.current) {
         setFound({ found: [] });
-        setError(err);
+        setUnseen(err);
       }
     } finally {
       if (mine === turn.current) setLooking(false);
@@ -64,6 +67,7 @@ export function AddProjectScreen(props) {
     setPicked(machine);
     setFound(null);
     setError(null);
+    setUnseen(null);
     if (isOn) look(folder);
     return () => {
       turn.current += 1;
@@ -123,10 +127,11 @@ export function AddProjectScreen(props) {
           enterkeyhint="search" onInput=${(e) => setFolder(e.currentTarget.value)} />
         <button type="submit" class="btn" disabled=${looking || !isOn} aria-busy=${looking ? 'true' : undefined}>Look</button>
       </form>
-      <${Outcome} of=${error && error.code !== unread?.code ? error : null}><${Notice} error=${error} /><//>
+      <${Outcome} of=${error}><${Notice} error=${error} /><//>
+      ${unseen && unseen.code !== unread?.code ? html`<${UnreadNotice} error=${unseen} onRetry=${() => look()} />` : null}
       <${Gaps} machines=${shown ? [shown] : []} reads=${reads} onRetry=${refresh} />
       ${!found
-        ? shown?.reachable || shown?.asking ? html`<${Waiting}>Looking for git folders…<//>` : null
+        ? shown?.reachable || (shown?.asking && !shown.unanswered) ? html`<${Waiting}>Looking for git folders…<//>` : null
         : fresh.length > 0
           ? html`
               <p class="label label-row"><span>Found</span>${found.truncated ? html`<span class="label-fact">There may be more deeper down</span>` : null}</p>
@@ -148,7 +153,7 @@ export function AddProjectScreen(props) {
                 )}
               </div>
             `
-          : error || closed.length
+          : unseen || closed.length
             ? null
             : html`<p class="manage-gaps">${listed.length ? 'No other git folder there.' : 'No git folder there.'}</p>`}
       ${closed.length ? html`<p class="manage-gaps">${joinNames(closed)} could not be read.</p>` : null}

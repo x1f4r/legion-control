@@ -134,7 +134,7 @@ export function PowerMenu({ machine, link, allowedSet, whoami, technical, wakePe
       ${state === 'refused'
         ? html`<p class="menu-state">Refused this device</p>`
         : state === 'asking'
-        ? html`<p class="menu-state">Checking…</p>`
+        ? html`<p class="menu-state">${machine.unanswered ? 'Not reachable' : 'Checking…'}</p>`
         : state === 'waking'
           ? html`<p class="menu-state">Waiting for it to answer</p>`
           : pendingText
