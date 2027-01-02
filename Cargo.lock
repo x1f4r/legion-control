@@ -2150,6 +2150,7 @@ version = "0.2.1"
 dependencies = [
  "legion-core",
  "legion-doors",
+ "legion-link",
  "legion-net",
  "legion-node",
  "legion-os",

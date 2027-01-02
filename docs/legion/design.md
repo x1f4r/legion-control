@@ -85,13 +85,24 @@ stderr is for human-readable diagnostics only and is never parsed.
 | Method | Params | Result |
 | --- | --- | --- |
 | `hello` | `{client, version, protocol}` | `{node, version, protocol, os, arch, systems, system?, boot_id?}` |
-| `tools` | `{}` | `{tools: [ToolSpec]}` |
-| `call` | `{tool, args, as?, on?, hops?}` | the tool's result object |
+| `tools` | `{if_hash?}` | `{tools: [ToolSpec], hash?, same?}` |
+| `call` | `{tool, args, as?, on?, hops?, behalf?}` | the tool's result object |
 | `cancel` | `{id}` | `{}` |
 
 While a call runs the node may send notifications, `{"method":"event","params":{"id":<call id>,
 "kind":"stdout"|"stderr"|"progress"|"log","data":…,"machine"?:…}}`. A client that does not care
 ignores them.
+
+A client that keeps lists of tools sends the hash of the one it has in `if_hash`, or an empty one to
+learn the hash. The node adds `hash` to its answer then, and when the two are equal it leaves the
+list out and says `same`. The hash is the first 32 hex digits of BLAKE3 over the canonical JSON (keys
+sorted by bytes, no whitespace) of the result without `hash` and `same`. A client works it out from
+what it received and never keeps a list under a hash that the list does not give. Without `if_hash`
+the answer is only the list.
+
+`behalf` names, by the keys they have on the mesh, the machines and devices a forwarded call is made
+for, so that the next machine can record them with what the call starts. At most 8 are read, and
+what is no key is left out. It gives no rights.
 
 `protocol` is an integer, starting at 1. A node refuses a `hello` whose protocol it does not
 speak with the `unsupported` error and says which it does. Additive changes (new tools, new

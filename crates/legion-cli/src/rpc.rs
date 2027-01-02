@@ -14,7 +14,7 @@ use std::time::Duration;
 use legion_core::proto::{
     CallParams, CancelParams, CancelResult, ErrorBody, ErrorCode, EventParams, HelloParams,
     INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Id, METHOD_NOT_FOUND, Notification,
-    PARSE_ERROR, Request, Response, RpcError, TOOL_ERROR, ToolList, ToolsParams, method,
+    PARSE_ERROR, Request, Response, RpcError, TOOL_ERROR, ToolsParams, behalf_of, method,
 };
 use legion_core::{
     CANCEL_GRACE, Call, CallPeer, Caller, CancellationToken, Door, EventSink, Node, Router,
@@ -414,8 +414,8 @@ impl Session {
                 self.reply(Some(id), result).await;
             }
             method::TOOLS => match params::<ToolsParams>(request.params) {
-                Ok(_) => {
-                    let result = ToolList::from(self.node.tool_specs());
+                Ok(params) => {
+                    let result = self.node.tool_list(params.if_hash.as_deref());
                     send(&self.out, &Response::ok(Some(id), result)).await;
                 }
                 Err(error) => self.reply(Some(id), Err(error)).await,
@@ -427,10 +427,13 @@ impl Session {
                 });
                 self.reply(Some(id), result).await;
             }
-            method::CALL => match params::<CallParams>(request.params) {
-                Ok(params) => self.start(id, params).await,
-                Err(error) => self.reply(Some(id), Err(error)).await,
-            },
+            method::CALL => {
+                let behalf = behalf_of(&request.params);
+                match params::<CallParams>(request.params) {
+                    Ok(params) => self.start(id, params, &behalf).await,
+                    Err(error) => self.reply(Some(id), Err(error)).await,
+                }
+            }
             other => {
                 self.reply(
                     Some(id),
@@ -477,7 +480,8 @@ impl Session {
         }
     }
 
-    async fn start(&mut self, id: Id, params: CallParams) {
+    /// Starts a call, which is also made for those in `behalf`, as far as they are ids at all.
+    async fn start(&mut self, id: Id, params: CallParams, behalf: &[String]) {
         if self.calls.len() >= MOST_CALLS {
             return self
                 .reply(
@@ -538,6 +542,8 @@ impl Session {
                 }
             })
         };
+        let mut carried = self.whom.carried.clone();
+        carried.extend(behalf.iter().filter_map(|id| id.parse::<PeerKey>().ok()));
         let call = Call {
             tool: params.tool,
             args: params.args,
@@ -551,7 +557,7 @@ impl Session {
             hops: params.hops,
             credential_expires: None,
             peer: self.whom.peer.clone(),
-            carried: self.whom.carried.clone(),
+            carried,
         };
         let node = self.node.clone();
         let router = Arc::clone(&self.router);
@@ -1079,11 +1085,154 @@ mod tests {
         json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
     }
 
+    #[tokio::test]
+    async fn a_request_says_for_whom_it_was_passed_on() {
+        async fn behalf(ctx: &Ctx, _: Args) -> Result<Value, ToolError> {
+            Ok(json!({"for": ctx.behalf()}))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::new();
+        registry.add_fn(
+            "t.whom",
+            Effect::Read,
+            "Says for whom it was called.",
+            behalf,
+        );
+        registry.set_peer_check(|_, _| Ok(()), &[]);
+        let node = Node::new(Paths::under(dir.path()), registry);
+        let id = |byte: u8| PeerKey([byte; 32]);
+        let call = |behalf: Value| {
+            request(
+                1,
+                "call",
+                json!({"tool": "t.whom", "args": {}, "behalf": behalf}),
+            )
+        };
+        let good: Vec<PeerKey> = (1..=9).map(id).collect();
+        let requests = [
+            call(json!(good)),
+            call(json!([
+                id(1),
+                "short",
+                7,
+                null,
+                id(0xab).to_string().to_uppercase(),
+                id(3),
+                format!("{}00", id(4)),
+                "../../etc/passwd",
+                id(5)
+            ])),
+            call(json!("none")),
+            call(json!(null)),
+        ];
+        let seen = |replies: Vec<String>| -> Vec<Value> {
+            replies
+                .iter()
+                .map(|reply| serde_json::from_str::<Value>(reply).unwrap()["result"]["for"].clone())
+                .collect()
+        };
+        assert_eq!(
+            seen(replies_to(&node, whom(Door::Rpc, None), &requests).await),
+            [
+                json!(good[..8]),
+                json!([id(1), id(3), id(5)]),
+                json!([]),
+                json!([])
+            ]
+        );
+        // Who stands behind the session comes first, and they are still no more than eight.
+        let mut from_pi = whom(Door::Mesh, Some("owner"));
+        from_pi.peer = Some(pi());
+        from_pi.carried = vec![id(0x42)];
+        let mut all = vec![pi().key, id(0x42)];
+        all.extend(&good[..6]);
+        assert_eq!(
+            seen(replies_to(&node, from_pi, &requests[..1]).await),
+            [json!(all)]
+        );
+    }
+
     fn pi() -> CallPeer {
         CallPeer {
             name: "pi".to_owned(),
             key: PeerKey([0xab; 32]),
             conn: 7,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tools_are_left_out_for_whoever_names_their_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::new(Paths::under(dir.path()), legion_tools::registry());
+        let ask = |params: Value| request(2, "tools", params);
+        let hash = node.tools_hash();
+        let replies = replies_to(
+            &node,
+            whom(Door::Rpc, None),
+            &[
+                ask(json!({})),
+                ask(json!({"if_hash": ""})),
+                ask(json!({"if_hash": hash})),
+                ask(json!({"if_hash": 5})),
+            ],
+        )
+        .await;
+        let read = |reply: &str| serde_json::from_str::<Value>(reply).unwrap();
+        // An older peer gets the very bytes it always got.
+        let whole = Response::ok(Some(Id::Number(2)), json!({"tools": node.specs()}));
+        assert_eq!(
+            replies[0].trim_end(),
+            serde_json::to_string(&whole).unwrap()
+        );
+        let whole = read(&replies[1]);
+        assert_eq!(whole["result"]["hash"], json!(hash));
+        assert_eq!(
+            whole["result"]["tools"],
+            read(&replies[0])["result"]["tools"]
+        );
+        assert!(replies[2].len() < 120, "{}", replies[2]);
+        assert_eq!(
+            read(&replies[2])["result"],
+            json!({"tools": [], "hash": hash, "same": true})
+        );
+        assert_eq!(read(&replies[3])["error"]["code"], json!(INVALID_PARAMS));
+    }
+
+    #[tokio::test]
+    async fn the_side_that_asks_finds_the_hash_that_this_side_tells() {
+        use legion_link::{Session as Near, ToolFiles};
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::new(Paths::under(dir.path()), legion_tools::registry());
+        let folder = dir.path().join("lists");
+        let cache = Arc::new(ToolFiles::new(&folder, |told, gives| {
+            panic!("it told {told}, and the list gives {gives}");
+        }));
+        for _ in 0..2 {
+            let (near, far) = tokio::io::duplex(1 << 16);
+            let (input, output) = tokio::io::split(far);
+            tokio::spawn(serve_for(
+                input,
+                output,
+                node.clone(),
+                Arc::new(Local),
+                whom(Door::Rpc, None),
+                CancellationToken::new(),
+            ));
+            let (reader, writer) = tokio::io::split(near);
+            let (limit, cancel) = (Duration::from_secs(20), CancellationToken::new());
+            let near = Near::open_io(reader, writer, "pi", None, limit, cancel.clone());
+            let near = near.await.unwrap();
+            near.set_tool_cache(cache.clone());
+            // The second session has it from what the first one kept.
+            near.set_tools_hash(&node.tools_hash());
+            let list = near.tools(None, cancel.clone(), None).await.unwrap();
+            assert_eq!(list.tools, node.specs());
+            let effect = near.tool_effect("fs.write", cancel).await.unwrap();
+            assert_eq!(effect, Some(Effect::Write));
+            let kept = std::fs::read_dir(&folder).unwrap();
+            let kept: Vec<_> = kept.map(|file| file.unwrap().file_name()).collect();
+            assert_eq!(kept, [format!("{}.json", node.tools_hash()).as_str()]);
         }
     }
 
