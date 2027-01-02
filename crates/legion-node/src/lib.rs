@@ -23,6 +23,8 @@ mod devices;
 mod dial;
 mod drain;
 mod exchange;
+#[cfg(test)]
+mod forms;
 mod forwards;
 mod front;
 pub mod guard;
