@@ -63,7 +63,7 @@ export function HistoryScreen({ item = null, capsStore, snapshot, tools, technic
         ? html`<div class="manage-actions centred"><button type="button" class="btn" onClick=${() => setLimit(limit + PAGE)}>Show more</button></div>`
         : null}
       <${Gaps} machines=${machine ? all.filter((m) => m.name === machine) : all} reads=${reads} pending=${pending.filter((name) => !machine || name === machine)} onRetry=${reload}>
-        ${rows.length <= limit && shown.some(([, read]) => read.value?.entries?.length === DEPTH) ? html`<p>There is more from before, which is not shown here.</p>` : null}
+        ${rows.length <= limit && shown.some(([, read]) => read.value?.entries?.length === DEPTH) ? html`<p>Older entries are not shown.</p>` : null}
       <//>
     </div>
   `;
