@@ -32,8 +32,7 @@ pub(crate) fn post(app: &AppHandle, title: &str, body: &str) {
     std::thread::spawn(move || {
         #[cfg(target_os = "linux")]
         if linux(&title, &body).unwrap_or(false) {
-            let window = app.clone();
-            let _ = app.run_on_main_thread(move || crate::show_main_window(&window));
+            open_legion(&app);
         }
         #[cfg(target_os = "macos")]
         {
@@ -55,9 +54,17 @@ pub(crate) fn post(app: &AppHandle, title: &str, body: &str) {
         #[cfg(target_os = "windows")]
         {
             // The installer gives the Start menu shortcut the bundle identifier.
-            let _ = legion_os::toast::show(&app.config().identifier, &title, &body);
+            let id = app.config().identifier.clone();
+            let _ = legion_os::toast::show(&id, &title, &body, move || open_legion(&app));
         }
     });
+}
+
+/// What a click on a notification does.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn open_legion(app: &AppHandle) {
+    let window = app.clone();
+    let _ = app.run_on_main_thread(move || crate::show_main_window(&window));
 }
 
 /// Posts over the session bus and waits until the notification is gone. True when it was clicked.
