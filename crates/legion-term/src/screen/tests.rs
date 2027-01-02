@@ -530,6 +530,14 @@ fn any_change_of_the_size_leaves_a_screen_that_a_snapshot_can_paint() {
             let mut second = Screen::new(size.0, size.1, 1 << 16);
             second.feed(&first.snapshot(u32::MAX));
             same(&first, &second, false, &format!("seed {seed}: {story}"));
+            // Nothing is left behind that would show later.
+            let bytes = output(&mut chance, 20, &EVERYTHING);
+            story += &format!(" {} ", bytes.escape_ascii());
+            for screen in [&mut first, &mut second] {
+                screen.feed(&bytes);
+                check(screen);
+            }
+            same(&first, &second, false, &format!("seed {seed}: {story}"));
         }
     }
 }
@@ -717,6 +725,41 @@ fn modes_that_mean_nothing_push_out_none_that_do() {
         let snapshot = screen.snapshot(0).escape_ascii().to_string();
         assert_eq!(snapshot.contains("2027"), reset == "\x1bc");
         assert!(snapshot.len() < 1000, "{snapshot}");
+    }
+}
+
+/// What a cleared row had behind it goes with the next clearing, whatever the size was before.
+#[test]
+fn no_colour_stays_behind_after_a_change_of_the_size() {
+    for (before, after) in [
+        ("\x1b[44m\x1b[2J", "\x1b[m\x1b[2J\x1b[Hhello"),
+        ("\x1b[44m\x1b[2J", "\x1bchello"),
+        ("\x1b[44m\x1b[S", "\x1b[m\x1b[2J\x1b[Hhello"),
+        (
+            "\x1b[?1049h\x1b[44m\x1b[H\x1b[J",
+            "\x1b[m\x1b[?1049l\x1b[?1049h\x1b[Hhello",
+        ),
+    ] {
+        for (cols, rows) in [(20, 3), (11, 5), (20, 2), (7, 3)] {
+            let mut screen = Screen::new(10, 3, 1 << 16);
+            screen.feed(before.as_bytes());
+            screen.resize(cols, rows);
+            screen.feed(after.as_bytes());
+            let snapshot = screen.snapshot(0).escape_ascii().to_string();
+            let what = format!("{before:?} {cols}x{rows} {after:?}: {snapshot}");
+            assert!(!snapshot.contains("44m"), "{what}");
+            let canvas = &screen.canvas;
+            for page in [Some(&canvas.page), canvas.spare.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                for row in 0..canvas.rows() {
+                    for cell in &page.grid[canvas::line(row)] {
+                        assert_eq!(cell.bg, Cell::default().bg, "{what}");
+                    }
+                }
+            }
+        }
     }
 }
 

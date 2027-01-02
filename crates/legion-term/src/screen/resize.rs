@@ -193,6 +193,10 @@ fn mend(grid: &mut Grid<Cell>) {
             None => close(cells),
             Some(next) => make_room(cells, &next),
         }
+        // A row knows up to which cell it was written since it was last cleared, and compares only
+        // its last cell with the new colour when it is cleared again. A wider one has new cells at
+        // its end that say nothing of the old ones, so all of it counts as written.
+        let _ = &mut cells[Column(last)];
     }
 }
 
