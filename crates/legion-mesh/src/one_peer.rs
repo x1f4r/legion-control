@@ -75,3 +75,38 @@ impl StreamHandler for OnePeer {
         Box::pin(std::future::ready(Err(Code::Unsupported)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn it_knows_one_key_and_lets_nobody_in() {
+        let (known, other) = (PeerKey([1; 32]), PeerKey([2; 32]));
+        let one = OnePeer::new(known, vec!["192.0.2.10:41414".to_owned()]);
+        // Whatever it is asked for, there is one machine.
+        for (machine, system) in [("tower", None), ("", Some("linux".to_owned()))] {
+            let machine = machine.to_owned();
+            assert_eq!(one.find(&PeerRef { machine, system }), [known]);
+        }
+        assert_eq!(one.addrs(&known), ["192.0.2.10:41414"]);
+        assert!(one.addrs(&other).is_empty());
+        // Not even the one it knows: nobody has a reason to dial it.
+        one.refresh().await;
+        for key in [known, other] {
+            assert!(one.admit(&key).is_none());
+        }
+        // It says what version it speaks and which process it is, and nothing of the machine.
+        let hello = one.hello(&known);
+        assert_eq!(hello.instance.len(), 16);
+        let silent = HelloMsg {
+            v: VERSION,
+            instance: hello.instance.clone(),
+            ..HelloMsg::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&hello).unwrap(),
+            serde_json::to_value(&silent).unwrap()
+        );
+    }
+}
