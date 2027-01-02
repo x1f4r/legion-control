@@ -1,5 +1,8 @@
 //! A fleet for tests: the folders of its machines as they are on a disk, each with its key, its
 //! policy and a signed list, so that what reads them is tested with what it will read.
+//!
+//! What fails here fails the test that asked for it, at once.
+#![allow(clippy::expect_used, clippy::panic)]
 
 use std::path::Path;
 
