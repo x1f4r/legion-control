@@ -112,6 +112,38 @@ fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Which file the kernel was asked about, and when it was created.
+#[cfg(target_os = "linux")]
+pub(crate) struct Born {
+    pub(crate) ino: u64,
+    pub(crate) secs: i64,
+    pub(crate) nanos: u32,
+}
+
+/// Asks the kernel itself, as the standard library does not in a program linked with musl, which those
+/// we release are. `None` where the file system does not know.
+#[cfg(target_os = "linux")]
+pub(crate) fn statx_birth(
+    dir: std::ffi::c_int,
+    path: &Path,
+    flags: std::ffi::c_int,
+) -> Option<Born> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let wanted = libc::STATX_INO | libc::STATX_BTIME;
+    // SAFETY: `statx` is a plain C struct for which all zeroes is a value.
+    #[allow(unsafe_code)]
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` ends with a NUL and `stx` is writable, and both outlive the call.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::statx(dir, c_path.as_ptr(), flags, wanted, &mut stx) };
+    (rc == 0 && stx.stx_mask & wanted == wanted).then_some(Born {
+        ino: stx.stx_ino,
+        secs: stx.stx_btime.tv_sec,
+        nanos: stx.stx_btime.tv_nsec,
+    })
+}
+
 #[cfg(unix)]
 mod imp {
     use std::fs::{self, File, Metadata};
@@ -157,37 +189,19 @@ mod imp {
 
     #[cfg(target_os = "linux")]
     pub(super) fn birth_time(path: &Path, follow_symlinks: bool) -> Option<i128> {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
         let flags = if follow_symlinks {
             0
         } else {
             libc::AT_SYMLINK_NOFOLLOW
         };
-        #[allow(unsafe_code)]
-        let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-        #[allow(unsafe_code)]
-        let rc = unsafe {
-            libc::statx(
-                libc::AT_FDCWD,
-                c_path.as_ptr(),
-                flags,
-                libc::STATX_BTIME,
-                &mut stx,
-            )
-        };
-        if rc != 0 || (stx.stx_mask & libc::STATX_BTIME) == 0 {
-            return None;
-        }
-        if stx.stx_btime.tv_sec == 0 && stx.stx_btime.tv_nsec == 0 {
+        let born = super::statx_birth(libc::AT_FDCWD, path, flags)?;
+        if born.secs == 0 && born.nanos == 0 {
             return None;
         }
         Some(
-            i128::from(stx.stx_btime.tv_sec)
+            i128::from(born.secs)
                 .saturating_mul(1_000_000_000)
-                .saturating_add(i128::from(stx.stx_btime.tv_nsec)),
+                .saturating_add(i128::from(born.nanos)),
         )
     }
 

@@ -139,6 +139,15 @@ jobs:
           cargo build --release --locked --target x86_64-unknown-linux-musl -p legion-cli
           node scripts/check-binary-paths.mjs target/x86_64-unknown-linux-musl/release/legion
           file target/x86_64-unknown-linux-musl/release/legion
+      # The tests run against glibc elsewhere, whose standard library knows more of a file.
+      - name: Test what musl does not know of a file
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          set -euo pipefail
+          cargo test --release --locked --target x86_64-unknown-linux-musl -p legion-os --lib -- a_file_is_known_by_when_it_was_created | tee "$RUNNER_TEMP/musl.log"
+          grep -q '1 passed' "$RUNNER_TEMP/musl.log"
       - name: Build amd64 .deb
         shell: bash
         run: |

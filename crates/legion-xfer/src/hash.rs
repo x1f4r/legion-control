@@ -180,7 +180,7 @@ pub fn hash_reader(reader: &mut impl Read) -> Result<(Hash, u64)> {
 }
 
 /// Computes the BLAKE3 digest of a regular file on disk using constant memory without blocking on
-/// FIFOs or special files.
+/// FIFOs or special files. `path` must name the file itself, not a link to it.
 pub fn hash_file(path: &Path) -> Result<Hash> {
     let (mut file, meta) = open_to_hash(path)?;
     hash_open_file(&mut file, meta.len(), |_| Ok(()))
@@ -190,7 +190,7 @@ pub fn hash_file(path: &Path) -> Result<Hash> {
 
 /// Opens what [`hash_file`] hashes, for a caller that goes on with the same file afterwards.
 pub(crate) fn open_to_hash(path: &Path) -> Result<(File, Metadata)> {
-    legion_os::open_regular::open_regular_read(path).map_err(|err| match err {
+    legion_os::open_regular::open_regular_read_nofollow(path).map_err(|err| match err {
         legion_os::open_regular::OpenRegularError::IsDirectory
         | legion_os::open_regular::OpenRegularError::NotRegularFile => Error::Conflict {
             path: path.to_path_buf(),

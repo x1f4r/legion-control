@@ -98,8 +98,8 @@ entry always stays a list. The whole answer keeps the tool's own form when
 
 - the tables would not make it shorter by at least a fifth,
 - an entry has a field that is `null`, or the entries of a list share few of their fields, or
-- the tool's own data has an object with `rows`, as the answer of a database has, or a field called
-  `tables`. So in an answer with tables, every object with `rows` is a table of this kind.
+- the tool's own data has an object with `rows`, as the answer of a database has, or a top-level
+  field called `tables`. So in an answer with tables, every object with `rows` is a table of this kind.
 
 **Programs look at `_meta`, not at `tables`.** The text is the tool's, and an extension may return a
 stored answer that had tables, note and all. Only when this door itself made the tables does the

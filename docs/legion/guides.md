@@ -180,6 +180,18 @@ dry_run          false
   Extra files are deleted only **after** the new content has arrived (except entries that must be
   removed up front to make room for a kind change, such as replacing a file with a directory).
   Anything matched by `--exclude` is ignored at both ends and never deleted.
+- A folder can be copied into the folder it is in, or into one inside itself, as long as that takes
+  nothing from the source. A copy that would delete or overwrite a part of its own source is refused
+  before anything is changed, with and without `--delete`, and `--dry-run` says the same. So
+  `legion cp ~/photos/new ~/photos --delete` is refused, since `new` itself is not in `new`. With
+  `--exclude new/` it makes the rest of `~/photos` the same as `new` and leaves `new` alone. A
+  pattern that is only a name matches at every depth, though: that one leaves out a
+  `new/summer/new` as well. One with a path, such as `--exclude a/new/`, matches only there.
+- A copy into a folder inside the source, such as `legion cp ~/work ~/work/backup`, can be made once.
+  Repeated, it is refused as soon as a file has changed, since the older copy in `backup` is a part
+  of `~/work` by then. Exclude that folder from the start: `--exclude backup/`.
+- Where a part of the source cannot be listed, for example because you may not read a folder in it,
+  a copy that may overwrite something there is refused as well. Excluding that folder helps here, too.
 - `--checksum` compares files by BLAKE3 hash instead of size and modification time (reads every
   file at both ends) and verifies each unpacked file against its planned hash before replacing the
   destination.

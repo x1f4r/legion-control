@@ -130,17 +130,26 @@ the last byte that node took:
 | `op` | Header | Then |
 | --- | --- | --- |
 | `manifest` | `{protocol, op, root, checksum?, exclude?}` | one JSON line per entry on stdout, then `{done, entries, skipped}` |
-| `stat` | `{protocol, op, path, checksum?, if_size?, if_hash?, blocks?}` | one JSON line `{kind, size, mode?, hash?, mtime?, partial?, case_insensitive?}` on stdout. With `blocks: true` it also has `{block, blocks}` for a file of more than one block that was hashed and does not have the hash `if_hash`: the `hashes` that `blocks` would give of the whole file, from the same reading. `block` is the smallest length `blocks` allows for a file of that size. They can be missing: from a node without the capability `blocks`, and when the file could not be read in blocks or kept changing |
-| `blocks` | `{protocol, op, path, block, length?}` | one JSON line `{size, mtime, block, hashes}` on stdout: for every `block` bytes of a regular file, or of its first `length` bytes, the BLAKE3 chaining value of that subtree of the file (not the hash of the bytes alone), 64 hex digits each with nothing between them. `block` is a power of two, at least 64 KiB, and large enough that there are at most 65536 blocks, so the line stays under about 4 MiB (capability `blocks`) |
-| `get` | `{protocol, op, path, offset?, length?, keep_open?}` | one JSON line `{size, offset, length, mtime, keep_open?}` on stdout, then `length` bytes from `offset` (to the end when `length` is absent; followed by `{"done": true}` when `keep_open` is true) |
-| `get_ranges` | `{protocol, op, path, ranges: [[offset, length], …]}` | the same line, then just the bytes of those ranges, one after the other. They are in order and apart from each other, at most 65536 of them (capability `blocks`) |
-| `put` | `{protocol, op, path, size, hash, mode?, mtime?, if_exists?}` | `{offset}` on stdout (what is on disk decides where it starts; `if_exists` accepts `"replace"`, `"fail"`, `"skip"` or `"rename"`, refusing existing files atomically with `exists` under `"fail"`); bytes on stdin; `{ok, size, hash}` when verified and renamed |
-| `patch` | `{protocol, op, path, size, hash, ranges, mode?, mtime?}` | like `put`, except that stdin carries only what `ranges` hold from `offset` on, and the rest is read from the file being replaced (capability `blocks`; only when that is a regular file, and only to replace it) |
+| `stat` | `{protocol, op, path, name?, checksum?, if_size?, if_hash?, blocks?}` | one JSON line `{kind, size, mode?, hash?, mtime?, partial?, case_insensitive?}` on stdout. With `blocks: true` it also has `{block, blocks}` for a file of more than one block that was hashed and does not have the hash `if_hash`: the `hashes` that `blocks` would give of the whole file, from the same reading. `block` is the smallest length `blocks` allows for a file of that size. They can be missing: from a node without the capability `blocks`, and when the file could not be read in blocks or kept changing. `mtime` is left out when the file changed while it was hashed, too |
+| `blocks` | `{protocol, op, path, name?, block, length?}` | one JSON line `{size, mtime, block, hashes}` on stdout: for every `block` bytes of a regular file, or of its first `length` bytes, the BLAKE3 chaining value of that subtree of the file (not the hash of the bytes alone), 64 hex digits each with nothing between them. `block` is a power of two, at least 64 KiB, and large enough that there are at most 65536 blocks, so the line stays under about 4 MiB (capability `blocks`) |
+| `get` | `{protocol, op, path, name?, offset?, length?, keep_open?}` | one JSON line `{size, offset, length, mtime, keep_open?}` on stdout, then `length` bytes from `offset` (to the end when `length` is absent; followed by `{"done": true}` when `keep_open` is true) |
+| `get_ranges` | `{protocol, op, path, name?, ranges: [[offset, length], …]}` | the same line, then just the bytes of those ranges, one after the other. They are in order and apart from each other, at most 65536 of them (capability `blocks`) |
+| `put` | `{protocol, op, path, name?, size, hash, mode?, mtime?, if_exists?}` | `{offset}` on stdout (what is on disk decides where it starts; `if_exists` accepts `"replace"`, `"fail"`, `"skip"` or `"rename"`, refusing existing files atomically with `exists` under `"fail"`); bytes on stdin; `{ok, size, hash}` when verified and renamed |
+| `patch` | `{protocol, op, path, name?, size, hash, ranges, mode?, mtime?}` | like `put`, except that stdin carries only what `ranges` hold from `offset` on, and the rest is read from the file being replaced (capability `blocks`; only when that is a regular file, and only to replace it) |
 | `pack` | `{protocol, op, root, names: […]}` | `{ready, skipped}` on stdout, then a tar stream of those names |
 | `unpack` | `{protocol, op, root, entries: [{path, kind, size?, hash?, target?}]}` | `{ready}` on stdout; a tar stream on stdin (only the planned `entries` are accepted, verified before replacing the destination); `{ok, files, …}` when done |
 | `delete` | `{protocol, op, root, names: […]}` | `{removed, skipped}` on stdout |
 | `relay` | `{protocol, op, on, request, as?, hops?}` | forwards the inner direct stream `request` to fleet machine `on` (serving locally when `on` names this node); the relay checks the caller's principal against its own policy without checking paths, then passes that principal on so the target enforces its own policy and path confinement; bounded buffers, hop cap, heartbeat pass-through, and audit logs on both nodes |
 | `tunnel` | `{protocol, op, as}` | accepts no destination fields; connects only to this node's own `sshd` (see below), replies `{"tunnel": true}` on stdout, then copies raw bytes bidirectionally with bounded buffers, live revocation checks, and no idle timeout |
+
+With `name` an operation is about that file of the tree `path`. Names are written as in a listing, with
+`/`, and only the node joins the two, as a `\` is a separator on one system and a character on another.
+On top of the right to the path, the node holds the file to what an archive of the tree is held to, as
+it may be looked at long after the tree was listed: reading follows no link, neither on the way from the
+tree to the file, as in a `pack`, nor one that the file itself has become, and writing follows none that
+leads out of the tree, as in an `unpack`. It does the work with the path it checked, and for a `put` or
+`patch` looks again right before the file is put in place. A node that does not know `name` finds a
+directory at `path` and refuses. A `get` with `keep_open` takes no `name`.
 
 A header is at most 64 MiB long and holds at most 262144 values, the names of its fields counted
 too, because a short value takes some hundred times the memory of its text. A node and a relay stop
@@ -450,14 +459,61 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
   source that is larger than memory too, on a disk as slow, the append took 35.0 s instead of 34.2 s
   over 110 MB/s. An edit in place was faster in each of these cases.
 - A directory: both sides list their tree (size and modification time, or hash with
-  `checksum: true`), only what differs is packed, and a second run sends nothing. When
+  `checksum: true`), only what differs is sent, and a second run sends nothing. When
   `checksum: true`, each unpacked file is verified against its planned hash before replacing the
   destination. `delete: true` removes what the source no longer has only after the new content has
   arrived (entries removed to make room for a kind change go first).
+- In a directory, a changed file whose destination already holds another version of it is sent like a
+  single file, with the changed blocks only, under the same conditions as one and when that saves at
+  least 32 MiB of it: a file sent by itself takes connections of its own. These files go first, the
+  biggest before the others and up to eight at the same time, unless they are big (512 MiB in all), and
+  everything else follows in archives. Whatever does not work this way (an end refuses or does not say
+  that the file arrived whole, a file has another size than was listed, it or a directory on the way to
+  it is a link now, too little is shared) goes into an archive like any other file, and what becomes of
+  it is decided there. Only a connection that is lost while the blocks are sent, or a destination that
+  fails then, as with a full disk, ends the transfer, as either does during an archive.
+  The partial file then stays beside the old one, and the next run continues it; one that the next
+  run has no use for goes when the file is replaced, or with `delete: true` when the file goes. Nodes
+  without `blocks` are asked nothing more than before. Progress counts what the destination had
+  already as done, and starts such a file over, with another `attempt`, when it is sent whole after
+  all.
+  Without `checksum` listing reads no file, so here the comparison reads what was not read before:
+  the source its file once more than for an archive, and the destination its old one, both at the same
+  time. Each comparison is a connection to both ends, too, and sending the file another one. Files that
+  cannot save 32 MiB are therefore not compared at all, and after eight files that were compared for
+  nothing the rest is packed without comparing. As eight are compared at once, it can be up to seven
+  more. None of the rest is bigger than the files compared before, so what is lost then is what smaller
+  files would have saved.
+  Seconds with a fast disk, each time with everything packed first and then as it is:
+
+  | Files in the directory | no limit | 200 MB/s, 0.4 s to connect | 50 MB/s, 0.4 s to connect |
+  | --- | --- | --- | --- |
+  | 60 of 10 MiB, nothing in common | 0.7, 0.7 | 4.5, 4.5 | 13.9, 13.9 |
+  | 30 of 10 MiB, 8 bytes changed in each | 0.4, 0.4 | 2.9, 2.9 | 7.6, 7.6 |
+  | 30 of 40 MiB, 8 bytes changed in each | 1.1, 0.8 | 7.6, 4.8 | 26.5, 4.8 |
+  | 30 of 40 MiB, nothing in common | 1.1, 1.2 | 7.7, 8.1 | 26.5, 26.9 |
+  | 60 of 5 to 64 MiB, 1 MiB changed in every fifth and nothing in common in the others | 1.8, 2.0 | 12.3, 13.2 | 44.8, 43.2 |
+  | 1 GiB with 4 MiB changed, and 70 small files | 1.0, 1.3 | 6.9, 3.2 | 23.0, 3.3 |
+
+  A disk slower than the link costs more: each of the two reads takes as long as that disk needs for the
+  file.
+  A dry run only lists, so its `bytes_sent` counts these files whole.
 - The bytes are relayed through the calling node, which can reach both ends directly. A machine
   reached `via` a relay cannot be an end of a transfer started elsewhere; run the transfer on the
   relay instead (`legion fs.transfer --on <relay> ...`). A direct path between two ends is an
   optimisation for later, not a different result.
+- Where one folder lies in the other, a copy may hit its own source. Anything it would delete
+  or overwrite there refuses the whole transfer (`invalid_args`) before the first change, and in a
+  `dry_run` too; what only adds to the source goes on. What `exclude` leaves out of the copy is a
+  part of the source all the same, unless a pattern leaves out the whole of a destination inside it.
+  A listing does not name all there is: a folder that cannot be read, a name that is not UTF-8, a
+  temporary file of Legion's own, and what is excluded in other letters where case is ignored. A file
+  sent to a place in the source that such a gap may cover counts as overwriting something.
+  Whether one folder lies in the other is told by the resolved paths and by the identity (device and
+  inode) of the folders above them. Two names of one machine are found out by those identities and
+  confirmed by the boot both sessions report; where one reports none, the transfer is refused.
+  Not found out: a folder that two machines share over the network, and a source that is mounted a
+  second time below the destination.
 
 ### Extension tools
 

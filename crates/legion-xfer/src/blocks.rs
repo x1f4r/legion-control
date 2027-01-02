@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-use legion_os::open_regular::{OpenRegularError, open_regular_read};
+use legion_os::open_regular::{OpenRegularError, open_regular_read_nofollow};
 
 use crate::error::{Error, Result, classify_io};
 use crate::hash::{Hash, hash_blocks, hash_of_blocks};
@@ -52,7 +52,8 @@ pub struct FileBlocks {
 
 impl FileBlocks {
     /// Hashes the first `length` bytes of the regular file at `path`, or all it has, in blocks of
-    /// `block` bytes. Refuses a block length that would give more than [`MAX_BLOCKS`].
+    /// `block` bytes. `path` must name the file itself, not a link to it. Refuses a block length that
+    /// would give more than [`MAX_BLOCKS`].
     pub fn read(path: &Path, block: u64, length: u64) -> Result<Self> {
         Self::read_and_hash(path, block, length).map(|(blocks, _)| blocks)
     }
@@ -276,7 +277,7 @@ impl<R: Read> Read for PatchedReader<R> {
 }
 
 fn open_regular(path: &Path) -> Result<(File, std::fs::Metadata)> {
-    open_regular_read(path).map_err(|err| match err {
+    open_regular_read_nofollow(path).map_err(|err| match err {
         OpenRegularError::IsDirectory | OpenRegularError::NotRegularFile => Error::Conflict {
             path: path.to_path_buf(),
             reason: "it is not a regular file".to_owned(),
@@ -441,6 +442,19 @@ mod tests {
             let link = dir.path().join("link");
             std::os::unix::fs::symlink(&path, &link).unwrap();
             assert!(OldFile::open(&link, &[], 2 * B).is_err());
+            // Nor is a link read that took the place of a file since its path was checked.
+            assert!(OldFile::open(&path, &[], 2 * B).is_ok());
+            for refused in [
+                FileBlocks::read(&link, B, 2 * B).err(),
+                crate::hash::hash_file(&link).err(),
+                crate::open_get_range(&link, 0, None).err(),
+                crate::open_get_ranges(&link, vec![(0, B)]).err(),
+            ] {
+                assert!(
+                    matches!(refused, Some(Error::Conflict { .. })),
+                    "{refused:?}"
+                );
+            }
         }
 
         let old = OldFile::open(&path, &[], 2 * B).unwrap();
