@@ -90,8 +90,11 @@ const DIAL_GRACE: Duration = Duration::from_secs(1);
 const STEP: Duration = Duration::from_secs(5);
 /// A step that took so much longer than it should was spent asleep.
 const ASLEEP: Duration = Duration::from_secs(5);
-/// A stream that lived so long was a good one: the next pause begins the row anew.
+/// A stream that lived so long was a good one: the row of pauses begins anew, without a pause.
 const LIVED: Duration = Duration::from_secs(1);
+/// One that was shorter and moved so much was worth having, too. But whatever it moved, the next one
+/// is not dialled at once, or a link that breaks all the time would be dialled all the time.
+const MOVED: u64 = 64 * 1024;
 /// The pauses before each new attempt, in milliseconds. The last one is for all that follow.
 const PAUSES: [u64; 7] = [0, 250, 500, 1000, 2000, 4000, 5000];
 /// The pauses while the other machine changes its version of legion, which takes it a second.
@@ -1150,9 +1153,10 @@ impl State {
         }
     }
 
-    /// How far everything has come. A stream that changes it was worth having.
-    fn progress(&self) -> (Option<u64>, u64, u64) {
-        (self.output.next, self.input.has, self.orders.done)
+    /// How many bytes were moved so far, in both directions. A picture of the screen is none of
+    /// them: the program may write much while hardly anything gets through.
+    fn moved(&self) -> u64 {
+        self.output.came + self.input.has
     }
 }
 
@@ -1430,6 +1434,8 @@ enum Ack {
 struct FromProgram {
     /// The offset that comes next. `None`: a picture of the screen.
     next: Option<u64>,
+    /// How many bytes came, without those that were here already.
+    came: u64,
     /// The offset behind what the caller took from here.
     given: u64,
     /// Where the present stream began.
@@ -1455,6 +1461,7 @@ impl FromProgram {
     fn new(next: Option<u64>) -> FromProgram {
         FromProgram {
             next,
+            came: 0,
             given: 0,
             asked: 0,
             painted_at: 0,
@@ -1522,6 +1529,7 @@ impl FromProgram {
             bytes: output.bytes.slice((next - output.at) as usize..),
         };
         self.next = Some(end);
+        self.came += new.bytes.len() as u64;
         if new.bytes.len() >= SMALL {
             self.queue.push_back(Queued::Event(NearEvent::Output(new)));
         } else if let Some(Queued::Small(last)) = self.queue.back_mut()
@@ -1737,6 +1745,14 @@ impl Row {
         }
     }
 
+    /// The same without the first attempt, which does not wait.
+    fn short() -> Row {
+        Row {
+            pauses: &PAUSES,
+            at: 1,
+        }
+    }
+
     fn pause(&self) -> Duration {
         Duration::from_millis(self.pauses[self.at])
     }
@@ -1816,15 +1832,15 @@ impl Driver {
     async fn keep_open(&mut self) -> Result<(), ErrorBody> {
         loop {
             let io = self.dial().await?;
-            let before = self.shared.state().progress();
+            let before = self.shared.state().moved();
             let stop = self.talk(io).await;
             self.since = Instant::now();
-            let (attached_at, known, after, over) = {
+            let (attached_at, known, moved, over) = {
                 let state = self.shared.state();
                 (
                     state.attached_at,
                     state.known,
-                    state.progress(),
+                    state.moved() - before,
                     state.link.is_final(),
                 )
             };
@@ -1848,13 +1864,15 @@ impl Driver {
                 Stop::Cut { why, ran, restart } => (why, ran, restart),
             };
             self.unheard = !known && (self.unheard || ran);
+            let was_there = attached_at.is_some();
             let opening = self.is_opening();
             let first = opening && why.is_none();
-            let good = attached_at.is_some_and(|at| self.since - at >= LIVED) || after != before;
-            if first || good {
+            if first || attached_at.is_some_and(|at| self.since - at >= LIVED) {
                 self.row = Row::usual();
+            } else if moved >= MOVED {
+                self.row = Row::short();
             }
-            if first || attached_at.is_some() {
+            if first || was_there {
                 self.went_away();
             } else if opening && let Some(why) = &why {
                 // What may run there is asked for as long as an answer may take.

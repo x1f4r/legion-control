@@ -1388,8 +1388,51 @@ async fn a_stream_that_breaks_each_time_is_not_dialled_without_a_pause() {
     sleep(20 * SECOND).await;
     let tried = watched.since(since);
     assert!((6..12).contains(&tried.len()), "{tried:?}");
+    assert_times(&tried[..4], &[0, 250, 750, 1750]);
     assert_eq!(far.opens().len(), tried.len() + 1, "each of them was there");
     far.check();
+}
+
+/// A program that goes on writing over such a link is no reason for more.
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_breaks_each_time_is_not_dialled_faster_for_what_it_brought() {
+    for (writes, breaks, expected) in [
+        // A kilobyte, which is nothing.
+        (0, 1500, 5..=7),
+        // So much that the link is worth it. But it has to live, too, to be dialled at once.
+        (1024 * MIB, 200_000, 30..=40),
+    ] {
+        let far = Far::new(Program::writes(10));
+        let watched = Watched::new(&far.dialer);
+        let open = start(HoldKind::Pipes);
+        let options = NearOptions::default();
+        let hold = NearHold::open(watched.clone(), tower(), open, options)
+            .await
+            .unwrap();
+        let mut viewer = Viewer::of(hold, HoldKind::Pipes);
+        viewer.reach(10).await;
+        sleep(2 * SECOND).await;
+        far.breaks(move |_| Breaks::back(breaks));
+        far.dialer.cut_all();
+        let since = Instant::now();
+        far.only().write(writes);
+        let writes = async {
+            loop {
+                far.only().write(1);
+                sleep(MS).await;
+            }
+        };
+        let reads = async { while viewer.event().await.is_some() {} };
+        let _ = timeout(10 * SECOND, async { tokio::join!(writes, reads) }).await;
+        let tried = watched.since(since);
+        assert!(tried[0] < 20, "the first one does not wait: {tried:?}");
+        assert!(expected.contains(&tried.len()), "{tried:?}");
+        let pauses = tried.windows(2).map(|pair| pair[1] - pair[0]);
+        assert!(pauses.min().unwrap() >= 250, "{tried:?}");
+        assert!(viewer.next > KIB, "they brought something");
+        assert!(lock(&far.broken).abs_diff(tried.len() as u64) <= 1);
+        far.check();
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1847,66 +1890,79 @@ async fn another_language_is_no_reason_to_go_on() {
 /// Everything at once on real threads and the real clock, where nothing takes turns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cuts_from_another_thread_lose_nothing_either() {
-    const LINES: usize = 20_000;
-    for kind in [HoldKind::Pipes, HoldKind::Tty] {
-        let far = Far::new(Program::writes(0));
-        let open = match kind {
-            HoldKind::Pipes => start(kind),
-            HoldKind::Tty => start_for_ssh(),
-        };
-        let mut viewer = Viewer::open(&far, open, NearOptions::default()).await;
-        let handle = viewer.handle();
-        let session = far.only();
+    let (pipes, tty) = (start(HoldKind::Pipes), start_for_ssh());
+    let (pipes, tty) = (everything_at_once(pipes), everything_at_once(tty));
+    let (pipes, tty) = (tokio::spawn(pipes), tokio::spawn(tty));
+    pipes.await.unwrap();
+    tty.await.unwrap();
+}
 
-        let cuts = {
-            let (far, session) = (Arc::clone(&far), Arc::clone(&session));
-            tokio::spawn(async move {
-                let mut dice = Dice::new(8);
-                for _ in 0..100 {
-                    sleep(MS * dice.below(12) as u32).await;
-                    session.write(100_000 + dice.below(200_000));
-                    far.dialer.cut_all();
-                }
-            })
-        };
-        let types = tokio::spawn(async move {
-            let mut all = Vec::new();
-            for line in 0..LINES {
-                let text = format!("line {line}\n");
-                all.extend_from_slice(text.as_bytes());
-                assert!(handle.input(&mut Bytes::from(text)).await);
-                if line % 100 == 0 {
+async fn everything_at_once(open: HoldOpen) {
+    const LINES: usize = 20_000;
+    const CUTS: usize = 100;
+    let kind = open.start.as_ref().unwrap().kind;
+    let far = Far::new(Program::writes(0));
+    let mut viewer = Viewer::open(&far, open, NearOptions::default()).await;
+    let handle = viewer.handle();
+    let session = far.only();
+
+    let cuts = {
+        let (far, session) = (Arc::clone(&far), Arc::clone(&session));
+        tokio::spawn(async move {
+            let mut dice = Dice::new(8);
+            for cut in 1..=CUTS {
+                sleep(MS * dice.below(12) as u32).await;
+                session.write(100_000 + dice.below(200_000));
+                far.dialer.cut_all();
+                // So that the next one meets a stream, and not one of the pauses between them, which
+                // get longer over such a link.
+                while far.dialer.opened() <= cut {
+                    far.dialer.hint_now();
                     sleep(MS).await;
                 }
-                if line % 1000 == 0 {
-                    assert!(handle.signal(SignalName::Usr1));
-                }
             }
-            handle.finish();
+        })
+    };
+    let types = tokio::spawn(async move {
+        let mut all = Vec::new();
+        for line in 0..LINES {
+            let text = format!("line {line}\n");
+            all.extend_from_slice(text.as_bytes());
+            assert!(handle.input(&mut Bytes::from(text)).await);
+            if line % 100 == 0 {
+                // For about as long as the cuts go on.
+                sleep(25 * MS).await;
+            }
+            if line % 1000 == 0 {
+                assert!(handle.signal(SignalName::Usr1));
+            }
+        }
+        handle.finish();
+        all
+    });
+    let ends = {
+        let session = Arc::clone(&session);
+        async move {
+            cuts.await.unwrap();
+            let all = types.await.unwrap();
+            while session.viewer(VIEWER, |viewer| viewer.eofs == 0 || viewer.done < 20) {
+                sleep(MS).await;
+            }
+            session.exit(9);
             all
-        });
-        let ends = {
-            let session = Arc::clone(&session);
-            async move {
-                cuts.await.unwrap();
-                let all = types.await.unwrap();
-                while session.viewer(VIEWER, |viewer| viewer.eofs == 0 || viewer.done < 20) {
-                    sleep(MS).await;
-                }
-                session.exit(9);
-                all
-            }
-        };
-        let (all, exit) = timeout(60 * SECOND, async { tokio::join!(ends, viewer.exit()) })
-            .await
-            .unwrap();
-        assert_eq!((exit.code, exit.lost), (9, false));
-        assert_eq!(viewer.next, session.now().newest);
-        session.viewer(VIEWER, |viewer| {
-            assert!(viewer.input == all);
-            assert_eq!((viewer.eofs, viewer.signals.len()), (1, 20));
-        });
-        assert!(!viewer.aways.is_empty() && viewer.pictures.is_empty());
-        far.check();
-    }
+        }
+    };
+    let (all, exit) = timeout(60 * SECOND, async { tokio::join!(ends, viewer.exit()) })
+        .await
+        .unwrap();
+    assert_eq!((exit.code, exit.lost), (9, false));
+    assert_eq!(viewer.next, session.now().newest);
+    session.viewer(VIEWER, |viewer| {
+        assert!(viewer.input == all);
+        assert_eq!((viewer.eofs, viewer.signals.len()), (1, 20));
+    });
+    assert!(viewer.pictures.is_empty(), "{kind:?}");
+    assert!(!viewer.aways.is_empty());
+    assert!(far.dialer.opened() > CUTS, "each cut met a stream");
+    far.check();
 }
