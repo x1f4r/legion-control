@@ -36,6 +36,8 @@ const isOffered = (spec, listed) =>
   ['description', 'effect'].every((key) => spec[key] === listed[key]) &&
   Object.keys(spec.input_schema?.properties || {}).sort().join() === [...(listed.params || [])].sort().join();
 
+const NEW = 'new tool';
+
 export function CustomToolsScreen(props) {
   const { link, capsStore, snapshot, nodeInfo, technical, onRequestConfirm, onEnsureAwake, onRegisterRefresh } = props;
   const machines = snapshot?.machines || [];
@@ -47,6 +49,8 @@ export function CustomToolsScreen(props) {
   const asked = useRef(null);
   const changing = useChanges();
   const isChanging = (machine, name) => changing(machine, `tool ${name}`) !== null;
+  // Until a new one is in the list, the next could take its name and replace it.
+  const isAdding = machines.some((m) => changing(m.name, NEW));
 
   if (waiting) return html`<div class="manage"><${Waiting}>Reading your tools…<//></div>`;
 
@@ -120,7 +124,7 @@ export function CustomToolsScreen(props) {
         : null}
       ${places.length > 0
         ? html`<div class=${empty ? 'manage-actions centred' : 'manage-actions'}>
-            <button type="button" class="btn primary" onClick=${() => {
+            <button type="button" class="btn primary" disabled=${isAdding} aria-busy=${isAdding ? 'true' : undefined} onClick=${() => {
               asked.current = null;
               setEditing({ machine: places.includes(nodeInfo?.node) ? nodeInfo.node : places[0], shown: null });
             }}>New tool</button>
@@ -174,7 +178,7 @@ export function CustomToolsScreen(props) {
                   })
               : null}
             onSave=${async (machine, name, work) => {
-              await change(machine, `tool ${name}`, async () => {
+              await change(machine, editing.shown ? `tool ${name}` : NEW, async () => {
                 await work();
                 capsStore.invalidate(machine);
               });

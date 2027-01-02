@@ -27,23 +27,19 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
     alive.current = false;
   }, []);
 
-  const turn = useRef(0);
-  async function load() {
-    const mine = ++turn.current;
-    const isLast = () => alive.current && mine === turn.current;
-    await Promise.all([
-      link.call('fleet.list', {}, { on: node }).then(
-        (r) => isLast() && (setListed(r?.machines || []), setError(null)),
-        (err) => isLast() && setError(err),
-      ),
-      may('fleet.discover')
-        ? link.call('fleet.discover', {}, { on: node }).then(
-            (r) => isLast() && (setFound(r?.candidates || []), setFindError(null)),
-            (err) => isLast() && (setFound([]), setFindError(err)),
-          )
-        : setFound([]),
-    ]);
+  const turns = useRef({});
+  async function read(tool, done, failed) {
+    const mine = (turns.current[tool] = (turns.current[tool] || 0) + 1);
+    const ifLast = (show) => (answer) => alive.current && mine === turns.current[tool] && show(answer);
+    await link.call(tool, {}, { on: node }).then(ifLast(done), ifLast(failed));
   }
+  const readList = () =>
+    read('fleet.list', (r) => (setListed(r?.machines || []), setError(null)), setError);
+  const discover = () =>
+    may('fleet.discover')
+      ? read('fleet.discover', (r) => (setFound(r?.candidates || []), setFindError(null)), (err) => (setFound([]), setFindError(err)))
+      : setFound([]);
+  const load = () => Promise.all([readList(), discover()]);
   useEffect(() => {
     load();
   }, [link, node]);
@@ -79,7 +75,12 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
 
   const changing = useChanges();
   const isChanging = (name) => Boolean(changing(node, `machine ${name}`));
-  useReadAgain((machine) => (machine === node ? load() : null));
+  useReadAgain((machine) => {
+    if (machine !== node) return null;
+    // A look around the tailnet takes longer, and no machine in the list waits for it.
+    discover();
+    return readList();
+  });
   /** Calls `tool` for a machine, and then does `after`. When the answer is lost, `isDone` reads it from the list. */
   const set = (tool, args, isDone, after) =>
     change(node, `machine ${args.name}`, async () => {
