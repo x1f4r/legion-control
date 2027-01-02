@@ -15,6 +15,7 @@ use std::time::Duration;
 use bytes::{Buf, Bytes, BytesMut};
 use legion_proto::{ErrorBody, ErrorCode};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -25,7 +26,7 @@ use crate::dial::{ResetCode, StreamIo};
 use crate::frame::{Frame, FrameReader, FrameWriter, WireError, Zip, tag};
 use crate::lines::Gatherer;
 use crate::mem::LAST_WAIT;
-use crate::{BoxFuture, BoxRead, BoxWrite};
+use crate::{BoxFuture, BoxRead, BoxWrite, clean_json, clean_lines};
 
 pub use crate::lines::has_id;
 pub use crate::progress::Progress;
@@ -64,7 +65,7 @@ pub struct EndMsg {
     pub rev: Option<String>,
 }
 
-/// The body of FAIL.
+/// The body of FAIL. That of a peer is read with [`FailMsg::read`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FailMsg {
     /// What went wrong.
@@ -80,6 +81,17 @@ fn yes() -> bool {
 }
 
 impl FailMsg {
+    /// Reads the FAIL of a peer, and takes control characters out of every text in it, since a
+    /// reason is made to be shown.
+    pub fn read(frame: &Frame) -> Result<FailMsg, WireError> {
+        if frame.tag != tag::FAIL {
+            return Err(WireError::Bad("this frame is no FAIL"));
+        }
+        let mut fail: Value = frame.parse()?;
+        clean_json(&mut fail);
+        serde_json::from_value(fail).map_err(|_| WireError::Bad("a FAIL gives no reason"))
+    }
+
     /// What a reset means that says that nothing ran, or `None` for one that does not say it. So a
     /// caller sees the same answer whether the far side could still write a FAIL or not.
     pub fn of_reset(ended: &Ended) -> Option<FailMsg> {
@@ -310,7 +322,7 @@ async fn read_frames(
                 Ok(end) => return End::Clean { code: end.code },
                 Err(error) => break error,
             },
-            tag::FAIL => match frame.parse::<FailMsg>() {
+            tag::FAIL => match FailMsg::read(&frame) {
                 Ok(fail) => {
                     if first && !fail.ran {
                         shared.kept().nothing_ran = Some(fail.error.clone());
@@ -608,14 +620,15 @@ impl ChannelEnd {
         self.0.0.kept().nothing_ran.clone()
     }
 
-    /// The last 8 KiB the far program wrote to its standard error.
+    /// The last 8 KiB the far program wrote to its standard error, without the control characters
+    /// in it other than newlines and tabs.
     pub fn stderr_tail(&self) -> String {
         let (front, back) = {
             let kept = self.0.0.kept();
             let (front, back) = kept.stderr.as_slices();
             (front.to_vec(), back.to_vec())
         };
-        String::from_utf8_lossy(&[front, back].concat()).into_owned()
+        clean_lines(&String::from_utf8_lossy(&[front, back].concat()))
     }
 
     /// Waits for the end. What the reader has not taken yet must still be read.

@@ -19,6 +19,7 @@ use legion_wire::channel::{
 use legion_wire::{
     Code, Ended, Frame, FrameReader, FrameWriter, MAX_DATA, StreamIo, Zip, ended, tag,
 };
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, duplex};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, Sleep, sleep, timeout};
@@ -173,6 +174,56 @@ async fn a_clean_end_in_place_of_an_answer_says_that_nothing_ran() {
     drop(far);
     assert!(matches!(end_of.finished().await, End::Cut(_)));
     assert_eq!(end_of.nothing_ran(), None);
+}
+
+#[tokio::test]
+async fn a_reason_keeps_no_control_character() {
+    let (text, clean) = ("a\u{1b}[2J\u{9b}b\r\n", "a[2Jb");
+    let ((mut reader, _writer, end_of), mut far) = pair(Gather::Line);
+    let fail = json!({
+        "error": {
+            "code": text,
+            "message": text,
+            "hint": text,
+            "machine": text,
+            "details": {text: [1, text, {"in": text}]},
+        },
+        "ran": false,
+    });
+    far.out.send(Frame::json(tag::FAIL, &fail)).await.unwrap();
+    // All three ways to learn of it.
+    let said = reader.read_u8().await.unwrap_err();
+    assert_eq!(said.to_string(), format!("failed: {clean} ({clean})"));
+    let error = end_of.nothing_ran().unwrap();
+    assert_eq!(
+        serde_json::to_value(&error).unwrap(),
+        json!({
+            "code": "failed",
+            "message": clean,
+            "hint": clean,
+            "machine": clean,
+            "details": {clean: [1, clean, {"in": clean}], "unknown_code": clean},
+        })
+    );
+    assert_eq!(end_of.finished().await, End::Failed(error));
+
+    assert!(FailMsg::read(&Frame::json(tag::OK, &fail)).is_err());
+    assert!(FailMsg::read(&Frame::json(tag::FAIL, &json!({"ran": false}))).is_err());
+}
+
+#[tokio::test]
+async fn complaints_keep_their_lines_and_no_other_control_character() {
+    let ((_reader, _writer, end_of), mut far) = pair(Gather::Line);
+    far.out
+        .send_all(vec![
+            Frame::new(tag::ERR, &b"\x1b]0;x\x07one\r\n\ttwo\xc2"[..]),
+            Frame::new(tag::ERR, &b"\x9b2J\x7f\n"[..]),
+            end(1),
+        ])
+        .await
+        .unwrap();
+    end_of.finished().await;
+    assert_eq!(end_of.stderr_tail(), "]0;xone\n\ttwo2J\n");
 }
 
 #[tokio::test]

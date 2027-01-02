@@ -136,6 +136,28 @@ pub fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
+/// The same for text of several lines: newlines and tabs stay.
+pub(crate) fn clean_lines(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+/// [`clean`] for every text in a JSON value, the names of fields among them.
+pub(crate) fn clean_json(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = clean(text),
+        Value::Array(items) => items.iter_mut().for_each(clean_json),
+        Value::Object(fields) => {
+            for (name, mut value) in std::mem::take(fields) {
+                clean_json(&mut value);
+                fields.insert(clean(&name), value);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 /// The answer of a part that this version has the seam for and not yet the work behind it.
 pub fn not_yet(what: &str) -> ErrorBody {
     ErrorBody::new(
