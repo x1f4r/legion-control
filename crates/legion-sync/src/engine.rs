@@ -2073,7 +2073,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                     let window = cur_meta.deletion_window.as_ref();
                     gone = recently_gone(&self.store, window, brake, now)?;
                     going.extend(candidate_tombstones.iter().map(|tomb| tomb.path.clone()));
-                    going.extend(pending_files(&cur_meta));
+                    going.extend(pending_files(&self.store, &cur_meta)?);
                     gone.paths.extend(going.iter().cloned());
                 }
                 let inbound_baseline = cursor

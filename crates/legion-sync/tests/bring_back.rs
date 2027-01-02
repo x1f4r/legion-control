@@ -915,6 +915,39 @@ fn deletions_count_together_after_a_new_start() {
     }
 }
 
+/// A file that is missing here and that someone else deleted too is gone once. It is not among the
+/// files that are left, and not among those that go either.
+#[test]
+fn what_both_deleted_does_not_count_as_going_once_more() {
+    for then_here in [false, true] {
+        let root = scratch();
+        let t = root.path();
+        let [mut tower, _, mut pi] = three_with(t, 60);
+        let lose = |engine: &mut Real, files: std::ops::RangeInclusive<i32>, at: i64| {
+            let member = engine.meta().unwrap().local_member;
+            for n in files {
+                fs::remove_file(t.join(format!("{member}/{n}"))).unwrap();
+            }
+            engine.scan(ts(at)).unwrap().brake_tripped
+        };
+        assert!(!lose(&mut tower, 1..=20, 10));
+        tower.scan(ts(50)).unwrap();
+        assert!(!lose(&mut pi, 1..=20, 51));
+        pull(&mut pi, &tower, 52).unwrap();
+        assert_eq!(pi.meta().unwrap().pending_deletions.len(), 20);
+        // 40 files are left, and 20 of them go.
+        if then_here {
+            assert!(!lose(&mut pi, 21..=40, 53), "20 are left");
+        } else {
+            assert!(!lose(&mut tower, 21..=40, 53));
+            tower.scan(ts(54 + 30)).unwrap();
+            pi.scan(ts(53)).unwrap();
+            pull(&mut pi, &tower, 54).unwrap();
+            assert!(!t.join("pi/21").exists());
+        }
+    }
+}
+
 /// What comes back was acknowledged long ago. Taking that back would look like a restored backup.
 #[test]
 fn what_does_not_fit_yet_comes_back_later() {

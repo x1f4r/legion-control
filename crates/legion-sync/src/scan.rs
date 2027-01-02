@@ -103,11 +103,17 @@ pub enum SingleRescanOutcome {
     Unstable,
 }
 
-/// The files that are missing here and not yet passed on as deleted.
-pub(crate) fn pending_files(meta: &FolderMeta) -> impl Iterator<Item = String> {
-    let pending = meta.pending_deletions.values().map(|pd| &pd.old_record);
-    let files = pending.filter(|old| old.kind == EntryKind::File);
-    files.map(|old| old.path.clone())
+/// The files that are missing here and not yet passed on as deleted, by us or by someone else.
+pub(crate) fn pending_files<S: IndexStore>(store: &S, meta: &FolderMeta) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    for (path, pending) in &meta.pending_deletions {
+        if pending.old_record.kind == EntryKind::File
+            && store.get_record(path)?.is_some_and(|r| !r.deleted)
+        {
+            files.push(path.clone());
+        }
+    }
+    Ok(files)
 }
 
 /// What left this folder within the window of the brakes, whoever deleted it, and the most files
@@ -678,7 +684,7 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
     let missing: BTreeSet<String> = unmatched_file_deletes
         .iter()
         .map(|old| old.path.clone())
-        .chain(pending_files(&meta))
+        .chain(pending_files(store, &meta)?)
         .collect();
     let mut gone = RecentlyGone::default();
     if brake_config.is_enabled() && !missing.is_empty() {
@@ -1087,7 +1093,7 @@ pub fn flush_settled_deletions<F: SyncFs, S: IndexStore>(
 
     if brake_config.is_enabled() {
         let mut gone = recently_gone(store, Some(&window), brake_config, now)?;
-        gone.paths.extend(pending_files(&meta));
+        gone.paths.extend(pending_files(store, &meta)?);
         let effective_baseline = window
             .window_start_live_files
             .max(current_live_files)
