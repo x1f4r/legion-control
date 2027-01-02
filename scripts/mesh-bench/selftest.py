@@ -569,10 +569,14 @@ def check_cases():
         result = run(command, "move", "elsewhere")
         check(result.returncode == 3 and not result.stdout, f"cases: one that cannot run in the profile ends with {result.returncode}")
         with (bench / "profiles.conf").open("a") as file:
-            file.write("broken  fast  21  0  100  public\n")
+            file.write("broken  fast  21  0  100  public\nshort  1000  0.1  0  20  switch\nshorter  1000  0  0  20  public\n")
         result = run(str(bench / "net.sh"), "up", "broken")
         check(result.returncode == 1 and "failed at line" in result.stderr, "cases: a network that cannot be built says where it failed")
         check(not leftovers("broken"), "cases: and leaves nothing behind")
+        for name in ("short", "shorter"):
+            result = run(str(bench / "net.sh"), "up", name)
+            check(result.returncode == 0, f"cases: a network with next to no round trip can be built: {name}{': ' + result.stderr if result.returncode else ''}")
+            need(str(bench / "net.sh"), "down", name)
         for wrong in (["nowhere", "tidy"], ["move", "nothing"], ["move", "tidy", "MACHINES=5"], ["move"]):
             result = run(command, *wrong)
             check(result.returncode in (1, 2) and not result.stdout and result.stderr, f"cases: run.sh {' '.join(wrong)} is refused")

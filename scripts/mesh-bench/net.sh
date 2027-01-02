@@ -400,7 +400,7 @@ keep() {
   if [[ "$way" == switch ]]; then lines=1; fi
   RATE="$rate"
   # A packet takes 0.1 ms longer than that at each of them: the processor wakes up and passes it on.
-  DELAY="$(awk -v rtt="$rtt" -v lines="$lines" 'BEGIN { printf "%d", rtt * 1000 / 2 / lines - 100 }')"
+  DELAY="$(awk -v rtt="$rtt" -v lines="$lines" 'BEGIN { delay = rtt * 1000 / 2 / lines - 100; printf "%d", (delay > 0 ? delay : 0) }')"
   LOST="$(awk -v loss="$loss" -v lines="$lines" 'BEGIN { printf "%.4f", 100 * (1 - (1 - loss / 100) ^ (1 / lines)) }')"
   QUEUE="$(awk -v rate="$rate" -v queue="$queue" 'BEGIN { printf "%d", 1 + rate * queue * 1000 / 8 / 1514 }')"
 
