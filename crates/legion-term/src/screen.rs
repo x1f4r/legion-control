@@ -26,7 +26,7 @@ use std::fmt;
 use alacritty_terminal::term::cell::Cell;
 
 use canvas::{Canvas, OTHERS};
-use scan::Scan;
+use scan::{Piece, Scan};
 
 /// A screen and the lines that have left it at the top.
 pub struct Screen {
@@ -50,7 +50,7 @@ impl Screen {
     /// An empty screen of this size that keeps about `scrollback_bytes` of lines above it.
     ///
     /// A size that no terminal has is brought into bounds: at least 2 columns and 1 row, at most
-    /// 4,096 columns and 524,288 cells. [`Screen::size`] says what came of it, and that is the size
+    /// 4,096 columns and 262,144 cells. [`Screen::size`] says what came of it, and that is the size
     /// to give to the program.
     pub fn new(cols: u16, rows: u16, scrollback_bytes: usize) -> Screen {
         Screen {
@@ -66,6 +66,21 @@ impl Screen {
         let mut input = bytes;
         while let Some(piece) = self.scan.next(&mut input) {
             self.canvas.take(&piece);
+        }
+    }
+
+    /// Takes what a filter let through of a piece, which most often is all of it. Then nobody has to
+    /// look again where it ends. A piece that is not whole may still grow together with the next.
+    pub(crate) fn take(&mut self, piece: &Piece<'_>, passed: &[u8]) {
+        let whole = match *piece {
+            Piece::Plain(bytes) => bytes == passed && scan::whole(bytes) == bytes.len(),
+            Piece::Whole(_, bytes) => bytes == passed,
+            _ => false,
+        };
+        if whole && self.scan.is_idle() {
+            self.canvas.take(piece);
+        } else {
+            self.feed(passed);
         }
     }
 

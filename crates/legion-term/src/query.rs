@@ -11,7 +11,7 @@ use std::ops::Range;
 use legion_wire::hold::Colors;
 
 use crate::screen::Screen;
-use crate::screen::scan::{Kind, Piece, Scan};
+use crate::screen::scan::{self, Kind, Piece, Scan};
 use crate::screen::sequence::{self, Csi, INTRODUCER};
 
 /// The longest text that a program may put on the clipboard, with the sequence around it.
@@ -37,10 +37,10 @@ const WIN32_INPUT: u16 = 9001;
 /// Reports of the size in the stream. Every viewer's terminal would send one at once.
 const SIZE_REPORTS: u16 = 2048;
 
-/// A single control character that asks who the terminal is.
+/// A single control character that asks for a name that somebody once wrote into the terminal.
 const CALL: u8 = 0x05;
-/// Ends a sequence without any effect.
-const CANCEL: u8 = 0x18;
+/// Those that end a sequence without any effect.
+const CANCELS: [u8; 2] = [0x18, 0x1a];
 
 /// Takes the questions out of the output of a program.
 pub struct Filter {
@@ -149,7 +149,7 @@ impl Filter {
         self.fed = out.len();
         while let Some(piece) = scan.next(&mut input) {
             self.piece(&piece, screen, out, answers);
-            screen.feed(&out[self.fed..]);
+            screen.take(&piece, &out[self.fed..]);
             self.fed = out.len();
         }
         self.scan = scan;
@@ -180,13 +180,11 @@ impl Filter {
         answers: &mut Vec<u8>,
     ) {
         match *piece {
-            // One character asks for a name that somebody once wrote into the terminal.
-            Piece::Plain(text) if self.answers => {
-                text.split(|&byte| byte == CALL)
-                    .for_each(|part| out.extend_from_slice(part));
-                self.broken = false;
+            Piece::Plain(text) => {
+                // Half a character must not grow together with what stands behind a question.
+                self.broken = self.answers && scan::whole(text) != text.len();
+                self.emit(text, out);
             }
-            Piece::Plain(text) => out.extend_from_slice(text),
             Piece::Whole(kind, raw) => self.whole(kind, raw, screen, out, answers),
             Piece::Broken(Some(kind), raw) if self.answers => {
                 self.broken_off(kind, raw, screen, out);
@@ -194,8 +192,8 @@ impl Filter {
             Piece::Broken(_, raw) => {
                 match self.long {
                     Long::Pass => {
-                        out.extend_from_slice(raw);
-                        self.broken = true;
+                        self.emit(raw, out);
+                        self.broken = is_open(raw);
                     }
                     Long::Hold | Long::Drop => self.end_broken(out),
                 }
@@ -204,6 +202,7 @@ impl Filter {
             Piece::Begin(kind, raw) => {
                 self.long = self.long_fate(kind, raw);
                 if self.long == Long::Pass {
+                    self.end_unseen(raw, out);
                     self.broken = false;
                 }
                 self.more(raw, out);
@@ -235,9 +234,7 @@ impl Filter {
         let apart = sequence::apart(kind, raw);
         let sequence = apart.as_ref().map_or(raw, |(_, rest)| rest);
         let controls = apart.as_ref().map_or(&[][..], |(controls, _)| controls);
-        let asks = self.answers && controls.contains(&CALL);
-        if !controls.is_empty()
-            && (asks || self.fate(kind, sequence, screen, &mut Vec::new()) != Fate::Pass)
+        if !controls.is_empty() && self.fate(kind, sequence, screen, &mut Vec::new()) != Fate::Pass
         {
             // They work before the sequence does, so an answer may depend on them.
             self.obey(controls, screen, out);
@@ -245,12 +242,16 @@ impl Filter {
             return;
         }
         match self.fate(kind, sequence, screen, answers) {
-            Fate::Pass => {
+            Fate::Pass if self.answers && is_clipboard(kind, sequence) => {
+                // Some viewers will not get it, and what is around it must not join for them.
+                self.end_broken(out);
                 let start = out.len();
-                out.extend_from_slice(raw);
-                if self.answers && is_clipboard(kind, sequence) {
-                    self.clipboard.push(start..out.len());
-                }
+                self.emit(raw, out);
+                self.clipboard.push(start..out.len());
+            }
+            Fate::Pass => {
+                self.end_unseen(raw, out);
+                self.emit(raw, out);
             }
             Fate::Replace(rest) if rest.is_empty() => self.end_broken(out),
             Fate::Replace(rest) => out.extend_from_slice(&rest),
@@ -270,12 +271,12 @@ impl Filter {
         let asks = is_text
             && (is_clipboard(kind, &whole)
                 || self.fate(kind, &whole, screen, &mut Vec::new()) != Fate::Pass);
-        if asks || controls.contains(&CALL) {
+        if asks {
             self.obey(controls, screen, out);
-            self.end_broken(out);
         } else {
-            out.extend_from_slice(raw);
-            self.broken = true;
+            self.end_unseen(raw, out);
+            self.emit(raw, out);
+            self.broken = is_open(raw);
         }
     }
 
@@ -283,8 +284,7 @@ impl Filter {
     fn obey(&mut self, controls: &[u8], screen: &mut Screen, out: &mut Vec<u8>) {
         self.end_broken(out);
         let all = controls.iter().copied();
-        // The last two would end something, and there is nothing left.
-        out.extend(all.filter(|byte| ![CALL, CANCEL, 0x1a].contains(byte)));
+        out.extend(all.filter(|&byte| byte != CALL && !CANCELS.contains(&byte)));
         screen.feed(&out[self.fed..]);
         self.fed = out.len();
     }
@@ -293,13 +293,32 @@ impl Filter {
     /// too, or else the text behind the question would go on with that sequence.
     fn end_broken(&mut self, out: &mut Vec<u8>) {
         if std::mem::take(&mut self.broken) {
-            out.push(CANCEL);
+            out.push(CANCELS[0]);
+        }
+    }
+
+    /// Not every terminal knows the characters of the second set. Others would go on with the
+    /// broken sequence before one of them, and so read another one than we did.
+    fn end_unseen(&mut self, raw: &[u8], out: &mut Vec<u8>) {
+        if self.answers && raw.first() == Some(&0xc2) {
+            self.end_broken(out);
+        }
+    }
+
+    /// Passes bytes on. A call becomes a zero, which terminals ignore wherever it stands. Without
+    /// anything there, the bytes beside it could make a control character together.
+    fn emit(&self, bytes: &[u8], out: &mut Vec<u8>) {
+        let start = out.len();
+        out.extend_from_slice(bytes);
+        if self.answers && bytes.contains(&CALL) {
+            let calls = out[start..].iter_mut().filter(|byte| **byte == CALL);
+            calls.for_each(|byte| *byte = 0);
         }
     }
 
     fn more(&mut self, raw: &[u8], out: &mut Vec<u8>) {
         match self.long {
-            Long::Pass => out.extend_from_slice(raw),
+            Long::Pass => self.emit(raw, out),
             Long::Hold if self.held.len() + raw.len() <= CLIPBOARD => {
                 self.held.extend_from_slice(raw);
             }
@@ -346,6 +365,9 @@ impl Filter {
 
     fn fate(&self, kind: Kind, raw: &[u8], screen: &Screen, answers: &mut Vec<u8>) -> Fate {
         if kind == Kind::Csi {
+            if !may_matter(raw) {
+                return Fate::Pass;
+            }
             let csi = Csi::read(raw);
             if (csi.mark, csi.between[0]) == (b'?', 0) && matches!(csi.last, b'h' | b'l') {
                 return self.modes(raw, &csi);
@@ -572,6 +594,16 @@ fn usual_color(index: u16) -> [u8; 3] {
     }
 }
 
+/// Whether a sequence `ESC [` may be one that is looked at here. Most are about colours and the
+/// cursor, which their last character shows.
+fn may_matter(raw: &[u8]) -> bool {
+    match raw.last() {
+        Some(b'm') => raw.contains(&b'?'),
+        Some(last) => !b"ABCDEFGHJKLMPXadefgr".contains(last),
+        None => false,
+    }
+}
+
 /// The answer to a sequence `ESC [`, which may be empty, or `None` if it is no question.
 fn csi_answer(csi: &Csi, filter: &Filter, screen: &Screen) -> Option<String> {
     let number = csi.number(0);
@@ -690,6 +722,11 @@ fn is_image_question(body: &[u8]) -> bool {
     })
 }
 
+/// Whether a broken sequence still waits for its end. Otherwise it was cancelled.
+fn is_open(raw: &[u8]) -> bool {
+    raw.last().is_none_or(|last| !CANCELS.contains(last))
+}
+
 fn is_clipboard(kind: Kind, raw: &[u8]) -> bool {
     let (number, _) = sequence::first_part(sequence::text(raw).0);
     kind == Kind::Osc && sequence::decimal(number) == Some(52)
@@ -733,7 +770,7 @@ mod tests {
     const FRONT: &[u8] = b"\x1b[3;5Hab";
     const BEHIND: &[u8] = b"cd\x1b[1m";
 
-    const QUESTIONS: [(&str, &str); 78] = [
+    const QUESTIONS: [(&str, &str); 77] = [
         // Where the cursor is, and whether all is well.
         ("\x1b[6n", "\x1b[3;7R"),
         ("\u{9b}6n", "\x1b[3;7R"),
@@ -764,7 +801,6 @@ mod tests {
             "\x1b[>0q",
             concat!("\x1bP>|legion ", env!("CARGO_PKG_VERSION"), "\x1b\\"),
         ),
-        ("\x05", ""),
         ("\x1b[x", "\x1b[2;1;1;128;128;1;0x"),
         ("\x1b[1x", "\x1b[3;1;1;128;128;1;0x"),
         // How its modes and settings are.
@@ -960,9 +996,11 @@ mod tests {
             let mut bytes = Vec::new();
             for _ in 0..1 + chance.below(40) {
                 match chance.below(12) {
-                    0 => bytes.extend_from_slice(QUESTIONS[chance.below(78)].0.as_bytes()),
+                    0 => bytes.extend_from_slice(QUESTIONS[chance.below(77)].0.as_bytes()),
                     1 => bytes.extend_from_slice(OTHERS[chance.below(46)].as_bytes()),
                     2 => bytes.push(chance.below(256) as u8),
+                    // What control characters can be made of.
+                    3 => bytes.push(b"\xc2\x9b\x9d\xe2\x80\x05"[chance.below(6)]),
                     _ => bytes.extend_from_slice(BITS[chance.below(36)].as_bytes()),
                 }
             }
@@ -1045,9 +1083,12 @@ mod tests {
             ("\x1b\r]1\x011;?\x07", "\r"),
             ("\x1b\x7fP\n+q6e\x1b\\", ""),
             ("\x1b\x07_\nGa=q;\x1b\\", "\x07"),
-            ("\x1b[1\x05;2m", "\x1b[1;2m"),
-            ("\x1b\x05]2;a\x07", "\x1b]2;a\x07"),
-            ("\x1b[1\x05\x18m", "m"),
+            // This one means a question by itself.
+            ("a\x05b", "a\0b"),
+            ("\x1b[1\x05;2m", "\x1b[1\0;2m"),
+            ("\x1b\x05]2;a\x07", "\x1b\0]2;a\x07"),
+            ("\x1b[1\x05\x18m", "\x1b[1\0\x18m"),
+            ("\x1b]2;a\x05b\x07", "\x1b]2;a\0b\x07"),
         ] {
             let (out, _) = pass(&mut filter(), &[bytes.as_bytes()]);
             assert_eq!(shown(&out), shown(kept.as_bytes()), "{bytes:?}");
@@ -1077,6 +1118,22 @@ mod tests {
                 screen.feed(&out);
                 assert_eq!(screen.text(0), "1mtext");
             }
+        }
+    }
+
+    #[test]
+    fn what_stands_around_a_question_makes_no_new_one() {
+        for bytes in [
+            &b"\xc2\x1b[5n\x9b6n"[..],
+            b"\xc2\x05\x9b6n",
+            b"\x1b[8\xc2\x05\x9b14t",
+            b"\x1b]2;\xc2\x05\x9b6n\x07",
+            b"\x1b[6\x1b[5n\xc2\x9bn",
+        ] {
+            let (out, answers) = pass(&mut filter(), &[bytes]);
+            let (again, more) = pass(&mut filter(), &[&out]);
+            assert_eq!(shown(&again), shown(&out));
+            assert_eq!(shown(&more), "", "{} {}", shown(bytes), shown(&answers));
         }
     }
 
@@ -1222,6 +1279,20 @@ mod tests {
                 assert!(answers.is_empty());
             }
         }
+    }
+
+    /// It is taken out for viewers that may not type.
+    #[test]
+    fn what_is_around_a_text_for_the_clipboard_does_not_join_without_it() {
+        let mut filter = filter();
+        let bytes = b"\x1b]11\x1b]52;c;aGk=\x07;?\x07";
+        let (out, _) = pass(&mut filter, &[bytes]);
+        let [range] = filter.clipboard() else {
+            panic!("there is one");
+        };
+        assert_eq!(shown(&out[range.clone()]), shown(b"\x1b]52;c;aGk=\x07"));
+        let others = [&out[..range.start], &out[range.end..]].concat();
+        assert_eq!(shown(&others), shown(b"\x1b]11\x18;?\x07"));
     }
 
     #[test]

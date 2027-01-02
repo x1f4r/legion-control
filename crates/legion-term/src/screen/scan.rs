@@ -188,6 +188,11 @@ impl Scan {
         })
     }
 
+    /// Nothing has begun that is not whole yet.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.state == State::Ground
+    }
+
     /// What another terminal has to be sent to stand where this one stands: what came of a sequence
     /// whose end is missing. Of a long one it gets a start that it will ignore.
     pub(crate) fn rest(&self) -> Vec<u8> {
@@ -310,6 +315,11 @@ fn plain(bytes: &[u8]) -> usize {
             Some(_) => at += 1,
         }
     }
+    whole(bytes)
+}
+
+/// How many bytes there are up to the last character, if the end of that is missing. Otherwise all.
+pub(crate) fn whole(bytes: &[u8]) -> usize {
     for (behind, &byte) in bytes.iter().rev().take(3).enumerate() {
         let length = match byte {
             0x80..=0xbf => continue,
@@ -330,8 +340,9 @@ fn plain(bytes: &[u8]) -> usize {
 /// is taken in steps the compiler turns into single instructions.
 fn opening(bytes: &[u8]) -> Option<usize> {
     let opens = |byte: u8| byte == 0x1b || byte == 0xc2;
-    let clear = bytes
-        .chunks_exact(32)
+    let (chunks, _) = bytes.as_chunks::<32>();
+    let clear = chunks
+        .iter()
         .take_while(|chunk| !chunk.iter().fold(false, |any, &byte| any | opens(byte)))
         .count()
         * 32;
