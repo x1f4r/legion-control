@@ -3,7 +3,7 @@
 
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { canAskAgain, ConfirmButton, Empty, Loading, Notice, Output, ProgressBar, UnreadNotice, useAskAgain, useCutOff } from './common.js';
+import { canAskAgain, ConfirmButton, Empty, Loading, MachineName, Notice, Output, ProgressBar, UnreadNotice, useAskAgain, useCutOff } from './common.js';
 import { FileName, FileNameList } from './file-name.js';
 import { keepState, sayLate } from './kept.js';
 import { SplitView } from './split-view.js';
@@ -27,7 +27,7 @@ import {
   transferProgressPct,
   transferProgressWord,
 } from '../lib/activity.js';
-import { callWithTimeout, DETAIL_TIMEOUT_MS } from '../lib/fleet.js';
+import { ACTION_TIMEOUT_MS, callWithTimeout, DETAIL_TIMEOUT_MS, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { baseFileName, revealLabel } from '../lib/files.js';
 import { formatBytes, formatElapsed } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
@@ -150,7 +150,7 @@ export function useAction() {
 
 /** Stops a job. One that holds on through it is still running, and that is no success. */
 export async function stopJob(link, id, on) {
-  const res = await link.call('job.cancel', { id }, { on });
+  const res = await callWithTimeout(link, 'job.cancel', { id }, { on }, ACTION_TIMEOUT_MS);
   if (isActiveJob(res)) throw { code: 'failed', message: 'It is still running.', hint: null, machine: on };
 }
 
@@ -159,11 +159,14 @@ export function notStopped(job, machine) {
   return `Could not stop ${friendlyJobName(job)} on ${machine}.`;
 }
 
+/** The answer about one job names its command in another way than the list does. */
+const withCommand = (status) => ({ ...status, command: status.cmd || (Array.isArray(status.argv) ? status.argv.join(' ') : '') });
+
 // ── One job ──────────────────────────────────────────────────────────────────────────────────
 
 // Reads what a job has printed: the newest lines first, then each new piece as it comes.
 function createLogReader(link, jobId, on) {
-  const read = (args) => link.call('job.logs', { id: jobId, ...args }, { on });
+  const read = (args) => callWithTimeout(link, 'job.logs', { id: jobId, ...args }, { on }, READ_TIMEOUT_MS);
   return {
     text: '',
     start: 0,
@@ -255,16 +258,24 @@ export function ActivityDetail({
       clearTimer();
       let wait = DETAIL_POLL_MS;
       try {
-        const [st] = await Promise.all([link.call('job.status', { id: jobId }, { on }), reader.follow()]);
+        const [answer, output] = await Promise.allSettled([
+          callWithTimeout(link, 'job.status', { id: jobId }, { on }, READ_TIMEOUT_MS),
+          reader.follow(),
+        ]);
         if (!alive) return;
+        if (answer.status === 'rejected') throw answer.reason;
+        const st = answer.value;
         setStatus(st);
-        setError(null);
-        setLog({ text: reader.text, start: reader.start, loaded: true });
+        const read = output.status === 'fulfilled';
+        setLog((log) => ({ text: reader.text, start: reader.start, loaded: read || log.loaded }));
         isTransferJob = st?.kind === 'transfer';
         if (onObserveTransferJobs && st) {
           onObserveTransferJobs([{ ...st, machine: machineName }]);
         }
-        keepPolling = isActiveJob(st);
+        keepPolling = isActiveJob(st) || !read;
+        // How it stands is known all the same.
+        if (!read) throw output.reason;
+        setError(null);
       } catch (err) {
         if (!alive) return;
         setError(err);
@@ -310,10 +321,10 @@ export function ActivityDetail({
     await act(async () => {
       await stopJob(link, jobId, on);
       // It is stopped. Where this answer is lost, the next poll brings it.
-      const st = await link.call('job.status', { id: jobId }, { on }).catch(() => null);
+      const st = await callWithTimeout(link, 'job.status', { id: jobId }, { on }).catch(() => null);
       if (st) setStatus(st);
       if (onChanged) onChanged();
-    }, notStopped({ ...status, command: status.cmd }, machineName));
+    }, notStopped(withCommand(status), machineName));
     setStopping(false);
   }
 
@@ -335,7 +346,7 @@ export function ActivityDetail({
 
   if (!status) return html`<div>${notice || html`<${Loading} label="Loading activity" rows=${2} />`}</div>`;
 
-  const job = { ...status, command: status.cmd || (Array.isArray(status.argv) ? status.argv.join(' ') : '') };
+  const job = withCommand(status);
   const isTransfer = status.kind === 'transfer';
   const state = active
     ? { label: status.state === 'starting' ? 'Starting' : 'Running', cls: 'running' }
@@ -357,7 +368,7 @@ export function ActivityDetail({
       ${error?.code === 'not_found' ? null : notice}
       ${actionNotice}
       <div class="list job-head">
-        ${showTitle ? html`<h2>${friendlyJobName(job)}</h2>` : null}
+        ${showTitle ? html`<h2 title=${friendlyJobName(job, Infinity)}>${friendlyJobName(job)}</h2>` : null}
         <div class="job-line">
           <p>
             <span class=${`state ${state.cls}`}>${state.label}</span>
@@ -374,7 +385,7 @@ export function ActivityDetail({
         ${isTransfer ? html`<${TransferProgress} job=${job} active=${active} technical=${technical} />` : null}
         <${JobFailure} job=${job} technical=${technical} />
       </div>
-      ${isTransfer && !log.text ? null : output}
+      ${(isTransfer ? log.text : log.loaded) ? output : null}
       ${technical ? html`<${JobFacts} job=${job} machine=${machineName} />` : null}
     </div>
   `;
@@ -510,11 +521,18 @@ export function ActivityRow({
   const active = isActiveJob(job);
   const isTransfer = job.kind === 'transfer';
   const live = isTransfer && active;
-  const word = jobWord(job, technical);
+  const [stopping, setStopping] = useState(false);
+  const word = stopping && active ? { label: 'Stopping…', cls: 'running' } : jobWord(job, technical);
   const title = jobTitle(job, technical);
   const reason = isTransfer && job.state === 'failed' && !technical ? job.error_summary : '';
   const where = includeMachine && job.machine ? (isTransfer ? `From ${job.machine}` : job.machine) : '';
   const sub = active ? where : formatPastLine(job, { includeMachine, technical });
+
+  async function stop() {
+    setStopping(true);
+    await onStop(job);
+    setStopping(false);
+  }
 
   return html`
     <div class=${live ? 'act live' : 'act'}>
@@ -522,13 +540,11 @@ export function ActivityRow({
         class=${selected ? 'row selected' : 'row'}
         href=${href}
         aria-current=${selected ? 'true' : undefined}
-        aria-label=${isTransfer ? [title, live ? '' : word.label, sub, reason].filter(Boolean).join(', ') : undefined}
-        title=${isTransfer ? title : undefined}
+        aria-label=${[title, live ? '' : word.label, sub, reason].filter(Boolean).join(', ')}
+        title=${technical ? title : friendlyJobName(job, Infinity)}
       >
         <span class="body">
-          ${isTransfer
-            ? html`<${FittedTitle} title=${title} technical=${technical} before=${beforeTitle} after=${afterTitle} />`
-            : html`<span class=${technical ? 'title mono' : 'title'}>${title}</span>`}
+          <${FittedTitle} title=${title} technical=${technical} before=${beforeTitle} after=${afterTitle} />
           ${sub
             ? html`<span class=${reason ? 'sub wrap' : 'sub'}>${active ? null : html`<${PastWord} word=${word} />`}${sub}</span>`
             : null}
@@ -537,14 +553,14 @@ export function ActivityRow({
         ${live
           ? html`<${LiveLine} progress=${job.progress} word=${word} />`
           : active
-            ? html`<span class=${`state ${word.cls}`}><${Elapsed} since=${job.created} /></span>`
+            ? html`<span class=${`state ${word.cls}`}>${stopping ? word.label : html`<${Elapsed} since=${job.created} />`}</span>`
             : null}
       </a>
       ${active && canCancel && onStop
         ? html`
             <span class="act-ctl">${/* The pane beside it has its Stop. */ selected
               ? null
-              : html`<${ConfirmButton} icon="stop" label="Stop" of=${title} onConfirm=${() => onStop(job)} />`}</span>
+              : html`<${ConfirmButton} icon="stop" label="Stop" of=${title} onConfirm=${stop} />`}</span>
           `
         : null}
     </div>
@@ -679,7 +695,7 @@ export function ActivityGroups({
       ${groups.map(
         (group, idx) => html`
           <div key=${group.key}>
-            ${!(hideFirstLabel && idx === 0) ? html`<p class="label">${group.label}</p>` : null}
+            ${!(hideFirstLabel && idx === 0) ? html`<h2 class="label">${group.label}</h2>` : null}
             <${FileNameList} className="list" lines=${1}>
               ${group.items.map((item, i) => {
                 const beforeTitle = nameOf(group.items[i - 1]);
@@ -813,14 +829,17 @@ export function ActivityView({
 
   async function load(names = targetNames) {
     await Promise.all(names.map(ask));
-    setSettled(true);
   }
 
   // Load again when this interface starts a transfer: a job that registers after the last load
   // would otherwise stay missing, because live polling only runs while something is listed.
   useEffect(() => {
-    load(targetNames);
+    let isLast = true;
+    load(targetNames).then(() => {
+      if (isLast) setSettled(true);
+    });
     return () => {
+      isLast = false;
       for (const ctrl of flights.current.values()) ctrl.abort();
       flights.current.clear();
     };
@@ -828,7 +847,9 @@ export function ActivityView({
 
   const jobs = useMemo(() => {
     const known = targetNames.map((name) => answers[name]?.jobs).filter(Boolean);
-    return known.length === 0 && !settled ? null : known.flat();
+    const flat = known.flat();
+    // That nothing ran is not said before every machine has answered.
+    return flat.length === 0 && !settled ? null : flat;
   }, [answers, settled, targetKey]);
 
   // The fleet hears of what starts elsewhere before this list does.
@@ -1009,7 +1030,7 @@ export function ActivityView({
       rightTitle=${selected
         ? html`
             <span class="pane-title-words" data-tauri-drag-region>
-              <span class="pane-title-text" data-tauri-drag-region>${selected.state ? friendlyJobName(selected) : 'Activity'}</span>
+              <span class="pane-title-text" data-tauri-drag-region>${selected.state ? html`<${MachineName} name=${friendlyJobName(selected)} />` : 'Activity'}</span>
               <span class="machine-state" data-tauri-drag-region>${selected.machine}</span>
             </span>
           `

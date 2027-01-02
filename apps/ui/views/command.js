@@ -4,6 +4,7 @@ import { html, useEffect, useRef } from '../vendor/preact-htm.js';
 import { callOffWork, Notice, runsOnceOn, useWaitingWork } from './common.js';
 import { sayLate } from './kept.js';
 import { friendlyJobName } from '../lib/activity.js';
+import { ACTION_TIMEOUT_MS, callWithTimeout } from '../lib/fleet.js';
 import { formatDurationMs } from '../lib/format.js';
 import { unavailableReason } from '../lib/schema.js';
 import { isWatched } from '../lib/wake.js';
@@ -84,7 +85,7 @@ export function CommandComposer({
     try {
       const args = { cmd: trimmed };
       if (name.trim()) args.name = name.trim();
-      const res = await link.call('job.start', args, { on });
+      const res = await callWithTimeout(link, 'job.start', args, { on }, ACTION_TIMEOUT_MS);
       onAppendRun(machine.name, {
         id: `run-${res.id}`,
         cmd: trimmed,
@@ -318,6 +319,8 @@ function Run({ entry, machine, technical, onOpenJob }) {
   const running = entry.status === 'running';
   const meta = entry.jobId ? '' : runMeta(entry, technical);
   const jobName = technical ? entry.jobName || entry.jobId : friendlyJobName({ name: entry.jobName, command: entry.cmd });
+  // Without a name of its own it is called like the line above.
+  const isNamed = jobName !== friendlyJobName({ command: entry.cmd });
   return html`
     <div class="run">
       <div class="run-head">
@@ -332,7 +335,7 @@ function Run({ entry, machine, technical, onOpenJob }) {
       ${entry.jobId
         ? html`
             <div class="run-job">
-              <span>Started ${jobName}</span>
+              <span>${isNamed ? `Started ${jobName}` : 'Started'}</span>
               <button type="button" class="btn small" aria-label=${`Follow output of ${jobName}`} onClick=${() => onOpenJob(entry.jobId)}>
                 Follow output
               </button>
