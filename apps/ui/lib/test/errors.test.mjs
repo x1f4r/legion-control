@@ -183,3 +183,14 @@ test('only an answer that never came leaves open whether it worked', () => {
   const refused = { code: 'denied', message: 'Principal "device:phone" is not allowed to call `fs.write`.', machine, unsure: true };
   assert.equal(plainErrorMessage(refused), "studio doesn't let this device do that.");
 });
+
+test('an error names every machine it is about, and cuts a long name only once', () => {
+  const machine = ['atlas', 'kitchen-tablet', 'media-player', 'old-laptop', 'studio', 'workstation'];
+  const all = 'atlas, kitchen-tablet, media-player, old-laptop, studio and workstation';
+  assert.equal(plainErrorMessage({ code: 'unreachable', message: 'No route.', machine }), `Can't reach ${all} right now.`);
+  assert.equal(plainErrorMessage({ code: 'failed', message: 'The disk is full.', machine }), `${all}: The disk is full.`);
+
+  const long = `${'a'.repeat(190)}north-tower`;
+  const message = `The disk of ${long} is full.`;
+  assert.equal(plainErrorMessage({ code: 'failed', message, machine: [long] }), message);
+});

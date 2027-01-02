@@ -3,7 +3,7 @@
 // CLI commands, backticks, config file paths, and dotted tool names only appear when
 // Technical details is on.
 
-import { busyReasonLabel, shortName } from './format.js';
+import { busyReasonLabel, joinNames, shortName } from './format.js';
 
 const TOOL_NAME_RE =
   /\b(?:agent|audit|config|device|env|exec|ext|fav|fleet|fs|job|meta|net|power|proj|svc|sync|sys|token|update)\.[a-z_]+\b/;
@@ -56,8 +56,8 @@ export function containsTechnicalText(text) {
  * and the raw message would expose technical details (or for codes that always need plain wording).
  */
 export function plainMessageForCode(code, { machine = null, deviceNoun = 'device' } = {}) {
-  const target = shortName(machine) || 'This machine';
-  const named = shortName(machine) || 'this machine';
+  const target = machine || 'This machine';
+  const named = machine || 'this machine';
   switch (String(code || '').toLowerCase()) {
     case 'needs_newer_legion':
     case 'unknown_tool':
@@ -240,13 +240,13 @@ export function sealRefusalFileCard(
 
 /** The machine a sealed-session refusal is about: always its target, never the relay. */
 function sealRefusalTarget(error) {
-  return error?.details?.target || error?.machine || 'that machine';
+  return joinNames([error?.details?.target || error?.machine].flat()) || 'that machine';
 }
 
 /** A plain sentence for a sealed-session refusal. */
 function sealRefusalHeading(error) {
   const target = sealRefusalTarget(error);
-  const relay = error?.details?.relay;
+  const relay = shortName(error?.details?.relay);
   switch (error?.details?.cause) {
     case 'relay_too_old':
       return relay
@@ -303,11 +303,9 @@ export function formatErrorForDisplay({
   const rawHeading = title || (error ? error.message : message) || '';
   const rawDetail = hint !== undefined ? hint : (error ? error.hint : null);
   // A sealed-session refusal is about its target, whichever machine the error names.
-  const rawMachine = isSealRefusal(error)
-    ? String(sealRefusalTarget(error))
-    : error?.machine
-      ? String(error.machine)
-      : '';
+  // Where several failed alike, `error.machine` is the list of them.
+  const machines = [isSealRefusal(error) ? sealRefusalTarget(error) : error?.machine].flat().filter(Boolean).map(String);
+  const who = joinNames(machines);
 
   if (technical) {
     const techParts = [];
@@ -321,7 +319,7 @@ export function formatErrorForDisplay({
     return {
       heading: rawHeading,
       detail: techParts.length > 0 ? techParts.join(' ') : null,
-      machinePrefix: rawMachine && !title ? `${rawMachine}: ` : '',
+      machinePrefix: who && !title ? `${who}: ` : '',
       canRepair,
     };
   }
@@ -331,7 +329,7 @@ export function formatErrorForDisplay({
   if (!title && error) {
     if (code === 'denied' && reason === 'device_removed_or_unknown') {
       return {
-        heading: `${shortName(rawMachine) || 'This machine'} no longer lets this ${deviceNoun} in.`,
+        heading: `${who || 'This machine'} no longer lets this ${deviceNoun} in.`,
         detail: null,
         machinePrefix: '',
         canRepair,
@@ -340,7 +338,7 @@ export function formatErrorForDisplay({
 
     if (code === 'denied' && reason === 'auth_failed') {
       return {
-        heading: `${shortName(rawMachine) || 'This machine'} did not accept this ${deviceNoun}.`,
+        heading: `${who || 'This machine'} did not accept this ${deviceNoun}.`,
         detail: null,
         machinePrefix: '',
         canRepair,
@@ -350,7 +348,7 @@ export function formatErrorForDisplay({
     // The one error where pressing on can be the wrong thing to do, so it says when it is right.
     if (code === 'denied' && reason === 'host_key_mismatch') {
       return {
-        heading: `This may not be ${rawMachine || 'the machine you paired with'}.`,
+        heading: `This may not be ${who || 'the machine you paired with'}.`,
         detail: 'Its identity changed since you paired. Pair again only if it was set up anew.',
         machinePrefix: '',
         canRepair,
@@ -369,9 +367,9 @@ export function formatErrorForDisplay({
     // Names only: what each of them is doing is for Technical details.
     if (code === 'busy' && (error.details?.state || error.details?.reasons)) {
       const names = (error.details.reasons || []).map(busyReasonLabel).filter(Boolean);
-      const who = shortName(rawMachine) || 'This machine';
+      const named = who || 'This machine';
       return {
-        heading: names.length > 0 ? `${who} is busy: ${names.join(', ')}.` : `Nothing says whether ${who} is busy.`,
+        heading: names.length > 0 ? `${named} is busy: ${names.join(', ')}.` : `Nothing says whether ${named} is busy.`,
         detail: null,
         machinePrefix: '',
         canRepair: false,
@@ -389,7 +387,7 @@ export function formatErrorForDisplay({
     }
 
     if (reason === 'unknown_machine') {
-      const target = error.details?.target || rawMachine || 'that machine';
+      const target = shortName(error.details?.target) || who || 'that machine';
       return {
         heading: `This ${deviceNoun} doesn't know a machine called ${target}.`,
         detail: null,
@@ -399,7 +397,7 @@ export function formatErrorForDisplay({
     }
 
     if ((code === 'unreachable' || code === 'timeout') && !error.details?.git) {
-      const target = error.details?.target || rawMachine || null;
+      const target = shortName(error.details?.target) || who;
       return {
         heading: plainMessageForCode(code, { machine: target }),
         detail: null,
@@ -422,20 +420,15 @@ export function formatErrorForDisplay({
   let suppressHint = false;
 
   if (forcePlainByCode) {
-    heading = plainMessageForCode(code, { machine: rawMachine || null, deviceNoun });
+    heading = plainMessageForCode(code, { machine: who, deviceNoun });
     suppressHint = true;
   } else if (containsTechnicalText(heading)) {
     heading = error?.code
-      ? refusedValue(code, rawHeading, rawMachine) ?? plainMessageForCode(code, { machine: rawMachine || null, deviceNoun })
+      ? refusedValue(code, rawHeading, who) ?? plainMessageForCode(code, { machine: who, deviceNoun })
       : 'Something went wrong.';
     suppressHint = true;
-  } else if (
-    rawMachine &&
-    !title &&
-    heading &&
-    !heading.toLowerCase().includes(rawMachine.toLowerCase())
-  ) {
-    machinePrefix = `${shortName(rawMachine)}: `;
+  } else if (who && !title && heading && !machines.some((name) => heading.toLowerCase().includes(name.toLowerCase()))) {
+    machinePrefix = `${who}: `;
   }
 
   let detail = suppressHint ? null : rawDetail || null;
