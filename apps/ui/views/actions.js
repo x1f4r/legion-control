@@ -116,7 +116,6 @@ function ActionDetail({
         hideTargetPicker=${!technical}
         nodeInfo=${nodeInfo}
         machines=${machines}
-        runningJobs=${snapshot?.runningJobs || []}
         link=${link}
         folderChanges=${folderChanges}
         technical=${technical}

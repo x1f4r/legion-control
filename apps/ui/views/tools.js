@@ -3,6 +3,7 @@
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { callOffWork, CodeText, MachineAway, Notice, ResultView, runsOnceOn, useWaitingWork } from './common.js';
 import { sayLate } from './kept.js';
+import { lookAtWork } from './power.js';
 import { SplitView } from './split-view.js';
 import { baseFileName, parentFilePath } from '../lib/files.js';
 import { machineStanding, STANDING_WORDS } from '../lib/activity.js';
@@ -29,6 +30,8 @@ import { waitingWork } from '../lib/wake.js';
 
 /** How the open form of a tool runs it. Work that waited runs in the form that is open by then. */
 const openForms = new Map();
+/** They end what runs on a machine. */
+const INTERRUPTS = new Set(['power.restart', 'power.shutdown', 'power.sleep', 'power.switch']);
 
 function FieldHelp({ description }) {
   if (!description) return null;
@@ -197,7 +200,6 @@ export function ToolDetail({
   hideTargetPicker = false,
   nodeInfo,
   machines,
-  runningJobs,
   link,
   folderChanges = null,
   technical = true,
@@ -436,16 +438,13 @@ export function ToolDetail({
     if (shouldConfirm) {
       const where = target.label;
       const frozenOn = Array.isArray(target.on) ? [...target.on] : target.on;
-      const frozenMachines = new Set(target.machines);
-      const targetJobs = (runningJobs || []).filter((j) => frozenMachines.has(j.machine));
-      const matchedMachines = (machines || []).filter((m) => frozenMachines.has(m.name));
-      const busyReasons = matchedMachines.flatMap((m) => m.busyReasons || []);
-      const copy = describePowerConfirm(tool.name, where, args, targetJobs, busyReasons);
+      const describe = (...work) => describePowerConfirm(tool.name, where, args, ...work);
+      const copy = describe();
       onRequestConfirm({
         title: copy.title,
         doing: copy.doing,
         summary: copy.summary,
-        jobs: tool.effect === 'power' && tool.name !== 'power.wake' ? targetJobs : [],
+        look: INTERRUPTS.has(tool.name) ? () => lookAtWork(link, args.machine ? [args.machine] : [...target.machines], describe) : null,
         targetName: where,
         args,
         tool: tool.name,
@@ -811,7 +810,6 @@ export function ToolsView({
                 allowed=${selectedAllowed}
                 nodeInfo=${nodeInfo}
                 machines=${snapshot?.machines || []}
-                runningJobs=${snapshot?.runningJobs || []}
                 link=${link}
                 folderChanges=${folderChanges}
                 technical=${technical}
@@ -832,7 +830,6 @@ export function ToolsView({
         allowed=${selectedAllowed}
         nodeInfo=${nodeInfo}
         machines=${snapshot?.machines || []}
-        runningJobs=${snapshot?.runningJobs || []}
         link=${link}
         folderChanges=${folderChanges}
         technical=${technical}

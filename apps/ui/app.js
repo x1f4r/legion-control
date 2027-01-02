@@ -161,6 +161,12 @@ const PASSIVE_REFRESH_TOOLS = new Set([
 
 /** Once a machine takes long it can be closed, and what came of it is said then. */
 function ConfirmSheet({ request, technical, onClose }) {
+  // What the request says at first, until it looked at how things are now.
+  const [seen, setSeen] = useState(null);
+  const { summary, jobs } = seen?.request === request ? seen : request;
+  useEffect(() => {
+    request.look?.().then((now) => setSeen({ request, ...now }));
+  }, [request]);
   const [dryResult, setDryResult] = useState(null);
   const [dryError, setDryError] = useState(null);
   const [isDry, setDry] = useState(false);
@@ -216,11 +222,11 @@ function ConfirmSheet({ request, technical, onClose }) {
 
   return html`
     <${Sheet} title=${request.title} onClose=${onClose} entry=${false}>
-      <p>${request.summary}</p>
-      ${request.jobs?.length > 0
+      <p role=${request.look ? 'status' : undefined}>${summary}</p>
+      ${jobs?.length > 0
         ? html`
             <div class="list">
-              ${request.jobs.map(
+              ${jobs.map(
                 (j) => html`
                   <div class="row" key=${`${j.machine}:${j.id}`}>
                     <span class="body">

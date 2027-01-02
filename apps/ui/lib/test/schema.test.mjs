@@ -160,6 +160,8 @@ test('describePowerConfirm generates plain wording from tool, target, jobs, and 
   assert.equal(idle.title, 'Restart tower now?');
   assert.equal(idle.confirmLabel, 'Restart tower');
   assert.equal(idle.summary, 'No job is running on it.');
+  assert.equal(describePowerConfirm('power.restart', 'tower', {}).summary, 'Looking at what runs there…');
+  assert.equal(describePowerConfirm('power.restart', 'tower', {}, null).summary, 'Could not read what is running on it.');
 
   const busy = describePowerConfirm('power.restart', 'tower', {}, [{ id: '1' }, { id: '2' }], []);
   assert.equal(busy.title, 'Restart tower now?');

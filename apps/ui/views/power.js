@@ -4,7 +4,8 @@ import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import { powerChoices } from '../lib/actions.js';
 import { machineRefused } from '../lib/activity.js';
-import { ACTION_TIMEOUT_MS, callWithTimeout } from '../lib/fleet.js';
+import { NOT_SAID } from '../lib/capabilities.js';
+import { ACTION_TIMEOUT_MS, callWithTimeout, DETAIL_TIMEOUT_MS } from '../lib/fleet.js';
 import { formatBusyReasonLines, shortName } from '../lib/format.js';
 import { formatPendingPower } from '../lib/machine-monitor.js';
 import { describePowerConfirm } from '../lib/schema.js';
@@ -42,11 +43,27 @@ export function PowerButton({ machine }) {
   `;
 }
 
+/**
+ * What a confirm sheet says once it is open: what runs on `machines` at that moment, as
+ * `describe(jobs, busyReasons)` puts it. What was known before may be over.
+ */
+export async function lookAtWork(link, machines, describe) {
+  const read = (tool, args, on) => callWithTimeout(link, tool, args, { on }, DETAIL_TIMEOUT_MS).catch(() => null);
+  const said = await Promise.all(
+    machines.map(async (on) => {
+      const [list, power] = await Promise.all([read('job.list', { state: 'running', limit: 50 }, on), read('power.status', {}, on)]);
+      return { jobs: Array.isArray(list?.jobs) ? list.jobs.map((job) => ({ ...job, machine: on })) : null, reasons: power?.busy?.reasons || [] };
+    }),
+  );
+  const jobs = said.every((m) => m.jobs) ? said.flatMap((m) => m.jobs) : null;
+  return { jobs, summary: describe(jobs, said.flatMap((m) => m.reasons)).summary };
+}
+
 /** The confirm sheet's request for one power choice. A refusal is shown in the sheet itself. */
 export function powerRequest({ machine, choice, link, onDone }) {
   const { tool, args } = choice;
-  const jobs = Array.isArray(machine.jobs) ? machine.jobs : [];
-  const copy = describePowerConfirm(tool, machine.name, args, jobs, machine.busyReasons || []);
+  const describe = (...work) => describePowerConfirm(tool, machine.name, args, ...work);
+  const copy = describe();
   const call = (more) => callWithTimeout(link, tool, { ...args, ...more }, { on: machine.name }, ACTION_TIMEOUT_MS);
   const send = async (more) => {
     sending.patch(machine.name, { doing: copy.doing });
@@ -60,7 +77,7 @@ export function powerRequest({ machine, choice, link, onDone }) {
     title: copy.title,
     doing: copy.doing,
     summary: copy.summary,
-    jobs,
+    look: () => lookAtWork(link, [machine.name], describe),
     target: machine.name,
     targetName: machine.name,
     args,
@@ -86,6 +103,7 @@ export function pendingSentence(machine, result) {
 
 export function PowerMenu({ machine, link, allowedSet, whoami, technical, wakePending, onChoose, onCancelPending, onClose }) {
   const [status, setStatus] = useState(null);
+  const [isUnread, setUnread] = useState(false);
   const aliveRef = useRef(true);
   const reachable = Boolean(machine.reachable);
   const { doing = null } = sending.use(machine.name, (state) => Boolean(state.doing));
@@ -98,7 +116,7 @@ export function PowerMenu({ machine, link, allowedSet, whoami, technical, wakePe
         .then((res) => {
           if (aliveRef.current && res) setStatus({ ...res, at: Date.now() });
         })
-        .catch(() => {});
+        .catch(() => aliveRef.current && setUnread(true));
     }
     return () => {
       aliveRef.current = false;
@@ -106,8 +124,10 @@ export function PowerMenu({ machine, link, allowedSet, whoami, technical, wakePe
   }, [machine.name, reachable]);
 
   const power = status || machine.power || null;
+  // Its other systems and what is allowed there would move the choices, so they all come at once.
+  const isAsking = reachable && (allowedSet === NOT_SAID || (!power && !isUnread));
   const { state, items, pending, canCancel } = powerChoices(
-    { ...machine, power },
+    { ...machine, power, asking: machine.asking || isAsking },
     { allowedSet, whoami, technical, wakePending },
   );
   const refused = items.filter((c) => c.reason);

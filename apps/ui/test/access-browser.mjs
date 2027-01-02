@@ -1062,3 +1062,30 @@ accessTest('what a machine does not let this device do is not offered there', DE
   await page.getByRole('option', { name: 'Restart studio' }).waitFor();
   assert.equal(await page.getByRole('option', { name: 'Restart pi' }).count(), 0);
 });
+
+accessTest('a power sheet says what runs only once the machine said it', DESK, async (page, open) => {
+  await open('#/machines/tower', 'multi');
+  for (const [answers, said] of [[true, '2 jobs are running'], [false, 'Could not read what is running on it.']]) {
+    await page.locator('.power-button').click();
+    await page.locator('button:enabled', { hasText: /^Shut down$/ }).waitFor();
+    await page.evaluate((ok) => {
+      window.__LEGION_MOCK_CALL_GATE__ = ({ tool, on }) => {
+        if (tool !== 'job.list' && tool !== 'power.status') return null;
+        return window.answered.then(() => (ok ? null : Promise.reject({ code: 'denied', message: 'no', hint: null, machine: on })));
+      };
+      window.answered = new Promise((resolve) => {
+        window.answer = resolve;
+      });
+    }, answers);
+    await page.getByText('Shut down', { exact: true }).last().click();
+    const sheet = page.getByRole('dialog');
+    await sheet.getByText('Looking at what runs there…').waitFor();
+    await page.evaluate(() => window.answer());
+    await sheet.getByText(said).waitFor();
+    await page.evaluate(() => {
+      window.__LEGION_MOCK_CALL_GATE__ = null;
+    });
+    await sheet.getByRole('button', { name: 'Cancel' }).click();
+    await sheet.waitFor({ state: 'detached' });
+  }
+});
