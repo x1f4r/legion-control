@@ -87,17 +87,21 @@ pub fn names_fold_equivalent(a: &OsStr, b: &OsStr, fs: FsNameBehavior) -> bool {
     let (Some(a), Some(b)) = (a.to_str(), b.to_str()) else {
         return false;
     };
-    let fold = |s: &str| -> String {
-        if fs.unicode_normalizing && fs.case_insensitive {
-            let decomposed: String = s.nfd().collect();
-            decomposed.to_lowercase().nfd().collect()
-        } else if fs.unicode_normalizing {
-            s.nfd().collect()
-        } else {
-            s.to_lowercase()
+    fold_names(a, fs) == fold_names(b, fs)
+}
+
+/// `text`, a name or a path, in the form that is the same for all names `fs` takes for one. Letters
+/// are composed, so that in a pattern `?` and `[à-ü]` still stand for one.
+pub fn fold_names(text: &str, fs: FsNameBehavior) -> String {
+    match (fs.unicode_normalizing, fs.case_insensitive) {
+        (true, true) => {
+            let decomposed: String = text.nfd().collect();
+            decomposed.to_lowercase().nfc().collect()
         }
-    };
-    fold(a) == fold(b)
+        (true, false) => text.nfc().collect(),
+        (false, true) => text.to_lowercase(),
+        (false, false) => text.to_owned(),
+    }
 }
 
 /// Whether the file system holding `path`, or the nearest directory above it that exists,
@@ -158,10 +162,18 @@ pub fn case_insensitive_in_dir(dir: &Path) -> Option<bool> {
         // hardlink aliases, so a same-file hit on either proves case-insensitivity without risking
         // hardlink spoofing.
         if meta.is_dir() || file_identity(&candidate).is_ok_and(|id| id.nlink == 1) {
-            return Some(same_file::is_same_file(&candidate, &twin).unwrap_or(false));
+            return Some(is_same_entry(&candidate, &twin));
         }
     }
     None
+}
+
+/// Whether two names lead to one entry. Neither is opened: opening a pipe waits for its other end.
+fn is_same_entry(a: &Path, b: &Path) -> bool {
+    match (file_identity(a), file_identity(b)) {
+        (Ok(a), Ok(b)) => a.same_file(&b),
+        _ => false,
+    }
 }
 
 /// Whether the file system holding `path` folds canonically equivalent Unicode forms (NFC vs NFD),
@@ -208,7 +220,7 @@ pub fn unicode_normalizing_in_dir(dir: &Path) -> Option<bool> {
             return Some(false);
         }
         if meta.is_dir() || file_identity(&candidate).is_ok_and(|id| id.nlink == 1) {
-            return Some(same_file::is_same_file(&candidate, &twin).unwrap_or(false));
+            return Some(is_same_entry(&candidate, &twin));
         }
     }
     None
@@ -253,8 +265,7 @@ fn probe_dir_pair(
         match fs::OpenOptions::new().write(true).create_new(true).open(&a) {
             Ok(file) => {
                 drop(file);
-                let folded = fs::symlink_metadata(&b).is_ok()
-                    && same_file::is_same_file(&a, &b).unwrap_or(false);
+                let folded = fs::symlink_metadata(&b).is_ok() && is_same_entry(&a, &b);
                 let _ = fs::remove_file(&a);
                 return Some(folded);
             }
@@ -674,6 +685,34 @@ pub fn recover_pending_renames_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn names_are_compared_without_opening_a_pipe() {
+        for (name, twin) in [("pipe", "PIPE"), ("caf\u{e9}", "cafe\u{301}")] {
+            let dir = tempfile::tempdir().unwrap();
+            // Two pipes, or one where the file system takes both names for the same.
+            for name in [name, twin] {
+                let _ = std::process::Command::new("mkfifo")
+                    .arg(dir.path().join(name))
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap();
+            }
+            let one = fs::read_dir(dir.path()).unwrap().count() == 1;
+            let path = dir.path().to_path_buf();
+            let (said, answer) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = said.send(if name == "pipe" {
+                    case_insensitive_in_dir(&path)
+                } else {
+                    unicode_normalizing_in_dir(&path)
+                });
+            });
+            let answer = answer.recv_timeout(std::time::Duration::from_secs(20));
+            assert_eq!(answer, Ok(Some(one)), "{name}");
+        }
+    }
 
     #[test]
     fn move_no_replace_safe_and_fallback_never_overwrite_existing_entries() {

@@ -1222,6 +1222,7 @@ version = "0.2.1"
 dependencies = [
  "base64",
  "blake3",
+ "dunce",
  "ed25519-dalek",
  "getrandom 0.4.4",
  "jiff",
@@ -1365,7 +1366,6 @@ dependencies = [
  "blake3",
  "globset",
  "legion-os",
- "same-file",
  "serde",
  "serde_json",
  "tar",

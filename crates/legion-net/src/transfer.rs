@@ -11,8 +11,10 @@
 //! the destination holds another version of a big file, only the blocks that differ are sent and the
 //! destination takes the others from its own file. A tree is listed at both ends,
 //! [`legion_xfer::plan::plan`] decides what differs, and only that is packed at the source and
-//! unpacked at the destination, so a second run sends nothing.
+//! unpacked at the destination, so a second run sends nothing. A big file in it that the destination
+//! holds another version of is sent like a single one first, and packed if that does not work.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
@@ -27,17 +29,19 @@ use legion_core::{
     Access, BoxFuture, Call, CancellationToken, Ctx, Door, EventSink, LazySpec, Node, Paths,
     Registry, Tool, ToolError, input_schema, parse_args,
 };
+use legion_os::OsError;
 use legion_os::atomic::{FileIdentity, WriteOptions, write_atomic};
-use legion_os::detach::{DetachOptions, spawn_detached};
+use legion_os::detach::{DetachHandle, DetachOptions, spawn_detached};
 use legion_os::shell::CommandSpec;
 use legion_proto::{Effect, ErrorBody, ErrorCode, EventKind, ToolSpec};
 use legion_tools::job::{self as transfer_job, JobProgress, TransferJobSpec};
+use legion_tools::xfer::error as xfer_error;
 use legion_xfer::blocks::{
     ByteRange, block_len, changed_ranges, hashes_cover, ranges_from, ranges_len,
 };
 use legion_xfer::{
-    CaseCollision, Entry, EntryKind, Hash, IfExists, Manifest, Plan, PlanConflict, PlanOptions,
-    RenamedEntry, SkippedEntry, Timestamp,
+    CaseCollision, Entry, EntryKind, ExcludeMatcher, Hash, IfExists, Manifest, PlacedFileMeta,
+    Plan, PlanConflict, PlanOptions, RenamedEntry, SkippedEntry, Timestamp, fold_names,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -59,6 +63,7 @@ use crate::stream::{
     PackReady, Planned, ProbeConfirm, ProbeFsLocality, ProbeReply, PutDone, PutReady, RenameDone,
     SameEntryDecision, StatReply, UnpackDone, UnpackReady, classify_same_entry,
 };
+use crate::sync::join_all_concurrent;
 
 /// How many bytes the relay and the in-process pipes hold at once: memory stays bounded however
 /// big the transfer, and a slow end slows the other.
@@ -135,6 +140,20 @@ const MOST_LISTED: usize = 100;
 /// sent sooner than it is hashed at both ends.
 const LEAST_COMPARED: u64 = 8 * 1024 * 1024;
 
+/// How many files of a tree are compared and sent at once, and how long all of them may be: several,
+/// so that not each has to wait for its connections, and not big ones, as a disk reads those faster one
+/// after the other. An SSH server turns connections away when more than ten are logging in.
+const MOST_COMPARED_FILES: usize = 8;
+const MOST_COMPARED_BYTES: u64 = 512 * 1024 * 1024;
+/// What has to be saved of a file of a tree for it to be sent by itself, which takes connections of its
+/// own. Smaller files are not even compared: many of them would cost more than all of them could save.
+const LEAST_SAVED_IN_TREE: u64 = 32 * 1024 * 1024;
+/// After this many files of a tree that were compared for nothing, the rest is packed without comparing.
+/// Each costs a connection to both ends and reads both versions, and a tree of files that are written
+/// anew, such as encrypted ones, would pay that for every one. The biggest come first, so none of the
+/// rest could have saved more than one of these.
+const MOST_COMPARED_IN_VAIN: usize = 8;
+
 /// Message returned when `fs.transfer` is called with `move: true` while moving between places is
 /// disabled.
 #[cfg(not(feature = "move-between-places"))]
@@ -154,9 +173,9 @@ fn transfer_input_schema() -> Value {
 /// Adds `fs.transfer`, which holds the fleet's session pool to reach the other ends.
 pub fn register(registry: &mut Registry, fleet: Fleet) {
     #[cfg(feature = "move-between-places")]
-    let description = "Copy or move a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches; of a big file the destination holds an older version of, only the changed blocks are sent. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); move removes each source file only after its destination copy is verified by hash (refused up front unless the caller may fs.remove the source); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent, deleted and removed without changing anything.";
+    let description = "Copy or move a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches; of a big file the destination holds an older version of, only the changed blocks are sent. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); move removes each source file only after its destination copy is verified by hash (refused up front unless the caller may fs.remove the source); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}, warnings} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent, deleted and removed without changing anything.";
     #[cfg(not(feature = "move-between-places"))]
-    let description = "Copy a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches; of a big file the destination holds an older version of, only the changed blocks are sent. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent and deleted without changing anything.";
+    let description = "Copy a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches; of a big file the destination holds an older version of, only the changed blocks are sent. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}, warnings} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent and deleted without changing anything.";
     registry.add(TransferTool {
         spec: LazySpec::new(
             "fs.transfer",
@@ -298,7 +317,8 @@ pub(crate) struct TransferArgs {
     /// `fs.remove` permission on the source; refused up front otherwise).
     #[serde(default, rename = "move")]
     pub(crate) move_source: bool,
-    /// Run the transfer as a detached job on this node and return `{job: {id, machine}}` at once.
+    /// Run the transfer as a detached job on this node and return `{job: {id, machine},
+    /// warnings}` at once.
     /// The job runs under the caller's principal and grant, survives the caller disconnecting, and
     /// finishes with the same result object a foreground transfer returns.
     #[serde(default)]
@@ -436,6 +456,9 @@ struct End {
     /// The machine it is on: as the caller named it, or this node's name.
     machine: String,
     path: String,
+    /// The file of the tree `path` that is meant, when it is sent by itself. Only for nodes with
+    /// `blocks`.
+    name: Option<String>,
     remote: bool,
 }
 
@@ -448,7 +471,24 @@ impl End {
         End {
             machine: self.machine.clone(),
             path,
+            name: None,
             remote: self.remote,
+        }
+    }
+
+    /// The file `name` of this tree.
+    fn file(&self, name: &str) -> End {
+        End {
+            name: Some(name.to_owned()),
+            ..self.with_path(self.path.clone())
+        }
+    }
+
+    /// What is meant, for people.
+    fn shown(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{name} in {}", self.path),
+            None => self.path.clone(),
         }
     }
 }
@@ -459,11 +499,13 @@ fn resolve(ctx: &Ctx, text: &str) -> Result<End, ErrorBody> {
         Endpoint::Local(path) => Ok(End {
             machine: here.to_owned(),
             path,
+            name: None,
             remote: false,
         }),
         Endpoint::Remote { machine, path } if machine == here => Ok(End {
             machine,
             path,
+            name: None,
             remote: false,
         }),
         Endpoint::Remote { machine, path } => {
@@ -488,6 +530,7 @@ fn resolve(ctx: &Ctx, text: &str) -> Result<End, ErrorBody> {
             Ok(End {
                 machine,
                 path,
+                name: None,
                 remote: true,
             })
         }
@@ -501,11 +544,20 @@ fn resolve(ctx: &Ctx, text: &str) -> Result<End, ErrorBody> {
 struct Sent {
     files: AtomicU64,
     bytes: AtomicU64,
+    held: AtomicU64,
     deleted: AtomicU64,
     ends: Ends,
 }
 
 impl Sent {
+    /// How much the destination had already of the files sent one by one, and how much was sent.
+    fn progress(&self) -> (u64, u64) {
+        (
+            self.held.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+        )
+    }
+
     /// Gives every end left behind time to clean up and stop, together, and waits for them: a
     /// remote end has its input closed and is killed only if it is still there after the time it
     /// has for that. Says whether all of them stopped; an end on this node runs on a thread,
@@ -616,7 +668,18 @@ fn initial_transfer_name(from: &End, move_source: bool) -> String {
     }
 }
 
-async fn start_background(ctx: &Ctx, mut args: TransferArgs) -> Result<Value, ErrorBody> {
+async fn start_background(ctx: &Ctx, args: TransferArgs) -> Result<Value, ErrorBody> {
+    start_background_with_launcher(ctx, args, |options| Box::pin(spawn_detached(options))).await
+}
+
+async fn start_background_with_launcher<F>(
+    ctx: &Ctx,
+    mut args: TransferArgs,
+    launch: F,
+) -> Result<Value, ErrorBody>
+where
+    F: FnOnce(DetachOptions) -> BoxFuture<'static, Result<DetachHandle, OsError>>,
+{
     let from = resolve(ctx, &args.from)?;
     let to = resolve(ctx, &args.to)?;
 
@@ -743,31 +806,22 @@ async fn start_background(ctx: &Ctx, mut args: TransferArgs) -> Result<Value, Er
         state_dir.to_string_lossy().into_owned(),
         CONFIG_DIR_FLAG.to_owned(),
         config_dir.to_string_lossy().into_owned(),
+        transfer_job::MARKS_START_FLAG.to_owned(),
     ];
     if let Some(ref home) = home_dir {
         argv.push(HOME_DIR_FLAG.to_owned());
         argv.push(home.to_string_lossy().into_owned());
     }
     let supervisor_cmd = CommandSpec::argv(exe, argv);
-    let handle = match spawn_detached(DetachOptions::new(supervisor_cmd).name(&created.id)).await {
-        Ok(handle) => handle,
-        Err(err) => {
-            let message = format!("Could not launch the detached transfer supervisor: {err}.");
-            transfer_job::record_transfer_start_failure(&state_dir, &created.id, &message).await;
-            return Err(ErrorBody::new(ErrorCode::Failed, message)
-                .with_hint("Check `job.status` for the recorded failure details."));
-        }
-    };
-
-    transfer_job::attach_transfer_detach(&state_dir, &created.id, handle.clone()).await?;
-    let _state =
-        transfer_job::wait_transfer_supervisor_ready(&state_dir, &created.id, &handle).await?;
+    let launched = launch(DetachOptions::new(supervisor_cmd).name(&created.id)).await;
+    let warnings = transfer_job::finish_transfer_start(&created, launched).await?;
 
     Ok(json!({
         "job": {
             "id": created.id,
             "machine": ctx.node_name(),
-        }
+        },
+        "warnings": warnings,
     }))
 }
 
@@ -829,6 +883,10 @@ fn parse_supervise_args(rest: &[OsString]) -> Result<SuperviseArgs, String> {
                 return Err(format!("{HOME_DIR_FLAG} was given twice."));
             }
             index += 2;
+            continue;
+        }
+        if arg == OsStr::new(transfer_job::MARKS_START_FLAG) {
+            index += 1;
             continue;
         }
         let text = arg
@@ -931,14 +989,14 @@ async fn supervise_transfer(paths: Paths, id: &str) -> Result<(), String> {
         return Ok(());
     };
 
-    if transfer_job::transfer_exit_exists(&dir) {
+    if transfer_job::transfer_is_decided(&dir)? {
         let _ = std::fs::remove_file(dir.join(TRANSFER_REQUEST_FILE));
         transfer_job::remove_transfer_exit_reserve(&dir);
         let _ = lock.unlock();
         return Ok(());
     }
 
-    if transfer_job::transfer_cancel_requested(&dir) {
+    if transfer_job::transfer_cancel_requested(&dir)? {
         let _ = std::fs::remove_file(dir.join(TRANSFER_REQUEST_FILE));
         let _ = transfer_job::finish_transfer_job_cancelled(
             &dir,
@@ -946,6 +1004,12 @@ async fn supervise_transfer(paths: Paths, id: &str) -> Result<(), String> {
         );
         let _ = lock.unlock();
         return Ok(());
+    }
+
+    if let Err(message) = transfer_job::mark_transfer_started(&dir) {
+        let _ = std::fs::remove_file(dir.join(TRANSFER_REQUEST_FILE));
+        let _ = lock.unlock();
+        return Err(message);
     }
 
     transfer_job::prepare_transfer_exit_reserve(&dir);
@@ -1018,7 +1082,7 @@ async fn supervise_transfer(paths: Paths, id: &str) -> Result<(), String> {
         async move {
             let mut ticks: u32 = 0;
             loop {
-                if transfer_job::transfer_cancel_requested(&dir_for_watcher) {
+                if transfer_job::transfer_cancel_requested(&dir_for_watcher) == Ok(true) {
                     cancel_token.cancel();
                     break;
                 }
@@ -2200,13 +2264,13 @@ impl Transfer<'_> {
         let size = source.size;
         let if_exists = IfExists::from(args.if_exists);
         let mut target = to.clone();
-        let mut look = json!({"if_size": size, "if_hash": hash});
+        let look = json!({"if_size": size, "if_hash": hash});
         // A file of the same size is hashed there now, and what its blocks hold comes with it.
         let compare = may_compare(from, to, if_exists) && size >= LEAST_COMPARED;
         let (mut there, to_caps) = self.look(to, look.clone(), compare).await?;
         if there.kind == "dir" || ends_in_separator(&to.path) {
             target = to.with_path(join(&to.path, file_name(&from.path)));
-            (there, _) = self.look(&target, look.clone(), compare).await?;
+            (there, _) = self.look(&target, look, compare).await?;
         }
         Self::check_peer_capabilities(from, from_caps, &target, &to_caps, if_exists, args)?;
         let mut proof_cache: HashMap<(String, String), DirPairProof> = HashMap::new();
@@ -2430,6 +2494,10 @@ impl Transfer<'_> {
             }
             return Ok(report);
         }
+        let meter = |attempt| {
+            let name = file_name(&from.path).to_owned();
+            Meter::new(self.ctx, self.sent, size, 1, Some(name), attempt)
+        };
         let mut partial = partial;
         let mut accepted = false;
         let mut outcome = self
@@ -2440,37 +2508,20 @@ impl Transfer<'_> {
                 partial,
                 ranges.as_deref(),
                 if_exists,
-                1,
+                &mut meter(1),
                 &mut accepted,
             )
             .await;
         let tried = ranges.is_some();
-        let send_whole = |error: &ErrorBody| match error.code {
-            ErrorCode::Cancelled => false,
-            ErrorCode::Conflict
-            | ErrorCode::Denied
-            | ErrorCode::NotFound
-            | ErrorCode::InvalidArgs
-            | ErrorCode::Unsupported => true,
-            // The ranges did not get across, or took too long to.
-            _ => !accepted,
-        };
         if tried
             && let Err(error) = &outcome
-            && send_whole(error)
+            && is_sent_whole_after(error, accepted)
         {
             // The destination could not make the file out of its own old one (it changed or went
             // away meanwhile, or may not be read after all), or did not get to it, so send the file
             // whole. What it may have left is continued like any other partial file, and like any
             // other may turn out not to be the start of this one.
-            look["op"] = json!("stat");
-            look["path"] = json!(target.path);
-            partial = self
-                .request::<StatReply>(&target, look)
-                .await
-                .ok()
-                .and_then(|there| there.partial)
-                .filter(|len| *len <= size);
+            partial = self.partial(&target, size, hash).await;
             outcome = self
                 .send_file(
                     from,
@@ -2479,7 +2530,7 @@ impl Transfer<'_> {
                     partial,
                     None,
                     if_exists,
-                    2,
+                    &mut meter(2),
                     &mut accepted,
                 )
                 .await;
@@ -2500,7 +2551,7 @@ impl Transfer<'_> {
                     None,
                     None,
                     if_exists,
-                    attempt,
+                    &mut meter(attempt),
                     &mut accepted,
                 )
                 .await?
@@ -2589,13 +2640,9 @@ impl Transfer<'_> {
         there: &StatReply,
         offset: u64,
     ) -> Option<Vec<ByteRange>> {
-        let (size, old_size) = (source.size, there.size);
+        let size = source.size;
         let left = size - offset;
-        if there.kind != "file"
-            || there.is_symlink
-            // Comparing reads the whole file at both ends, whatever is already there.
-            || left < LEAST_COMPARED.max(size / 4)
-            || old_size.saturating_sub(offset) < left / 4
+        if there.kind != "file" || there.is_symlink || !is_worth_comparing(size, there.size, offset)
         {
             return None;
         }
@@ -2658,6 +2705,13 @@ impl Transfer<'_> {
         self.request_with_caps(end, header, &[]).await
     }
 
+    /// How much of a file with this size and hash an earlier attempt left at `end`.
+    async fn partial(&self, end: &End, size: u64, hash: Hash) -> Option<u64> {
+        let header = json!({"op": "stat", "path": end.path, "if_size": size, "if_hash": hash});
+        let there: StatReply = self.request(end, header).await.ok()?;
+        there.partial.filter(|len| *len <= size)
+    }
+
     /// What the blocks of the first `length` bytes of `file` at `end` hold. The list must be of the
     /// file `stat` described, and whole: nothing else a peer could say there is taken on trust,
     /// since the destination checks the hash of the whole file.
@@ -2697,7 +2751,7 @@ impl Transfer<'_> {
         hint: Option<u64>,
         ranges: Option<&[ByteRange]>,
         if_exists: IfExists,
-        attempt: u32,
+        meter: &mut Meter<'_>,
         accepted: &mut bool,
     ) -> Result<(u64, u64, PutDone), ErrorBody> {
         let size = source_file.size;
@@ -2760,16 +2814,7 @@ impl Transfer<'_> {
         let to_send = left_to_send(size, offset, ranges);
         // What the destination takes from its own file is as good as sent, like what an earlier
         // attempt left there.
-        let mut meter = Meter::new(
-            self.ctx,
-            self.sent,
-            size,
-            size - to_send,
-            1,
-            Some(file_name(&from.path).to_owned()),
-            false,
-            attempt,
-        );
+        meter.one_file(size - to_send);
         let relayed = relay(
             &mut source,
             &mut dest,
@@ -2777,7 +2822,7 @@ impl Transfer<'_> {
                 Some(_) => Amount::Patch(to_send),
                 None => Amount::Exactly(to_send),
             },
-            &mut meter,
+            meter,
         )
         .await;
         if let Err(broken) = relayed {
@@ -2787,8 +2832,19 @@ impl Transfer<'_> {
         source.close().await;
         dest.close().await;
         let done = done?;
-        if !done.skipped && done.hash != hash {
-            return Err(changed(from));
+        // Only `skip` keeps the file that is there. After anything else this one has arrived, and what
+        // comes next relies on it: its source may go, and what the source no longer has.
+        let kept = done.skipped && if_exists == IfExists::Skip;
+        if !done.ok || (!kept && (done.skipped || done.hash != hash || done.size != size)) {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                format!(
+                    "{} does not say that {} arrived whole.",
+                    to.machine,
+                    to.shown()
+                ),
+            )
+            .with_machine(to.machine.clone()));
         }
         if !done.skipped {
             self.sent.files.fetch_add(1, Ordering::Relaxed);
@@ -2822,6 +2878,170 @@ impl Transfer<'_> {
                 Err(error)
             }
         }
+    }
+
+    /// Sends `files` of a tree, which the destination holds other versions of, one by one like single
+    /// files, so that only what changed of each is sent. Gives what an `unpack` of them would answer,
+    /// and the names of those that are still to be packed. Those are all that did not work, so that
+    /// what becomes of them is decided there, as it is for every other file.
+    async fn changed_files(
+        &self,
+        from: &End,
+        to: &End,
+        mut files: &[&Entry],
+        meter: &mut Meter<'_>,
+    ) -> Result<(UnpackDone, Vec<String>), ErrorBody> {
+        let mut done = UnpackDone::default();
+        let mut left = Vec::new();
+        let (_, all_before) = self.sent.progress();
+        let mut in_vain = 0;
+        while !files.is_empty() {
+            if in_vain >= MOST_COMPARED_IN_VAIN {
+                left.extend(files.iter().map(|file| file.path.clone()));
+                break;
+            }
+            let (together, rest) = files.split_at(compared_at_once(files));
+            files = rest;
+            meter.current = together.first().map(|file| file.path.clone());
+            let (held, sent) = (meter.bytes_base, meter.attempt_bytes);
+            let (held_before, sent_before) = self.sent.progress();
+            let all = join_all_concurrent(
+                together
+                    .iter()
+                    .map(|file| -> BoxFuture<'_, _> { Box::pin(self.changed_file(from, to, file)) })
+                    .collect(),
+            );
+            tokio::pin!(all);
+            let outcomes = loop {
+                tokio::select! {
+                    outcomes = &mut all => break outcomes,
+                    () = tokio::time::sleep(PROGRESS_EVERY) => {
+                        let (held_now, sent_now) = self.sent.progress();
+                        meter.stands_at(held + held_now - held_before, sent + sent_now - sent_before);
+                    }
+                }
+            };
+            let (mut held, mut sent, mut again) = (held, sent, false);
+            for (file, (part, outcome)) in together.iter().zip(outcomes) {
+                let name = &file.path;
+                match outcome {
+                    Changed::Placed(placed) => {
+                        held += part.bytes_base;
+                        sent += part.attempt_bytes;
+                        done.files += 1;
+                        done.verified_files.push(name.clone());
+                        let meta = PlacedFileMeta {
+                            file_id: placed.file_id,
+                            size: placed.size,
+                            mtime: placed.mtime,
+                        };
+                        done.placed_meta.insert(name.clone(), meta);
+                        continue;
+                    }
+                    Changed::InVain => in_vain += 1,
+                    Changed::NotSent => again = true,
+                    // Nor would an end that is gone answer for the files after this one.
+                    Changed::EndGone => {
+                        left.extend(std::mem::take(&mut files).iter().map(|f| f.path.clone()));
+                    }
+                    Changed::Failed(error) => return Err(error),
+                }
+                left.push(name.clone());
+            }
+            if again {
+                meter.again(held, sent);
+            } else {
+                meter.stands_at(held, sent);
+            }
+        }
+        // What was sent in vain was sent all the same.
+        done.bytes = self.sent.progress().1 - all_before;
+        Ok((done, left))
+    }
+
+    /// Compares one of those files and sends it when that pays. Gives a count of its own of what was
+    /// sent of it, as others are sent at the same time.
+    async fn changed_file(&self, from: &End, to: &End, file: &Entry) -> (Meter<'_>, Changed) {
+        let mut meter = Meter::quiet(self.sent);
+        let found = match self.compare(from, to, file).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return (meter, Changed::InVain),
+            Err(_) => return (meter, Changed::EndGone),
+        };
+        let mut accepted = false;
+        let outcome = self
+            .send_file(
+                &found.from,
+                &found.to,
+                &found.source,
+                found.partial,
+                found.ranges.as_deref(),
+                IfExists::Replace,
+                &mut meter,
+                &mut accepted,
+            )
+            .await;
+        let outcome = match outcome {
+            Ok((_, _, placed)) => Changed::Placed(placed),
+            // An end may take longer to put a huge file together than it is waited for. Packing has no
+            // such wait.
+            Err(error)
+                if is_sent_whole_after(&error, accepted) || error.code == ErrorCode::Timeout =>
+            {
+                Changed::NotSent
+            }
+            Err(error) => Changed::Failed(error),
+        };
+        (meter, outcome)
+    }
+
+    /// Finds out what has to be sent of a file of a tree that the destination holds another version
+    /// of. Nothing when it is better packed, and an error only when an end is gone.
+    async fn compare(
+        &self,
+        from: &End,
+        to: &End,
+        file: &Entry,
+    ) -> Result<Option<ChangedFile>, ErrorBody> {
+        let (from, to) = (from.file(&file.path), to.file(&file.path));
+        // Both read their file now, at once, as the listing has said what size to expect.
+        let header = json!({"if_size": file.size, "if_hash": file.hash});
+        let looked = tokio::join!(
+            self.look(&from, json!({}), true),
+            self.look(&to, header, true)
+        );
+        let (mut source, there) = match looked {
+            (Ok((source, _)), Ok((there, _))) => (source, there),
+            (source, there) => {
+                return first_gone([source.err(), there.err()]).map_or(Ok(None), Err);
+            }
+        };
+        let as_listed = source.kind == "file"
+            && source.size == file.size
+            && (file.hash.is_none() || file.hash == source.hash);
+        let Some(hash) = source.hash.filter(|_| as_listed) else {
+            return Ok(None);
+        };
+        // What an archive says of a file from a system that has no modes.
+        source.mode.get_or_insert(0o644);
+        let partial = match there.partial {
+            // It was found before the hash was known, so it may be of another version.
+            Some(_) => self.partial(&to, file.size, hash).await,
+            None => None,
+        };
+        let ranges = self
+            .changed_blocks(&source, &to, &there, partial.unwrap_or(0))
+            .await;
+        let to_send = left_to_send(file.size, partial.unwrap_or(0), ranges.as_deref());
+        Ok(
+            (file.size - to_send >= LEAST_SAVED_IN_TREE).then_some(ChangedFile {
+                from,
+                to,
+                source,
+                partial,
+                ranges,
+            }),
+        )
     }
 
     async fn tree(
@@ -2912,6 +3132,8 @@ impl Transfer<'_> {
                 }
             }
             check_not_same_or_subtree(from, to, source_stat, &there, true)?;
+            self.check_not_into_itself(from, to, source_stat, &there)
+                .await?;
         }
         let missing = match there.kind.as_str() {
             "missing" => true,
@@ -3015,6 +3237,65 @@ impl Transfer<'_> {
         if caseless {
             conflicts.extend(hold_back_case_collisions(&mut plan, &listed, &to.machine));
         }
+        let from_tree = Tree {
+            end: from,
+            stat: source_stat,
+            listing: &source,
+        };
+        let to_tree = Tree {
+            end: to,
+            stat: &there,
+            listing: &dest,
+        };
+        self.check_source_is_kept(&from_tree, &to_tree, &plan, args)
+            .await?;
+        // The ways the caller named may lead through a link that gives way to an entry of its name
+        // at the destination, or that a move takes from the source, and then lead to another folder.
+        // So where there may be one, also one that is not listed, both folders are gone by where they
+        // really are.
+        let has_link = |listing: &Manifest| {
+            let mut entries = listing.entries.iter();
+            entries.any(|entry| entry.kind == EntryKind::Symlink)
+        };
+        let ways_may_change = has_link(&dest)
+            || !dest.skipped.is_empty()
+            || (!missing && !args.exclude.is_empty())
+            || (args.move_source && has_link(&source));
+        let really = |end: &End, stat: &StatReply| {
+            let real = stat.resolved_path.as_ref().filter(|_| ways_may_change);
+            let real = real.filter(|path| !path.contains(char::REPLACEMENT_CHARACTER));
+            real.map(|path| end.with_path(path.clone()))
+        };
+        let (real_from, real_to) = (really(from, source_stat), really(to, &there));
+        // What a copy deletes at the destination, or a link it replaces there, may be on a way.
+        // That takes a look at every entry, so it is only asked where the answer counts.
+        let takes = || {
+            !plan.delete.is_empty()
+                || (if_exists == IfExists::Replace
+                    && may_replace_link(&from_tree, &to_tree, &plan, &args.exclude))
+        };
+        // A node from before the releases does not say where a folder is. Copies go on with it.
+        let unknown = |real: &Option<End>, stat: &StatReply| {
+            real.is_none() && (args.move_source || (stat.resolved_path.is_some() && takes()))
+        };
+        if ways_may_change
+            && let Some((end, ..)) = [(from, &real_from, source_stat), (to, &real_to, &there)]
+                .iter()
+                .find(|(_, real, stat)| unknown(real, stat))
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::InvalidArgs,
+                format!(
+                    "Cannot {} {} to {}: where {} really is cannot be written as text, and a link on the way there may be replaced.",
+                    if args.move_source { "move" } else { "copy" },
+                    from.named(),
+                    to.named(),
+                    end.path
+                ),
+            )
+            .with_hint("Nothing was changed. Rename that folder, or choose another one.")
+            .with_machine(end.machine.clone()));
+        }
         let mut report = TransferReport {
             from: from.named(),
             to: to.named(),
@@ -3077,6 +3358,21 @@ impl Transfer<'_> {
             report.skipped = report.list(skipped);
             return Ok(report);
         }
+        // Of a source named by a link, a move removes the link and leaves the emptied folder.
+        let named = from;
+        let from = real_from.as_ref().unwrap_or(from);
+        let by_link = real_from.is_some() && args.move_source && source_stat.is_symlink;
+        let link = if by_link {
+            let arriving = match if_exists {
+                IfExists::Replace => &source.entries[..],
+                _ => &[],
+            };
+            self.link_to_remove(named, from, to, &there, arriving)
+                .await?
+        } else {
+            None
+        };
+        let to = real_to.as_ref().unwrap_or(to);
         // Removals that make room for an entry about to be sent as another kind go first; what
         // the destination has and the source does not goes only once everything new has arrived,
         // so a transfer that fails half way never leaves a destination with less than it had.
@@ -3091,18 +3387,47 @@ impl Transfer<'_> {
             self.ctx,
             self.sent,
             plan.totals.bytes_to_send,
-            0,
             plan.totals.files_to_send,
             None,
-            true,
             1,
         );
+        let mut packed = std::mem::take(&mut plan.send);
+        let mut changed = UnpackDone::default();
+        if may_compare(from, to, if_exists)
+            && from_caps.contains(CAP_BLOCKS)
+            && to_caps.contains(CAP_BLOCKS)
+        {
+            let another_version = |name: &str| {
+                let (new, old) = (*listed.get(name)?, dest_listed.get(name)?);
+                (new.kind == EntryKind::File
+                    && old.kind == EntryKind::File
+                    && new.size.min(old.size) >= LEAST_SAVED_IN_TREE
+                    && is_worth_comparing(new.size, old.size, 0))
+                .then_some(new)
+            };
+            let mut files = Vec::new();
+            packed.retain(|name| match another_version(name) {
+                Some(file) => {
+                    files.push(file);
+                    false
+                }
+                None => true,
+            });
+            files.sort_by_key(|file| Reverse(file.size));
+            let (done, left) = self
+                .changed_files(from, to, &files, &mut meter)
+                .await
+                .map_err(|error| left_in_place(error, extras.len(), &to.machine))?;
+            changed = done;
+            packed.extend(left);
+            packed.sort();
+        }
         // A destination that does not exist yet is made even when there is nothing to put in it,
         // so an empty tree arrives as an empty directory.
         let mut rounds = if args.move_source {
-            move_batches(&plan.send, &listed)
+            move_batches(&packed, &listed)
         } else {
-            batches(&plan.send)
+            batches(&packed)
         };
         if rounds.is_empty() && missing {
             rounds.push(&[]);
@@ -3121,24 +3446,27 @@ impl Transfer<'_> {
                 ),
             });
         }
-        for names in rounds {
-            let budget = archive_budget(names, &listed);
-            let done = self
-                .pack_unpack(
-                    from,
-                    to,
-                    Round {
-                        names,
-                        budget,
-                        listed: &listed,
-                        checksum: effective_checksum,
-                        if_exists,
-                    },
-                    &mut meter,
-                    &mut skipped,
-                )
-                .await
-                .map_err(|error| left_in_place(error, extras.len(), &to.machine))?;
+        // The files sent one by one are a round of their own, which has arrived already.
+        for names in std::iter::once(None).chain(rounds.into_iter().map(Some)) {
+            let done = match names {
+                None => std::mem::take(&mut changed),
+                Some(names) => self
+                    .pack_unpack(
+                        from,
+                        to,
+                        Round {
+                            names,
+                            budget: archive_budget(names, &listed),
+                            listed: &listed,
+                            checksum: effective_checksum,
+                            if_exists,
+                        },
+                        &mut meter,
+                        &mut skipped,
+                    )
+                    .await
+                    .map_err(|error| left_in_place(error, extras.len(), &to.machine))?,
+            };
             report.files_sent += done.files;
             report.bytes_sent += done.bytes;
             report.files_skipped += done.files_skipped;
@@ -3370,11 +3698,16 @@ impl Transfer<'_> {
                         from,
                         &dirs,
                         &HashMap::new(),
-                        remove_root,
+                        remove_root && !by_link,
                         None,
                         &mut dir_skipped,
                     )
                     .await?;
+                if remove_root && let Some(link) = &link {
+                    report.source_removed += self
+                        .remove_link(named, link, source_stat, &mut dir_skipped)
+                        .await?;
+                }
                 // Leaving a directory that still holds excluded/skipped entries is expected; only
                 // surface unexpected directory errors when nothing was intentionally left behind.
                 if remove_root {
@@ -3386,6 +3719,204 @@ impl Transfer<'_> {
         report.skipped = report.list(skipped);
         report.renamed = report.list(renamed);
         Ok(report)
+    }
+
+    /// Refuses a plan that would remove or replace a part of its own source, which it can where one
+    /// of the two folders is inside the other. What only adds to the source is let through.
+    async fn check_source_is_kept(
+        &self,
+        from: &Tree<'_>,
+        to: &Tree<'_>,
+        plan: &Plan,
+        args: &TransferArgs,
+    ) -> Result<(), ErrorBody> {
+        let replaces = IfExists::from(args.if_exists) == IfExists::Replace;
+        let found = lost_from_source(from, to, plan, replaces, &args.exclude);
+        let Some(lost) = found.map_err(xfer_error)? else {
+            return Ok(());
+        };
+        let (because, unseen) = (lost.because, lost.unseen);
+        let lost = lost.paths;
+        // Without delete, a file or a link still gives way to what is sent in its place.
+        let folders: HashSet<&str> = to.folders().collect();
+        let replaced = lost
+            .iter()
+            .filter(|path| {
+                plan.send.binary_search(path).is_ok() && !folders.contains(path.as_str())
+            })
+            .count();
+        let (from, to) = (from.end, to.end);
+        let Some(one_machine) = self.one_machine(from, to).await? else {
+            return Ok(());
+        };
+        let instead = if replaced == 0 {
+            ", leave out delete"
+        } else if replaced == lost.len() {
+            ", keep what is there with if_exists=\"skip\" (fs.transfer has it, legion cp does not)"
+        } else {
+            ""
+        };
+        Err(ErrorBody::new(
+            ErrorCode::InvalidArgs,
+            format!(
+                "{} {} to {} would delete or overwrite a part of the source itself: {one_machine}{because}. At the destination that is {}{}{}.",
+                if args.move_source { "Moving" } else { "Copying" },
+                from.named(),
+                to.named(),
+                lost[0],
+                match lost.len() {
+                    1 => String::new(),
+                    count => format!(" and {} more", count - 1),
+                },
+                if unseen {
+                    ", as far as can be told: not all that is there is listed"
+                } else {
+                    ""
+                },
+            ),
+        )
+        .with_hint(format!(
+            "Nothing was changed. Choose another destination{instead}, or exclude the whole folder that lies in the other. A pattern that is only a name leaves out everything of that name, however deep."
+        ))
+        .with_details(json!({
+            "source_entries": lost.iter().take(MOST_LISTED).collect::<Vec<_>>(),
+            "count": lost.len(),
+        }))
+        .with_machine(to.machine.clone()))
+    }
+
+    /// Refuses moving a folder onto or into itself under another name of its machine, whatever is
+    /// excluded: [`check_not_same_or_subtree`] does so for one name.
+    async fn check_not_into_itself(
+        &self,
+        from: &End,
+        to: &End,
+        source: &StatReply,
+        there: &StatReply,
+    ) -> Result<(), ErrorBody> {
+        if from.machine == to.machine || way_down((from, source), (to, there)).is_none() {
+            return Ok(());
+        }
+        let Some(one_machine) = self.one_machine(from, to).await? else {
+            return Ok(());
+        };
+        Err(ErrorBody::new(
+            ErrorCode::InvalidArgs,
+            format!(
+                "Cannot move {} to {}: {one_machine}the destination is the source or inside it.",
+                from.named(),
+                to.named()
+            ),
+        )
+        .with_hint("Choose a destination outside the source directory.")
+        .with_machine(from.machine.clone()))
+    }
+
+    /// Where the link `named` really is, as the folder it is in, that folder's identity and its name,
+    /// asked before anything changes the way to it. None when it is at the destination where one of
+    /// `arriving` has its place, so it is not the caller's any more. Without an identity where a `\`
+    /// may be a letter of a name, as it is on Unix: then another link may be meant.
+    async fn link_to_remove(
+        &self,
+        named: &End,
+        real: &End,
+        to: &End,
+        there: &StatReply,
+        arriving: &[Entry],
+    ) -> Result<Option<(End, Option<FileIdentity>, String)>, ErrorBody> {
+        let unclear = |path: &str| path.contains('\\') && real.path.starts_with('/');
+        if unclear(&named.path) {
+            return Ok(Some((named.clone(), None, String::new())));
+        }
+        let path = named.path.trim_end_matches(['/', '\\']);
+        let name = file_name(path);
+        let above = named.with_path(path[..path.len() - name.len()].to_owned());
+        let stat: StatReply = self
+            .request(&above, json!({"op": "stat", "path": above.path}))
+            .await?;
+        let place = match way_down((to, there), (&above, &stat)) {
+            None => None,
+            Some(None) => return Ok(None),
+            Some(Some(way)) if way.is_empty() => Some(name.to_owned()),
+            Some(Some(way)) => Some(format!("{way}/{name}")),
+        };
+        let names = names_at([stat.case_insensitive], [stat.unicode_normalizing]);
+        let place = place.map(|place| fold_names(&place, names));
+        if arriving
+            .iter()
+            .any(|entry| place.as_ref() == Some(&fold_names(&entry.path, names)))
+        {
+            return Ok(None);
+        }
+        let above = stat.resolved_path.unwrap_or(above.path);
+        let id = stat.file_id.filter(|_| !unclear(&above));
+        Ok(Some((named.with_path(above), id, name.to_owned())))
+    }
+
+    /// Removes the link by which the caller named a source that has been moved, and says how many
+    /// went. What may be another one by now, or does not lead to the source any more, is kept.
+    async fn remove_link(
+        &self,
+        named: &End,
+        (above, id, name): &(End, Option<FileIdentity>, String),
+        source: &StatReply,
+        skipped: &mut Vec<SkippedEntry>,
+    ) -> Result<u64, ErrorBody> {
+        let look = |end: End| async move {
+            let stat = json!({"op": "stat", "path": end.path});
+            self.request::<StatReply>(&end, stat).await
+        };
+        if let Some(id) = id
+            && !above.path.contains(char::REPLACEMENT_CHARACTER)
+        {
+            let folder = look(above.clone()).await?;
+            let link = above.with_path(join(&above.path, name));
+            let now = look(link.clone()).await?;
+            let same_folder = folder.file_id.is_some_and(|now| now.same_file(id));
+            if same_folder && now.kind == "missing" {
+                return Ok(0);
+            }
+            if same_folder && now.is_symlink && now.resolved_path == source.resolved_path {
+                return self
+                    .delete_verified(&link, &[], &HashMap::new(), true, None, skipped)
+                    .await;
+            }
+        }
+        skipped.extend(on(
+            &named.machine,
+            vec![SkippedEntry {
+                path: named.path.clone(),
+                reason: "not removed: it could not be made sure that this is still the link to the source, which was moved".to_owned(),
+            }],
+        ));
+        Ok(0)
+    }
+
+    /// What to say of two names that may lead to one running system: nothing of one and the same
+    /// name, and `None` of two machines. Only asked where the folders' identities already say that
+    /// it is one, which those of two machines can by chance. Every release that reports identities
+    /// reports its boot, too, so one that does not know it is not taken for another machine.
+    async fn one_machine(&self, a: &End, b: &End) -> Result<Option<String>, ErrorBody> {
+        if a.machine == b.machine {
+            return Ok(Some(String::new()));
+        }
+        let mut boots = Vec::new();
+        for end in [a, b] {
+            boots.push(if end.remote {
+                let session = self.fleet.session(self.ctx, &end.machine).await?;
+                session.info().hello.boot_id.clone()
+            } else {
+                self.ctx.boot_id()
+            });
+        }
+        let (a, b) = (&a.machine, &b.machine);
+        Ok(match &boots[..] {
+            [Some(one), Some(other)] if !legion_os::procid::same_boot(one, other) => None,
+            [Some(_), Some(_)] => Some(format!("{a} and {b} are one machine, and ")),
+            _ => Some(format!(
+                "it cannot be told whether {a} and {b} are one machine, and if so "
+            )),
+        })
     }
 
     /// Removes `names` under the destination's root, in batches; says how many went.
@@ -3555,6 +4086,7 @@ impl Transfer<'_> {
             dest.abort().await;
             return Err(error);
         }
+        meter.archive();
         if let Err(broken) = relay(&mut source, &mut dest, Amount::AtMost(budget), meter).await {
             return Err(blame(broken.explain(source, dest).await, from));
         }
@@ -3739,6 +4271,29 @@ fn left_in_place(error: ErrorBody, extras: usize, machine: &str) -> ErrorBody {
     error
 }
 
+/// What became of a file of a tree that is sent by itself if that pays.
+enum Changed {
+    Placed(PutDone),
+    /// Comparing it was for nothing.
+    InVain,
+    /// An end did not answer for it.
+    EndGone,
+    /// It is to be packed, as its changed blocks did not do.
+    NotSent,
+    /// And the transfer with it.
+    Failed(ErrorBody),
+}
+
+/// A file of a tree that is sent like a single one: where it is at both ends, what the source said of
+/// it, and what of it is there already or has to be sent.
+struct ChangedFile {
+    from: End,
+    to: End,
+    source: StatReply,
+    partial: Option<u64>,
+    ranges: Option<Vec<ByteRange>>,
+}
+
 /// One archive's worth of a tree: its names, the most bytes the archive may take, what the source
 /// listed for each, whether their hashes are checked, and the `if_exists` policy.
 struct Round<'a> {
@@ -3747,6 +4302,286 @@ struct Round<'a> {
     listed: &'a HashMap<&'a str, &'a Entry>,
     checksum: bool,
     if_exists: IfExists,
+}
+
+/// The path under which a listing says that it skipped more than it names: the root of it all.
+const NOT_ALL_NAMED: &str = ".";
+
+/// One side of a tree's transfer: where it is, what its root is, and what is in it.
+struct Tree<'a> {
+    end: &'a End,
+    stat: &'a StatReply,
+    listing: &'a Manifest,
+}
+
+impl Tree<'_> {
+    /// Every path the listing names, also what it could not take in, such as a pipe.
+    fn holds(&self, names: FsNameBehavior) -> HashSet<String> {
+        let entries = self.listing.entries.iter().map(|entry| entry.path.as_str());
+        let all = entries.chain(self.skipped());
+        all.map(|path| fold_names(path, names)).collect()
+    }
+
+    fn skipped(&self) -> impl Iterator<Item = &str> {
+        self.listing.skipped.iter().map(|entry| entry.path.as_str())
+    }
+
+    fn folders(&self) -> impl Iterator<Item = &str> {
+        let entries = self.listing.entries.iter();
+        let folders = entries.filter(|entry| entry.kind == EntryKind::Dir);
+        folders.map(|entry| entry.path.as_str())
+    }
+}
+
+/// The root of `path` and the names below it, by the rules of the system it is from.
+fn split_root(path: &str) -> (Vec<&str>, Vec<&str>) {
+    let windows = !path.starts_with('/');
+    let mut root: Vec<&str> = path
+        .split(|c| c == '/' || (windows && c == '\\'))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let names_of_root = if !windows {
+        0
+    } else if path.starts_with(r"\\?\UNC\") {
+        4
+    } else if path.starts_with(r"\\") {
+        // A share, or a drive written as `\\?\C:`.
+        2
+    } else {
+        // A drive, or the `~` of a node that does not say where that is.
+        1
+    };
+    let below = root.split_off(names_of_root.min(root.len()));
+    (root, below)
+}
+
+/// The names that lead from the folder `outer` down to `inner`, none when they are one folder.
+/// `Some(None)` when it is inside, but where cannot be told.
+///
+/// Within one machine the resolved paths tell. Else the identities of the folders above `inner` do,
+/// which also hold for a folder mounted twice and for two names of one machine. Only where a node
+/// does not say them all are paths compared as a system that ignores case does.
+fn way_down(
+    (outer_end, outer): (&End, &StatReply),
+    (inner_end, inner): (&End, &StatReply),
+) -> Option<Option<String>> {
+    let path_of = |end: &End, stat: &StatReply| -> String {
+        stat.resolved_path.as_ref().unwrap_or(&end.path).clone()
+    };
+    let (outer_path, path) = (path_of(outer_end, outer), path_of(inner_end, inner));
+    let (outer_root, outer_names) = split_root(&outer_path);
+    let (root, names) = split_root(&path);
+    let way = |levels: usize| Some(names[names.len() - levels..].join("/"));
+    let by_path = |same: fn(&str, &str) -> bool| {
+        let all = |a: &[&str], b: &[&str]| a.iter().zip(b).all(|(a, b)| same(a, b));
+        (outer_end.machine == inner_end.machine
+            && outer_root.len() == root.len()
+            && outer_names.len() <= names.len()
+            && all(&outer_root, &root)
+            && all(&outer_names, &names))
+        .then(|| way(names.len() - outer_names.len()))
+    };
+    if let Some(way) = by_path(|a, b| a == b) {
+        return Some(way);
+    }
+    // One that could not be looked at is missing from the list, and then the count is off.
+    let complete = inner.ancestor_ids.len() == names.len();
+    if let Some(id) = outer.file_id {
+        if inner.file_id.is_some_and(|inner| inner.same_file(&id)) {
+            return Some(way(0));
+        }
+        if let Some(at) = inner.ancestor_ids.iter().position(|a| a.same_file(&id)) {
+            return Some(if complete { way(at + 1) } else { None });
+        }
+        if complete && inner.file_id.is_some() {
+            return None;
+        }
+    }
+    let caseless = outer.case_insensitive == Some(true)
+        || is_windows_drive_path(&path)
+        || path.starts_with(r"\\");
+    caseless
+        .then(|| by_path(str::eq_ignore_ascii_case))
+        .flatten()
+}
+
+/// The part of its own source that a plan would remove or replace.
+#[derive(Debug)]
+struct Lost {
+    /// Where that is at the destination, sorted.
+    paths: Vec<String>,
+    /// Whether one of them was not seen there, and only may be there.
+    unseen: bool,
+    /// How it can be a part of the source.
+    because: &'static str,
+}
+
+/// What the plan removes or replaces at the destination that is a part of the source.
+///
+/// A listing does not name everything: a folder that cannot be read, a name that is not UTF-8,
+/// what is excluded in other letters. What may be there without being listed counts as there.
+fn lost_from_source(
+    from: &Tree<'_>,
+    to: &Tree<'_>,
+    plan: &Plan,
+    replaces: bool,
+    exclude: &[String],
+) -> Result<Option<Lost>, legion_xfer::Error> {
+    // In a folder that is not there yet is nothing to lose.
+    if to.stat.kind == "missing" {
+        return Ok(None);
+    }
+    let (from_root, to_root) = ((from.end, from.stat), (to.end, to.stat));
+    let (way, because) = if let Some(way) = way_down(to_root, from_root) {
+        let because = if way.as_deref() == Some("") {
+            "both are the same folder"
+        } else {
+            "the source is inside the destination"
+        };
+        (way, because)
+    } else if let Some(way) = way_down(from_root, to_root) {
+        // A destination that is excluded as a whole holds nothing but the copy. Of any other,
+        // everything is a part of the source, also what a pattern leaves out of the copy.
+        if let Some(way) = way {
+            let excluded = ExcludeMatcher::compile(exclude)?.leaves_out(&way, true);
+            let names = names_at(
+                [to.stat.parent_case_insensitive],
+                [to.stat.parent_unicode_normalizing],
+            );
+            if excluded && !from.holds(names).contains(&fold_names(&way, names)) {
+                return Ok(None);
+            }
+        }
+        (Some(String::new()), "the destination is inside the source")
+    } else {
+        return Ok(None);
+    };
+    // A path may be written in other letters than the listing has, and an entry of the source may
+    // name the source's own folder in others again.
+    let names = names_at(
+        [from.stat.parent_case_insensitive],
+        [from.stat.parent_unicode_normalizing],
+    );
+    let way = way.map(|way| fold_names(&way, names));
+    let is_own = |path: &String| {
+        // Where the source is cannot be told, or it is all of it.
+        let Some(way) = way.as_deref().filter(|way| !way.is_empty()) else {
+            return true;
+        };
+        fold_names(path, names)
+            .strip_prefix(way)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+
+    // Nothing is known of what is in the source there when its folder is not even listed.
+    let blind = !way.as_ref().is_some_and(|way| {
+        let mut folders = to.folders();
+        way.is_empty() || folders.any(|folder| fold_names(folder, names) == *way)
+    });
+    let names = names_in_both(from, to);
+    let there = to.holds(names);
+    let unlisted = Unlisted::of(to, exclude, names);
+    let may_hide = |path: &str| blind || unlisted.may_hold(path);
+    // A folder only adds to what is there, unless the plan removes something for it.
+    let folders: HashSet<&str> = from.folders().collect();
+    let sent = plan
+        .send
+        .iter()
+        .filter(|path| replaces && !folders.contains(path.as_str()) && is_own(path));
+    let mut paths: Vec<String> = plan
+        .delete
+        .iter()
+        .filter(|path| is_own(path))
+        .cloned()
+        .collect();
+    let mut unseen = false;
+    for path in sent {
+        let folded = fold_names(path, names);
+        let seen = there.contains(&folded);
+        if seen || may_hide(&folded) {
+            unseen |= !seen;
+            paths.push(path.clone());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok((!paths.is_empty()).then_some(Lost {
+        paths,
+        unseen,
+        because,
+    }))
+}
+
+/// Whether the plan may replace a link at the destination: one that is listed, or one that may be
+/// there without being listed.
+fn may_replace_link(from: &Tree<'_>, to: &Tree<'_>, plan: &Plan, exclude: &[String]) -> bool {
+    let names = names_in_both(from, to);
+    let unlisted = Unlisted::of(to, exclude, names);
+    let entries = || to.listing.entries.iter();
+    let listed: HashSet<&str> = entries().map(|entry| entry.path.as_str()).collect();
+    let links: HashSet<String> = entries()
+        .filter(|entry| entry.kind == EntryKind::Symlink)
+        .map(|entry| fold_names(&entry.path, names))
+        .collect();
+    plan.send.iter().any(|path| {
+        let folded = fold_names(path, names);
+        links.contains(&folded) || (!listed.contains(path.as_str()) && unlisted.may_hold(&folded))
+    })
+}
+
+/// What may be in a tree although its listing does not name it.
+struct Unlisted {
+    skipped: HashSet<String>,
+    /// None when what is left out cannot be told.
+    excluded: Option<ExcludeMatcher>,
+}
+
+impl Unlisted {
+    fn of(tree: &Tree<'_>, exclude: &[String], names: FsNameBehavior) -> Self {
+        let folded: Vec<String> = exclude
+            .iter()
+            .map(|pattern| fold_names(pattern, names))
+            .collect();
+        Self {
+            skipped: tree.skipped().map(|path| fold_names(path, names)).collect(),
+            // A pattern such as `[Z-a]` is none any more when it is folded, and may hide anything.
+            excluded: ExcludeMatcher::compile(&folded).ok(),
+        }
+    }
+
+    /// Whether `path`, in folded names, may be there: skipped itself or in a folder that was, not
+    /// named by a list that was cut short, or left out in silence.
+    fn may_hold(&self, path: &str) -> bool {
+        self.skipped.contains(NOT_ALL_NAMED)
+            || self.skipped.contains(path)
+            || path
+                .match_indices('/')
+                .any(|(at, _)| self.skipped.contains(&path[..at]))
+            || self
+                .excluded
+                .as_ref()
+                .is_none_or(|excluded| excluded.leaves_out(path, false))
+            || path.split('/').any(legion_xfer::is_legion_internal_name)
+    }
+}
+
+/// Which names may be one in either tree. A folder without a letter in its names does not tell, and
+/// then the one it is in does.
+fn names_in_both(from: &Tree<'_>, to: &Tree<'_>) -> FsNameBehavior {
+    let case = |stat: &StatReply| stat.case_insensitive.or(stat.parent_case_insensitive);
+    names_at(
+        [case(from.stat), case(to.stat)],
+        [from.stat.unicode_normalizing, to.stat.unicode_normalizing],
+    )
+}
+
+/// Which names may be one, by what each folder asked says of letter case and of Unicode forms. One
+/// that does not say may ignore both.
+fn names_at<const N: usize>(case: [Option<bool>; N], unicode: [Option<bool>; N]) -> FsNameBehavior {
+    FsNameBehavior {
+        case_insensitive: case.iter().any(|ignored| *ignored != Some(false)),
+        unicode_normalizing: unicode.iter().any(|ignored| *ignored != Some(false)),
+    }
 }
 
 /// Refuses moving a path onto itself or moving a directory into its own subtree on the same machine.
@@ -3930,7 +4765,8 @@ fn changed(from: &End) -> ErrorBody {
         ErrorCode::Conflict,
         format!(
             "{} on {} changed while it was being sent.",
-            from.path, from.machine
+            from.shown(),
+            from.machine
         ),
     )
     .with_hint("Send it again once it stops changing.")
@@ -3941,6 +4777,48 @@ fn changed(from: &End) -> ErrorBody {
 /// node sending costs no more than comparing does, and only `replace` has a file to take parts from.
 fn may_compare(from: &End, to: &End, if_exists: IfExists) -> bool {
     if_exists == IfExists::Replace && (from.remote || to.remote)
+}
+
+/// What an end that is gone said. The other may have refused the file before.
+fn first_gone(errors: [Option<ErrorBody>; 2]) -> Option<ErrorBody> {
+    let mut errors = errors.into_iter().flatten();
+    errors.find(|error| matches!(error.code, ErrorCode::Unreachable | ErrorCode::Timeout))
+}
+
+/// How many of `files` are compared at once.
+fn compared_at_once(files: &[&Entry]) -> usize {
+    let mut bytes = 0;
+    files
+        .iter()
+        .take(MOST_COMPARED_FILES)
+        .take_while(|file| {
+            bytes += file.size;
+            bytes <= MOST_COMPARED_BYTES
+        })
+        .count()
+        .max(1)
+}
+
+/// Whether enough of a file of `size` is left to send from `offset` on, and its older version is
+/// long enough, for comparing the two to pay. That reads all of both, whatever is already there.
+fn is_worth_comparing(size: u64, old_size: u64, offset: u64) -> bool {
+    let left = size - offset;
+    left >= LEAST_COMPARED.max(size / 4) && old_size.saturating_sub(offset) >= left / 4
+}
+
+/// Whether a file of which only changed blocks could not be sent is sent whole. `accepted` is whether
+/// both ends were ready for the first byte: until then, the ranges did not get across or took too long
+/// to, and after that an end that is lost is lost for the whole file, too.
+fn is_sent_whole_after(error: &ErrorBody, accepted: bool) -> bool {
+    match error.code {
+        ErrorCode::Cancelled => false,
+        ErrorCode::Conflict
+        | ErrorCode::Denied
+        | ErrorCode::NotFound
+        | ErrorCode::InvalidArgs
+        | ErrorCode::Unsupported => true,
+        _ => !accepted,
+    }
 }
 
 /// How many bytes are sent of a file of `size` from `offset` on: all, or what `ranges` hold.
@@ -4077,12 +4955,17 @@ fn replace_path_filename(path: &str, new_name: &str) -> String {
     }
 }
 
-/// `dir` and `name` joined with the separator `dir` already uses.
+/// `dir` and `name`, which may be a path below it, joined with the separator `dir` already uses:
+/// Windows takes no other in a path that begins with `\\?\`.
 fn join(dir: &str, name: &str) -> String {
-    if ends_in_separator(dir) {
+    if dir.contains('\\') && !dir.contains('/') {
+        format!(
+            "{}\\{}",
+            dir.trim_end_matches('\\'),
+            name.replace('/', "\\")
+        )
+    } else if ends_in_separator(dir) {
         format!("{dir}{name}")
-    } else if dir.contains('\\') && !dir.contains('/') {
-        format!("{dir}\\{name}")
     } else {
         format!("{dir}/{name}")
     }
@@ -4162,6 +5045,9 @@ impl Conn {
         required_caps: &[&str],
     ) -> Result<Conn, ErrorBody> {
         header["protocol"] = json!(stream::STREAM_PROTOCOL);
+        if let Some(name) = &end.name {
+            header["name"] = json!(name);
+        }
         if end.remote {
             // The other node decides whether the caller may act as this principal, as it does
             // for a forwarded call.
@@ -4595,7 +5481,15 @@ impl Conn {
                         )
                         .with_machine(self.machine.clone()));
                     }
+                    let more = (done.skipped_total)
+                        .map_or(0, |total| total.saturating_sub(done.skipped.len() as u64));
                     manifest.skipped = done.skipped;
+                    if more > 0 {
+                        manifest.skipped.push(SkippedEntry {
+                            path: NOT_ALL_NAMED.to_owned(),
+                            reason: format!("{more} more entries could not be read"),
+                        });
+                    }
                     return Ok(manifest);
                 }
             }
@@ -5132,6 +6026,9 @@ async fn relay_with_timeout(
                 }
             }
         }
+        // Before the flush: once it has it all, `dest` may answer sooner than the flush comes back.
+        copied += read as u64;
+        meter.add(&buf[..read]);
         {
             let idle = tokio::time::sleep(idle_timeout);
             tokio::pin!(idle);
@@ -5172,8 +6069,6 @@ async fn relay_with_timeout(
                 }
             }
         }
-        copied += read as u64;
-        meter.add(&buf[..read]);
     }
     if let Amount::Exactly(_) | Amount::Patch(_) = amount {
         // All that was announced has passed; a source that has more is not behaving.
@@ -5215,7 +6110,7 @@ struct Meter<'a> {
     ctx: Option<&'a Ctx>,
     sent: &'a Sent,
     bytes_total: u64,
-    /// Bytes already on disk before this attempt started (for resumed single files).
+    /// Bytes of the files sent one by one that the destination had already.
     bytes_base: u64,
     /// Bytes transferred in this attempt (tracks reality even when a stale partial restarts from 0).
     attempt_bytes: u64,
@@ -5230,7 +6125,7 @@ struct Meter<'a> {
 }
 
 impl<'a> Meter<'a> {
-    #[cfg(test)]
+    /// Counts and tells nobody.
     fn quiet(sent: &'a Sent) -> Meter<'a> {
         let now = Instant::now();
         Meter {
@@ -5250,15 +6145,12 @@ impl<'a> Meter<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: &'a Ctx,
         sent: &'a Sent,
         bytes_total: u64,
-        bytes_base: u64,
         files_total: u64,
         current: Option<String>,
-        tar: bool,
         attempt: u32,
     ) -> Meter<'a> {
         let now = Instant::now();
@@ -5266,17 +6158,55 @@ impl<'a> Meter<'a> {
             ctx: Some(ctx),
             sent,
             bytes_total,
-            bytes_base,
+            bytes_base: 0,
             attempt_bytes: 0,
             files_total,
             current,
-            tar: tar.then(TarCounter::default),
+            tar: None,
             started: now,
             last: now,
-            last_bytes_done: bytes_base.min(bytes_total),
+            last_bytes_done: 0,
             last_files_done: 0,
             attempt,
         }
+    }
+
+    /// What passes next is the content of one file, of which the destination has `held` bytes
+    /// already.
+    fn one_file(&mut self, held: u64) {
+        self.tar = None;
+        self.bytes_base = self.bytes_base.saturating_add(held);
+        self.sent.held.fetch_add(held, Ordering::Relaxed);
+        if self.attempt_bytes == 0 {
+            // Opening both ends, and comparing, is not part of the rate.
+            self.started = Instant::now();
+            self.last = self.started;
+        }
+    }
+
+    /// What passes next is an archive.
+    fn archive(&mut self) {
+        self.tar = Some(TarCounter::default());
+    }
+
+    /// Tells how far several files are that are sent at the same time, each with a meter of its own.
+    fn stands_at(&mut self, bytes_base: u64, attempt_bytes: u64) {
+        if self.attempt_bytes == 0 {
+            self.started = Instant::now();
+        }
+        self.bytes_base = bytes_base;
+        self.attempt_bytes = attempt_bytes;
+        self.emit(false);
+    }
+
+    /// Goes back to what `bytes_base` and `attempt_bytes` were before a file that is sent once more.
+    fn again(&mut self, bytes_base: u64, attempt_bytes: u64) {
+        self.bytes_base = bytes_base;
+        self.attempt_bytes = attempt_bytes;
+        self.last_bytes_done = bytes_base
+            .saturating_add(attempt_bytes)
+            .min(self.bytes_total);
+        self.attempt += 1;
     }
 
     fn add(&mut self, chunk: &[u8]) {
@@ -5563,6 +6493,12 @@ mod tests {
         assert_eq!(join("/home/me/inbox/", "a.txt"), "/home/me/inbox/a.txt");
         assert_eq!(join(r"C:\Users\me", "a.txt"), r"C:\Users\me\a.txt");
         assert_eq!(join("~", "a.txt"), "~/a.txt");
+        assert_eq!(join(r"\\?\C:\me", "a/b.txt"), r"\\?\C:\me\a\b.txt");
+        assert_eq!(join(r"\\?\C:\", "a/b.txt"), r"\\?\C:\a\b.txt");
+        // A name from Unix may hold a `\`, and must not lead out of the folder there.
+        for from in [r"~/dl/..\evil.txt", r"/home/me/dl/..\evil.txt"] {
+            assert_eq!(join(r"C:\in", file_name(from)), r"C:\in\evil.txt");
+        }
     }
 
     /// A listing's usual bounds, with at most `entries` entries.
@@ -5944,6 +6880,24 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Unsupported, "{error:?}");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_that_names_only_some_of_what_it_skipped_says_so() {
+        let (mut listing, mut out, _in) = conn("pi");
+        out.write_all(HELLO).await.unwrap();
+        let done = json!({
+            "done": true, "entries": 0, "skipped": [{"path": "a", "reason": "closed"}],
+            "skipped_total": 3,
+        });
+        out.write_all(format!("{done}\n").as_bytes()).await.unwrap();
+        let listed = listing.manifest_within(bounded(10)).await.unwrap();
+        let skipped = listed.skipped.iter();
+        let skipped: Vec<_> = skipped
+            .map(|e| (e.path.as_str(), e.reason.as_str()))
+            .collect();
+        let rest = (NOT_ALL_NAMED, "2 more entries could not be read");
+        assert_eq!(skipped, [("a", "closed"), rest]);
+    }
+
     #[test]
     fn only_what_is_replaced_by_another_kind_makes_room() {
         let sending: HashSet<&str> = ["x", "new.txt"].into_iter().collect();
@@ -5951,6 +6905,349 @@ mod tests {
         assert!(makes_room("x/inside/deep.txt", &sending));
         assert!(!makes_room("extra.txt", &sending));
         assert!(!makes_room("xy/z", &sending));
+    }
+
+    /// The first entry of the source that a mirror with `delete` of `from` to `to` would lose, where
+    /// each end is its path, its identity and those of the folders above it. The destination holds
+    /// `there` and the source one file.
+    fn first_lost(
+        from: (&str, &str, &[u64]),
+        to: (&str, &str, &[u64]),
+        caseless: Option<bool>,
+        there: &[&str],
+    ) -> Option<String> {
+        let id = |ino: &u64| legion_os::atomic::FileIdentity {
+            dev: 1,
+            ino: *ino,
+            nlink: 1,
+        };
+        let listing = |paths: &[&str]| Manifest {
+            entries: paths
+                .iter()
+                .map(|path| Entry {
+                    path: (*path).to_owned(),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                    mtime: Timestamp::new(0, 0),
+                    mode: None,
+                    link_target: None,
+                    hash: None,
+                })
+                .collect(),
+            ..Manifest::default()
+        };
+        let end = |machine: &str, path: &str| End {
+            machine: machine.to_owned(),
+            path: path.to_owned(),
+            name: None,
+            remote: true,
+        };
+        let stat = |ids: &[u64]| StatReply {
+            file_id: ids.first().map(id),
+            ancestor_ids: ids.iter().skip(1).map(id).collect(),
+            parent_case_insensitive: caseless,
+            ..StatReply::default()
+        };
+        let (source, dest) = (listing(&["new"]), listing(there));
+        let plan = legion_xfer::plan::plan(
+            &source,
+            &dest,
+            &PlanOptions {
+                delete: true,
+                ..PlanOptions::default()
+            },
+        );
+        let (from_end, to_end) = (end(from.0, from.1), end(to.0, to.1));
+        let (from_stat, to_stat) = (stat(from.2), stat(to.2));
+        let from = Tree {
+            end: &from_end,
+            stat: &from_stat,
+            listing: &source,
+        };
+        let to = Tree {
+            end: &to_end,
+            stat: &to_stat,
+            listing: &dest,
+        };
+        let lost = lost_from_source(&from, &to, &plan, true, &[]).unwrap();
+        lost.map(|lost| lost.paths[0].clone())
+    }
+
+    #[test]
+    fn a_source_inside_the_destination_is_found_by_identity_and_else_by_path() {
+        let there = ["Other", "src", "src/a"];
+        let src = Some("src".to_owned());
+        let sensitive = Some(false);
+        // By identity, whatever the path: a folder mounted twice, or a machine with two names.
+        let source = ("pi", "/mnt/src", &[4, 3, 1][..]);
+        let lost = |to, caseless| first_lost(source, to, caseless, &there);
+        assert_eq!(lost(("pi", "/data/p", &[3, 2, 1]), sensitive), src);
+        assert_eq!(lost(("tower", "/data/p", &[3, 2, 1]), sensitive), src);
+        assert_eq!(lost(("pi", "/mnt/other", &[5, 3, 1]), sensitive), None);
+        // One it cannot name the way to is not let go: all that is there may be the source.
+        assert_eq!(
+            first_lost(
+                ("pi", "/mnt/src", &[4, 3]),
+                ("tower", "/p", &[3]),
+                sensitive,
+                &there
+            ),
+            Some("Other".to_owned())
+        );
+        // Shares and drives, in every way Windows writes them.
+        for (from, to) in [
+            (r"\\nas\share\p\src", r"\\nas\share\p"),
+            (r"\\?\UNC\nas\share\p\src", r"C:\p"),
+            (r"\\localhost\C$\p\src", r"C:\p"),
+            (r"\\?\C:\p\src", r"C:\p"),
+            (r"C:\p\src", r"\\localhost\C$\p"),
+        ] {
+            for machine in ["pi", "tower"] {
+                let lost = first_lost(
+                    ("pi", from, &[3, 2, 1]),
+                    (machine, to, &[2, 1]),
+                    sensitive,
+                    &there,
+                );
+                assert_eq!(lost, src, "{from} to {machine}:{to}");
+            }
+        }
+        // A backslash is a part of a name where paths begin with a slash.
+        assert_eq!(
+            first_lost(
+                ("pi", r"/h/p\q/src", &[4, 3, 2, 1]),
+                ("pi", "/h/p/q", &[6, 5, 2, 1]),
+                None,
+                &there
+            ),
+            None
+        );
+        // A node that says no identities is gone by its paths, unless it is another machine.
+        let old = |from, to| first_lost(("pi", from, &[]), to, sensitive, &there);
+        assert_eq!(old("~/p/src", ("pi", "~/p", &[])), src);
+        assert_eq!(old("~/p/src/", ("pi", "~/p/", &[])), src);
+        assert_eq!(old("/src", ("pi", "/", &[])), src);
+        assert_eq!(old(r"C:\P\src", ("pi", r"c:\p", &[])), src);
+        assert_eq!(old("~/p/src", ("tower", "~/p", &[])), None);
+        assert_eq!(old("~/p2/src", ("pi", "~/p", &[])), None);
+    }
+
+    #[test]
+    fn a_source_written_in_other_letters_is_found_where_case_is_ignored() {
+        let lost = |caseless, there: &[&str]| {
+            first_lost(
+                ("pi", "/p/SRC", &[3, 2, 1]),
+                ("pi", "/P", &[2, 1]),
+                caseless,
+                there,
+            )
+        };
+        assert_eq!(lost(Some(true), &["Src", "Src/a"]), Some("Src".to_owned()));
+        assert_eq!(lost(None, &["Src", "Src/a"]), Some("Src".to_owned()));
+        // Where case counts, a name in other letters is another folder's.
+        assert_eq!(lost(Some(false), &["Src", "Src/a"]), None);
+        assert_eq!(lost(None, &["SRC", "Src"]), Some("SRC".to_owned()));
+    }
+
+    /// What a copy of `/p/src`, which holds `sent` (a folder when it ends in `/`), to `/p` would
+    /// overwrite. The listing of `/p` names the folders `there` and says it skipped `skipped`.
+    fn overwritten(
+        sent: &str,
+        there: &[&str],
+        skipped: &[&str],
+        exclude: &[&str],
+        folds: Option<bool>,
+    ) -> Option<(Vec<String>, bool)> {
+        overwritten_from("/p/src", sent, there, skipped, exclude, folds)
+    }
+
+    /// The same of a source at `from`.
+    fn overwritten_from(
+        from: &str,
+        sent: &str,
+        there: &[&str],
+        skipped: &[&str],
+        exclude: &[&str],
+        folds: Option<bool>,
+    ) -> Option<(Vec<String>, bool)> {
+        let lost = |from: &Tree<'_>, to: &Tree<'_>, plan: &Plan, exclude: &[String]| {
+            lost_from_source(from, to, plan, true, exclude).unwrap()
+        };
+        planned(from, sent, there, skipped, exclude, folds, lost)
+            .map(|lost| (lost.paths, lost.unseen))
+    }
+
+    /// What `say` says of that copy. Of the names `there`, one that ends in `@` is a link, and one
+    /// that ends in `=` a file with something in it.
+    fn planned<T>(
+        from: &str,
+        sent: &str,
+        there: &[&str],
+        skipped: &[&str],
+        exclude: &[&str],
+        folds: Option<bool>,
+        say: impl Fn(&Tree<'_>, &Tree<'_>, &Plan, &[String]) -> T,
+    ) -> T {
+        let entry = |path: &str, kind| Entry {
+            path: path.to_owned(),
+            kind,
+            size: 0,
+            mtime: Timestamp::new(0, 0),
+            mode: None,
+            link_target: None,
+            hash: None,
+        };
+        let source = Manifest {
+            entries: vec![match sent.strip_suffix('/') {
+                Some(folder) => entry(folder, EntryKind::Dir),
+                None => entry(sent, EntryKind::File),
+            }],
+            ..Manifest::default()
+        };
+        let skip = |path: &&str| SkippedEntry {
+            path: (*path).to_owned(),
+            reason: "closed".to_owned(),
+        };
+        let dest = Manifest {
+            entries: there
+                .iter()
+                .map(|path| {
+                    if let Some(link) = path.strip_suffix('@') {
+                        entry(link, EntryKind::Symlink)
+                    } else if let Some(file) = path.strip_suffix('=') {
+                        Entry {
+                            size: 1,
+                            ..entry(file, EntryKind::File)
+                        }
+                    } else {
+                        entry(path, EntryKind::Dir)
+                    }
+                })
+                .collect(),
+            skipped: skipped.iter().map(skip).collect(),
+            ..Manifest::default()
+        };
+        let end = |path: &str| End {
+            machine: "pi".to_owned(),
+            path: path.to_owned(),
+            name: None,
+            remote: true,
+        };
+        let stat = StatReply {
+            case_insensitive: folds,
+            unicode_normalizing: folds,
+            parent_case_insensitive: folds,
+            parent_unicode_normalizing: folds,
+            ..StatReply::default()
+        };
+        let plan = legion_xfer::plan::plan(&source, &dest, &PlanOptions::default());
+        let (from, to) = (end(from), end("/p"));
+        let side = |end, listing| Tree {
+            end,
+            stat: &stat,
+            listing,
+        };
+        let exclude: Vec<String> = exclude.iter().map(|text| (*text).to_owned()).collect();
+        say(&side(&from, &source), &side(&to, &dest), &plan, &exclude)
+    }
+
+    #[test]
+    fn a_link_that_may_give_way_is_found_also_where_it_is_not_listed() {
+        let exact = Some(false);
+        let replaced = |sent, there: &[&str], skipped: &[&str], exclude: &[&str], folds| {
+            let say = |from: &Tree<'_>, to: &Tree<'_>, plan: &Plan, exclude: &[String]| {
+                assert!(!plan.send.is_empty(), "{sent}");
+                may_replace_link(from, to, plan, exclude)
+            };
+            planned("/s", sent, there, skipped, exclude, folds, say)
+        };
+        assert!(replaced("z", &["z@"], &[], &[], exact));
+        assert!(replaced("z/", &["z@"], &[], &[], exact));
+        assert!(!replaced("z", &["y@"], &[], &[], exact));
+        assert!(!replaced("z", &[], &[], &["y"], exact));
+        // Skipped itself, in a folder that was, or in a list that does not name them all.
+        assert!(replaced("z", &[], &["z"], &[], exact));
+        assert!(replaced("d/z", &["d"], &["d"], &[], exact));
+        assert!(replaced("z", &[], &["a", NOT_ALL_NAMED], &[], exact));
+        assert!(!replaced("z", &[], &["a"], &[], exact));
+        // What is listed as something else is no link, whatever else was skipped.
+        assert!(!replaced("z", &["z="], &[NOT_ALL_NAMED], &[], exact));
+        // Listed or left out in other letters, where those do not count.
+        for folds in [None, Some(true)] {
+            assert!(replaced("z", &["Z@"], &[], &[], folds), "{folds:?}");
+            assert!(replaced("z", &[], &[], &["Z"], folds), "{folds:?}");
+            assert!(
+                replaced("caf\u{e9}", &[], &[], &["cafe\u{301}"], folds),
+                "{folds:?}"
+            );
+            assert!(!replaced("z", &[], &[], &["y"], folds), "{folds:?}");
+        }
+        assert!(!replaced("z", &["Z@"], &[], &[], exact));
+        assert!(!replaced("z", &[], &[], &["Z"], exact));
+    }
+
+    #[test]
+    fn the_name_of_the_source_in_it_is_its_own_in_any_form_that_may_be_one() {
+        let lost = |own: &str, sent: &str, folds| {
+            let path = format!("/p/{own}");
+            overwritten_from(&path, sent, &[own, &format!("{own}/a")], &[], &[], folds).is_some()
+        };
+        for folds in [None, Some(true)] {
+            assert!(lost("caf\u{e9}", "cafe\u{301}/a", folds), "{folds:?}");
+            assert!(lost("cafe\u{301}", "caf\u{e9}/a", folds), "{folds:?}");
+            assert!(lost("Src", "sRC/a", folds), "{folds:?}");
+            assert!(!lost("src", "other/a", folds), "{folds:?}");
+        }
+        assert!(!lost("caf\u{e9}", "cafe\u{301}/a", Some(false)));
+        assert!(!lost("Src", "sRC/a", Some(false)));
+    }
+
+    #[test]
+    fn what_may_be_there_and_is_not_listed_counts_as_there() {
+        let exact = Some(false);
+        let src: &[&str] = &["src"];
+        let hit = |path: &str| Some((vec![path.to_owned()], true));
+        assert_eq!(overwritten("src/d/new", src, &[], &[], exact), None);
+        // Skipped itself, in a folder that was, or in a list that does not name them all.
+        let itself = overwritten("src/pipe", src, &["src/pipe"], &[], exact);
+        assert_eq!(itself, Some((vec!["src/pipe".to_owned()], false)));
+        assert_eq!(
+            overwritten("src/d/a", src, &["src/d"], &[], exact),
+            hit("src/d/a")
+        );
+        assert_eq!(
+            overwritten("src/d/a", src, &["."], &[], exact),
+            hit("src/d/a")
+        );
+        assert_eq!(overwritten("src/d/a", src, &["src/e"], &[], exact), None);
+        assert_eq!(overwritten("d/a", src, &["d"], &[], exact), None);
+        // A folder only adds to what is there.
+        assert_eq!(overwritten("src/d/e/", src, &["src/d"], &[], exact), None);
+        // The folder of the source itself was never named.
+        assert_eq!(overwritten("src/a", &[], &[], &[], exact), hit("src/a"));
+        // Left out in silence, but for the letters, where those do not count.
+        for folds in [None, Some(true)] {
+            let lost = |sent, exclude| overwritten(sent, src, &[], exclude, folds);
+            assert_eq!(lost("src/deep/a", &["Deep/"]), hit("src/deep/a"));
+            assert_eq!(lost("src/x.db", &["*.DB"]), hit("src/x.db"));
+            assert_eq!(
+                lost("src/caf\u{e9}/a", &["cafe\u{301}"]),
+                hit("src/caf\u{e9}/a")
+            );
+            assert_eq!(lost("src/x.LEGION-PART/a", &[]), hit("src/x.LEGION-PART/a"));
+            assert_eq!(lost("src/other/a", &["Deep/"]), None);
+        }
+        assert_eq!(overwritten("src/deep/a", src, &[], &["Deep/"], exact), None);
+        // A pattern for folders says nothing of a file.
+        assert_eq!(overwritten("src/deep", src, &[], &["deep/"], exact), None);
+        // One that says nothing when it is folded may hide anything, and a class of letters that
+        // can be written in two forms only what it names.
+        let class = |sent, pattern| overwritten(sent, src, &[], &[pattern], None);
+        assert_eq!(class("src/b", "[Z-a]*"), hit("src/b"));
+        assert_eq!(class("src/a", "[\u{e0}-\u{fc}]*"), None);
+        let written_apart = "src/e\u{301}t";
+        assert_eq!(class(written_apart, "[\u{e0}-\u{fc}]*"), hit(written_apart));
+        assert_eq!(overwritten("src/b", src, &[], &["[Z-a]*"], exact), None);
     }
 
     #[test]
@@ -5991,6 +7288,63 @@ mod tests {
             }
             assert_eq!((content, files), (71_000, 3), "chunk {chunk}");
         }
+    }
+
+    #[test]
+    fn a_few_files_are_compared_at_once_and_big_ones_alone() {
+        const MIB: u64 = 1024 * 1024;
+        for (sizes, together) in [
+            (&[40; 9][..], 8),
+            (&[400, 112, 40], 2),
+            (&[4096, 40], 1),
+            (&[40], 1),
+        ] {
+            let files: Vec<Entry> = sizes
+                .iter()
+                .map(|size| Entry {
+                    path: "f".to_owned(),
+                    kind: EntryKind::File,
+                    size: size * MIB,
+                    mtime: Timestamp::new(0, 0),
+                    mode: None,
+                    link_target: None,
+                    hash: None,
+                })
+                .collect();
+            let files: Vec<&Entry> = files.iter().collect();
+            assert_eq!(compared_at_once(&files), together, "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn an_end_that_is_gone_is_noticed_whatever_the_other_says() {
+        let said = |code| Some(ErrorBody::new(code, "said"));
+        let (refused, gone) = (ErrorCode::Denied, ErrorCode::Timeout);
+        let found = |source, there| first_gone([source, there]).map(|error| error.code);
+        assert_eq!(found(said(refused), said(gone)), Some(gone));
+        assert_eq!(found(said(gone), None), Some(gone));
+        assert_eq!(found(said(refused), said(refused)), None);
+    }
+
+    #[test]
+    fn progress_of_a_tree_goes_back_when_a_file_is_sent_again() {
+        let sent = Sent::default();
+        let mut meter = Meter::quiet(&sent);
+        meter.bytes_total = 1000;
+        let done = |meter: &Meter<'_>| meter.bytes_base + meter.attempt_bytes;
+        // One file of which 10 bytes of 100 are sent, then one that fails after 5.
+        meter.one_file(90);
+        meter.add(&[0; 10]);
+        assert_eq!(done(&meter), 100);
+        let before = (meter.bytes_base, meter.attempt_bytes);
+        meter.one_file(600);
+        meter.add(&[0; 5]);
+        assert_eq!(done(&meter), 705);
+        meter.again(before.0, before.1);
+        assert_eq!((done(&meter), meter.last_bytes_done), (100, 100));
+        assert_eq!(meter.attempt, 2);
+        // All that was sent counts as sent.
+        assert_eq!(sent.bytes.load(Ordering::Relaxed), 15);
     }
 
     #[test]
@@ -6524,6 +7878,54 @@ mod tests {
         hb_task.abort();
     }
 
+    /// Takes all it is given and answers that with an error at once, before it says that a flush went
+    /// through, which on Windows is the order in which a pipe to another process can tell.
+    struct AnswersBeforeFlush(tokio::io::DuplexStream);
+
+    impl AsyncWrite for AnswersBeforeFlush {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let answer = b"{\"error\":{\"code\":\"timeout\",\"message\":\"It took too long.\"}}\n";
+            let answered = std::pin::Pin::new(&mut self.0).poll_write(cx, answer);
+            assert!(answered.is_ready());
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_destination_took_counts_as_sent_however_fast_it_answers() {
+        let (dest_ctrl_in, dest_ctrl_out) = tokio::io::duplex(4096);
+        let (_src_sink, src_writer) = tokio::io::duplex(64);
+        let payload = make_payload(5, 96);
+        let source_reader = Box::new(std::io::Cursor::new(payload));
+        let mut source = custom_conn("src", source_reader, Box::new(src_writer));
+        let writer = Box::new(AnswersBeforeFlush(dest_ctrl_out));
+        let mut dest = custom_conn("dst", Box::new(dest_ctrl_in), writer);
+        let sent = Sent::default();
+        let mut meter = Meter::quiet(&sent);
+        let amount = Amount::Patch(96);
+        let relayed = relay(&mut source, &mut dest, amount, &mut meter).await;
+        assert!(matches!(relayed, Err(Broken::Destination(_))));
+        assert_eq!(sent.bytes.load(Ordering::Relaxed), 96);
+    }
+
     /// A destination that puts a file together from its own old one takes nothing for as long as it
     /// copies. Saying it is busy is enough there, and silence is still a stall.
     #[tokio::test(start_paused = true)]
@@ -6568,5 +7970,153 @@ mod tests {
                 assert!(matches!(relayed, Err(Broken::Stalled { source: false })));
             }
         }
+    }
+
+    /// `fs.transfer` in the background with a launcher that leaves something in the job's folder
+    /// and reports an error.
+    struct FailingLaunch {
+        spec: ToolSpec,
+        leave: fn(&Path) -> Option<std::fs::File>,
+    }
+
+    impl Tool for FailingLaunch {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+
+        fn call<'a>(
+            &'a self,
+            ctx: &'a Ctx,
+            args: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                let args = parse_args::<TransferArgs>("fs.transfer", args)?;
+                let state_dir = ctx.paths().state_dir().to_path_buf();
+                let leave = self.leave;
+                let held = Arc::new(Mutex::new(None));
+                let keep = Arc::clone(&held);
+                let answer = start_background_with_launcher(ctx, args, move |options| {
+                    let id = options.name.unwrap();
+                    let CommandSpec::Argv { args, .. } = options.command else {
+                        panic!("the supervisor is not started through a shell");
+                    };
+                    assert_eq!(parse_supervise_args(&args[1..]).unwrap().id, id);
+                    let flag = transfer_job::MARKS_START_FLAG.into();
+                    assert!(args.contains(&flag), "{args:?}");
+                    let dir = transfer_job::transfer_job_dir(&state_dir, &id).unwrap();
+                    Box::pin(async move {
+                        *keep.lock().unwrap() = leave(&dir);
+                        Err(OsError::Platform {
+                            detail: "the launcher lost track of it".to_owned(),
+                        })
+                    })
+                })
+                .await;
+                drop(held);
+                answer
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_launch_says_what_became_of_the_transfer() {
+        fn lock_file(dir: &Path) -> std::fs::File {
+            std::fs::File::create(dir.join("lock")).unwrap()
+        }
+        type Leave = fn(&Path) -> Option<std::fs::File>;
+        let cases: [(&str, Leave, Option<Value>); 3] = [
+            (
+                "a running supervisor",
+                |dir| {
+                    let lock = lock_file(dir);
+                    lock.lock().unwrap();
+                    transfer_job::mark_transfer_started(dir).unwrap();
+                    Some(lock)
+                },
+                None,
+            ),
+            ("nothing", |_| None, Some(json!(false))),
+            (
+                "a reader that holds the lock",
+                |dir| {
+                    let lock = lock_file(dir);
+                    lock.lock_shared().unwrap();
+                    Some(lock)
+                },
+                Some(Value::Null),
+            ),
+        ];
+        for (left, leave, not_started) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = Paths::under(tmp.path());
+            let state_dir = paths.state_dir().to_path_buf();
+            let mut registry = Registry::new();
+            registry.add(FailingLaunch {
+                spec: ToolSpec {
+                    name: "fs.transfer".to_owned(),
+                    description: "fs.transfer whose launcher fails".to_owned(),
+                    effect: Effect::Write,
+                    input_schema: transfer_input_schema(),
+                },
+                leave,
+            });
+            let from = tmp.path().join("a.txt");
+            std::fs::write(&from, "a").unwrap();
+            let answer = Node::new(paths, registry)
+                .call(Call::new(
+                    Door::Cli,
+                    "fs.transfer",
+                    json!({"from": from, "to": tmp.path().join("b.txt"), "background": true}),
+                ))
+                .await;
+            let id = match not_started {
+                None => {
+                    let answer = answer.unwrap();
+                    let warning = answer["warnings"][0].as_str().unwrap();
+                    assert!(warning.contains("lost track of it"), "{left}: {answer:#}");
+                    answer["job"]["id"].clone()
+                }
+                Some(started) => {
+                    let err = answer.unwrap_err();
+                    assert!(err.message.contains("lost track of it"), "{left}: {err:?}");
+                    let details = err.details.unwrap();
+                    assert_eq!(details["started"], started, "{left}: {details:#}");
+                    details["id"].clone()
+                }
+            };
+            assert!(state_dir.join("jobs").join(id.as_str().unwrap()).is_dir());
+        }
+    }
+
+    /// A supervisor that comes after another one ran the transfer and died leaves it alone.
+    #[tokio::test]
+    async fn a_transfer_is_not_run_a_second_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let dir = transfer_job::transfer_job_dir(paths.state_dir(), "job-1").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        transfer_job::mark_transfer_started(&dir).unwrap();
+        supervise_transfer(paths, "job-1").await.unwrap();
+        assert!(!dir.join("exit.json").exists());
+
+        // Nor does one that cannot tell whether it may.
+        #[cfg(unix)]
+        for name in ["exit.json", "cancel"] {
+            let _ = std::fs::remove_file(dir.join("started"));
+            std::os::unix::fs::symlink(name, dir.join(name)).unwrap();
+            supervise_transfer(Paths::under(tmp.path()), "job-1")
+                .await
+                .unwrap_err();
+            assert!(!dir.join("started").exists());
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+
+        // The first one marks it, whatever comes of it: here there is no request to read.
+        let _ = std::fs::remove_file(dir.join("started"));
+        supervise_transfer(Paths::under(tmp.path()), "job-1")
+            .await
+            .unwrap();
+        assert!(dir.join("exit.json").exists());
+        assert!(dir.join("started").exists());
     }
 }

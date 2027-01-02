@@ -26,10 +26,12 @@ const LOCK_RETRY_LIMIT: usize = 16;
 /// deleting handle closes within milliseconds; an error still there after this is a real one.
 const TRANSIENT_UNLINK_RACE_WINDOW: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PartialMeta {
     size: u64,
     hash: Hash,
+    /// Which file the partial one is. Records of older versions do not say.
+    file: Option<FileClaimIdentity>,
 }
 
 /// Default state directory used when callers invoke [`PutSession::open`] or [`resume_offset`]
@@ -808,7 +810,8 @@ impl PutSession {
     }
 
     /// Reads the remaining `size - offset` bytes from `reader`, verifies `expected_hash`, applies
-    /// `mode`, and atomically commits according to `if_exists`.
+    /// `mode`, and atomically commits according to `if_exists`, to a name that `check_target` was
+    /// asked about right before.
     pub fn finish<R, F>(
         self,
         expected_hash: Hash,
@@ -899,19 +902,27 @@ impl PutSession {
         }
 
         let mut changed = false;
-        let outcome = match place_file_with_state(
-            &self.state_dir,
-            &self.partial,
-            &self.target,
-            self.if_exists,
-            |candidate| {
-                check_target(candidate)?;
-                // It can take thousands of names to find one that is free.
-                hashed
-                    .check_named(&self.partial)
-                    .inspect_err(|_| changed = true)
-            },
-        ) {
+        // The other ways to place it ask about each name they try.
+        let may_replace = match self.if_exists {
+            IfExists::Replace => check_target(&self.target),
+            _ => Ok(()),
+        };
+        let placed = may_replace.and_then(|()| {
+            place_file_with_state(
+                &self.state_dir,
+                &self.partial,
+                &self.target,
+                self.if_exists,
+                |candidate| {
+                    check_target(candidate)?;
+                    // It can take thousands of names to find one that is free.
+                    hashed
+                        .check_named(&self.partial)
+                        .inspect_err(|_| changed = true)
+                },
+            )
+        });
+        let outcome = match placed {
             Ok(outcome) => outcome,
             Err(err) => {
                 if !changed
@@ -1351,7 +1362,8 @@ pub fn sweep_stale_state(state_dir: &Path, max_age: Duration) -> usize {
     removed
 }
 
-/// Writes the partial metadata record (`{size} {hash}\n`) for `target` under `state_dir`.
+/// Writes the partial metadata record (`{size} {hash} {identity}\n`) for `target` under `state_dir`.
+/// The identity is that of the partial file, which must be there already to have one.
 pub fn write_partial_meta_in_state(
     state_dir: &Path,
     target: &Path,
@@ -1359,14 +1371,23 @@ pub fn write_partial_meta_in_state(
     hash: Hash,
 ) -> Result<()> {
     let meta_path = part_meta_state_path(state_dir, target);
-    write_partial_meta(&meta_path, size, hash)
+    let file = platform::symlink_claim_identity(&part_path(target)?).ok();
+    write_partial_meta(&meta_path, size, hash, file)
 }
 
-fn write_partial_meta(meta_path: &Path, size: u64, hash: Hash) -> Result<()> {
+fn write_partial_meta(
+    meta_path: &Path,
+    size: u64,
+    hash: Hash,
+    file: Option<FileClaimIdentity>,
+) -> Result<()> {
     if let Some(parent) = meta_path.parent() {
         fs::create_dir_all(parent).map_err(|e| classify_io(parent, e))?;
     }
-    let text = format!("{size} {hash}\n");
+    let file = file
+        .map(|id| format!(" {}", format_claim_identity(&id)))
+        .unwrap_or_default();
+    let text = format!("{size} {hash}{file}\n");
     legion_os::atomic::write_atomic(
         meta_path,
         text.as_bytes(),
@@ -1383,10 +1404,15 @@ fn read_partial_meta(meta_path: &Path) -> Option<PartialMeta> {
     let mut parts = text.split_whitespace();
     let size: u64 = parts.next()?.parse().ok()?;
     let hash: Hash = parts.next()?.parse().ok()?;
+    let mut parts = parts.peekable();
+    let file = match parts.peek() {
+        Some(_) => Some(parse_claim_identity(&mut parts)?),
+        None => None,
+    };
     if parts.next().is_some() {
         return None;
     }
-    Some(PartialMeta { size, hash })
+    Some(PartialMeta { size, hash, file })
 }
 
 #[cfg(windows)]
@@ -1506,12 +1532,8 @@ fn try_open_locked_partial(
             if platform::symlink_file_identity(partial).is_ok_and(|id| id.nlink > 1) {
                 return Ok(None);
             }
-            let recorded = read_partial_meta(meta_path);
-            let same_source = recorded
-                == Some(PartialMeta {
-                    size,
-                    hash: expected_hash,
-                });
+            let same_source = read_partial_meta(meta_path)
+                .is_some_and(|recorded| recorded.size == size && recorded.hash == expected_hash);
             let existing_len = meta.len();
             if same_source && existing_len <= size {
                 let mut file = open_partial_again(partial)?;
@@ -1536,14 +1558,16 @@ fn try_open_locked_partial(
             file.seek(SeekFrom::Start(0))
                 .map_err(|e| classify_io(partial, e))?;
             platform::set_mode(partial, 0o600)?;
-            write_partial_meta(meta_path, size, expected_hash)?;
+            let which = platform::open_claim_identity(&file).ok();
+            write_partial_meta(meta_path, size, expected_hash, which)?;
             Ok(Some((part_lock, file, 0)))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let file =
                 platform::create_new_private(partial).map_err(|e| classify_io(partial, e))?;
             platform::set_mode(partial, 0o600)?;
-            write_partial_meta(meta_path, size, expected_hash)?;
+            let which = platform::open_claim_identity(&file).ok();
+            write_partial_meta(meta_path, size, expected_hash, which)?;
             Ok(Some((part_lock, file, 0)))
         }
         Err(err) => Err(classify_io(partial, err)),
@@ -1594,6 +1618,26 @@ pub fn part_path(target: &Path) -> Result<PathBuf> {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
         _ => PathBuf::from(name),
     })
+}
+
+/// Removes what an interrupted transfer to `target`, which is gone now, left beside it. Only the very
+/// file that `state_dir` has a record of is known to be that: anybody can name a file like one, also
+/// after the partial file is gone. And it stays when a transfer is writing it.
+pub fn remove_recorded_part(state_dir: &Path, target: &Path) {
+    let record = part_meta_state_path(state_dir, target);
+    if let Ok(partial) = part_path(target)
+        && record.exists()
+        && let Ok(Some(_lock)) = try_lock_state_file(&part_lock_state_path(state_dir, target))
+        && let Some(recorded) = read_partial_meta(&record).and_then(|recorded| recorded.file)
+        // Without a time of birth another file may have got the same number.
+        && recorded.btime_secs.is_some()
+        && fs::symlink_metadata(&partial).is_ok_and(|meta| meta.file_type().is_file())
+        && platform::symlink_claim_identity(&partial)
+            .is_ok_and(|id| id.nlink == 1 && id.matches_written_temp(&recorded))
+    {
+        let _ = fs::remove_file(&partial);
+        let _ = fs::remove_file(&record);
+    }
 }
 
 /// Returns the resumable byte offset for `target` using the default transfer state directory.
@@ -1712,11 +1756,12 @@ impl GetStream {
     /// clamps `length` (when given) to `size - offset`, and seeks to `offset`.
     ///
     /// Returns [`Error::BadOffset`] when `offset > size` and [`Error::Conflict`] when `path` is
-    /// not a regular file. A `length` of `Some(0)` with `offset <= size` succeeds and streams zero
-    /// bytes, allowing callers to inspect `size` and `mtime` without transferring file data.
+    /// not a regular file itself, but a link to one for instance. A `length` of `Some(0)` with
+    /// `offset <= size` succeeds and streams zero bytes, allowing callers to inspect `size` and `mtime`
+    /// without transferring file data.
     pub fn open_range(path: &Path, offset: u64, length: Option<u64>) -> Result<Self> {
         let (mut file, meta) =
-            legion_os::open_regular::open_regular_read(path).map_err(|err| match err {
+            legion_os::open_regular::open_regular_read_nofollow(path).map_err(|err| match err {
                 legion_os::open_regular::OpenRegularError::IsDirectory
                 | legion_os::open_regular::OpenRegularError::NotRegularFile => Error::Conflict {
                     path: path.to_path_buf(),
@@ -2665,11 +2710,12 @@ mod tests {
             ..PutQuestions::default()
         };
         // The disk, or a policy, can refuse another name than the one asked for.
-        let check_target = |_: &Path| {
-            Err(Error::Io {
+        let check_target = |name: &Path| match name == target {
+            true => Ok(()),
+            false => Err(Error::Io {
                 path: None,
                 source: io::Error::other("the disk failed"),
-            })
+            }),
         };
         let rest = &data[usize::try_from(offset).unwrap()..];
         let ended = session.finish_asking(hash, rest, Some(0o444), check_target, questions);
@@ -3609,7 +3655,14 @@ mod tests {
         let mut wrong_btime = real_id;
         wrong_btime.btime_secs = Some(real_id.btime_secs.unwrap_or(0).wrapping_sub(5));
         wrong_btime.btime_nanos = Some(0);
-        for bad in [wrong_ino, wrong_ctime, wrong_btime] {
+        let mut bad_ids = vec![wrong_ino, wrong_ctime, wrong_btime];
+        if real_id.btime_secs.is_some() {
+            // As static Linux builds up to 0.2.1 wrote it.
+            let mut no_btime = real_id;
+            (no_btime.btime_secs, no_btime.btime_nanos) = (None, None);
+            bad_ids.push(no_btime);
+        }
+        for bad in bad_ids {
             write_claim_record(&claim_path, ClaimRecord::Claimed(bad)).unwrap();
             reclaim_stale_claim(state_dir.path(), &user_empty);
             assert!(

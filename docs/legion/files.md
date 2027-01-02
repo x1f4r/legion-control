@@ -230,14 +230,19 @@ The existing move implementation and its tests remain behind the off-by-default 
   Only temporaries and empty claims backed by an explicit ownership record under the node's state
   directory whose recorded `(dev, ino, ctime, btime)` identity matches (together with single link
   and 0-byte size for claims) are ever cleaned up automatically; files without a matching ownership
-  record (including leftovers from older versions) are never deleted by name. Partial metadata,
-  claim, temp-ownership, and rename recovery sidecars live under the node's state directory.
+  record (including leftovers from older versions) are never deleted by name. When a copy or a move of
+  a folder removes a file at either end, its `<name>.legion-part` goes too if it is the very file the
+  node has a record of and the node is not writing it. Two nodes that share a network folder do not
+  see each other's records: what the other one left stays, and a partial file that both have a record
+  of can go while the other one writes it, whose transfer then fails and can be started again. When an
+  archive replaces a file, its `<name>.legion-part` goes as well. Partial metadata, claim,
+  temp-ownership, and rename recovery sidecars live under the node's state directory.
 - `background`: start the transfer as a job on the node that runs it and return
-  `{job: {id, machine}}` at once. The job belongs to the caller's principal (and pairing id when
+  `{job: {id, machine}, warnings}` at once. The job belongs to the caller's principal (and pairing id when
   started by a paired device), is listed by `job.list` with `kind: "transfer"` and a `title` a
   person can read ("Copy Holiday.mp4 to pi"), reports `progress` (`bytes_done`, `bytes_total`,
-  `files_done`, `files_total`, `current`, `rate`, and `attempt` when a stale partial restarts from
-  offset 0 so `bytes_done` stays honest per attempt) in `job.status`, and survives the caller
+  `files_done`, `files_total`, `current`, `rate`, and `attempt` when a file is sent again from
+  an earlier place, so `bytes_done` stays honest per attempt) in `job.status`, and survives the caller
   disconnecting. Its owner may cancel it with `job.cancel` without holding `effect:exec`;
   cancelling keeps the partial file, so starting the same transfer again resumes. Removing the
   paired device, revoking its transfer permissions, or leaving `policy.toml` or `devices.toml`
