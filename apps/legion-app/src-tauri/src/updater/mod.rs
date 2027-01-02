@@ -1418,7 +1418,8 @@ impl UpdateManager {
             read_floor_value(&floor_path)
         };
 
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let mut held = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut prefs = held.clone();
         let (mut prefs_dirty, saw_rollback, rollback_detail) = reconcile_supervisor_records_at(
             &self.updates_dir,
             self.current_sequence,
@@ -1468,9 +1469,9 @@ impl UpdateManager {
 
         if prefs_dirty {
             let _ = save_prefs(&self.updates_dir.join("prefs.json"), &prefs);
-            let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = prefs.clone();
+            *held = prefs.clone();
         }
+        drop(held);
 
         let mut st = self.snapshot();
         st.sequence_floor = new_floor.max(self.current_sequence);
@@ -1520,15 +1521,23 @@ impl UpdateManager {
         self.publish_state(st);
     }
 
+    /// Changes what is remembered on disk and here, one change after the other. Neither changes
+    /// when it cannot be written.
+    fn change_prefs<T>(
+        &self,
+        change: impl FnOnce(&mut PersistedPrefs) -> T,
+    ) -> Result<T, AppError> {
+        let mut held = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut next = held.clone();
+        let result = change(&mut next);
+        save_prefs(&self.updates_dir.join("prefs.json"), &next)?;
+        *held = next;
+        Ok(result)
+    }
+
     /// Toggles the "Update automatically" setting (default `true`).
     pub fn set_auto_update(&self, enabled: bool) -> Result<UpdateState, AppError> {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        prefs.auto_update = enabled;
-        save_prefs(&self.updates_dir.join("prefs.json"), &prefs)?;
-        {
-            let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = prefs;
-        }
+        self.change_prefs(|prefs| prefs.auto_update = enabled)?;
         Ok(self.update_state(|st| {
             st.auto_update = enabled;
         }))
@@ -1536,15 +1545,11 @@ impl UpdateManager {
 
     /// Dismisses the one-time `just_updated`, `rolled_back`, and/or stale-lock notice.
     pub fn dismiss_notice(&self) -> Result<UpdateState, AppError> {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let cleared_stale = prefs.stale_update_notice.take();
-        prefs.just_updated = None;
-        prefs.rolled_back = None;
-        save_prefs(&self.updates_dir.join("prefs.json"), &prefs)?;
-        {
-            let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = prefs;
-        }
+        let cleared_stale = self.change_prefs(|prefs| {
+            prefs.just_updated = None;
+            prefs.rolled_back = None;
+            prefs.stale_update_notice.take()
+        })?;
         Ok(self.update_state(|st| {
             st.just_updated = None;
             st.rolled_back = None;
@@ -3119,21 +3124,18 @@ impl UpdateManager {
     }
 
     fn record_last_checked(&self, checked_at: &str, cached_available: Option<AvailableUpdateInfo>) {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        prefs.last_checked_at = Some(checked_at.to_owned());
-        if let Some(avail) = cached_available {
-            prefs.cached_available = Some(avail);
-        } else if prefs
-            .cached_available
-            .as_ref()
-            .is_some_and(|a| a.sequence <= self.current_sequence)
-        {
-            prefs.cached_available = None;
-        }
-        if save_prefs(&self.updates_dir.join("prefs.json"), &prefs).is_ok() {
-            let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = prefs;
-        }
+        let _ = self.change_prefs(|prefs| {
+            prefs.last_checked_at = Some(checked_at.to_owned());
+            if let Some(avail) = cached_available {
+                prefs.cached_available = Some(avail);
+            } else if prefs
+                .cached_available
+                .as_ref()
+                .is_some_and(|a| a.sequence <= self.current_sequence)
+            {
+                prefs.cached_available = None;
+            }
+        });
     }
 
     #[cfg(any(target_os = "android", test))]
@@ -3151,7 +3153,8 @@ impl UpdateManager {
         stage: &str,
         now_unix: i64,
     ) -> Result<(), AppError> {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let mut held = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut prefs = held.clone();
         prefs.record_started_attempt(avail.sequence, now_unix);
         prefs.pending_install = Some(PendingInstallRecord {
             channel: avail.channel,
@@ -3166,34 +3169,26 @@ impl UpdateManager {
         save_prefs(&self.updates_dir.join("prefs.json"), &prefs)?;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         desktop::write_pending_stage(&self.updates_dir, avail.sequence, stage)?;
-        let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = prefs;
+        *held = prefs;
         Ok(())
     }
 
     fn clear_pending_install(&self) {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        if let Some(pending) = prefs.pending_install.take() {
+        let _ = self.change_prefs(|prefs| {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            desktop::clear_pending_stage(&self.updates_dir, pending.sequence);
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            let _ = pending;
-            if save_prefs(&self.updates_dir.join("prefs.json"), &prefs).is_ok() {
-                let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-                *guard = prefs;
+            if let Some(pending) = &prefs.pending_install {
+                desktop::clear_pending_stage(&self.updates_dir, pending.sequence);
             }
-        }
+            prefs.pending_install = None;
+        });
     }
 
     #[cfg(target_os = "android")]
     fn clear_pending_and_refund_attempt(&self, sequence: u64) {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        prefs.pending_install = None;
-        prefs.decrement_started_attempt(sequence);
-        if save_prefs(&self.updates_dir.join("prefs.json"), &prefs).is_ok() {
-            let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = prefs;
-        }
+        let _ = self.change_prefs(|prefs| {
+            prefs.pending_install = None;
+            prefs.decrement_started_attempt(sequence);
+        });
     }
 
     /// Persists a failed update attempt on any platform so automatic updates never retry it in a
@@ -3205,48 +3200,35 @@ impl UpdateManager {
         sequence: u64,
         reason: &str,
     ) -> FailedUpdateRecord {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let prev_attempts = prefs
-            .failed_updates
-            .iter()
-            .find(|r| r.sequence == sequence)
-            .map_or(0, |r| r.attempts);
-        let record = FailedUpdateRecord {
+        let mut record = FailedUpdateRecord {
             channel,
             version: version.to_owned(),
             sequence,
             reason: reason.to_owned(),
             failed_at: now_rfc3339_utc(),
-            attempts: prev_attempts.saturating_add(1),
+            attempts: 1,
             skipped: true,
             retry_after: None,
             detail: None,
         };
-        prefs.pending_install = None;
-        prefs.record_failure(record.clone());
-        if save_prefs(&self.updates_dir.join("prefs.json"), &prefs).is_ok() {
-            let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = prefs;
-        }
+        let _ = self.change_prefs(|prefs| {
+            let before = prefs.failed_updates.iter().find(|r| r.sequence == sequence);
+            record.attempts += before.map_or(0, |r| r.attempts);
+            prefs.pending_install = None;
+            prefs.record_failure(record.clone());
+        });
         record
     }
 
     /// Clears any recorded failure/skip state for `sequence` (invoked when the user taps "Try
     /// again") and restores `phase = "ready"` if that sequence is already downloaded on disk.
     pub fn clear_failed_sequence(&self, sequence: u64) {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let had_entry = prefs.has_failed(sequence)
-            || prefs
-                .rolled_back
-                .as_ref()
-                .is_some_and(|r| r.sequence == sequence);
-        if had_entry {
-            prefs.clear_failure(sequence);
-            if save_prefs(&self.updates_dir.join("prefs.json"), &prefs).is_ok() {
-                let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-                *guard = prefs;
+        let _ = self.change_prefs(|prefs| {
+            let rolled_back = prefs.rolled_back.as_ref().map(|r| r.sequence);
+            if prefs.has_failed(sequence) || rolled_back == Some(sequence) {
+                prefs.clear_failure(sequence);
             }
-        }
+        });
         self.update_state(|st| {
             if st
                 .failed_update
@@ -5667,6 +5649,36 @@ mod tests {
                 & 0o777;
             assert_eq!(vdir_mode, 0o700);
         }
+    }
+
+    #[test]
+    fn a_check_that_ends_keeps_a_setting_changed_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, pk) = keypair(0x87);
+        let updates = dir.path().join("updates");
+        let mgr = UpdateManager::with_config(
+            updates.clone(),
+            TrustAnchors::with_keys(pk, None),
+            Os::Android,
+            Arch::Aarch64,
+            PlatformEnv::Android,
+            "0.1.0".to_owned(),
+            "old".to_owned(),
+            202611250200,
+        );
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for _ in 0..50 {
+                    mgr.record_last_checked("2026-11-25T02:00:00Z", None);
+                }
+            });
+            for enabled in [true, false].repeat(25) {
+                mgr.set_auto_update(enabled).unwrap();
+                let held = mgr.prefs.lock().unwrap().auto_update;
+                assert_eq!(held, enabled);
+            }
+        });
+        assert!(!load_prefs(&updates.join("prefs.json")).unwrap().auto_update);
     }
 
     #[tokio::test]
