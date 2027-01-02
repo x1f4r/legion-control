@@ -5535,6 +5535,36 @@ fn assert_denied(session: &mut common::Session, when: &str, why: &str) {
     );
 }
 
+/// What a phone starts outlives its session. So that it can be found if the phone is stolen, it is
+/// written down with the key of the phone, which over ssh only its pairing tells.
+#[test]
+fn a_phone_that_comes_by_ssh_is_known_by_its_key() {
+    let fleet = SharedPrincipal::new();
+    let behalf = |mut session: common::Session| {
+        session.send_json(&rpc_request(
+            json!(1),
+            "call",
+            json!({"tool": "test.behalf"}),
+        ));
+        let (reply, _) = session.reply_to(&json!(1));
+        assert_eq!(session.finish(), 0);
+        reply["result"]["keys"].clone()
+    };
+    let mut keys = Vec::new();
+    for (name, pairing) in [("lost-phone", LOST_PHONE), ("kept-phone", KEPT_PHONE)] {
+        let public_key = &fleet.devices.devices[pairing].public_key;
+        let key = legion_wire::peers::device_id(public_key).unwrap();
+        assert_eq!(behalf(fleet.open(name, pairing)), json!([key]), "{name}");
+        keys.push(key);
+    }
+    assert_ne!(keys[0], keys[1]);
+    assert_eq!(
+        behalf(fleet.node.session(&[])),
+        json!([]),
+        "no phone at all"
+    );
+}
+
 #[test]
 fn a_removed_device_can_ask_for_nothing_on_a_session_it_still_has_open() {
     let mut fleet = SharedPrincipal::new();

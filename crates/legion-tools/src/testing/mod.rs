@@ -43,6 +43,12 @@ pub fn register(registry: &mut Registry) {
         "Fail with the error code given, so a door's mapping of every code can be checked.",
         fail,
     );
+    registry.add_fn(
+        "test.behalf",
+        Effect::Read,
+        "Return the keys of the machines and devices on whose behalf the call is made.",
+        behalf,
+    );
 }
 
 async fn echo(_ctx: &Ctx, args: Map<String, Value>) -> Result<Map<String, Value>, ToolError> {
@@ -130,6 +136,18 @@ async fn fail(_ctx: &Ctx, args: FailArgs) -> Result<Checked, ToolError> {
         code,
         format!("test.fail failed with {code} as asked."),
     ))
+}
+
+/// What `test.behalf` returns.
+#[derive(Debug, Serialize)]
+struct Behalf {
+    keys: Vec<String>,
+}
+
+async fn behalf(ctx: &Ctx, _: Map<String, Value>) -> Result<Behalf, ToolError> {
+    Ok(Behalf {
+        keys: ctx.behalf().iter().map(ToString::to_string).collect(),
+    })
 }
 
 async fn write_path(ctx: &Ctx, args: PathArgs) -> Result<Checked, ToolError> {
