@@ -568,12 +568,15 @@ function App() {
     if (clean.length === 0) return;
     let added = false;
     let started = false;
+    // What one toast spoke of, to say once all of it has arrived.
+    const batch = toastSeq === null ? null : { jobs: clean, arrived: 0 };
     for (const job of clean) {
       const key = `${job.machine || ''}:${job.id}`;
       if (!activeTransferJobsRef.current.has(key)) started = true;
       activeTransferJobsRef.current.set(key, {
         ...job,
         toastSeq,
+        batch,
         startedAt: Date.now(),
       });
       if (!seenTransferJobsRef.current.has(key)) {
@@ -769,6 +772,7 @@ function App() {
       if (!alive) return;
 
       const failed = [];
+      let arrived = null;
       const completedToastSeqs = new Set();
 
       for (const { key, job, status } of statuses) {
@@ -808,6 +812,7 @@ function App() {
         if (isTerminalJob(status.state)) {
           activeTransferJobsRef.current.delete(key);
           if (job.toastSeq != null) completedToastSeqs.add(job.toastSeq);
+          if (status.state === 'succeeded' && job.batch && ++job.batch.arrived === job.batch.jobs.length) arrived = job.batch.jobs;
           if (!['succeeded', 'cancelled'].includes(status.state)) failed.push({ ...job, state: status.state });
         }
       }
@@ -838,6 +843,10 @@ function App() {
           suppressOnActivity: false,
           ...(onActivity ? {} : { actionLabel: 'Activity', actionHref: '#/activity' }),
         });
+      } else if (arrived && !toastRef.current?.actionLabel && toastRef.current?.tone !== 'error') {
+        const [{ move, label, destMachine }] = arrived;
+        const what = arrived.length > 1 ? `${arrived.length} items` : label || '1 item';
+        showToast(`${move ? 'Moved' : 'Copied'} ${what} to ${destMachine}`, { suppressOnActivity: true });
       }
 
       if (activeTransferJobsRef.current.size > 0 && alive) {
