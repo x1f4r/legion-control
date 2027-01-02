@@ -55,7 +55,7 @@ pub(crate) async fn tools(State(shared): State<Arc<Shared>>, request: Request) -
             };
             let mut tools = shared.node.tool_specs();
             tools.retain(|spec| (include_all || grant.allows(spec)) && filter.matches(spec));
-            reply::json(StatusCode::OK, &ToolList { tools })
+            reply::json(StatusCode::OK, &ToolList::from(tools))
         }
         Err(error) => reply::error(&error),
     }
@@ -174,6 +174,8 @@ pub(crate) async fn call(State(shared): State<Arc<Shared>>, request: Request) ->
         events,
         hops: 0,
         credential_expires: expires,
+        peer: None,
+        carried: Vec::new(),
     };
     let node = shared.node.clone();
     let router = Arc::clone(&shared.router);

@@ -3,9 +3,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use legion_core::PeerBook;
 use legion_core::config::{ConfigStore, Document, NodeName, parse};
 pub use legion_link::{RemoteOs, validate_program};
 use legion_os::OsError;
@@ -512,6 +513,13 @@ pub fn add_missing_machines(
         save_validated(store, &doc)?;
     }
     Ok(added)
+}
+
+/// The machines of `fleet.toml` together with those of the signed list, which is what every caller
+/// asks that wants to reach one. There is no signed list yet, so this is the file.
+pub fn fleet(store: &ConfigStore, book: &PeerBook) -> Result<Arc<FleetFile>, ErrorBody> {
+    let _ = book;
+    store.get::<FleetFile>()
 }
 
 /// Atomically removes one machine from `fleet.toml` through [`ConfigStore::write`] under a

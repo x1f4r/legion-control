@@ -1,0 +1,32 @@
+[package]
+name = "legion-relay"
+description = "The relay server: machines that cannot reach each other meet here. It passes on packets it cannot read, for the keys on its list and nobody else. With legion-mesh the only crate that uses iroh."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# A relay inside the process (`legion_relay::TestRelay`), for the tests of everything that uses one.
+testing = []
+
+[dependencies]
+iroh-relay = { workspace = true, features = ["server"] }
+legion-core.workspace = true
+legion-mesh.workspace = true
+legion-proto.workspace = true
+legion-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio-util.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+legion-relay = { path = ".", features = ["testing"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

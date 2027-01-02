@@ -45,6 +45,10 @@ fn main() -> ExitCode {
             forwarded_calls_are_authorised_and_audited_on_the_forwarding_node,
         ),
         (
+            "a_tool_of_an_effect_from_a_newer_version_is_forwarded_for_nobody",
+            a_tool_of_an_effect_from_a_newer_version_is_forwarded_for_nobody,
+        ),
+        (
             "forwards_events_and_cancellation_to_remote_node",
             forwards_events_and_cancellation_to_remote_node,
         ),
@@ -435,7 +439,8 @@ fn run_helper(args: &[String]) -> ExitCode {
         }
         // ext-tools <call_log>
         // Serves a fake remote node advertising extension tools `ext.probe` (read) and
-        // `ext.zap` (exec) so forwarding-node extension authorisation can be tested end to end.
+        // `ext.zap` (exec) so forwarding-node extension authorisation can be tested end to end, and
+        // `moon.shine`, whose effect only a newer version of legion knows.
         "ext-tools" => {
             let call_log = Path::new(&rest[0]);
             let mut stdout = std::io::stdout().lock();
@@ -474,6 +479,12 @@ fn run_helper(args: &[String]) -> ExitCode {
                                     "description": "Exec extension.",
                                     "effect": "exec",
                                     "input_schema": {"type": "object"}
+                                },
+                                {
+                                    "name": "moon.shine",
+                                    "description": "From a newer version.",
+                                    "effect": "future",
+                                    "input_schema": {"type": "object"}
                                 }
                             ]
                         }
@@ -481,7 +492,7 @@ fn run_helper(args: &[String]) -> ExitCode {
                     "call" => {
                         let tool = req["params"]["tool"].as_str().unwrap_or_default();
                         append_line(call_log, tool);
-                        if tool == "ext.probe" || tool == "ext.zap" {
+                        if ["ext.probe", "ext.zap", "moon.shine"].contains(&tool) {
                             json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
@@ -1349,6 +1360,104 @@ allow = ["effect:read"]
         }),
         "{audit:?}"
     );
+}
+
+fn a_tool_of_an_effect_from_a_newer_version_is_forwarded_for_nobody() {
+    const POLICY: &str = r#"
+[principals.star]
+role = "everything"
+[principals.named]
+role = "named"
+[principals.reader]
+role = "reader"
+
+[roles.everything]
+allow = ["*"]
+[roles.named]
+allow = ["moon.shine", "ext.zap"]
+[roles.reader]
+allow = ["effect:read"]
+"#;
+    let laptop = Home::new();
+    let pi = Home::new();
+    let ext_calls = laptop.state().join("ext-calls.log");
+    fs::create_dir_all(laptop.state()).unwrap();
+    let ext_argv = helper_argv("ext-tools", &[ext_calls.to_string_lossy().into_owned()]);
+    let extbox = format!("[machines.extbox]\ncommand = {}\n", toml_argv(&ext_argv));
+    laptop.write_config("node.toml", "name = \"laptop\"\n");
+    laptop.write_config("policy.toml", POLICY);
+    // The same machine twice: once reached from here, and once through `pi`.
+    laptop.write_config(
+        "fleet.toml",
+        &format!(
+            "{extbox}\n[machines.pi]\ncommand = {}\n\n[machines.behind]\nvia = \"pi\"\n",
+            toml_argv(&run_argv(&pi, None)),
+        ),
+    );
+    pi.write_config("node.toml", "name = \"pi\"\n");
+    pi.write_config("policy.toml", POLICY);
+    pi.write_config("fleet.toml", &extbox.replace("extbox", "behind"));
+
+    let refusals = [
+        ("owner", "unsupported", "newer version"),
+        ("star", "denied", "no rule of the role everything"),
+        ("named", "denied", "no rule of the role named"),
+        ("reader", "denied", "no rule of the role reader"),
+    ];
+    let mut rpc = laptop.session(&[]);
+    for (who, code, why) in refusals {
+        let check = |error: &Value, machine: &str| {
+            assert_eq!(error["code"], json!(code), "{who}: {error}");
+            assert_eq!(error["machine"], json!(machine), "{who}: {error}");
+            let message = error["message"].as_str().unwrap_or_default();
+            assert!(message.contains(why), "{who}: {error}");
+        };
+        let run = laptop.run(&["moon.shine", "--on", "extbox", "--as", who]);
+        assert_eq!(run.code, 1, "{who}: {}", run.stdout);
+        check(&run.json(), "laptop");
+
+        // So is the part of a call on several machines that goes there.
+        let id = json!(format!("several as {who}"));
+        rpc.send_json(&rpc_request(
+            id.clone(),
+            "call",
+            json!({"tool": "moon.shine", "on": ["extbox", "pi"], "as": who}),
+        ));
+        let (reply, _) = rpc.reply_to(&id);
+        check(&reply["result"]["results"]["extbox"]["error"], "laptop");
+    }
+
+    // Behind a relay the effect cannot be asked for from here, so a role that allows `*` has its
+    // call sent on, and the relay, which can ask, refuses it. Any other role stays here.
+    for (who, code, machine) in [
+        ("owner", "unsupported", "pi"),
+        ("star", "denied", "pi"),
+        ("named", "denied", "laptop"),
+    ] {
+        let run = laptop.run(&["moon.shine", "--on", "behind", "--as", who]);
+        assert_eq!(run.code, 1, "{who}: {}", run.stdout);
+        let error = run.json();
+        assert_eq!(error["code"], json!(code), "{who}: {error}");
+        let refused_by = |home: &Home| {
+            home.audit().iter().any(|entry| {
+                entry["tool"] == json!("moon.shine")
+                    && entry["target"] == json!("behind")
+                    && entry["principal"] == json!(who)
+                    && entry["outcome"] == json!(code)
+            })
+        };
+        assert!(refused_by(&laptop), "{who}: {error}");
+        assert_eq!(refused_by(&pi), machine == "pi", "{who}: {error}");
+    }
+    assert_eq!(rpc.finish(), 0);
+    assert!(!ext_calls.exists(), "moon.shine ran on extbox");
+
+    // A tool there whose effect is known runs for whoever may use that effect, as before.
+    for who in ["owner", "star", "named"] {
+        let run = laptop.run(&["ext.zap", "--on", "extbox", "--as", who]);
+        assert_eq!(run.code, 0, "{who}: {}", run.stdout);
+        assert_eq!(run.json()["ran"], json!("ext.zap"), "{who}");
+    }
 }
 
 fn forwards_events_and_cancellation_to_remote_node() {

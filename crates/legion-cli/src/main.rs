@@ -10,7 +10,9 @@ mod pair;
 mod render;
 mod rpc;
 mod serve;
+mod verb;
 
+use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -25,6 +27,7 @@ use legion_doors::mcp::{self, McpDoor};
 use legion_net::stream::Host;
 use legion_net::{Fleet, Subcommand};
 use legion_tools::device::enrol::EnrolReply;
+use legion_wire::PeerKey;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
@@ -45,6 +48,11 @@ static ALLOCATOR: legion_os::capped_alloc::CappedAlloc =
 fn main() -> ExitCode {
     legion_core::record_current_exe();
     legion_core::record_build(option_env!("LEGION_BUILD_ID"));
+    // First, so that a holder, of which there is one for each open terminal, costs little.
+    let words: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) = legion_term::holder::try_hold_cli(&words) {
+        return code;
+    }
     if let Some(code) = legion_tools::job::try_supervise_cli(std::env::args_os().skip(1)) {
         return code;
     }
@@ -100,7 +108,13 @@ fn main() -> ExitCode {
 }
 
 fn runtime_for(command: &Command) -> tokio::runtime::Builder {
-    if matches!(command, Command::Help { .. } | Command::Tools { .. }) {
+    let one_thread = match command {
+        Command::Help { .. } | Command::Tools { .. } => true,
+        // The guard does everything on the thread it is called on.
+        Command::Verb { name, .. } => name == "guard",
+        _ => false,
+    };
+    if one_thread {
         return tokio::runtime::Builder::new_current_thread();
     }
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -124,6 +138,10 @@ fn runtime_for(command: &Command) -> tokio::runtime::Builder {
 }
 
 async fn run(command: Command) -> ExitCode {
+    let command = match command {
+        Command::Verb { name, args } => return run_verb(&name, args).await,
+        command => command,
+    };
     let json = match &command {
         Command::Call(call) => call.json,
         Command::Cp(cp) => cp.json,
@@ -208,15 +226,25 @@ async fn run(command: Command) -> ExitCode {
     match command {
         Command::Call(call) => {
             let shutdown = install_shutdown_token();
-            let code = call_tool(&node, router.as_ref(), call, shutdown).await;
+            // At a terminal, asking for a change goes on into signing it, so that adding a machine is
+            // one command.
+            let asking = (verb::sign::asks(&call.tool)
+                && !call.json
+                && io::stdin().is_terminal()
+                && io::stdout().is_terminal())
+            .then(|| call.tool.clone());
+            let (code, reply) = call_tool(&node, router.as_ref(), call, shutdown).await;
             router.shutdown().await;
-            code
+            match (asking, reply) {
+                (Some(tool), Some(reply)) => verb::sign::follow(&tool, &reply, node.paths()).await,
+                _ => code,
+            }
         }
         Command::Tools { json, filter } => {
             let mut tools = node.tool_specs();
             tools.retain(|spec| filter.matches(spec));
             if wants_json(json) {
-                print_json(&ToolList { tools }, json);
+                print_json(&ToolList::from(tools), json);
             } else {
                 out(&render::tools(&tools));
             }
@@ -252,7 +280,18 @@ async fn run(command: Command) -> ExitCode {
             }
             legion_tools::fav_identity::spawn_startup_refresh(&node);
             let shutdown = install_shutdown_token();
-            serve_rpc(node, router, pinned, Door::Rpc, None, None, shutdown).await
+            let nobody = Vec::new();
+            serve_rpc(
+                node,
+                router,
+                pinned,
+                Door::Rpc,
+                None,
+                None,
+                nobody,
+                shutdown,
+            )
+            .await
         }
         Command::Mcp { pinned, compact } => {
             if let Ok(node_file) = node.config().get::<legion_core::config::NodeFile>() {
@@ -315,14 +354,32 @@ async fn run(command: Command) -> ExitCode {
             let shutdown = install_shutdown_token();
             serve::run(node, router, listen, help, shutdown).await
         }
-        Command::Help { tool: None, .. } | Command::Version => {
+        Command::Help { tool: None, .. } | Command::Version | Command::Verb { .. } => {
             out(&format!("{USAGE}\n"));
             ExitCode::SUCCESS
         }
     }
 }
 
-/// `legion rpc`: JSON-RPC on stdin and stdout until stdin ends or a termination signal fires.
+/// A command of [`args::VERBS`]. It makes for itself what it needs of a node, and none of them needs
+/// all of it.
+async fn run_verb(name: &str, args: Vec<String>) -> ExitCode {
+    let Some(verb) = args::verb(name) else {
+        return usage_error(&UsageError(format!("{name} is not a command.")));
+    };
+    match Paths::from_env() {
+        Ok(paths) => (verb.run)(args, paths).await,
+        Err(error) => {
+            err(&render::error(&error));
+            ExitCode::from(FAILED)
+        }
+    }
+}
+
+/// `legion rpc`: JSON-RPC on stdin and stdout until stdin ends or a termination signal fires. Only the
+/// first is a success: whoever reads the exit code learns from it whether every request that came in
+/// was taken, and a signal can come between two of them.
+#[allow(clippy::too_many_arguments)]
 async fn serve_rpc(
     node: Node,
     router: Arc<dyn Router>,
@@ -330,8 +387,10 @@ async fn serve_rpc(
     door: Door,
     device: Option<String>,
     pairing_id: Option<String>,
+    carried: Vec<PeerKey>,
     shutdown: CancellationToken,
 ) -> ExitCode {
+    let signalled = shutdown.clone();
     match rpc::serve_until(
         tokio::io::stdin(),
         tokio::io::stdout(),
@@ -341,10 +400,12 @@ async fn serve_rpc(
         door,
         device,
         pairing_id,
+        carried,
         shutdown,
     )
     .await
     {
+        Ok(()) if signalled.is_cancelled() => ExitCode::from(FAILED),
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             err(&format!("legion rpc: the session ended: {error}\n"));
@@ -579,6 +640,7 @@ async fn gate(
     let _session = session;
     match subcommand {
         Subcommand::Rpc => {
+            let phone = phone(&node, pairing.as_deref()).into_iter().collect();
             serve_rpc(
                 node,
                 router,
@@ -586,6 +648,7 @@ async fn gate(
                 Door::Ssh,
                 device,
                 pairing,
+                phone,
                 shutdown,
             )
             .await
@@ -605,6 +668,13 @@ async fn gate(
             code
         }
     }
+}
+
+/// The id of the phone with this pairing, which whatever it makes is written down with. A phone that
+/// comes by ssh has the same one as over the mesh, so that what it made can be found if it is stolen.
+fn phone(node: &Node, pairing: Option<&str>) -> Option<PeerKey> {
+    let devices = legion_tools::device::registry::load_devices_raw(node.paths()).ok()??;
+    legion_wire::peers::device_id(&devices.devices.get(pairing?)?.public_key)
 }
 
 /// `legion gate --enrol <id>`: single-use enrolment forced command for a temporary invite key.
@@ -743,28 +813,29 @@ fn install_shutdown_token() -> CancellationToken {
     token
 }
 
+/// Calls a tool and prints what came of it. Also gives the result itself, if it is that of one
+/// machine and no error.
 async fn call_tool(
     node: &Node,
     router: &dyn Router,
     command: CallCommand,
     shutdown: CancellationToken,
-) -> ExitCode {
+) -> (ExitCode, Option<Value>) {
     let args = match command.args {
         ArgsSource::Pairs(pairs) => Value::Object(pairs),
         ArgsSource::Json(text) => match args::json_object(&text, "--args") {
             Ok(args) => args,
-            Err(error) => return usage_error(&error),
+            Err(error) => return (usage_error(&error), None),
         },
         ArgsSource::Stdin => {
             let mut text = String::new();
             if let Err(error) = tokio::io::stdin().read_to_string(&mut text).await {
-                return usage_error(&UsageError(format!(
-                    "--args -: stdin cannot be read: {error}."
-                )));
+                let error = UsageError(format!("--args -: stdin cannot be read: {error}."));
+                return (usage_error(&error), None);
             }
             match args::json_object(&text, "The JSON on stdin") {
                 Ok(args) => args,
-                Err(error) => return usage_error(&error),
+                Err(error) => return (usage_error(&error), None),
             }
         }
     };
@@ -782,7 +853,11 @@ async fn call_tool(
         call.events = EventSink::with_events(move |event| err(&render::event(&event, multi)));
     }
     let outcome = run_call(node, router, call, command.on, shutdown).await;
-    print_outcome(outcome, command.json)
+    let reply = match &outcome {
+        RouteOutcome::One(Ok(reply)) => Some(reply.clone()),
+        _ => None,
+    };
+    (print_outcome(outcome, command.json), reply)
 }
 
 /// Runs a call until it ends. Termination signals (Ctrl-C, SIGTERM, SIGHUP; Ctrl-Break / console

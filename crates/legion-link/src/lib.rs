@@ -7,12 +7,13 @@
 //!
 //! By default this crate depends only on `legion-proto`, `serde`, `serde_json`, `base64`, `tokio`,
 //! and `tokio-util` (no process spawning, no SSH library, no `legion-os` / `legion-tools` /
-//! `legion-core`). The `legion` node binary depends on `legion-link` with default features only so
-//! `russh` is never compiled into the node binary.
+//! `legion-core`). The `legion` node binary takes neither `ssh` nor `testing`: it reaches machines
+//! with the system `ssh` or by their keys, and the `russh` in it is the server of `legion-ssh`.
 //!
 //! - **`ssh`**: adds `DeviceKey`, `ssh::open`, `enrol`, and `Link::pair` using `russh`.
 //! - **`local`**: adds `local::open_local_session` for desktop apps that spawn a local `legion
 //!   rpc` child process.
+//! - **`mesh`**: adds `mesh::PhoneMesh`, the way to machines by their keys, over `legion-mesh`.
 //! - **`schemars`**: derives `JsonSchema` on [`RemoteOs`] for `legion-net`.
 //!
 //! ## SSH crypto backend choice
@@ -97,6 +98,8 @@ pub mod key;
 pub mod link;
 #[cfg(feature = "local")]
 pub mod local;
+#[cfg(feature = "mesh")]
+pub mod phone_mesh;
 pub mod put;
 pub mod relay_gate;
 pub mod session;

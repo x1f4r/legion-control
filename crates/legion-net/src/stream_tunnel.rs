@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use legion_core::config::{ConfigStore, NodeFile};
-use legion_core::policy::{NOBODY, Policy};
+use legion_core::policy::Policy;
 use legion_core::{CancellationToken, Door};
 use legion_os::net_addr::InterfaceAddr;
 use legion_proto::{ErrorBody, ErrorCode};
@@ -145,15 +145,17 @@ pub(crate) fn authorise_tunnel_target(
     let principal = policy
         .resolve(as_principal, pinned)
         .map_err(|error| (Some(caller.to_owned()), machine_or(error, host.name())))?;
-    let (role_name, _) = policy.role_of(&principal);
-    if role_name == NOBODY {
+    if let Some(refused) = policy.refused_role(&principal) {
         return Err((
             Some(principal.clone()),
             ErrorBody::new(
                 ErrorCode::Denied,
-                format!("{principal} has the {NOBODY} role and may not open a stream tunnel."),
+                format!(
+                    "{principal} has {} and may not open a stream tunnel.",
+                    refused.role
+                ),
             )
-            .with_hint("Assign a role other than nobody in policy.toml to allow sealed sessions.")
+            .with_hint(refused.hint)
             .with_machine(host.name()),
         ));
     }
@@ -207,17 +209,17 @@ pub(crate) fn authorise_tunnel_relay(
                 pinned.map_or_else(|| policy.default_principal().to_owned(), str::to_owned);
             (Some(caller), machine_or(error, host.name()))
         })?;
-        let (role_name, _) = policy.role_of(&principal);
-        if role_name == NOBODY {
+        if let Some(refused) = policy.refused_role(&principal) {
             return Err((
                 Some(principal.clone()),
                 ErrorBody::new(
                     ErrorCode::Denied,
-                    format!("{principal} has the {NOBODY} role and may not open a stream tunnel."),
+                    format!(
+                        "{principal} has {} and may not open a stream tunnel.",
+                        refused.role
+                    ),
                 )
-                .with_hint(
-                    "Assign a role other than nobody in policy.toml to allow sealed sessions.",
-                )
+                .with_hint(refused.hint)
                 .with_machine(host.name()),
             ));
         }
@@ -825,7 +827,9 @@ mod tests {
             "default = \"owner\"\n\n\
              [principals.minimal]\nrole = \"meta_only\"\n\n\
              [roles.meta_only]\nallow = [\"meta.whoami\"]\n\n\
-             [principals.blocked]\nrole = \"nobody\"\n",
+             [principals.blocked]\nrole = \"nobody\"\n\n\
+             [principals.newer]\nrole = \"refused\"\n\n\
+             [roles.refused]\nallow = [\"*\"]\ndeny = [\"effect:future\"]\n",
         )
         .unwrap();
         Host::new(paths, name)
@@ -932,6 +936,114 @@ mod tests {
         assert_eq!(err.code, ErrorCode::Denied, "{err:?}");
         assert!(err.message.contains("removed"), "{err:?}");
         assert!(err.hint.is_some(), "{err:?}");
+    }
+
+    #[test]
+    fn a_stream_is_refused_for_what_keeps_its_device_from_connecting() {
+        const PAIRING: &str = "0123456789abcdef0123456789abcdef";
+        let dir = tempfile::tempdir().unwrap();
+        let host = make_host(dir.path(), "tower", 22, &["127.0.0.1"]);
+        let file = dir.path().join("a.txt");
+        fs::write(&file, "text").unwrap();
+        let write_devices = |paired_by: &str, flags: &str| {
+            let at = "2026-11-24T10:00:00Z";
+            let key = legion_tools::device::keys::ed25519_public_key_from_seed(&[0x0c; 32]);
+            let text = format!(
+                "version = 1\n\n[devices.{PAIRING}]\nname = \"phone\"\npublic_key = \"{key}\"\n\
+                 principal = \"owner\"\npaired_at = \"{at}\"\npaired_on = \"tower\"\n\
+                 updated_at = \"{at}\"\nupdated_on = \"tower\"\n\
+                 name_updated_at = \"{at}\"\nname_updated_on = \"tower\"\n\
+                 role_updated_at = \"{at}\"\nrole_updated_on = \"tower\"\n{flags}\
+                 paired_by = {{ principal = \"owner\", device = \"{paired_by}\" }}\n\n\
+                 [removed.{gone}]\nname = \"handset\"\nprincipal = \"owner\"\n\
+                 removed_at = \"2026-11-24T10:05:00Z\"\nremoved_on = \"tower\"\n",
+                gone = "ab".repeat(16),
+            );
+            fs::write(host.paths().config_file("devices.toml"), text).unwrap();
+        };
+        let get = || {
+            let request = json!({"protocol": STREAM_PROTOCOL, "op": "get", "path": file});
+            let mut out = Vec::new();
+            serve_with_options(
+                &host,
+                Some("owner"),
+                Door::Stream,
+                None,
+                StreamServeOptions {
+                    pairing_id: Some(PAIRING.to_owned()),
+                    ..StreamServeOptions::default()
+                },
+                Cursor::new(format!("{request}\n").into_bytes()),
+                &mut out,
+            )
+        };
+        let tunnel = || {
+            let config = ConfigStore::new(host.paths().config_dir());
+            authorise_tunnel_relay(
+                &host,
+                &config,
+                Some("owner"),
+                Door::Ssh,
+                Some(PAIRING),
+                None,
+            )
+        };
+
+        let somebody_else = "cd".repeat(16);
+        write_devices(&somebody_else, "");
+        get().unwrap();
+        tunnel().unwrap();
+        for (why, paired_by, flags) in [
+            ("quarantined", "ab".repeat(16), ""),
+            (
+                "conflicting immutable identity",
+                somebody_else.clone(),
+                "conflict = true\n",
+            ),
+            (
+                "conflicting role updates",
+                somebody_else,
+                "role_conflict = true\n",
+            ),
+        ] {
+            write_devices(&paired_by, flags);
+            for error in [
+                get().map(drop).expect_err(why),
+                tunnel().map(drop).expect_err(why).1,
+            ] {
+                assert_eq!(error.code, ErrorCode::Denied, "{why}: {error:?}");
+                assert!(error.message.contains(why), "{why}: {error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn relayed_tunnel_admission_refuses_a_role_with_a_deny_rule_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = make_host(dir.path(), "tower", 22, &["127.0.0.1"]);
+        let config = ConfigStore::new(host.paths().config_dir());
+        let admit = |principal: &str| {
+            let pairing = "0123456789abcdef0123456789abcdef";
+            authorise_tunnel_relay(
+                &host,
+                &config,
+                Some(principal),
+                Door::Ssh,
+                Some(pairing),
+                None,
+            )
+        };
+        assert_eq!(admit("minimal").unwrap(), "minimal");
+        for (principal, role, helps) in [
+            ("blocked", "nobody", "role other than nobody"),
+            ("newer", "effect:future", "update legion"),
+        ] {
+            let (who, err) = admit(principal).unwrap_err();
+            assert_eq!(who.as_deref(), Some(principal));
+            assert_eq!(err.code, ErrorCode::Denied, "{err:?}");
+            assert!(err.message.contains(role), "{err:?}");
+            assert!(err.hint.as_deref().unwrap().contains(helps), "{err:?}");
+        }
     }
 
     #[test]
@@ -1052,23 +1164,30 @@ mod tests {
             Some(&json!("tunnel_requires_relay"))
         );
 
-        // 6. Delegating caller carrying a `nobody` principal in `as` is denied.
-        let mut out = Vec::new();
-        let req_blocked = format!(
-            "{}\n",
-            json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": "blocked"})
-        );
-        let err = serve_with_options(
-            &host,
-            None,
-            Door::Stream,
-            None,
-            StreamServeOptions::default(),
-            Cursor::new(req_blocked.into_bytes()),
-            &mut out,
-        )
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Denied);
+        // 6. Delegating caller carrying a `nobody` principal in `as` is denied, and so is one
+        //    whose role has a `deny` rule this version cannot read.
+        for (blocked, helps) in [
+            ("blocked", "role other than nobody"),
+            ("newer", "update legion"),
+        ] {
+            let mut out = Vec::new();
+            let req_blocked = format!(
+                "{}\n",
+                json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": blocked})
+            );
+            let err = serve_with_options(
+                &host,
+                None,
+                Door::Stream,
+                None,
+                StreamServeOptions::default(),
+                Cursor::new(req_blocked.into_bytes()),
+                &mut out,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Denied, "{blocked}");
+            assert!(err.hint.as_deref().unwrap().contains(helps), "{err:?}");
+        }
 
         // 7. `op: "relay"` targeting self (`on == host.name()`) with `op: "tunnel"` is refused.
         let mut out = Vec::new();

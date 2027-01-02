@@ -67,6 +67,7 @@ pub const DEFAULT_SSH_PORT: u16 = 22;
 /// `device.endpoint`, `device.roles`) and registers `devices.toml`.
 pub fn register(registry: &mut Registry) {
     registry.add_document::<registry::DevicesFile>();
+    registry.set_pairing_check(registry::check_pairing, &["device.remove"]);
     registry.add_fn(
         "device.invite",
         Effect::Admin,
@@ -88,7 +89,7 @@ pub fn register(registry: &mut Registry) {
     registry.add_fn(
         "device.remove",
         Effect::Admin,
-        "Remove a paired device by name or pairing id, or revoke a pending pairing invite by id, for a principal the caller could act as. Records a permanent tombstone in devices.toml, reconciles authorized_keys, and immediately ends live sessions and same-account SSH connections on this node. A removed device is still accepted by any other machine in the fleet that has not yet synced the removal; unreachable machines are named in `still_trusted_by`. Detached background jobs the device started keep running and are listed in `jobs_left_running` (stop them separately with `job.cancel` if needed). Pass `foreign=true` (owner role only) to remove a Legion line belonging to another or missing Legion home; for foreign devices this removes the key without ending sessions tracked under that other home and reports `sessions_not_ended: true`.",
+        "Remove a paired device by name or pairing id, or revoke a pending pairing invite by id, for a principal the caller could act as. Records a permanent tombstone in devices.toml, reconciles authorized_keys, and immediately ends live sessions and same-account SSH connections on this node. A removed device is still accepted by any other machine in the fleet that has not yet synced the removal; unreachable machines are named in `still_trusted_by`. Detached background jobs the device started keep running and are listed in `jobs_left_running` (stop them separately with `job.cancel` if needed). Pass `foreign=true` (owner role only) to remove a Legion line belonging to another or missing Legion home; for foreign devices this removes the key without ending sessions tracked under that other home and reports `sessions_not_ended: true`. Pass `stolen=true` if somebody else had the phone: what it made on any machine of the fleet, which is guests, grants, forwards, terminals and jobs, then ends too, and its key is refused for good.",
         remove,
     );
     registry.add_fn(
@@ -1772,6 +1773,10 @@ struct RemoveArgs {
     /// role only). Off unless given as true.
     #[serde(default)]
     foreign: bool,
+    /// Somebody else had the phone: what it made on the machines of the fleet ends too, and its key
+    /// is refused for good. Off unless given as true.
+    #[serde(default)]
+    stolen: bool,
 }
 
 /// What `device.remove` returns.
@@ -1798,6 +1803,10 @@ struct Removed {
 }
 
 async fn remove(ctx: &Ctx, args: RemoveArgs) -> Result<Removed, ToolError> {
+    // Said before anything is done: a removal that leaves what a thief made would look complete.
+    if args.stolen {
+        return Err(legion_wire::not_yet("end what a stolen phone has made"));
+    }
     let target_item = match (args.name, args.id) {
         (Some(name), None) => {
             if name.trim().is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -6484,6 +6493,17 @@ role = \"owner\"
             one.to_toml_string().len() - "version = 1\n".len()
         };
         let mut near_one_mib = DevicesFile::default();
+        // The device that removes `x` is paired itself, or none of its calls would be answered.
+        let caller_id = "bb".repeat(16);
+        near_one_mib.devices.insert(
+            caller_id.clone(),
+            FleetDevice {
+                name: "caller".to_owned(),
+                public_key: ed25519_public_key_from_seed(&[0xbb; 32]),
+                principal: long_owner.clone(),
+                ..live_dev.clone()
+            },
+        );
         near_one_mib.devices.insert(live_id.clone(), live_dev);
         let init_count = ((MAX_DEVICES_TOML_BYTES - 2500) / per_tomb) as u32;
         for i in 0..init_count {
@@ -6547,7 +6567,7 @@ role = \"owner\"
 
         let mut rm_call = Call::new(Door::Cli, "device.remove", json!({"id": live_id}));
         rm_call.pinned = Some(long_owner.clone());
-        rm_call.pairing_id = Some("bb".repeat(16));
+        rm_call.pairing_id = Some(caller_id);
         let rm_res = h
             .node
             .call(rm_call)

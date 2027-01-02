@@ -37,13 +37,14 @@ lint() {
 if [[ $# -gt 0 ]]; then
   lint '--workspace --all-targets' "$@"
 else
-  lint '--workspace --all-targets' x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
+  # With the relay server, which the program has only when it is asked for.
+  lint '--workspace --all-targets --features legion-cli/relay' x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
   # By this and not by --release, for which every third-party crate would be checked once more.
   release='--package legion-cli'
   for crate in crates/*/; do
     release+=" --config profile.dev.package.$(basename "$crate").debug-assertions=false"
   done
   lint "$release" aarch64-unknown-linux-musl x86_64-apple-darwin x86_64-pc-windows-msvc
-  lint '--package legion-link --package legion-content --package legion-update --lib --features legion-link/ssh' aarch64-apple-ios aarch64-linux-android
+  lint '--package legion-link --package legion-content --package legion-update --package legion-wire --package legion-mesh --lib --features legion-link/ssh,legion-link/mesh' aarch64-apple-ios aarch64-linux-android
 fi
 exit "$status"

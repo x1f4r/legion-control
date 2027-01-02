@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use legion_core::Ctx;
 use legion_core::config::NodeFile;
-use legion_core::policy::{OWNER, Policy, Role};
+use legion_core::policy::{OWNER, Policy, Role, describe_unread_rules};
 use legion_core::proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use legion_os::run::{RunOptions, run};
 use legion_os::sandbox::{SandboxReport, dev_unsandboxed_override_active};
@@ -142,6 +142,9 @@ pub(super) fn append_health_extra_checks(ctx: &Ctx, checks: &mut Vec<Check>) {
         let principal_conflicts =
             crate::device::registry::inspect_device_principal_conflicts(ctx.paths(), &policy);
         if let Some(check) = check_device_principal_conflicts(&principal_conflicts) {
+            checks.push(check);
+        }
+        if let Some(check) = check_policy_unread_rules(&policy) {
             checks.push(check);
         }
     }
@@ -562,6 +565,29 @@ pub fn check_policy_unmarked_device_principals(policy: &Policy) -> Option<Check>
         ),
         hint: Some(
             "Rename human-authored principals so they do not start with `device:`, or add `device = \"<pairing_id>\"` if a principal belongs exclusively to one paired device."
+                .to_owned(),
+        ),
+        data: None,
+        fix: None,
+    })
+}
+
+/// Builds a `meta.doctor` warning when `policy.toml` has a rule this version cannot read, saying for
+/// each what it costs: one under `allow` grants nothing, and one under `deny` refuses its role.
+pub fn check_policy_unread_rules(policy: &Policy) -> Option<Check> {
+    let unread = policy.unread_rules();
+    if unread.is_empty() {
+        return None;
+    }
+    Some(Check {
+        id: "policy.unread".to_owned(),
+        group: CheckGroup::Health,
+        name: "policy rules".to_owned(),
+        ok: true,
+        warning: true,
+        detail: describe_unread_rules(&unread),
+        hint: Some(
+            "Update legion on this machine if a newer version wrote the rule. Otherwise correct it in policy.toml."
                 .to_owned(),
         ),
         data: None,
@@ -1461,6 +1487,39 @@ mod tests {
     use legion_core::proto::ErrorCode;
 
     use super::*;
+
+    #[test]
+    fn rules_of_the_policy_that_cannot_be_read_are_a_warning_that_says_what_each_costs() {
+        let policy =
+            |text: &str| parse::<Policy>(Path::new("policy.toml"), text.as_bytes()).unwrap();
+        let known = policy("[roles.observer]\nallow = [\"effect:read\"]\ndeny = [\"audit.*\"]\n");
+        assert_eq!(check_policy_unread_rules(&known), None);
+        assert_eq!(check_policy_unread_rules(&Policy::default()), None);
+
+        let check = check_policy_unread_rules(&policy(
+            "[roles.observer]\nallow = [\"effect:read\", \"effect:future\"]\n\
+             [roles.operator]\nallow = [\"*\"]\ndeny = [\"tag:secret\"]\n",
+        ))
+        .unwrap();
+        assert_eq!(check.id, "policy.unread");
+        // A warning: the node works, and what it refuses it refuses on purpose.
+        assert!(check.ok && check.warning);
+        for part in [
+            "allow rule \"effect:future\" of the role observer, so it grants nothing",
+            "deny rule \"tag:secret\" of the role operator, so the role operator is refused as a whole",
+        ] {
+            assert!(check.detail.contains(part), "{}", check.detail);
+        }
+        assert!(check.hint.unwrap().contains("Update legion"));
+
+        let many: Vec<String> = (0..20).map(|n| format!("\"effect:future{n}\"")).collect();
+        let check = check_policy_unread_rules(&policy(&format!(
+            "[roles.x]\nallow = [{}]\n",
+            many.join(", ")
+        )))
+        .unwrap();
+        assert!(check.detail.ends_with("; and 12 more."), "{}", check.detail);
+    }
 
     #[test]
     fn a_pending_power_action_is_a_warning_that_names_power_cancel() {

@@ -17,6 +17,7 @@ use legion_core::proto::{
     PARSE_ERROR, Request, Response, RpcError, TOOL_ERROR, ToolList, ToolsParams, method,
 };
 use legion_core::{CANCEL_GRACE, Call, CancellationToken, Door, EventSink, Node, Router};
+use legion_wire::PeerKey;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -63,6 +64,7 @@ where
         Door::Rpc,
         None,
         None,
+        Vec::new(),
         CancellationToken::new(),
     )
     .await
@@ -72,7 +74,8 @@ where
 ///
 /// `door` is [`Door::Rpc`] for a standalone `legion rpc` session and [`Door::Ssh`] when served
 /// behind `legion gate --as` (with `device` and `pairing_id` set whenever `--device` /
-/// `--pairing` were passed).
+/// `--pairing` were passed). `carried` is for whom every call here is made besides its caller, see
+/// [`Call::behalf`].
 ///
 /// When `shutdown` fires, every running call is cancelled, drained within [`SHUTDOWN_GRACE`], and
 /// the router is shut down cleanly before returning.
@@ -86,6 +89,7 @@ pub async fn serve_until<R, W>(
     door: Door,
     device: Option<String>,
     pairing_id: Option<String>,
+    carried: Vec<PeerKey>,
     shutdown: CancellationToken,
 ) -> io::Result<()>
 where
@@ -112,6 +116,7 @@ where
         door,
         device,
         pairing_id,
+        carried,
         out: lines,
         running: Arc::new(Mutex::new(HashMap::new())),
         calls: JoinSet::new(),
@@ -276,6 +281,7 @@ struct Session {
     door: Door,
     device: Option<String>,
     pairing_id: Option<String>,
+    carried: Vec<PeerKey>,
     out: Sender<String>,
     running: Arc<Mutex<HashMap<Id, CancellationToken>>>,
     calls: JoinSet<()>,
@@ -353,6 +359,15 @@ impl Session {
             }
             return;
         };
+        // A call is checked where it runs or is forwarded, and one that is cancelled gives nothing
+        // away. What the session answers by itself is checked here.
+        if matches!(request.method.as_str(), method::HELLO | method::TOOLS)
+            && let Err(error) = self.node.check_pairing(self.pairing_id.as_deref())
+        {
+            return self
+                .reply(Some(id), Err(RpcError::new(TOOL_ERROR, error)))
+                .await;
+        }
         match request.method.as_str() {
             method::HELLO => {
                 let result = params::<HelloParams>(request.params).and_then(|params| {
@@ -365,9 +380,7 @@ impl Session {
             }
             method::TOOLS => match params::<ToolsParams>(request.params) {
                 Ok(_) => {
-                    let result = ToolList {
-                        tools: self.node.tool_specs(),
-                    };
+                    let result = ToolList::from(self.node.tool_specs());
                     send(&self.out, &Response::ok(Some(id), result)).await;
                 }
                 Err(error) => self.reply(Some(id), Err(error)).await,
@@ -494,6 +507,8 @@ impl Session {
             events,
             hops: params.hops,
             credential_expires: None,
+            peer: None,
+            carried: self.carried.clone(),
         };
         let node = self.node.clone();
         let router = Arc::clone(&self.router);
@@ -908,6 +923,7 @@ mod tests {
             Door::Rpc,
             None,
             None,
+            Vec::new(),
             shutdown.clone(),
         ));
         let mut output = BufReader::new(output);
@@ -940,6 +956,42 @@ mod tests {
             .collect();
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0]["outcome"], json!("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn every_call_knows_for_whom_the_session_is() {
+        async fn whom(ctx: &Ctx, _: Args) -> Result<Value, ToolError> {
+            Ok(json!({"for": ctx.behalf()}))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::new();
+        registry.add_fn("t.whom", Effect::Read, "Says for whom it was called.", whom);
+        let node = Node::new(Paths::under(dir.path()), registry);
+        let phone = PeerKey([0x42; 32]);
+        let call =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "call", "params": {"tool": "t.whom"}});
+        let input = format!("{call}\n");
+        let (output, mut read) = tokio::io::duplex(1 << 16);
+        serve_until(
+            input.as_bytes(),
+            output,
+            node,
+            Arc::new(Local),
+            None,
+            Door::Ssh,
+            None,
+            None,
+            vec![phone],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let mut said = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut read, &mut said)
+            .await
+            .unwrap();
+        let said: Value = serde_json::from_str(said.trim()).unwrap();
+        assert_eq!(said["result"], json!({"for": [phone]}), "{said}");
     }
 
     async fn lines(input: &[u8], longest: usize) -> Vec<Result<Vec<u8>, &'static str>> {

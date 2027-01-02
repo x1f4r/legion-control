@@ -30,6 +30,19 @@ pub fn assigned_addresses() -> Vec<InterfaceAddr> {
     held_now(table)
 }
 
+/// The name of the interface that holds `addr`. Not known yet.
+pub fn interface_of(addr: IpAddr) -> Option<String> {
+    let _ = addr;
+    None
+}
+
+/// Comes back when the interfaces or their addresses are not what they were when `last` was written,
+/// and writes what they are now. `last` starts as 0. Never yet.
+pub async fn interfaces_changed(last: &mut u64) {
+    let _ = last;
+    std::future::pending().await
+}
+
 /// One address the interface table lists, with whether its interface is up.
 #[derive(Clone, Copy, Debug)]
 struct TableEntry {

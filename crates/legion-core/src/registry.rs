@@ -46,6 +46,10 @@ pub trait ToolSource: Send + Sync + 'static {
     }
 }
 
+/// Says whether the paired device with a pairing identifier may still use the session it has open:
+/// an error when it was removed or is held back, or when that cannot be told.
+pub type PairingCheck = fn(&Paths, &ConfigStore, &str) -> Result<(), ErrorBody>;
+
 /// Every tool a node offers, by name, and every configuration document `meta.doctor` checks.
 ///
 /// Each tool family has a `register(&mut Registry)` that adds its tools here, and the doors read
@@ -54,6 +58,8 @@ pub struct Registry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
     documents: Vec<DocumentInfo>,
     sources: Vec<Arc<dyn ToolSource>>,
+    pairing_check: Option<PairingCheck>,
+    finish_unpaired: &'static [&'static str],
 }
 
 impl Default for Registry {
@@ -70,6 +76,8 @@ impl Registry {
             tools: BTreeMap::new(),
             documents: Vec::new(),
             sources: Vec::new(),
+            pairing_check: None,
+            finish_unpaired: &[],
         };
         registry.add_document::<NodeFile>();
         registry.add_document::<Policy>();
@@ -239,6 +247,26 @@ impl Registry {
     /// The configuration documents this node reads.
     pub fn documents(&self) -> &[DocumentInfo] {
         &self.documents
+    }
+
+    /// Sets how the node finds out whether a paired device may still use it, which it does for every
+    /// call of a session with a pairing identifier
+    /// ([`Node::check_pairing`](crate::Node::check_pairing)) and while the call runs.
+    ///
+    /// `finish` names the tools whose calls run to their end although the device that made them is
+    /// removed meanwhile. That is for the tool that removes devices: cut off in the middle, a
+    /// device removing itself would stay trusted by the machines not told yet.
+    pub fn set_pairing_check(&mut self, check: PairingCheck, finish: &'static [&'static str]) {
+        self.pairing_check = Some(check);
+        self.finish_unpaired = finish;
+    }
+
+    pub(crate) fn pairing_check(&self) -> Option<PairingCheck> {
+        self.pairing_check
+    }
+
+    pub(crate) fn finishes_unpaired(&self, tool: &str) -> bool {
+        self.finish_unpaired.contains(&tool)
     }
 
     /// Registers a reloadable source of tools consulted after built-ins.

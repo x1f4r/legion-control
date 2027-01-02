@@ -15,6 +15,7 @@ use legion_os::OsError;
 use legion_os::run::{RunOptions, run};
 use legion_os::shell::CommandSpec;
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
+use legion_wire::not_yet;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,7 @@ pub fn register(registry: &mut Registry, fleet: Fleet) {
     registry.add_document::<FleetFile>();
     crate::transfer::register(registry, fleet.clone());
     crate::install::register(registry, fleet.clone());
+    crate::join::register(registry, fleet.clone());
     crate::power::register(registry, fleet.clone());
     crate::sync::register(registry, fleet.clone());
     crate::updates::register(registry, fleet.clone());
@@ -68,7 +70,7 @@ pub fn register(registry: &mut Registry, fleet: Fleet) {
     registry.add(FleetTool::<RemoveArgs, RemoveResult, _>::new(
         "fleet.remove",
         Effect::Admin,
-        "Remove a machine entry from fleet.toml atomically while preserving comments and unrelated entries.",
+        "Remove a machine: its entry in fleet.toml goes, atomically and preserving comments and unrelated entries. If this machine is part of a fleet with a signed list, the machine's keys are also blocked at once on every machine that answers, and its removal from the list is asked for, which a person confirms with `legion sign` at a terminal; only the signed list reaches the machines that are off. The reply then names who blocked it, who did not answer, and the ssh keys by which it may still log in, to be repeated in `ssh`. Blocking needs the owner role.",
         fleet.clone(),
         |fleet, ctx, args| Box::pin(fleet_remove(fleet, ctx, args)),
     ));
@@ -81,7 +83,8 @@ pub fn register(registry: &mut Registry, fleet: Fleet) {
     ));
 }
 
-struct FleetTool<A, O, F> {
+/// A tool that keeps hold of the [`Fleet`].
+pub(crate) struct FleetTool<A, O, F> {
     spec: LazySpec,
     fleet: Fleet,
     handler: F,
@@ -97,7 +100,13 @@ where
         + Sync
         + 'static,
 {
-    fn new(name: &str, effect: Effect, description: &str, fleet: Fleet, handler: F) -> Self {
+    pub(crate) fn new(
+        name: &str,
+        effect: Effect,
+        description: &str,
+        fleet: Fleet,
+        handler: F,
+    ) -> Self {
         Self {
             spec: LazySpec::new(name, effect, description, input_schema::<A>),
             fleet,
@@ -450,8 +459,16 @@ async fn fleet_add(fleet: &Fleet, ctx: &Ctx, args: AddArgs) -> Result<AddResult,
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RemoveArgs {
-    /// Name of the machine to remove from fleet.toml.
+    /// Name of the machine to remove, with every system it has.
     name: String,
+    /// Somebody else had the machine: what it made on the others ends too, which is its guests,
+    /// grants, forwards, terminals and jobs. Off unless given as true.
+    #[serde(default)]
+    stolen: bool,
+    /// Public ssh keys by which it could log in, to be taken out of authorized_keys on every machine,
+    /// each as it stands there.
+    #[serde(default)]
+    ssh: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -465,6 +482,9 @@ async fn fleet_remove(
     ctx: &Ctx,
     args: RemoveArgs,
 ) -> Result<RemoveResult, ToolError> {
+    if args.stolen || !args.ssh.is_empty() {
+        return Err(not_yet("remove a machine by its key"));
+    }
     let config_dir = ctx.config().dir().to_path_buf();
     let lock_path = ctx.paths().state_dir().join(FLEET_LOCK_FILE);
     let name = args.name.clone();
@@ -487,10 +507,22 @@ async fn fleet_remove(
     })
 }
 
+/// Where `fleet.discover` looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum DiscoverFrom {
+    /// What the Tailscale client of this machine knows.
+    Tailscale,
+}
+
 /// Arguments of `fleet.discover`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DiscoverArgs {
+    /// Where to look: `"tailscale"`, the Tailscale client of this machine, which is also asked when
+    /// absent.
+    #[serde(default)]
+    from: Option<DiscoverFrom>,
     /// Add every addable discovered machine (same Tailscale user, not shared in, not tagged) that
     /// is not already listed in fleet.toml. Requires admin permission.
     #[serde(default)]
@@ -541,6 +573,8 @@ async fn fleet_discover(
         ));
     }
 
+    // The only place there is, so far.
+    let DiscoverFrom::Tailscale = args.from.unwrap_or(DiscoverFrom::Tailscale);
     let existing = ctx.config().get::<FleetFile>()?;
     let options = RunOptions::new(CommandSpec::argv("tailscale", ["status", "--json"]))
         .c_locale()

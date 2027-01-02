@@ -18,12 +18,18 @@ on:
       - crates/legion-core/**
       - crates/legion-doors/**
       - crates/legion-link/**
+      - crates/legion-mesh/**
       - crates/legion-net/**
+      - crates/legion-node/**
       - crates/legion-os/**
       - crates/legion-pixels/**
       - crates/legion-proto/**
+      - crates/legion-relay/**
+      - crates/legion-ssh/**
+      - crates/legion-term/**
       - crates/legion-tools/**
       - crates/legion-update/**
+      - crates/legion-wire/**
       - crates/legion-xfer/**
       - '!crates/*/tests/**'
       - '!**/*.md'

@@ -17,6 +17,7 @@ move-between-places = []
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
+bytes.workspace = true
 dunce.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
@@ -28,12 +29,13 @@ legion-proto.workspace = true
 # share with the local power tools.
 legion-tools.workspace = true
 legion-update = { workspace = true, features = ["schemars"] }
+legion-wire.workspace = true
 legion-xfer.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io-util"] }
 toml_edit.workspace = true
 

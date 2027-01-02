@@ -67,12 +67,12 @@ use crate::guard::{Expected, Guarded, Watch};
 use legion_core::audit::{self, AuditLog, Entry as AuditEntry, Outcome};
 use legion_core::config::ConfigStore;
 use legion_core::policy::Policy;
-use legion_core::{Access, CancellationToken, CreateKind, Door, Grant, Paths};
+use legion_core::{Access, CallPeer, CancellationToken, CreateKind, Door, Grant, Paths};
 use legion_os::atomic::{
     FileIdentity, WriteOptions, file_identity, symlink_file_identity, write_atomic,
 };
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
-use legion_tools::device::registry::DevicesFile;
+use legion_tools::device::registry::{DevicesFile, held_back_device};
 use legion_tools::xfer::{error as xfer_error, manifest, resolve_root};
 use legion_xfer::blocks::{
     ByteRange, FileBlocks, MAX_BLOCKS, MIN_BLOCK_LEN, OldFile, PatchedReader, block_len,
@@ -909,6 +909,8 @@ pub struct StreamServeOptions {
     pub fleet: Option<crate::Fleet>,
     /// Optional Tokio runtime handle used when relaying streams from a blocking thread.
     pub runtime: Option<tokio::runtime::Handle>,
+    /// Who the stream comes from, when it comes over the mesh. Nothing looks at it yet.
+    pub peer: Option<CallPeer>,
 }
 
 impl Default for StreamServeOptions {
@@ -927,6 +929,7 @@ impl Default for StreamServeOptions {
             most_busy: crate::transfer::MOST_BUSY,
             fleet: None,
             runtime: None,
+            peer: None,
         }
     }
 }
@@ -1922,7 +1925,8 @@ fn authorise(
         .map_err(|error| (Some(principal), error))
 }
 
-/// Checks whether a paired device (`pairing_id`) has been removed in `devices.toml`.
+/// Checks whether a paired device (`pairing_id`) has been removed in `devices.toml` or is held back
+/// there, as a call of its session is checked.
 pub(crate) fn check_pairing_not_revoked(
     config: &ConfigStore,
     pairing_id: &str,
@@ -1938,7 +1942,7 @@ pub(crate) fn check_pairing_not_revoked(
         )
         .with_hint("Pair the device again if it should still have access."));
     }
-    Ok(())
+    held_back_device(&devices, pairing_id).map_or(Ok(()), Err)
 }
 
 /// Whom a stream acts as, and how that came about, so that it can be asked again. The role that
@@ -2404,6 +2408,7 @@ pub(crate) fn record_for_target(
         principal,
         door,
         device: device.map(str::to_owned),
+        peer: None,
         tool: tool.to_owned(),
         target: target.to_owned(),
         outcome: match result {

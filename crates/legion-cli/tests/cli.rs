@@ -1,6 +1,6 @@
 //! `legion <tool>`, `legion tools` and `legion help`, run as a user would run them.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
 
@@ -302,10 +302,7 @@ fn policy_decides_what_each_principal_may_call() {
     );
 
     // A policy that does not parse fails the call instead of falling back to anything.
-    home.write_config(
-        "policy.toml",
-        "[roles.observer]\nallow = [\"effect:everything\"]\n",
-    );
+    home.write_config("policy.toml", "[roles.observer]\nallow = \"effect:read\"\n");
     let broken = home.run(&["meta.version"]);
     assert_eq!(broken.code, 1);
     let error = broken.json();
@@ -318,6 +315,45 @@ fn policy_decides_what_each_principal_may_call() {
         "{error}"
     );
     assert_eq!(error["details"]["line"], json!(2));
+}
+
+#[test]
+fn a_rule_from_a_newer_version_costs_its_role_and_nobody_else() {
+    let home = Home::new();
+    home.write_config(
+        "policy.toml",
+        "default = \"owner\"\n\
+         [principals.phone]\nrole = \"observer\"\n\
+         [principals.tv]\nrole = \"refused\"\n\
+         [roles.observer]\nallow = [\"meta.*\", \"effect:future\"]\n\
+         [roles.refused]\nallow = [\"*\"]\ndeny = [\"effect:future\"]\n",
+    );
+    let called = |tool: &str, who: &str| {
+        let run = home.run(&[tool, "--as", who]);
+        (run.code, run.json())
+    };
+    assert_eq!(called("meta.version", "owner").0, 0);
+    assert_eq!(called("meta.version", "phone").0, 0);
+    assert_eq!(called("sys.info", "phone").1["code"], json!("denied"));
+    let (code, error) = called("meta.version", "tv");
+    assert_eq!((code, &error["code"]), (1, &json!("denied")));
+    assert!(
+        error["message"].as_str().unwrap().contains("effect:future"),
+        "{error}"
+    );
+
+    let doctor = home.run(&["meta.doctor", "only=health"]).json();
+    let check = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == json!("policy.unread"))
+        .unwrap_or_else(|| panic!("{doctor}"));
+    assert_eq!(check["ok"], json!(true), "{check}");
+    assert_eq!(check["warning"], json!(true), "{check}");
+    for role in ["observer", "refused"] {
+        assert!(check["detail"].as_str().unwrap().contains(role), "{check}");
+    }
 }
 
 #[test]
@@ -612,13 +648,243 @@ fn rename_and_bin_a_favourite() -> Result<(), String> {
     Ok(())
 }
 
+/// The tools for what machines do with each other, with their effects and arguments that each takes.
+/// Policies and agents name them, so neither may change any more.
+const BETWEEN_MACHINES: &[(&str, &str, &str)] = &[
+    (
+        "term.open",
+        "exec",
+        r#"{"run":"top","cwd":"/","env":{"A":"1"},"cols":80,"rows":24,"name":"build"}"#,
+    ),
+    ("term.list", "read", "{}"),
+    (
+        "term.read",
+        "read",
+        r#"{"id":"t1","from":0,"max":4096,"as":"screen"}"#,
+    ),
+    ("term.send", "exec", r#"{"id":"t1","text":"ls","at":0}"#),
+    (
+        "term.wait",
+        "read",
+        r#"{"id":"t1","text":"done","from":0,"timeout_s":1}"#,
+    ),
+    ("term.resize", "exec", r#"{"id":"t1","cols":100,"rows":30}"#),
+    ("term.close", "exec", r#"{"id":"t1"}"#),
+    (
+        "term.share",
+        "admin",
+        r#"{"id":"t1","principal":"agent:claude","mode":"watch","minutes":5}"#,
+    ),
+    (
+        "net.publish",
+        "admin",
+        r#"{"name":"notes","target":"127.0.0.1:3000","kind":"http"}"#,
+    ),
+    ("net.unpublish", "admin", r#"{"name":"notes"}"#),
+    ("net.services", "read", "{}"),
+    (
+        "net.grant",
+        "admin",
+        r#"{"principal":"agent:claude","service":"notes"}"#,
+    ),
+    (
+        "net.revoke",
+        "admin",
+        r#"{"principal":"agent:claude","service":"notes"}"#,
+    ),
+    (
+        "net.forward",
+        "exec",
+        r#"{"machine":"tower","service":"notes","local_port":8080}"#,
+    ),
+    (
+        "net.listen",
+        "exec",
+        r#"{"machine":"tower","port":3000,"at":8080}"#,
+    ),
+    ("net.forwards", "read", "{}"),
+    ("net.unforward", "exec", r#"{"id":"f1"}"#),
+    (
+        "guest.invite",
+        "admin",
+        r#"{"name":"anna","term":"build","mode":"control","valid":"8h","allow_owner":true}"#,
+    ),
+    ("guest.list", "admin", "{}"),
+    ("guest.remove", "admin", r#"{"name":"anna"}"#),
+    ("node.hostkeys", "read", "{}"),
+    ("fleet.peers", "read", r#"{"signed":true}"#),
+    (
+        "fleet.join",
+        "admin",
+        r#"{"machine":"tower","system":"linux","principal":"agent:claude","replace":true}"#,
+    ),
+    (
+        "fleet.invite",
+        "admin",
+        r#"{"name":"laptop","system":"linux","principal":"agent:claude","valid":"15m"}"#,
+    ),
+    ("fleet.invite", "admin", r#"{"off":true}"#),
+    (
+        "fleet.set",
+        "admin",
+        r#"{"machine":"pi","system":"linux","principal":"operator","name":"shed","addrs":["192.0.2.10:41414"]}"#,
+    ),
+    (
+        "fleet.relay",
+        "admin",
+        r#"{"url":"https://relay.example","key":"0101010101010101010101010101010101010101010101010101010101010101","quic_port":7842}"#,
+    ),
+    (
+        "fleet.relay",
+        "admin",
+        r#"{"url":"https://relay.example","remove":true}"#,
+    ),
+    (
+        "fleet.block",
+        "admin",
+        r#"{"name":"laptop","stolen":true,"ssh":["ssh-ed25519 AAAA me@laptop"]}"#,
+    ),
+    (
+        "fleet.block",
+        "admin",
+        r#"{"key":"0101010101010101010101010101010101010101010101010101010101010101","off":true}"#,
+    ),
+    (
+        "fleet.accept",
+        "admin",
+        r#"{"list":{"v":1,"list":"{}","sig":"00","relay":"{}","relay_sig":"00"},"fleet":"0101010101010101010101010101010101010101010101010101010101010101","replace":true}"#,
+    ),
+    ("fleet.identity", "admin", r#"{"nonce":"00"}"#),
+];
+
+#[test]
+fn the_tools_between_machines_are_there_and_say_that_they_cannot_yet() {
+    let home = Home::new();
+    let tools = home.run(&["tools", "--json"]);
+    assert_eq!(tools.code, 0, "{}", tools.stderr);
+    let tools = tools.json();
+    let specs = tools["tools"].as_array().unwrap();
+    for (name, effect, args) in BETWEEN_MACHINES {
+        let spec = specs
+            .iter()
+            .find(|spec| spec["name"] == json!(name))
+            .unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(spec["effect"], json!(effect), "{name}");
+        let run = home.run(&[name, "--args", args]);
+        assert_eq!(run.code, 1, "{name}: {}", run.stdout);
+        let answer = run.json();
+        assert_eq!(answer["code"], json!("unsupported"), "{name}: {answer}");
+        // A misspelt argument is named, and not passed over until the work behind the tool is there.
+        let mut wrong: Value = serde_json::from_str(args).unwrap();
+        wrong["no_such_argument"] = json!(1);
+        let run = home.run(&[name, "--args", &wrong.to_string()]);
+        assert_eq!(run.json()["code"], json!("invalid_args"), "{name}");
+    }
+
+    // New arguments of tools that were there before.
+    for words in [
+        &["fleet.remove", "name=tower", "stolen=true"][..],
+        &["fleet.remove", "name=tower", r#"ssh=["ssh-ed25519 AAAA"]"#],
+        &["device.remove", "name=phone", "stolen=true"],
+    ] {
+        assert_eq!(
+            home.run(words).json()["code"],
+            json!("unsupported"),
+            "{words:?}"
+        );
+    }
+
+    // What the version before had and this one does not: no answer may come from an argument that
+    // nobody looks at any more.
+    for words in [
+        &["fleet.remove", "name=tower", "force=true"][..],
+        &["fleet.peers", "set=tower", "principal=owner"],
+        &["fleet.join", "machine=tower", "allow_owner=true"],
+        &[
+            "term.share",
+            "id=t1",
+            "principal=owner",
+            "mode=watch",
+            "history=true",
+        ],
+        &["guest.invite", "name=anna", "term=build", "history=true"],
+    ] {
+        assert_eq!(
+            home.run(words).json()["code"],
+            json!("invalid_args"),
+            "{words:?}"
+        );
+    }
+    // A key that is none is named before anything is asked.
+    let short = home.run(&["fleet.block", "key=0101"]);
+    assert_eq!(short.json()["code"], json!("invalid_args"));
+}
+
+#[test]
+fn commands_that_are_not_tools_are_listed_explained_and_say_that_they_cannot_yet() {
+    let home = Home::new();
+    let summary = home.run(&["--help"]);
+    assert_eq!(summary.code, 0, "{}", summary.stderr);
+    // Whether a person starts it, and whether its output belongs to another program, which must not
+    // find our words in it.
+    for (words, listed, aside) in [
+        ("node status", true, false),
+        ("relay", true, false),
+        ("term tower", true, false),
+        ("exec tower -- true --help", true, true),
+        ("connect tower", true, true),
+        ("ssh-config", true, false),
+        ("fwd list", true, false),
+        ("service list", true, false),
+        ("proxy", true, false),
+        ("web", true, false),
+        ("guest list", true, false),
+        ("join", true, false),
+        ("sign", true, false),
+        ("sftp --as owner", false, true),
+        ("guard", false, true),
+        ("hold holder", false, true),
+    ] {
+        let line: Vec<&str> = words.split(' ').collect();
+        let name = line[0];
+        assert_eq!(
+            summary.stdout.contains(&format!("\n  legion {name} ")),
+            listed,
+            "{name}"
+        );
+        for asked in [vec!["help", name], vec![name, "--help"]] {
+            let help = home.run(&asked);
+            assert_eq!(help.code, 0, "{asked:?}: {}", help.stderr);
+            assert!(
+                help.stdout.starts_with("Usage:")
+                    && help.stdout.contains(&format!("legion {name}")),
+                "{asked:?}: {}",
+                help.stdout
+            );
+        }
+        let run = home.run(&line);
+        assert_eq!(run.code, 1, "{words}: {}", run.stderr);
+        if aside {
+            assert_eq!(run.stdout, "", "{words}");
+            assert!(run.stderr.contains("yet"), "{words}: {}", run.stderr);
+        } else {
+            assert_eq!(run.json()["code"], json!("unsupported"), "{words}");
+        }
+    }
+    for wrong in ["node", "node fly", "hold", "hold --help-me", "bridge"] {
+        let run = home.run(&wrong.split(' ').collect::<Vec<_>>());
+        assert_eq!(run.code, 2, "{wrong}: {}", run.stderr);
+        assert_eq!(run.stdout, "", "{wrong}");
+    }
+}
+
 #[test]
 fn sys_and_doctor_new_args_fields_tool_count_and_legacy_call_shapes() {
     use std::time::{Duration, Instant};
 
     let home = Home::new();
 
-    // Built-in tool count stays at 88 (excluding test.* fixtures built under testing feature).
+    // Built-in tool count stays at 117 (excluding test.* fixtures built under testing feature).
     let tools = home.run(&["tools", "--json"]);
     assert_eq!(tools.code, 0, "{}", tools.stderr);
     let builtin_count = tools.json()["tools"]
@@ -627,7 +893,13 @@ fn sys_and_doctor_new_args_fields_tool_count_and_legacy_call_shapes() {
         .iter()
         .filter(|spec| !spec["name"].as_str().unwrap().starts_with("test."))
         .count();
-    assert_eq!(builtin_count, 88, "built-in tool count must stay at 88");
+    assert_eq!(builtin_count, 117, "built-in tool count must stay at 117");
+    // tools.md is generated and checked. This one is written by hand.
+    let readme = include_str!("../../../docs/legion/README.md");
+    assert!(
+        readme.contains(&format!("({builtin_count} tools across 21 families,")),
+        "docs/legion/README.md names another number of tools"
+    );
 
     // Old call shape: `sys.info` with no args returns the full shape as before.
     let full_info = home.run(&["sys.info"]);

@@ -25,7 +25,7 @@ use legion_core::config::{
     InsertNodeName, NodeFile, NodeName, insert_node_name, parse, read_regular_file,
     write_atomically,
 };
-use legion_core::policy::{OWNER, Policy};
+use legion_core::policy::{OWNER, Policy, describe_unread_rules};
 use legion_core::{
     BoxFuture, Ctx, EventSink, LazySpec, NoArgs, Registry, Tool, ToolError, input_schema,
     parse_args,
@@ -102,7 +102,7 @@ pub(crate) fn register(registry: &mut Registry, fleet: Fleet) {
     registry.add_fn(
         "config.write",
         Effect::Admin,
-        "Validate and atomically update one shared configuration document (devices.toml, favorites.toml, fleet.toml, policy.toml, projects.toml, or tools.d/<name>.toml), keeping the previous version as a backup in the state directory and recording the hash before and after in the audit log. Writing devices.toml directly requires the owner role on this node: it merges incoming entries with local paired devices (tombstones always win and rewrite identity fields from matching local entries), reconciles registry-owned device:* principals (marked with `device = \"<pairing id>\"` in policy.toml) without touching shared or unmarked principals, updates authorized_keys, and ends active sessions for newly removed devices. Writing favorites.toml merges incoming entries and tombstones field by field (newer stamp wins, tombstones win and expire after 90 days) without requiring the owner role, strictly validating and size-bounding the file. Writing policy.toml changes who may do what on this machine, so any role allowed to call config.write (including effect:admin) is as strong as owner. Refuses invalid documents before replacing anything, refuses mismatched expect_hash or expect_absent (when a file already exists) with conflict, and refuses machine-local files such as node.toml and tokens.toml.",
+        "Validate and atomically update one shared configuration document (devices.toml, favorites.toml, fleet.toml, policy.toml, projects.toml, or tools.d/<name>.toml), keeping the previous version as a backup in the state directory and recording the hash before and after in the audit log. Writing devices.toml directly requires the owner role on this node: it merges incoming entries with local paired devices (tombstones always win and rewrite identity fields from matching local entries), reconciles registry-owned device:* principals (marked with `device = \"<pairing id>\"` in policy.toml) without touching shared or unmarked principals, updates authorized_keys, and ends active sessions for newly removed devices. Writing favorites.toml merges incoming entries and tombstones field by field (newer stamp wins, tombstones win and expire after 90 days) without requiring the owner role, strictly validating and size-bounding the file. Writing policy.toml changes who may do what on this machine, so any role allowed to call config.write (including effect:admin) is as strong as owner. A policy.toml with a rule that this version cannot read, such as a misspelt one, is refused unless the file already has that rule or `accept_unread=true` is passed, and is then written with a warning that says what the rule costs. Refuses invalid documents before replacing anything, refuses mismatched expect_hash or expect_absent (when a file already exists) with conflict, and refuses machine-local files such as node.toml and tokens.toml.",
         config_write,
     );
     registry.add(SyncTool::<ConfigSetNameArgs, ConfigSetNameResult, _>::new(
@@ -656,6 +656,66 @@ struct WriteOutcome {
     warnings: Vec<String>,
 }
 
+/// What the rules in a `policy.toml` that this version cannot read cost, for whoever puts the file in
+/// place. Empty for any other document.
+fn unread_rule_warnings(doc: &SharedDocument, path: &Path, content: &str) -> Vec<String> {
+    if *doc != SharedDocument::Policy {
+        return Vec::new();
+    }
+    let Ok(policy) = parse::<Policy>(path, content.as_bytes()) else {
+        return Vec::new();
+    };
+    let unread = policy.unread_rules();
+    if unread.is_empty() {
+        return Vec::new();
+    }
+    vec![describe_unread_rules(&unread)]
+}
+
+/// Refuses a `policy.toml` whose writer gave it a rule this version cannot read and the file does not
+/// have yet. Most of those are misspelt, and one in `deny` shuts out every principal of its role,
+/// who may be the writer.
+///
+/// `fleet.sync` comes here too on the machine it pushes to, and can bring a rule of a newer version.
+/// It knows the refusal by its `kind` and asks again with `accept_unread`.
+fn refuse_new_unread_rules(ctx: &Ctx, content: &str) -> Result<(), ErrorBody> {
+    if content.len() > MAX_DOCUMENT_BYTES {
+        // Refused for that before anything is written.
+        return Ok(());
+    }
+    let target = SharedDocument::Policy.config_path(ctx.paths().config_dir());
+    let given = parse::<Policy>(&target, content.as_bytes())?;
+    let current = ctx.config().get::<Policy>().unwrap_or_default();
+    let known = current.unread_rules();
+    let new: Vec<_> = given
+        .unread_rules()
+        .into_iter()
+        .filter(|rule| !known.contains(rule))
+        .collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    Err(ErrorBody::new(
+        ErrorCode::InvalidArgs,
+        format!(
+            "The given {} Nothing was written.",
+            describe_unread_rules(&new)
+        ),
+    )
+    .with_hint(
+        "Correct the rule. If a newer version of legion knows it, update legion on this machine first, or pass accept_unread=true to write it as it is.",
+    )
+    .with_details(json!({"kind": UNREAD_RULES_KIND})))
+}
+
+/// `details.kind` of the refusal of [`refuse_new_unread_rules`].
+const UNREAD_RULES_KIND: &str = "unread_rules";
+
+fn is_unread_rules_refusal(error: &ErrorBody) -> bool {
+    error.code == ErrorCode::InvalidArgs
+        && error.details.as_ref().and_then(|d| d.get("kind")) == Some(&json!(UNREAD_RULES_KIND))
+}
+
 /// Precondition on the existing target document before `config.write` replaces it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WritePrecondition<'a> {
@@ -780,7 +840,7 @@ fn write_local_document_blocking(
         hash_before,
         hash_after,
         backup,
-        warnings: Vec::new(),
+        warnings: unread_rule_warnings(doc, &target, content),
     })
 }
 
@@ -1345,12 +1405,17 @@ async fn apply_local_write(
 
     // Record hashes before and after in the audit log (Node::call redacts `content` and does not
     // record tool results, so policy and config replacements record their before/after hashes here).
-    let audit_args = json!({
+    let mut audit_args = json!({
         "document": outcome.document,
         "hash_before": outcome.hash_before,
         "hash_after": outcome.hash_after,
         "backup": outcome.backup,
     });
+    if !outcome.warnings.is_empty()
+        && let Some(obj) = audit_args.as_object_mut()
+    {
+        obj.insert("warnings".to_owned(), json!(outcome.warnings));
+    }
     ctx.node()
         .record_audit_with_device(
             ctx.node_name().to_owned(),
@@ -1418,6 +1483,11 @@ struct ConfigWriteArgs {
     /// Require that the document does not currently exist; fails with `conflict` if already present.
     #[serde(default)]
     expect_absent: bool,
+    /// Write a `policy.toml` although it gains rules that this version of legion cannot read. Under
+    /// `allow` such a rule grants nothing, and under `deny` it refuses its whole role. Only for a rule
+    /// that a newer version knows; the reply warns of what it costs here.
+    #[serde(default)]
+    accept_unread: bool,
     /// Optional audit metadata attached during a node-to-node device-registry push after a local
     /// device tool (`device.enrol`, `device.set`, or `device.remove`). Valid only for `devices.toml`
     /// and grants no additional permission.
@@ -1437,6 +1507,9 @@ struct ConfigWriteResult {
 
 async fn config_write(ctx: &Ctx, args: ConfigWriteArgs) -> Result<ConfigWriteResult, ToolError> {
     let doc = SharedDocument::parse(&args.document)?;
+    if doc == SharedDocument::Policy && !args.accept_unread {
+        refuse_new_unread_rules(ctx, &args.content)?;
+    }
     let outcome = apply_local_write(
         ctx,
         doc,
@@ -3491,16 +3564,19 @@ async fn sync_one_document(
                     }
                 }
             }
-            match fleet
-                .call_remote(
-                    ctx,
-                    machine,
-                    "config.write",
-                    write_args,
-                    EventSink::discard(),
-                )
-                .await
-            {
+            let push = async |args: Value| {
+                fleet
+                    .call_remote(ctx, machine, "config.write", args, EventSink::discard())
+                    .await
+            };
+            let mut reply = push(write_args.clone()).await;
+            if reply.as_ref().is_err_and(is_unread_rules_refusal) {
+                // This machine may be the one that is a version ahead. What the rules cost there
+                // comes back as a warning.
+                write_args["accept_unread"] = json!(true);
+                reply = push(write_args).await;
+            }
+            match reply {
                 Ok(val) => {
                     let written: ConfigWriteResult = match serde_json::from_value(val) {
                         Ok(parsed) => parsed,
@@ -3586,7 +3662,7 @@ async fn sync_one_document(
                     last_synced_hash,
                     backup: None,
                     detail: Some("Would pull from remote (dry_run).".to_owned()),
-                    warnings: Vec::new(),
+                    warnings: unread_rule_warnings(doc, &target, &remote_content),
                     error: None,
                 };
             }

@@ -27,11 +27,13 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use legion_proto::ErrorCode;
+use legion_wire::secret::PREFIXES;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::ctx::Door;
+use crate::config::{ConfigStore, NodeFile, NodeName};
+use crate::ctx::{CallPeer, Door};
 use crate::glob;
 use crate::paths::Paths;
 
@@ -48,6 +50,9 @@ pub struct Entry {
     /// completed `device.enrol`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// Who it came from, when it came over the mesh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<AuditPeer>,
     /// The tool it called.
     pub tool: String,
     /// The machine it ran on.
@@ -61,6 +66,27 @@ pub struct Entry {
     /// The error message, when it failed, from [`redact_message`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<Value>,
+}
+
+/// A machine, a device or a guest on the mesh, as the log names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AuditPeer {
+    /// Its name in our list.
+    pub name: String,
+    /// The first ten digits of its key, enough to find it in the list and no more.
+    pub key: String,
+    /// The number of the connection, by which the lines about it belong together.
+    pub conn: u64,
+}
+
+impl From<&CallPeer> for AuditPeer {
+    fn from(peer: &CallPeer) -> AuditPeer {
+        AuditPeer {
+            name: peer.name.clone(),
+            key: peer.key.short(),
+            conn: peer.conn,
+        }
+    }
 }
 
 /// How a call ended: written `ok` or as the error code.
@@ -100,6 +126,7 @@ pub fn now() -> String {
 pub struct AuditLog {
     log: PathBuf,
     lock: PathBuf,
+    config: PathBuf,
 }
 
 /// Which entries [`AuditLog::tail`] returns; every field that is set must match.
@@ -221,6 +248,7 @@ impl AuditLog {
         AuditLog {
             log: paths.audit_log(),
             lock: paths.audit_lock(),
+            config: paths.config_dir().to_owned(),
         }
     }
 
@@ -264,6 +292,45 @@ impl AuditLog {
             .open(&self.log)?;
         tighten_private_file(&log);
         log.write_all(&line)
+    }
+
+    /// Appends a line for something that happened on the mesh and is no call of a tool, such as
+    /// `mesh.connect` or `term.close`. `principal` is the one it ran as, once that was known, and
+    /// `args` what there is to say about it; of both the log keeps what it keeps of a call.
+    ///
+    /// The event has happened whether it is written down or not, so a failure is said on stderr, as
+    /// for a call.
+    pub fn event(
+        &self,
+        tool: &str,
+        peer: Option<AuditPeer>,
+        principal: Option<&str>,
+        outcome: Outcome,
+        args: Value,
+    ) {
+        let node = ConfigStore::new(&self.config)
+            .get::<NodeFile>()
+            .map_or_else(|_| NodeName::from_host(), |file| file.name_or_host());
+        let written = self.append(&Entry {
+            time: now(),
+            principal: principal.map(str::to_owned),
+            door: Door::Mesh,
+            device: None,
+            peer,
+            tool: tool.to_owned(),
+            target: node.to_string(),
+            outcome,
+            duration: 0.0,
+            args: redact(&args),
+            message: None,
+        });
+        if let Err(error) = written {
+            let problem = format!(
+                "legion: {tool} could not be written to the audit log {}: {error}\n",
+                self.log.display()
+            );
+            let _ = io::stderr().write_all(problem.as_bytes());
+        }
     }
 
     /// The last `limit` entries that match `filter`, oldest first.
@@ -442,35 +509,6 @@ const ATTACHED_SECRET_FLAGS: [(&str, char); 45] = [
     ("unrar-nonfree", 'p'),
     ("curl", 'u'),
 ];
-/// How a token from a well-known service starts, as a word: GitHub, GitLab, OpenAI, Slack, AWS,
-/// Google, npm, PyPI, Hugging Face, Stripe, and Legion's own HTTP tokens and pairing invites.
-const TOKEN_PREFIXES: [&str; 25] = [
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "sk-",
-    "xoxa-",
-    "xoxb-",
-    "xoxp-",
-    "xoxr-",
-    "xoxs-",
-    "AKIA",
-    "ASIA",
-    "AIza",
-    "ya29.",
-    "npm_",
-    "pypi-",
-    "hf_",
-    "sk_live_",
-    "rk_live_",
-    "sk_test_",
-    "lgn_",
-    "legion-invite-1.",
-];
 /// What gives a secret away wherever it stands in a string, compared in lower case: a PEM block
 /// such as a private key, and a bearer token.
 const SECRET_MARKERS: [&str; 2] = ["-----begin", "bearer "];
@@ -630,7 +668,7 @@ fn has_a_marker(text: &str) -> bool {
 fn has_a_token(text: &str) -> bool {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
         .any(|word| {
-            TOKEN_PREFIXES.iter().any(|prefix| word.starts_with(prefix))
+            PREFIXES.iter().any(|prefix| word.starts_with(prefix))
                 || (word.starts_with("eyJ") && word.contains('.'))
         })
 }
@@ -805,6 +843,7 @@ mod tests {
             principal: Some(principal.to_owned()),
             door: Door::Cli,
             device: None,
+            peer: None,
             tool: tool.to_owned(),
             target: "tower".to_owned(),
             outcome,

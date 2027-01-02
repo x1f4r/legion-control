@@ -20,6 +20,11 @@
 //! gets. With no file at all the only principal is `owner`, so a fresh install behaves like the
 //! shell it was started from.
 //!
+//! A rule this version cannot read, such as an effect a newer one added, never widens what a role
+//! may do: under `allow` it grants nothing, and under `deny` it refuses the whole role, since
+//! nobody can say here what it was meant to keep out. [`Policy::unread_rules`] lists both, which is
+//! what `meta.doctor` shows. Anything else wrong with the file is an error.
+//!
 //! Whatever its `paths`, a role keeps its file tools out of the node's own configuration and state
 //! unless it allows `effect:admin`: a role that may write files could otherwise rewrite its own
 //! policy, or the audit log of what it did.
@@ -40,7 +45,7 @@ use serde::Deserialize;
 use serde_json::json;
 use unicode_normalization::UnicodeNormalization as _;
 
-use crate::config::Document;
+use crate::config::{ConfigStore, Document};
 use crate::glob;
 use crate::paths::Paths;
 
@@ -48,6 +53,10 @@ use crate::paths::Paths;
 pub const OWNER: &str = "owner";
 /// The role that may do nothing, given to every principal the policy does not name.
 pub const NOBODY: &str = "nobody";
+
+const REPAIR_HINT: &str = "Ask the owner of this machine to repair policy.toml.";
+const UNREAD_DENY_HINT: &str =
+    "Ask the owner of this machine to update legion, or to correct the rule in policy.toml.";
 
 /// Well-known secret locations relative to the home directory (or Windows user profile).
 ///
@@ -184,6 +193,9 @@ pub struct Policy {
     /// The roles principals can be given, besides the built-in `owner` and `nobody`.
     #[serde(default)]
     pub roles: BTreeMap<String, Role>,
+    /// Whether this stands in for a file that cannot be read, see [`Policy::owner_only`].
+    #[serde(skip)]
+    stands_in: bool,
 }
 
 /// What the policy says about one principal.
@@ -202,36 +214,163 @@ pub struct PrincipalEntry {
 
 /// A named set of rules.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RoleEntry")]
 pub struct Role {
     /// Tools this role may call.
-    #[serde(default)]
     pub allow: Vec<Rule>,
-    /// Tools it may not, whatever `allow` says.
-    #[serde(default)]
+    /// Tools it may not, whatever `allow` says. Ends with a rule for every tool when the file has
+    /// one here that cannot be read, so that whoever looks at the rules finds the role refused.
     pub deny: Vec<Rule>,
     /// When present, the only directories the file tools may touch.
-    #[serde(default)]
     pub paths: Option<Vec<PathRoot>>,
     /// Whether a caller with this role may act as another principal. Only the built-in owner role
     /// does: a role that could act as anyone would be the owner under another name, so a file
     /// that sets it on a role of its own is refused.
-    #[serde(default)]
     pub delegate: bool,
+    unread_allow: Vec<UnreadRule>,
+    unread_deny: Vec<UnreadRule>,
+}
+
+/// A role as the file writes it. Its rules are read one by one, so that one from a newer version
+/// costs this role something and not the whole file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleEntry {
+    #[serde(default)]
+    allow: Vec<toml::Value>,
+    #[serde(default)]
+    deny: Vec<toml::Value>,
+    #[serde(default)]
+    paths: Option<Vec<PathRoot>>,
+    #[serde(default)]
+    delegate: bool,
+}
+
+/// A rule in `policy.toml` this version cannot read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadRule {
+    /// The rule as the file has it: the text of a string, or the TOML of anything else.
+    pub rule: String,
+    /// Why it cannot be read.
+    pub reason: String,
+}
+
+impl From<RoleEntry> for Role {
+    fn from(entry: RoleEntry) -> Role {
+        let (allow, unread_allow) = read_rules(entry.allow);
+        let (mut deny, unread_deny) = read_rules(entry.deny);
+        if !unread_deny.is_empty() {
+            deny.push(Rule::Tools("*".to_owned()));
+        }
+        Role {
+            allow,
+            deny,
+            paths: entry.paths,
+            delegate: entry.delegate,
+            unread_allow,
+            unread_deny,
+        }
+    }
+}
+
+/// How many rules [`describe_unread_rules`] names before it only counts them.
+const MAX_NAMED_UNREAD_RULES: usize = 8;
+
+/// Says of rules out of [`Policy::unread_rules`] which they are, what each costs and why it cannot
+/// be read: one under `allow` grants nothing, and one under `deny` refuses its role.
+pub fn describe_unread_rules(rules: &[(&str, &'static str, &UnreadRule)]) -> String {
+    let mut named: Vec<String> = rules
+        .iter()
+        .take(MAX_NAMED_UNREAD_RULES)
+        .map(|(role, list, UnreadRule { rule, reason })| {
+            let cost = if *list == "deny" {
+                format!("the role {role} is refused as a whole")
+            } else {
+                "it grants nothing".to_owned()
+            };
+            format!("{list} rule {rule:?} of the role {role}, so {cost} ({reason})")
+        })
+        .collect();
+    if rules.len() > named.len() {
+        named.push(format!("and {} more", rules.len() - named.len()));
+    }
+    format!(
+        "policy.toml has rules this version of legion cannot read: {}.",
+        named.join("; ")
+    )
+}
+
+/// Why a principal may do nothing at all, see [`Policy::refused_role`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedRole {
+    /// What the principal has, as it follows "has" in a sentence.
+    pub role: String,
+    /// What would help.
+    pub hint: &'static str,
+}
+
+fn read_rules(entries: Vec<toml::Value>) -> (Vec<Rule>, Vec<UnreadRule>) {
+    let mut rules = Vec::new();
+    let mut unread = Vec::new();
+    for entry in entries {
+        let (rule, read) = match entry {
+            toml::Value::String(text) => (text.clone(), Rule::try_from(text)),
+            other => (
+                other.to_string(),
+                Err("a rule is written as text in this version".to_owned()),
+            ),
+        };
+        match read {
+            Ok(rule) => rules.push(rule),
+            Err(reason) => unread.push(UnreadRule { rule, reason }),
+        }
+    }
+    (rules, unread)
 }
 
 impl Role {
     fn owner() -> Role {
         Role {
             allow: vec![Rule::Tools("*".to_owned())],
-            deny: Vec::new(),
-            paths: None,
             delegate: true,
+            ..Role::default()
         }
     }
 
     fn nobody() -> Role {
         Role::default()
+    }
+
+    /// The role of everybody but the owner while the file that gives out roles cannot be read.
+    /// `nobody` is allowed nothing by a rule, but a tool may still let it act on what is its own;
+    /// this one is denied everything by name, which no tool looks past.
+    fn refused() -> Role {
+        Role {
+            deny: vec![Rule::Tools("*".to_owned())],
+            ..Role::default()
+        }
+    }
+
+    /// The rules in `allow` that cannot be read, which grant nothing.
+    pub fn unread_allow(&self) -> &[UnreadRule] {
+        &self.unread_allow
+    }
+
+    /// The rules in `deny` that cannot be read. With one of them the role may do nothing.
+    pub fn unread_deny(&self) -> &[UnreadRule] {
+        &self.unread_deny
+    }
+
+    /// The role as it would be without the rules in `deny` that cannot be read: the most it can
+    /// turn out to allow once they are corrected, which is what matters before handing it out.
+    pub fn without_unread_deny(&self) -> Role {
+        let mut role = self.clone();
+        if !role.unread_deny.is_empty() {
+            role.unread_deny.clear();
+            // The rule for every tool that stood in for them.
+            role.deny.pop();
+        }
+        role
     }
 }
 
@@ -277,8 +416,7 @@ impl TryFrom<String> for Principal {
 }
 
 /// One allow or deny entry: a tool's name, a glob over names, or `effect:<effect>`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "String")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rule {
     /// Every tool with this effect.
     Effect(Effect),
@@ -436,6 +574,76 @@ impl Document for Policy {
 }
 
 impl Policy {
+    /// The policy that stands in for a `policy.toml` that cannot be read: a caller whose door
+    /// pinned it as `owner` may do everything, and nobody else anything. A caller no door pinned
+    /// is not the owner here, since the file that says who it is instead is the one that is broken.
+    pub fn owner_only() -> Policy {
+        let nobody = Principal(NOBODY.to_owned());
+        Policy {
+            default: Some(nobody.clone()),
+            principals: BTreeMap::from([(
+                nobody,
+                PrincipalEntry {
+                    role: NOBODY.to_owned(),
+                    device: None,
+                },
+            )]),
+            stands_in: true,
+            ..Policy::default()
+        }
+    }
+
+    /// The policy of `store`, or [`Policy::owner_only`] and what is wrong with the file, so that the
+    /// owner can still reach a machine to repair it. Only for a door that pins its callers.
+    pub fn load_or_owner_only(store: &ConfigStore) -> (Arc<Policy>, Option<ErrorBody>) {
+        match store.get::<Policy>() {
+            Ok(policy) => (policy, None),
+            Err(error) => (Arc::new(Policy::owner_only()), Some(error)),
+        }
+    }
+
+    /// Every rule of every role that this version cannot read, as `(role, list, rule)` with `list`
+    /// being `allow` or `deny`.
+    pub fn unread_rules(&self) -> Vec<(&str, &'static str, &UnreadRule)> {
+        self.roles
+            .iter()
+            .flat_map(|(name, role)| {
+                let allow = role.unread_allow.iter().map(|rule| ("allow", rule));
+                let deny = role.unread_deny.iter().map(|rule| ("deny", rule));
+                allow
+                    .chain(deny)
+                    .map(move |(list, rule)| (name.as_str(), list, rule))
+            })
+            .collect()
+    }
+
+    /// Why `principal` may do nothing at all and what would help, or `None` when its role may allow
+    /// it something: it has the role `nobody`, or one with a `deny` rule that cannot be read. For
+    /// what is not a tool call and so has no rule to ask.
+    pub fn refused_role(&self, principal: &str) -> Option<RefusedRole> {
+        let (name, role) = self.role_of(principal);
+        if self.stands_in && name != OWNER {
+            return Some(RefusedRole {
+                role: format!("the {NOBODY} role while policy.toml on this machine cannot be read"),
+                hint: REPAIR_HINT,
+            });
+        }
+        if name == NOBODY {
+            return Some(RefusedRole {
+                role: format!("the {NOBODY} role"),
+                hint: "Assign a role other than nobody in policy.toml if it should be allowed.",
+            });
+        }
+        let unread = role.unread_deny.first()?;
+        Some(RefusedRole {
+            role: format!(
+                "the role {name}, whose deny rule {:?} this version cannot read,",
+                unread.rule
+            ),
+            hint: UNREAD_DENY_HINT,
+        })
+    }
+
     /// The principal of a caller who names none.
     pub fn default_principal(&self) -> &str {
         self.default.as_ref().map_or(OWNER, Principal::as_str)
@@ -473,6 +681,7 @@ impl Policy {
         };
         let role = match role_name {
             OWNER => Role::owner(),
+            _ if self.stands_in => Role::refused(),
             NOBODY => Role::nobody(),
             name => self.roles.get(name).cloned().unwrap_or_else(Role::nobody),
         };
@@ -534,6 +743,11 @@ impl Policy {
     /// is `None` (a tool that exists only on another node whose effect could not be determined),
     /// any matching `deny` rule or any `deny` rule over an effect refuses the call, and only a
     /// wildcard `*` rule in `allow` permits it.
+    ///
+    /// A tool whose effect is [`Effect::Unknown`] is refused to everybody, `*` or not: no rule was
+    /// written with it in mind. The owner, who is denied nothing, is told that this version is too
+    /// old for it. Only a tool of another machine can have that effect, so a caller that can ask
+    /// that machine for the effect has to, also for a principal that `None` would do for.
     pub fn authorize_name(
         &self,
         principal: &str,
@@ -543,6 +757,46 @@ impl Policy {
     ) -> Result<Grant, ErrorBody> {
         let grant = self.grant(principal, paths);
         let role = &grant.role;
+        let denied = |message: String, hint: &str| {
+            ErrorBody::new(ErrorCode::Denied, message)
+                .with_hint(hint)
+                .with_details(json!({"principal": principal, "role": role, "tool": tool}))
+        };
+        if self.stands_in && role != OWNER {
+            return Err(denied(
+                format!(
+                    "{principal} may not use {tool}: policy.toml on this machine cannot be read, and until it is repaired only the owner may do anything."
+                ),
+                REPAIR_HINT,
+            ));
+        }
+        if let Some(UnreadRule { rule, reason }) = grant.rules.unread_deny.first() {
+            return Err(denied(
+                format!(
+                    "{principal} may not use {tool}: its role {role} denies {rule:?}, which this version of legion cannot read ({reason}), so the whole role is refused."
+                ),
+                UNREAD_DENY_HINT,
+            ));
+        }
+        if effect == Some(Effect::Unknown) {
+            return Err(if role == OWNER {
+                ErrorBody::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "{tool} is a tool of a newer version of legion: what it can do is not known to this one, so it cannot be called from here."
+                    ),
+                )
+                .with_hint("Update legion on this machine, or run the tool on the machine that has it.")
+                .with_details(json!({"tool": tool}))
+            } else {
+                denied(
+                    format!(
+                        "{principal} may not use {tool}: what it can do is not known to this version of legion, so no rule of the role {role} can allow it."
+                    ),
+                    "Ask the owner of this machine to update legion on it.",
+                )
+            });
+        }
         if let Some(effect) = effect {
             let matches_rule = |rule: &Rule| rule.matches_tool(tool, effect);
             if let Some(rule) = grant.rules.deny.iter().find(|rule| matches_rule(rule)) {
@@ -781,6 +1035,10 @@ impl Grant {
     }
 
     pub(crate) fn allows_tool(&self, name: &str, effect: Effect) -> bool {
+        // The owner sees such a tool, and hears from its call that this version is too old for it.
+        if effect == Effect::Unknown && self.role != OWNER {
+            return false;
+        }
         let matches = |rule: &Rule| rule.matches_tool(name, effect);
         !self.rules.deny.iter().any(matches) && self.rules.allow.iter().any(matches)
     }
@@ -789,6 +1047,9 @@ impl Grant {
     /// decides: a rule for the effect, or `*`, which covers every tool, allows it, and the same in
     /// `deny` forbids it. A rule that names some tools says nothing about the effect as a whole.
     pub fn allows_effect(&self, effect: Effect) -> bool {
+        if effect == Effect::Unknown && self.role != OWNER {
+            return false;
+        }
         let covers = |rule: &Rule| match rule {
             Rule::Effect(of) => *of == effect,
             Rule::Tools(pattern) => pattern.chars().all(|c| c == '*'),
@@ -3234,10 +3495,9 @@ paths = ["~/projects/**"]
                 .unwrap_err()
                 .message
         };
-        assert!(error("[roles.x]\nallow = [\"effect:raed\"]\n").contains("line 2"));
-        assert!(error("[roles.x]\nallow = [\"effect:raed\"]\n").contains("read, write"));
+        assert!(error("[roles.x]\nallow = \"effect:read\"\n").contains("line 2"));
+        assert!(error("[roles.x]\ndeny = { effect = \"read\" }\n").contains("line 2"));
         assert!(error("[roles.x]\nalow = [\"fs.read\"]\n").contains("alow"));
-        assert!(error("[roles.x]\nallow = [\"FS.read\"]\n").contains("line 2"));
         assert!(error("[roles.x]\npaths = [\"projects\"]\n").contains("line 2"));
         assert!(error("[roles.x]\npaths = [\"~/p*/**\"]\n").contains("wildcards"));
         assert!(
@@ -3247,6 +3507,284 @@ paths = ["~/projects/**"]
         assert!(error("[roles.owner]\nallow = []\n").contains("built-in"));
         assert!(error("[principals.owner]\nrole = \"nobody\"\n").contains("built in"));
         assert!(error("default = \"phone\"\n").contains("phone"));
+    }
+
+    /// One tool of every effect, of two families, and one that only a newer version can have.
+    fn sample_tools() -> Vec<ToolSpec> {
+        vec![
+            spec("fs.read", Effect::Read),
+            spec("fs.write", Effect::Write),
+            spec("fs.remove", Effect::Destroy),
+            spec("exec.run", Effect::Exec),
+            spec("power.reboot", Effect::Power),
+            spec("fleet.add", Effect::Admin),
+            spec("moon.shine", Effect::Unknown),
+        ]
+    }
+
+    /// The names of [`sample_tools`] `who` may call, having checked that a grant says the same.
+    fn may_call(policy: &Policy, who: &str) -> Vec<String> {
+        let grant = policy.grant(who, &nowhere());
+        sample_tools()
+            .into_iter()
+            .filter(|tool| {
+                let authorised = policy.authorize(who, tool, &nowhere()).is_ok();
+                // The owner sees a tool of an unknown effect listed, and hears why on calling it.
+                let listed_only = who == OWNER && tool.effect == Effect::Unknown;
+                assert_eq!(
+                    grant.allows(tool),
+                    authorised || listed_only,
+                    "{who}: {}",
+                    tool.name
+                );
+                authorised
+            })
+            .map(|tool| tool.name)
+            .collect()
+    }
+
+    #[test]
+    fn a_rule_that_cannot_be_read_never_widens_a_role() {
+        const ALL_KNOWN: &[&str] = &[
+            "fs.read",
+            "fs.write",
+            "fs.remove",
+            "exec.run",
+            "power.reboot",
+            "fleet.add",
+        ];
+        // The rules of a role, what it may call, and the rules reported, each with its list.
+        type Case = (
+            &'static str,
+            &'static [&'static str],
+            &'static [(&'static str, &'static str)],
+        );
+        let cases: &[Case] = &[
+            // Only rules this version knows: decided as ever, and nothing to report.
+            ("allow = [\"effect:read\"]", &["fs.read"], &[]),
+            ("allow = [\"*\"]", ALL_KNOWN, &[]),
+            (
+                "allow = [\"*\"]\ndeny = [\"fs.*\", \"effect:admin\"]",
+                &["exec.run", "power.reboot"],
+                &[],
+            ),
+            // An unknown effect in `allow` grants nothing.
+            (
+                "allow = [\"effect:future\"]",
+                &[],
+                &[("allow", "effect:future")],
+            ),
+            // Not even the tools whose effect this version cannot name.
+            (
+                "allow = [\"effect:unknown\", \"moon.*\"]",
+                &[],
+                &[("allow", "effect:unknown")],
+            ),
+            // An unknown rule in `allow` is skipped, whatever it looks like.
+            (
+                "allow = [\"FS.read\", \"\", \"tag:safe\", 7, { tool = \"fs.read\" }]",
+                &[],
+                &[
+                    ("allow", "FS.read"),
+                    ("allow", ""),
+                    ("allow", "tag:safe"),
+                    ("allow", "7"),
+                    ("allow", "{ tool = \"fs.read\" }"),
+                ],
+            ),
+            // The known rules beside it still count, on both sides.
+            (
+                "allow = [\"effect:future\", \"fs.*\", \"tag:safe\"]\ndeny = [\"effect:destroy\"]",
+                &["fs.read", "fs.write"],
+                &[("allow", "effect:future"), ("allow", "tag:safe")],
+            ),
+            // An unknown effect or rule in `deny` refuses the role, whatever it allows.
+            (
+                "allow = [\"*\"]\ndeny = [\"effect:future\"]",
+                &[],
+                &[("deny", "effect:future")],
+            ),
+            (
+                "allow = [\"effect:read\", \"fs.read\"]\ndeny = [\"power.*\", \"tag:secret\"]",
+                &[],
+                &[("deny", "tag:secret")],
+            ),
+            (
+                "allow = [\"*\"]\ndeny = [{ tool = \"fs.read\" }]",
+                &[],
+                &[("deny", "{ tool = \"fs.read\" }")],
+            ),
+            (
+                "allow = [\"effect:future\", \"*\"]\ndeny = [\"effect:future\"]",
+                &[],
+                &[("allow", "effect:future"), ("deny", "effect:future")],
+            ),
+            // A role that inherits nothing: no rules, no tools.
+            ("", &[], &[]),
+            (
+                "deny = [\"effect:future\"]",
+                &[],
+                &[("deny", "effect:future")],
+            ),
+        ];
+        for (rules, callable, unread) in cases {
+            let text = format!(
+                "[principals.phone]\nrole = \"tested\"\n\
+                 [principals.tv]\nrole = \"beside\"\n\
+                 [roles.beside]\nallow = [\"effect:read\"]\n\
+                 [roles.tested]\n{rules}\n"
+            );
+            let policy = policy(&text);
+            assert_eq!(may_call(&policy, "phone"), *callable, "{rules}");
+            let reported: Vec<(&str, &str, &str)> = policy
+                .unread_rules()
+                .into_iter()
+                .map(|(role, list, unread)| {
+                    assert!(!unread.reason.is_empty(), "{rules}");
+                    (role, list, unread.rule.as_str())
+                })
+                .collect();
+            let expected: Vec<(&str, &str, &str)> = unread
+                .iter()
+                .map(|(list, rule)| ("tested", *list, *rule))
+                .collect();
+            assert_eq!(reported, expected, "{rules}");
+
+            // Whoever decides without the tool's effect, or about more than one tool, agrees.
+            let refused = unread.iter().any(|(list, _)| *list == "deny");
+            assert_eq!(policy.refused_role("phone").is_some(), refused, "{rules}");
+            if refused {
+                assert!(policy.is_denied_by_name("phone", "fs.read"), "{rules}");
+                assert!(!policy.could_allow_with_remote_effect("phone", "fs.read"));
+                let error = policy
+                    .authorize_name("phone", "fs.read", None, &nowhere())
+                    .unwrap_err();
+                assert_eq!(error.code, ErrorCode::Denied, "{rules}");
+                let grant = policy.grant("phone", &nowhere());
+                assert!(
+                    Effect::ALL
+                        .iter()
+                        .all(|effect| !grant.allows_effect(*effect)),
+                    "{rules}"
+                );
+            }
+
+            // One role's rule is that role's matter.
+            assert_eq!(may_call(&policy, "tv"), ["fs.read"], "{rules}");
+            assert_eq!(may_call(&policy, "owner"), ALL_KNOWN, "{rules}");
+        }
+    }
+
+    #[test]
+    fn a_role_refused_for_a_rule_says_which_and_what_it_would_allow_without_it() {
+        let policy = policy(
+            "[principals.phone]\nrole = \"operator\"\n\
+             [roles.operator]\nallow = [\"*\"]\ndeny = [\"fs.remove\", \"effect:future\"]\n",
+        );
+        let error = policy
+            .authorize("phone", &spec("fs.read", Effect::Read), &nowhere())
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Denied);
+        for part in ["phone", "operator", "\"effect:future\"", "read, write"] {
+            assert!(error.message.contains(part), "{part}: {}", error.message);
+        }
+        assert!(error.hint.unwrap().contains("update legion"));
+        let refused = policy.refused_role("phone").unwrap();
+        assert_eq!(
+            refused.role,
+            "the role operator, whose deny rule \"effect:future\" this version cannot read,"
+        );
+        assert!(refused.hint.contains("update legion"));
+        let stranger = policy.refused_role("stranger").unwrap();
+        assert_eq!(stranger.role, "the nobody role");
+        assert!(stranger.hint.contains("role other than nobody"));
+        assert_eq!(policy.refused_role("owner"), None);
+
+        // The name stays the role's own: whoever records it must not turn it into another role.
+        let (name, role) = policy.role_of("phone");
+        assert_eq!(name, "operator");
+        let at_most = role.without_unread_deny();
+        assert_eq!(at_most.deny, [Rule::Tools("fs.remove".to_owned())]);
+        assert!(at_most.unread_deny().is_empty());
+        assert_eq!(role.unread_deny().len(), 1);
+    }
+
+    #[test]
+    fn a_tool_of_an_unknown_effect_is_denied_to_all_and_unsupported_for_the_owner() {
+        let policy = policy(
+            "[principals.laptop]\nrole = \"owner\"\n\
+             [principals.phone]\nrole = \"everything\"\n\
+             [principals.tv]\nrole = \"named\"\n\
+             [roles.everything]\nallow = [\"*\"]\n\
+             [roles.named]\nallow = [\"moon.shine\"]\n",
+        );
+        let shine = spec("moon.shine", Effect::from_wire("future"));
+        for who in ["owner", "laptop"] {
+            let error = policy.authorize(who, &shine, &nowhere()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unsupported, "{who}");
+            assert!(error.message.contains("moon.shine"), "{}", error.message);
+            assert!(error.hint.unwrap().contains("Update legion"));
+            assert!(policy.grant(who, &nowhere()).allows(&shine), "{who}");
+        }
+        for who in ["phone", "tv", "stranger", "nobody"] {
+            let error = policy.authorize(who, &shine, &nowhere()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Denied, "{who}");
+            let grant = policy.grant(who, &nowhere());
+            assert!(!grant.allows(&shine), "{who}");
+            assert!(!grant.allows_effect(Effect::Unknown), "{who}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_policy_leaves_the_pinned_owner_and_nobody_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        let file = dir.path().join(Policy::FILE);
+        let read = spec("fs.read", Effect::Read);
+
+        // A file that parses, or none at all, is used as it is.
+        let (policy, error) = Policy::load_or_owner_only(&store);
+        assert!(error.is_none());
+        assert_eq!(policy.default_principal(), "owner");
+        std::fs::write(&file, DESIGN_EXAMPLE).unwrap();
+        let (policy, error) = Policy::load_or_owner_only(&store);
+        assert!(error.is_none());
+        assert!(policy.authorize("phone", &read, &nowhere()).is_ok());
+
+        for damaged in [
+            "[principals.phone\nrole = \"observer\"\n",
+            "[principals.phone]\nrole = \"gone\"\n",
+            "default = \"owner\"\nsurprise = true\n",
+            "",
+        ] {
+            std::fs::write(&file, damaged).unwrap();
+            let (policy, error) = Policy::load_or_owner_only(&store);
+            assert_eq!(error.unwrap().code, ErrorCode::Failed, "{damaged:?}");
+
+            let pinned = policy.resolve(None, Some("owner")).unwrap();
+            assert_eq!(may_call(&policy, &pinned).len(), 6, "{damaged:?}");
+            // Acting as another principal gives the owner that one's rights, which are none.
+            let phone = policy.resolve(Some("phone"), Some("owner")).unwrap();
+            // Nobody pinned this caller, so nobody vouches for it being the owner.
+            let unpinned = policy.resolve(None, None).unwrap();
+            assert!(policy.resolve(Some("owner"), None).is_err());
+            for who in [phone.as_str(), unpinned.as_str(), "agent:claude"] {
+                assert!(may_call(&policy, who).is_empty(), "{damaged:?}: {who}");
+                let error = policy.authorize(who, &read, &nowhere()).unwrap_err();
+                assert_eq!(error.code, ErrorCode::Denied);
+                assert!(error.message.contains("cannot be read"), "{error:?}");
+                let refused = policy.refused_role(who).unwrap();
+                assert!(refused.role.contains("cannot be read"), "{refused:?}");
+                assert!(refused.hint.contains("repair policy.toml"));
+                // Nor may it do what a tool lets a principal do that is not denied it by name.
+                assert!(policy.is_denied_by_name(who, "job.cancel"), "{who}");
+                assert!(!policy.could_allow_with_remote_effect(who, "job.cancel"));
+            }
+            assert!(!policy.is_denied_by_name(&pinned, "job.cancel"));
+        }
+
+        // It is a policy a file could say, apart from why it is there.
+        assert_eq!(Policy::owner_only().validate(), Ok(()));
     }
 
     #[test]
