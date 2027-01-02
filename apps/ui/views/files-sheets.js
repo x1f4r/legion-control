@@ -699,7 +699,7 @@ export function SendToSheet({
                                   onClick=${() =>
                                     onEnsureAwake(m, {
                                       kind: 'transfer',
-                                      label: `send ${what} to ${m.name}`,
+                                      label: `choose ${m.name}`,
                                       forgettable: true,
                                       // Waking takes minutes. Another machine picked meanwhile stays picked.
                                       onContinue: () => setDest((now) => (now === dest ? m.name : now)),

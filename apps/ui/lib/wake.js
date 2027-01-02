@@ -18,31 +18,6 @@ const FORGETTABLE_KINDS = new Set(['screen', 'files', 'wake']);
 export const mayWake = (machine, allowedSet) =>
   Boolean(machine?.canWake) && !machineRefused(machine) && (!allowedSet || allowedSet.has('power.wake'));
 
-/**
- * Formats the plain "Then: ..." line for the wake prompt sheet from the first waiter.
- */
-export function formatWakeContinueLine(waiter, machineName) {
-  if (!waiter || waiter.kind === 'wake') return null;
-  const rawLabel = typeof waiter.label === 'string' ? waiter.label.trim() : '';
-  if (rawLabel) {
-    if (/^then:/i.test(rawLabel)) return rawLabel;
-    return `Then: ${rawLabel}`;
-  }
-  switch (waiter.kind) {
-    case 'files':
-      return 'Then: open its files';
-    case 'transfer':
-      return `Then: transfer files with ${machineName}`;
-    case 'command':
-      return `Then: run command on ${machineName}`;
-    case 'action':
-      return `Then: run action on ${machineName}`;
-    case 'screen':
-    default:
-      return `Then: open ${machineName}`;
-  }
-}
-
 function defaultClock() {
   return {
     now: () => Date.now(),
@@ -119,8 +94,6 @@ export function createWakeController({
   const entries = new Map();
   // Work with a key, until it runs or is called off.
   const works = new Map();
-  // Machines that answered and whose waiters start in a moment.
-  const answered = new Set();
   const listeners = new Set();
   let waiterSeq = 1;
   let activeSheetMachine = null;
@@ -195,14 +168,14 @@ export function createWakeController({
     emit();
   }
 
-  /** Calls off the work of `key`, also in the moment between the answer and its start. */
+  /** Calls off the work of `key`. */
   function cancel(key) {
     const waiter = works.get(key);
     if (!waiter) return;
     callOff(waiter, { cancelled: true });
     const { entry } = waiter;
     entry.waiters = entry.waiters.filter((w) => w !== waiter);
-    if (!entry.finished && entry.waiters.length === 0) drop(entry);
+    if (entry.waiters.length === 0) drop(entry);
     emit();
   }
 
@@ -237,18 +210,9 @@ export function createWakeController({
   async function finishAwake(entry) {
     if (entry.finished) return;
     drop(entry);
-    answered.add(entry);
     emit();
-
-    if (typeof onMachineAwake === 'function') {
-      try {
-        await onMachineAwake(entry.machineName);
-      } catch {
-        // Continue even if fleet refresh lags.
-      }
-    }
-
-    answered.delete(entry);
+    // What was asked for starts now. What else there is to read about the machine comes after it.
+    onMachineAwake?.(entry.machineName);
     // A screen that opens now takes the place of the one that shows the work.
     const leaving = entry.waiters.some((w) => !w.done && (w.kind === 'screen' || w.kind === 'files'));
     // None waits for another: a command may run for an hour.
@@ -525,11 +489,6 @@ export function createWakeController({
       }
       for (const w of gone) callOff(w, { forgotten: true });
     }
-    if (!targetMachine) {
-      for (const entry of answered) {
-        for (const w of entry.waiters) if (w.forgettable) callOff(w, { forgotten: true });
-      }
-    }
     if (names.length > 0) {
       showNext();
       emit();
@@ -542,7 +501,7 @@ export function createWakeController({
     for (const entry of entries.values()) {
       if (entry.phase === 'waking') wakingMachines.add(entry.machineName);
     }
-    const primaryWaiter = active?.waiters[0] || null;
+    const then = active?.waiters[0]?.label;
     return {
       sheet: active && active.visible
         ? {
@@ -550,7 +509,7 @@ export function createWakeController({
             phase: active.phase,
             elapsedS: active.elapsedS,
             error: active.error,
-            continueText: formatWakeContinueLine(primaryWaiter, active.machineName),
+            continueText: then ? `Then: ${then}` : null,
             waiterCount: active.waiters.length,
           }
         : null,

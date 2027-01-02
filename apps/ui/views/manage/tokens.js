@@ -17,9 +17,11 @@ const LASTS = [
 
 /**
  * The token that was just made, by who made it: nobody can read it again, so it waits until they put
- * it away, and no other one is made before (`making`, `made`).
+ * it away, and no other one is made before.
  */
 const fresh = keepState();
+/** What `useChanges` knows a token that is being made by, as its name is in no list yet. */
+const NEW = 'new token';
 
 /** Whether `machine` has a token called `name`. */
 const hasToken = async (link, machine, name) =>
@@ -31,7 +33,7 @@ export function TokensScreen(props) {
   const { reads, reload, waiting, pending } = useFleetRead({ capsStore, machines, tool: 'token.list', onRegisterRefresh });
   const [adding, setAdding] = useState(false);
   const me = nodeInfo?.whoami?.principal;
-  const { made = null, making = false } = fresh.use(me, (state) => Boolean(state.made || state.making));
+  const { made = null } = fresh.use(me, (state) => Boolean(state.made));
   const changing = useChanges();
 
   if (waiting) return html`<div class="manage"><${Waiting}>Reading the tokens…<//></div>`;
@@ -40,7 +42,7 @@ export function TokensScreen(props) {
     .map(([machine, read]) => ({ machine, tokens: read.value?.tokens || [] }))
     .filter((g) => g.tokens.length > 0);
   // Behind a sheet of its own the button stays as it is, as the focus goes back to it.
-  const isMaking = making && !adding && !made;
+  const isMaking = !adding && !made && machines.some((m) => changing(m.name, NEW));
   const empty = groups.length === 0 && [...reads.values()].some((r) => r.value);
   // Making one sets what its name may do, so it waits until the names a machine already has are known.
   const places = machines.map((m) => m.name).filter((m) => reads.get(m)?.value && mayUse(props, m, 'token.add'));
@@ -62,19 +64,13 @@ export function TokensScreen(props) {
   }
 
   /** Has `work` make a token, and shows it at once: whatever else goes wrong, it is shown only now. */
-  async function make(machine, name, work) {
-    fresh.patch(me, { making: true });
-    try {
-      await change(machine, `token ${name}`, async () => {
-        const token = await work();
-        setAdding(false);
-        fresh.patch(me, { made: { machine, ...token } });
-        if (!fresh.watched(me)) sayLate(`${name} is made. Copy it under Access tokens.`);
-      });
-    } finally {
-      fresh.patch(me, { making: false });
-    }
-  }
+  const make = (machine, name, work) =>
+    change(machine, NEW, async () => {
+      const token = await work();
+      setAdding(false);
+      fresh.patch(me, { made: { machine, ...token } });
+      if (!fresh.watched(me)) sayLate(`${name} is made. Copy it under Access tokens.`);
+    });
 
   return html`
     <div class="manage">

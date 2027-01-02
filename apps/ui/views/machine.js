@@ -12,7 +12,7 @@ import { callWithTimeout, DETAIL_TIMEOUT_MS } from '../lib/fleet.js';
 import { MACHINE_TABS, routeHref } from '../lib/route.js';
 import { mayWake } from '../lib/wake.js';
 
-const TAB_LABELS = {
+export const TAB_LABELS = {
   overview: 'Overview',
   files: 'Files',
   command: 'Command',

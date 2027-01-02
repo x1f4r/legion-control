@@ -9,8 +9,7 @@ import { unavailableReason } from './schema.js';
 
 /**
  * `tab` opens a section of the chosen machine, `power` asks to confirm on the chosen machine, and
- * `form` fills in the tool's own arguments (on a chosen machine when `pick` is set). `screen` has a
- * screen of its own in views/manage.
+ * `form` fills in the tool's own arguments. `screen` has a screen of its own in views/manage.
  */
 export const ACTION_DEFS = [
   { id: 'sleep', title: 'Sleep', tool: 'power.sleep', kind: 'power' },

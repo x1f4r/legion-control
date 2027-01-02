@@ -1,7 +1,7 @@
 // The Command section: what ran, newest last, and the line to type the next one on.
 
 import { html, useEffect, useRef } from '../vendor/preact-htm.js';
-import { callOffWork, Notice, useWaitingWork } from './common.js';
+import { callOffWork, Notice, runsOnceOn, useWaitingWork } from './common.js';
 import { sayLate } from './kept.js';
 import { friendlyJobName } from '../lib/activity.js';
 import { formatDurationMs } from '../lib/format.js';
@@ -277,7 +277,7 @@ export function CommandComposer({
           : null}
       </form>
       ${waiting
-        ? html`<p class="composer-waits" role="status">Runs when ${on} is on</p>`
+        ? html`<p class="composer-waits" role="status">${runsOnceOn(on)}</p>`
         : null}
       ${canJob && !waiting
         ? html`

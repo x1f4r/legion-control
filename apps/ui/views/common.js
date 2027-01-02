@@ -807,9 +807,14 @@ export function Sheet({ title, onClose, children, className = '', entry = true, 
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('keydown', onKey);
-      if (prev && typeof prev.focus === 'function') {
-        prev.focus();
-      }
+      prev?.focus?.();
+      if (!prev?.disabled) return;
+      // What the sheet did is still being read again. Whoever went on meanwhile stays there.
+      const enabled = new MutationObserver(() => {
+        enabled.disconnect();
+        if (document.activeElement === document.body) prev.focus({ preventScroll: true });
+      });
+      enabled.observe(prev, { attributeFilter: ['disabled'] });
     };
   }, []);
 
@@ -899,6 +904,9 @@ export function useWaitingWork(key) {
   }, [key]);
   return waitingWork(key);
 }
+
+/** What a command or a form says while it waits for `machine`. */
+export const runsOnceOn = (machine) => `Runs when ${machine} is on, even if you leave this screen`;
 
 /** Calls off what `form` waits with. Run is a button of its own, so that a double press misses it. */
 export function callOffWork(key, form) {

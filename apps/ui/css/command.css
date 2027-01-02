@@ -356,14 +356,6 @@
   max-width: 640px;
 }
 
-.action-on {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0 0 8px;
-  color: var(--dim);
-}
-
 /* ── Menu ───────────────────────────────────────────────────────────────────────────────────── */
 
 /* The dialog covers the window and catches the press that closes it. The box is the menu. */

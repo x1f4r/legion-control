@@ -217,8 +217,11 @@ thing the person started happens, exactly once.
 
 - What counts as started: opening the machine's screen or its files, sending or moving a file to
   or from it, running an action or a command on it.
-- While it waits, a command or a tool form says "Runs when tower is on" with Cancel, in the place
-  of Run, also after leaving and coming back. The same command line or form never waits twice.
+- The sheet says what follows, in the words of what really happens: "Then: run git pull", "Then: open
+  Films". Where waking only makes a machine available for a choice, it says "Then: choose tower".
+- While it waits, a command or a tool form says "Runs when tower is on, even if you leave this
+  screen" with Cancel, in the place of Run, also after leaving and coming back. The same command
+  line or form never waits twice. A command whose screen was left runs as a background task.
 - "Stop waiting" calls off everything that waits for that machine: nothing runs when it answers.
   Escape, Back and the grip only close the sheet.
 - If the person closes the sheet or leaves the screen while waiting, opening a screen is

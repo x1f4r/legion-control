@@ -396,6 +396,7 @@ function DevicePage({
   technical,
   link,
   onRequestConfirm,
+  onRead,
   onRemoved,
 }) {
   const [name, setName] = useState(device?.name || '');
@@ -476,7 +477,10 @@ function DevicePage({
       if (shown.current) setMissed(text);
       else if (text) sayLate(`${result.name} was changed on ${node}. ${text}.`);
       // One without an id is found by its name, which is another now.
-      if (args.rename && !device.id && shown.current) window.location.replace(subHref('incoming', result.name));
+      if (args.rename && !device.id && shown.current) {
+        await onRead();
+        if (shown.current) window.location.replace(subHref('incoming', result.name));
+      }
     } catch (err) {
       if (shown.current) setError(err);
       else sayLate(`${device.name} was not changed.`, err);
@@ -990,7 +994,9 @@ export function ConnectionsPage({
         technical=${technical}
         link=${link}
         onRequestConfirm=${onRequestConfirm}
+        onRead=${loadIncoming}
         onRemoved=${(text) => {
+          setIncoming((now) => now && { ...now, devices: (now.devices || []).filter((d) => (d.id || d.name) !== (device.id || device.name)) });
           if (hereRef.current !== here) return text && sayLate(text);
           setNotice(text || null);
           return goToList;

@@ -62,26 +62,20 @@ const ALL = 'all';
 /**
  * Does `work`, which changes something on `machine`, and has the open screens read it again, however
  * it ended. Until they have, `useChanges` says what is `doing` under `id`, also on a screen that was
- * left and opened again. What `work` gives is there once they have read, what it throws at once.
+ * left and opened again. Who called this does not wait for them: what was done is done.
  */
 export async function change(machine, id, work, doing = true) {
   const key = `${machine} ${id}`;
   const mine = { doing };
-  const settle = () =>
+  changes.patch(ALL, { [key]: mine });
+  try {
+    return await work();
+  } finally {
     readAgain(machine).then(() => {
       // Someone quick has tried again by now, and that still runs.
       if (changes.get(ALL)[key] === mine) changes.patch(ALL, { [key]: null });
     });
-  changes.patch(ALL, { [key]: mine });
-  let result;
-  try {
-    result = await work();
-  } catch (error) {
-    settle();
-    throw error;
   }
-  await settle();
-  return result;
 }
 
 /** `(machine, id)`: what `change` is doing there, or null. */

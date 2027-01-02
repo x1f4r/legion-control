@@ -70,6 +70,28 @@ manageTest('every machine gets the newest Legion, and a package is left to its m
   await button('Update all').click();
   await page.getByText('Updated to 0.2.0').nth(1).waitFor();
   assert.equal(await button(/^Update/).count(), 0);
+
+  // All of them are all only once each has said whether there is something for it.
+  await open('history');
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool, on }) =>
+      tool === 'meta.update' && on === 'studio' ? new Promise((done) => (window.letAnswer = done)) : null;
+  });
+  await go(page, '#/settings/update');
+  await page.locator('.row', { hasText: 'studio' }).getByText('checking…').waitFor();
+  assert.ok(await button('Update all').isDisabled());
+  assert.ok(await button('Update tower').isEnabled());
+  await letAnswer(page);
+  await page.locator('.manage-head .btn:enabled', { hasText: 'Update all' }).waitFor();
+
+  // What is known already still counts while it is asked for again.
+  await holdAnswer(page, 'meta.update');
+  await page.evaluate(() => (window.__LEGION_MOCK_CALLS__ = []));
+  await page.keyboard.press('Control+k');
+  await page.keyboard.type('Check machines');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => window.__LEGION_MOCK_CALLS__.some((c) => c.tool === 'meta.update'));
+  assert.ok(await button('Update all').isEnabled());
 });
 
 manageTest('shared settings: sends, gets, and asks which side to keep', {}, async ({ page, open, button, sheet }) => {
@@ -79,7 +101,19 @@ manageTest('shared settings: sends, gets, and asks which side to keep', {}, asyn
   for (const line of ['Every device paired with tower gets the same access to pi.', 'A device that was removed on one of them is removed on all.', 'Machines from studio also go to pi.', 'custom.free_the_gpu from tower can then run on studio.']) {
     await sheet.getByText(line, { exact: true }).waitFor();
   }
+  // Once all is copied the question goes, also while the machines are compared again.
+  await page.evaluate(() => {
+    let isSent = false;
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool, args }) => {
+      isSent ||= args.direction === 'push';
+      return isSent && tool === 'fleet.sync' && args.direction === 'status' ? new Promise((done) => (window.letAnswer = done)) : null;
+    };
+  });
   await button('Make the same', sheet).click();
+  await sheet.waitFor({ state: 'detached' });
+  await page.waitForFunction(() => window.letAnswer);
+  assert.ok(await button('Make the same').isDisabled());
+  await letAnswer(page);
   await page.getByText('One difference').waitFor();
   await button(/^Choose/).click();
   await button('Keep tower', sheet).click();
@@ -133,8 +167,38 @@ manageTest('a machine is added, gets Legion over SSH, and can be removed', {}, a
   await button('Done', sheet).click();
   await button(/^desk/).click();
   await button('Remove from the fleet', sheet).click();
+  // Once it is removed the question goes, also while the tailnet is still being looked at.
+  await holdAnswer(page, 'fleet.discover');
   await button('Remove', sheet).last().click();
+  await sheet.waitFor({ state: 'detached' });
+  await button(/^desk/).waitFor({ state: 'detached' });
+  await letAnswer(page);
   await button('Add desk').waitFor();
+});
+
+manageTest('a change closes its sheet at once, and the focus is back when its button can be used', {}, async ({ page, open, button, sheet }) => {
+  await open('agents');
+  await button('Connect Codex on tower').click();
+  await sheet.getByRole('radio', { name: /^Look only/ }).check();
+  await holdAnswer(page, 'agent.list');
+  await button('Connect', sheet).click();
+  await sheet.waitFor({ state: 'detached' });
+  await page.locator('[aria-label="Connect Codex on tower"][aria-busy="true"]:disabled').waitFor();
+  await letAnswer(page);
+  await page.locator('[aria-label="Disconnect Codex on tower"]:focus').waitFor();
+
+  await open('custom-tools');
+  await button('New tool').click();
+  await sheet.getByLabel('Name').fill('Say hello');
+  await sheet.getByLabel('What it does').fill('Greets someone.');
+  await sheet.getByLabel('Command', { exact: true }).fill('echo hello');
+  await holdAnswer(page, 'ext.list');
+  await button('Save', sheet).click();
+  await sheet.waitFor({ state: 'detached' });
+  assert.ok(await button('New tool').isDisabled());
+  await letAnswer(page);
+  await button(/^Say hello/).waitFor();
+  await page.locator('.btn:focus', { hasText: 'New tool' }).waitFor();
 });
 
 manageTest('an agent and a token each get a role of their own', {}, async ({ page, open, button, sheet }) => {

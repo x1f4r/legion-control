@@ -5621,7 +5621,10 @@ export function FilesView({
           onNavigateFolder=${navigateFolder}
           onRequestConfirm=${onRequestConfirm}
           onOpenOverlay=${filesActions.openSheet}
-          onCloseSync=${() => navigateHref('#/files')}
+          onCloseSync=${() => {
+            setSyncFolders((now) => now.filter((f) => f.id !== route.syncId));
+            navigateHref('#/files');
+          }}
         />
       `;
     }

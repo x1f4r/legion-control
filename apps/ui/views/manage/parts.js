@@ -98,8 +98,10 @@ export function useFleetRead({ capsStore, machines, tool, args, optional, onRegi
     reload,
     /** Nothing has answered yet. */
     waiting: enabled && (on.length > 0 ? settled.length === 0 : machines.some((m) => m.asking && !m.unanswered)),
-    /** Some machines have answered and some have not. */
-    pending: on.filter((name) => !settled.includes(name)),
+    /** Some machines have answered and some have not, or not even said whether they are on. */
+    pending: machines
+      .filter((m) => (m.reachable ? !settled.includes(m.name) : m.asking && !m.unanswered))
+      .map((m) => m.name),
   };
 }
 

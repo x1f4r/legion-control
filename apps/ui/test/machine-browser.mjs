@@ -328,7 +328,7 @@ browserTest(
         await sheet.getByRole('button', { name: 'Wake it and continue' }).click();
         await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
       };
-      const waits = page.getByText('Runs when laptop is on');
+      const waits = page.getByText('Runs when laptop is on, even if you leave this screen');
       const escape = async () => {
         await page.keyboard.press('Escape');
         await sheet.waitFor({ state: 'hidden' });
@@ -395,6 +395,11 @@ browserTest(
       assert.equal(await sheet.count(), 0, 'Cancel must not start it again');
       // The machine is still waking, so nothing asks whether to wake it.
       await page.getByRole('button', { name: 'Run', exact: true }).click();
+      await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
+      await sheet.getByRole('button', { name: 'Stop waiting' }).click();
+      await sheet.waitFor({ state: 'hidden' });
+      await page.evaluate(() => { window.location.hash = '#/files'; });
+      await page.locator('main .row', { hasText: 'laptop' }).last().click();
       await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
 
       await ctx.close();

@@ -1,7 +1,7 @@
 // The screens behind `#/actions`: the "Jump to" index as a page, one action with its machine still
 // to choose, and, in technical mode, every tool.
 
-import { html, useState } from '../vendor/preact-htm.js';
+import { html } from '../vendor/preact-htm.js';
 import { findActionById } from '../lib/actions.js';
 import { formatMachineStatusPhrase } from '../lib/activity.js';
 import { machineDot } from '../lib/fleet.js';
@@ -9,6 +9,7 @@ import { routeHref } from '../lib/route.js';
 import { mayWake } from '../lib/wake.js';
 import { CutOff, MachineName, Notice, useCutOff } from './common.js';
 import { JumpPage } from './jump.js';
+import { TAB_LABELS } from './machine.js';
 import { NoTools, ToolDetail, ToolsView } from './tools.js';
 
 /** The machines an action can run on. `hrefFor` makes a row a link, otherwise it calls `onPick`. */
@@ -48,7 +49,6 @@ function ActionDetail({
   onRequestConfirm,
   onEnsureAwake,
 }) {
-  const [picked, setPicked] = useState(null);
   const machines = snapshot?.machines || [];
   const on = machines.filter((m) => m.reachable);
   const wakeable = machines.filter((m) => !m.reachable && mayWake(m, allowedSet));
@@ -91,9 +91,8 @@ function ActionDetail({
         hrefFor=${hrefFor}
         onPick=${(m) =>
           onEnsureAwake(m, {
-            kind: action.tab === 'files' || action.tab === 'command' ? action.tab : 'action',
-            label: action.tab === 'files' ? 'open its files' : `open ${action.tab} on ${m.name}`,
-            forgettable: true,
+            kind: 'screen',
+            label: `open ${TAB_LABELS[action.tab]} on ${m.name}`,
             onContinue: () => {
               window.location.hash = hrefFor(m);
             },
@@ -107,42 +106,14 @@ function ActionDetail({
     return html`<${NoTools} machines=${machines} onEnsureAwake=${onEnsureAwake}>That action is not available here.<//>`;
   }
 
-  if (action.pick && !picked) {
-    return html`
-      <${MachinePicker}
-        machines=${[...on, ...wakeable]}
-        onPick=${(m) => {
-          if (m.reachable) setPicked(m.name);
-          else {
-            onEnsureAwake(m, {
-              kind: 'action',
-              label: `run ${action.title}`,
-              forgettable: true,
-              onContinue: () => setPicked(m.name),
-            });
-          }
-        }}
-        emptyText="No machine is on."
-      />
-    `;
-  }
-
   return html`
     <div class="action-form">
-      ${picked
-        ? html`
-            <p class="action-on">
-              <span>On ${picked}</span>
-              <button type="button" class="btn small quiet" onClick=${() => setPicked(null)}>Change</button>
-            </p>
-          `
-        : null}
       <${ToolDetail}
-        key=${`${action.spec.name}:${picked || 'local'}`}
+        key=${action.spec.name}
         tool=${action.spec}
         allowed=${action.allowed}
-        initialTarget=${picked || 'local'}
-        hideTargetPicker=${Boolean(picked) || !technical}
+        initialTarget="local"
+        hideTargetPicker=${!technical}
         nodeInfo=${nodeInfo}
         machines=${machines}
         runningJobs=${snapshot?.runningJobs || []}

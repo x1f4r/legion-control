@@ -1,7 +1,7 @@
 // All tools (technical mode) and the form that runs one tool, which Actions and Settings share.
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
-import { callOffWork, CodeText, MachineAway, Notice, ResultView, useWaitingWork } from './common.js';
+import { callOffWork, CodeText, MachineAway, Notice, ResultView, runsOnceOn, useWaitingWork } from './common.js';
 import { sayLate } from './kept.js';
 import { SplitView } from './split-view.js';
 import { baseFileName, parentFilePath } from '../lib/files.js';
@@ -310,7 +310,7 @@ export function ToolDetail({
     if (typeof explicitOn === 'string' && explicitOn !== 'all') {
       const targetM = byName.get(explicitOn);
       if (targetM && !targetM.reachable) {
-        return { machine: targetM, kind: 'action', label: `run ${technical ? tool.name : toolDisplayName(tool.name)}` };
+        return { machine: targetM, kind: 'action', label: `${args?.dry_run ? 'dry run' : 'run'} ${technical ? tool.name : toolDisplayName(tool.name)}` };
       }
     }
     if (tool.name === 'fs.transfer' && args && typeof args === 'object') {
@@ -636,7 +636,7 @@ export function ToolDetail({
         ${waiting
           ? html`
               <div key="waits" class="tool-waits">
-                <span role="status">Runs when ${waiting.machineName} is on</span>
+                <span role="status">${runsOnceOn(waiting.machineName)}</span>
                 <button type="button" class="btn small" onClick=${stop}>Cancel</button>
               </div>
             `
