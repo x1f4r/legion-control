@@ -270,8 +270,8 @@ fn hash_of(text: &str) -> [u8; 32] {
 
 impl SignedList {
     /// The list, and where it stands in the order, if `fleet` signed both texts, they belong
-    /// together and the list passes [`FleetList::check`]. Nothing is parsed before its signature was
-    /// checked.
+    /// together and the list passes [`FleetList::check`]. Nothing that a text says counts before its
+    /// signature was checked.
     pub fn open(&self, fleet: &PeerKey) -> Result<(FleetList, Rank), ListError> {
         readable(self.v)?;
         let list: FleetList = open_text(fleet, LIST, &self.list, &self.sig)?;
