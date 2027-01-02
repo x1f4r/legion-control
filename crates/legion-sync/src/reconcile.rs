@@ -144,6 +144,21 @@ enum RecordValidationError {
     },
 }
 
+fn own_keys(meta: &FolderMeta) -> [VersionKey; 2] {
+    [
+        meta.version_key(),
+        VersionKey::new(meta.local_member.clone(), meta.incarnation),
+    ]
+}
+
+/// Whether `remote` bears a later change of this member than it knows of. Then this member was
+/// restored from a backup, or the other one is faulty.
+pub(crate) fn shows_lost_change(remote: &IndexRecord, meta: &FolderMeta) -> bool {
+    let lost = meta.local_clock.saturating_add(1)..=MAX_VERSION_COUNTER;
+    let version = remote.provenance.as_versioned();
+    version.is_some_and(|vv| own_keys(meta).iter().any(|key| lost.contains(&vv.get(key))))
+}
+
 fn validate_incoming_record_detailed(
     remote: &IndexRecord,
     meta: &FolderMeta,
@@ -172,10 +187,7 @@ fn validate_incoming_record_detailed(
         )));
     }
 
-    let own_keys = [
-        meta.version_key(),
-        VersionKey::new(meta.local_member.clone(), meta.incarnation),
-    ];
+    let own_keys = own_keys(meta);
     let mut prev_member: Option<&str> = None;
     let mut member_inc_count: usize = 0;
     let mut first_unknown_member: Option<(MemberId, String)> = None;

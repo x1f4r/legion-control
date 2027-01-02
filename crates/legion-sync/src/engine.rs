@@ -34,7 +34,7 @@ use crate::path::{
     IgnoreMatcher, SYNC_INDEX_FILE, is_descendant_of, is_internal_sync_path, path_depth,
     validate_sync_path,
 };
-use crate::reconcile::{LocalIndexView, ReconcileDecision, reconcile_record};
+use crate::reconcile::{LocalIndexView, ReconcileDecision, reconcile_record, shows_lost_change};
 use crate::scan::{
     PendingStabilityTracker, RecentlyGone, ScanOptions, ScanReport, disk_stat_matches_index,
     flush_settled_deletions as scan_flush_settled_deletions, forget_recently_gone, pending_files,
@@ -1886,6 +1886,18 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 }
                 ack_advanced =
                     (cursor.acked_local_incarnation, cursor.acked_local_seq) != prev_acked;
+            }
+
+            // A third member can have them too, and no peer that is here proves the rollback by what
+            // it received. If this one may not say so again yet, its record is refused below.
+            if page
+                .records
+                .iter()
+                .any(|r| shows_lost_change(r, &local_meta))
+                && may_report_rollback(&local_meta, &peer_id, now)
+                && self.recover_own_rollback(&peer_id, &local_meta, now)?
+            {
+                continue;
             }
 
             report.records_seen += page.records.len();
@@ -3856,10 +3868,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             });
         }
 
-        let peer_within_day = claim_state.last_rotation_at.is_some_and(|ts| {
-            now.secs >= ts.secs && (now.secs - ts.secs) < FORCED_ROTATION_COOLDOWN_SECS as i64
-        });
-        if peer_within_day {
+        if !may_report_rollback(meta, peer_id, now) {
             let sentence = format!(
                 "{peer_id} reported again within a day that this machine's copy went back in time; ignoring the repeat claim."
             );
@@ -5341,6 +5350,19 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
     batch.folder_meta = Some(meta);
     store.apply_batch(batch)?;
     Ok(report)
+}
+
+/// Whether `peer_id` may have this member rotate now: once a day, three times until a person
+/// confirms it, and never if its reports are ignored.
+fn may_report_rollback(meta: &FolderMeta, peer_id: &str, now: Timestamp) -> bool {
+    meta.rollback_claims_by_peer.get(peer_id).is_none_or(|s| {
+        let within_a_day = s.last_rotation_at.is_some_and(|at| {
+            now.secs >= at.secs && now.secs - at.secs < FORCED_ROTATION_COOLDOWN_SECS as i64
+        });
+        !s.ignored
+            && s.rotations_since_confirm < MAX_FORCED_ROTATIONS_BEFORE_CONFIRM
+            && !within_a_day
+    })
 }
 
 fn duplicate_member_sentence(peer_id: &str) -> String {

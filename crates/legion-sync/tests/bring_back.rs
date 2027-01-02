@@ -282,7 +282,8 @@ fn a_change_does_not_replace_what_is_not_back_yet() {
     }
 }
 
-/// Counters under the identity from before are still this member's own, and nobody else raises them.
+/// Counters under the identity from before are still this member's own. Someone who raises them has
+/// it count anew once, and then is refused.
 #[test]
 fn nobody_raises_the_counters_from_before_it_brought_back() {
     struct Forger<'a>(EnginePeer<'a, RealFs, RedbIndexStore>, VersionKey);
@@ -325,12 +326,21 @@ fn nobody_raises_the_counters_from_before_it_brought_back() {
     wipe(&t.join("tower"));
     assert!(tower.scan(ts(10)).unwrap().brake_tripped);
     tower.resolve_deletion_brake(BringBack, ts(11)).unwrap();
-    assert_ne!(tower.meta().unwrap().version_key(), before);
+    let since = tower.meta().unwrap();
+    assert_ne!(since.version_key(), before);
     write(t, "studio/forged", "forged");
     studio.scan(ts(12)).unwrap();
     let _ = tower.pull_from_peer(&Forger(EnginePeer::new(&studio, "tower"), before), ts(13));
     assert!(t.join("tower/1").exists());
-    assert!(!t.join("tower/forged").exists());
+    let anew = tower.meta().unwrap();
+    assert_ne!(anew.incarnation, since.incarnation);
+
+    write(t, "studio/forged", "and again");
+    studio.scan(ts(14)).unwrap();
+    let forger = Forger(EnginePeer::new(&studio, "tower"), anew.version_key());
+    let _ = tower.pull_from_peer(&forger, ts(15));
+    assert_eq!(tower.meta().unwrap().incarnation, anew.incarnation);
+    assert_ne!(read(t, "tower/forged").as_deref(), Some("and again"));
 }
 
 /// Whoever is asked first may have been away for long. The versions decide, not the order.

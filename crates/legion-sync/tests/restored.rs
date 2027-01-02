@@ -309,7 +309,7 @@ fn what_a_restored_member_writes_survives_while_the_one_who_knows_is_away() {
 /// Whoever pulls first has both versions at once, whichever of them counts more.
 #[test]
 fn one_pull_is_enough_to_have_both() {
-    for (other_changes, tower_asks) in [(0, false), (20, true), (20, false)] {
+    for (other_changes, tower_asks) in [(0, true), (0, false), (20, true), (20, false)] {
         let root = scratch();
         let t = root.path();
         let [mut tower, mut studio, mut pi] = ALL.map(|m| open(t, m));
