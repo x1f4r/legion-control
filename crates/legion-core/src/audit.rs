@@ -16,8 +16,9 @@
 //! - in a list of arguments, the value after a flag that takes a secret (`--password`, `-p`,
 //!   `--token`, `-u`);
 //! - strings that carry one anywhere: a private key, an `Authorization` scheme, a known token
-//!   prefix, a JWT, credentials in a URL, `password = …` or `?token=…`, or a flag that takes a
-//!   secret followed by its value;
+//!   prefix, a fleet code, a JWT, credentials in a URL, `password = …` or `?token=…`, or a flag that
+//!   takes a secret followed by its value;
+//! - a list of arguments over which a fleet code is spread, group by group;
 //! - any string longer than 4 KiB, which is content whatever its field is called, and all of the
 //!   arguments when together they pass 16 KiB.
 
@@ -31,7 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use legion_proto::ErrorCode;
-use legion_wire::secret::PREFIXES;
+use legion_wire::secret::{PREFIXES, contains_secret};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -683,9 +684,10 @@ const SECRET_MARKERS: [&str; 2] = ["-----begin", "bearer "];
 /// case. In the middle of one they are too often ordinary words.
 const AUTH_SCHEMES: [&str; 4] = ["basic ", "digest ", "bearer ", "token "];
 /// The ways a string can show it carries a secret.
-const STRING_RULES: [fn(&str) -> bool; 6] = [
+const STRING_RULES: [fn(&str) -> bool; 7] = [
     has_a_marker,
     has_a_token,
+    holds_a_known_secret,
     assigns_a_secret,
     passes_a_secret_flag,
     attaches_a_secret_flag,
@@ -717,8 +719,16 @@ pub const REDACTED: &str = "[redacted]";
 /// A command line's arguments as a person may be shown them, by the rules the log applies to
 /// argument lists: the value after a secret flag (`--password x`, `-p x`), the value of a secret
 /// assignment (`--token=x` keeps `--token=`), and any argument that gives a secret away by itself
-/// (a known token, a URL with credentials, a bearer header) become [`REDACTED`].
+/// (a known token, a URL with credentials, a bearer header) become [`REDACTED`]. So does everything
+/// behind the program if a fleet code is spread over several arguments.
 pub fn redact_command(args: &[String]) -> Vec<String> {
+    if spreads_a_secret(args.iter().map(String::as_str)) {
+        // Which of them belong to it is not worth a guess. The program is no part of it.
+        let shown = args.iter().enumerate();
+        return shown
+            .map(|(at, arg)| if at == 0 { arg } else { REDACTED }.to_owned())
+            .collect();
+    }
     let mut follows_flag = false;
     let mut attached = AttachedSecrets::default();
     args.iter()
@@ -765,6 +775,9 @@ fn redact_value(key: Option<&str>, value: &Value) -> Value {
                 .map(|(key, value)| (key.clone(), redact_value(Some(key), value)))
                 .collect::<Map<String, Value>>(),
         ),
+        Value::Array(items) if spreads_a_secret(items.iter().filter_map(Value::as_str)) => {
+            size_of(value)
+        }
         Value::Array(items) => {
             let mut follows_flag = false;
             let mut attached = AttachedSecrets::default();
@@ -838,6 +851,19 @@ fn has_a_token(text: &str) -> bool {
             PREFIXES.iter().any(|prefix| word.starts_with(prefix))
                 || (word.starts_with("eyJ") && word.contains('.'))
         })
+}
+
+/// What the whole of Legion takes for a secret, such as a fleet code, which looks like no token and
+/// is known by the check in it.
+fn holds_a_known_secret(text: &str) -> bool {
+    contains_secret(text.as_bytes())
+}
+
+/// Whether a fleet code stands in several of these together and in none alone, as somebody would
+/// type its groups on a command line.
+fn spreads_a_secret<'a>(words: impl Iterator<Item = &'a str>) -> bool {
+    let words: Vec<&str> = words.filter(|word| !holds_a_known_secret(word)).collect();
+    words.len() > 1 && holds_a_known_secret(&words.join(" "))
 }
 
 /// `password=…`, `password = …`, `"api-key": …`, `?access_token=…`: a secret's name followed by
@@ -1708,6 +1734,40 @@ mod tests {
                 "plain",
             ]
         );
+    }
+
+    #[test]
+    fn a_fleet_code_is_found_however_it_was_typed() {
+        let code = legion_wire::fleet_code::FleetCode::new().unwrap();
+        let code = code.show();
+        let together = code.replace('-', "");
+        let typed = [
+            code.as_str().to_owned(),
+            code.replace('-', " ").to_lowercase(),
+            together.clone(),
+            format!("the code is {}, keep it", &*code),
+            format!("legion sign {together}"),
+        ];
+        for text in &typed {
+            assert!(is_redacted(&recorded(json!(text))), "{text}");
+            assert!(is_redacted(&redact_message(text)), "{text}");
+            let shown = redact_command(&["legion".to_owned(), "sign".to_owned(), text.clone()]);
+            assert_eq!(shown, ["legion", "sign", REDACTED]);
+        }
+        // One group in each argument, also beside one that is a secret by itself.
+        let mut words: Vec<&str> = vec!["legion", "sign"];
+        words.extend(code.split('-'));
+        assert!(is_redacted(&recorded(json!(words))));
+        words.insert(5, "ghp_abc");
+        assert!(is_redacted(&recorded(json!(words))));
+        let shown = redact_command(&self::words(&words));
+        assert_eq!(shown[0], "legion");
+        assert!(shown[1..].iter().all(|word| word == REDACTED), "{shown:?}");
+
+        // With a wrong letter it is the code of nothing, as every other text of that form.
+        let last = if together.ends_with('0') { "1" } else { "0" };
+        let other = format!("{}{last}", &together[..together.len() - 1]);
+        assert!(!is_redacted(&recorded(json!(other))));
     }
 
     fn refusal(from: &str, number: u64) -> (Range, Entry) {
