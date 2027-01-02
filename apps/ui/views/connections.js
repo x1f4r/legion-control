@@ -165,6 +165,11 @@ function asOf(entry) {
   return at ? `, as of ${formatRelativeTime(at)}` : ', last known';
 }
 
+/** What this device may do there. Until the list of tools is there, nobody can tell. */
+function accessValue(whoami, tools, entry) {
+  return tools.length > 0 ? `${describePlainPermissions(whoami, tools)}${asOf(entry)}` : null;
+}
+
 function MachinePage({
   entry,
   isFirst,
@@ -215,6 +220,7 @@ function MachinePage({
   if (!entry) return html`<div class="empty">This machine is no longer in your connections.</div>`;
 
   const whoami = ownWhoami || live.whoami;
+  const knownTools = live.tools || tools;
   const route = describeConnectionRoute(entry, technical);
   const change = entry.identity_changed || null;
   const isPaired = Boolean(change && (change.is_paired || entry.origin === 'paired'));
@@ -337,7 +343,7 @@ function MachinePage({
       <${Facts}
         rows=${[
           ['Status', reach === 'asking' ? null : REACH_WORD[reach]],
-          ['Access', whoami ? `${describePlainPermissions(whoami, live.tools || tools)}${asOf(entry)}` : live.unread && reach === 'on' ? 'Could not be read' : null],
+          ['Access', whoami ? accessValue(whoami, knownTools, entry) : live.unread && reach === 'on' ? 'Could not be read' : null],
           ['Connection', change ? null : isFirst && route.kind !== 'relay' ? `${route.short}, used first` : route.short],
           ['Learned from', nameValue(entry.learned_from)],
           ['Signed in as', nameValue(whoami?.principal || entry.principal)],
@@ -346,9 +352,10 @@ function MachinePage({
           technical && ['Origin', entry.origin],
           technical && ['Path', entry.path, { mono: true }],
           technical &&
-            whoami && [
+            whoami &&
+            knownTools.length > 0 && [
               'Allows',
-              describeRoleAccess(whoami, live.tools || tools).map(
+              describeRoleAccess(whoami, knownTools).map(
                 (line) => html`<span class="fact-line" key=${line}>${line}</span>`,
               ),
             ],
@@ -1091,12 +1098,12 @@ export function ConnectionsPage({
               <${Facts}
                 rows=${[
                   ['Connected to', `${node || 'Unknown'}${nodeInfo?.reachable === false ? ', not answering' : ''}`],
-                  ['Access', `${describePlainPermissions(whoami, tools)}${asOf(nodeInfo)}`],
+                  ['Access', accessValue(whoami, tools, nodeInfo)],
                   ['Signed in as', whoami?.principal || nodeInfo?.principal],
                   ['Address', nodeInfo?.origin || window.location.origin],
                   technical && ['Role', whoami?.role || nodeInfo?.role],
                   technical && ['Door', whoami?.door || link.kind],
-                  technical && [
+                  technical && tools.length > 0 && [
                     'Allows',
                     describeRoleAccess(whoami, tools).map(
                       (line) => html`<span class="fact-line" key=${line}>${line}</span>`,
