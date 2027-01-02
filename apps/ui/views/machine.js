@@ -154,7 +154,7 @@ function MachineActivityTab({
       await stopJob(link, job.id, on);
       await load();
       if (onRefreshFleet) onRefreshFleet();
-    }, notStopped(job, on));
+    }, notStopped(job, on, technical));
 
   if (jobId) {
     return html`

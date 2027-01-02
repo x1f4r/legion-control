@@ -180,8 +180,8 @@ browserTest('Stop on a row asks once, and only the second press stops it', async
   assert.deepEqual(cancels.map((c) => [c.on, c.args.id]), [['tower', 'run']]);
 });
 
-browserTest('two long commands that differ in the middle are told apart, also when one cannot be stopped', async (t) => {
-  const page = await openFixture(t, PHONE, '', () => {
+browserTest('two long commands that differ in the middle are told apart with Technical details, also when one cannot be stopped', async (t) => {
+  const page = await openFixture(t, PHONE, 'tech', () => {
     window.setup = (fx) => {
       fx.holdsOn = true;
       fx.jobs.studio = [];

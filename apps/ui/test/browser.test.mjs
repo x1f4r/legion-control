@@ -396,12 +396,12 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await page.getByLabel('Name for background task').fill('');
   await page.locator('.dock input[aria-label="Command"]').fill('echo secret-shell-cmd-token');
   await page.locator('.dock button[type="submit"]').click();
-  await page.locator('.run-job', { hasText: 'Started Command' }).waitFor({ timeout: 10_000 });
+  await page.locator('.run-job', { hasText: 'Started' }).waitFor({ timeout: 10_000 });
 
-  // Activity screen in plain mode: shows "Stream check" and "Command", NO raw shell command, NO exit 0.
+  // Activity screen in plain mode: shows "Stream check" and the program "echo", NO raw shell command, NO exit 0.
   await page.goto(`${server.url}/#/activity`, { waitUntil: 'domcontentloaded' });
   await page.getByText('Stream check').first().waitFor({ timeout: 10_000 });
-  await page.getByText('Command').first().waitFor({ timeout: 10_000 });
+  await page.locator('.act .title', { hasText: /^echo$/ }).first().waitFor({ timeout: 10_000 });
   const plainActivityText = await page.locator('main.main').innerText();
   assert.ok(!plainActivityText.includes('secret-shell-cmd-token'), `Raw command leaked in plain Activity: ${plainActivityText}`);
   assert.ok(!plainActivityText.includes('job-live-line'), `Raw command leaked in plain Activity: ${plainActivityText}`);
@@ -666,7 +666,7 @@ for (const [label, viewport] of mockViewports) {
 
     // Mock Technical details mode.
     await p.goto(`${server.url}/?mock=tech#/activity`, { waitUntil: 'domcontentloaded' });
-    await p.getByText('rsync -av /home/me/photos/ nas:/volume1/photos/').first().waitFor();
+    await p.getByTitle('rsync -av /home/me/photos/ nas:/volume1/photos/').first().waitFor();
     await p.locator('.state', { hasText: 'exit 1' }).first().waitFor();
     await maybeShot(p, `mock-${label}-dark-activity-tech`);
 

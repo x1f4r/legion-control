@@ -20,6 +20,7 @@ import {
   formatTransferFiles,
   friendlyDeviceTransferState,
   friendlyJobName,
+  shortLine,
   friendlyJobState,
   groupActivity,
   isActiveJob,
@@ -159,8 +160,8 @@ export async function stopJob(link, id, on) {
 }
 
 /** What to say about a job that could not be stopped, once its list is gone. */
-export function notStopped(job, machine) {
-  return `Could not stop ${friendlyJobName(job, 100)} on ${machine}.`;
+export function notStopped(job, machine, technical) {
+  return `Could not stop ${shortLine(jobTitle(job, technical), 100)} on ${machine}.`;
 }
 
 /** The answer about one job names its command in another way than the list does. */
@@ -328,7 +329,7 @@ export function ActivityDetail({
       const st = await callWithTimeout(link, 'job.status', { id: jobId }, { on }).catch(() => null);
       if (st) setStatus(st);
       if (onChanged) onChanged();
-    }, notStopped(withCommand(status), machineName));
+    }, notStopped(withCommand(status), machineName, technical));
     setStopping(false);
   }
 
@@ -372,7 +373,7 @@ export function ActivityDetail({
       ${error?.code === 'not_found' ? null : notice}
       ${actionNotice}
       <div class="list job-head">
-        ${showTitle ? html`<h2 title=${friendlyJobName(job, Infinity)}>${friendlyJobName(job)}</h2>` : null}
+        ${showTitle ? html`<h2>${friendlyJobName(job)}</h2>` : null}
         <div class="job-line">
           <p>
             <span class=${`state ${state.cls}`}>${state.label}</span>
@@ -476,7 +477,7 @@ function jobWord(job, technical) {
 }
 
 function jobTitle(job, technical) {
-  return technical ? job.command || job.name || job.id : friendlyJobName(job, Infinity);
+  return technical ? job.command || job.name || job.id : friendlyJobName(job);
 }
 
 /** How something past went stands in one place on every row: in front of when it was. */
@@ -754,7 +755,7 @@ function searchText(item, technical) {
         item._transfer.machine,
         friendlyDeviceTransferState(item._transfer, technical).label,
       ]
-    : [friendlyJobName(item, Infinity), item.machine, jobWord(item, technical).label, technical && item.command];
+    : [friendlyJobName(item), item.machine, jobWord(item, technical).label, technical && item.command];
   const state = isActiveJob(item) ? 'Running' : item.state === 'succeeded' ? 'Finished' : '';
   return [...words, state].filter(Boolean).join(' ').toLowerCase();
 }
@@ -888,7 +889,7 @@ export function ActivityView({
       await stopJob(link, job.id, targetFor(job.machine, localNode));
       await ask(job.machine);
       if (onRefreshFleet) onRefreshFleet();
-    }, notStopped(job, job.machine));
+    }, notStopped(job, job.machine, technical));
 
   const handleControlTransfer = (id, action) =>
     act(
@@ -1041,7 +1042,7 @@ export function ActivityView({
       rightTitle=${selected
         ? html`
             <span class="pane-title-words" data-tauri-drag-region>
-              <span class="pane-title-text" data-tauri-drag-region>${selected.state ? html`<${MachineName} name=${friendlyJobName(selected, Infinity)} />` : 'Activity'}</span>
+              <span class="pane-title-text" data-tauri-drag-region>${selected.state ? html`<${MachineName} name=${friendlyJobName(selected)} />` : 'Activity'}</span>
               <span class="machine-state" data-tauri-drag-region>${selected.machine}</span>
             </span>
           `

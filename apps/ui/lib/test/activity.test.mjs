@@ -19,25 +19,33 @@ import {
   formatTransferFiles,
   friendlyDeviceTransferState,
   friendlyJobName,
+  shortLine,
   friendlyJobState,
   groupActivity,
   transferProgressPct,
 } from '../activity.js';
 
-test('friendlyJobName keeps the name someone gave and else says the command', () => {
+test('friendlyJobName keeps the name someone gave and else says the program, never its arguments', () => {
   assert.equal(friendlyJobName({ name: 'Photo backup', command: 'rsync -a photos/ nas:' }), 'Photo backup');
   assert.equal(friendlyJobName({ name: 'Build', command: 'cargo build --release' }), 'Build');
   assert.equal(friendlyJobName({ name: 'proj:website:tests', command: 'npm test' }), 'Tests for website');
   assert.equal(friendlyJobName({ project: 'website', task: 'tests' }), 'Tests for website');
   assert.equal(friendlyJobName({ tool: 'power.restart' }), 'Restart');
-  // One without a name of its own is called like its command line, cut where that says least.
-  assert.equal(friendlyJobName({ name: 'sleep', command: 'sleep 600' }), 'sleep 600');
-  assert.equal(friendlyJobName({ command: 'make \\\n  all' }), 'make \\ all');
-  const long = friendlyJobName({ name: 'rsync', command: `rsync -a ${'photos/'.repeat(20)} nas:/volume1/photos/2024` });
-  assert.match(long, /^rsync -a photos.*….*photos\/2024$/);
-  assert.ok(long.length <= 60);
+  assert.equal(friendlyJobName({ name: 'sleep', command: 'sleep 600' }), 'sleep');
+  assert.equal(friendlyJobName({ command: '/usr/bin/mysql --password=secret' }), 'mysql');
+  assert.equal(friendlyJobName({ name: 'TOKEN=secret', command: 'TOKEN=secret sudo deploy.sh now' }), 'deploy.sh');
+  for (const command of ['for f in *; do rm $f; done', '"$SECRET" run', '$(cat secret)', '']) {
+    assert.equal(friendlyJobName({ command }), 'Command');
+  }
   assert.equal(friendlyJobName({ name: 'sh' }), 'sh');
   assert.equal(friendlyJobName({}), 'Command');
+});
+
+test('shortLine cuts a long command in the middle', () => {
+  assert.equal(shortLine('make \\\n  all', 60), 'make \\ all');
+  const long = shortLine(`rsync -a ${'photos/'.repeat(20)} nas:/volume1/photos/2024`, 60);
+  assert.match(long, /^rsync -a photos.*….*photos\/2024$/);
+  assert.ok(long.length <= 60);
 });
 
 test('friendlyJobState uses plain words by default and exit codes in technical mode', () => {

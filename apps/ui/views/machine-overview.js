@@ -1340,7 +1340,7 @@ export function OverviewTab({
                     act(async () => {
                       await onStopJob(j);
                       pollerRef.current?.refreshNow({ full: true });
-                    }, notStopped(j, machine.name))}
+                    }, notStopped(j, machine.name, technical))}
                 />
               `,
             )}
