@@ -62,8 +62,14 @@ export function keepState() {
 export function useLastSaid(store, key, unknown) {
   const [, count] = useState(0);
   const last = () => (store.has(key) ? store.get(key) : unknown);
+  const isOpen = useRef(true);
+  useLayoutEffect(() => () => {
+    isOpen.current = false;
+  }, []);
   const say = useCallback(
     (next) => {
+      // What reaches a screen that was left may be older than what the next one knows.
+      if (!isOpen.current) return;
       store.set(key, typeof next === 'function' ? next(last()) : next);
       count((n) => n + 1);
     },
