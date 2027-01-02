@@ -479,10 +479,15 @@ fn system_time_to_unix_pair(t: SystemTime) -> (i64, u32) {
     }
 }
 
+/// `born` is asked when the standard library does not know when the file was created.
 #[cfg(unix)]
-fn claim_identity_from_unix_meta(meta: &Metadata) -> FileClaimIdentity {
+fn claim_identity_from_unix_meta(
+    meta: &Metadata,
+    born: impl FnOnce() -> Option<(i64, u32)>,
+) -> FileClaimIdentity {
     use std::os::unix::fs::MetadataExt;
     let btime = meta.created().ok().map(system_time_to_unix_pair);
+    let btime = btime.or_else(born);
     FileClaimIdentity {
         dev: meta.dev(),
         ino: meta.ino(),
@@ -494,16 +499,47 @@ fn claim_identity_from_unix_meta(meta: &Metadata) -> FileClaimIdentity {
     }
 }
 
-#[cfg(unix)]
-fn claim_identity_path_impl(path: &Path) -> io::Result<FileClaimIdentity> {
-    let meta = fs::symlink_metadata(path)?;
-    Ok(claim_identity_from_unix_meta(&meta))
+/// When the file `meta` is of was created, unless `path` names another one by now.
+#[cfg(target_os = "linux")]
+fn born(
+    meta: &Metadata,
+    dir: std::ffi::c_int,
+    path: &Path,
+    flags: std::ffi::c_int,
+) -> Option<(i64, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    crate::file_id::statx_birth(dir, path, flags)
+        .filter(|born| born.ino == meta.ino())
+        .map(|born| (born.secs, born.nanos))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+fn claim_identity_path_impl(path: &Path) -> io::Result<FileClaimIdentity> {
+    let meta = fs::symlink_metadata(path)?;
+    Ok(claim_identity_from_unix_meta(&meta, || {
+        born(&meta, libc::AT_FDCWD, path, libc::AT_SYMLINK_NOFOLLOW)
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn claim_identity_handle_impl(file: &File) -> io::Result<FileClaimIdentity> {
+    use std::os::fd::AsRawFd;
+    let meta = file.metadata()?;
+    Ok(claim_identity_from_unix_meta(&meta, || {
+        born(&meta, file.as_raw_fd(), Path::new(""), libc::AT_EMPTY_PATH)
+    }))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn claim_identity_path_impl(path: &Path) -> io::Result<FileClaimIdentity> {
+    let meta = fs::symlink_metadata(path)?;
+    Ok(claim_identity_from_unix_meta(&meta, || None))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 fn claim_identity_handle_impl(file: &File) -> io::Result<FileClaimIdentity> {
     let meta = file.metadata()?;
-    Ok(claim_identity_from_unix_meta(&meta))
+    Ok(claim_identity_from_unix_meta(&meta, || None))
 }
 
 #[cfg(windows)]
@@ -1426,6 +1462,20 @@ mod tests {
     use tokio::io::ReadBuf;
 
     use super::*;
+
+    /// Also in a program linked with musl, whose standard library does not know.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_known_by_when_it_was_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let file = File::create(&path).unwrap();
+        let by_path = symlink_claim_identity(&path).unwrap();
+        assert_eq!(claim_identity_from_file(&file).unwrap(), by_path);
+        let born = by_path.btime_secs.zip(by_path.btime_nanos);
+        let born = born.map(|(secs, nanos)| i128::from(secs) * 1_000_000_000 + i128::from(nanos));
+        assert_eq!(born, crate::file_id::birth_time_nofollow(&path));
+    }
 
     struct FailingReader {
         prefix: &'static [u8],

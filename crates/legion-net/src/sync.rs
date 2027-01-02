@@ -3229,7 +3229,7 @@ async fn apply_one_machine_node_name(
 
 /// Drives borrowed machine-sync futures concurrently on the current task so every remote call
 /// goes straight through [`Fleet::call_remote`] with the caller's live [`Ctx`].
-async fn join_all_concurrent<T>(futures: Vec<BoxFuture<'_, T>>) -> Vec<T> {
+pub(crate) async fn join_all_concurrent<T>(futures: Vec<BoxFuture<'_, T>>) -> Vec<T> {
     let mut pending: Vec<Option<BoxFuture<'_, T>>> = futures.into_iter().map(Some).collect();
     let mut done: Vec<Option<T>> = (0..pending.len()).map(|_| None).collect();
     std::future::poll_fn(|cx| {
