@@ -720,9 +720,9 @@ across sooner when others are off.
    pull starts with a bidirectional handshake carrying `(incarnation, seq, chained_fingerprint)`
    backed by a dense per-sequence chained digest table pruned only below the minimum direct
    acknowledgement across other members. A member detects a same-install backup rollback from one
-   fact in the handshake: if a peer reports it has already received a higher sequence of our current
+   fact in the handshake: if a peer reports it has already seen a higher sequence of our current
    incarnation than we have produced (or a contradicting chained fingerprint at a sequence we have),
-   we rotate to a fresh incarnation and token while keeping all history, re-keying any
+   also when it skipped a file or stopped before the end, we rotate to a fresh incarnation and token while keeping all history, re-keying any
    unacknowledged forked records onto the new incarnation so post-restore edits made before first
    exchange cannot collide with pre-restore counters held by peers. Nothing else forces a rotation
    from outside; peer-triggered rotations are capped per peer at one per day and stop after three

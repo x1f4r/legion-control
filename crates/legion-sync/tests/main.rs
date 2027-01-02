@@ -8,6 +8,7 @@ mod bring_back;
 mod conflict_resolutions;
 mod crash_kill;
 mod deletion_brake;
+mod histories;
 mod index_damage;
 mod long_pull;
 mod membership_and_rollback;

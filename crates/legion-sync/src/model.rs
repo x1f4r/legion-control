@@ -838,8 +838,9 @@ pub struct PeerCursor {
     pub seq: u64,
     /// Changes after [`Self::seq`] that are done, because a pull stopped in the middle of their
     /// page. Some are applied anew each time they come, so without this such a page would not end.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub done_ahead: BTreeSet<u64>,
+    /// Each with its fingerprint: a peer restored from a backup gives the number to another change.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub done_ahead: BTreeMap<u64, Hash>,
     /// Up to where the changes until [`Self::seq`] were read once more, for files that this member
     /// lost and asked to have back. `None` when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -894,6 +895,9 @@ pub struct PeerCursor {
     /// Highest `snapshot_seq` advertised by this peer in `incarnation`.
     #[serde(default)]
     pub last_seen_snapshot_seq: u64,
+    /// The peer's chained fingerprint at [`Self::last_seen_snapshot_seq`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_fingerprint: Option<Hash>,
     /// Durable last exchange error for this peer, persisted across restarts until cleared by a
     /// clean exchange.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -901,6 +905,36 @@ pub struct PeerCursor {
     /// Timestamp when [`Self::last_error`] occurred.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_at: Option<Timestamp>,
+}
+
+impl PeerCursor {
+    /// Notes that the peer showed a later state than before. Returns whether that was new.
+    pub(crate) fn saw(&mut self, seq: u64, fingerprint: Option<Hash>) -> bool {
+        let later = seq > self.last_seen_snapshot_seq;
+        if later || (seq == self.last_seen_snapshot_seq && self.last_seen_fingerprint.is_none()) {
+            self.last_seen_snapshot_seq = seq;
+            let before = std::mem::replace(&mut self.last_seen_fingerprint, fingerprint);
+            return later || before != fingerprint;
+        }
+        false
+    }
+
+    /// The latest state of the peer that is known here, for the peer to compare with its own. That
+    /// is how it learns that it was restored from a backup. What was pulled as a whole would not
+    /// do: of a pull that stopped in between, some changes are here and have gone on to others.
+    pub(crate) fn seen(&self) -> PeerAckView {
+        let (seq, fingerprint) = match self.last_seen_fingerprint {
+            Some(seen) if self.last_seen_snapshot_seq >= self.seq => {
+                (self.last_seen_snapshot_seq, Some(seen))
+            }
+            _ => (self.seq, self.head_fingerprint),
+        };
+        PeerAckView {
+            incarnation: self.incarnation,
+            seq,
+            fingerprint,
+        }
+    }
 }
 
 /// Compact summary carried in handshakes informing the remote peer that this member could not
@@ -932,7 +966,7 @@ pub struct HandshakeHello {
     pub head_fingerprint: Option<Hash>,
     /// Sync protocol version supported by the caller.
     pub protocol_version: u32,
-    /// Highest contiguous position the caller has pulled from the callee (`(inc, seq, chain_fp)`).
+    /// Latest state of the callee that the caller has seen, whole or in part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_pulled: Option<PeerAckView>,
     /// Highest fully-applied position the caller acknowledges to the callee.
@@ -964,7 +998,7 @@ pub struct PeerHandshake {
     pub head_fingerprint: Option<Hash>,
     /// Sync protocol version supported by the peer.
     pub protocol_version: u32,
-    /// Highest contiguous position the peer has pulled from the caller (`(inc, seq, chain_fp)`).
+    /// Latest state of the caller that the peer has seen, whole or in part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_pulled: Option<PeerAckView>,
     /// Highest fully-applied position the peer acknowledges to the caller.

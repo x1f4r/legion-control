@@ -1631,7 +1631,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         // Check if the PEER went back in time BEFORE any page moves!
         if let Some(existing_cursor) = initial_cursors.get(&peer_id)
             && existing_cursor.incarnation == hs.incarnation
-            && (existing_cursor.seq > 0 || peer_regressed_below_ack)
+            && (existing_cursor.seen().seq > 0 || peer_regressed_below_ack)
         {
             let peer_went_back = peer_regressed_below_ack
                 || hs.snapshot_seq < existing_cursor.seq
@@ -1666,11 +1666,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
 
         let mut observed_cursor =
             self.observe_peer_incarnation_with(&peer_id, hs.incarnation, initial_cursors)?;
-        let mut cursor_dirty = false;
-        if hs.snapshot_seq > observed_cursor.last_seen_snapshot_seq {
-            observed_cursor.last_seen_snapshot_seq = hs.snapshot_seq;
-            cursor_dirty = true;
-        }
+        let mut cursor_dirty = observed_cursor.saw(hs.snapshot_seq, hs.head_fingerprint);
 
         let mut hs_ack_advanced = false;
         if peer_expected_rejoin {
@@ -1911,8 +1907,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             if page.records.is_empty() {
                 cursor.incarnation = page.incarnation;
                 cursor.again_after = None;
-                cursor.last_seen_snapshot_seq =
-                    cursor.last_seen_snapshot_seq.max(page.snapshot_seq);
+                cursor.saw(page.snapshot_seq, page.head_fingerprint);
                 cursor.last_synced_at = Some(now);
                 cursor.last_error = None;
                 cursor.last_error_at = None;
@@ -1947,9 +1942,12 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
 
             // What an earlier pull did of this page before it stopped.
             let mut seq_results: BTreeMap<u64, bool> = BTreeMap::new();
+            let mut fingerprints: BTreeMap<u64, Hash> = BTreeMap::new();
             for r in &page.records {
-                let done = cursor.done_ahead.contains(&r.seq);
+                let fingerprint = r.head_fingerprint();
+                let done = cursor.done_ahead.get(&r.seq) == Some(&fingerprint);
                 seq_results.insert(r.seq, done);
+                fingerprints.insert(r.seq, fingerprint);
             }
             page.records.retain(|r| !seq_results[&r.seq]);
 
@@ -2699,8 +2697,9 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                         | SyncError::Timeout { .. }
                         | SyncError::PeerUnavailable { .. }
                 ) {
-                    let done = seq_results.iter().filter(|(_, done)| **done);
-                    cursor.done_ahead.extend(done.map(|(seq, _)| *seq));
+                    fingerprints.retain(|seq, _| seq_results.get(seq) == Some(&true));
+                    cursor.saw(page.snapshot_seq, page.head_fingerprint);
+                    cursor.done_ahead.extend(fingerprints);
                     self.store.apply_batch(StoreBatch {
                         upsert_held_back: page_held_back.into_values().collect(),
                         set_peer_cursors: BTreeMap::from([(peer_id, cursor)]),
@@ -2735,7 +2734,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             let defs_now = self.store.list_deferrals()?;
 
             cursor.incarnation = page_incarnation;
-            cursor.last_seen_snapshot_seq = cursor.last_seen_snapshot_seq.max(page.snapshot_seq);
+            cursor.saw(page.snapshot_seq, page.head_fingerprint);
             cursor.last_synced_at = Some(now);
             cursor.last_error = None;
             cursor.last_error_at = None;
@@ -2788,11 +2787,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         let cursor = all_cursors.get(peer_id);
         let (peer_pulled, peer_acked) = match cursor.filter(|c| c.incarnation != 0) {
             Some(c) => (
-                Some(PeerAckView {
-                    incarnation: c.incarnation,
-                    seq: c.seq,
-                    fingerprint: c.head_fingerprint,
-                }),
+                Some(c.seen()),
                 Some(PeerAckView {
                     incarnation: c.incarnation,
                     seq: c.applied_ack_seq,
@@ -3752,6 +3747,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         }
         cursor.incarnation = new_inc;
         cursor.done_ahead.clear();
+        cursor.last_seen_fingerprint = None;
         cursor.again_after = None;
         cursor.seq = 0;
         cursor.applied_ack_seq = 0;
@@ -4178,11 +4174,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         let caller_cursor = cursors.get(caller_member);
         let (caller_pulled, caller_acked) = match caller_cursor.filter(|c| c.incarnation != 0) {
             Some(c) => (
-                Some(PeerAckView {
-                    incarnation: c.incarnation,
-                    seq: c.seq,
-                    fingerprint: c.head_fingerprint,
-                }),
+                Some(c.seen()),
                 Some(PeerAckView {
                     incarnation: c.incarnation,
                     seq: c.applied_ack_seq,

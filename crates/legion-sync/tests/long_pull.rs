@@ -528,6 +528,22 @@ fn a_stopped_page_goes_on_where_it_was() {
     }
 }
 
+/// The number alone does not say that: a member restored from a backup gives it to another change.
+#[test]
+fn a_change_is_not_done_because_another_had_its_number() {
+    let root = scratch();
+    let mut pi = open_pi(root.path());
+    let mut tower = Link::new(&[("a", 10), ("b", MIB), ("c", MIB)]);
+    assert!(pull(&mut pi, &tower, &always_wanted()).unwrap().yielded);
+    assert!(is_here(root.path(), "a", 10));
+
+    tower.records[0] = Link::new(&[("instead of a", 20)]).records.remove(0);
+    while pull(&mut pi, &tower, &always_wanted()).unwrap().yielded {}
+    for (path, size) in [("instead of a", 20), ("b", MIB), ("c", MIB)] {
+        assert!(is_here(root.path(), path, size), "{path}");
+    }
+}
+
 #[test]
 fn a_broken_link_is_not_taken_for_making_way() {
     let root = scratch();
