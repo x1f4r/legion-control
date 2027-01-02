@@ -2229,7 +2229,7 @@ fn a_tree_is_whole_whatever_becomes_of_its_changed_blocks() {
     let mut new = old.clone();
     new[5_000_000] ^= 1;
     // More files than are compared at once.
-    let names = ["a", "b", "c", "d", "e", "f"];
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
     let all = names.len() * BIG;
     for (behaviour, sent) in [
         ("none", names.len() * BLOCK),
@@ -2391,35 +2391,55 @@ fn a_tree_whose_name_ends_in_a_backslash_is_not_taken_for_another() {
 /// Every file compared costs connections and two readings, for nothing where all are written anew.
 fn files_of_a_tree_that_share_nothing_are_soon_no_longer_compared() {
     let (laptop, pi) = big_file_nodes("node", vec![]);
-    let size = 8 * 1024 * 1024;
-    let unlike = 12;
+    let size = 33 * 1024 * 1024;
+    let edit = |old: &[u8]| {
+        let mut new = old.to_vec();
+        new[5_000_000] ^= 1;
+        new
+    };
     // It comes last in the listing and is compared first, as the biggest.
-    let old = data(BIG, 7);
-    let mut new = old.clone();
-    new[5_000_000] ^= 1;
-    for (home, big, seed) in [(&laptop, &new, 1), (&pi, &old, 2)] {
-        fs::write(home.home().join("d/z"), big).unwrap();
-        let content = data(size, seed);
-        for at in 0..unlike {
-            fs::write(home.home().join(format!("d/{at:02}")), &content).unwrap();
+    let big = data(BIG, 7);
+    let (mut new, old) = (data(size, 1), data(size, 2));
+    let compared = || {
+        stream_lines(&pi)
+            .iter()
+            .filter(|line| line["tool"] == "stream.stat" && line["args"]["blocks"] == true)
+            .count()
+    };
+    let args = json!({"from": "~/d", "to": "pi:~/d"});
+    // One that is too small to save enough is not even compared.
+    let small = &old[..20 * 1024 * 1024];
+    fs::write(laptop.home().join("d/small"), edit(small)).unwrap();
+    fs::write(pi.home().join("d/small"), small).unwrap();
+    set_time(&pi.home().join("d/small"), 1);
+    let report = ok(&transfer(&laptop, args.clone(), &[]));
+    assert_eq!(report["bytes_sent"], small.len(), "{report}");
+    assert_eq!(compared(), 0);
+
+    let unlike = 16;
+    for at in 0..unlike {
+        // Some share a third of it, which does not pay for connections of their own either.
+        if at == unlike / 2 {
+            new[..size / 3].fill(0);
         }
+        fs::write(laptop.home().join(format!("d/{at:02}")), &new).unwrap();
+        let old = fs::File::create(pi.home().join(format!("d/{at:02}"))).unwrap();
+        old.set_len(size as u64).unwrap();
+    }
+    // One among the second eight does not start the count anew.
+    for (name, new, old) in [("z", &edit(&big), &big), ("08a", &edit(&old), &old)] {
+        fs::write(laptop.home().join("d").join(name), new).unwrap();
+        fs::write(pi.home().join("d").join(name), old).unwrap();
     }
     for name in names_in(&pi.home().join("d")) {
         set_time(&pi.home().join("d").join(name), 1);
     }
-    let report = ok(&transfer(
-        &laptop,
-        json!({"from": "~/d", "to": "pi:~/d"}),
-        &[],
-    ));
-    assert_eq!(report["files_sent"], unlike + 1, "{report}");
-    assert_eq!(report["bytes_sent"], BLOCK + unlike * size, "{report}");
-    let compared = stream_lines(&pi)
-        .iter()
-        .filter(|line| line["tool"] == "stream.stat" && line["args"]["blocks"] == true)
-        .count();
-    // The big one, and then up to the end of the four that are compared at once.
-    assert_eq!(compared, 12);
+    let report = ok(&transfer(&laptop, args, &[]));
+    assert_eq!(report["files_sent"], unlike + 3, "{report}");
+    let sent = 2 * BLOCK + small.len() + unlike * size;
+    assert_eq!(report["bytes_sent"], sent, "{report}");
+    // Two share much, so the first eight are not enough, and the next eight are compared at once too.
+    assert_eq!(compared(), 16);
 }
 
 /// A listing does not name the partial file, so nobody else would remove it.

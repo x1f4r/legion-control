@@ -138,16 +138,18 @@ const MOST_LISTED: usize = 100;
 /// sent sooner than it is hashed at both ends.
 const LEAST_COMPARED: u64 = 8 * 1024 * 1024;
 
-/// How many files of a tree are compared at once, and how long all of them may be: several, so that
-/// not each has to wait for an answer from both ends, and not big ones, as a disk reads those faster
-/// one after the other.
-const MOST_COMPARED_FILES: usize = 4;
-const MOST_COMPARED_BYTES: u64 = 256 * 1024 * 1024;
-/// After this many files of a tree in a row with too little in common with their older versions, the
-/// rest is packed without comparing. Each costs a connection to both ends and reads both versions, and
-/// a tree of files that are written anew, such as encrypted ones, would pay that for every one. The
-/// biggest come first, so none of the rest could have saved more than one of these. See
-/// [`left_to_compare_in_vain`] for a tree in which some have much in common.
+/// How many files of a tree are compared and sent at once, and how long all of them may be: several,
+/// so that not each has to wait for its connections, and not big ones, as a disk reads those faster one
+/// after the other. An SSH server turns connections away when more than ten are logging in.
+const MOST_COMPARED_FILES: usize = 8;
+const MOST_COMPARED_BYTES: u64 = 512 * 1024 * 1024;
+/// What has to be saved of a file of a tree for it to be sent by itself, which takes connections of its
+/// own. Smaller files are not even compared: many of them would cost more than all of them could save.
+const LEAST_SAVED_IN_TREE: u64 = 32 * 1024 * 1024;
+/// After this many files of a tree that were compared for nothing, the rest is packed without comparing.
+/// Each costs a connection to both ends and reads both versions, and a tree of files that are written
+/// anew, such as encrypted ones, would pay that for every one. The biggest come first, so none of the
+/// rest could have saved more than one of these.
 const MOST_COMPARED_IN_VAIN: usize = 8;
 
 /// Message returned when `fs.transfer` is called with `move: true` while moving between places is
@@ -539,11 +541,20 @@ fn resolve(ctx: &Ctx, text: &str) -> Result<End, ErrorBody> {
 struct Sent {
     files: AtomicU64,
     bytes: AtomicU64,
+    held: AtomicU64,
     deleted: AtomicU64,
     ends: Ends,
 }
 
 impl Sent {
+    /// How much the destination had already of the files sent one by one, and how much was sent.
+    fn progress(&self) -> (u64, u64) {
+        (
+            self.held.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+        )
+    }
+
     /// Gives every end left behind time to clean up and stop, together, and waits for them: a
     /// remote end has its input closed and is killed only if it is still there after the time it
     /// has for that. Says whether all of them stopped; an end on this node runs on a thread,
@@ -2867,56 +2878,41 @@ impl Transfer<'_> {
     ) -> Result<(UnpackDone, Vec<String>), ErrorBody> {
         let mut done = UnpackDone::default();
         let mut left = Vec::new();
-        let sent_before = self.sent.bytes.load(Ordering::Relaxed);
-        let mut in_vain = MOST_COMPARED_IN_VAIN;
+        let (_, all_before) = self.sent.progress();
+        let mut in_vain = 0;
         while !files.is_empty() {
-            if in_vain == 0 {
+            if in_vain >= MOST_COMPARED_IN_VAIN {
                 left.extend(files.iter().map(|file| file.path.clone()));
                 break;
             }
             let (together, rest) = files.split_at(compared_at_once(files));
             files = rest;
-            let compared = join_all_concurrent(
+            meter.current = together.first().map(|file| file.path.clone());
+            let (held, sent) = (meter.bytes_base, meter.attempt_bytes);
+            let (held_before, sent_before) = self.sent.progress();
+            let all = join_all_concurrent(
                 together
                     .iter()
-                    .map(|file| -> BoxFuture<'_, _> { Box::pin(self.compare(from, to, file)) })
+                    .map(|file| -> BoxFuture<'_, _> { Box::pin(self.changed_file(from, to, file)) })
                     .collect(),
-            )
-            .await;
-            for (file, compared) in together.iter().zip(compared) {
+            );
+            tokio::pin!(all);
+            let outcomes = loop {
+                tokio::select! {
+                    outcomes = &mut all => break outcomes,
+                    () = tokio::time::sleep(PROGRESS_EVERY) => {
+                        let (held_now, sent_now) = self.sent.progress();
+                        meter.stands_at(held + held_now - held_before, sent + sent_now - sent_before);
+                    }
+                }
+            };
+            let (mut held, mut sent, mut again) = (held, sent, false);
+            for (file, (part, outcome)) in together.iter().zip(outcomes) {
                 let name = &file.path;
-                let found = match compared {
-                    Ok(Some(found)) => found,
-                    Ok(None) => {
-                        in_vain = left_to_compare_in_vain(in_vain, false);
-                        left.push(name.clone());
-                        continue;
-                    }
-                    Err(_) => {
-                        left.push(name.clone());
-                        // Nor would an end that is gone answer for the files after this one.
-                        left.extend(std::mem::take(&mut files).iter().map(|f| f.path.clone()));
-                        continue;
-                    }
-                };
-                in_vain = left_to_compare_in_vain(in_vain, true);
-                let (base, bytes) = (meter.bytes_base, meter.attempt_bytes);
-                meter.current = Some(name.clone());
-                let mut accepted = false;
-                let outcome = self
-                    .send_file(
-                        &found.from,
-                        &found.to,
-                        &found.source,
-                        found.partial,
-                        found.ranges.as_deref(),
-                        IfExists::Replace,
-                        meter,
-                        &mut accepted,
-                    )
-                    .await;
                 match outcome {
-                    Ok((_, _, placed)) => {
+                    Changed::Placed(placed) => {
+                        held += part.bytes_base;
+                        sent += part.attempt_bytes;
                         done.files += 1;
                         done.verified_files.push(name.clone());
                         let meta = PlacedFileMeta {
@@ -2925,23 +2921,63 @@ impl Transfer<'_> {
                             mtime: placed.mtime,
                         };
                         done.placed_meta.insert(name.clone(), meta);
+                        continue;
                     }
-                    // An end may take longer to put a huge file together than it is waited for.
-                    // Packing has no such wait.
-                    Err(error)
-                        if is_sent_whole_after(&error, accepted)
-                            || error.code == ErrorCode::Timeout =>
-                    {
-                        meter.again(base, bytes);
-                        left.push(name.clone());
+                    Changed::InVain => in_vain += 1,
+                    Changed::NotSent => again = true,
+                    // Nor would an end that is gone answer for the files after this one.
+                    Changed::EndGone => {
+                        left.extend(std::mem::take(&mut files).iter().map(|f| f.path.clone()));
                     }
-                    Err(error) => return Err(error),
+                    Changed::Failed(error) => return Err(error),
                 }
+                left.push(name.clone());
+            }
+            if again {
+                meter.again(held, sent);
+            } else {
+                meter.stands_at(held, sent);
             }
         }
         // What was sent in vain was sent all the same.
-        done.bytes = self.sent.bytes.load(Ordering::Relaxed) - sent_before;
+        done.bytes = self.sent.progress().1 - all_before;
         Ok((done, left))
+    }
+
+    /// Compares one of those files and sends it when that pays. Gives a count of its own of what was
+    /// sent of it, as others are sent at the same time.
+    async fn changed_file(&self, from: &End, to: &End, file: &Entry) -> (Meter<'_>, Changed) {
+        let mut meter = Meter::quiet(self.sent);
+        let found = match self.compare(from, to, file).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return (meter, Changed::InVain),
+            Err(_) => return (meter, Changed::EndGone),
+        };
+        let mut accepted = false;
+        let outcome = self
+            .send_file(
+                &found.from,
+                &found.to,
+                &found.source,
+                found.partial,
+                found.ranges.as_deref(),
+                IfExists::Replace,
+                &mut meter,
+                &mut accepted,
+            )
+            .await;
+        let outcome = match outcome {
+            Ok((_, _, placed)) => Changed::Placed(placed),
+            // An end may take longer to put a huge file together than it is waited for. Packing has no
+            // such wait.
+            Err(error)
+                if is_sent_whole_after(&error, accepted) || error.code == ErrorCode::Timeout =>
+            {
+                Changed::NotSent
+            }
+            Err(error) => Changed::Failed(error),
+        };
+        (meter, outcome)
     }
 
     /// Finds out what has to be sent of a file of a tree that the destination holds another version
@@ -2984,8 +3020,9 @@ impl Transfer<'_> {
         let ranges = self
             .changed_blocks(&source, &to, &there, partial.unwrap_or(0))
             .await;
+        let to_send = left_to_send(file.size, partial.unwrap_or(0), ranges.as_deref());
         Ok(
-            (ranges.is_some() || partial.is_some()).then_some(ChangedFile {
+            (file.size - to_send >= LEAST_SAVED_IN_TREE).then_some(ChangedFile {
                 from,
                 to,
                 source,
@@ -3276,6 +3313,7 @@ impl Transfer<'_> {
                 let (new, old) = (*listed.get(name)?, dest_listed.get(name)?);
                 (new.kind == EntryKind::File
                     && old.kind == EntryKind::File
+                    && new.size.min(old.size) >= LEAST_SAVED_IN_TREE
                     && is_worth_comparing(new.size, old.size, 0))
                 .then_some(new)
             };
@@ -3942,6 +3980,19 @@ fn left_in_place(error: ErrorBody, extras: usize, machine: &str) -> ErrorBody {
     error
 }
 
+/// What became of a file of a tree that is sent by itself if that pays.
+enum Changed {
+    Placed(PutDone),
+    /// Comparing it was for nothing.
+    InVain,
+    /// An end did not answer for it.
+    EndGone,
+    /// It is to be packed, as its changed blocks did not do.
+    NotSent,
+    /// And the transfer with it.
+    Failed(ErrorBody),
+}
+
 /// A file of a tree that is sent like a single one: where it is at both ends, what the source said of
 /// it, and what of it is there already or has to be sent.
 struct ChangedFile {
@@ -4169,16 +4220,6 @@ fn compared_at_once(files: &[&Entry]) -> usize {
         })
         .count()
         .max(1)
-}
-
-/// How many more files of a tree may be compared in vain after one that was or was not `worth` it, when
-/// it was `left` before. One that was makes up for two that were not, so comparing goes on where at
-/// least every third is.
-fn left_to_compare_in_vain(left: usize, worth: bool) -> usize {
-    match worth {
-        true => (left + 2).min(MOST_COMPARED_IN_VAIN),
-        false => left.saturating_sub(1),
-    }
 }
 
 /// Whether enough of a file of `size` is left to send from `offset` on, and its older version is
@@ -5494,7 +5535,7 @@ struct Meter<'a> {
 }
 
 impl<'a> Meter<'a> {
-    #[cfg(test)]
+    /// Counts and tells nobody.
     fn quiet(sent: &'a Sent) -> Meter<'a> {
         let now = Instant::now();
         Meter {
@@ -5545,6 +5586,7 @@ impl<'a> Meter<'a> {
     fn one_file(&mut self, held: u64) {
         self.tar = None;
         self.bytes_base = self.bytes_base.saturating_add(held);
+        self.sent.held.fetch_add(held, Ordering::Relaxed);
         if self.attempt_bytes == 0 {
             // Opening both ends, and comparing, is not part of the rate.
             self.started = Instant::now();
@@ -5555,6 +5597,16 @@ impl<'a> Meter<'a> {
     /// What passes next is an archive.
     fn archive(&mut self) {
         self.tar = Some(TarCounter::default());
+    }
+
+    /// Tells how far several files are that are sent at the same time, each with a meter of its own.
+    fn stands_at(&mut self, bytes_base: u64, attempt_bytes: u64) {
+        if self.attempt_bytes == 0 {
+            self.started = Instant::now();
+        }
+        self.bytes_base = bytes_base;
+        self.attempt_bytes = attempt_bytes;
+        self.emit(false);
     }
 
     /// Goes back to what `bytes_base` and `attempt_bytes` were before a file that is sent once more.
@@ -6285,10 +6337,10 @@ mod tests {
     fn a_few_files_are_compared_at_once_and_big_ones_alone() {
         const MIB: u64 = 1024 * 1024;
         for (sizes, together) in [
-            (&[10, 10, 10, 10, 10][..], 4),
-            (&[200, 56, 10], 2),
-            (&[4096, 10], 1),
-            (&[10], 1),
+            (&[40; 9][..], 8),
+            (&[400, 112, 40], 2),
+            (&[4096, 40], 1),
+            (&[40], 1),
         ] {
             let files: Vec<Entry> = sizes
                 .iter()
@@ -6304,19 +6356,6 @@ mod tests {
                 .collect();
             let files: Vec<&Entry> = files.iter().collect();
             assert_eq!(compared_at_once(&files), together, "{sizes:?}");
-        }
-    }
-
-    #[test]
-    fn a_tree_is_compared_on_while_every_third_file_is_worth_it() {
-        // How many files are compared when one of every so many is worth it, the first among them.
-        for (every, compared) in [(1, 1000), (3, 1000), (4, 24), (5, 15), (1000, 9)] {
-            let mut left = MOST_COMPARED_IN_VAIN;
-            let stopped = (0..1000).find(|at| {
-                left = left_to_compare_in_vain(left, at % every == 0);
-                left == 0
-            });
-            assert_eq!(stopped.map_or(1000, |at| at + 1), compared, "{every}");
         }
     }
 
