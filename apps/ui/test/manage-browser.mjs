@@ -160,8 +160,14 @@ manageTest('a machine is added, gets Legion over SSH, and can be removed', {}, a
   await sheet.getByText('Where is it?').waitFor();
   await page.keyboard.press('Escape');
   await sheet.waitFor({ state: 'detached' });
+  await fail(page, 'fleet.ping');
   await button('Add desk').click();
   await button('Add', sheet).click();
+  // Nobody has tried to reach it, so nothing is said about that.
+  await sheet.getByRole('heading', { name: 'desk is added', exact: true }).waitFor();
+  await fail(page);
+  await button('Try again', sheet).click();
+  await sheet.getByRole('heading', { name: 'desk is added but does not answer' }).waitFor();
   await button('Install Legion', sheet).click();
   await sheet.getByText('desk is ready').waitFor();
   await button('Done', sheet).click();

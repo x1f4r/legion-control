@@ -277,12 +277,18 @@ function MachineForm({ form, taken, mayAdd, locked, onRemove, onClose, onSave, o
 function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
   const [state, setState] = useState({ phase: 'ping' });
   const alive = useRef(true);
+  const titleOf = ({ phase, tried, unasked, error }) => {
+    if (phase === 'ping') return `Reaching ${name}…`;
+    if (phase === 'install') return `Installing Legion on ${name}…`;
+    if (phase === 'ready') return `${name} is ready`;
+    // What `node` did not do or say is no word about the new machine.
+    if (unasked || error?.unsure) return `${name} is added`;
+    return tried ? `Legion was not installed on ${name}` : `${name} is added but does not answer`;
+  };
   function put(next) {
     if (alive.current) setState(next);
     else if (next.phase === 'ready') sayLate(`${name} is ready.`);
-    else if (next.phase === 'silent') {
-      sayLate(next.tried ? `Legion was not installed on ${name}.` : `${name} is added but does not answer.`, next.error);
-    }
+    else if (next.phase === 'silent') sayLate(`${titleOf(next)}.`, next.error);
   }
   const probe = async () =>
     (await readFrom(link, node, 'fleet.ping', { machines: [name], timeout_s: 15 }))?.results?.[0];
@@ -292,7 +298,7 @@ function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
       const answer = await probe();
       put(answer?.reachable ? { phase: 'ready', version: answer.version } : { phase: 'silent', error: answer?.error });
     } catch (error) {
-      put({ phase: 'silent', error });
+      put({ phase: 'silent', error, unasked: true });
     }
   }
   async function install() {
@@ -315,16 +321,8 @@ function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
   }, []);
 
   const busy = state.phase === 'ping' || state.phase === 'install';
-  const title =
-    state.phase === 'ping'
-      ? `Reaching ${name}…`
-      : state.phase === 'install'
-        ? `Installing Legion on ${name}…`
-        : state.phase === 'ready'
-          ? `${name} is ready`
-          : `${name} is added but does not answer`;
   return html`
-    <${Sheet} title=${title} onClose=${onClose} className="manage-sheet">
+    <${Sheet} title=${titleOf(state)} onClose=${onClose} className="manage-sheet">
       <div class="manage-join" role="status">
         ${busy ? html`<p>${state.phase === 'install' ? 'This can take a minute.' : 'Up to 15 seconds.'}</p>` : null}
         ${state.phase === 'ready' ? html`<p>It runs Legion ${state.version}.${maySync ? ' Share your settings so the other machines know it too.' : ''}</p>` : null}
@@ -332,7 +330,7 @@ function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
         ${(state.problems || []).map((p, i) => html`<${Notice} key=${i} error=${p} kind="neutral" />`)}
         ${state.phase === 'silent'
           ? html`
-              ${state.error ? html`<${Notice} error=${{ ...state.error, machine: null }} technical=${true} />` : null}
+              ${state.error ? html`<${Notice} error=${state.unasked ? state.error : { ...state.error, machine: null }} technical=${!state.unasked} />` : null}
               ${state.tried || !mayInstall ? null : html`<p>If Legion is not on it yet, it can be installed over SSH.</p>`}
             `
           : null}
