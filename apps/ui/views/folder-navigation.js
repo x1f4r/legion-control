@@ -14,9 +14,9 @@ export function SelectSlot({ onSelect, selecting }) {
 
 /**
  * The folders above this one. The title already names the folder itself, so the path does not:
- * at a machine's home only the machine is left to say.
+ * at a machine's home only the machine is left to say, and inside that machine's own screen nothing.
  */
-export function FolderPath({ machine, path, crumbs, onNavigate, onSelect = null, selecting = false, withSelect = true }) {
+export function FolderPath({ machine, path, crumbs, onNavigate, onSelect = null, selecting = false, withSelect = true, inMachine = false }) {
   const trail = useRef(null);
   useLayoutEffect(() => {
     const el = trail.current;
@@ -33,7 +33,7 @@ export function FolderPath({ machine, path, crumbs, onNavigate, onSelect = null,
     };
   }, [machine, path, selecting, Boolean(onSelect)]);
   const parent = parentFilePath(path);
-  const above = crumbs.slice(0, -1);
+  const above = crumbs.slice(0, -1).filter((crumb) => !(inMachine && crumb.isMachine));
   // The machine and its home are one place. Only one of them is a link.
   const homeFollows = crumbs[1]?.label === 'Home' || crumbs[1]?.label === '~';
   return html`

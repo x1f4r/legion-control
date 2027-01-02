@@ -553,11 +553,13 @@ export function SendToSheet({
     class: dest === value ? 'row picked' : 'row',
     label: html`
       ${lead}
-      <span class="body">
-        <span class="title">${name}</span>
-        ${sub ? html`<span class="sub">${sub}</span>` : null}
+      <span class="row-pair name-pair">
+        <span class="body">
+          <span class="title">${name}</span>
+          ${sub ? html`<span class="sub">${sub}</span>` : null}
+        </span>
+        ${fact ? html`<span class="row-fact">${fact}</span>` : null}
       </span>
-      ${fact ? html`<span class="row-fact">${fact}</span>` : null}
       <span class="check" aria-hidden="true"></span>
     `,
   });

@@ -146,6 +146,10 @@
 
 .row-fact:empty { display: none; }
 
+/* A file's name is cut to fit, so it says how much room it keeps before the fact goes below it. */
+.name-pair { align-items: center; }
+.name-pair > :first-child { flex-basis: 5.5em; }
+
 .row-path {
   flex: 0 1 auto;
   min-width: 0;
@@ -517,6 +521,17 @@
   .folder-trail a {
     justify-content: center;
     min-width: var(--tap);
+  }
+}
+
+@container shell (max-width: 819px) and (max-height: 420px) {
+  .where {
+    margin-bottom: 0;
+    padding-bottom: 0;
+  }
+
+  @media (pointer: coarse) {
+    .where { --folder-tap: 44px; }
   }
 }
 
