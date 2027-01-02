@@ -439,6 +439,32 @@ class TransferForegroundService : Service() {
       runCatching { nm.cancel(batchNotificationId(batch)) }
     }
 
+    /** Batch [batch]'s Retry reached nobody, as Legion was not running. */
+    fun askToOpenForBatch(context: Context, batch: String) =
+      askToOpen(context, batchNotificationId(batch))
+
+    /** Pause, Resume or Cancel reached nobody, as Legion was not running. */
+    fun askToOpenForTransfers(context: Context) =
+      askToOpen(context, ONGOING_NOTIFICATION_ID, PAUSED_NOTIFICATION_ID)
+
+    /**
+     * Shows notifications [ids] again without their buttons. A tap on one opens Legion, which a
+     * button's receiver may not do.
+     */
+    private fun askToOpen(context: Context, vararg ids: Int) {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        ?: return
+      for (shown in nm.activeNotifications) {
+        if (shown.id !in ids) continue
+        val notification = Notification.Builder.recoverBuilder(context, shown.notification)
+          .setActions()
+          .setContentText("Open Legion to continue.")
+          .setOnlyAlertOnce(true)
+          .build()
+        notifySafely(context, nm, shown.id, notification)
+      }
+    }
+
     private fun batchNotificationId(batch: String): Int =
       BATCH_NOTIFICATION_BASE + (batch.hashCode() and 0x7FFF)
 
