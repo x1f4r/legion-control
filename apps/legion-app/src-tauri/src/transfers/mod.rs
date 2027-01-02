@@ -786,15 +786,6 @@ struct TransferRecord {
     pub cached_open: bool,
 }
 
-impl TransferRecord {
-    /// True for an upload that has no byte left to send.
-    fn all_sent(&self) -> bool {
-        self.transfer.direction == TransferDirection::Upload
-            && self.upload_started
-            && self.transfer.bytes_done >= self.transfer.bytes_total
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedQueue {
     #[serde(default = "default_queue_version")]
@@ -3192,7 +3183,7 @@ impl TransferManager {
                             rec.transfer.rate = None;
                             rec.transfer.finished = Some(now_rfc3339_utc());
                             rec.transfer.error = Some(TransferError::from(&err));
-                            rec.transfer.unsure = rec.answer_missing && rec.all_sent();
+                            rec.transfer.unsure = rec.answer_missing;
                             rec.open_after_done = false;
                             delete_part = rec.transfer.direction == TransferDirection::Download;
                             if delete_part {
@@ -3869,6 +3860,7 @@ impl TransferManager {
                 rec.transfer.name = name.to_owned();
                 rec.remote_path_resolved = true;
                 rec.upload_started = false;
+                rec.answer_missing = false;
             }
         }
         self.persist_locked_snapshot();
@@ -4141,6 +4133,7 @@ impl TransferManager {
             // sending bytes so an updater close or crash that loses the final `ok` reply checks
             // `verify_uploaded_destination` on restart instead of re-uploading or duplicating.
             self.mark_upload_started(id);
+            self.set_answer_missing(id, false);
             sent_any_bytes = true;
             self.update_progress(id, resume_offset, total_size, None);
             self.maybe_broadcast_progress();
@@ -4430,7 +4423,9 @@ impl TransferManager {
             () = cancel.cancelled() => return Err(WorkerStop::Interrupted),
             timed = tokio::time::timeout(self.stall_timeout, asked) => timed.ok().flatten(),
         };
-        self.set_answer_missing(id, there.is_none());
+        if there.is_some() {
+            self.set_answer_missing(id, false);
+        }
         Ok(there == Some(true))
     }
 
@@ -4497,7 +4492,7 @@ impl TransferManager {
         let rec = guard.items.iter().find(|r| r.transfer.id == id)?;
         let unknown = rec.transfer.state == TransferState::Cancelling
             && rec.finalized_hash.is_none()
-            && rec.all_sent();
+            && rec.answer_missing;
         let hash = rec.transfer.hash.clone().filter(|_| unknown)?;
         Some((rec.clone(), hash))
     }
@@ -5396,6 +5391,15 @@ mod tests {
         active_streams: AtomicUsize,
         max_concurrent_observed: AtomicUsize,
         opened_get_streams: AtomicUsize,
+    }
+
+    impl MockRemoteState {
+        /// Files arrive from now on, but nothing says so.
+        pub(super) fn lose_every_answer(&mut self) {
+            self.cancel_after_put_commit = true;
+            self.hold_hash = true;
+            self.advertise_cap_if_exists = false;
+        }
     }
 
     struct MockStreamOpener {
@@ -10240,6 +10244,31 @@ mod tests {
                 mgr.shutdown();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_the_machine_said_is_not_there_is_not_asked_about_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            cancel_after_put_commit: true,
+            ..MockRemoteState::default()
+        }));
+        let other = "/home/me/photo.jpg".to_owned();
+        let hash = "blake3:another".to_owned();
+        remote.lock().unwrap().override_hash.insert(other, hash);
+        let (mgr, _, id) = upload_without_an_answer(dir.path(), &remote).await;
+        let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+        assert_eq!((ended.state, ended.unsure), (TransferState::Failed, false));
+        remote.lock().unwrap().hold_hash = true;
+        let ended = mgr
+            .control(&id, TransferControlAction::Cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            (ended.state, ended.unsure),
+            (TransferState::Cancelled, false)
+        );
+        mgr.shutdown();
     }
 
     #[tokio::test]

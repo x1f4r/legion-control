@@ -453,7 +453,11 @@ impl TransferManager {
         let mut orphan_ids: Vec<String> = Vec::new();
         for t in latest_attempts(&guard.items) {
             let Some((id, _)) = share_of(t) else { continue };
-            let unfinished = !matches!(t.state, TransferState::Done | TransferState::Cancelled);
+            // One still cancelling was called off before the app ended.
+            let unfinished = !matches!(
+                t.state,
+                TransferState::Done | TransferState::Cancelled | TransferState::Cancelling
+            );
             if unfinished
                 && t.batch.is_some()
                 && !reg.discarded.contains(id)
@@ -764,9 +768,11 @@ impl TransferManager {
     pub(super) fn settle_batches_locked(&self, items: &[TransferRecord]) -> Vec<BatchNotice> {
         let mut reg = lock(&self.shares);
         // A batch is open while any member is unfinished, including one resumed from Activity.
+        // Cancelling a member of a batch that has ended does not open it again.
         for rec in items {
             if let Some(batch) = &rec.transfer.batch
                 && !rec.transfer.state.is_terminal()
+                && rec.transfer.state != TransferState::Cancelling
                 && !reg.open_batches.contains(batch)
             {
                 reg.open_batches.insert(batch.clone());
@@ -1154,12 +1160,13 @@ mod tests {
         let remote = Arc::new(std::sync::Mutex::new(MockRemoteState::default()));
         remote.lock().unwrap().advertise_cap_if_exists = true;
         let platform = Arc::new(SharePlatform::default());
-        let mgr = TransferManager::with_options(
+        let mgr = TransferManager::with_timeouts(
             dir.path(),
             Arc::new(MockBackend::new(Arc::clone(&remote))),
             Arc::new(PlatformHandle(Arc::clone(&platform))),
             2,
             retry_window,
+            retry_window.max(Duration::from_secs(1)),
         );
         Harness {
             dir_path: dir.path().to_path_buf(),
@@ -1526,6 +1533,59 @@ mod tests {
         assert!(restarted.shares_in_use().is_empty());
         restarted.recover_orphaned_shares();
         assert!(lock(&restarted.shares).shares.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_what_had_ended_says_nothing_again_and_brings_no_share_back() {
+        let h = harness_with_window(Duration::from_millis(200));
+        offer_share(
+            &h,
+            "s-c",
+            &[("a.txt", Some(data(30, 1))), ("b.txt", Some(data(40, 2)))],
+        );
+        h.mgr.share_pending().await.unwrap();
+        // Both arrive, and the machine never says so.
+        h.remote.lock().unwrap().lose_every_answer();
+        let sent = h
+            .mgr
+            .share_send("s-c", "tower".into(), FOLDER.into())
+            .await
+            .unwrap();
+        let ended = wait_all_terminal(&h.mgr, &sent.ids).await;
+        assert!(ended.iter().all(|t| t.unsure), "{ended:?}");
+        let notices = || h.platform.notices.lock().unwrap().len();
+        wait_until("the notice", || notices() == 1).await;
+
+        let cancel = async |n: usize, app_ends: bool| {
+            let (mgr, id) = (Arc::clone(&h.mgr), sent.ids[n].clone());
+            let asking =
+                tokio::spawn(async move { mgr.control(&id, TransferControlAction::Cancel).await });
+            wait_until("the cancel", || {
+                let list = h.mgr.list();
+                let found = list.iter().find(|t| t.id == sent.ids[n]);
+                found.unwrap().state == TransferState::Cancelling
+            })
+            .await;
+            if app_ends {
+                h.mgr.shutdown();
+            }
+            asking.await.unwrap().unwrap().state
+        };
+        assert_eq!(cancel(0, false).await, TransferState::Cancelled);
+        assert_eq!(
+            notices(),
+            1,
+            "the other one failed before, and that was said"
+        );
+
+        // The app ends while the machine is asked about the other one.
+        assert_eq!(cancel(1, true).await, TransferState::Cancelling);
+        let restarted = TransferManager::load_or_new(
+            &h.dir_path,
+            Arc::new(MockBackend::new(Arc::clone(&h.remote))),
+            Arc::new(PlatformHandle(Arc::clone(&h.platform))),
+        );
+        assert_eq!(restarted.share_pending().await.unwrap(), None);
     }
 
     #[tokio::test]
