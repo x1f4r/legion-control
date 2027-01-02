@@ -51,7 +51,7 @@ export function AgentsScreen(props) {
       ${withAgents.map(
         ({ machine, agents }) => html`
           <section key=${machine}>
-            <p class="label">${machine}</p>
+            <h2 class="label">${machine}</h2>
             <div class="list">
               ${agents.map((a) => {
                 const connected = a.registered === 'yes';

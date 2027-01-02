@@ -612,7 +612,7 @@ export function InvitePage({
 
       ${roleProp
         ? html`
-            <p class="label">${many ? 'Access to all your machines' : 'Access'}</p>
+            <h2 class="label">${many ? 'Access to all your machines' : 'Access'}</h2>
             ${rolesRefused
               ? html`
                   <${Notice}

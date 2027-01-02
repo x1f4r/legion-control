@@ -91,7 +91,7 @@ export function CustomToolsScreen(props) {
       ${groups.map(
         ({ machine, tools, broken }) => html`
           <section key=${machine}>
-            <p class="label">${machine}</p>
+            <h2 class="label">${machine}</h2>
             <div class="list">
               ${tools.map(
                 (t) => html`

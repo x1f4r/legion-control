@@ -1022,7 +1022,7 @@ export function ResultView({ value, title = 'Result' }) {
   return html`
     <div>
       <div class="result-head">
-        <p class="label">${title}</p>
+        <h2 class="label">${title}</h2>
         <div class="result-tools">
           <button
             type="button"
@@ -1041,7 +1041,7 @@ export function ResultView({ value, title = 'Result' }) {
           ? fanOutEntries(value).map(
               (entry) => html`
                 <div key=${entry.machine}>
-                  <p class="label">${entry.machine}</p>
+                  <h2 class="label">${entry.machine}</h2>
                   ${entry.ok
                     ? html`<div class="list"><${ResultNode} node=${classifyResult(entry.value)} /></div>`
                     : html`<${Notice} error=${entry.error} />`}

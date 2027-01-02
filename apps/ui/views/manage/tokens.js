@@ -77,7 +77,7 @@ export function TokensScreen(props) {
       ${groups.map(
         ({ machine, tokens }) => html`
           <section key=${machine}>
-            <p class="label">${machine}</p>
+            <h2 class="label">${machine}</h2>
             <div class="list">
               ${tokens.map(
                 (t) => html`

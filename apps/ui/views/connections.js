@@ -252,7 +252,7 @@ function MachinePage({
               <${Facts} rows=${identityRows(change)} />
               ${conflicts.length > 0
                 ? html`
-                    <p class="label">Conflicting reports</p>
+                    <h2 class="label">Conflicting reports</h2>
                     <${Facts}
                       rows=${conflicts.map((c) => [
                         c.reported_by,
@@ -574,7 +574,7 @@ function DevicePage({
               </label>
               ${canSetRole && state.kind !== 'approve'
                 ? html`
-                    <p class="label">${others.length > 0 ? 'Access to all your machines' : 'Access'}</p>
+                    <h2 class="label">${others.length > 0 ? 'Access to all your machines' : 'Access'}</h2>
                     <${RoleChoice}
                       options=${options}
                       value=${role}

@@ -52,7 +52,7 @@ export function HistoryScreen({ item = null, capsStore, snapshot, tools, technic
       ${groupByDay(rows.slice(0, limit)).map(
         (group) => html`
           <section key=${group.day}>
-            <p class="label">${group.label}</p>
+            <h2 class="label">${group.label}</h2>
             <div class="list">
               ${group.rows.map(
                 (row) => html`<${HistoryRow} key=${row.id} row=${row} where=${many && !machine} technical=${technical}

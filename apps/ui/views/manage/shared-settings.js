@@ -173,7 +173,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
       ${(sum?.machines || []).map(
         ({ machine, rows }) => html`
           <section key=${machine}>
-            <p class="label">${sum.here} and ${machine}</p>
+            <h2 class="label">${sum.here} and ${machine}</h2>
             <div class="list">
               ${rows.map((row) => {
                 const id = `${machine}:${row.document}`;

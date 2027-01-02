@@ -131,7 +131,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
         ? error ? null : html`<${Waiting} rows=${2}>Looking on your tailnet…<//>`
         : nearby.length > 0
           ? html`
-              <p class="label">On your tailnet</p>
+              <h2 class="label">On your tailnet</h2>
               <div class="list">
                 ${nearby.map(
                   (c) => html`
@@ -164,7 +164,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
 
       ${listed?.length
         ? html`
-            <p class="label">In the fleet</p>
+            <h2 class="label">In the fleet</h2>
             <div class="list">
               ${listed.map((m) => {
                 const body = html`

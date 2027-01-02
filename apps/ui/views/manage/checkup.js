@@ -100,7 +100,7 @@ export function CheckupScreen(props) {
       ${troubled.map(
         ({ machine, findings }) => html`
           <section key=${machine}>
-            <p class="label">${machine}</p>
+            <h2 class="label">${machine}</h2>
             <div class="list">
               ${findings.map((check) => {
                 const id = `${machine}:${check.id || check.name}`;
@@ -150,7 +150,7 @@ export function CheckupScreen(props) {
               ${sum.machines.map(
                 ({ machine, checks }) => html`
                   <section key=${machine}>
-                    <p class="label">${machine}</p>
+                    <h2 class="label">${machine}</h2>
                     <dl class="manage-facts">
                       ${checks.map(
                         (check, i) => html`

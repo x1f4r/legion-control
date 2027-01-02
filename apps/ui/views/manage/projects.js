@@ -134,7 +134,7 @@ export function AddProjectScreen(props) {
         ? shown?.reachable || (shown?.asking && !shown.unanswered) ? html`<${Waiting}>Looking for git folders…<//>` : null
         : fresh.length > 0
           ? html`
-              <p class="label label-row"><span>Found</span>${found.truncated ? html`<span class="label-fact">There may be more deeper down</span>` : null}</p>
+              <h2 class="label label-row"><span>Found</span>${found.truncated ? html`<span class="label-fact">There may be more deeper down</span>` : null}</h2>
               <div class="list">
                 ${fresh.map(
                   (p) => html`
@@ -167,7 +167,7 @@ export function AddProjectScreen(props) {
         : null}
       ${listed.length > 0
         ? html`
-            <p class="label">Already a project</p>
+            <h2 class="label">Already a project</h2>
             <div class="list">
               ${listed.map(
                 (p) => html`
