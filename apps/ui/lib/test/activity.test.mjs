@@ -263,6 +263,9 @@ test('transfer job and device transfer formatting uses plain words by default an
     deviceTransferProblem({ ...cancellingDl, error: null }, { deviceNoun: 'phone', technical: false }),
     'Removing what was copied.',
   );
+  assert.equal(deviceTransferProblem({ ...cancellingDl, direction: 'upload', error: null }), '', 'what was sent stays');
+  const inPart = { direction: 'upload', name: 'Trip', finished: '2026-07-01T14:16:00', unsent: { names: [], count: 22, total: 40 } };
+  for (const state of ['cancelled', 'failed']) assert.match(formatPastTransferLine({ ...inPart, state }), /, 18 of 40 sent$/);
   const cancellingProtocolErr = {
     ...cancellingDl,
     error: { code: 'unknown_tool', message: 'Unknown tool: fs.remove', machine: 'studio' },

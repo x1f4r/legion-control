@@ -517,7 +517,9 @@ export function formatDeviceTransferTitle(transfer, technical = false) {
 export function deviceTransferProblem(transfer, { deviceNoun = 'phone', technical = false } = {}) {
   const st = transfer?.state;
   if (st !== 'failed' && st !== 'cancelling') return '';
-  const fallback = st === 'failed' ? 'It stopped before it was done.' : 'Removing what was copied.';
+  let fallback = 'It stopped before it was done.';
+  // Of an upload, what has arrived stays.
+  if (st === 'cancelling') fallback = transfer.direction === 'upload' ? '' : 'Removing what was copied.';
   const { error } = transfer;
   if (!error) return fallback;
   const named =
@@ -525,11 +527,14 @@ export function deviceTransferProblem(transfer, { deviceNoun = 'phone', technica
   return plainErrorMessage(named, fallback, { technical, deviceNoun });
 }
 
-/** The line under a past device-side transfer: "14:16 from tower, 310 KB". */
+/** The line under a past device-side transfer: "14:16 from tower, 310 KB", "14:16, 18 of 40 sent". */
 export function formatPastTransferLine(transfer, technical = false) {
   const place = transfer?.direction !== 'upload' && transfer?.machine ? `from ${transfer.machine}` : '';
   const when = [formatClock(transfer?.finished || transfer?.created), place].filter(Boolean).join(' ');
-  if (transfer?.state !== 'done') return when;
+  if (transfer?.state !== 'done') {
+    const { unsent } = transfer || {};
+    return unsent ? `${when}, ${unsent.total - unsent.count} of ${unsent.total} sent` : when;
+  }
   const size = transfer.bytes_total;
   return [
     when,

@@ -94,18 +94,22 @@ export function mountMockShare(flags, base = {}) {
     outcome(machine, kind) {
       outcomes[machine] = kind;
     },
-    /** Names already on the machine, so a send saves them as "name (2).ext". */
-    exists(...names) {
-      for (const n of names) existing.add(n);
-    },
-    ids: () => (held?.sent ? [...held.sent.ids] : []),
-    items: () => queue.map((t) => ({ ...t })),
+    /**
+     * Changes what is sent as item `index`. `missing` is what a cancel leaves unsent of a folder:
+     * `{ names, count, total }`.
+     */
     patch(index, patch) {
       const id = held?.sent?.ids?.[index];
       const t = queue.find((q) => q.id === id);
       if (t) Object.assign(t, patch);
       emit();
     },
+    /** Names already on the machine, so a send saves them as "name (2).ext". */
+    exists(...names) {
+      for (const n of names) existing.add(n);
+    },
+    ids: () => (held?.sent ? [...held.sent.ids] : []),
+    items: () => queue.map((t) => ({ ...t })),
     patchAll(patch) {
       for (const id of held?.sent?.ids || []) {
         const t = queue.find((q) => q.id === id);
@@ -275,6 +279,7 @@ export function mountMockShare(flags, base = {}) {
         const t = queue.find((q) => q.id === mid);
         if (t && ['queued', 'running', 'paused'].includes(t.state)) {
           t.state = 'cancelled';
+          t.unsent = t.missing;
           t.rate = 0;
           t.finished = new Date().toISOString();
         }

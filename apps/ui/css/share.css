@@ -58,6 +58,11 @@
   padding: 4px calc(var(--pad) + var(--safe-right)) 16px calc(var(--pad) + var(--safe-left));
 }
 
+/* Without a bar the body ends at the edge of the screen. */
+.share:not(:has(.share-bar)) .share-body {
+  padding-bottom: calc(16px + var(--safe-bottom));
+}
+
 /* The summary is the same 72 px block in every state; an empty one keeps its place. */
 .share-summary {
   display: flex;

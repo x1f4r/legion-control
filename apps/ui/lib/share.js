@@ -153,12 +153,14 @@ export function shareOrderSettled(machines, capsFor = () => null) {
 
 /**
  * The machine selected when the screen opens: the direct-share machine, else the last machine
- * sent to, else the first reachable machine that can take files, else the first machine.
+ * sent to, else the first reachable machine that can take files, else the first machine. Which of
+ * several is the first shows once all have answered (`settled`), and null until then.
  */
-export function defaultShareMachine({ rows = [], memory = null, shortcutMachine = null } = {}) {
+export function defaultShareMachine({ rows = [], memory = null, shortcutMachine = null, settled = true } = {}) {
   const usable = (name) => rows.find((r) => r.name === name && r.available);
   if (shortcutMachine && usable(shortcutMachine)) return shortcutMachine;
   if (memory?.machine && usable(memory.machine)) return memory.machine;
+  if (!settled && rows.length > 1) return null;
   const reachable = rows.find((r) => r.available && r.status === 'on');
   if (reachable) return reachable.name;
   const able = rows.find((r) => r.available);
@@ -316,7 +318,8 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
       }, 0);
       return { ...base, kind: 'sending', preparing: true, preparedBytes };
     }
-    return { ...base, kind: 'sending', preparing: false, waiting: targetStatus === 'off' };
+    const stopping = active.length > 0 && active.every((t) => t.state === 'cancelling');
+    return { ...base, kind: 'sending', preparing: false, stopping, waiting: targetStatus === 'off' };
   }
 
   if (failed.length > 0) {
@@ -348,7 +351,8 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
     return { ...base, kind: 'failed', error: errorOf(failed[0]) };
   }
 
-  if (cancelled.length > 0) return { ...base, kind: 'stopped' };
+  // Of several things, a folder may have arrived in part.
+  if (cancelled.length > 0) return { ...base, kind: 'stopped', inPart: n > 1 && cancelled.some((t) => t.unsent) };
 
   const renamed = done.flatMap((t) => {
     const original = summary?.items?.[ids.indexOf(t.id)]?.name;
@@ -422,22 +426,19 @@ export function shareView(screen, ctx = {}) {
       if (screen.words) why = 'Legion can send files, not text or links.';
       else if (ctx.folders > 0) why = 'Legion can send files, not folders.';
       else if (ctx.ownFiles) why = `${listNames(ctx.unread || []) || 'This'} could not be read. Try again.`;
-      return problem('Nothing to send', why, [{ action: 'close', label: 'Close', primary: true }], nothing);
+      return problem('Nothing to send', why, [], nothing);
     }
     case 'no_machines':
       return problem('No machines yet', 'Pair a machine, then share again.', [
-        { action: 'close', label: 'Close' },
         { action: 'pair', label: 'Pair a machine', primary: true },
       ], nothing);
     case 'no_writable':
-      return problem(`No machine can take files from this ${noun}`, 'Its role on every machine is view only.', [
-        { action: 'close', label: 'Close', primary: true },
-      ], final);
+      return problem(`No machine can take files from this ${noun}`, 'Its role on every machine is view only.', [], final);
     case 'sending': {
       // Back hides it. The note says that it goes on.
       const hideBar = [{ action: 'cancel', label: 'Cancel' }];
       const notes = ctx.notifications === false
-        ? 'Notifications are off, so progress shows only here.'
+        ? 'You can leave. Progress is in Activity.'
         : 'You can leave. It keeps sending.';
       if (screen.preparing) {
         const pair = screen.sizeKnown ? formatBytePair(screen.preparedBytes || 0, screen.totalBytes) : '';
@@ -458,19 +459,20 @@ export function shareView(screen, ctx = {}) {
           announce: 'Preparing',
         });
       }
-      const title = screen.waiting ? `Waiting for ${machine}` : `Sending to ${machine}`;
+      let title = screen.waiting ? `Waiting for ${machine}` : `Sending to ${machine}`;
+      if (screen.stopping) title = 'Stopping';
       return Object.assign(view, {
         title,
         sentence: progressLine(screen),
         progress: screen.sizeKnown
           ? {
               value: (100 * screen.sentBytes) / screen.totalBytes,
-              quiet: false,
+              quiet: Boolean(screen.stopping),
               valueText: bytePairInWords(screen.sentBytes, screen.totalBytes),
             }
           : null,
-        detail: notes,
-        bar: hideBar,
+        detail: screen.stopping ? '' : notes,
+        bar: screen.stopping ? [{ ...hideBar[0], disabled: true }] : hideBar,
         back: 'hide',
         closeLabel: 'Hide',
         announce: title,
@@ -579,11 +581,9 @@ export function shareView(screen, ctx = {}) {
       );
     case 'gone':
       if (ctx.ownFiles) {
-        return problem('These files are no longer where they were', '', [{ action: 'close', label: 'Close', primary: true }], final);
+        return problem('These files are no longer where they were', '', [], final);
       }
-      return problem('These files can no longer be read', 'Share them again from the app you were in.', [
-        { action: 'close', label: 'Close', primary: true },
-      ], final);
+      return problem('These files can no longer be read', 'Share them again from the app you were in.', [], final);
     case 'partial':
       return problem(
         screen.k > 0 ? `${screen.k} of ${screen.n} sent` : `Only partly sent to ${machine}`,
@@ -593,14 +593,16 @@ export function shareView(screen, ctx = {}) {
           { action: 'retry', label: 'Try again', primary: true },
         ],
       );
-    case 'stopped':
+    case 'stopped': {
+      const stay = screen.k > 0 ? `${screen.k} of ${screen.n} were already sent and stay on ${machine}.` : '';
       return Object.assign(view, {
         title: 'Stopped',
-        sentence: screen.k > 0 ? `${screen.k} of ${screen.n} were already sent and stay on ${machine}.` : '',
+        sentence: screen.inPart ? `What was already sent stays on ${machine}.` : stay,
         bar: [{ action: 'done', label: 'Done', primary: true }],
         back: 'done',
         announce: 'Stopped',
       });
+    }
     case 'no_space':
       return problem(`Not enough space on this ${noun} to prepare ${screen.name || 'it'}`, '', [
         { action: 'cancel', label: 'Cancel' },
