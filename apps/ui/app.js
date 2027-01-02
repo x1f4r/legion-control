@@ -2862,11 +2862,36 @@ function App() {
     return () => window.removeEventListener('keydown', shortcut);
   }, [canJump, openJump]);
 
+  /** What the screen is called: in its heading, in the title of the window and for who cannot see it. */
+  function namePage() {
+    if (route.section === 'files') {
+      if (route.view === 'folder') {
+        return folderDisplayName(filesMeta.resolvedPath || route.path, {
+          technical: Boolean(settings.technical),
+          homePath: folderChanges.getHome(route.machine),
+        });
+      }
+      if (route.view === 'sync') return syncedFolder?.name || 'Synced folder';
+      return { search: 'Search', favourites: 'Favourites', recent: 'Recent' }[route.view] || 'Files';
+    }
+    if (route.section === 'machines') return route.machine || 'Machines';
+    if (route.section === 'activity') return 'Activity';
+    if (route.section === 'settings') return settingsPageTitle(route);
+    if (route.allTools) return route.tool || 'All tools';
+    return route.action ? findActionById(route.action, tools, allowedSet, nodeInfo?.whoami)?.title || 'Action' : 'Jump to';
+  }
+  const syncedFolder = route.view === 'sync' ? (filesMeta.syncFolders || []).find((f) => f.id === route.syncId) : null;
+  const pageName = namePage();
+  const windowTitle = !booting && linkState?.ready && !pairingOpen ? `${pageName}, Legion` : 'Legion';
+  useLayoutEffect(() => {
+    document.title = windowTitle;
+  }, [windowTitle]);
+
   /** The header of a place: its name, one fact when there is one worth saying, search and settings. */
-  function rootHeader(title, fact = null) {
+  function rootHeader(fact = null) {
     return html`
       <header class="top" data-tauri-drag-region>
-        <h1 data-tauri-drag-region>${title}${fact ? html`<small>${fact}</small>` : null}</h1>
+        <h1 data-tauri-drag-region>${pageName}${fact ? html`<small>${fact}</small>` : null}</h1>
         ${wide
           ? null
           : html`
@@ -2915,13 +2940,7 @@ function App() {
         `,
       });
     }
-    if (route.view === 'folder') {
-      const title = folderDisplayName(filesMeta.resolvedPath || route.path, {
-        technical: Boolean(settings.technical),
-        homePath: folderChanges.getHome(route.machine),
-      });
-      return subHeader(title, { isName: true, after: inFolderTitle ? banner : null });
-    }
+    if (route.view === 'folder') return subHeader(pageName, { isName: true, after: inFolderTitle ? banner : null });
     if (route.view === 'search') {
       const { count, machineCount, more } = filesSearchSummary;
       const where = route.machine
@@ -2929,19 +2948,16 @@ function App() {
         : machineCount > 0
           ? `on ${machineCount} ${machineCount === 1 ? 'machine' : 'machines'}`
           : null;
-      return subHeader('Search', { fact: where && count > 0 ? `${count}${more ? '+' : ''} found ${where}` : null });
+      return subHeader(pageName, { fact: where && count > 0 ? `${count}${more ? '+' : ''} found ${where}` : null });
     }
     if (route.view === 'sync') {
-      const folder = (filesMeta.syncFolders || []).find((f) => f.id === route.syncId);
-      const members = folder?.members?.length || 0;
-      return subHeader(folder?.name || 'Synced folder', {
+      const members = syncedFolder?.members?.length || 0;
+      return subHeader(pageName, {
         isName: true,
         fact: members > 0 ? `Kept in sync on ${members} machines` : null,
       });
     }
-    if (route.view === 'favourites') return subHeader('Favourites');
-    if (route.view === 'recent') return subHeader('Recent');
-    return rootHeader('Files');
+    return route.view === 'home' ? rootHeader() : subHeader(pageName);
   }
 
   function renderHeader() {
@@ -2965,25 +2981,16 @@ function App() {
     if (route.section === 'actions') {
       if (route.allTools) {
         const spec = route.tool ? (tools || []).find((t) => t.name === route.tool) : null;
-        return subHeader(route.tool || 'All tools', {
+        return subHeader(pageName, {
           after: spec ? html`<span class=${`chip fx ${spec.effect}`}>${spec.effect}</span>` : null,
         });
       }
-      if (route.action) {
-        const act = findActionById(route.action, tools, allowedSet, nodeInfo?.whoami);
-        return subHeader(act ? act.title : 'Action');
-      }
-      return subHeader('Jump to');
+      return subHeader(pageName);
     }
 
-    if (route.section === 'settings') return subHeader(settingsPageTitle(route), { isName: Boolean(route.item) });
-
-    if (route.section === 'activity') {
-      if (route.jobId) return subHeader('Activity');
-      return rootHeader('Activity');
-    }
-
-    return rootHeader('Machines', cutOff ? null : formatMachinesHeaderSubtitle(machines, { cachedAt: snapshot?.cachedAt ?? null }));
+    if (route.section === 'settings') return subHeader(pageName, { isName: Boolean(route.item) });
+    if (route.section === 'activity') return route.jobId ? subHeader(pageName) : rootHeader();
+    return rootHeader(cutOff ? null : formatMachinesHeaderSubtitle(machines, { cachedAt: snapshot?.cachedAt ?? null }));
   }
 
   function renderDock() {
@@ -3306,6 +3313,7 @@ function App() {
                 ${!inFolderTitle && banner}
                 <${ScrollContainer}
                   as="main"
+                  aria-label=${pageName}
                   containerRef=${mainRef}
                   place=${isWideSplitHost ? null : scrollPlace(route)}
                   className=${isPhoneCommand ? 'main command-stream' : isWideSplitHost ? 'main split-host' : 'main'}

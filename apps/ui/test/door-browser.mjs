@@ -39,7 +39,7 @@ const NEW_BUILD = 'f'.repeat(32);
 /**
  * A proxy such as Tailscale Serve in front of the door. `state.requests` lists what reaches it,
  * `state.down` makes it answer as it does when the door is not running, and `state.updated` stands
- * in for an updated Legion: another build id in every ETag, address and worker, and another title.
+ * in for an updated Legion: another build id in every ETag, address and worker, and a mark on its page.
  */
 async function startProxy(target) {
   const state = { requests: [], down: false, updated: false };
@@ -74,7 +74,7 @@ async function startProxy(target) {
       for await (const chunk of answer) chunks.push(chunk);
       let body = Buffer.concat(chunks);
       if (url === '/' || url === '/sw.js') {
-        body = Buffer.from(body.toString().replaceAll(build, NEW_BUILD).replace('<title>Legion', '<title>Updated'));
+        body = Buffer.from(body.toString().replaceAll(build, NEW_BUILD).replace('<html', '<html data-build="new"'));
       }
       const etag = answer.headers.etag?.replace(build, NEW_BUILD);
       res.writeHead(answer.statusCode, { ...answer.headers, etag, 'content-length': body.length });
@@ -221,13 +221,13 @@ doorTest('opens from what it kept, and never shows an old build while the machin
     tracker.setStep('the machine is back with another build: the page is the new one at once');
     await page.reload();
     await page.locator('a.machine', { hasText: 'tower' }).waitFor();
-    assert.equal(await page.title(), 'Updated');
+    assert.equal(await page.locator('html').getAttribute('data-build'), 'new');
     await workerReady(page, NEW_BUILD);
     await settle(page);
     proxy.state.down = true;
     await page.reload();
     await page.getByText('No machine can be reached right now.').filter({ visible: true }).waitFor();
-    assert.equal(await page.title(), 'Updated', 'Away again, it is the new one that opens');
+    assert.equal(await page.locator('html').getAttribute('data-build'), 'new', 'Away again, it is the new one that opens');
     proxy.state.down = false;
 
     tracker.setStep('removing the token removes what was kept');
