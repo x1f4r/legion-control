@@ -4356,7 +4356,7 @@ impl TransferManager {
                 }
                 self.update_progress(id, sent, total_size, current_rate);
                 self.maybe_broadcast_progress();
-                if sent < total_size && !self.take_place(id) {
+                if !self.take_place(id) && sent < total_size {
                     put.cancel();
                     self.wait_for_place(id, &mut retry_started, cancel).await?;
                     continue 'attempt;
@@ -4735,10 +4735,14 @@ impl TransferManager {
         }
         let started = *retry_started.get_or_insert_with(Instant::now);
         if started.elapsed() >= self.retry_window {
-            return match self.machine_of_begun_work(id) {
-                Some(machine) if !self.answers(&machine, cancel).await => Err(WorkerStop::Silent),
-                _ => Ok(false),
+            let Some(machine) = self.machine_of_begun_work(id) else {
+                return Ok(false);
             };
+            if !self.answers(&machine, cancel).await {
+                return Err(WorkerStop::Silent);
+            }
+            // It may be back only now, so it gets one more try.
+            return Ok(std::mem::replace(attempt, u32::MAX) != u32::MAX);
         }
         *attempt = attempt.saturating_add(1);
         let delay = match *attempt {
@@ -4757,24 +4761,21 @@ impl TransferManager {
         }
     }
 
-    /// The machine of `id` if it had begun to take or send something that is still unfinished.
+    /// The machine of `id` if it had begun with what is queued for it or took a part of this batch.
     fn machine_of_begun_work(&self, id: &str) -> Option<String> {
         let guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let machine = &guard
-            .items
-            .iter()
-            .find(|r| r.transfer.id == id)?
-            .transfer
-            .machine;
+        let own = &guard.items.iter().find(|r| r.transfer.id == id)?.transfer;
         let begun = guard.items.iter().any(|r| {
-            r.transfer.machine == *machine
-                && !r.transfer.state.is_terminal()
-                && (r.upload_started || r.transfer.bytes_done > 0)
+            r.transfer.machine == own.machine
+                && match r.transfer.state {
+                    TransferState::Done => own.batch.is_some() && r.transfer.batch == own.batch,
+                    state => state.is_active() && (r.upload_started || r.transfer.bytes_done > 0),
+                }
         });
-        begun.then(|| machine.clone())
+        begun.then(|| own.machine.clone())
     }
 
     async fn answers(&self, machine: &str, cancel: &CancellationToken) -> bool {
@@ -7857,6 +7858,54 @@ mod tests {
         assert_eq!(kept.state, TransferState::Paused);
         assert_eq!(kept.paused_reason, Some(PauseReason::User));
         mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_is_back_when_the_retries_end_gets_one_more_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, tower, _) = silent_tower_and_pi(dir.path());
+        {
+            let mut st = tower.lock().unwrap();
+            st.fail_first_gets = 0;
+            st.per_chunk_delay_ms = 200;
+        }
+        let id = download(&mgr, "tower", "a").await;
+        wait_for_entry(&mgr, &id, "a part", |t| t.bytes_done > 0).await;
+        let (err, cancel) = (no_answer_error(), CancellationToken::new());
+        let mut started = Instant::now().checked_sub(mgr.retry_window);
+        let mut attempt = 20;
+        for again in [true, false] {
+            let retry = mgr.should_retry(&id, &err, &mut started, &mut attempt, &cancel);
+            assert!(matches!(retry.await, Ok(now) if now == again));
+        }
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn only_what_has_begun_waits_for_a_silent_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, _, _) = silent_tower_and_pi(dir.path());
+        let add = |id: &str, batch: Option<&str>, state, bytes_done| {
+            let file = PickedUploadFile {
+                local_path: format!("/{id}"),
+                name: id.into(),
+                size: 9,
+                mime: None,
+            };
+            let batch = batch.map(str::to_owned);
+            let mut rec = new_upload_record(id.into(), "tower", "/up", file, "", false, batch);
+            rec.transfer.state = state;
+            rec.transfer.bytes_done = bytes_done;
+            mgr.state.lock().unwrap().items.push(rec);
+        };
+        add("sent", Some("one"), TransferState::Done, 9);
+        add("rest", Some("one"), TransferState::Running, 0);
+        add("paused", None, TransferState::Paused, 4);
+        add("other", None, TransferState::Running, 0);
+        assert!(mgr.machine_of_begun_work("rest").is_some());
+        assert_eq!(mgr.machine_of_begun_work("other"), None);
+        add("part", None, TransferState::Running, 4);
+        assert!(mgr.machine_of_begun_work("other").is_some());
     }
 
     #[tokio::test]

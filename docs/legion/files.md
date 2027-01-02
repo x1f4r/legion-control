@@ -605,7 +605,8 @@ another machine waits, and the open call ends after 45 seconds. The transfer the
 seconds. If the machine still gives no answer, the transfer goes back to the queue with its part and
 says "Waiting for tower"; Legion asks the machine every 30 seconds and goes on once it answers, also
 after a restart. Such waiting does not keep a closed app or Android's foreground service running. A
-transfer that had not begun, or whose machine answers but moves nothing, fails after the 90 seconds.
+transfer fails after the 90 seconds if nothing for that machine had begun, neither a queued file nor
+its own batch, or if the machine answers but moves nothing in one more try.
 
 ## The interface
 
