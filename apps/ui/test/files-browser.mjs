@@ -2487,9 +2487,12 @@ filesTabTest('a recent file tells its size and date as they are, not as they wer
     localStorage.setItem('legion.files.recent.v1', JSON.stringify([{ ...seen, openedAt: Date.now() - 86_400_000 }]));
   });
   await page.goto(`${server.url}/?mock=multi&again#/files/@recent`, { waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(() => window.__LEGION_MOCK_CALLS__?.some((call) => call.tool === 'fs.stat'));
+  const asked = (times) => page.waitForFunction((n) => window.__LEGION_MOCK_CALLS__?.filter((call) => call.tool === 'fs.stat').length >= n, times);
+  await asked(1);
   await page.waitForTimeout(300);
   await page.locator('.file-row', { hasText: 'notes.txt' }).click();
+  // Once opened it is asked again, as it may have changed since.
+  await asked(2);
   await page.locator('.viewer').getByRole('button', { name: 'More' }).click();
   const facts = await page.locator('.viewer-menu .sheet-sub').innerText();
   assert.match(facts, /^Text, 124 B, changed 1 h ago, on tower$/);

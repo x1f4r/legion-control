@@ -4935,6 +4935,8 @@ export function FilesView({
         size: entry.size,
         mtime: entry.mtime,
       });
+      // Its folder may know more by now, and it may change while it is open.
+      recentStatCacheRef.current.delete(`${machine}\0${entry.path}`);
       setRecentFiles(nextRecent);
       setViewerEntryCache({ machine, entry, siblings: siblings || folderEntries, moreSiblings });
       navigateHref(routeHref({ ...route, viewer: { machine, path: entry.path } }));

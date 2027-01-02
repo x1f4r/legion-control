@@ -2492,7 +2492,7 @@ export function FilesViewer({
         return renderFileCard(isExtensionlessProbe ? facts.join(', ') : "This isn't plain text.");
       }
       if (!activeText.first) return renderWaiting();
-      const readerKey = JSON.stringify([fileKey, activeText.first.size, effectiveEntry.mtime || null]);
+      const readerKey = JSON.stringify([fileKey, activeText.first.size]);
       return html`
         <${TextReader}
           key=${fileKey}

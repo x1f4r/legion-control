@@ -34,6 +34,14 @@ browserTest('Text reader: scroll, resize, scrub, resume and wrap at phone and de
     await scroll.waitFor();
     assert.equal(await slider.inputValue(), progress);
     assert.equal(await text.evaluate((el) => getComputedStyle(el).fontSize), '18px');
+    // Also from Recent, before the machine has said how the file is now.
+    await page.addInitScript(() => {
+      window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) => (tool === 'fs.stat' ? new Promise(() => {}) : null);
+    });
+    await page.goto(server.url + '/?mock&again#/files/@recent');
+    await open();
+    await scroll.waitFor();
+    assert.equal(await slider.inputValue(), progress);
     await scroll.focus();
     await page.keyboard.press('End');
     await page.getByText('100%', { exact: true }).waitFor();

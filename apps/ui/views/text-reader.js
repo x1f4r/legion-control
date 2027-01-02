@@ -149,8 +149,7 @@ export function TextReader({ first, positionKey, read, storage, prose, toolsOpen
   }
 
   useLayoutEffect(() => {
-    // A folder refresh can change mtime. Match saved positions to the opened
-    // revision, but keep the same mounted reader and its pages until navigation.
+    // Only once: what is read again beneath it never moves an open reader.
     const saved = settings.positions.find((item) => item?.key === positionKey)?.progress;
     if (Number.isFinite(saved) && saved > 0 && saved <= 1) {
       seek(saved);
