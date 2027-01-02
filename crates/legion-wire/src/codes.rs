@@ -181,3 +181,123 @@ pub fn claim_sign(seed: &[u8; 32], binding: &[u8; 32]) -> [u8; 64] {
 pub fn claim_ok(key: &PeerKey, binding: &[u8; 32], sig: &str) -> bool {
     hex::decode(sig).is_some_and(|sig| verify(key, CLAIM, &message(binding, key), &sig))
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::secret::contains_secret;
+
+    fn code() -> JoinCode {
+        JoinCode::new(
+            PeerKey::from_seed(&[1; 32]),
+            PeerKey::from_seed(&[2; 32]),
+            &[0xAB; 32],
+            1_800_000_000,
+            vec!["https://relay.example".to_owned()],
+            vec!["192.0.2.10:41414".to_owned()],
+        )
+    }
+
+    #[test]
+    fn a_line_survives_being_pasted_and_hides_its_seed() {
+        let code = code();
+        let line = code.to_line();
+        assert!(line.starts_with("legion-join-1."));
+        assert!(contains_secret(line.as_bytes()));
+        assert_eq!(JoinCode::parse(&line), Some(code.clone()));
+        let (front, back) = line.split_at(40);
+        assert_eq!(
+            JoinCode::parse(&format!(" {front}\r\n  {back}\n")),
+            Some(code.clone())
+        );
+        assert_eq!(*code.seed(), [0xAB; 32]);
+        assert!(!format!("{code:?}").contains("abab"));
+    }
+
+    #[test]
+    fn other_lines_are_refused() {
+        let line = code().to_line();
+        let with = |name: &str, value: Value| {
+            let mut json = serde_json::to_value(code()).unwrap();
+            json[name] = value;
+            line::write(PREFIX, &json)
+        };
+        assert_eq!(JoinCode::parse(&with("more", json!(1))), Some(code()));
+        for wrong in [
+            "",
+            "legion-join-1.",
+            "legion-join-1.!!",
+            &line[..line.len() - 5],
+            &line.replace("legion-join-1.", "legion-guest-1."),
+            &with("v", json!(2)),
+            &with("seed", json!("ab")),
+            &with("seed", json!("AB".repeat(32))),
+            &with("seed", json!(null)),
+            &with("fleet", json!("tower")),
+            &with("exp", json!(-1)),
+            &format!("legion-join-1.{}", "A".repeat(20_000)),
+        ] {
+            assert_eq!(JoinCode::parse(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_claim_belongs_to_one_key_and_one_connection() {
+        let (seed, binding) = ([7; 32], [4; 32]);
+        let claim = Claim::new(&seed, &binding);
+        assert_eq!(claim.key, PeerKey::from_seed(&seed));
+        assert!(claim.holds(&binding));
+        assert!(!claim.holds(&[5; 32]), "another connection");
+
+        let other = PeerKey::from_seed(&[8; 32]);
+        let of_other = Claim {
+            sig: Claim::new(&[8; 32], &binding).sig,
+            ..claim.clone()
+        };
+        assert!(!of_other.holds(&binding), "signed by another key");
+        let for_other = Claim {
+            key: other,
+            ..claim.clone()
+        };
+        assert!(!for_other.holds(&binding), "the key of somebody else");
+
+        // The same words signed for something else.
+        let words = message(&binding, &claim.key);
+        for (label, passes) in [(CLAIM, true), ("legion fleet list v1", false), ("", false)] {
+            let sig = hex::encode(&sign(&seed, label, &words));
+            assert_eq!(claim_ok(&claim.key, &binding, &sig), passes, "{label}");
+        }
+        for wrong in ["", "00", &claim.sig[1..], &claim.sig.to_uppercase()] {
+            assert!(!claim_ok(&claim.key, &binding, wrong), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_claim_says_what_it_comes_from() {
+        let guest = Claim::new(&[7; 32], &[4; 32]);
+        let form = json!({"v": 1, "key": guest.key, "sig": guest.sig});
+        assert_eq!(serde_json::to_value(&guest).unwrap(), form);
+        let machine = Claim {
+            machine: Some(ClaimMachine {
+                name: "laptop".to_owned(),
+                system: Some("linux".to_owned()),
+                door: Some(PeerKey::from_seed(&[9; 32])),
+                addrs: vec!["192.0.2.11:41414".to_owned()],
+            }),
+            ..guest.clone()
+        };
+        let phone = Claim {
+            enrol: Some(json!({"name": "phone"})),
+            ..guest.clone()
+        };
+        for claim in [guest, machine, phone] {
+            let text = serde_json::to_string(&claim).unwrap();
+            assert!(text.len() < crate::MAX_JOIN);
+            let read: Claim = serde_json::from_str(&text).unwrap();
+            assert_eq!(read, claim);
+            assert!(read.holds(&[4; 32]));
+        }
+    }
+}

@@ -232,3 +232,135 @@ impl FleetKey {
         sign_list(&self.0, list, owner)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secret::contains_secret;
+
+    /// Worked out by another program, as its key is.
+    const SHOWN: &str = "1110-03RY-5MY4-PPK9-F23S-D9DM-RF93-Z7XZ";
+
+    /// Every way in which a person or a program writes it.
+    fn forms() -> Vec<String> {
+        let plain = SHOWN.replace('-', "");
+        vec![
+            SHOWN.to_owned(),
+            SHOWN.to_lowercase(),
+            SHOWN.replace('-', " "),
+            SHOWN.replace('-', " - "),
+            plain.clone(),
+            plain.to_lowercase(),
+            SHOWN.replace('0', "O").replace('1', "I"),
+            SHOWN.replace('0', "o").replace('1', "l"),
+            plain.replacen('1', "L", 1).replacen('1', "i", 1),
+            format!("{}\r\n{}", &SHOWN[..20], &SHOWN[20..]),
+            plain.chars().map(|letter| format!("{letter} ")).collect(),
+        ]
+    }
+
+    #[test]
+    fn a_code_is_read_however_it_is_typed() {
+        for form in forms() {
+            let code = FleetCode::parse(&form).unwrap_or_else(|| panic!("{form:?}"));
+            assert_eq!(code.show().as_str(), SHOWN);
+        }
+        assert_eq!(
+            FleetCode::parse(SHOWN).unwrap().key().public().to_string(),
+            "7e6805e979d59c3a10372c57789c910f40a8a12e1b717cbca8f3f7e276299901"
+        );
+        let (one, two) = (FleetCode::new().unwrap(), FleetCode::new().unwrap());
+        assert_ne!(one.show().as_str(), two.show().as_str());
+        for code in [one, two] {
+            let shown = code.show();
+            assert_eq!(shown.len(), 39);
+            assert_eq!(FleetCode::parse(&shown).unwrap().show(), shown);
+        }
+    }
+
+    #[test]
+    fn one_wrong_letter_and_two_swapped_ones_are_noticed() {
+        let plain = SHOWN.replace('-', "").into_bytes();
+        let parse = |bytes: &[u8]| FleetCode::parse(std::str::from_utf8(bytes).unwrap());
+        for at in 0..plain.len() {
+            for other in ALPHABET {
+                let mut typed = plain.clone();
+                typed[at] = *other;
+                assert_eq!(parse(&typed).is_some(), *other == plain[at], "{at}");
+            }
+            let mut missing = plain.clone();
+            missing.remove(at);
+            assert!(parse(&missing).is_none());
+            let mut twice = plain.clone();
+            twice.insert(at, plain[at]);
+            assert!(parse(&twice).is_none());
+        }
+        for at in 1..plain.len() {
+            let mut swapped = plain.clone();
+            swapped.swap(at - 1, at);
+            assert_eq!(parse(&swapped).is_some(), swapped == plain, "{at}");
+        }
+        for wrong in [
+            "",
+            "-",
+            &SHOWN.replacen('1', "U", 1),
+            &SHOWN.replacen('1', "!", 1),
+            &SHOWN.replacen('1', "\u{661}", 1),
+            &format!("{SHOWN}-{SHOWN}"),
+            &"0".repeat(100_000),
+        ] {
+            assert!(FleetCode::parse(wrong).is_none());
+        }
+    }
+
+    #[test]
+    fn a_text_with_the_code_in_it_holds_a_secret() {
+        for form in forms() {
+            for text in [
+                form.clone(),
+                format!("the code is {form}, keep it"),
+                format!("{{\"code\":\"{}\"}}", form.escape_debug()),
+                format!("{{\"text\":\"one\\n{}\\ntwo\"}}", form.escape_debug()),
+                format!("code={form}."),
+                // Words before and behind it, which could belong to it as far as anybody can tell.
+                format!("add it now {form} to the list"),
+                format!("7777 7777 {form} 7777"),
+            ] {
+                assert!(contains_secret(text.as_bytes()), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_only_looks_like_a_code_is_no_secret() {
+        let hash = blake3::hash(b"a list").to_hex().to_string();
+        let plain = SHOWN.replace('-', "");
+        for text in [
+            hash.clone(),
+            hash.to_uppercase(),
+            hash[..32].to_owned(),
+            format!("sha256:{hash} ok"),
+            // Within a longer word, such as base64, and with something that no code has in it.
+            format!("x{plain}"),
+            format!("{plain}0"),
+            format!("{plain}_"),
+            format!("{}.{}", &plain[..16], &plain[16..]),
+            plain[1..].to_owned(),
+            SHOWN.replacen('1', "2", 1),
+            "a-b ".repeat(1000),
+        ] {
+            assert!(!contains_secret(text.as_bytes()), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_digits_of_hashes_are_never_taken_for_a_code() {
+        // One in sixteen million would be, if their length did not rule them out.
+        let mut text = [0; 32];
+        for _ in 0..50_000 {
+            text = *blake3::hash(&text).as_bytes();
+            let digits = crate::hex::encode(&text);
+            assert!(!contains_secret(digits.as_bytes()), "{digits}");
+        }
+    }
+}

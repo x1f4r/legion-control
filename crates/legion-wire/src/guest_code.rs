@@ -71,3 +71,36 @@ impl GuestCode {
         self.seed.bytes()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secret::contains_secret;
+
+    fn code() -> GuestCode {
+        GuestCode::new(
+            PeerKey::from_seed(&[1; 32]),
+            "https://relay.example".to_owned(),
+            &[0xCD; 32],
+            "notes".to_owned(),
+            1_800_000_000,
+        )
+    }
+
+    #[test]
+    fn a_line_survives_being_pasted_and_hides_its_seed() {
+        let code = code();
+        let line = code.to_line();
+        assert!(line.starts_with("legion-guest-1.") && contains_secret(line.as_bytes()));
+        assert_eq!(GuestCode::parse(&line), Some(code.clone()));
+        assert_eq!(*code.seed(), [0xCD; 32]);
+        assert!(!format!("{code:?}").contains("cdcd"));
+        for wrong in [
+            GuestCode { v: 2, ..code }.to_line(),
+            line[..line.len() - 4].to_owned(),
+            line.replace("legion-guest-1.", "legion-join-1."),
+        ] {
+            assert_eq!(GuestCode::parse(&wrong), None, "{wrong}");
+        }
+    }
+}

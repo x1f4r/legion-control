@@ -44,7 +44,9 @@ pub fn read_from(mut input: impl BufRead) -> Result<Zeroizing<String>, ErrorBody
     let mut part = Zeroizing::new(Vec::with_capacity(LONGEST));
     let mut left = MOST_READ;
     loop {
-        part.zeroize();
+        // Only what was filled, not all the room each time.
+        part.as_mut_slice().zeroize();
+        part.clear();
         let count = input
             .by_ref()
             .take(left.min(LONGEST) as u64)
@@ -89,4 +91,115 @@ fn is_whole(text: &str) -> bool {
         .find_map(|prefix| text.strip_prefix(prefix))
         .and_then(|rest| URL_SAFE_NO_PAD.decode(rest).ok().map(Zeroizing::new))
         .is_some_and(|json| serde_json::from_slice::<Map<String, Value>>(&json).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::PeerKey;
+    use crate::codes::JoinCode;
+
+    fn line() -> String {
+        JoinCode::new(
+            PeerKey::from_seed(&[1; 32]),
+            PeerKey::from_seed(&[2; 32]),
+            &[3; 32],
+            1_800_000_000,
+            vec!["https://relay.example".to_owned(); 4],
+            vec!["192.0.2.10:41414".to_owned()],
+        )
+        .to_line()
+    }
+
+    /// As mail programs do it, which break after 76 characters.
+    fn broken(line: &str, every: usize, by: &str) -> String {
+        let parts: Vec<&str> = line
+            .as_bytes()
+            .chunks(every)
+            .map(|part| std::str::from_utf8(part).unwrap())
+            .collect();
+        parts.join(by)
+    }
+
+    #[test]
+    fn a_line_is_read_whole_however_it_was_broken() {
+        let line = line();
+        for text in [
+            line.clone(),
+            format!("{line}\n"),
+            format!("{}\r\n", broken(&line, 76, "\r\n")),
+            format!("{}\n", broken(&line, 76, "\n")),
+            format!("  {}\n", broken(&line, 76, "\r\n    ")),
+            format!("\n \r\n\t{}", broken(&line, 20, " \n\t ")),
+            format!("{}\n", broken(&line, 1, "\n")),
+            broken(&line, 64, " "),
+        ] {
+            let read = read_from(text.as_bytes()).unwrap_or_else(|error| panic!("{error:?}"));
+            assert_eq!(*read, line, "{text}");
+        }
+    }
+
+    #[test]
+    fn nothing_behind_the_line_is_waited_for() {
+        /// A terminal: what was typed, and then nothing for ever.
+        struct Terminal(Cursor<Vec<u8>>);
+
+        impl Read for Terminal {
+            fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.0.read(into)?;
+                assert!(count > 0, "it waits for more");
+                Ok(count)
+            }
+        }
+
+        let line = line();
+        let text = format!("{}\nyes\n", broken(&line, 76, "\n"));
+        // One byte at a time, so that what follows can be seen to be left alone.
+        let mut input = std::io::BufReader::with_capacity(1, Terminal(Cursor::new(text.into())));
+        assert_eq!(*read_from(&mut input).unwrap(), line);
+        let mut rest = String::new();
+        input.read_line(&mut rest).unwrap();
+        assert_eq!(rest, "yes\n");
+    }
+
+    #[test]
+    fn a_part_of_the_line_is_not_taken_for_all_of_it() {
+        let line = line();
+        for end in 0..line.len() {
+            for rest in ["", "\n", "\r\n\r\n"] {
+                let error = read_from(format!("{}{rest}", &line[..end]).as_bytes()).unwrap_err();
+                assert_eq!(error.message, "The line is not complete.", "{end}");
+                assert!(error.hint.is_some());
+            }
+        }
+        // An empty line ends it, and what comes then is not put behind it.
+        let (front, back) = line.split_at(100);
+        assert!(read_from(format!("{front}\n\n{back}\n").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn anything_else_is_no_line() {
+        for (text, why) in [
+            ("hello\n", "no line of an invitation"),
+            ("legion-jump-1.e30\n", "no line of an invitation"),
+            ("\u{1f600}\n", "no line of an invitation"),
+            ("legion-join-1.!\n", "not complete"),
+            ("legion-join-1.W10\n", "not complete"),
+        ] {
+            let error = read_from(text.as_bytes()).unwrap_err();
+            assert!(error.message.contains(why), "{text}: {}", error.message);
+        }
+        assert_eq!(
+            *read_from(&b"legion-join-1.e30\n"[..]).unwrap(),
+            "legion-join-1.e30"
+        );
+        // Without an end: it stops by itself.
+        let endless =
+            std::io::BufReader::new(Cursor::new(b"legion-join-1.").chain(std::io::repeat(b'A')));
+        assert!(read_from(endless).unwrap_err().message.contains("longer"));
+        let blank = std::io::BufReader::new(std::io::repeat(b'\n'));
+        assert!(read_from(blank).is_err());
+    }
 }
