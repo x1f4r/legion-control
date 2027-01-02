@@ -195,10 +195,10 @@ export function FormSheet({ title, submit, onSubmit, onClose, onDone = onClose, 
     try {
       if ((await onSubmit()) === false) return;
       if (alive.current) onDone();
-      else if (!quiet) sayLate('That was saved.');
+      else if (!quiet) sayLate(`“${title}” is saved.`);
     } catch (err) {
       if (alive.current) setError(err);
-      else sayLate('That was not saved.', err);
+      else sayLate(`“${title}” did not work.`, err);
     } finally {
       clearTimeout(timer);
       if (alive.current) setBusy(false);
