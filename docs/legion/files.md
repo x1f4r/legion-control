@@ -233,7 +233,7 @@ The existing move implementation and its tests remain behind the off-by-default 
   record (including leftovers from older versions) are never deleted by name. Partial metadata,
   claim, temp-ownership, and rename recovery sidecars live under the node's state directory.
 - `background`: start the transfer as a job on the node that runs it and return
-  `{job: {id, machine}}` at once. The job belongs to the caller's principal (and pairing id when
+  `{job: {id, machine}, warnings}` at once. The job belongs to the caller's principal (and pairing id when
   started by a paired device), is listed by `job.list` with `kind: "transfer"` and a `title` a
   person can read ("Copy Holiday.mp4 to pi"), reports `progress` (`bytes_done`, `bytes_total`,
   `files_done`, `files_total`, `current`, `rate`, and `attempt` when a stale partial restarts from
