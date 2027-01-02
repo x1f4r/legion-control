@@ -694,7 +694,7 @@ export function SendToSheet({
 
             ${dest && !isDeviceDest
               ? html`
-                  <p class="label">${isDestOff ? `${dest} is off` : `Folder on ${dest}`}</p>
+                  <p class="label">Folder on ${dest}</p>
                   <div class="list">
                     <button
                       type="button"

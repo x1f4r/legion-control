@@ -5416,7 +5416,8 @@ export function FilesView({
           // another sheet or another selection, is ended, and the list does not scroll.
           const isOpen = filesActions.confirmation === request;
           if (!isOpen && (filesActions.confirmation || filesActions.sheet)) return;
-          if (isOpen || [...filesActions.selectedPaths].every((path) => removedPaths.has(path))) filesActions.endSelect();
+          const selected = [...filesActions.selectedPaths];
+          if (isOpen || (selected.length > 0 && selected.every((path) => removedPaths.has(path)))) filesActions.endSelect();
           if (nextFocus && (isOpen || isInView(nextFocus))) {
             focusedFile.current = nextFocus;
             setReturnTarget({ machine, path: nextFocus, focus: true, restoreOnly: !isOpen, onlyIfOffscreen: !isOpen, token: ++returnTokenRef.current });
