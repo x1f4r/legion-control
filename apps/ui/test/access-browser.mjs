@@ -98,6 +98,16 @@ accessTest('a second Enter on a page that just opened changes nothing', PHONE, a
   assert.deepEqual(await page.evaluate(() => window.__LEGION_MOCK_CALLS__.filter((c) => c.tool === 'device.set')), []);
   await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement.textContent.trim()), 'Allow');
+
+  // Nor does it go to the button of another machine that has the same name.
+  await open('#/machines/pi/services', 'fleet');
+  await page.evaluate(() => { location.hash = '#/machines/tower/services'; });
+  const more = page.getByRole('button', { name: 'More for backup-nightly' });
+  await more.waitFor();
+  await page.getByRole('button', { name: 'Restart sshd' }).focus();
+  await page.goBack();
+  await more.waitFor({ state: 'detached' });
+  await page.waitForFunction(() => document.activeElement.matches('main'));
 });
 
 accessTest('moving the focused file hands the focus to its neighbour', DESK, async (page, open) => {

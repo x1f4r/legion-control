@@ -43,13 +43,16 @@ function controlsIn(box, className) {
   );
 }
 
-/** The same control in the next row, else the one before it, else whatever took its place. */
-function neighbour({ trail, className }) {
+/**
+ * The same control in the next row, else the one before it, else whatever took its place. Outside a
+ * list that is never a button that does something: after "Try again" or "Save" it is another matter.
+ */
+function neighbour({ trail, className, list }) {
   for (const { parent, beside } of trail) {
     if (!parent.isConnected) continue;
     if (parent.matches(`${SCREEN}, ${DIALOG}`)) return null;
     for (const box of [...beside, parent]) {
-      const controls = box?.isConnected ? controlsIn(box, className) : [];
+      const controls = box?.isConnected ? controlsIn(box, className).filter((el) => list || !el.matches('button.btn, [type="checkbox"]')) : [];
       if (controls.length > 0) return controls.find((el) => el.className === className) || controls[0];
     }
   }
@@ -76,16 +79,17 @@ function nextPlace(seen, root) {
   if (from && usable(from.el)) return from.el;
   if (from && visible(from.el)) return null;
   const screen = root.querySelector('.split-right > .scroll-container') || root.querySelector('main');
-  // The link this screen was opened by, or the one beside it when that is gone.
+  // On another page a button of the same name or place has nothing to do with it, and may change something.
+  const isHere = (place) => place.hash === window.location.hash;
+  // The link that was followed from this screen, or the one beside it when that is gone.
   const cameBy = () =>
     outside
-      .filter((place) => place.el.matches('a') && !place.el.closest('.nav'))
+      .filter((place) => isHere(place) && place.el.matches('a') && !place.el.closest('.nav'))
       .flatMap((place) => [place.key, ...place.near])
       .map((key) => screen && twin(key, screen))
       .find(Boolean);
-  // On another page what stands in the same place has nothing to do with it, and may change something.
-  const beside = () => from.hash === window.location.hash && neighbour(from);
-  return (from && (twin(from.key, root) || beside())) || cameBy() || screen;
+  const same = () => from && (isHere(from) || from.el.matches('a')) && twin(from.key, root);
+  return (from && isHere(from) && (same() || neighbour(from))) || cameBy() || same() || screen;
 }
 
 /** Keeps the focus off the page's body inside `root`. `skip()` is true where a screen does so itself, apart from its dialogs. */
