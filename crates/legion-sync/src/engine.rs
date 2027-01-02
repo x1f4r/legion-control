@@ -37,8 +37,8 @@ use crate::path::{
 use crate::reconcile::{LocalIndexView, ReconcileDecision, reconcile_record, shows_lost_change};
 use crate::scan::{
     PendingStabilityTracker, RecentlyGone, ScanOptions, ScanReport, disk_stat_matches_index,
-    flush_settled_deletions as scan_flush_settled_deletions, forget_recently_gone, pending_files,
-    recently_gone, scan_folder, scan_subtree,
+    flush_settled_deletions as scan_flush_settled_deletions, forget_recently_gone,
+    keep_recently_gone, pending_files, recently_gone, scan_folder, scan_subtree,
 };
 use crate::store_redb::RedbIndexStore;
 use crate::traits::{IndexStore, InstanceTokenStore, Peer, StoreBatch, SyncFs};
@@ -714,12 +714,17 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         let mut all_peers = Vec::new();
         let mut old_bin_ids = Vec::new();
         let mut old_problem_keys = Vec::new();
+        let mut window = None;
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if !self.live().index_damaged
-                && let Ok(Some(m)) = self.store.load_meta()
+                && let Ok(Some(mut m)) = self.store.load_meta()
             {
                 old_incarnation = Some(m.incarnation);
+                if let Ok(cursors) = self.store.load_peer_cursors() {
+                    keep_recently_gone(&mut m, cursors.values());
+                }
+                window = m.deletion_window;
             }
             let _ = self.store.scan_records_in_order(&mut |rec| {
                 all_paths.push(rec.path);
@@ -760,7 +765,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         self.fs.write_marker(&marker)?;
         self.token_store.write_token(&self.config.id, &new_token)?;
 
-        let new_meta = FolderMeta::new(&self.config, new_inc, new_token);
+        let mut new_meta = FolderMeta::new(&self.config, new_inc, new_token);
+        new_meta.deletion_window = window;
         let reset_batch = StoreBatch {
             folder_meta: Some(new_meta),
             remove_records: all_paths,
@@ -804,13 +810,10 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             &self.fs,
             &mut self.store,
             &self.ignore,
-            DeletionBrakeConfig::disabled(),
+            self.deletion_brake,
             &mut self.stability,
             now,
-            ScanOptions {
-                allow_mass_deletion: true,
-                ..ScanOptions::default()
-            },
+            ScanOptions::default(),
         )
     }
 
@@ -1160,6 +1163,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 .map(|(k, _)| k)
                 .collect();
 
+            keep_recently_gone(&mut meta, e.store.load_peer_cursors()?.get(member));
             let batch = StoreBatch {
                 folder_meta: Some(meta),
                 remove_peer_cursors: vec![member.to_string()],
@@ -5327,6 +5331,7 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
         .map(|c| c.acked_local_seq)
         .max()
         .unwrap_or(0);
+    keep_recently_gone(&mut meta, cursors.values());
     let all_peers: Vec<MemberId> = cursors.into_keys().collect();
 
     let mut records = Vec::new();

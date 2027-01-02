@@ -12,7 +12,7 @@ use legion_xfer::{EntryKind, Hash, Timestamp};
 
 use crate::error::{FsErrorKind, Result, SyncError};
 use crate::model::{
-    DeletionBrake, DeletionBrakeConfig, DeletionWindowState, FolderMeta, IndexRecord,
+    DeletionBrake, DeletionBrakeConfig, DeletionWindowState, FolderMeta, IndexRecord, PeerCursor,
     PendingLocalDeletion, ProblemKind, RecordProvenance, SyncProblem,
 };
 use crate::path::{
@@ -155,6 +155,30 @@ pub(crate) fn forget_recently_gone<S: IndexStore>(store: &S, batch: &mut StoreBa
         }
     }
     Ok(())
+}
+
+/// Keeps what others deleted here when the list of it goes with their `cursors`.
+pub(crate) fn keep_recently_gone<'a>(
+    meta: &mut FolderMeta,
+    cursors: impl IntoIterator<Item = &'a PeerCursor>,
+) {
+    for cursor in cursors {
+        let Some((_, oldest)) = cursor.inbound_binned_in_window.first() else {
+            continue;
+        };
+        let window = meta
+            .deletion_window
+            .get_or_insert_with(|| DeletionWindowState {
+                window_start: cursor.inbound_window_start.unwrap_or(*oldest),
+                window_start_live_files: 0,
+                emitted_deletions: Vec::new(),
+                recent_created_hashes: Vec::new(),
+            });
+        let files = cursor.inbound_window_start_live_files;
+        window.window_start_live_files = window.window_start_live_files.max(files);
+        let deletions = cursor.inbound_binned_in_window.iter().cloned();
+        window.emitted_deletions.extend(deletions);
+    }
 }
 
 struct PendingUpsert {

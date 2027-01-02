@@ -871,6 +871,50 @@ fn an_interrupted_first_start_does_not_take_the_folder_of_another_index() {
     assert_eq!(marker, now);
 }
 
+/// What others deleted here still counts when the list of it would go with what is known of them.
+#[test]
+fn deletions_count_together_after_a_new_start() {
+    for what in ["token lost", "restored", "rebuilt", "left"] {
+        let root = scratch();
+        let t = root.path();
+        let [mut tower, _, mut pi] = three_with(t, 5);
+        for n in 1..=3 {
+            fs::remove_file(t.join(format!("tower/{n}"))).unwrap();
+        }
+        assert!(!tower.scan(ts(10)).unwrap().brake_tripped);
+        pull(&mut pi, &tower, 11).unwrap();
+        let before = pi.meta().unwrap().incarnation;
+        match what {
+            "token lost" => {
+                drop(pi);
+                fs::remove_dir_all(token_store_dir(&t.join("pi"), "pi")).unwrap();
+                pi = open(t, "pi");
+            }
+            "restored" => {
+                pull(&mut tower, &pi, 11).unwrap();
+                drop(pi);
+                back_up(t, "pi");
+                pi = open(t, "pi");
+                write(t, "pi/new", "new");
+                pi.scan(ts(11)).unwrap();
+                pull(&mut tower, &pi, 11).unwrap();
+                drop(pi);
+                restore(t, "pi");
+                pi = open(t, "pi");
+                pull(&mut pi, &tower, 12).unwrap();
+                fs::remove_file(t.join("pi/new")).unwrap();
+            }
+            "rebuilt" => drop(pi.rebuild_from_disk(ts(12)).unwrap()),
+            _ => pi.remove_member("tower").unwrap(),
+        }
+        let rotated = pi.meta().unwrap().incarnation != before;
+        assert_eq!(rotated, what != "left", "{what}");
+        fs::remove_file(t.join("pi/4")).unwrap();
+        fs::remove_file(t.join("pi/dir/deep")).unwrap();
+        assert!(pi.scan(ts(13)).unwrap().brake_tripped, "{what}");
+    }
+}
+
 /// What comes back was acknowledged long ago. Taking that back would look like a restored backup.
 #[test]
 fn what_does_not_fit_yet_comes_back_later() {
