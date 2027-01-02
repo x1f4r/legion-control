@@ -532,7 +532,8 @@ function notificationsOfApp() {
       const title = (r.match(/android\.title=String \(([^)]*)\)/) || [])[1] || '';
       const text = (r.match(/android\.text=String \(([^)]*)\)/) || [])[1] || '';
       const ongoing = /flags=0x[0-9a-f]*/.test(r) && /ONGOING_EVENT|FOREGROUND_SERVICE/.test(r);
-      return { title, text, ongoing };
+      const actions = [...r.matchAll(/\[\d+\] "([^"]*)" -> PendingIntent/g)].map((m) => m[1]);
+      return { title, text, ongoing, actions };
     });
 }
 
@@ -663,32 +664,41 @@ async function oneFile(page) {
   await shareClosed(page);
 }
 
-// Taps `text` in another app's window, such as the system's file picker.
-async function tapOutside(text, timeoutMs = 20000) {
-  const deadline = Date.now() + timeoutMs;
-  let seen = [];
-  while (Date.now() < deadline) {
-    let xml = '';
-    try {
-      shell('rm -f /sdcard/legion-ui.xml; uiautomator dump /sdcard/legion-ui.xml');
-      xml = shell('cat /sdcard/legion-ui.xml');
-    } catch {
-      // The window was still moving.
-    }
-    const nodes = [...xml.matchAll(/<node [^>]*>/g)].map(([tag]) => ({
+/** What another app's window shows, such as the system's file picker; empty while it moves. */
+function outside() {
+  let xml = '';
+  try {
+    shell('rm -f /sdcard/legion-ui.xml; uiautomator dump /sdcard/legion-ui.xml');
+    xml = shell('cat /sdcard/legion-ui.xml');
+  } catch {
+    // The window was still moving.
+  }
+  return [...xml.matchAll(/<node [^>]*>/g)].map(([tag]) => {
+    const [x1, y1, x2, y2] = (tag.match(/ bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/) || [0, 0, 0, 0, 0]).slice(1).map(Number);
+    return {
       text: (tag.match(/ text="([^"]*)"/) || [])[1] ?? '',
-      bounds: (tag.match(/ bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/) || []).slice(1).map(Number),
-    }));
-    const hit = nodes.find((n) => n.text.trim() === text.trim() && n.bounds.length === 4);
+      id: (tag.match(/ resource-id="([^"]*)"/) || [])[1] ?? '',
+      x: Math.round((x1 + x2) / 2),
+      y: Math.round((y1 + y2) / 2),
+    };
+  });
+}
+
+/** Taps `text` in another app's window; until it shows, `reveal` may bring it out. */
+async function tapOutside(text, timeoutMs = 20000, reveal = () => {}) {
+  const deadline = Date.now() + timeoutMs;
+  let nodes = [];
+  while (Date.now() < deadline) {
+    nodes = outside();
+    const hit = nodes.find((n) => n.text.trim() === text.trim() && n.y > 0);
     if (hit) {
-      const [x1, y1, x2, y2] = hit.bounds;
-      shell(`input tap ${Math.round((x1 + x2) / 2)} ${Math.round((y1 + y2) / 2)}`);
+      shell(`input tap ${hit.x} ${hit.y}`);
       return;
     }
-    seen = nodes.map((n) => n.text).filter(Boolean);
+    reveal(nodes);
     await sleep(500);
   }
-  throw new Error(`"${text}" never showed outside Legion; saw ${JSON.stringify(seen)}`);
+  throw new Error(`"${text}" never showed outside Legion; saw ${JSON.stringify(nodes.map((n) => n.text).filter(Boolean))}`);
 }
 
 async function uploadedNotification(name) {
@@ -964,6 +974,252 @@ async function cancelNearTheEnd(page) {
     if (there) assertHelperItem('tower', `late/${name}`, 0, size);
   }
   log(ends.join('; '));
+}
+
+/** The processes that serve tower's connections, without sshd itself. */
+function servingPids(name) {
+  const bin = fs.realpathSync(LEGION_BIN);
+  return sessionPids(NODES[name]).filter((pid) => {
+    try {
+      return fs.readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, '') === bin;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * Uploads `size` bytes to `file` on tower and holds tower still just before the end, so that the
+ * phone has sent everything and only the answer is missing. `go` lets tower continue.
+ */
+async function heldAtTheEnd(page, file, size) {
+  const [id] = await uploadMadeUp(page, path.dirname(file), [path.basename(file)], size);
+  const part = `${file}.legion-part`;
+  const until = Date.now() + 120_000;
+  // Without a pause: the last megabyte takes a few milliseconds.
+  for (;;) {
+    const there = fs.statSync(part, { throwIfNoEntry: false });
+    if (there && there.size >= size - MB) break;
+    assert.ok(Date.now() < until, `${part} never grew: ${there?.size}`);
+  }
+  const held = servingPids('tower');
+  for (const pid of held) process.kill(pid, 'SIGSTOP');
+  const go = () => {
+    for (const pid of held.splice(0)) {
+      try {
+        process.kill(pid, 'SIGCONT');
+      } catch {
+        // Gone already.
+      }
+    }
+  };
+  try {
+    assert.ok(!fs.existsSync(file), 'tower was held too late');
+    await waitTransfer(page, path.basename(file), (t) => t.id === id && t.bytes_done >= size, 20000, 'not all was sent');
+  } catch (err) {
+    go();
+    throw err;
+  }
+  return { id, go };
+}
+
+async function stoppedWithoutAnAnswer(page) {
+  log('Paused, failed or cancelled when only the answer is missing');
+  launchApp();
+  const dir = landed('tower', 'answer');
+  fs.mkdirSync(dir);
+  const size = 40 * MB;
+  const control = (id, action) => invoke(page, 'transfer_control', { id, action });
+  const state = async (id) => (await invoke(page, 'transfers')).find((t) => t.id === id);
+  const ended = async (id, timeoutMs = 20000) => {
+    const from = Date.now();
+    let t = await state(id);
+    while (active(t)) {
+      assert.ok(Date.now() - from < timeoutMs, `never ended: ${JSON.stringify(t)}`);
+      await sleep(100);
+      t = await state(id);
+    }
+    return { ...t, took: Date.now() - from };
+  };
+  const honest = async (what, file, t) => {
+    await sleep(1000);
+    const there = fs.existsSync(file);
+    log(`${what}: ${t.state}${t.unsure ? ', unsure' : ''} after ${t.took} ms, file ${there ? 'there' : 'not there'}`);
+    assert.equal(t.state, there ? 'done' : 'cancelled', `${what}: ${JSON.stringify(t)}`);
+    if (there) assertHelperItem('tower', path.relative(NODES.tower.userHome, file), 0, size);
+  };
+
+  // Paused, tower finishes meanwhile, then cancelled.
+  let file = path.join(dir, 'paused.bin');
+  let { id, go } = await heldAtTheEnd(page, file, size);
+  try {
+    await control(id, 'pause');
+  } finally {
+    go();
+  }
+  await sleep(3000);
+  log(`paused: ${(await state(id)).state}, file ${fs.existsSync(file) ? 'there' : 'not there'}`);
+  if (active(await state(id))) await control(id, 'cancel');
+  await honest('paused, then cancelled', file, await ended(id));
+
+  // The phone loses its network, tower finishes, the upload fails, then it is cancelled.
+  file = path.join(dir, 'failed.bin');
+  ({ id, go } = await heldAtTheEnd(page, file, size));
+  shell('cmd connectivity airplane-mode enable');
+  try {
+    await sleep(1000);
+    go();
+    for (const until = Date.now() + 15000; !fs.existsSync(file) && Date.now() < until; ) await sleep(200);
+    log(`cut off: file ${fs.existsSync(file) ? 'there' : 'not there'}`);
+    const failed = await ended(id, 400000);
+    log(`cut off: ${failed.state}${failed.unsure ? ', unsure' : ''} after ${failed.took} ms`);
+    assert.equal(failed.state, 'failed');
+    assert.equal(Boolean(failed.unsure), true, 'a failure without an answer does not say that the file may be there');
+    await page.evaluate(() => { window.location.hash = '#/activity'; });
+    await sleep(1000);
+    await shots(page, 'failed-at-the-end');
+  } finally {
+    go();
+    shell('cmd connectivity airplane-mode disable');
+  }
+  await page.evaluate(() => { window.location.hash = '#/machines'; });
+  const notice = page.getByText('No machine can be reached right now.');
+  for (const until = Date.now() + 60000; (await notice.count()) && Date.now() < until; ) await sleep(250);
+  await sleep(3000);
+  if ((await state(id)).state === 'failed') await control(id, 'cancel');
+  await honest('failed, then cancelled', file, await ended(id));
+
+  // Cancelled while tower says nothing at all.
+  file = path.join(dir, 'silent.bin');
+  ({ id, go } = await heldAtTheEnd(page, file, size));
+  let silent;
+  try {
+    const pressed = Date.now();
+    await control(id, 'cancel');
+    silent = { ...(await ended(id)), took: Date.now() - pressed };
+  } finally {
+    go();
+  }
+  log(`no answer: ${silent.state}${silent.unsure ? ', unsure' : ''} after ${silent.took} ms`);
+  assert.ok(silent.state === 'cancelled' && silent.unsure, JSON.stringify(silent));
+  assert.ok(silent.took < 8000, `took ${silent.took} ms`);
+  await page.evaluate(() => { window.location.hash = '#/activity'; });
+  await page.getByText(/may have arrived/).first().waitFor({ timeout: 10000 });
+  await shots(page, 'may-have-arrived');
+}
+
+/** Waits for a notification of Legion's that passes `test`. */
+async function waitNotification(test, timeoutMs, what) {
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    const all = notificationsOfApp();
+    const hit = all.find(test);
+    if (hit) return hit;
+    assert.ok(Date.now() < until, `${what}: ${JSON.stringify(all)}`);
+    await sleep(500);
+  }
+}
+
+const runs = () => {
+  try {
+    return shell(`pidof ${APP_ID}`).trim() !== '';
+  } catch {
+    return false;
+  }
+};
+
+/** Ends Legion's process the way Android does for memory: its notifications stay. */
+async function endInTheBackground() {
+  shell('cmd statusbar collapse');
+  shell('input keyevent KEYCODE_HOME');
+  for (const until = Date.now() + 90000; runs(); ) {
+    assert.ok(Date.now() < until, 'Android never ended Legion');
+    await sleep(2000);
+    shell(`am kill ${APP_ID}`);
+    await sleep(500);
+  }
+}
+
+/** Presses `label` in the drawer, on the notification called `title`, which may have to be unfolded. */
+async function pressInDrawer(label, title) {
+  shell('cmd statusbar expand-notifications');
+  await sleep(1500);
+  await tapOutside(label, 30000, (nodes) => {
+    const row = nodes.find((n) => n.text === title);
+    const unfold = nodes
+      .filter((n) => n.id === 'android:id/expand_button')
+      .sort((a, b) => Math.abs(a.y - row?.y) - Math.abs(b.y - row?.y))[0];
+    if (row && unfold) shell(`input tap ${unfold.x} ${unfold.y}`);
+  });
+}
+
+/** After a press that reached nobody: says so without buttons, and a tap opens Legion. */
+async function opensToContinue(title, shotName) {
+  const asks = await waitNotification((n) => n.text === 'Open Legion to continue.', 15000, 'does not ask to open Legion');
+  assert.equal(asks.title, title);
+  assert.deepEqual(asks.actions, [], 'buttons that do nothing are still there');
+  adbShot(shotName);
+  await pressInDrawer('Open Legion to continue.', title);
+  const page = await reconnect();
+  await sleep(2000);
+  assert.ok(!notificationsOfApp().some((n) => n.text === 'Open Legion to continue.'), 'still asks after Legion opened');
+  return page;
+}
+
+async function buttonsAfterAndroidEndedLegion(page) {
+  log('The buttons of a notification after Android ended Legion');
+  launchApp();
+  // Only the notifications of this step.
+  shell('service call notification 1');
+  const dir = landed('tower', 'ended');
+  fs.mkdirSync(dir);
+  for (const button of ['Resume', 'Cancel']) {
+    const [id] = await uploadMadeUp(page, dir, [`${button.toLowerCase()}.bin`], 400 * MB);
+    await waitTransfer(page, `${button.toLowerCase()}.bin`, (t) => t.id === id && t.phase === 'sending', 120000, 'never sent');
+    shell(`run-as ${APP_ID} am broadcast --user 0 -n ${APP_ID}/com.x1f4r.legion.TransferActionReceiver -a com.x1f4r.legion.TRANSFER_PAUSE`);
+    const isPaused = (n) => n.actions.includes('Resume') && n.actions.includes('Cancel');
+    const paused = await waitNotification(isPaused, 20000, 'no paused notification');
+    await endInTheBackground();
+    await waitNotification(isPaused, 1000, 'the paused notification went with Legion');
+    await pressInDrawer(button, paused.title);
+    page = await opensToContinue(paused.title, `asks-to-open-${button.toLowerCase()}`);
+    const again = await waitNotification(isPaused, 15000, 'the paused notification did not come back');
+    log(`${button}: "${paused.title}" asked to open Legion, then came back as "${again.title}"`);
+    const t = (await invoke(page, 'transfers')).find((each) => each.id === id);
+    assert.equal(t.state, 'paused');
+    await invoke(page, 'transfer_control', { id, action: 'cancel' });
+  }
+
+  await stopNode('tower');
+  shareFiles({ count: 1, size: 500000, prefix: 'ended' });
+  await waitChoose(page);
+  await sendTo(page, 'tower');
+  await waitCard(page, /^Couldn't reach tower$/, 240000, { failOn: /^Sent to/ });
+  const canRetry = (n) => n.actions.includes('Try again');
+  shell('input keyevent KEYCODE_HOME');
+  const first = await waitNotification(canRetry, 15000, 'no Try again');
+  // Legion still runs: it tries again, and the notification goes until that has failed too.
+  await pressInDrawer('Try again', first.title);
+  for (const until = Date.now() + 10000; notificationsOfApp().some(canRetry); await sleep(200)) {
+    assert.ok(Date.now() < until, 'Try again did nothing while Legion ran');
+  }
+  const second = await waitNotification(canRetry, 240000, 'did not say that it failed again');
+  assert.equal(second.title, first.title);
+  await endInTheBackground();
+  await pressInDrawer('Try again', first.title);
+  page = await opensToContinue(first.title, 'asks-to-open-try-again');
+  await startNode('tower');
+  await shareOpen(page, 30000);
+  log(`reopened: "${await cardTitle(page)}", ${JSON.stringify(await barLabels(page))}`);
+  await shots(page, 'reopened-after-try-again');
+  if ((await barLabels(page)).includes('Try again')) {
+    await press(page, 'Try again');
+    await waitCard(page, /^(Sent to tower|These files can no longer be read|This file can no longer be read)$/, 180000);
+    log(`then: "${await cardTitle(page)}"`);
+  }
+  await close(page);
+  await shareClosed(page);
+  return page;
 }
 
 async function cancelAllFromTheNotification(page) {
@@ -1348,9 +1604,11 @@ async function runPhoneSuite() {
     bigFileMemoryAndRotation,
     heldDescriptorSurvivesTaskRemoval,
     forceStopThenReopen,
+    buttonsAfterAndroidEndedLegion,
     videoAndPip,
     rolesConfinedAndViewOnly,
     cancelNearTheEnd,
+    stoppedWithoutAnAnswer,
     sidewaysWithKeyboard,
   ];
   // E2E_ONLY="airplaneMode,cancelNearTheEnd" runs only these, after pairing.

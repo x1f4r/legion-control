@@ -457,10 +457,11 @@ class TransferForegroundService : Service() {
       for (shown in nm.activeNotifications) {
         if (shown.id !in ids) continue
         val notification = Notification.Builder.recoverBuilder(context, shown.notification)
-          .setActions()
           .setContentText("Open Legion to continue.")
           .setOnlyAlertOnce(true)
           .build()
+        // The builder keeps the old buttons when it is given none.
+        notification.actions = null
         notifySafely(context, nm, shown.id, notification)
       }
     }
