@@ -463,9 +463,10 @@ export function shareView(screen, ctx = {}) {
     case 'sending': {
       // Back hides it. The note says that it goes on.
       const hideBar = [{ action: 'cancel', label: 'Cancel' }];
-      const notes = ctx.notifications === false
-        ? 'You can leave. Progress is in Activity.'
-        : `You can leave. It ${screen.waiting ? 'goes on by itself' : 'keeps sending'}.`;
+      // Whether what waits goes on without the app differs by system, so nothing is promised then.
+      const notes = screen.waiting
+        ? 'Progress is in Activity.'
+        : `You can leave. ${ctx.notifications === false ? 'Progress is in Activity' : 'It keeps sending'}.`;
       if (screen.preparing) {
         const pair = screen.sizeKnown ? formatBytePair(screen.preparedBytes || 0, screen.totalBytes) : '';
         return Object.assign(view, {

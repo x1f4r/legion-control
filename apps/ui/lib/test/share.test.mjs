@@ -435,7 +435,7 @@ test('sending strings: preparing, sending, waiting, notifications off', () => {
 
   const waiting = shareView({ ...base, kind: 'sending', waiting: true }, { machine: 'laptop' });
   assert.equal(waiting.title, 'Waiting for laptop');
-  assert.equal(waiting.detail, 'You can leave. It goes on by itself.');
+  assert.equal(waiting.detail, 'Progress is in Activity.');
 
   const quiet = shareView({ ...base, kind: 'sending' }, { machine: 'tower', notifications: false });
   assert.equal(quiet.detail, 'You can leave. Progress is in Activity.');

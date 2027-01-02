@@ -697,6 +697,7 @@ export function FilesViewer({
         bytesDone: done,
         bytesTotal: total,
         pausedReason: null,
+        isWaiting: Boolean(match.waiting),
         error: null,
       });
     } else if (match.state === 'paused') {
@@ -2022,6 +2023,7 @@ export function FilesViewer({
     if (activeOpen.status === 'paused') {
       return activeOpen.pausedReason === 'wifi_only' ? 'Paused until Wi-Fi.' : 'Paused.';
     }
+    if (activeOpen.isWaiting) return `Waiting for ${machine}.`;
     if (activeOpen.bytesTotal > 0) {
       const done = activeOpen.bytesDone > 0;
       return `Getting it ready… ${
