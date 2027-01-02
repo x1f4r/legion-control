@@ -3526,7 +3526,7 @@ function App() {
               entry=${musicState.entry}
               siblings=${musicState.siblings}
               link=${link}
-              caps=${musicState.caps}
+              caps=${capsStore.fileCapabilities(musicState.machine, { fallbackAllowedSet: allowedSet })}
               capsStore=${capsStore}
               musicController=${musicController}
               musicState=${musicState}

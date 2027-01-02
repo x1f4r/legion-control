@@ -3549,6 +3549,20 @@ browserTest('Player: a song that plays stays after coming back without a network
       assert.ok(await page.locator('.music-title').isVisible(), `${cut}: the player stays`);
       assert.equal(await page.locator('.viewer').getByText(away).count(), 0);
 
+      // One chosen meanwhile, and closed again, plays from the small player once the machine answers.
+      await page.goBack();
+      await page.locator('[data-entry-path]', { hasText: 'Rain on Glass' }).click();
+      await page.locator('.viewer').getByText(away).waitFor();
+      await page.goBack();
+      await page.evaluate(() => (window.__cut = ''));
+      await page.locator('.mini-player-open').click();
+      const hasSong = () => page.evaluate(() => Boolean(document.querySelector('audio[data-legion-music-audio]')?.src));
+      for (let i = 0; i < 20 && !(await hasSong()); i += 1) {
+        await page.clock.runFor(2000);
+        await page.waitForTimeout(50);
+      }
+      assert.ok(await hasSong(), `${cut}: the song that was chosen meanwhile comes`);
+
       const cold = await open('#/files?vm=tower&vp=%2Fhome%2Fme%2FMusic%2FAlbum%2F01%20-%20Morning%20Light.flac', cut);
       for (let i = 0; i < 4; i += 1) {
         await cold.clock.runFor(2000);
