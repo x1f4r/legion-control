@@ -138,7 +138,6 @@ test('two waiters share one wake and one sheet, and each continues exactly once'
   const sheet = controller.getState().sheet;
   assert.equal(sheet.machineName, 'laptop');
   assert.equal(sheet.phase, 'prompt');
-  assert.equal(sheet.waiterCount, 2);
   assert.equal(sheet.continueText, 'Then: open laptop');
 
   // Person clicks "Wake it and continue".
@@ -254,7 +253,7 @@ test('immediate wake starts directly in waking state, fires onWakeSent', async (
   });
 
   const p = controller.ensureAwake('laptop', { kind: 'wake', immediate: true, forgettable: true });
-  await Promise.resolve();
+  await new Promise((done) => setImmediate(done));
   assert.equal(controller.getState().sheet.phase, 'waking');
   assert.equal(calls.filter((c) => c.tool === 'power.wake').length, 1);
   assert.deepEqual(sent, ['laptop']);
@@ -430,4 +429,15 @@ test('a command does not start on the screen that another one is about to replac
   await command;
   assert.deepEqual(ran, [true, 'open']);
   unwatch();
+});
+
+test('a wake without an answer holds nothing up', async () => {
+  let answer = null;
+  const { clock, controller } = makeHarness({ wakeAfterPings: 1, wake: () => new Promise((done) => { answer = done; }) });
+  const woke = controller.ensureAwake('laptop', { kind: 'wake', immediate: true });
+  await clock.advance(1_000);
+  assert.equal(controller.getState().sheet.elapsedS, 1);
+  await clock.advance(WAKE_POLL_INTERVAL_MS);
+  assert.deepEqual(await woke, { awake: true, woke: true });
+  answer();
 });

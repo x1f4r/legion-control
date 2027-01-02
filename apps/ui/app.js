@@ -12,6 +12,8 @@ import { createCache } from './lib/cache.js';
 import { createCapabilitiesStore } from './lib/capabilities.js';
 import { isAnswerLost, isCutOff, plainErrorMessage } from './lib/errors.js';
 import {
+  ACTION_TIMEOUT_MS,
+  callWithTimeout,
   hydrateFleetCache,
   machineDot,
   pickShown,
@@ -758,8 +760,7 @@ function App() {
 
       const statuses = await Promise.all(
         entries.map(([key, job]) =>
-          link
-            .call('job.status', { id: job.id }, { on: job.machine || nodeInfoRef.current?.node })
+          callWithTimeout(link, 'job.status', { id: job.id }, { on: job.machine || nodeInfoRef.current?.node })
             .then((st) => ({ key, job, status: st }))
             // Asking again would not change that answer.
             .catch((err) => ({ key, job, status: ['not_found', 'denied'].includes(err?.code) ? { state: 'unknown' } : null })),
@@ -1737,7 +1738,7 @@ function App() {
           if (alive) await hydrate(next);
           return;
         } catch (err) {
-          const fallback = await link.state();
+          const fallback = await link.state().catch(() => ({ ready: false, nodes: [] }));
           if (alive) {
             setLinkState({ ...fallback, error: err });
             setBooting(false);
@@ -2137,7 +2138,7 @@ function App() {
   const cancelPower = useCallback(
     async (machine) => {
       try {
-        const res = await link.call('power.cancel', {}, { on: machine.name });
+        const res = await callWithTimeout(link, 'power.cancel', {}, { on: machine.name }, ACTION_TIMEOUT_MS);
         if (res?.cancelled === false) {
           showToast(`There was nothing left to cancel on ${machine.name}.`, { tone: 'error' });
         } else {
@@ -2420,6 +2421,7 @@ function App() {
                 technical: Boolean(settingsRef.current?.technical),
                 deviceNoun,
               }),
+          { tone: 'error' },
         );
       }
     },
@@ -2453,6 +2455,7 @@ function App() {
                   technical: Boolean(settingsRef.current?.technical),
                   deviceNoun,
                 }),
+            { tone: 'error' },
           );
           return;
         }
