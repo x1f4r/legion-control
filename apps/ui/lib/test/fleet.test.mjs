@@ -331,12 +331,19 @@ test('a machine that never answered is not said to be checked for ever', async (
   assert.deepEqual(states(await refresh()), ['nas offline', 'pi on', 'tower on']);
 });
 
-test('a question that gets no answer says nothing about the machine it was about', async () => {
+test('a machine nobody hears any more is neither on nor off, and one lost answer changes nothing', async () => {
   const link = partlyUp(new Set(['tower', 'pi', 'nas']));
-  const call = link.call;
-  link.call = (tool, args, options) => (tool === 'fleet.ping' && args.machines[0] === 'pi' ? Promise.reject(silence) : call(tool, args, options));
-  const settled = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines: [known('tower'), known('pi')] });
-  assert.deepEqual(states(settled), ['nas on', 'pi on', 'tower on']);
+  const { call } = link;
+  let toLose = 0;
+  link.call = (tool, args, options) =>
+    tool === 'fleet.ping' && args.machines[0] === 'pi' && toLose-- > 0 ? Promise.reject(silence) : call(tool, args, options);
+  let machines = [known('tower'), known('pi')];
+  for (const [lost, isHeard] of [[1, true], [2, false], [0, true]]) {
+    toLose = lost;
+    ({ machines } = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines: machines }));
+    assert.deepEqual(states({ machines }), ['nas on', 'pi on', 'tower on']);
+    assert.equal(isOn(machines.find((m) => m.name === 'pi')), isHeard);
+  }
 });
 
 test('refreshFleetProgressive shows a new machine at once and passes newer figures on together', async () => {

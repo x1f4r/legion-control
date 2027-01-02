@@ -176,12 +176,13 @@ function formatMachineWork(machine) {
 /**
  * One plain state for a machine's row: "2 things running", "Busy with agents", "Idle", "Waking…",
  * "14 days ago". Under the heading Off the last one is when it was last on; a machine never seen
- * there has nothing to add and gives ''. `seenAt` is when what is shown was true, if that is old.
+ * there has nothing to add and gives ''. `seenAt` is when what is shown was true, if that is old,
+ * and `saidWhy`: the screen already says that no machine is heard.
  */
-export function formatMachineRowState(machine, nowMs = Date.now(), { wakePending = false, seenAt = null } = {}) {
+export function formatMachineRowState(machine, nowMs = Date.now(), { wakePending = false, seenAt = null, saidWhy = false } = {}) {
   if (!machine) return '';
   if (machine.unanswered) {
-    return formatStaleLine(seenAt || machine.lastSeenAt, nowMs, { saidWhy: true });
+    return saidWhy ? formatStaleLine(seenAt || machine.lastSeenAt, nowMs, { saidWhy }) : 'Not reachable';
   }
   if (isAsking(machine)) return 'Checking…';
   if (!machine.reachable) {
