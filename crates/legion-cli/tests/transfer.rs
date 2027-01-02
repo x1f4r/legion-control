@@ -3298,32 +3298,34 @@ fn changed_blocks_in_a_tree_never_go_through_a_link() {
     }
 }
 
+/// More files than are compared at once.
+const TREE: [&str; 9] = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+
 fn a_tree_is_whole_whatever_becomes_of_its_changed_blocks() {
-    // More files than are compared at once.
-    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
-    let all = names.len() * BIG;
+    let all = TREE.len() * BIG;
     a_whole_tree_arrives(
-        &names,
+        &TREE,
         &[
-            ("none", names.len() * BLOCK),
+            ("none", TREE.len() * BLOCK),
             // The first files cannot be compared, and then nobody asks about the rest.
             ("files-unreachable", all),
             // All of them are tried, also after the first ones took too long.
-            ("patch-too-slow", all + names.len() * BLOCK),
+            ("patch-too-slow", all + TREE.len() * BLOCK),
         ],
     );
 }
 
 fn a_tree_is_whole_where_an_end_says_that_a_file_did_not_arrive() {
-    let names = ["a", "b", "c"];
-    let all = names.len() * BIG;
+    // The others that were sent at the same time still count, also once the last one is sent.
+    let sent = BIG + TREE.len() * BLOCK;
+    a_whole_tree_arrives(&TREE, &[("says-not-ok-of-a", sent)]);
+    let few = &TREE[..3];
+    let all = few.len() * BIG;
     a_whole_tree_arrives(
-        &names,
+        few,
         &[
             ("keeps-old-file", all),
-            ("says-not-ok", all + names.len() * BLOCK),
-            // The others that were sent at the same time still count.
-            ("says-not-ok-of-a", BIG + names.len() * BLOCK),
+            ("says-not-ok", all + few.len() * BLOCK),
         ],
     );
 }
