@@ -321,15 +321,29 @@ impl Drop for Held {
     }
 }
 
-/// Creates a private directory (such as a node's state directory) with mode `0o700` on Unix.
+/// Creates a private directory (such as a node's state directory), and those above it that are
+/// missing: with mode `0o700` on Unix, and without the rights that the directory above hands on to
+/// what is made in it, as it does on Windows and macOS.
 pub(crate) fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    let mut new = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        use std::os::unix::fs::DirBuilderExt as _;
+        new.mode(0o700);
+    }
+    // The highest new one is closed while it is still empty, and has nothing to hand on then.
+    let missing = |dir: &&Path| !dir.as_os_str().is_empty() && !dir.exists();
+    if let Some(highest) = dir.ancestors().take_while(missing).last()
+        && new.create(highest).is_ok()
+    {
+        // A disk that knows no such rights can hold everything that is no secret, and a file that is
+        // one is refused there by itself.
+        let _ = legion_os::private::make_private(highest);
+    }
+    new.recursive(true).create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
         if let Ok(meta) = std::fs::symlink_metadata(dir)
             && meta.is_dir()
             && !meta.file_type().is_symlink()
@@ -337,12 +351,8 @@ pub(crate) fn create_private_dir_all(dir: &Path) -> io::Result<()> {
         {
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
-        Ok(())
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
+    Ok(())
 }
 
 fn private_open_options() -> OpenOptions {

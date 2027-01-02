@@ -1927,12 +1927,50 @@ fn a_mistake_in_guests_toml_lets_nobody_in_by_it_and_is_named() {
 
 // ---- Who can read the files ----
 
+/// Lets every account read a folder, and on Windows and macOS all that is made in it too.
+fn hand_on(folder: &Path) {
+    #[cfg(windows)]
+    let done = std::process::Command::new("icacls")
+        .arg(folder)
+        .args(["/grant", "*S-1-1-0:(OI)(CI)(M)"])
+        .output();
+    #[cfg(target_os = "macos")]
+    let done = std::process::Command::new("/bin/chmod")
+        .arg("+a")
+        .arg("everyone allow read,execute,list,search,file_inherit,directory_inherit")
+        .arg(folder)
+        .output();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let done = std::process::Command::new("chmod")
+        .arg("755")
+        .arg(folder)
+        .output();
+    let done = done.unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
+fn open_folder(folder: &Path) -> std::fs::File {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // `FILE_FLAG_BACKUP_SEMANTICS`, without which no folder can be opened.
+        open.custom_flags(0x0200_0000);
+    }
+    open.open(folder).unwrap()
+}
+
 #[test]
 fn every_file_about_trust_is_for_this_account_alone() {
     let mut fleet = TestFleet::new(&["tower", "pi"]);
     let paths = fleet.paths("tower");
     // A machine as it is after the first start, where legion itself has made every file.
-    let home = paths.explicit_home().unwrap().join("fresh");
+    // It lies where everybody may read, and the folder there hands that on to all that is made in it.
+    let wide = paths.explicit_home().unwrap().join("wide");
+    std::fs::create_dir(&wide).unwrap();
+    hand_on(&wide);
+    let home = wide.join("fresh");
     let fresh = Paths::under(&home);
     let store = ConfigStore::new(fresh.config_dir());
     let key = MachineKey::load_or_create(&fresh).unwrap();
@@ -1983,11 +2021,22 @@ fn every_file_about_trust_is_for_this_account_alone() {
             assert_eq!(mode & 0o777, 0o600, "{}", file.display());
         }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let folder = std::fs::metadata(fresh.state_dir().join("mesh")).unwrap();
-        assert_eq!(folder.permissions().mode() & 0o777, 0o700);
+    let folders = [
+        home,
+        fresh.state_dir().to_owned(),
+        fresh.state_dir().join("mesh"),
+        fresh.config_dir().to_owned(),
+    ];
+    for folder in &folders {
+        let open = open_folder(folder);
+        let others = legion_os::private::open_to_others(&open).unwrap();
+        assert_eq!(others, None, "{}", folder.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = open.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", folder.display());
+        }
     }
 
     // One that somebody has opened to others is for this account alone again once it is written.

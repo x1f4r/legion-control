@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
-use crate::config::write_atomically;
+use crate::peers::files;
 use crate::policy::Policy;
 use crate::{MachineKey, Paths};
 
@@ -219,7 +219,7 @@ impl TestFleet {
 
 /// Writes a file that only this account reads, as all files of a machine are.
 fn write(path: &Path, bytes: &[u8]) {
-    write_atomically(path, bytes).expect("a file");
+    files::write(path, bytes).expect("a file");
 }
 
 #[cfg(test)]
