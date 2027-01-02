@@ -301,6 +301,41 @@ fn another_fleet_a_big_text_and_a_newer_one_are_told_apart() {
     assert_eq!(newer.open(&fleet()), Err(ListError::Newer));
 }
 
+/// Whoever has the code may have signed it with a program of his own, so what it says is checked where
+/// it is taken, and not only where it is made.
+#[test]
+fn a_signature_makes_no_bad_list_good() {
+    let as_signed = |list: &FleetList| {
+        let text = serde_json::to_string(list).unwrap();
+        by_hand(&text, &relay_text(&text, list.n)).open(&fleet())
+    };
+    assert_eq!(as_signed(&list()).unwrap().0, list());
+    for bad in [
+        FleetList {
+            machines: vec![machine(key(7), "laptop")],
+            ..list()
+        },
+        FleetList {
+            machines: vec![machine(key(1), "tower"), machine(key(1), "pi")],
+            ..list()
+        },
+        FleetList {
+            machines: vec![machine(key(1), "tower\u{1b}[2K")],
+            ..list()
+        },
+        FleetList {
+            phones: (0..=MAX_PHONES)
+                .map(|number| phone(plain_key(number), "phone", "4f2a"))
+                .collect(),
+            ..list()
+        },
+    ] {
+        let why = bad.check().unwrap_err();
+        assert!(matches!(why, ListError::Bad(_)), "{why:?}");
+        assert_eq!(as_signed(&bad), Err(why));
+    }
+}
+
 #[test]
 fn a_text_for_relays_belongs_to_one_list() {
     let eighteen = signed(&list());
