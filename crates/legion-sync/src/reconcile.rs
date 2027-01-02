@@ -701,7 +701,11 @@ fn reconcile_with_local(
 
         // Both sides carry version vectors -> causal comparison, then Decision 4 before conflicts.
         (RecordProvenance::Versioned(lv), RecordProvenance::Versioned(rv)) => {
-            let own_key = meta.version_key();
+            // Under each key that we ever had: in a new one nothing that we lost is counted.
+            let has_lost_count = || {
+                rv.iter()
+                    .any(|(k, n)| k.member == meta.local_member && n > lv.get(k))
+            };
             match lv.compare(rv) {
                 VersionOrder::Newer if local.had_seen(remote) != Some(false) => {
                     ReconcileDecision::Keep
@@ -710,9 +714,7 @@ fn reconcile_with_local(
                 // If the list of changes is too short to tell, a later count of our own does: what is
                 // here is our last change to this path, unless we were restored from a backup.
                 VersionOrder::Older
-                    if remote
-                        .had_seen(local)
-                        .unwrap_or_else(|| rv.get(&own_key) <= lv.get(&own_key)) =>
+                    if remote.had_seen(local).unwrap_or_else(|| !has_lost_count()) =>
                 {
                     reconcile_remote_newer(
                         local_view,

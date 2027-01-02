@@ -378,34 +378,68 @@ fn an_edit_replaces_nothing_that_another_member_wrote_as_well() {
 }
 
 /// Saves `x` and opens the index again each time, as a computer does that is started every day.
-fn save_day_after_day(t: &Path, tower: &mut Real, text: &str, days: i64, at: i64) {
+fn save_day_after_day(t: &Path, engine: &mut Real, text: &str, days: i64, at: i64) {
+    let member = engine.meta().unwrap().local_member;
     for day in 1..=days {
         let text = match day {
             _ if day == days => text.to_string(),
             _ => format!("{text}, day {day}"),
         };
-        save(t, tower, "x", &text, at);
+        save(t, engine, "x", &text, at);
         // The old one has to let go of the index first.
         let elsewhere = t.join("elsewhere");
         let nothing = open_real(&elsewhere, &t.join("elsewhere.redb"), "tower", &ALL);
-        drop(std::mem::replace(tower, nothing));
-        *tower = open(t, "tower");
+        drop(std::mem::replace(engine, nothing));
+        *engine = open(t, &member);
     }
 }
 
 /// The list of changes ends after 16 sessions. What counts later in our own name was lost here.
 #[test]
 fn a_lost_edit_of_more_days_than_a_version_remembers_replaces_nothing() {
-    let root = asks_the_third_first(
-        |t, tower| save_day_after_day(t, tower, "the lost month", 20, 11),
-        |t, tower| {
-            save(t, tower, "x", "today", 40);
-            for at in 41..80 {
-                save(t, tower, "other", &format!("other {at}"), at);
+    // With few other changes since, Tower counts less than it did, and learns so from Pi only after
+    // Pi took note of its edit. From then on it counts under a new key, which the lost one lacks.
+    for others in [39, 0] {
+        let root = asks_the_third_first(
+            |t, tower| save_day_after_day(t, tower, "the lost month", 20, 11),
+            |t, tower| {
+                save(t, tower, "x", "today", 40);
+                for at in 41..41 + others {
+                    save(t, tower, "other", &format!("other {at}"), at);
+                }
+            },
+        );
+        everyone_has(root.path(), &["the lost month", "today"]);
+    }
+}
+
+/// A member that lost its token before counts under a new key, and the files that it saved earlier
+/// have older ones. When others saved them for many days, they still replace what is here.
+#[test]
+fn a_member_that_counted_anew_before_gets_no_copies() {
+    for saves_between in [false, true] {
+        let root = scratch();
+        let t = root.path();
+        let [mut tower, mut studio, mut pi] = ALL.map(|m| open(t, m));
+        for (times, at) in [(1, 0), (2, 10), (3, 20)] {
+            if times == 1 || saves_between {
+                save(t, &mut tower, "x", &format!("save {times}"), at);
             }
-        },
-    );
-    everyone_has(root.path(), &["the lost month", "today"]);
+            meet([&mut tower, &mut studio, &mut pi], at + 1);
+            let before = tower.meta().unwrap().incarnation;
+            drop(tower);
+            fs::remove_dir_all(token_store_dir(&t.join("tower"), "tower")).unwrap();
+            tower = open(t, "tower");
+            assert_ne!(tower.meta().unwrap().incarnation, before);
+        }
+        meet([&mut tower, &mut studio, &mut pi], 30);
+        save_day_after_day(t, &mut studio, "the last", 20, 40);
+        meet([&mut pi, &mut tower, &mut studio], 50);
+        for member in ALL {
+            let only = BTreeSet::from(["the last".to_string()]);
+            assert_eq!(live(t, member), only, "{saves_between} {member}");
+        }
+    }
 }
 
 /// Studio runs all the time and Tower starts every day, and both save the same file, while Pi is
