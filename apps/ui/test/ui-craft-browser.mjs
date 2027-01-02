@@ -5,6 +5,8 @@
 //    step and drops the scale; disabled controls share opacity 0.45 and ignore press.
 // 3. Focus rings on .tabs and .filters fit completely inside their scroll containers without
 //    clipping, and shape-matched focus rings hold on icon, dismiss, resume, and swipe controls.
+// 4. A low window, such as a phone on its side with its keyboard up, still shows the output above the
+//    command line, and each message with its button.
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -588,3 +590,78 @@ browserTest(
   }
   },
 );
+
+browserTest('a low window shows what a screen is about', { timeout: 60_000 }, async (t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 568, height: 320 },
+      hasTouch: true,
+      isMobile: true,
+      reducedMotion: 'reduce',
+    });
+    const page = await context.newPage();
+    tracker.attach(page);
+    await page.addInitScript(() => 
+      localStorage.setItem('legion.settings.v1', JSON.stringify({ textSize: 'large' })),
+    );
+    const open = async (route) => {
+      await page.goto(`${server.url}/?mock=multi${route}`);
+      await page.locator('.main').waitFor();
+    };
+    const whole = async (locator, what) => {
+      await locator.waitFor();
+      await waitForLayoutSettled(page);
+      const [box, main] = [await locator.boundingBox(), await page.locator('.main').boundingBox()];
+      assert.ok(
+        box.y >= main.y - 0.5 && box.y + box.height <= main.y + main.height + 0.5,
+        `${what} at ${box.y} to ${box.y + box.height} is outside ${main.y} to ${main.y + main.height}`,
+      );
+    };
+
+    await open('#/machines/laptop/command');
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.text), 'large');
+    await whole(page.locator('.main').getByText('laptop is off.'), 'the message');
+    await whole(page.getByRole('button', { name: 'Wake laptop' }), 'its button');
+
+    await open('#/files/@search?q=zzzzqq');
+    await whole(page.getByText('Nothing found.'), 'the message of a search');
+    await whole(page.getByRole('link', { name: 'Search inside files' }), 'the button of a search');
+
+    await open('#/machines/tower/command');
+    const input = page.locator('.composer input[type="text"]');
+    await input.fill('echo hello');
+    await input.press('Enter');
+    const output = page.locator('.main pre').last();
+    await output.waitFor();
+    assert.equal(await page.locator('.nav').isVisible(), false);
+    await whole(output, 'the output');
+
+    await page.evaluate(() => {
+      const root = document.documentElement;
+      root.setAttribute('data-keyboard', '');
+      root.style.setProperty('--ime-inset-bottom', '150px');
+    });
+    await whole(output, 'the output above the keyboard');
+    const dock = await page.locator('.dock').boundingBox();
+    assert.ok(dock.y + dock.height <= 170.5, 'The command line stays above the keyboard');
+    await context.close();
+
+    // A name as long as a name can be takes two lines of the head and no more.
+    const narrow = await browser.newPage({ viewport: { width: 320, height: 568 } });
+    await narrow.goto(`${server.url}/?mock=multi#/machines/tower/command`);
+    const name = narrow.locator('.top h1 > span');
+    await name.waitFor();
+    const before = (await narrow.locator('.main').boundingBox()).height;
+    await name.evaluate((el) => {
+      el.textContent = 'workstation-'.repeat(17);
+    });
+    await waitForLayoutSettled(narrow);
+    const after = (await narrow.locator('.main').boundingBox()).height;
+    assert.ok(before - after <= 30, `A long name took ${before - after} px from the output`);
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});

@@ -45,6 +45,10 @@ the tokens; a colour, size or duration written by hand is a mistake.
 
 - **Three places:** Machines, Files and Activity, with Settings beside them. The bar (phone) and the
   rail (wide window) show the same three everywhere, also inside a machine.
+- **A low window** (a phone on its side, also with its keyboard up) keeps the content and its button
+  in sight, and the chrome gives way: lines that stand below each other stand side by side, and the
+  bar is left out where a machine has something at the bottom, such as the command line. The rules
+  ask for the height of `shell`, because a keyboard does not change that of the window.
 - **A machine** has the same tabs on every size: Overview, Files, Command, Services, Projects and
   Activity. All are in sight, on two lines where one is too narrow. Power is a button in its
   header that opens a menu; `#/machines/<name>/power` opens it. Its Files tab is the Files screen

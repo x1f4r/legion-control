@@ -2825,7 +2825,7 @@ function App() {
           <${Icon} name="back" />
         </button>
         ${before}
-        <h1 data-tauri-drag-region>${typeof title === 'string' ? readable(title) : title}${fact ? html`<small>${fact}</small>` : null}</h1>
+        <h1 data-tauri-drag-region><span data-tauri-drag-region>${typeof title === 'string' ? readable(title) : title}</span>${fact ? html`<small>${fact}</small>` : null}</h1>
         ${after}
       </header>
     `;
