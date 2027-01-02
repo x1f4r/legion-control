@@ -224,8 +224,13 @@
   padding-inline: 14px;
   margin-bottom: 4px;
   min-height: var(--tap);
+  border: 1px solid var(--control);
   border-radius: 10px;
   background: var(--surface);
+}
+
+.jump-page .jump-search:focus-within {
+  border-color: var(--accent);
 }
 
 .jump-page .jump-search input {

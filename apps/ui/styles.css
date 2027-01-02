@@ -801,7 +801,7 @@ textarea {
 
   .split-label:has(> .split-label-fact) {
     flex-wrap: wrap;
-    column-gap: 12px;
+    column-gap: 8px;
   }
 
   .split-label:has(> .split-label-fact)::before {
