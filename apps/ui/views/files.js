@@ -5444,10 +5444,11 @@ export function FilesView({
   /** Moves or copies within one machine. What takes longer than a moment says so until it is done. */
   async function sendHere(machine, { items, targetDir, isMove }, how) {
     const what = items.length === 1 ? items[0].name || baseFileName(items[0].path) : `${items.length} items`;
-    const slow = window.setTimeout(() => onToast?.(`${isMove ? 'Moving' : 'Copying'} ${what}…`, { ttlMs: Infinity }), 1000);
-    const result = await sendWithinMachine({
+    const sent = sendWithinMachine({
       machine, items, targetDir, isMove, link, capsStore, folderChanges, technical, deviceNoun,
     });
+    const slow = window.setTimeout(() => onToast?.(`${isMove ? 'Moving' : 'Copying'} ${what}…`, { until: sent }), 1000);
+    const result = await sent;
     window.clearTimeout(slow);
     finishLocalSend(machine, result, how);
   }

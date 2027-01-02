@@ -376,6 +376,8 @@ function App() {
   const toastTimerRef = useRef(null);
   const toastSeqRef = useRef(0);
   const toastRef = useRef(null);
+  // Messages about work that still runs. They come back after any other one.
+  const lastingToastsRef = useRef([]);
   const deviceTransfersRef = useRef([]);
   const prevTransferStatesRef = useRef(null);
   const activeTransferJobsRef = useRef(new Map());
@@ -539,8 +541,9 @@ function App() {
       clearTimeout(toastTimerRef.current);
       toastTimerRef.current = null;
     }
-    toastRef.current = null;
-    setToast(null);
+    lastingToastsRef.current = lastingToastsRef.current.filter((t) => t !== toastRef.current);
+    toastRef.current = lastingToastsRef.current.at(-1) || null;
+    setToast(toastRef.current);
   }, []);
 
   useEffect(() => () => {
@@ -658,6 +661,14 @@ function App() {
       };
       toastRef.current = nextToast;
       setToast(nextToast);
+      if (opts.until) {
+        lastingToastsRef.current.push(nextToast);
+        opts.until.finally(() => {
+          if (toastRef.current === nextToast) clearToast();
+          else lastingToastsRef.current = lastingToastsRef.current.filter((t) => t !== nextToast);
+        });
+        return;
+      }
       const ttlMs =
         typeof opts.ttlMs === 'number'
           ? opts.ttlMs
@@ -666,15 +677,9 @@ function App() {
             : opts.tone === 'error'
               ? 6000
               : 4500;
-      if (ttlMs !== Infinity) {
-        toastTimerRef.current = window.setTimeout(() => {
-          toastTimerRef.current = null;
-          if (toastRef.current?.seq === seq) {
-            toastRef.current = null;
-            setToast(null);
-          }
-        }, ttlMs);
-      }
+      toastTimerRef.current = window.setTimeout(() => {
+        if (toastRef.current?.seq === seq) clearToast();
+      }, ttlMs);
 
       if (opts.transferIdsPromise && typeof opts.transferIdsPromise.then === 'function') {
         opts.transferIdsPromise
@@ -2359,7 +2364,7 @@ function App() {
           window.history.pushState({ legionFilesSelect: true, legionFolder: history.state?.legionFolder }, '');
           filesSelectHistoryRef.current = true;
         }
-        if (toastRef.current?.tone !== 'error') clearToast();
+        if (toastRef.current?.tone !== 'error' && !lastingToastsRef.current.includes(toastRef.current)) clearToast();
         setFilesSelecting(true);
         setFilesSelectedPaths(initialPath instanceof Set ? initialPath : new Set(initialPath ? [initialPath] : []));
       },
@@ -3177,7 +3182,7 @@ function App() {
   const hideToastOnRoute =
     route.section === 'activity' &&
     Boolean(toast?.suppressOnActivity || toast?.actionHref === '#/activity');
-  const visibleToast = hideToastOnRoute ? null : toast;
+  const visibleToast = hideToastOnRoute || (filesSelecting && lastingToastsRef.current.includes(toast)) ? null : toast;
   // Keep the list and its controls stationary. Share the folder title row for
   // confirmations, leaving the full message area available for errors.
   const inFolderTitle = (isFilesFolder || (wide && isFilesRoot && filesMeta.machine)) &&

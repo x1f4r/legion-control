@@ -2409,7 +2409,13 @@ filesTabTest('a machine that never answers holds up no sheet, no list and no lat
   await page.locator('.sheet button[role="radio"]', { hasText: 'tower' }).click();
   await sheetButton('Copy here').click();
   await page.clock.runFor(5 * 60_000);
-  assert.equal(await page.getByText('Copying notes.txt…').count(), 1);
+  await page.getByText('Copying notes.txt…').waitFor();
+  // Another message in between does not end it.
+  await row.click({ button: 'right' });
+  await page.locator('.sheet').getByText('Star', { exact: true }).click();
+  await page.getByText('Starred notes.txt.').waitFor();
+  await page.clock.runFor(5000);
+  await page.getByText('Copying notes.txt…').waitFor();
   await letAnswer(page);
   await page.getByText('Copying notes.txt…').waitFor({ state: 'detached' });
 
