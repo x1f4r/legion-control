@@ -504,6 +504,155 @@ fn deletions_of_several_members_count_together() {
     }
 }
 
+/// Three files go because Tower deleted them, and two here. Neither is many, and together it is all.
+#[test]
+fn deletions_here_and_elsewhere_count_together() {
+    for here_first in [false, true] {
+        let root = scratch();
+        let t = root.path();
+        let [mut tower, _, mut pi] = three_with(t, 5);
+        for n in 1..=3 {
+            fs::remove_file(t.join(format!("tower/{n}"))).unwrap();
+        }
+        assert!(!tower.scan(ts(10)).unwrap().brake_tripped);
+        let lose_two = |pi: &mut Real, at: i64| {
+            fs::remove_file(t.join("pi/4")).unwrap();
+            fs::remove_file(t.join("pi/dir/deep")).unwrap();
+            pi.scan(ts(at)).unwrap().brake_tripped
+        };
+        if here_first {
+            assert!(!lose_two(&mut pi, 11));
+            let asked = pull(&mut pi, &tower, 12);
+            assert!(matches!(asked, Err(SyncError::Paused { .. })), "{asked:?}");
+            assert!(t.join("pi/1").exists());
+            let apply = InboundDeletionBrakeDecision::ApplyDeletions;
+            pi.resolve_inbound_deletion_brake("tower", apply, ts(13))
+                .unwrap();
+            pull(&mut pi, &tower, 14).unwrap();
+            assert!(!t.join("pi/1").exists());
+        } else {
+            pull(&mut pi, &tower, 11).unwrap();
+            assert!(!t.join("pi/1").exists());
+            assert!(lose_two(&mut pi, 12), "nothing would be left");
+            let asked = pi.status().unwrap().pending_brake.unwrap();
+            assert_eq!((asked.deleted_count, asked.total_live_files), (5, 5));
+            pi.resolve_deletion_brake(ConfirmDeleted, ts(13)).unwrap();
+        }
+
+        // That was the answer for all of them, so the next small ones are not asked about.
+        for n in 0..3 {
+            write(t, &format!("pi/new {n}"), "new");
+        }
+        pi.scan(ts(20)).unwrap();
+        // Tower loses its last two to Pi, and asks for itself.
+        let asked = pull(&mut tower, &pi, 21);
+        assert!(matches!(asked, Err(SyncError::Paused { .. })), "{asked:?}");
+        tower
+            .resolve_inbound_deletion_brake(
+                "pi",
+                InboundDeletionBrakeDecision::ApplyDeletions,
+                ts(21),
+            )
+            .unwrap();
+        pull(&mut tower, &pi, 21).unwrap();
+        fs::remove_file(t.join("tower/new 0")).unwrap();
+        tower.scan(ts(22)).unwrap();
+        pull(&mut pi, &tower, 23).unwrap();
+        for n in 1..3 {
+            fs::remove_file(t.join(format!("pi/new {n}"))).unwrap();
+        }
+        assert!(!pi.scan(ts(24)).unwrap().brake_tripped);
+    }
+}
+
+/// The same in a larger folder, where deletions wait until they are passed on.
+#[test]
+fn what_waits_to_be_passed_on_counts_with_the_deletions_of_others() {
+    let root = scratch();
+    let t = root.path();
+    let [mut tower, _, mut pi] = three_with(t, 90);
+    for n in 1..=30 {
+        fs::remove_file(t.join(format!("tower/{n}"))).unwrap();
+    }
+    tower.scan(ts(10)).unwrap();
+    assert_eq!(tower.scan(ts(50)).unwrap().deleted, 30);
+    for n in 31..=60 {
+        fs::remove_file(t.join(format!("pi/{n}"))).unwrap();
+    }
+    assert!(!pi.scan(ts(51)).unwrap().brake_tripped);
+    let asked = pull(&mut pi, &tower, 52);
+    assert!(matches!(asked, Err(SyncError::Paused { .. })), "{asked:?}");
+    assert!(t.join("pi/1").exists());
+}
+
+/// The answer about the deletions of two members is for both, and what came back is not gone.
+#[test]
+fn neither_what_was_confirmed_nor_what_is_back_counts() {
+    for (confirmed, then_here) in [(true, true), (false, true), (false, false)] {
+        let root = scratch();
+        let t = root.path();
+        let [mut tower, mut studio, mut pi] = three_with(t, 90);
+        let lose = |engine: &mut Real, files: std::ops::RangeInclusive<i32>, at: i64| {
+            let member = engine.meta().unwrap().local_member;
+            for n in files {
+                fs::remove_file(t.join(format!("{member}/{n}"))).unwrap();
+            }
+            engine.scan(ts(at)).unwrap();
+            engine.scan(ts(at + 40)).unwrap().brake_tripped
+        };
+        assert!(!lose(&mut tower, 1..=30, 10));
+        pull(&mut pi, &tower, 51).unwrap();
+        assert!(!t.join("pi/1").exists());
+        if confirmed {
+            assert!(!lose(&mut studio, 31..=60, 52));
+            let asked = pull(&mut pi, &studio, 93);
+            assert!(matches!(asked, Err(SyncError::Paused { .. })), "{asked:?}");
+            let apply = InboundDeletionBrakeDecision::ApplyDeletions;
+            pi.resolve_inbound_deletion_brake("studio", apply, ts(94))
+                .unwrap();
+            pull(&mut pi, &studio, 95).unwrap();
+            assert!(!t.join("pi/31").exists());
+        } else {
+            for n in 1..=30 {
+                write(t, &format!("pi/{n}"), "back again");
+            }
+        }
+        if then_here {
+            assert!(!lose(&mut pi, 61..=85, 100), "{confirmed}");
+        } else {
+            pi.scan(ts(100)).unwrap();
+            assert!(!lose(&mut studio, 61..=85, 100));
+            pull(&mut pi, &studio, 141).unwrap();
+        }
+        assert!(!t.join("pi/61").exists());
+    }
+}
+
+/// Some go here and some elsewhere, but files are left, or come back.
+#[test]
+fn a_few_deletions_here_and_elsewhere_do_not_ask() {
+    let root = scratch();
+    let t = root.path();
+    let [mut tower, _, mut pi] = three_with(t, 6);
+    for (n, at) in [(1, 10), (2, 20), (3, 30)] {
+        fs::remove_file(t.join(format!("tower/{n}"))).unwrap();
+        tower.scan(ts(at)).unwrap();
+        pull(&mut pi, &tower, at + 1).unwrap();
+        write(t, &format!("pi/{n}"), "back again");
+        pi.scan(ts(at + 2)).unwrap();
+        pull(&mut tower, &pi, at + 3).unwrap();
+    }
+    for n in 1..=3 {
+        fs::remove_file(t.join(format!("tower/{n}"))).unwrap();
+    }
+    tower.scan(ts(40)).unwrap();
+    pull(&mut pi, &tower, 41).unwrap();
+    fs::remove_file(t.join("pi/4")).unwrap();
+    assert!(!pi.scan(ts(42)).unwrap().brake_tripped);
+    fs::remove_file(t.join("pi/5")).unwrap();
+    assert!(!pi.scan(ts(43)).unwrap().brake_tripped, "one is left");
+}
+
 /// An install that is not known rotates, and counts from nothing. That folder is no new one either,
 /// and neither is one that never held a file.
 #[test]

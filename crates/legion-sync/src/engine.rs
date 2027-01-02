@@ -36,8 +36,9 @@ use crate::path::{
 };
 use crate::reconcile::{LocalIndexView, ReconcileDecision, reconcile_record};
 use crate::scan::{
-    PendingStabilityTracker, ScanOptions, ScanReport, disk_stat_matches_index,
-    flush_settled_deletions as scan_flush_settled_deletions, scan_folder, scan_subtree,
+    PendingStabilityTracker, RecentlyGone, ScanOptions, ScanReport, disk_stat_matches_index,
+    flush_settled_deletions as scan_flush_settled_deletions, forget_recently_gone, pending_files,
+    recently_gone, scan_folder, scan_subtree,
 };
 use crate::store_redb::RedbIndexStore;
 use crate::traits::{IndexStore, InstanceTokenStore, Peer, StoreBatch, SyncFs};
@@ -1011,6 +1012,12 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                         ..StoreBatch::default()
                     };
                     batch.set_peer_cursors.insert(peer_id.to_string(), cursor);
+                    forget_recently_gone(&e.store, &mut batch)?;
+                    let mut meta = e.meta()?;
+                    if let Some(window) = &mut meta.deletion_window {
+                        window.emitted_deletions.clear();
+                        batch.folder_meta = Some(meta);
+                    }
                     e.store.apply_batch(batch)?;
                     Ok(0)
                 }
@@ -2034,40 +2041,32 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                     }
                 }
 
-                let mut distinct_inbound_deletes: BTreeSet<String> = BTreeSet::new();
-                for (p, _) in &cursor.inbound_binned_in_window {
-                    distinct_inbound_deletes.insert(p.clone());
-                }
-                for tomb in &candidate_tombstones {
-                    distinct_inbound_deletes.insert(tomb.path.clone());
-                }
-                let mut inbound_baseline = cursor
-                    .inbound_window_start_live_files
-                    .max(current_live_files);
-                // What others deleted here lately counts too, or each could take its part unasked.
-                let mut deleted_by_all = distinct_inbound_deletes.clone();
-                for (member, other) in self.store.load_peer_cursors()? {
-                    if member == peer_id {
-                        continue;
-                    }
-                    for (path, at) in other.inbound_binned_in_window {
-                        if now.secs >= at.secs && now.secs - at.secs <= window_secs {
-                            deleted_by_all.insert(path);
-                            inbound_baseline =
-                                inbound_baseline.max(other.inbound_window_start_live_files);
-                        }
-                    }
-                }
-                let deleted = deleted_by_all.len();
+                let by_this_peer = |candidates: &[IndexRecord]| -> BTreeSet<String> {
+                    let earlier = cursor.inbound_binned_in_window.iter().map(|(p, _)| p);
+                    let now = candidates.iter().map(|tomb| &tomb.path);
+                    earlier.chain(now).cloned().collect()
+                };
                 let brake = self.deletion_brake;
-                if !candidate_tombstones.is_empty()
-                    && (brake.should_trip(deleted, inbound_baseline)
-                        || brake.would_empty(
-                            deleted,
-                            candidate_tombstones.len(),
-                            current_live_files,
-                            inbound_baseline,
-                        ))
+                let mut gone = RecentlyGone::default();
+                let mut going: BTreeSet<String> = BTreeSet::new();
+                if !candidate_tombstones.is_empty() {
+                    let window = cur_meta.deletion_window.as_ref();
+                    gone = recently_gone(&self.store, window, brake, now)?;
+                    going.extend(candidate_tombstones.iter().map(|tomb| tomb.path.clone()));
+                    going.extend(pending_files(&cur_meta));
+                    gone.paths.extend(going.iter().cloned());
+                }
+                let inbound_baseline = cursor
+                    .inbound_window_start_live_files
+                    .max(current_live_files)
+                    .max(gone.files_before);
+                if brake.should_trip(gone.paths.len(), inbound_baseline)
+                    || brake.would_empty(
+                        gone.paths.len(),
+                        going.len(),
+                        current_live_files,
+                        inbound_baseline,
+                    )
                 {
                     // Count ahead read-only through all remaining pending pages of this peer so
                     // the person sees the full deletion count and confirms ONCE per batch.
@@ -2158,16 +2157,9 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                                 .and_then(|l| l.hash)
                                 .is_none_or(|h| !live_create_hashes.contains(&h))
                         });
-                        distinct_inbound_deletes.clear();
-                        for (p, _) in &cursor.inbound_binned_in_window {
-                            distinct_inbound_deletes.insert(p.clone());
-                        }
-                        for tomb in &candidate_tombstones {
-                            distinct_inbound_deletes.insert(tomb.path.clone());
-                        }
                     }
 
-                    let deleted_count = distinct_inbound_deletes.len();
+                    let deleted_count = by_this_peer(&candidate_tombstones).len();
                     let sample_paths: Vec<String> = candidate_tombstones
                         .iter()
                         .take(10)
@@ -2340,6 +2332,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                             &mut newly_held_back_this_pull,
                             &mut held_back_full,
                         ));
+                        // What a person confirmed is not asked about again.
                         if was_live_file
                             && completed
                             && self

@@ -12,7 +12,8 @@ use legion_xfer::{EntryKind, Hash, Timestamp};
 
 use crate::error::{FsErrorKind, Result, SyncError};
 use crate::model::{
-    DeletionBrake, DeletionBrakeConfig, DeletionWindowState, IndexRecord, MAX_ANCESTRY_HASHES,
+    DeletionBrake, DeletionBrakeConfig, DeletionWindowState, FolderMeta, IndexRecord,
+    MAX_ANCESTRY_HASHES,
     PendingLocalDeletion, ProblemKind, RecordProvenance, SyncProblem,
 };
 use crate::path::{
@@ -101,6 +102,60 @@ pub enum SingleRescanOutcome {
     Unchanged,
     /// File is actively changing between looks and must wait.
     Unstable,
+}
+
+/// The files that are missing here and not yet passed on as deleted.
+pub(crate) fn pending_files(meta: &FolderMeta) -> impl Iterator<Item = String> {
+    let pending = meta.pending_deletions.values().map(|pd| &pd.old_record);
+    let files = pending.filter(|old| old.kind == EntryKind::File);
+    files.map(|old| old.path.clone())
+}
+
+/// What left this folder within the window of the brakes, whoever deleted it, and the most files
+/// that it had then. Were this member and the others counted apart, each could take its part unasked.
+#[derive(Default)]
+pub(crate) struct RecentlyGone {
+    pub(crate) paths: BTreeSet<String>,
+    pub(crate) files_before: usize,
+}
+
+pub(crate) fn recently_gone<S: IndexStore>(
+    store: &S,
+    window: Option<&DeletionWindowState>,
+    brake: DeletionBrakeConfig,
+    now: Timestamp,
+) -> Result<RecentlyGone> {
+    let mut gone = RecentlyGone::default();
+    let cursors = store.load_peer_cursors()?;
+    let by_others = cursors.values().map(|c| {
+        let files = c.inbound_window_start_live_files;
+        (files, &c.inbound_binned_in_window)
+    });
+    let by_us = window.map(|w| (w.window_start_live_files, &w.emitted_deletions));
+    for (files, deletions) in by_others.chain(by_us) {
+        for (path, at) in deletions {
+            let lately = now.secs >= at.secs && now.secs - at.secs <= brake.window_secs as i64;
+            // What is back is not gone.
+            if lately && store.get_record(path)?.is_none_or(|r| r.deleted) {
+                gone.paths.insert(path.clone());
+                gone.files_before = gone.files_before.max(files);
+            }
+        }
+    }
+    Ok(gone)
+}
+
+/// Counts anew after a person confirmed deletions, or the same ones would be asked about again.
+pub(crate) fn forget_recently_gone<S: IndexStore>(store: &S, batch: &mut StoreBatch) -> Result<()> {
+    for (member, cursor) in store.load_peer_cursors()? {
+        if !cursor.inbound_binned_in_window.is_empty() {
+            let cursor = batch.set_peer_cursors.entry(member).or_insert(cursor);
+            cursor.inbound_binned_in_window.clear();
+            cursor.inbound_window_start = None;
+            cursor.inbound_window_start_live_files = 0;
+        }
+    }
+    Ok(())
 }
 
 struct PendingUpsert {
@@ -596,26 +651,30 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
         }
     }
 
-    let effective_baseline = window.window_start_live_files.max(current_live_files);
-    // What is gone now and not yet passed on, and with it what the window has passed on already.
-    let missing: BTreeSet<&str> = unmatched_file_deletes
+    // What is gone now and not yet passed on, and with it what went within the window already.
+    let missing: BTreeSet<String> = unmatched_file_deletes
         .iter()
-        .map(|old| old.path.as_str())
-        .chain(
-            meta.pending_deletions
-                .values()
-                .filter(|pd| pd.old_record.kind == EntryKind::File)
-                .map(|pd| pd.old_record.path.as_str()),
-        )
+        .map(|old| old.path.clone())
+        .chain(pending_files(&meta))
         .collect();
-    let gone = window
-        .emitted_deletions
-        .iter()
-        .filter(|(p, _)| !missing.contains(p.as_str()))
-        .count()
-        + missing.len();
-    let would_empty =
-        brake_config.would_empty(gone, missing.len(), current_live_files, effective_baseline);
+    let mut gone = RecentlyGone::default();
+    if brake_config.is_enabled() && !missing.is_empty() {
+        gone = recently_gone(store, Some(&window), brake_config, now)?;
+        gone.paths
+            .retain(|path| !seen_live_paths.contains(path.as_str()));
+        gone.paths.extend(missing.iter().cloned());
+    }
+    let total_window_deleted = gone.paths.len();
+    let effective_baseline = window
+        .window_start_live_files
+        .max(current_live_files)
+        .max(gone.files_before);
+    let would_empty = brake_config.would_empty(
+        total_window_deleted,
+        missing.len(),
+        current_live_files,
+        effective_baseline,
+    );
     let brake_active = !options.allow_mass_deletion
         && brake_config.is_enabled()
         && (effective_baseline > brake_config.min_deleted_files || would_empty);
@@ -647,6 +706,9 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
         if options.allow_mass_deletion {
             let confirmed_files = deletes.iter().filter(|d| d.kind == EntryKind::File).count();
             window.emitted_deletions.clear();
+            let mut counts_anew = StoreBatch::default();
+            forget_recently_gone(store, &mut counts_anew)?;
+            store.apply_batch(counts_anew)?;
             window.window_start = now;
             window.window_start_live_files = current_live_files.saturating_sub(confirmed_files);
             brake_meta_dirty = true;
@@ -691,18 +753,6 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
             }
         }
 
-        // Count distinct file deletions across BOTH pending deletions and already-emitted
-        // deletions in the rolling window against the window-start live file count!
-        let mut distinct_deleted_files: BTreeSet<&str> = BTreeSet::new();
-        for (p, _) in &window.emitted_deletions {
-            distinct_deleted_files.insert(p.as_str());
-        }
-        for (p, pd) in &meta.pending_deletions {
-            if pd.old_record.kind == EntryKind::File {
-                distinct_deleted_files.insert(p.as_str());
-            }
-        }
-        let total_window_deleted = distinct_deleted_files.len();
         if would_empty || brake_config.should_trip(total_window_deleted, effective_baseline) {
             let mut sample_paths: Vec<String> = meta
                 .pending_deletions
@@ -1022,18 +1072,14 @@ pub fn flush_settled_deletions<F: SyncFs, S: IndexStore>(
         .recent_created_hashes
         .retain(|(_, _, t)| now.secs >= t.secs && (now.secs - t.secs) <= settle_secs);
 
-    let effective_baseline = window.window_start_live_files.max(current_live_files);
     if brake_config.is_enabled() {
-        let mut distinct: BTreeSet<&str> = BTreeSet::new();
-        for (p, _) in &window.emitted_deletions {
-            distinct.insert(p.as_str());
-        }
-        for (p, pd) in &meta.pending_deletions {
-            if pd.old_record.kind == EntryKind::File {
-                distinct.insert(p.as_str());
-            }
-        }
-        if brake_config.should_trip(distinct.len(), effective_baseline) {
+        let mut gone = recently_gone(store, Some(&window), brake_config, now)?;
+        gone.paths.extend(pending_files(&meta));
+        let effective_baseline = window
+            .window_start_live_files
+            .max(current_live_files)
+            .max(gone.files_before);
+        if brake_config.should_trip(gone.paths.len(), effective_baseline) {
             let sample_paths = meta
                 .pending_deletions
                 .values()
@@ -1043,7 +1089,7 @@ pub fn flush_settled_deletions<F: SyncFs, S: IndexStore>(
                 .collect();
             meta.paused = true;
             meta.pending_brake = Some(DeletionBrake {
-                deleted_count: distinct.len(),
+                deleted_count: gone.paths.len(),
                 total_live_files: effective_baseline,
                 sample_paths,
             });
