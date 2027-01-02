@@ -562,6 +562,12 @@ case_run() {
   echo 2 | report late ms
 }
 """,
+    "outside": """
+# Something outside the network, for as long as the case. What there is to remove only case_setup knows.
+case_setup() { place="$(mktemp -d "$PLACES/place-XXXXXX")"; }
+case_run() { eval "$MEANWHILE"; }
+case_teardown() { sleep 1; rmdir "$place"; }
+""",
     "elsewhere": """
 case_profiles() { [[ "$PROFILE" == lan ]]; }
 case_run() { echo 1 | report never ms; }
@@ -606,6 +612,7 @@ def check_cases():
         check(found == {"on": 0, "start": 0}, f"cases: programs can be interrupted: {found or result.stderr}")
         result = run(command, "lan", "nobody")
         check(result.returncode == 1 and "nobody answers at tower UDP port 5000" in result.stderr, "cases: to wait for a UDP server that is not there ends")
+        check_teardown(command, Path(directory, "places"))
         result = run(command, "move", "elsewhere")
         check(result.returncode == 3 and not result.stdout, f"cases: one that cannot run in the profile ends with {result.returncode}")
         with (bench / "profiles.conf").open("a") as file:
@@ -620,6 +627,51 @@ def check_cases():
         for wrong in (["nowhere", "tidy"], ["move", "nothing"], ["move", "tidy", "MACHINES=5"], ["move"]):
             result = run(command, *wrong)
             check(result.returncode in (1, 2) and not result.stdout and result.stderr, f"cases: run.sh {' '.join(wrong)} is refused")
+
+
+def check_teardown(command, places):
+    """A case can clear up outside the network, however it ends, unless the run is killed."""
+    places.mkdir()
+    busy = "on laptop sleep 1000 | report never ms"
+    for what, meanwhile, end, wanted in (
+        ("a case that ends well", ":", lambda number, terminal: None, 0),
+        ("one that fails", "false", lambda number, terminal: None, 1),
+        ("Ctrl-C", "sleep 1000", lambda number, terminal: os.write(terminal, b"\x03"), 143),
+        ("Ctrl-C while a program runs on a machine", busy, lambda number, terminal: os.write(terminal, b"\x03"), 143),
+        ("SIGTERM", busy, lambda number, terminal: os.kill(number, signal.SIGTERM), 143),
+        # As `timeout` does it.
+        ("SIGTERM for all in the foreground", busy, lambda number, terminal: os.killpg(number, signal.SIGTERM), 143),
+        ("a terminal that is closed", busy, lambda number, terminal: os.close(terminal), 143),
+    ):
+        number, terminal = on_terminal(command, "lan", "outside", f"PLACES={places}", f"MEANWHILE={meanwhile}")
+        begins = wait_until(lambda: list(places.iterdir()), 20)
+        time.sleep(0.3)
+        end(number, terminal)
+        status = status_of(number, terminal)
+        left = list(places.iterdir())
+        check(begins and not left and status == wanted, f"cases: the teardown runs after {what}, and the run ends with {status}{f', but there is {left}' if left else ''}")
+        check(wait_until(lambda number=number: not leftovers(f"lan.{number}")), f"cases: {what} leaves no network behind")
+        for place in left:
+            place.rmdir()
+
+
+def on_terminal(*command):
+    """Start a command on a terminal of its own; its number, and this end of the terminal."""
+    number, terminal = pty.fork()
+    if number == 0:
+        os.execv(command[0], command)
+    return number, terminal
+
+
+def status_of(number, terminal):
+    """Wait for such a command; its status."""
+    with contextlib.suppress(OSError):
+        while os.read(terminal, 65536):
+            pass
+    status = os.waitstatus_to_exitcode(os.waitpid(number, 0)[1])
+    with contextlib.suppress(OSError):
+        os.close(terminal)
+    return status
 
 
 def check_udp():
@@ -805,9 +857,7 @@ def check_kills():
     check(status == 143, f"kill: and it ends with {status}")
 
     # On a terminal. Ctrl-C is for the run alone, as the programs of a case do not belong to that terminal.
-    number, terminal = pty.fork()
-    if number == 0:
-        os.execv(RUN, [RUN, "wan", "ssh-shared", "RUNS=100000"])
+    number, terminal = on_terminal(RUN, "wan", "ssh-shared", "RUNS=100000")
     network = Network(f"wan.{number}")
     # Of the fields after the name of a program, which can hold anything, the fifth is its terminal.
     terminals = set()
@@ -815,11 +865,7 @@ def check_kills():
     network.namespaces = namespaces_of(network.profile)
     check(terminals == {"0"}, f"kill: the programs of a run on a terminal have none themselves: {terminals}")
     os.write(terminal, b"\x03")
-    with contextlib.suppress(OSError):
-        while os.read(terminal, 65536):
-            pass
-    status = os.waitstatus_to_exitcode(os.waitpid(number, 0)[1])
-    os.close(terminal)
+    status = status_of(number, terminal)
     gone(network, "kill: a run that Ctrl-C ends")
     check(status == 143, f"kill: and it ends with {status}")
 

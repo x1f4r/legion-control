@@ -67,7 +67,7 @@ case_run() {                               # the measurement
   on laptop python3 -I "$B/lib/measure.py" command --runs "${RUNS:-50}" -- legion meta.version on=tower |
     report open ms open-sent B open-received B
 }
-case_teardown() { :; }                     # optional: for anything outside the network
+case_teardown() { :; }                     # optional: for anything outside the network, however it ends
 ```
 
 `sudo run.sh wan mesh-call LEGION=/path/to/legion RUNS=100` runs it. Names after the case are its
@@ -97,6 +97,10 @@ settings; `MACHINES=4` makes a network of four.
 Only what goes through `report` reaches the output, and only when the whole case has succeeded. A command
 that fails ends the case. Each case gets a new network, so nothing that one leaves behind, such as a program
 or a hole in a router, helps or harms the next case of the same run.
+
+`case_teardown` also runs when the case fails, and when Ctrl-C, SIGTERM or a closed terminal ends `run.sh`. That
+sends SIGTERM to the case and to what it has started, and gives the teardown 5 seconds. What the case has left
+outside the network stays there if something in the foreground ignores SIGTERM for so long, and after `kill -9`.
 
 ## Results and budgets
 

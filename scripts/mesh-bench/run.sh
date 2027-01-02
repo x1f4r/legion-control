@@ -40,8 +40,23 @@ sweep
 
 # The supervisor ends with this process, so the network goes even when nobody here is left to take it
 # away.
-name="$profile.$$"
-trap 'exec 8<&-; down "$name"' EXIT
+name="$profile.$$" under_way=""
+# If a case is under way, tell it to stop first, and wait for its teardown.
+end() {
+  trap '' TERM INT HUP
+  exec 8<&-
+  local group told="" _
+  for _ in {1..250}; do
+    if [[ -z "$under_way" ]] || ! kill -0 "$under_way" 2>/dev/null; then under_way=""; break; fi
+    # Its whole group, as bash hears of a signal only when the program that it waits for has ended. The group
+    # is there from the moment the case begins, and that may be still to come.
+    if [[ -z "$told" ]] && group="$(pgrep -P "$under_way")" && kill -TERM -- "-$group" 2>/dev/null; then told=yes; fi
+    sleep 0.02
+  done
+  if [[ -n "$under_way" ]]; then echo "run.sh: the case does not end, and its teardown may not have run to its end" >&2; fi
+  down "$name"
+}
+trap end EXIT
 trap 'exit 143' TERM INT HUP
 
 status=0
@@ -54,7 +69,9 @@ for name_of_case in "${cases[@]}"; do
   result=0
   # Not in the foreground, where a signal would wait for the end of the case.
   (enter "$name" case "$name_of_case" ${settings[@]+"${settings[@]}"}) &
-  wait "$!" || result=$?
+  under_way="$!"
+  wait "$under_way" || result=$?
+  under_way=""
   down "$name"
   if ((result == 3 && status == 0)); then status=3; elif ((result != 0 && result != 3)); then status=1; fi
 done

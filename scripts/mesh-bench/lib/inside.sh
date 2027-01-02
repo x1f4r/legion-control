@@ -35,13 +35,15 @@ mkdir "$B/log"
 # would look like all of them. Whatever else a case prints is for the person watching.
 exec 4>&1 1>&2 3>"$B/results"
 
-# Whether the case ends well, fails or is told to stop. What it leaves in here goes with the network.
-finished=""
+# Whether the case ends well, fails or is told to stop by run.sh, which also ends the program this waits for.
+# What it leaves in here goes with the network.
+finished="" told=""
 end() {
   trap '' TERM INT HUP
   trap - EXIT
   local log machine
   (set +e; case_teardown) || say "the teardown of '$CASE' failed"
+  if [[ -n "$told" ]]; then exit 143; fi
   if [[ -z "$finished" ]]; then
     # A program that went on could write its log faster than this reads it.
     for machine in "${MACHINES[@]}" relay; do stop "$machine"; done
@@ -64,7 +66,7 @@ case_teardown() { :; }
 source "$B/cases/$CASE.sh"
 case_profiles || { say "the case '$CASE' cannot run in the profile '$PROFILE'"; exit 3; }
 trap end EXIT
-trap 'exit 143' TERM INT HUP
+trap 'told=yes; exit 143' TERM INT HUP
 case_setup
 case_run
 finished=yes
