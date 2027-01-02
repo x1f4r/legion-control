@@ -263,7 +263,6 @@ impl Frame {
     }
 
     /// Whether the whole frame has been written.
-    #[cfg(test)]
     pub(crate) fn is_done(&self) -> bool {
         self.written >= self.bytes.len()
     }

@@ -32,7 +32,9 @@ pub use config::{ConfigStore, Document};
 pub use ctx::{CallPeer, Ctx, Door, Event, EventSink};
 pub use exe::{current_exe, record_current_exe, validate_recorded_exe};
 pub use local_node::LocalNode;
-pub use node::{CANCEL_GRACE, Call, Node, VERSION, build, format_version_line, record_build};
+pub use node::{
+    CANCEL_GRACE, Call, Caller, Node, VERSION, build, format_version_line, record_build,
+};
 pub use paths::Paths;
 pub use peers::{MachineKey, PeerBook};
 pub use pinned::Pinned;

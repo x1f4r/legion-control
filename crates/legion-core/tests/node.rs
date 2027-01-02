@@ -102,6 +102,10 @@ impl Fixture {
     }
 
     fn with(change: impl FnOnce(&mut Registry)) -> Fixture {
+        Fixture::in_dir(|_, registry| change(registry))
+    }
+
+    fn in_dir(change: impl FnOnce(&std::path::Path, &mut Registry)) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let mut registry = Registry::new();
         registry.add_fn("t.echo", Effect::Read, "Echoes.", echo);
@@ -110,7 +114,7 @@ impl Fixture {
         registry.add_fn("t.path", Effect::Read, "Checks a path.", path);
         registry.add_fn("t.blocking", Effect::Write, "Blocks.", blocking);
         registry.add_fn("t.stops", Effect::Read, "Stops when asked.", stops);
-        change(&mut registry);
+        change(dir.path(), &mut registry);
         let home = dir.path().join("home");
         std::fs::create_dir_all(home.join("projects")).unwrap();
         let node = Node::new(Paths::under(dir.path()).with_home(home), registry);
@@ -207,8 +211,10 @@ fn from_pi() -> CallPeer {
 async fn a_call_from_the_mesh_says_where_it_came_from() {
     let fixture = Fixture::with(|registry| {
         registry.add_fn("t.behalf", Effect::Read, "Says for whom.", behalf);
+        registry.set_peer_check(|_, _| Ok(()), &[]);
     });
     let mut call = Call::new(Door::Mesh, "t.behalf", json!({}));
+    call.pinned = Some("owner".to_owned());
     call.peer = Some(from_pi());
     call.carried = vec![PeerKey([1; 32])];
     let seen = fixture.node.call(call).await.unwrap();
@@ -681,6 +687,230 @@ async fn a_tool_that_must_finish_does_so_after_its_device_was_removed() {
     assert_eq!(running.await.unwrap().unwrap(), json!({"done": false}));
 }
 
+/// A machine called pi and a check that looks at a file, as the one that `removed_by_file` does for
+/// a device, and at whom the machine is.
+fn pi_by_file(config: std::path::PathBuf, registry: &mut Registry) {
+    registry.set_peer_check(
+        move |peer, principal| {
+            assert_eq!(peer, &from_pi());
+            if config.join("blocked").exists() {
+                return Err(ErrorBody::new(ErrorCode::Denied, "pi was blocked."));
+            }
+            let is = std::fs::read_to_string(config.join("pi")).unwrap();
+            if is != principal {
+                return Err(ErrorBody::new(
+                    ErrorCode::Denied,
+                    format!("pi is {is} now."),
+                ));
+            }
+            Ok(())
+        },
+        &["t.write"],
+    );
+}
+
+impl Fixture {
+    /// A node that pi reaches over the mesh as `principal`.
+    fn for_pi(principal: &str) -> Fixture {
+        let fixture = Fixture::in_dir(|dir, registry| {
+            pi_by_file(dir.join("config"), registry);
+            registry.set_pairing_check(removed_by_file, &[]);
+        });
+        fixture.write_config("pi", principal);
+        fixture
+    }
+
+    fn peer_call(&self, tool: &str, pinned: &str, requested: Option<&str>) -> Call {
+        let mut call = Call::new(Door::Mesh, tool, json!({}));
+        call.pinned = Some(pinned.to_owned());
+        call.peer = Some(from_pi());
+        call.as_principal = requested.map(str::to_owned);
+        call
+    }
+}
+
+#[tokio::test]
+async fn a_machine_acts_as_itself_and_another_name_is_never_left_out() {
+    let fixture = Fixture::for_pi("operator");
+    fixture.write_config(
+        "policy.toml",
+        "[principals]\noperator = { role = \"operator\" }\nphone = { role = \"observer\" }\n[roles.operator]\nallow = [\"effect:read\", \"effect:write\"]\n[roles.observer]\nallow = [\"effect:read\"]\n",
+    );
+    let call = |requested| {
+        fixture
+            .node
+            .call(fixture.peer_call("t.write", "operator", requested))
+    };
+    // Whoever stands behind the machine is less than it is, so what it asks for does not run.
+    for foreign in ["observer", "phone", "nobody", "tower"] {
+        let error = call(Some(foreign)).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Denied, "{foreign}");
+        assert_eq!(
+            error.message,
+            format!("The machine that asks is operator here and may not act as {foreign}.")
+        );
+        assert!(error.hint.unwrap().contains("does not delegate"));
+    }
+    // The owner over there is the machine over here.
+    for own in [None, Some("operator"), Some("owner")] {
+        assert_eq!(call(own).await.unwrap(), json!({"done": true}), "{own:?}");
+    }
+    let who: Vec<_> = fixture
+        .audit()
+        .iter()
+        .map(|entry| (entry["principal"].clone(), entry["outcome"].clone()))
+        .collect();
+    let expected = |outcome: &str| (json!("operator"), json!(outcome));
+    assert_eq!(
+        who,
+        [vec![expected("denied"); 4], vec![expected("ok"); 3]].concat()
+    );
+
+    // A paired device that comes over the mesh is still held to its own name without a word, as on
+    // every other way.
+    let mut by_device = fixture.peer_call("t.echo", "operator", Some("phone"));
+    by_device.device = Some("pad".to_owned());
+    by_device.pairing_id = Some("id".to_owned());
+    fixture.node.call(by_device).await.unwrap();
+    assert_eq!(fixture.audit()[7]["principal"], json!("operator"));
+}
+
+#[tokio::test]
+async fn a_machine_that_is_owner_speaks_for_others() {
+    let fixture = Fixture::for_pi("owner");
+    fixture.write_config(
+        "policy.toml",
+        "[principals]\nphone = { role = \"observer\" }\n[roles.observer]\nallow = [\"effect:read\"]\n",
+    );
+    let call = |requested| {
+        fixture
+            .node
+            .call(fixture.peer_call("t.write", "owner", Some(requested)))
+    };
+    assert!(call("owner").await.is_ok());
+    assert_eq!(call("phone").await.unwrap_err().code, ErrorCode::Denied);
+    let unknown = call("stranger").await.unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::Denied);
+    assert_eq!(unknown.message, "This machine knows no principal stranger.");
+    let audit = fixture.audit();
+    assert_eq!(audit[1]["principal"], json!("phone"));
+    assert_eq!(audit[2]["principal"], json!("owner"));
+}
+
+#[tokio::test]
+async fn with_a_broken_policy_only_a_machine_that_is_owner_gets_in() {
+    for (principal, gets_in) in [("owner", true), ("operator", false)] {
+        let fixture = Fixture::for_pi(principal);
+        fixture.write_config("policy.toml", "[roles");
+        let result = fixture
+            .node
+            .call(fixture.peer_call("t.echo", principal, None))
+            .await;
+        assert_eq!(result.is_ok(), gets_in, "{principal}: {result:?}");
+        // Whom it speaks for is not known now, and the file is why.
+        let call = fixture.peer_call("t.echo", principal, Some("phone"));
+        let error = fixture.node.call(call).await.unwrap_err();
+        assert!(error.message.contains("policy.toml"), "{}", error.message);
+        // Everybody else has to wait until it is repaired, as always.
+        assert!(fixture.call("t.echo", json!({})).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_call_from_the_mesh_needs_a_check_and_a_principal() {
+    let unchecked = Fixture::new();
+    let call = unchecked.peer_call("t.echo", "owner", None);
+    let error = unchecked.node.call(call).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert!(
+        error.message.contains("no way to tell"),
+        "{}",
+        error.message
+    );
+
+    let fixture = Fixture::for_pi("owner");
+    let mut call = fixture.peer_call("t.echo", "owner", None);
+    call.pinned = None;
+    let error = fixture.node.call(call).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Denied);
+
+    // A device that comes over the mesh is asked about in both places.
+    for gone in ["removed", "blocked"] {
+        let fixture = Fixture::for_pi("owner");
+        let call = || {
+            let mut call = fixture.peer_call("t.echo", "owner", None);
+            call.pairing_id = Some("id".to_owned());
+            fixture.node.call(call)
+        };
+        assert!(call().await.is_ok());
+        fixture.write_config(gone, "");
+        assert_eq!(call().await.unwrap_err().code, ErrorCode::Denied, "{gone}");
+    }
+}
+
+#[tokio::test]
+async fn a_machine_that_was_blocked_is_refused_and_its_running_call_ends() {
+    for (file, text, why) in [
+        ("blocked", "", "pi was blocked."),
+        ("pi", "observer", "pi is observer now."),
+    ] {
+        let fixture = Fixture::for_pi("owner");
+        let (tell, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let mut call = fixture.peer_call("t.stops", "owner", None);
+        call.events = EventSink::new(move |_, _| {
+            let _ = tell.send(());
+        });
+        let node = fixture.node.clone();
+        let running = tokio::spawn(async move { node.call(call).await });
+        started.recv().await.unwrap();
+
+        fixture.write_config(file, text);
+        let blocked = std::time::Instant::now();
+        let error = fixture
+            .node
+            .call(fixture.peer_call("t.echo", "owner", None))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Denied);
+        assert_eq!(error.message, why);
+
+        let error = running.await.unwrap().unwrap_err();
+        let took = blocked.elapsed();
+        assert_eq!(error.code, ErrorCode::Denied);
+        assert_eq!(
+            error.message,
+            format!("{why} Its call to t.stops was stopped.")
+        );
+        // One look after 2 s, and two more 0.2 s apart to be sure of it.
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_tool_that_must_finish_does_so_after_its_machine_was_blocked() {
+    let fixture = Fixture::in_dir(|dir, registry| {
+        pi_by_file(dir.join("config"), registry);
+        registry.add_fn("t.hold", Effect::Read, "Holds on.", stops);
+        // What one check lets finish, the other does not take back.
+        registry.set_pairing_check(removed_by_file, &["t.hold"]);
+    });
+    fixture.write_config("pi", "owner");
+    let (tell, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let mut call = fixture.peer_call("t.hold", "owner", None);
+    call.events = EventSink::new(move |_, _| {
+        let _ = tell.send(());
+    });
+    let cancel = call.cancel.clone();
+    let node = fixture.node.clone();
+    let running = tokio::spawn(async move { node.call(call).await });
+    started.recv().await.unwrap();
+    fixture.write_config("blocked", "");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!running.is_finished());
+    cancel.cancel();
+    assert_eq!(running.await.unwrap().unwrap(), json!({"done": false}));
+}
+
 #[tokio::test]
 async fn hello_refuses_another_protocol() {
     let fixture = Fixture::new();
@@ -867,4 +1097,88 @@ async fn reloadable_sources_are_consulted_after_builtins_with_the_same_policy_an
     assert_eq!(audit[1]["outcome"], json!("ok"));
     assert_eq!(audit[2]["tool"], json!("custom.run"));
     assert_eq!(audit[2]["outcome"], json!("denied"));
+}
+
+/// Everything `tools` answers, as the text that goes over the wire.
+fn tools_text(node: &Node, if_hash: Option<&str>) -> String {
+    serde_json::to_string(&node.tool_list(if_hash)).unwrap()
+}
+
+#[test]
+fn a_list_of_tools_that_the_caller_still_has_is_left_out() {
+    let fixture = Fixture::new();
+    let node = &fixture.node;
+    // Who sends no hash gets what he always got.
+    let whole = serde_json::to_string(&json!({"tools": node.specs()})).unwrap();
+    assert_eq!(tools_text(node, None), whole);
+
+    let hash = node.tools_hash();
+    assert_eq!(hash.len(), 32);
+    for unknown in ["", "0123456789abcdef0123456789abcdef"] {
+        let list: Value = serde_json::from_str(&tools_text(node, Some(unknown))).unwrap();
+        assert_eq!(list["hash"], json!(hash), "{unknown:?}");
+        assert_eq!(list["tools"], json!(node.specs()));
+        assert!(list.get("same").is_none());
+        // What arrived gives that hash, whatever else stands beside the list.
+        assert_eq!(
+            legion_wire::tools_hash(&legion_wire::canonical_tools(&list)),
+            hash
+        );
+    }
+    let same = tools_text(node, Some(&hash));
+    assert!(same.len() < 120, "{same}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&same).unwrap(),
+        json!({"tools": [], "hash": hash, "same": true})
+    );
+}
+
+#[test]
+fn the_hash_of_the_tools_changes_with_them_and_with_nothing_else() {
+    // Two programs that offer the same.
+    let hash = Fixture::new().node.tools_hash();
+    assert_eq!(Fixture::new().node.tools_hash(), hash);
+    let described = |text: &'static str| {
+        Fixture::with(|registry| registry.add_fn("t.more", Effect::Read, text, echo))
+            .node
+            .tools_hash()
+    };
+    assert_ne!(described("Echoes."), hash);
+    assert_ne!(described("Echoes."), described("Echoes!"));
+
+    // And one whose plugins change while it runs.
+    let source = DynamicSource::default();
+    let fixture = Fixture::with(|registry| registry.add_source(source.clone()));
+    let node = &fixture.node;
+    assert_eq!(node.tools_hash(), hash);
+    let plugin = |description: &str, effect| {
+        Arc::new(DynamicTool {
+            spec: legion_core::proto::ToolSpec {
+                name: "custom.ping".to_owned(),
+                description: description.to_owned(),
+                effect,
+                input_schema: json!({"properties": {"x": {"maximum": 0.1, "minimum": 1e-7}}}),
+            },
+            reply: json!({}),
+        })
+    };
+    let mut seen = vec![hash.clone()];
+    for tool in [
+        plugin("Pings.", Effect::Read),
+        plugin("Pongs.", Effect::Read),
+        plugin("Pongs.", Effect::Exec),
+    ] {
+        source.set(vec![tool]);
+        let now = node.tools_hash();
+        assert!(!seen.contains(&now));
+        let list: Value = serde_json::from_str(&tools_text(node, Some(&seen[0]))).unwrap();
+        assert_eq!(list["hash"], json!(now));
+        assert_eq!(
+            legion_wire::tools_hash(&legion_wire::canonical_tools(&list)),
+            now
+        );
+        seen.push(now);
+    }
+    source.set(Vec::new());
+    assert_eq!(node.tools_hash(), hash);
 }

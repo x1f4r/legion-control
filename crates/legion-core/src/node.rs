@@ -5,15 +5,15 @@ use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use legion_os::lock::{FileLock, LockMode};
 pub use legion_proto::{CANCEL_GRACE, VERSION};
 use legion_proto::{
-    ErrorBody, ErrorCode, HelloParams, HelloResult, MAX_BEHALF, PROTOCOL, ToolSpec,
+    ErrorBody, ErrorCode, HelloParams, HelloResult, MAX_BEHALF, PROTOCOL, ToolList, ToolSpec,
 };
-use legion_wire::PeerKey;
+use legion_wire::{PeerKey, canonical_tools, tools_hash};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -25,12 +25,12 @@ use crate::policy::Policy;
 use crate::registry::{Registry, SourceCheck};
 use crate::tool::Tool;
 
-/// How often a running call looks whether its paired device may still use the session, which is as
-/// often as a running stream does.
-const PAIRING_RECHECK: Duration = Duration::from_secs(2);
+/// How often a running call looks whether its caller may still use the session, which is as often as
+/// a running stream does.
+const RECHECK: Duration = Duration::from_secs(2);
 /// That it may not is confirmed this many times, this far apart, before it ends a running call, so a
 /// file caught half written by an editor does not.
-const PAIRING_CONFIRM: (usize, Duration) = (2, Duration::from_millis(200));
+const CONFIRM: (usize, Duration) = (2, Duration::from_millis(200));
 
 static BUILD: OnceLock<&'static str> = OnceLock::new();
 
@@ -134,6 +134,26 @@ impl Call {
         }
         ids
     }
+
+    /// Whom the session is for that the call came in.
+    pub fn caller(&self) -> Caller {
+        Caller {
+            pinned: self.pinned.clone(),
+            pairing_id: self.pairing_id.clone(),
+            peer: self.peer.clone(),
+        }
+    }
+}
+
+/// Whom a session is for, as far as that one can lose the right to it while it is open.
+#[derive(Clone, Debug, Default)]
+pub struct Caller {
+    /// The principal the door pinned.
+    pub pinned: Option<String>,
+    /// The pairing identifier of a paired device.
+    pub pairing_id: Option<String>,
+    /// Who it is on the mesh, when it came that way.
+    pub peer: Option<CallPeer>,
 }
 
 /// A running node. Cloning it is cheap and every clone is the same node, so each concurrent call
@@ -151,6 +171,9 @@ struct Inner {
     audit: AuditLog,
     host_name: NodeName,
     node_id: OnceLock<String>,
+    /// The hash of the last list of tools, with those of its tools that are not built in. The others
+    /// never change while the program runs.
+    tools_hash: Mutex<Option<(Vec<ToolSpec>, Arc<str>)>>,
 }
 
 impl Node {
@@ -166,6 +189,7 @@ impl Node {
                 audit: AuditLog::new(&paths),
                 host_name: NodeName::from_host(),
                 node_id: OnceLock::new(),
+                tools_hash: Mutex::new(None),
                 paths,
                 registry,
             }),
@@ -245,6 +269,55 @@ impl Node {
         specs
     }
 
+    /// The answer to `tools`: [`tool_specs`](Self::tool_specs), or only that the list is the one
+    /// whose hash the caller sent. The answer to a caller that sent none has no hash either, and is
+    /// what it always was.
+    pub fn tool_list(&self, if_hash: Option<&str>) -> ToolList<Cow<'_, ToolSpec>> {
+        let tools = self.tool_specs();
+        let Some(if_hash) = if_hash else {
+            return tools.into();
+        };
+        let hash = self.hash_of(&tools);
+        let same = *hash == *if_hash;
+        ToolList {
+            tools: if same { Vec::new() } else { tools },
+            hash: Some(hash.to_string()),
+            same,
+        }
+    }
+
+    /// The hash the list of tools goes by right now, for a node that tells its peers before they ask
+    /// for the list. Worked out once for each state of the registry.
+    pub fn tools_hash(&self) -> String {
+        self.hash_of(&self.tool_specs()).to_string()
+    }
+
+    fn hash_of(&self, tools: &[Cow<'_, ToolSpec>]) -> Arc<str> {
+        let added = || {
+            tools.iter().filter_map(|tool| match tool {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(spec) => Some(spec),
+            })
+        };
+        let mut last = self
+            .inner
+            .tools_hash
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((known, hash)) = &*last
+            && known.iter().eq(added())
+        {
+            return Arc::clone(hash);
+        }
+        // Read back from the text a peer gets, so that a number which JSON does not carry exactly is
+        // here what it is there.
+        let text = serde_json::to_vec(&ToolList::from(tools.to_vec())).unwrap_or_default();
+        let sent: Value = serde_json::from_slice(&text).unwrap_or_default();
+        let hash: Arc<str> = tools_hash(&canonical_tools(&sent)).into();
+        *last = Some((added().cloned().collect(), Arc::clone(&hash)));
+        hash
+    }
+
     /// One tool's spec, or the `unknown_tool` error a call to it would get.
     pub fn spec(&self, tool: &str) -> Result<ToolSpec, ErrorBody> {
         match self.resolve_tool(tool) {
@@ -304,6 +377,12 @@ impl Node {
             .with_machine(self.name())
             .with_details(serde_json::json!({"supported": [PROTOCOL]})));
         }
+        Ok(self.hello_facts(pinned.unwrap_or(crate::policy::OWNER)))
+    }
+
+    /// What `hello` answers to a caller with this principal, for a node that says it to its peers
+    /// before they ask.
+    pub fn hello_facts(&self, principal: &str) -> HelloResult {
         let file = self.inner.config.get::<NodeFile>().ok();
         let system = file
             .as_ref()
@@ -318,12 +397,11 @@ impl Node {
         }
         let node_explicit = file.as_ref().map(|file| file.name.is_some());
         let allow_node_id = self.inner.config.get::<Policy>().is_ok_and(|policy| {
-            let principal = pinned.unwrap_or(crate::policy::OWNER);
             policy
                 .grant(principal, &self.inner.paths)
                 .allows_effect(legion_proto::Effect::Admin)
         });
-        Ok(HelloResult {
+        HelloResult {
             node: self.name(),
             node_explicit,
             node_id: allow_node_id.then(|| self.node_id()).flatten(),
@@ -335,7 +413,7 @@ impl Node {
             systems,
             system,
             boot_id: self.boot_id(),
-        })
+        }
     }
 
     /// Persistent random identifier for this node's state directory (`<state_dir>/node-id`),
@@ -367,9 +445,10 @@ impl Node {
     /// the tool, and appends the call to the audit log, whatever came of it.
     ///
     /// `policy.toml` is read for every call, so an edit applies to the next one. A file that does
-    /// not parse fails the call; nothing falls back to a default that could allow more. So is the
-    /// list of paired devices, for a call that came from one: a device that was removed or is held
-    /// back is refused, and a call it has running is stopped.
+    /// not parse fails the call; nothing falls back to a default that could allow more. Only a peer
+    /// on the mesh whose principal is `owner` still gets in then, to repair it. Whether the caller
+    /// may still be here is looked up each time too, for a paired device and for a peer: one that
+    /// was removed or is held back is refused, and a call it has running is stopped.
     ///
     /// Cancelling `call.cancel` cancels the tool's context, and the call ends with what the tool
     /// returns within [`CANCEL_GRACE`], or as `cancelled` when it has not returned by then.
@@ -524,48 +603,66 @@ impl Node {
         }
     }
 
-    /// Whether the paired device a session belongs to may still ask for anything, `Ok` for a session
-    /// without one.
+    /// Whether whoever a session is for may still ask for anything, which is `Ok` for everybody who is
+    /// neither a paired device nor a peer on the mesh.
     ///
-    /// Removing a device, or holding it back until the owner has confirmed it, ends its sessions,
-    /// but one can outlive that: its process could not be ended, or the change came from another
-    /// machine. So each request asks, as it asks the policy. [`Node::call`] does so itself; a door
-    /// asks before answering anything else, and a router before forwarding a call.
-    pub fn check_pairing(&self, pairing_id: Option<&str>) -> Result<(), ErrorBody> {
-        let Some(pairing_id) = pairing_id else {
-            return Ok(());
-        };
-        let checked = match self.inner.registry.pairing_check() {
-            Some(check) => check(&self.inner.paths, &self.inner.config, pairing_id),
-            None => Err(ErrorBody::new(
+    /// Removing a device or a machine, or holding a device back until the owner has confirmed it,
+    /// ends its sessions, but one can outlive that: its process could not be ended, or the change
+    /// came from another machine. So each request asks, as it asks the policy. [`Node::call`] does so
+    /// itself; a door asks before answering anything else, and a router before forwarding a call.
+    pub fn check_caller(&self, caller: &Caller) -> Result<(), ErrorBody> {
+        let registry = &self.inner.registry;
+        let unable = |who: &str| {
+            Err(ErrorBody::new(
                 ErrorCode::Internal,
-                "This node has no way to tell whether the paired device may still use it, so its call is refused.",
-            )),
+                format!(
+                    "This node has no way to tell whether the {who} may still use it, so its call is refused."
+                ),
+            ))
         };
-        checked.map_err(|error| error.with_machine(self.name()))
+        let device = match (&caller.pairing_id, registry.pairing_check()) {
+            (None, _) => Ok(()),
+            (Some(id), Some(check)) => check(&self.inner.paths, &self.inner.config, id),
+            (Some(_), None) => unable("paired device"),
+        };
+        device
+            .and_then(|()| match (&caller.peer, registry.peer_check()) {
+                (None, _) => Ok(()),
+                (Some(_), None) => unable("machine it came from"),
+                (Some(peer), Some(check)) => match &caller.pinned {
+                    Some(principal) => check(peer, principal),
+                    // Nobody from the network is the owner for want of another name.
+                    None => Err(ErrorBody::new(
+                        ErrorCode::Denied,
+                        format!(
+                            "It was not said who {} is here, so its call is refused.",
+                            peer.name
+                        ),
+                    )),
+                },
+            })
+            .map_err(|error| error.with_machine(self.name()))
     }
 
-    /// Does `work`, which is a call of `tool`, and ends it when the paired device it came from may no
-    /// longer use its session before it is done: `cancel` is cancelled, and after [`CANCEL_GRACE`]
-    /// at the latest the call fails as `denied`, whatever it has come to by then.
-    pub async fn while_paired<T>(
+    /// Does `work`, which is a call of `tool`, and ends it when its caller may no longer use the
+    /// session before it is done: `cancel` is cancelled, and after [`CANCEL_GRACE`] at the latest the
+    /// call fails as `denied`, whatever it has come to by then.
+    pub async fn while_allowed<T>(
         &self,
         tool: &str,
-        pairing_id: Option<&str>,
+        caller: &Caller,
         cancel: &CancellationToken,
         work: impl Future<Output = Result<T, ErrorBody>>,
     ) -> Result<T, ErrorBody> {
-        let Some(pairing_id) = pairing_id else {
-            return work.await;
-        };
-        if self.inner.registry.finishes_unpaired(tool) {
+        let may_end = caller.pairing_id.is_some() || caller.peer.is_some();
+        if !may_end || self.inner.registry.finishes(tool) {
             return work.await;
         }
         tokio::pin!(work);
         let mut error = tokio::select! {
             biased;
             result = &mut work => return result,
-            error = self.unpaired(pairing_id) => error,
+            error = self.gone(caller) => error,
         };
         cancel.cancel();
         let _ = tokio::time::timeout(CANCEL_GRACE, &mut work).await;
@@ -575,18 +672,18 @@ impl Node {
         Err(error)
     }
 
-    /// Waits until the paired device may no longer use its session, and returns why.
-    async fn unpaired(&self, pairing_id: &str) -> ErrorBody {
-        let (confirmations, pause) = PAIRING_CONFIRM;
+    /// Waits until the caller may no longer use its session, and returns why.
+    async fn gone(&self, caller: &Caller) -> ErrorBody {
+        let (confirmations, pause) = CONFIRM;
         loop {
-            tokio::time::sleep(PAIRING_RECHECK).await;
-            let mut checked = self.check_pairing(Some(pairing_id));
+            tokio::time::sleep(RECHECK).await;
+            let mut checked = self.check_caller(caller);
             for _ in 0..confirmations {
                 if checked.is_ok() {
                     break;
                 }
                 tokio::time::sleep(pause).await;
-                checked = self.check_pairing(Some(pairing_id));
+                checked = self.check_caller(caller);
             }
             if let Err(error) = checked {
                 return error;
@@ -594,24 +691,55 @@ impl Node {
         }
     }
 
-    /// Everything [`Node::call`] does but the audit: the principal, once known, and the outcome.
-    async fn run(&self, name: &str, call: Call) -> (Option<String>, Result<Value, ErrorBody>) {
-        if let Err(error) = self.check_pairing(call.pairing_id.as_deref()) {
-            return (call.pinned, Err(error));
-        }
-        let policy = match self.inner.config.get::<Policy>() {
-            Ok(policy) => policy,
-            Err(error) => return (call.pinned, Err(error)),
+    /// Who a call acts as on this node, and the policy that says so, if its caller may still ask for
+    /// anything. An error comes with the principal to record the call under, once there is one.
+    ///
+    /// [`Node::call`] asks this itself, and a router before it forwards a call.
+    pub fn principal_of(
+        &self,
+        call: &Call,
+    ) -> Result<(Arc<Policy>, String), (Option<String>, ErrorBody)> {
+        self.check_caller(&call.caller())
+            .map_err(|error| (call.pinned.clone(), error))?;
+        let requested = call.as_principal.as_deref();
+        let is_device = call.device.is_some() || call.pairing_id.is_some();
+        let (policy, principal) = match (&call.peer, call.pinned.as_deref()) {
+            (Some(_), Some(pinned)) => {
+                let (policy, broken) = Policy::load_or_owner_only(&self.inner.config);
+                let principal = if is_device {
+                    policy.resolve(requested, Some(pinned))
+                } else {
+                    policy.resolve_peer(pinned, requested.unwrap_or(pinned))
+                };
+                // A name may only be unknown because the file that has it cannot be read.
+                (policy, principal.map_err(|error| broken.unwrap_or(error)))
+            }
+            (_, pinned) => {
+                let policy = self
+                    .inner
+                    .config
+                    .get::<Policy>()
+                    .map_err(|error| (call.pinned.clone(), error))?;
+                let principal = policy.resolve(requested, pinned);
+                (policy, principal)
+            }
         };
-        let principal = match policy.resolve(call.as_principal.as_deref(), call.pinned.as_deref()) {
-            Ok(principal) => principal,
+        match principal {
+            Ok(principal) => Ok((policy, principal)),
             // Recorded as the caller it is, not as whoever it asked to be.
             Err(error) => {
-                let caller = call
-                    .pinned
-                    .unwrap_or_else(|| policy.default_principal().to_owned());
-                return (Some(caller), Err(error));
+                let caller = call.pinned.as_deref();
+                let caller = caller.unwrap_or_else(|| policy.default_principal());
+                Err((Some(caller.to_owned()), error))
             }
+        }
+    }
+
+    /// Everything [`Node::call`] does but the audit: the principal, once known, and the outcome.
+    async fn run(&self, name: &str, call: Call) -> (Option<String>, Result<Value, ErrorBody>) {
+        let (policy, principal) = match self.principal_of(&call) {
+            Ok(found) => found,
+            Err((caller, error)) => return (caller, Err(error)),
         };
         let Some(tool) = self.resolve_tool(&call.tool) else {
             return (Some(principal), Err(self.unknown_tool(&call.tool, name)));
@@ -631,6 +759,7 @@ impl Node {
         }
 
         let behalf = call.behalf();
+        let caller = call.caller();
         let ctx = Ctx {
             node: self.clone(),
             name: name.to_owned(),
@@ -661,7 +790,7 @@ impl Node {
             }
         };
         let result = self
-            .while_paired(&call.tool, ctx.pairing_id.as_deref(), &call.cancel, work)
+            .while_allowed(&call.tool, &caller, &call.cancel, work)
             .await;
         (Some(principal), result)
     }
@@ -878,5 +1007,16 @@ mod tests {
                 .node_id,
             None
         );
+    }
+
+    #[test]
+    fn what_hello_says_is_known_before_anybody_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::new(Paths::under(dir.path()), Registry::new());
+        for (principal, pinned) in [("owner", None), ("owner", Some("owner")), ("x", Some("x"))] {
+            let asked = node.hello_for(&hello_params(), pinned).unwrap();
+            assert_eq!(node.hello_facts(principal), asked);
+            assert_eq!(asked.node_id.is_some(), principal == "owner");
+        }
     }
 }

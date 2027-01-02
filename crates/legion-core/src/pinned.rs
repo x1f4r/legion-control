@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use legion_proto::{ErrorBody, ErrorCode};
+use legion_proto::ErrorBody;
 use legion_wire::PeerKey;
 
 use crate::guests::Guest;
@@ -128,51 +128,15 @@ impl Pinned {
             // His one right stands in guests.toml, whatever he says.
             Who::Guest(_) => Ok(self.principal.clone()),
             Who::Device { .. } => policy.resolve(Some(requested), Some(&self.principal)),
-            Who::Machine | Who::Local { .. } => self.act_for(policy, requested),
+            Who::Machine | Who::Local { .. } => policy.resolve_peer(&self.principal, requested),
         }
-    }
-
-    fn act_for(&self, policy: &Policy, requested: &str) -> Result<String, ErrorBody> {
-        let requested = Principal::parse(requested)?;
-        if requested.as_str() == self.principal {
-            return Ok(self.principal.clone());
-        }
-        // Whatever role policy.toml gives to that name, `nobody` acts for nobody.
-        if self.principal != NOBODY && policy.role_of(&self.principal).1.delegate {
-            let known = [OWNER, NOBODY].contains(&requested.as_str())
-                || policy.principals.contains_key(&requested);
-            return if known {
-                Ok(requested.as_str().to_owned())
-            } else {
-                Err(ErrorBody::new(
-                    ErrorCode::Denied,
-                    format!("This machine knows no principal {requested}."),
-                )
-                .with_hint(format!(
-                    "Name {requested} in its policy.toml, with the role it is to have."
-                )))
-            };
-        }
-        // A person at that machine is its owner, and here whoever the machine is.
-        if requested.as_str() == OWNER {
-            return Ok(self.principal.clone());
-        }
-        Err(ErrorBody::new(
-            ErrorCode::Denied,
-            format!(
-                "{} is {} here and may not act as {requested}.",
-                self.name, self.principal
-            ),
-        )
-        .with_hint(format!(
-            "{} may act only as its own principal here, because the role of {} does not delegate.",
-            self.name, self.principal
-        )))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use legion_proto::ErrorCode;
+
     use super::*;
 
     fn policy() -> Policy {

@@ -14,9 +14,11 @@ use std::time::Duration;
 use legion_core::proto::{
     CallParams, CancelParams, CancelResult, ErrorBody, ErrorCode, EventParams, HelloParams,
     INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Id, METHOD_NOT_FOUND, Notification,
-    PARSE_ERROR, Request, Response, RpcError, TOOL_ERROR, ToolList, ToolsParams, method,
+    PARSE_ERROR, Request, Response, RpcError, TOOL_ERROR, ToolsParams, behalf_of, method,
 };
-use legion_core::{CANCEL_GRACE, Call, CancellationToken, Door, EventSink, Node, Router};
+use legion_core::{
+    CANCEL_GRACE, Call, CallPeer, Caller, CancellationToken, Door, EventSink, Node, Router,
+};
 use legion_wire::PeerKey;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -70,15 +72,29 @@ where
     .await
 }
 
-/// Serves one session until `input` ends, `output` closes, or `shutdown` is cancelled.
+/// Whom a session is for, as the door that opened it found out. Every call in it gets this.
+pub struct Whom {
+    /// [`Door::Rpc`] for a standalone `legion rpc` session, [`Door::Ssh`] behind
+    /// `legion gate --as`, and [`Door::Mesh`] for whoever came over the mesh.
+    pub door: Door,
+    /// The principal the door pinned.
+    pub pinned: Option<String>,
+    /// The name of a paired device.
+    pub device: Option<String>,
+    /// The identifier of its pairing.
+    pub pairing_id: Option<String>,
+    /// Who it is on the mesh, when it came that way.
+    pub peer: Option<CallPeer>,
+    /// For whom every call here is made besides its caller, see [`Call::behalf`].
+    pub carried: Vec<PeerKey>,
+}
+
+/// Serves one session of somebody who did not come over the mesh, as [`serve_for`] does.
 ///
 /// `door` is [`Door::Rpc`] for a standalone `legion rpc` session and [`Door::Ssh`] when served
 /// behind `legion gate --as` (with `device` and `pairing_id` set whenever `--device` /
 /// `--pairing` were passed). `carried` is for whom every call here is made besides its caller, see
 /// [`Call::behalf`].
-///
-/// When `shutdown` fires, every running call is cancelled, drained within [`SHUTDOWN_GRACE`], and
-/// the router is shut down cleanly before returning.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_until<R, W>(
     input: R,
@@ -90,6 +106,33 @@ pub async fn serve_until<R, W>(
     device: Option<String>,
     pairing_id: Option<String>,
     carried: Vec<PeerKey>,
+    shutdown: CancellationToken,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let whom = Whom {
+        door,
+        pinned,
+        device,
+        pairing_id,
+        peer: None,
+        carried,
+    };
+    serve_for(input, output, node, router, whom, shutdown).await
+}
+
+/// Serves one session until `input` ends, `output` closes, or `shutdown` is cancelled.
+///
+/// When `shutdown` fires, every running call is cancelled, drained within [`SHUTDOWN_GRACE`], and
+/// the router is shut down cleanly before returning.
+pub async fn serve_for<R, W>(
+    input: R,
+    output: W,
+    node: Node,
+    router: Arc<dyn Router>,
+    whom: Whom,
     shutdown: CancellationToken,
 ) -> io::Result<()>
 where
@@ -112,11 +155,7 @@ where
     let mut session = Session {
         node,
         router,
-        pinned,
-        door,
-        device,
-        pairing_id,
-        carried,
+        whom,
         out: lines,
         running: Arc::new(Mutex::new(HashMap::new())),
         calls: JoinSet::new(),
@@ -277,11 +316,7 @@ async fn read_line<R: AsyncBufRead + Unpin>(
 struct Session {
     node: Node,
     router: Arc<dyn Router>,
-    pinned: Option<String>,
-    door: Door,
-    device: Option<String>,
-    pairing_id: Option<String>,
-    carried: Vec<PeerKey>,
+    whom: Whom,
     out: Sender<String>,
     running: Arc<Mutex<HashMap<Id, CancellationToken>>>,
     calls: JoinSet<()>,
@@ -362,7 +397,7 @@ impl Session {
         // A call is checked where it runs or is forwarded, and one that is cancelled gives nothing
         // away. What the session answers by itself is checked here.
         if matches!(request.method.as_str(), method::HELLO | method::TOOLS)
-            && let Err(error) = self.node.check_pairing(self.pairing_id.as_deref())
+            && let Err(error) = self.node.check_caller(&self.caller())
         {
             return self
                 .reply(Some(id), Err(RpcError::new(TOOL_ERROR, error)))
@@ -372,15 +407,15 @@ impl Session {
             method::HELLO => {
                 let result = params::<HelloParams>(request.params).and_then(|params| {
                     self.node
-                        .hello_for(&params, self.pinned.as_deref())
+                        .hello_for(&params, self.whom.pinned.as_deref())
                         .map_err(|error| RpcError::new(TOOL_ERROR, error))
                         .and_then(|hello| to_value(&hello))
                 });
                 self.reply(Some(id), result).await;
             }
             method::TOOLS => match params::<ToolsParams>(request.params) {
-                Ok(_) => {
-                    let result = ToolList::from(self.node.tool_specs());
+                Ok(params) => {
+                    let result = self.node.tool_list(params.if_hash.as_deref());
                     send(&self.out, &Response::ok(Some(id), result)).await;
                 }
                 Err(error) => self.reply(Some(id), Err(error)).await,
@@ -392,10 +427,13 @@ impl Session {
                 });
                 self.reply(Some(id), result).await;
             }
-            method::CALL => match params::<CallParams>(request.params) {
-                Ok(params) => self.start(id, params).await,
-                Err(error) => self.reply(Some(id), Err(error)).await,
-            },
+            method::CALL => {
+                let behalf = behalf_of(&request.params);
+                match params::<CallParams>(request.params) {
+                    Ok(params) => self.start(id, params, &behalf).await,
+                    Err(error) => self.reply(Some(id), Err(error)).await,
+                }
+            }
             other => {
                 self.reply(
                     Some(id),
@@ -410,6 +448,14 @@ impl Session {
                 )
                 .await;
             }
+        }
+    }
+
+    fn caller(&self) -> Caller {
+        Caller {
+            pinned: self.whom.pinned.clone(),
+            pairing_id: self.whom.pairing_id.clone(),
+            peer: self.whom.peer.clone(),
         }
     }
 
@@ -434,7 +480,8 @@ impl Session {
         }
     }
 
-    async fn start(&mut self, id: Id, params: CallParams) {
+    /// Starts a call, which is also made for those in `behalf`, as far as they are ids at all.
+    async fn start(&mut self, id: Id, params: CallParams, behalf: &[String]) {
         if self.calls.len() >= MOST_CALLS {
             return self
                 .reply(
@@ -495,20 +542,22 @@ impl Session {
                 }
             })
         };
+        let mut carried = self.whom.carried.clone();
+        carried.extend(behalf.iter().filter_map(|id| id.parse::<PeerKey>().ok()));
         let call = Call {
             tool: params.tool,
             args: params.args,
             as_principal: params.as_principal,
-            door: self.door,
-            pinned: self.pinned.clone(),
-            device: self.device.clone(),
-            pairing_id: self.pairing_id.clone(),
+            door: self.whom.door,
+            pinned: self.whom.pinned.clone(),
+            device: self.whom.device.clone(),
+            pairing_id: self.whom.pairing_id.clone(),
             cancel,
             events,
             hops: params.hops,
             credential_expires: None,
-            peer: None,
-            carried: self.carried.clone(),
+            peer: self.whom.peer.clone(),
+            carried,
         };
         let node = self.node.clone();
         let router = Arc::clone(&self.router);
@@ -992,6 +1041,266 @@ mod tests {
             .unwrap();
         let said: Value = serde_json::from_str(said.trim()).unwrap();
         assert_eq!(said["result"], json!({"for": [phone]}), "{said}");
+    }
+
+    /// Serves these requests to somebody from the door, and returns the reply to each, as it stands
+    /// in the line.
+    async fn replies_to(node: &Node, whom: Whom, requests: &[Value]) -> Vec<String> {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let (input, output) = tokio::io::split(far);
+        let session = tokio::spawn(serve_for(
+            input,
+            output,
+            node.clone(),
+            Arc::new(Local),
+            whom,
+            CancellationToken::new(),
+        ));
+        let mut near = BufReader::new(near);
+        let mut replies = Vec::new();
+        for request in requests {
+            let line = format!("{request}\n");
+            near.get_mut().write_all(line.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            near.read_line(&mut reply).await.unwrap();
+            replies.push(reply);
+        }
+        drop(near);
+        session.await.unwrap().unwrap();
+        replies
+    }
+
+    fn whom(door: Door, pinned: Option<&str>) -> Whom {
+        Whom {
+            door,
+            pinned: pinned.map(str::to_owned),
+            device: None,
+            pairing_id: None,
+            peer: None,
+            carried: Vec::new(),
+        }
+    }
+
+    fn request(id: u32, method: &str, params: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    }
+
+    #[tokio::test]
+    async fn a_request_says_for_whom_it_was_passed_on() {
+        async fn behalf(ctx: &Ctx, _: Args) -> Result<Value, ToolError> {
+            Ok(json!({"for": ctx.behalf()}))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::new();
+        registry.add_fn(
+            "t.whom",
+            Effect::Read,
+            "Says for whom it was called.",
+            behalf,
+        );
+        registry.set_peer_check(|_, _| Ok(()), &[]);
+        let node = Node::new(Paths::under(dir.path()), registry);
+        let id = |byte: u8| PeerKey([byte; 32]);
+        let call = |behalf: Value| {
+            request(
+                1,
+                "call",
+                json!({"tool": "t.whom", "args": {}, "behalf": behalf}),
+            )
+        };
+        let good: Vec<PeerKey> = (1..=9).map(id).collect();
+        let requests = [
+            call(json!(good)),
+            call(json!([
+                id(1),
+                "short",
+                7,
+                null,
+                id(0xab).to_string().to_uppercase(),
+                id(3),
+                format!("{}00", id(4)),
+                "../../etc/passwd",
+                id(5)
+            ])),
+            call(json!("none")),
+            call(json!(null)),
+        ];
+        let seen = |replies: Vec<String>| -> Vec<Value> {
+            replies
+                .iter()
+                .map(|reply| serde_json::from_str::<Value>(reply).unwrap()["result"]["for"].clone())
+                .collect()
+        };
+        assert_eq!(
+            seen(replies_to(&node, whom(Door::Rpc, None), &requests).await),
+            [
+                json!(good[..8]),
+                json!([id(1), id(3), id(5)]),
+                json!([]),
+                json!([])
+            ]
+        );
+        // Who stands behind the session comes first, and they are still no more than eight.
+        let mut from_pi = whom(Door::Mesh, Some("owner"));
+        from_pi.peer = Some(pi());
+        from_pi.carried = vec![id(0x42)];
+        let mut all = vec![pi().key, id(0x42)];
+        all.extend(&good[..6]);
+        assert_eq!(
+            seen(replies_to(&node, from_pi, &requests[..1]).await),
+            [json!(all)]
+        );
+    }
+
+    fn pi() -> CallPeer {
+        CallPeer {
+            name: "pi".to_owned(),
+            key: PeerKey([0xab; 32]),
+            conn: 7,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tools_are_left_out_for_whoever_names_their_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::new(Paths::under(dir.path()), legion_tools::registry());
+        let ask = |params: Value| request(2, "tools", params);
+        let hash = node.tools_hash();
+        let replies = replies_to(
+            &node,
+            whom(Door::Rpc, None),
+            &[
+                ask(json!({})),
+                ask(json!({"if_hash": ""})),
+                ask(json!({"if_hash": hash})),
+                ask(json!({"if_hash": 5})),
+            ],
+        )
+        .await;
+        let read = |reply: &str| serde_json::from_str::<Value>(reply).unwrap();
+        // An older peer gets the very bytes it always got.
+        let whole = Response::ok(Some(Id::Number(2)), json!({"tools": node.specs()}));
+        assert_eq!(
+            replies[0].trim_end(),
+            serde_json::to_string(&whole).unwrap()
+        );
+        let whole = read(&replies[1]);
+        assert_eq!(whole["result"]["hash"], json!(hash));
+        assert_eq!(
+            whole["result"]["tools"],
+            read(&replies[0])["result"]["tools"]
+        );
+        assert!(replies[2].len() < 120, "{}", replies[2]);
+        assert_eq!(
+            read(&replies[2])["result"],
+            json!({"tools": [], "hash": hash, "same": true})
+        );
+        assert_eq!(read(&replies[3])["error"]["code"], json!(INVALID_PARAMS));
+    }
+
+    #[tokio::test]
+    async fn the_side_that_asks_finds_the_hash_that_this_side_tells() {
+        use legion_link::{Session as Near, ToolFiles};
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::new(Paths::under(dir.path()), legion_tools::registry());
+        let folder = dir.path().join("lists");
+        let cache = Arc::new(ToolFiles::new(&folder, |told, gives| {
+            panic!("it told {told}, and the list gives {gives}");
+        }));
+        for _ in 0..2 {
+            let (near, far) = tokio::io::duplex(1 << 16);
+            let (input, output) = tokio::io::split(far);
+            tokio::spawn(serve_for(
+                input,
+                output,
+                node.clone(),
+                Arc::new(Local),
+                whom(Door::Rpc, None),
+                CancellationToken::new(),
+            ));
+            let (reader, writer) = tokio::io::split(near);
+            let (limit, cancel) = (Duration::from_secs(20), CancellationToken::new());
+            let near = Near::open_io(reader, writer, "pi", None, limit, cancel.clone());
+            let near = near.await.unwrap();
+            near.set_tool_cache(cache.clone());
+            // The second session has it from what the first one kept.
+            near.set_tools_hash(&node.tools_hash());
+            let list = near.tools(None, cancel.clone(), None).await.unwrap();
+            assert_eq!(list.tools, node.specs());
+            let effect = near.tool_effect("fs.write", cancel).await.unwrap();
+            assert_eq!(effect, Some(Effect::Write));
+            let kept = std::fs::read_dir(&folder).unwrap();
+            let kept: Vec<_> = kept.map(|file| file.unwrap().file_name()).collect();
+            assert_eq!(kept, [format!("{}.json", node.tools_hash()).as_str()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_over_the_mesh_answers_only_while_its_machine_may_be_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        let mut registry = Registry::new();
+        registry.add_fn("t.echo", Effect::Read, "Echoes.", echo);
+        {
+            let blocked = blocked.clone();
+            registry.set_peer_check(
+                move |peer, principal| {
+                    assert_eq!((peer, principal), (&pi(), "operator"));
+                    if blocked.exists() {
+                        return Err(ErrorBody::new(ErrorCode::Denied, "pi was blocked."));
+                    }
+                    Ok(())
+                },
+                &[],
+            );
+        }
+        let node = Node::new(Paths::under(dir.path()), registry);
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(
+            dir.path().join("config").join("policy.toml"),
+            "[principals]\noperator = { role = \"operator\" }\n[roles.operator]\nallow = [\"effect:read\"]\n",
+        )
+        .unwrap();
+        let from_pi = || {
+            let mut whom = whom(Door::Mesh, Some("operator"));
+            whom.peer = Some(pi());
+            whom
+        };
+        let hello = json!({"client": "test", "version": "0", "protocol": 1});
+        let requests = [
+            request(1, "hello", hello),
+            request(2, "tools", json!({})),
+            request(3, "call", json!({"tool": "t.echo", "as": "owner"})),
+            request(4, "call", json!({"tool": "t.echo", "as": "observer"})),
+        ];
+        let errors = |replies: Vec<String>| -> Vec<Option<String>> {
+            replies
+                .iter()
+                .map(|reply| {
+                    let reply: Value = serde_json::from_str(reply).unwrap();
+                    let message = reply.get("error")?["data"]["message"].as_str();
+                    Some(message.unwrap().to_owned())
+                })
+                .collect()
+        };
+        assert_eq!(
+            errors(replies_to(&node, from_pi(), &requests).await),
+            [
+                None,
+                None,
+                None,
+                Some(
+                    "The machine that asks is operator here and may not act as observer."
+                        .to_owned()
+                )
+            ]
+        );
+        std::fs::write(&blocked, "").unwrap();
+        assert_eq!(
+            errors(replies_to(&node, from_pi(), &requests).await),
+            vec![Some("pi was blocked.".to_owned()); 4]
+        );
     }
 
     async fn lines(input: &[u8], longest: usize) -> Vec<Result<Vec<u8>, &'static str>> {

@@ -19,6 +19,8 @@ local = ["tokio/process"]
 testing = ["ssh"]
 # The way over the mesh: an endpoint of its own in the app, beside ssh.
 mesh = ["dep:legion-mesh", "dep:legion-wire"]
+# Lists of tools kept on disk by their hash (`ToolFiles`), for nodes that talk to many machines.
+tool-files = ["dep:legion-os", "dep:legion-wire"]
 # Optional JSON Schema derives for shared wire/command enums used by legion-net.
 schemars = ["dep:schemars"]
 
@@ -27,6 +29,7 @@ base64.workspace = true
 getrandom = { workspace = true, optional = true }
 jiff.workspace = true
 legion-mesh = { workspace = true, optional = true }
+legion-os = { workspace = true, optional = true }
 legion-proto.workspace = true
 legion-wire = { workspace = true, optional = true }
 russh = { workspace = true, optional = true }
@@ -38,6 +41,8 @@ tokio-util.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+legion-link = { path = ".", features = ["tool-files"] }
+legion-wire.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 
@@ -45,6 +50,10 @@ tokio = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thr
 name = "link"
 path = "examples/link.rs"
 required-features = ["ssh"]
+
+[[test]]
+name = "session_seam"
+path = "tests/session_seam.rs"
 
 [[test]]
 name = "resume"

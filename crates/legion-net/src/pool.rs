@@ -1276,7 +1276,7 @@ impl Fleet {
                     Ok((direct_machine.to_owned(), direct_entry.clone(), relayed))
                 }) {
                 Ok((direct_machine, direct_entry, relayed)) => {
-                    let pairing_id = call.pairing_id.clone();
+                    let caller = call.caller();
                     let cancel = call.cancel.clone();
                     let forward = self.forward_authorized(
                         node,
@@ -1287,8 +1287,7 @@ impl Fleet {
                         call,
                         auth,
                     );
-                    node.while_paired(&tool, pairing_id.as_deref(), &cancel, forward)
-                        .await
+                    node.while_allowed(&tool, &caller, &cancel, forward).await
                 }
                 Err(err) => Err(err),
             };
@@ -2739,22 +2738,9 @@ fn authorize_for_forward(
     call: &Call,
 ) -> Result<ForwardAuth, (Option<String>, ErrorBody)> {
     let here = node.name();
-    node.check_pairing(call.pairing_id.as_deref())
-        .map_err(|err| (call.pinned.clone(), err))?;
-    let policy = node
-        .config()
-        .get::<Policy>()
-        .map_err(|err| (call.pinned.clone(), ensure_machine(err, &here)))?;
-    let principal = match policy.resolve(call.as_principal.as_deref(), call.pinned.as_deref()) {
-        Ok(principal) => principal,
-        Err(err) => {
-            let caller = call
-                .pinned
-                .clone()
-                .unwrap_or_else(|| policy.default_principal().to_owned());
-            return Err((Some(caller), err.with_machine(&here)));
-        }
-    };
+    let (policy, principal) = node
+        .principal_of(call)
+        .map_err(|(caller, err)| (caller, err.with_machine(&here)))?;
     authorize_principal_with_policy(node, &here, &policy, &principal, &call.tool)
         .map_err(|err| (Some(principal), err))
 }
@@ -4201,6 +4187,69 @@ mod tests {
                     .await
             })
         }
+    }
+
+    #[test]
+    fn a_machine_on_the_mesh_is_passed_on_only_as_itself_and_while_it_may_be_here() {
+        use legion_core::CallPeer;
+
+        async fn nothing(_: &Ctx, _: NoArgs) -> Result<Value, ToolError> {
+            Ok(json!({}))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.config_file("policy.toml"),
+            "[principals]\noperator = { role = \"operator\" }\nphone = { role = \"operator\" }\n[roles.operator]\nallow = [\"effect:read\"]\n",
+        )
+        .unwrap();
+        let blocked = dir.path().join("blocked");
+        let mut registry = Registry::new();
+        registry.add_fn("t.nothing", Effect::Read, "Does nothing.", nothing);
+        registry.set_peer_check(
+            {
+                let blocked = blocked.clone();
+                move |peer, _| match blocked.exists() {
+                    true => Err(ErrorBody::new(
+                        ErrorCode::Denied,
+                        format!("{} was blocked.", peer.name),
+                    )),
+                    false => Ok(()),
+                }
+            },
+            &[],
+        );
+        let node = Node::new(paths, registry);
+        let ask = |requested: &str| {
+            let mut call = Call::new(Door::Mesh, "t.nothing", json!({}));
+            call.pinned = Some("operator".to_owned());
+            call.as_principal = Some(requested.to_owned());
+            call.peer = Some(CallPeer {
+                name: "pi".to_owned(),
+                key: "ab".repeat(32).parse().unwrap(),
+                conn: 1,
+            });
+            authorize_for_forward(&node, &call)
+        };
+        for own in ["operator", "owner"] {
+            match ask(own) {
+                Ok(ForwardAuth::Authorized { principal }) => assert_eq!(principal, "operator"),
+                _ => panic!("{own}"),
+            }
+        }
+        let Err((caller, error)) = ask("phone") else {
+            panic!("it was passed on for somebody with other rights");
+        };
+        assert_eq!(caller.as_deref(), Some("operator"));
+        assert_eq!(error.code, ErrorCode::Denied);
+        assert_eq!(error.machine, Some(node.name()));
+
+        std::fs::write(blocked, "").unwrap();
+        let Err((_, error)) = ask("operator") else {
+            panic!("it was passed on for a machine that was blocked");
+        };
+        assert_eq!(error.message, "pi was blocked.");
     }
 
     #[tokio::test]
