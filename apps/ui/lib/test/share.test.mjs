@@ -196,8 +196,8 @@ test('machine sub lines', () => {
   assert.equal(machineSubLine('on'), 'On');
   assert.equal(machineSubLine('off'), 'Off');
   assert.equal(machineSubLine('checking'), 'Checking…');
-  assert.equal(machineSubLine('unable'), 'View only from this phone');
-  assert.equal(machineSubLine('unable', { deviceNoun: 'tablet' }), 'View only from this tablet');
+  assert.equal(machineSubLine('unable'), 'Look only from this phone');
+  assert.equal(machineSubLine('unable', { deviceNoun: 'tablet' }), 'Look only from this tablet');
 });
 
 // ── Summary ─────────────────────────────────────────────────────────────────────────────────────
@@ -389,7 +389,7 @@ test('choose, reading, and empty states', () => {
 
   const e3 = shareView({ kind: 'no_writable' }, { deviceNoun: 'tablet' });
   assert.equal(e3.title, 'No machine can take files from this tablet');
-  assert.equal(e3.sentence, 'Its role on every machine is view only.');
+  assert.equal(e3.sentence, 'It may only look at your machines.');
 });
 
 test('sending strings: preparing, sending, waiting, notifications off', () => {
@@ -503,12 +503,12 @@ test('problem strings and the one way forward each offers', () => {
 
   const p2 = shareView({ kind: 'denied' }, { ...ctx, role: 'editor' });
   assert.equal(p2.title, "This phone can't add files to Downloads on tower");
-  assert.equal(p2.sentence, 'Its role there is editor.');
+  assert.equal(p2.sentence, 'Its access there: Change files.');
   assert.deepEqual(p2.bar.map((b) => b.label), ['Cancel', 'Change machine']);
 
   const p3 = shareView({ kind: 'view_only' }, ctx);
   assert.equal(p3.title, 'This phone can only look at tower');
-  assert.equal(p3.sentence, 'Its role there is observer.');
+  assert.equal(p3.sentence, '');
 
   const p4 = shareView({ kind: 'failed', error: { code: 'failed', message: 'The disk is full.' } }, ctx);
   assert.equal(p4.title, "Couldn't send to tower");

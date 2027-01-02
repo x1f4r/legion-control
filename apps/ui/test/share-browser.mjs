@@ -300,8 +300,8 @@ shareTest('radio keys, unavailable rows, press feedback, and focus', async ({ br
 
   const pi = page.locator('.share-machine[data-machine="pi"]');
   assert.equal(await pi.getAttribute('aria-disabled'), 'true');
-  assert.equal(await pi.getAttribute('aria-label'), 'pi, view only from this phone');
-  assert.equal(await pi.locator('.share-machine-sub').innerText(), 'View only from this phone');
+  assert.equal(await pi.getAttribute('aria-label'), 'pi, look only from this phone');
+  assert.equal(await pi.locator('.share-machine-sub').innerText(), 'Look only from this phone');
   assert.equal(await pi.evaluate((el) => getComputedStyle(el).opacity), '0.45');
   await pi.click({ force: true });
   assert.equal(await pi.getAttribute('aria-checked'), 'false', 'An unavailable machine cannot be chosen');
@@ -376,7 +376,7 @@ shareTest('a machine that turns out to take no files is never swapped for anothe
     await page.mouse.down();
     if (!chosen) await page.locator('.share-machine[data-machine="pi"]').focus();
     await page.evaluate(() => window.__answer());
-    await page.locator('.share-machine[data-machine="pi"][aria-disabled="true"]', { hasText: 'View only from this phone' }).waitFor();
+    await page.locator('.share-machine[data-machine="pi"][aria-disabled="true"]', { hasText: 'Look only from this phone' }).waitFor();
     if (!chosen) assert.equal(await page.evaluate(() => document.activeElement?.dataset.machine), 'pi', 'Its row keeps its place and the focus');
     await page.mouse.up();
     await page.keyboard.press('Enter');

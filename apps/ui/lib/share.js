@@ -6,6 +6,7 @@ import { categoryFromName, entryIconName, folderDisplayName, isUnixPath } from '
 import { normalizeFolderPath } from './folder-changes.js';
 import { formatBytePair, formatBytes } from './format.js';
 import { pathMatchesTarget } from './path-change.js';
+import { shortAccess } from './settings.js';
 
 /** Folder a share lands in on a machine it was never sent to before (owner question Q1). */
 export const DEFAULT_SHARE_FOLDER = '~/Downloads';
@@ -174,7 +175,7 @@ export function machineSubLine(status, { deviceNoun = 'phone' } = {}) {
     case 'off':
       return 'Off';
     case 'unable':
-      return `View only from this ${deviceNoun}`;
+      return `Look only from this ${deviceNoun}`;
     default:
       return 'Checking…';
   }
@@ -433,7 +434,7 @@ export function shareView(screen, ctx = {}) {
         { action: 'pair', label: 'Pair a machine', primary: true },
       ], nothing);
     case 'no_writable':
-      return problem(`No machine can take files from this ${noun}`, 'Its role on every machine is view only.', [], final);
+      return problem(`No machine can take files from this ${noun}`, 'It may only look at your machines.', [], final);
     case 'sending': {
       // Back hides it. The note says that it goes on.
       const hideBar = [{ action: 'cancel', label: 'Cancel' }];
@@ -558,14 +559,14 @@ export function shareView(screen, ctx = {}) {
     case 'denied':
       return problem(
         `This ${noun} can't add files to ${folder} on ${machine}`,
-        ctx.role ? `Its role there is ${ctx.role}.` : '',
+        ctx.role ? `Its access there: ${shortAccess(ctx.role)}.` : '',
         [
           { action: 'cancel', label: 'Cancel' },
           { action: 'choose_machine', label: 'Change machine', primary: true },
         ],
       );
     case 'view_only':
-      return problem(`This ${noun} can only look at ${machine}`, ctx.role ? `Its role there is ${ctx.role}.` : '', [
+      return problem(`This ${noun} can only look at ${machine}`, '', [
         { action: 'cancel', label: 'Cancel' },
         { action: 'choose_machine', label: 'Change machine', primary: true },
       ]);

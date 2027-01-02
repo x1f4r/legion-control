@@ -303,15 +303,15 @@ browserTest(
 
         const afterReplace = await page.evaluate((prevUrl) => ({
           revokedPrev: Array.isArray(window.__LEGION_MOCK_REVOKED_URLS__) && window.__LEGION_MOCK_REVOKED_URLS__.includes(prevUrl),
-          title: document.querySelector('.mini-player-title')?.textContent?.trim() || '',
+          title: document.querySelector('.mini-player-title')?.getAttribute('title') || '',
           hasArtist: Boolean(document.querySelector('.mini-player-artist')),
-          hasNext: Boolean(document.querySelector('.mini-player-actions button[aria-label="Next track"]')),
+          canNext: Boolean(document.querySelector('.mini-player-actions button[aria-label="Next track"]:enabled')),
           currentUrl: document.querySelector('audio[data-legion-music-audio]')?.getAttribute('src') || '',
         }), firstUrl);
         assert.equal(afterReplace.revokedPrev, true, 'Opening another song must revoke first song URL');
         assert.equal(afterReplace.title, 'field_recording_untagged');
         assert.equal(afterReplace.hasArtist, false, 'Untagged song must omit artist line (never Unknown artist)');
-        assert.equal(afterReplace.hasNext, false, 'Next button must be absent on last song');
+        assert.equal(afterReplace.canNext, false, 'Next must do nothing on the last song');
 
         // Small player title uses FileNameSingle (one ellipsis keeping the ending, full accessible name).
         await page.setViewportSize({ width: 250, height: 844 });

@@ -414,6 +414,12 @@ async function press(page, label) {
   await page.locator('.share-bar button', { hasText: label }).first().click();
 }
 
+/** Where closing is all that is left, only the arrow at the top does it. */
+async function close(page) {
+  assert.deepEqual(await barLabels(page), []);
+  await page.locator('.share-head').getByRole('button', { name: 'Close' }).click();
+}
+
 async function waitChoose(page) {
   await shareOpen(page);
   await page.locator('.share-machines[data-settled], [role="radiogroup"][data-settled]').first().waitFor({ timeout: 30000 });
@@ -559,7 +565,7 @@ async function nothingYet(page) {
   shareFiles({ count: 2, prefix: 'early' });
   await shareOpen(page);
   await waitCard(page, /^No machines yet$/);
-  assert.deepEqual(await barLabels(page), ['Close', 'Pair a machine']);
+  assert.deepEqual(await barLabels(page), ['Pair a machine']);
   await shots(page, 'e2-no-machines');
   await press(page, 'Pair a machine');
   await shareClosed(page);
@@ -572,9 +578,8 @@ async function textAndLinks(page) {
   await shareOpen(page);
   await waitCard(page, /^Nothing to send$/);
   assert.match(await page.locator('.share-summary-sub').textContent(), /^Text/);
-  assert.deepEqual(await barLabels(page), ['Close']);
   await shots(page, 'e1-text');
-  await press(page, 'Close');
+  await close(page);
   await shareClosed(page);
   await waitAppLeft();
   assert.equal(await invoke(page, 'share_pending'), null, 'a closed share is still held');
@@ -595,7 +600,7 @@ async function textAndLinks(page) {
   await shareOpen(page, 30000);
   await waitCard(page, /^Nothing to send$/);
   await shot(page, 'e1-text-cold');
-  await press(page, 'Close');
+  await close(page);
   await shareClosed(page);
   return page;
 }
@@ -637,7 +642,7 @@ async function oneFile(page) {
     const refused = /assuming permission denied/.test(adb(['logcat', '-d']));
     assert.ok(refused, 'the MediaStore file was unreadable for a reason other than the refused shell grant');
     skipped.push('one MediaStore file through am (Android refuses the shell\'s grant on this image: "caller is holding WM lock"); Legion showed E1, as it should for an unreadable file');
-    await press(page, 'Close');
+    await close(page);
     await shareClosed(page);
   } else {
     skipped.push('one MediaStore file through am (MediaStore never listed it)');
@@ -955,11 +960,10 @@ async function forceStopThenReopen(page) {
   page = await reconnect();
   await shareOpen(page, 30000);
   await waitCard(page, /^These files can no longer be read$/, 120000);
-  assert.deepEqual(await barLabels(page), ['Close']);
   await shots(page, 'p5-withdrawn');
   const names = listNames('tower', 'Downloads');
   assert.ok(!names.some((n) => /^gone-\d( \(\d+\))?\.bin$/.test(n)), `a withdrawn file landed: ${names}`);
-  await press(page, 'Close');
+  await close(page);
   await shareClosed(page);
   launchApp();
   await sleep(1500);
@@ -1065,7 +1069,7 @@ async function rolesConfinedAndViewOnly(page) {
   await page.reload();
   await shareOpen(page, 30000);
   await waitCard(page, /^This phone can't add files to Downloads on tower$/, 60000);
-  assert.equal((await page.locator('.share-card-line').textContent()).trim(), 'Its role there is editor.');
+  assert.equal((await page.locator('.share-card-line').textContent()).trim(), 'Its access there: Change files.');
   await shots(page, 'p2-denied');
   assert.ok(!listNames('tower', 'Downloads').some((n) => n.startsWith('forced-')), 'a refused file landed');
   await press(page, 'Cancel');
@@ -1079,7 +1083,7 @@ async function rolesConfinedAndViewOnly(page) {
   await shareOpen(page);
   // pi is reached through tower, so tower's role can make pi view only too: then the screen is E3
   // with no rows rather than an M4 row beside a writable one.
-  const towerRow = page.getByRole('radio', { name: /^tower, view only from this phone$/ });
+  const towerRow = page.getByRole('radio', { name: /^tower, look only from this phone$/ });
   const everywhere = page.locator('.share-card-title', { hasText: /^No machine can take files from this phone$/ });
   await towerRow.or(everywhere).first().waitFor({ timeout: 30000 });
   // tower answers first; pi's answer can still turn the list into the final screen.
@@ -1090,8 +1094,8 @@ async function rolesConfinedAndViewOnly(page) {
     assert.notEqual(await towerRow.getAttribute('aria-checked'), 'true', 'a view-only machine was selected');
     await shots(page, 'm4-view-only');
   } else {
-    assert.equal((await page.locator('.share-card-line').textContent()).trim(), 'Its role on every machine is view only.');
-    assert.deepEqual(await barLabels(page), ['Close']);
+    assert.equal((await page.locator('.share-card-line').textContent()).trim(), 'It may only look at your machines.');
+    assert.deepEqual(await barLabels(page), []);
     await shots(page, 'e3-view-only-everywhere');
     log('tower\'s observer role holds for pi behind it as well: E3, and the M4 row is left to the browser tests');
   }
