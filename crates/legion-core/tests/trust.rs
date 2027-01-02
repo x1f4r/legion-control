@@ -995,9 +995,10 @@ fn a_damaged_book_still_says_which_fleet_it_was() {
 struct Unreadable {
     #[cfg(unix)]
     file: PathBuf,
-    /// On Windows somebody has it open and lets nobody else, as a scanner or a backup does.
+    /// On Windows somebody has locked what is in it. To open it and share it with nobody is not
+    /// enough, since a program with the right to make backups may read it all the same.
     #[cfg(windows)]
-    _held: std::fs::File,
+    _locked: std::fs::File,
 }
 
 impl Unreadable {
@@ -1014,11 +1015,10 @@ impl Unreadable {
 
     #[cfg(windows)]
     fn make(file: &Path) -> Option<Unreadable> {
-        use std::os::windows::fs::OpenOptionsExt;
-        let mut alone = std::fs::OpenOptions::new();
-        let held = alone.read(true).share_mode(0).open(file).unwrap();
+        let locked = std::fs::File::open(file).unwrap();
+        locked.lock().unwrap();
         assert!(std::fs::read(file).is_err());
-        Some(Unreadable { _held: held })
+        Some(Unreadable { _locked: locked })
     }
 }
 
