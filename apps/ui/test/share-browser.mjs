@@ -374,8 +374,10 @@ shareTest('a machine that turns out to take no files is never swapped for anothe
     const { x, y, width, height } = await send.boundingBox();
     await page.mouse.move(x + width / 2, y + height / 2);
     await page.mouse.down();
+    if (!chosen) await page.locator('.share-machine[data-machine="pi"]').focus();
     await page.evaluate(() => window.__answer());
     await page.locator('.share-machine[data-machine="pi"][aria-disabled="true"]', { hasText: 'View only from this phone' }).waitFor();
+    if (!chosen) assert.equal(await page.evaluate(() => document.activeElement?.dataset.machine), 'pi', 'Its row keeps its place and the focus');
     await page.mouse.up();
     await page.keyboard.press('Enter');
     assert.equal(await page.locator('.share-machine[aria-checked="true"]').count(), 0);
@@ -477,6 +479,38 @@ shareTest('a cancelled folder says what has arrived, here and in Activity', asyn
   });
   await page.locator('.act', { hasText: 'Upload Trip to pi' }).getByText('21 of 40 sent').waitFor();
   await shot(page, 'phone-activity-in-part');
+  await ctx.close();
+});
+
+shareTest('a cancel while the machine is away says what was already sent', async ({ browser, tracker, errors }) => {
+  const { ctx, page } = await openShare(browser, tracker, errors);
+  await waitForRows(page);
+  await page.evaluate(() => window.__LEGION_MOCK_SHARE__.manual(true));
+  await page.locator('.share-bar .btn.primary').click();
+  await page.locator('.share-card').waitFor();
+  const away = { state: 'paused', pausedReason: 'stalled' };
+  await applyState(page, [FIRST_DONE, away, away]);
+  await page.locator('.share-card-title', { hasText: "Couldn't reach pi" }).waitFor();
+  await page.locator('.share-bar').getByRole('button', { name: 'Cancel' }).click();
+  await page.locator('.share-card-title', { hasText: 'Stopped' }).waitFor();
+  assert.equal(await page.locator('.share-card-line').innerText(), '1 of 3 were already sent and stay on pi.');
+  await ctx.close();
+});
+
+shareTest('Change machine does not offer the one that just refused', async ({ browser, tracker, errors }) => {
+  const { ctx, page } = await openShare(browser, tracker, errors, { clock: true });
+  await waitForRows(page);
+  await page.evaluate(() => window.__LEGION_MOCK_SHARE__.outcome('pi', 'denied'));
+  await page.locator('.share-bar .btn.primary').click();
+  await runSend(page);
+  await page.getByRole('button', { name: 'Change machine' }).click();
+  await waitForRows(page);
+  assert.equal(await page.locator('.share-machine[aria-checked="true"]').count(), 0);
+  assert.equal(await page.locator('.share-bar .btn').isDisabled(), true);
+  await page.locator('.share-machine[data-machine="tower"]').click();
+  await page.locator('.share-bar .btn.primary', { hasText: 'Send to tower' }).click();
+  await runSend(page);
+  await page.locator('.share-card-title', { hasText: 'Sent to tower' }).waitFor();
   await ctx.close();
 });
 
