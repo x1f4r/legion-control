@@ -373,17 +373,18 @@ export function formatMachinesHeaderSubtitle(machines, { cachedAt = null, nowMs 
 }
 
 /**
- * Plain-language summary of what a device's role allows, for Settings and Connections.
+ * Plain-language summary of what a device's role allows, for Settings and Connections. Empty while
+ * nobody can say yet: what the allowed tools do is in the list of `tools`.
  */
 export function describePlainPermissions(whoami, tools = []) {
   const allowed = Array.isArray(whoami?.tools) ? new Set(whoami.tools) : null;
-  if (!allowed) {
+  if (!allowed || !tools?.length) {
     if (whoami?.role === 'owner') return 'May do everything';
     if (whoami?.role === 'observer') return 'Look only';
-    return 'Connected';
+    return allowed ? '' : 'Connected';
   }
   const effectSet = new Set();
-  for (const t of tools || []) {
+  for (const t of tools) {
     if (allowed.has(t.name) && t.effect) effectSet.add(t.effect);
   }
   const hasAdmin = effectSet.has('admin') || whoami?.role === 'owner';

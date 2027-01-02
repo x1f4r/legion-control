@@ -348,9 +348,9 @@ function MachinePage({
           technical && ['Origin', entry.origin],
           technical && ['Path', entry.path, { mono: true }],
           technical &&
-            whoami && [
+            whoami && catalogue.length > 0 && reach !== 'refused' && [
               'Allows',
-              describeRoleAccess(whoami, live.tools || tools).map(
+              describeRoleAccess(whoami, catalogue).map(
                 (line) => html`<span class="fact-line" key=${line}>${line}</span>`,
               ),
             ],
@@ -1036,6 +1036,7 @@ export function ConnectionsPage({
   );
   const invites = (incoming?.invites || []).filter((inv) => inviteTimeLeft(inv.expires) !== null);
   const whoami = nodeInfo?.whoami;
+  const access = describePlainPermissions(whoami, tools);
 
   return html`
     <div class="settings-page">
@@ -1091,12 +1092,12 @@ export function ConnectionsPage({
               <${Facts}
                 rows=${[
                   ['Connected to', `${node || 'Unknown'}${nodeInfo?.reachable === false ? ', not answering' : ''}`],
-                  ['Access', `${describePlainPermissions(whoami, tools)}${asOf(nodeInfo)}`],
+                  ['Access', access && `${access}${asOf(nodeInfo)}`],
                   ['Signed in as', whoami?.principal || nodeInfo?.principal],
                   ['Address', nodeInfo?.origin || window.location.origin],
                   technical && ['Role', whoami?.role || nodeInfo?.role],
                   technical && ['Door', whoami?.door || link.kind],
-                  technical && [
+                  technical && tools.length > 0 && [
                     'Allows',
                     describeRoleAccess(whoami, tools).map(
                       (line) => html`<span class="fact-line" key=${line}>${line}</span>`,

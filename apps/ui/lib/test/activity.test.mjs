@@ -212,6 +212,10 @@ test('describePlainPermissions summarizes cleanly', () => {
     ),
     'May do everything',
   );
+  // Before the list of tools is read, only the role says something.
+  const names = tools.map((t) => t.name);
+  assert.equal(describePlainPermissions({ role: 'owner', tools: names }, []), 'May do everything');
+  assert.equal(describePlainPermissions({ role: 'operator', tools: names }, []), '');
 });
 
 test('roles read plainly', () => {
