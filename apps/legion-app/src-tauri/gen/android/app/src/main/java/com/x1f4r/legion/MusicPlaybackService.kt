@@ -110,14 +110,17 @@ class MusicPlaybackService : MediaSessionService() {
       super.removeListener(listener)
     }
 
-    fun notifyMetadataAndCommandsChanged() {
+    fun notifyChanged() {
       val commands = availableCommands
       val meta = mediaMetadata
+      val (wantsPlay, state) = playWhenReady to playbackState
       val snapshot = rawListeners.toList()
       for (listener in snapshot) {
         runCatching {
           listener.onMediaMetadataChanged(meta)
           listener.onAvailableCommandsChanged(commands)
+          listener.onPlaybackStateChanged(state)
+          listener.onPlayWhenReadyChanged(wantsPlay, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
         }
       }
     }
@@ -158,6 +161,16 @@ class MusicPlaybackService : MediaSessionService() {
     override fun hasPreviousMediaItem(): Boolean = loaded
 
     override fun getMediaMetadata(): MediaMetadata = currentMetadata
+
+    // While a song loads, the player stands paused at the last one. The system's controls show, and
+    // their button changes, what happens once the song is there.
+    override fun getPlayWhenReady(): Boolean = if (isLoadingTrack) playWhenLoaded else super.getPlayWhenReady()
+
+    override fun getPlaybackState(): Int = if (isLoadingTrack) Player.STATE_BUFFERING else super.getPlaybackState()
+
+    override fun getCurrentPosition(): Long = if (isLoadingTrack) positionWhenLoaded else super.getCurrentPosition()
+
+    override fun getContentPosition(): Long = if (isLoadingTrack) positionWhenLoaded else super.getContentPosition()
 
     override fun play() = setWantsPlay(true)
 
@@ -237,13 +250,13 @@ class MusicPlaybackService : MediaSessionService() {
 
     override fun onAvailableCommandsChanged(availableCommands: Player.Commands) {
       if (::forwardingPlayer.isInitialized && loaded) {
-        forwardingPlayer.notifyMetadataAndCommandsChanged()
+        forwardingPlayer.notifyChanged()
       }
     }
 
     override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
       if (::forwardingPlayer.isInitialized && loaded) {
-        forwardingPlayer.notifyMetadataAndCommandsChanged()
+        forwardingPlayer.notifyChanged()
       }
     }
 
@@ -507,7 +520,7 @@ class MusicPlaybackService : MediaSessionService() {
     }
     runOnMainSync {
       queue.setModes(shuffle, repeat, newOrder)
-      forwardingPlayer.notifyMetadataAndCommandsChanged()
+      forwardingPlayer.notifyChanged()
       pushStateToRust(includeCover = false, includeTracks = false)
     }
     return JSONObject().put("ok", true)
@@ -603,12 +616,18 @@ class MusicPlaybackService : MediaSessionService() {
     if (isLoadingTrack || activeError != null) playWhenLoaded else exoPlayer.playWhenReady
 
   private fun seekTrack(positionMs: Long) {
-    if (isLoadingTrack) positionWhenLoaded = positionMs else exoPlayer.seekTo(positionMs)
+    if (!isLoadingTrack) {
+      exoPlayer.seekTo(positionMs)
+      return
+    }
+    positionWhenLoaded = positionMs
+    sayWhatComes()
   }
 
   private fun setWantsPlay(play: Boolean) {
     if (isLoadingTrack) {
       playWhenLoaded = play
+      sayWhatComes()
       return
     }
     if (play && activeError != null) {
@@ -617,6 +636,11 @@ class MusicPlaybackService : MediaSessionService() {
     }
     if (play && exoPlayer.playbackState == Player.STATE_ENDED) exoPlayer.seekTo(0L)
     exoPlayer.playWhenReady = play
+  }
+
+  private fun sayWhatComes() {
+    forwardingPlayer.notifyChanged()
+    pushStateToRust(includeCover = false, includeTracks = false)
   }
 
   private fun skipNext() {
@@ -696,7 +720,7 @@ class MusicPlaybackService : MediaSessionService() {
     if (exoPlayer.playbackState != Player.STATE_ENDED && exoPlayer.playbackState != Player.STATE_IDLE) {
       exoPlayer.pause()
     }
-    forwardingPlayer.notifyMetadataAndCommandsChanged()
+    forwardingPlayer.notifyChanged()
     pushStateToRust(includeCover = false, includeTracks = true)
 
     ioPool.execute {
@@ -759,7 +783,7 @@ class MusicPlaybackService : MediaSessionService() {
             exoPlayer.setMediaItem(mediaItem, positionWhenLoaded)
             exoPlayer.playWhenReady = playWhenLoaded
             exoPlayer.prepare()
-            forwardingPlayer.notifyMetadataAndCommandsChanged()
+            forwardingPlayer.notifyChanged()
 
             recordDebugEvent(
               "track_prepared",
@@ -824,7 +848,7 @@ class MusicPlaybackService : MediaSessionService() {
         .put("message", message)
         .put("revoked", revoked),
     )
-    forwardingPlayer.notifyMetadataAndCommandsChanged()
+    forwardingPlayer.notifyChanged()
     pushStateToRust(includeCover = false, includeTracks = false)
     if (revoked) {
       postStoppedNotice(message)
@@ -855,7 +879,7 @@ class MusicPlaybackService : MediaSessionService() {
         }
       }
     }
-    forwardingPlayer.notifyMetadataAndCommandsChanged()
+    forwardingPlayer.notifyChanged()
     pushStateToRust(includeCover = false, includeTracks = false)
     stopForeground(STOP_FOREGROUND_REMOVE)
     stopSelf()
