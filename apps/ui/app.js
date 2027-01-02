@@ -2009,6 +2009,9 @@ function App() {
     return out;
   }, [wakeSentAt, wakeUiState]);
 
+  const wakePendingRef = useRef(wakePendingSet);
+  wakePendingRef.current = wakePendingSet;
+
   // Every reply of a refresh is one sample of the machines' traces, whichever screen is open.
   useMemo(
     () => recordFleetLoad(snapshot?.machines, { refreshMs: settings.refreshSeconds * 1000 }),
@@ -2103,7 +2106,9 @@ function App() {
   }, [wakeController, link]);
 
   const ensureAwakeMachine = useCallback(
-    (machine, options) => wakeController.ensureAwake(machine, options),
+    // One that is being woken already is waited for. Nothing asks again whether to wake it.
+    (machine, options) =>
+      wakeController.ensureAwake(machine, { ...options, immediate: options?.immediate || wakePendingRef.current.has(machine?.name) }),
     [wakeController],
   );
 

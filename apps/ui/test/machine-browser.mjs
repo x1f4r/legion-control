@@ -393,6 +393,9 @@ browserTest(
       await page.getByRole('button', { name: 'Run', exact: true }).waitFor();
       await page.waitForTimeout(200);
       assert.equal(await sheet.count(), 0, 'Cancel must not start it again');
+      // The machine is still waking, so nothing asks whether to wake it.
+      await page.getByRole('button', { name: 'Run', exact: true }).click();
+      await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
 
       await ctx.close();
     }
