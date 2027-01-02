@@ -196,13 +196,21 @@ impl Filter {
 
     /// Lets go what was held back because its end had not come, once the program has ended. Only an
     /// ssh client gets it, for whom every byte counts. Half a sequence means nothing to a terminal.
+    ///
+    /// A long one of which the most has passed is ended, or else a viewer's terminal would take all
+    /// that comes later for more of it.
     pub fn finish(&mut self, screen: &mut Screen, out: &mut Vec<u8>) {
         self.clipboard.clear();
-        let rest = self.scan.finish();
-        if !self.answers {
-            screen.feed(&rest);
-            out.extend_from_slice(&rest);
+        let mut rest = self.scan.finish();
+        if self.answers {
+            rest.clear();
+            if self.long == Some(Long::Pass) {
+                rest.extend_from_slice(CLOSE);
+            }
         }
+        self.forget();
+        screen.feed(&rest);
+        out.extend_from_slice(&rest);
     }
 
     /// Where in `out` the last call of [`Filter::pass`] has put texts for the clipboard. Only who
@@ -2389,5 +2397,50 @@ mod tests {
             format!("{filter:?}"),
             "Filter { colors: None, answers: true, .. }"
         );
+    }
+
+    /// Most of an image has passed when the program ends in the middle of it. What a viewer gets
+    /// later would be more of it, if nothing ended it.
+    #[test]
+    fn a_long_sequence_ends_with_the_program() {
+        let long = "~".repeat(20_000);
+        for (start, left) in [
+            ("\x1bPq", "\x1b\\"),
+            ("\x1b_Ga=T,q=2;", "\x1b\\"),
+            ("\x1b]2;", "\x1b\\"),
+            ("\u{9d}2;", "\x1b\\"),
+            // Nothing of these has passed.
+            ("\x1b]52;c;", ""),
+            ("\x1bP+q", ""),
+        ] {
+            let mut filter = filter();
+            let mut screen = Screen::new(20, 2, 1000);
+            let (mut out, mut answers) = (Vec::new(), Vec::new());
+            let bytes = [start, &long].concat();
+            filter.pass(bytes.as_bytes(), &mut screen, &mut out, &mut answers);
+            let passed = if left.is_empty() { "" } else { &bytes };
+            assert!(out == passed.as_bytes(), "{start:?}");
+            out.clear();
+            filter.finish(&mut screen, &mut out);
+            assert_eq!(shown(&out), shown(left.as_bytes()), "{start:?}");
+            // Also for a viewer that comes later.
+            let empty = Screen::new(20, 2, 1000).snapshot(0);
+            assert_eq!(shown(&screen.snapshot(0)), shown(&empty), "{start:?}");
+            out.clear();
+            filter.pass(b"a", &mut screen, &mut out, &mut answers);
+            filter.finish(&mut screen, &mut out);
+            assert_eq!((shown(&out), screen.text(0)), ("a".into(), "a".into()));
+        }
+        // An ssh client gets what the program has sent, and nothing else.
+        let mut filter = Filter {
+            windows: true,
+            ..Filter::for_ssh()
+        };
+        let mut screen = Screen::new(20, 2, 0);
+        let (mut out, mut answers) = (Vec::new(), Vec::new());
+        let bytes = format!("\x1bPq{long}\x1b");
+        filter.pass(bytes.as_bytes(), &mut screen, &mut out, &mut answers);
+        filter.finish(&mut screen, &mut out);
+        assert!(out == bytes.as_bytes());
     }
 }
