@@ -429,18 +429,12 @@ fn helper(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("slow-get") => {
-            // Writes a marker file while alive and removes it on exit, emitting a 32 MiB `get`
-            // reply in 64 KiB chunks so the client can die mid-get while the test observes both
-            // relay and target teardown time.
-            struct RemoveOnDrop(PathBuf);
-            impl Drop for RemoveOnDrop {
-                fn drop(&mut self) {
-                    let _ = fs::remove_file(&self.0);
-                }
-            }
-            let pid_file = PathBuf::from(&args[1]);
-            fs::write(&pid_file, std::process::id().to_string()).unwrap();
-            let _guard = RemoveOnDrop(pid_file);
+            // Holds a lock on a file while alive, emitting a 32 MiB `get` reply in 64 KiB chunks so
+            // the client can die mid-get while the test observes both relay and target teardown
+            // time. The system lets go of the lock also when the relay kills this process, which it
+            // does when it does not end by itself soon enough.
+            let alive = fs::File::create(&args[1]).unwrap();
+            alive.lock().unwrap();
             let mut out = std::io::stdout().lock();
             writeln!(
                 out,
@@ -1781,13 +1775,13 @@ fn hops_limit_chained_via_and_old_relay_refusal() {
 
 fn heartbeats_pass_through_and_both_ends_dying_close_in_bounded_time() {
     let tower = node("tower");
-    let pid_file = tower.home().join("slow-get.pid");
+    let alive_file = tower.home().join("slow-get.alive");
     tower.write_config(
         "fleet.toml",
         &format!(
             "{}{}{}",
             fleet_entry_for_helper("busybox", "heartbeat-stat", &[]),
-            fleet_entry_for_helper("slowtarget", "slow-get", &[&pid_file.to_string_lossy()]),
+            fleet_entry_for_helper("slowtarget", "slow-get", &[&alive_file.to_string_lossy()]),
             fleet_entry_for_helper("dyingtarget", "dying-put", &[]),
         ),
     );
@@ -1837,6 +1831,8 @@ fn heartbeats_pass_through_and_both_ends_dying_close_in_bounded_time() {
         assert_eq!(ready["length"], json!(32 * 1024 * 1024));
         let mut first = vec![0u8; 64 * 1024];
         stdout.read_exact(&mut first).unwrap();
+        let alive = fs::File::open(&alive_file).unwrap();
+        assert!(alive.try_lock().is_err(), "the target is not running");
 
         // Simulate client going away mid-get.
         let started = Instant::now();
@@ -1863,15 +1859,15 @@ fn heartbeats_pass_through_and_both_ends_dying_close_in_bounded_time() {
             "relay teardown took too long: {:?}",
             started.elapsed()
         );
-        // Downstream target should also notice the broken pipe / shutdown and exit promptly.
+        // Downstream target should also end promptly, by itself or killed by the relay.
         let target_deadline = Instant::now() + PROMPTLY;
-        while pid_file.exists() && Instant::now() < target_deadline {
+        while alive.try_lock().is_err() {
+            assert!(
+                Instant::now() < target_deadline,
+                "downstream target did not exit within bounded time after client disappeared"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(
-            !pid_file.exists(),
-            "downstream target did not exit within bounded time after client disappeared"
-        );
     }
 
     // 3. Target killed mid-put: relay reports error and closes client side within bounded time
