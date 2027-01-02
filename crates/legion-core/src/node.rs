@@ -5,15 +5,15 @@ use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use legion_os::lock::{FileLock, LockMode};
 pub use legion_proto::{CANCEL_GRACE, VERSION};
 use legion_proto::{
-    ErrorBody, ErrorCode, HelloParams, HelloResult, MAX_BEHALF, PROTOCOL, ToolSpec,
+    ErrorBody, ErrorCode, HelloParams, HelloResult, MAX_BEHALF, PROTOCOL, ToolList, ToolSpec,
 };
-use legion_wire::PeerKey;
+use legion_wire::{PeerKey, canonical_tools, tools_hash};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -171,6 +171,9 @@ impl Node {
             }),
         }
     }
+    /// The hash of the last list of tools, with those of its tools that are not built in. The others
+    /// never change while the program runs.
+    tools_hash: Mutex<Option<(Vec<ToolSpec>, Arc<str>)>>,
 
     /// Where the node keeps its files.
     pub fn paths(&self) -> &Paths {
@@ -186,6 +189,7 @@ impl Node {
     pub fn config(&self) -> &ConfigStore {
         &self.inner.config
     }
+                tools_hash: Mutex::new(None),
 
     /// Its audit log.
     pub fn audit_log(&self) -> &AuditLog {
@@ -265,6 +269,55 @@ impl Node {
         checks
     }
 
+    /// The answer to `tools`: [`tool_specs`](Self::tool_specs), or only that the list is the one
+    /// whose hash the caller sent. The answer to a caller that sent none has no hash either, and is
+    /// what it always was.
+    pub fn tool_list(&self, if_hash: Option<&str>) -> ToolList<Cow<'_, ToolSpec>> {
+        let tools = self.tool_specs();
+        let Some(if_hash) = if_hash else {
+            return tools.into();
+        };
+        let hash = self.hash_of(&tools);
+        let same = *hash == *if_hash;
+        ToolList {
+            tools: if same { Vec::new() } else { tools },
+            hash: Some(hash.to_string()),
+            same,
+        }
+    }
+
+    /// The hash the list of tools goes by right now, for a node that tells its peers before they ask
+    /// for the list. Worked out once for each state of the registry.
+    pub fn tools_hash(&self) -> String {
+        self.hash_of(&self.tool_specs()).to_string()
+    }
+
+    fn hash_of(&self, tools: &[Cow<'_, ToolSpec>]) -> Arc<str> {
+        let added = || {
+            tools.iter().filter_map(|tool| match tool {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(spec) => Some(spec),
+            })
+        };
+        let mut last = self
+            .inner
+            .tools_hash
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((known, hash)) = &*last
+            && known.iter().eq(added())
+        {
+            return Arc::clone(hash);
+        }
+        // Read back from the text a peer gets, so that a number which JSON does not carry exactly is
+        // here what it is there.
+        let text = serde_json::to_vec(&ToolList::from(tools.to_vec())).unwrap_or_default();
+        let sent: Value = serde_json::from_slice(&text).unwrap_or_default();
+        let hash: Arc<str> = tools_hash(&canonical_tools(&sent)).into();
+        *last = Some((added().cloned().collect(), Arc::clone(&hash)));
+        hash
+    }
+
     /// Looks up a tool in the built-in registry first, then in reloadable sources.
     fn resolve_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
         if let Some(found) = self.inner.registry.get(name) {
@@ -318,12 +371,17 @@ impl Node {
         }
         let node_explicit = file.as_ref().map(|file| file.name.is_some());
         let allow_node_id = self.inner.config.get::<Policy>().is_ok_and(|policy| {
-            let principal = pinned.unwrap_or(crate::policy::OWNER);
             policy
                 .grant(principal, &self.inner.paths)
                 .allows_effect(legion_proto::Effect::Admin)
         });
-        Ok(HelloResult {
+        HelloResult {
+        Ok(self.hello_facts(pinned.unwrap_or(crate::policy::OWNER)))
+    }
+
+    /// What `hello` answers to a caller with this principal, for a node that says it to its peers
+    /// before they ask.
+    pub fn hello_facts(&self, principal: &str) -> HelloResult {
             node: self.name(),
             node_explicit,
             node_id: allow_node_id.then(|| self.node_id()).flatten(),
@@ -335,7 +393,7 @@ impl Node {
             systems,
             system,
             boot_id: self.boot_id(),
-        })
+        }
     }
 
     /// Persistent random identifier for this node's state directory (`<state_dir>/node-id`),
@@ -880,3 +938,14 @@ mod tests {
         );
     }
 }
+
+    #[test]
+    fn what_hello_says_is_known_before_anybody_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::new(Paths::under(dir.path()), Registry::new());
+        for (principal, pinned) in [("owner", None), ("owner", Some("owner")), ("x", Some("x"))] {
+            let asked = node.hello_for(&hello_params(), pinned).unwrap();
+            assert_eq!(node.hello_facts(principal), asked);
+            assert_eq!(asked.node_id.is_some(), principal == "owner");
+        }
+    }

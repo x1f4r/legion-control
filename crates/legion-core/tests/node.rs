@@ -868,3 +868,87 @@ async fn reloadable_sources_are_consulted_after_builtins_with_the_same_policy_an
     assert_eq!(audit[2]["tool"], json!("custom.run"));
     assert_eq!(audit[2]["outcome"], json!("denied"));
 }
+
+/// Everything `tools` answers, as the text that goes over the wire.
+fn tools_text(node: &Node, if_hash: Option<&str>) -> String {
+    serde_json::to_string(&node.tool_list(if_hash)).unwrap()
+}
+
+#[test]
+fn a_list_of_tools_that_the_caller_still_has_is_left_out() {
+    let fixture = Fixture::new();
+    let node = &fixture.node;
+    // Who sends no hash gets what he always got.
+    let whole = serde_json::to_string(&json!({"tools": node.specs()})).unwrap();
+    assert_eq!(tools_text(node, None), whole);
+
+    let hash = node.tools_hash();
+    assert_eq!(hash.len(), 32);
+    for unknown in ["", "0123456789abcdef0123456789abcdef"] {
+        let list: Value = serde_json::from_str(&tools_text(node, Some(unknown))).unwrap();
+        assert_eq!(list["hash"], json!(hash), "{unknown:?}");
+        assert_eq!(list["tools"], json!(node.specs()));
+        assert!(list.get("same").is_none());
+        // What arrived gives that hash, whatever else stands beside the list.
+        assert_eq!(
+            legion_wire::tools_hash(&legion_wire::canonical_tools(&list)),
+            hash
+        );
+    }
+    let same = tools_text(node, Some(&hash));
+    assert!(same.len() < 120, "{same}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&same).unwrap(),
+        json!({"tools": [], "hash": hash, "same": true})
+    );
+}
+
+#[test]
+fn the_hash_of_the_tools_changes_with_them_and_with_nothing_else() {
+    // Two programs that offer the same.
+    let hash = Fixture::new().node.tools_hash();
+    assert_eq!(Fixture::new().node.tools_hash(), hash);
+    let described = |text: &'static str| {
+        Fixture::with(|registry| registry.add_fn("t.more", Effect::Read, text, echo))
+            .node
+            .tools_hash()
+    };
+    assert_ne!(described("Echoes."), hash);
+    assert_ne!(described("Echoes."), described("Echoes!"));
+
+    // And one whose plugins change while it runs.
+    let source = DynamicSource::default();
+    let fixture = Fixture::with(|registry| registry.add_source(source.clone()));
+    let node = &fixture.node;
+    assert_eq!(node.tools_hash(), hash);
+    let plugin = |description: &str, effect| {
+        Arc::new(DynamicTool {
+            spec: legion_core::proto::ToolSpec {
+                name: "custom.ping".to_owned(),
+                description: description.to_owned(),
+                effect,
+                input_schema: json!({"properties": {"x": {"maximum": 0.1, "minimum": 1e-7}}}),
+            },
+            reply: json!({}),
+        })
+    };
+    let mut seen = vec![hash.clone()];
+    for tool in [
+        plugin("Pings.", Effect::Read),
+        plugin("Pongs.", Effect::Read),
+        plugin("Pongs.", Effect::Exec),
+    ] {
+        source.set(vec![tool]);
+        let now = node.tools_hash();
+        assert!(!seen.contains(&now));
+        let list: Value = serde_json::from_str(&tools_text(node, Some(&seen[0]))).unwrap();
+        assert_eq!(list["hash"], json!(now));
+        assert_eq!(
+            legion_wire::tools_hash(&legion_wire::canonical_tools(&list)),
+            now
+        );
+        seen.push(now);
+    }
+    source.set(Vec::new());
+    assert_eq!(node.tools_hash(), hash);
+}
