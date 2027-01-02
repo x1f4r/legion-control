@@ -298,7 +298,7 @@ export function describeIncomingDevice(dev, { roleDescriptions = {}, node = '' }
       kind: 'conflict',
       value: 'Access disputed',
       warn: true,
-      explain: 'Two machines gave this device different access, so it has none here. Choose which it gets.',
+      explain: 'Two machines gave this device different access, so it has none here.',
     };
   }
   if (dev?.foreign) {
