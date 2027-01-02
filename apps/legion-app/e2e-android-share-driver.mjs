@@ -1173,14 +1173,14 @@ async function pressInDrawer(label, title) {
 
 /** After a press that reached nobody: says so without buttons, and a tap opens Legion. */
 async function opensToContinue(title, shotName) {
-  const asks = await waitNotification((n) => n.text === 'Open Legion to continue.', 15000, 'does not ask to open Legion');
+  const asks = await waitNotification((n) => n.text === 'Open Legion to go on.', 15000, 'does not ask to open Legion');
   assert.equal(asks.title, title);
   assert.deepEqual(asks.actions, [], 'buttons that do nothing are still there');
   adbShot(shotName);
-  await pressInDrawer('Open Legion to continue.', title);
+  await pressInDrawer('Open Legion to go on.', title);
   const page = await reconnect();
   await sleep(2000);
-  assert.ok(!notificationsOfApp().some((n) => n.text === 'Open Legion to continue.'), 'still asks after Legion opened');
+  assert.ok(!notificationsOfApp().some((n) => n.text === 'Open Legion to go on.'), 'still asks after Legion opened');
   return page;
 }
 

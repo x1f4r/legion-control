@@ -565,7 +565,7 @@ The interface's content security policy grows by exactly what this needs: `img-s
   the folder in Legion), "Not sent to tower" with "Try again" when the machine could not be reached, or
   "2 of 3 sent to tower". "Try again" resends only what did not arrive, to the same folder, while
   Legion's process holds the share. On Android, a button pressed after that process ended changes
-  its notification to "Open Legion to continue.", also for Pause, Resume and Cancel.
+  its notification to "Open Legion to go on.", also for Pause, Resume and Cancel.
 
 Nothing here makes a person wait. Starting a download, an upload or a transfer returns at once;
 the interface stays free to browse, play something else or leave Files, and the work shows in

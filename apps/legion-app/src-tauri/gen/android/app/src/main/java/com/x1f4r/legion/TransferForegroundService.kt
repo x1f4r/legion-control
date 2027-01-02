@@ -457,7 +457,7 @@ class TransferForegroundService : Service() {
       for (shown in nm.activeNotifications) {
         if (shown.id !in ids) continue
         val notification = Notification.Builder.recoverBuilder(context, shown.notification)
-          .setContentText("Open Legion to continue.")
+          .setContentText("Open Legion to go on.")
           .setOnlyAlertOnce(true)
           .build()
         // The builder keeps the old buttons when it is given none.
@@ -485,7 +485,7 @@ class TransferForegroundService : Service() {
         .setSmallIcon(R.drawable.ic_notification)
         .setColor(ContextCompat.getColor(context, R.color.mark_ground))
         .setContentTitle("Transfers paused by Android")
-        .setContentText("Background transfer time limit reached. Open Legion to resume.")
+        .setContentText("Background transfer time limit reached. Open Legion to go on.")
         .setAutoCancel(true)
         .setContentIntent(openApp)
         .build()

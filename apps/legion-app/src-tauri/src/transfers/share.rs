@@ -817,12 +817,12 @@ fn share_not_held() -> AppError {
         .with_hint("Share the files again from the app they are in.")
 }
 
-/// Ongoing notification title while every active transfer belongs to one batch:
-/// "Sending 3 items to tower", or "Sending IMG_2041.jpg to tower" for a batch of one.
-pub(super) fn batch_sending_title(
-    items: &[TransferRecord],
+/// While every active transfer belongs to one batch: what of it is sent or still to be sent, and the
+/// notification title "Sending 3 items to tower", or "Sending IMG_2041.jpg to tower" for one.
+pub(super) fn sending_batch<'a>(
+    items: &'a [TransferRecord],
     active: &[&DeviceTransfer],
-) -> Option<String> {
+) -> Option<(Vec<&'a DeviceTransfer>, String)> {
     let first = active.first()?;
     let batch = first.batch.as_deref()?;
     if !active
@@ -836,17 +836,14 @@ pub(super) fn batch_sending_title(
         .map(|r| &r.transfer)
         .filter(|t| {
             t.batch.as_deref() == Some(batch)
-                && !matches!(
-                    t.state,
-                    TransferState::Cancelled | TransferState::Cancelling
-                )
+                && (t.state.is_active() || t.state == TransferState::Done)
         })
         .collect();
-    match members.as_slice() {
-        [] => None,
-        [one] => Some(format!("Sending {} to {}", one.name, first.machine)),
-        many => Some(format!("Sending {} items to {}", many.len(), first.machine)),
-    }
+    let what = match members.as_slice() {
+        [one] => one.name.clone(),
+        many => format!("{} items", many.len()),
+    };
+    Some((members, format!("Sending {what} to {}", first.machine)))
 }
 
 enum FailureKind {
@@ -1930,11 +1927,12 @@ mod tests {
             rec("t1", "IMG_2041.jpg", Some("b1"), TransferState::Running),
             rec("t2", "IMG_2042.jpg", Some("b1"), TransferState::Queued),
             rec("t3", "IMG_2043.jpg", Some("b1"), TransferState::Done),
+            // Not among what is being sent, in the title as in the size.
+            rec("t4", "IMG_2044.jpg", Some("b1"), TransferState::Paused),
         ];
-        assert_eq!(
-            build_notification_summary(&three).title,
-            "Sending 3 items to tower"
-        );
+        let summary = build_notification_summary(&three);
+        assert_eq!(summary.title, "Sending 3 items to tower");
+        assert_eq!(summary.bytes_total, 30);
         let one = vec![rec(
             "t1",
             "IMG_2041.jpg",

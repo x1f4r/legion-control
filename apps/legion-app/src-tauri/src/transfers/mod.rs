@@ -5411,8 +5411,9 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
         .filter(|t| t.state == TransferState::Cancelling)
         .collect();
 
+    let (sending, batch_title) = share::sending_batch(items, &active).unzip();
     let focus: &[&DeviceTransfer] = if !active.is_empty() {
-        &active
+        sending.as_deref().unwrap_or(&active)
     } else if !resting.is_empty() {
         &resting
     } else if !paused.is_empty() {
@@ -5425,7 +5426,6 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
     let bytes_total: u64 = focus.iter().map(|t| t.bytes_total).sum();
     let indeterminate = bytes_total == 0 || focus.iter().any(|t| t.bytes_total == 0);
 
-    let batch_title = share::batch_sending_title(items, &active);
     let (title, detail, primary_transfer_id) = if let Some(first) = focus.first()
         && focus.iter().all(|t| t.waiting)
     {
@@ -5453,7 +5453,7 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
                 batch_title.unwrap_or_else(|| format!("Uploading {} to {}", t.name, t.machine))
             }
         };
-        let detail = format_progress_line(t.bytes_done, t.bytes_total);
+        let detail = format_progress_line(bytes_done, bytes_total);
         (heading, detail, Some(t.id.clone()))
     } else if active.len() > 1 {
         let detail = format_progress_line(bytes_done, bytes_total);
