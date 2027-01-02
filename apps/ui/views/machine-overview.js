@@ -1129,7 +1129,10 @@ export function OverviewTab({
   const canKill = access.kill && access.killTargets;
   const procRows = procsState?.rows || null;
   const isFromBefore = procsState?.at < openedAtRef.current && Date.now() - procsState.at > OLD_ROWS_MS;
-  const showPrograms = access.procsDenied || (access.procs && access.groupProcs && Boolean(sys || procRows));
+  // They have their place from the start, so that what stands below it is not moved by an answer.
+  const showPrograms =
+    access.procsDenied ||
+    ((access.known ? access.procs && access.groupProcs : !capsError) && Boolean(sys || procRows || !infoError));
   const tableOrder = twoCol;
   let busyPrograms = selectBusyPrograms(procRows || [], sys, { order: 'figure' });
   if (tableOrder) {
@@ -1279,7 +1282,7 @@ export function OverviewTab({
                     `
                   : null}
                 ${procRows === null
-                  ? html`<p class="ov-nothing late">${procsFailed ? 'This could not be read.' : 'Checking…'}</p>`
+                  ? html`<p class="ov-nothing late">${procsFailed ? 'This could not be read.' : sys ? 'Checking…' : '\u00a0'}</p>`
                   : busyPrograms.length === 0
                     ? html`<p class="ov-nothing">Nothing much is running.</p>`
                     : busyPrograms.map(
