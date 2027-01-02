@@ -23,7 +23,8 @@ use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::command::{RemoteOs, Subcommand, remote_command};
@@ -590,36 +591,41 @@ async fn open_exec_raw_with_policy(
         );
     }
 
-    let mut attempts: Vec<(String, ErrorBody)> = Vec::new();
-    for host in &target.hosts {
-        if cancel.is_cancelled() {
-            return Err(ErrorBody::new(
-                ErrorCode::Cancelled,
-                format!("Connecting to {host}:{} was cancelled.", target.port),
-            ));
-        }
-        match connect_one_host(
-            host,
+    let cancelled = |host: &str| {
+        ErrorBody::new(
+            ErrorCode::Cancelled,
+            format!("Connecting to {host}:{} was cancelled.", target.port),
+        )
+    };
+    let mut race = TcpRace::new(target, timeouts.connect, policy);
+    loop {
+        let reached = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(cancelled(&target.hosts[0])),
+            reached = race.next() => reached,
+        };
+        let Some((host, addr, tcp)) = reached else {
+            return Err(combine_failures(race.into_failures()));
+        };
+        match open_ssh(
+            &target.hosts[host],
             target.port,
+            addr,
+            tcp,
             &target.user,
             &expected_keys,
             key,
             command,
             timeouts,
-            policy,
             cancel.clone(),
         )
         .await
         {
             Ok(pipe) => return Ok(pipe),
             Err(HostAttemptError::Cancelled(err)) => return Err(err),
-            Err(HostAttemptError::Failed(err)) => {
-                attempts.push((host.clone(), err));
-            }
+            Err(HostAttemptError::Failed(err)) => race.failed(host, addr.to_string(), err),
         }
     }
-
-    Err(combine_failures(attempts))
 }
 
 fn error_reason(err: &ErrorBody) -> Option<&str> {
@@ -728,16 +734,6 @@ fn combine_failures(mut attempts: Vec<(String, ErrorBody)>) -> ErrorBody {
     .with_details(json!({ "reason": reason }))
 }
 
-/// Splits a host's connect timeout across multiple resolved addresses so one blackholed address
-/// (such as an unreachable IPv6 record) cannot consume the entire budget.
-fn per_addr_connect_timeout(total: Duration, count: usize) -> Duration {
-    if count <= 1 {
-        return total;
-    }
-    let divisor = u32::try_from(count).unwrap_or(u32::MAX).max(1);
-    (total / divisor).max(Duration::from_millis(500).min(total))
-}
-
 #[derive(Debug)]
 enum HostAttemptError {
     /// Caller cancelled connecting; abort remaining hosts immediately.
@@ -751,13 +747,13 @@ fn filter_resolved_addrs(
     port: u16,
     resolved: Vec<SocketAddr>,
     allow_loopback: bool,
-) -> Result<Vec<SocketAddr>, HostAttemptError> {
+) -> Result<Vec<SocketAddr>, ErrorBody> {
     let allowed: Vec<SocketAddr> = resolved
         .into_iter()
         .filter(|addr| crate::link::is_allowed_ip(addr.ip(), allow_loopback))
         .collect();
     if allowed.is_empty() {
-        return Err(HostAttemptError::Failed(
+        return Err(
             ErrorBody::new(
                 ErrorCode::Denied,
                 format!(
@@ -772,185 +768,251 @@ fn filter_resolved_addrs(
                 "host": host,
                 "port": port,
             })),
-        ));
+        );
     }
     Ok(allowed)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn connect_one_host(
-    host: &str,
-    port: u16,
-    user: &str,
-    expected_keys: &[PublicKey],
-    key: &DeviceKey,
-    command: &str,
-    timeouts: SshTimeouts,
-    policy: ConnectPolicy,
-    cancel: CancellationToken,
-) -> Result<SshPipe, HostAttemptError> {
-    let resolved: Vec<SocketAddr> = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            return Err(HostAttemptError::Cancelled(ErrorBody::new(
-                ErrorCode::Cancelled,
-                format!("Connecting to {host}:{port} was cancelled."),
-            )));
-        }
-        res = tokio::time::timeout(timeouts.connect, lookup_host((host, port))) => match res {
-            Ok(Ok(iter)) => iter.collect(),
-            Ok(Err(err)) => {
-                return Err(HostAttemptError::Failed(
-                    ErrorBody::new(
-                        ErrorCode::Unreachable,
-                        format!("Could not resolve {host}:{port}: {err}."),
-                    )
-                    .with_hint("Check the host name and network connectivity.")
-                    .with_details(json!({
-                        "reason": REASON_UNREACHABLE,
-                        "host": host,
-                        "port": port,
-                    })),
-                ));
-            }
-            Err(_) => {
-                return Err(HostAttemptError::Failed(
-                    ErrorBody::new(
-                        ErrorCode::Timeout,
-                        format!(
-                            "Timed out resolving {host}:{port} after {}s.",
-                            timeouts.connect.as_secs_f64()
-                        ),
-                    )
-                    .with_hint("Check DNS and network connectivity.")
-                    .with_details(json!({
-                        "reason": REASON_TIMEOUT,
-                        "host": host,
-                        "port": port,
-                    })),
-                ));
-            }
-        }
-    };
+/// How long one address has to answer before the next one is tried beside it (RFC 8305 calls this
+/// the connection attempt delay).
+const CONNECT_STAGGER: Duration = Duration::from_millis(250);
 
-    if resolved.is_empty() {
-        return Err(HostAttemptError::Failed(
-            ErrorBody::new(
-                ErrorCode::Unreachable,
-                format!("Host {host}:{port} resolved to no addresses."),
-            )
-            .with_hint("Check the host name and DNS configuration.")
-            .with_details(json!({
-                "reason": REASON_UNREACHABLE,
-                "host": host,
-                "port": port,
-            })),
-        ));
-    }
-
-    let addrs = if policy.restrict_resolved_addrs {
-        filter_resolved_addrs(host, port, resolved, policy.allow_loopback)?
-    } else {
-        resolved
-    };
-
-    let tcp_timeout = per_addr_connect_timeout(timeouts.connect, addrs.len());
-    let mut addr_failures: Vec<(String, ErrorBody)> = Vec::new();
-    for addr in addrs {
-        match connect_one_addr(
-            host,
-            port,
-            addr,
-            user,
-            expected_keys,
-            key,
-            command,
-            tcp_timeout,
-            timeouts,
-            cancel.clone(),
-        )
-        .await
-        {
-            Ok(pipe) => return Ok(pipe),
-            Err(HostAttemptError::Cancelled(err)) => return Err(HostAttemptError::Cancelled(err)),
-            Err(HostAttemptError::Failed(err)) => {
-                addr_failures.push((addr.to_string(), err));
-            }
-        }
-    }
-
-    Err(HostAttemptError::Failed(combine_failures(addr_failures)))
+/// One step towards a TCP connection to a target's host, named by its place in the target's list.
+enum TcpStep {
+    Resolve,
+    Connect(SocketAddr),
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn connect_one_addr(
+enum TcpStepDone {
+    Resolved(Vec<SocketAddr>),
+    Connected(SocketAddr, TcpStream),
+    /// The address that failed, or the host when its name did.
+    Failed(String, ErrorBody),
+}
+
+/// Reaches the first of a target's addresses that answers.
+///
+/// Hosts and their addresses are tried in the order the target names them. Each has
+/// [`CONNECT_STAGGER`] to itself, and then the next is tried beside it, so an address that
+/// swallows packets (a LAN address seen from elsewhere, a VPN that is off) costs a moment and not
+/// its whole timeout. Only TCP connections are raced: SSH runs on one connection at a time, and
+/// every connection must present a pinned host key, whichever address it came from.
+struct TcpRace {
+    hosts: Vec<String>,
+    port: u16,
+    timeout: Duration,
+    policy: ConnectPolicy,
+    waiting: VecDeque<(usize, TcpStep)>,
+    running: JoinSet<(usize, TcpStepDone)>,
+    last_start: Instant,
+    /// What went wrong, per host, as the address tried and its error.
+    failures: Vec<Vec<(String, ErrorBody)>>,
+}
+
+impl TcpRace {
+    fn new(target: &SshTarget, timeout: Duration, policy: ConnectPolicy) -> Self {
+        Self {
+            hosts: target.hosts.clone(),
+            port: target.port,
+            timeout,
+            policy,
+            waiting: (0..target.hosts.len())
+                .map(|host| (host, TcpStep::Resolve))
+                .collect(),
+            running: JoinSet::new(),
+            last_start: Instant::now(),
+            failures: vec![Vec::new(); target.hosts.len()],
+        }
+    }
+
+    /// The next connection to answer, or `None` once every address has failed.
+    async fn next(&mut self) -> Option<(usize, SocketAddr, TcpStream)> {
+        loop {
+            if self.running.is_empty() && !self.start_next() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                done = self.running.join_next() => match done {
+                    Some(Ok((host, TcpStepDone::Connected(addr, tcp)))) => {
+                        return Some((host, addr, tcp));
+                    }
+                    Some(Ok((host, TcpStepDone::Resolved(addrs)))) => {
+                        for addr in addrs.into_iter().rev() {
+                            self.waiting.push_front((host, TcpStep::Connect(addr)));
+                        }
+                        self.start_next();
+                    }
+                    Some(Ok((host, TcpStepDone::Failed(tried, err)))) => {
+                        self.failed(host, tried, err);
+                        self.start_next();
+                    }
+                    Some(Err(_)) | None => {}
+                },
+                () = tokio::time::sleep_until(self.last_start + CONNECT_STAGGER),
+                    if !self.waiting.is_empty() =>
+                {
+                    self.start_next();
+                }
+            }
+        }
+    }
+
+    fn start_next(&mut self) -> bool {
+        let Some((host, step)) = self.waiting.pop_front() else {
+            return false;
+        };
+        self.last_start = Instant::now();
+        let (name, port, timeout, policy) = (
+            self.hosts[host].clone(),
+            self.port,
+            self.timeout,
+            self.policy,
+        );
+        self.running.spawn(async move {
+            let done = match step {
+                TcpStep::Resolve => match resolve_host(&name, port, timeout, policy).await {
+                    Ok(addrs) => TcpStepDone::Resolved(addrs),
+                    Err(err) => TcpStepDone::Failed(name, err),
+                },
+                TcpStep::Connect(addr) => match connect_tcp(&name, port, addr, timeout).await {
+                    Ok(tcp) => TcpStepDone::Connected(addr, tcp),
+                    Err(err) => TcpStepDone::Failed(addr.to_string(), err),
+                },
+            };
+            (host, done)
+        });
+        true
+    }
+
+    fn failed(&mut self, host: usize, tried: String, err: ErrorBody) {
+        self.failures[host].push((tried, err));
+    }
+
+    fn into_failures(self) -> Vec<(String, ErrorBody)> {
+        self.hosts
+            .into_iter()
+            .zip(self.failures)
+            .filter(|(_, failures)| !failures.is_empty())
+            .map(|(host, failures)| (host, combine_failures(failures)))
+            .collect()
+    }
+}
+
+async fn resolve_host(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    policy: ConnectPolicy,
+) -> Result<Vec<SocketAddr>, ErrorBody> {
+    let resolved: Vec<SocketAddr> =
+        match tokio::time::timeout(timeout, lookup_host((host, port))).await {
+            Ok(Ok(iter)) => iter.collect(),
+            Ok(Err(err)) => {
+                return Err(ErrorBody::new(
+                    ErrorCode::Unreachable,
+                    format!("Could not resolve {host}:{port}: {err}."),
+                )
+                .with_hint("Check the host name and network connectivity.")
+                .with_details(json!({
+                    "reason": REASON_UNREACHABLE,
+                    "host": host,
+                    "port": port,
+                })));
+            }
+            Err(_) => {
+                return Err(ErrorBody::new(
+                    ErrorCode::Timeout,
+                    format!(
+                        "Timed out resolving {host}:{port} after {}s.",
+                        timeout.as_secs_f64()
+                    ),
+                )
+                .with_hint("Check DNS and network connectivity.")
+                .with_details(json!({
+                    "reason": REASON_TIMEOUT,
+                    "host": host,
+                    "port": port,
+                })));
+            }
+        };
+
+    if resolved.is_empty() {
+        return Err(ErrorBody::new(
+            ErrorCode::Unreachable,
+            format!("Host {host}:{port} resolved to no addresses."),
+        )
+        .with_hint("Check the host name and DNS configuration.")
+        .with_details(json!({
+            "reason": REASON_UNREACHABLE,
+            "host": host,
+            "port": port,
+        })));
+    }
+
+    if policy.restrict_resolved_addrs {
+        filter_resolved_addrs(host, port, resolved, policy.allow_loopback)
+    } else {
+        Ok(resolved)
+    }
+}
+
+async fn connect_tcp(
     host: &str,
     port: u16,
     addr: SocketAddr,
+    timeout: Duration,
+) -> Result<TcpStream, ErrorBody> {
+    match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+        Ok(Ok(tcp)) => {
+            let _ = tcp.set_nodelay(true);
+            Ok(tcp)
+        }
+        Ok(Err(err)) => Err(ErrorBody::new(
+            ErrorCode::Unreachable,
+            format!("Could not connect to {host}:{port} ({addr}): {err}."),
+        )
+        .with_hint("Check that the node is awake and sshd is listening on that port.")
+        .with_details(json!({
+            "reason": REASON_UNREACHABLE,
+            "host": host,
+            "port": port,
+        }))),
+        Err(_) => Err(ErrorBody::new(
+            ErrorCode::Timeout,
+            format!(
+                "Timed out connecting to {host}:{port} ({addr}) after {}s.",
+                timeout.as_secs_f64()
+            ),
+        )
+        .with_hint(
+            "Check that the host is awake, reachable over your network, and accepting SSH connections.",
+        )
+        .with_details(json!({
+            "reason": REASON_TIMEOUT,
+            "host": host,
+            "port": port,
+        }))),
+    }
+}
+
+/// Authenticates over `tcp`, a connection to `host`, and starts `command` on it.
+#[allow(clippy::too_many_arguments)]
+async fn open_ssh(
+    host: &str,
+    port: u16,
+    addr: SocketAddr,
+    tcp: TcpStream,
     user: &str,
     expected_keys: &[PublicKey],
     key: &DeviceKey,
     command: &str,
-    tcp_timeout: Duration,
     timeouts: SshTimeouts,
     cancel: CancellationToken,
 ) -> Result<SshPipe, HostAttemptError> {
-    let tcp = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            return Err(HostAttemptError::Cancelled(ErrorBody::new(
-                ErrorCode::Cancelled,
-                format!("Connecting to {host}:{port} was cancelled."),
-            )));
-        }
-        res = tokio::time::timeout(tcp_timeout, TcpStream::connect(addr)) => match res {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(err)) => {
-                return Err(HostAttemptError::Failed(
-                    ErrorBody::new(
-                        ErrorCode::Unreachable,
-                        format!("Could not connect to {host}:{port} ({addr}): {err}."),
-                    )
-                    .with_hint("Check that the node is awake and sshd is listening on that port.")
-                    .with_details(json!({
-                        "reason": REASON_UNREACHABLE,
-                        "host": host,
-                        "port": port,
-                    })),
-                ));
-            }
-            Err(_) => {
-                return Err(HostAttemptError::Failed(
-                    ErrorBody::new(
-                        ErrorCode::Timeout,
-                        format!(
-                            "Timed out connecting to {host}:{port} ({addr}) after {}s.",
-                            tcp_timeout.as_secs_f64()
-                        ),
-                    )
-                    .with_hint("Check that the host is awake, reachable over your network, and accepting SSH connections.")
-                    .with_details(json!({
-                        "reason": REASON_TIMEOUT,
-                        "host": host,
-                        "port": port,
-                    })),
-                ));
-            }
-        }
-    };
-    let _ = tcp.set_nodelay(true);
-
     let ssh_fut = async {
-        let mut session = handshake_with_host_key_retry(
-            host,
-            port,
-            addr,
-            tcp,
-            expected_keys,
-            tcp_timeout,
-            timeouts,
-        )
-        .await?;
+        let mut session =
+            handshake_with_host_key_retry(host, port, addr, tcp, expected_keys, timeouts).await?;
 
         let auth = session
             .authenticate_publickey(
@@ -1060,7 +1122,6 @@ async fn handshake_with_host_key_retry(
     addr: SocketAddr,
     tcp: TcpStream,
     expected_keys: &[PublicKey],
-    tcp_timeout: Duration,
     timeouts: SshTimeouts,
 ) -> Result<client::Handle<HostKeyHandler>, HostAttemptError> {
     let first = handshake_once(
@@ -1081,7 +1142,8 @@ async fn handshake_with_host_key_retry(
         }) if !host_key_algorithms(expected_keys, Some(fam)).is_empty() => {
             // The server offered a key of family `fam` that did not match our pin (for instance a
             // rotated ed25519 key while our ecdsa pin still matches). Retry once without `fam`.
-            let tcp2 = match tokio::time::timeout(tcp_timeout, TcpStream::connect(addr)).await {
+            let tcp2 = match tokio::time::timeout(timeouts.connect, TcpStream::connect(addr)).await
+            {
                 Ok(Ok(stream)) => {
                     let _ = stream.set_nodelay(true);
                     stream
@@ -2379,7 +2441,7 @@ mod tests {
     }
 
     #[test]
-    fn combine_failures_prioritizes_host_key_mismatch_and_splits_addr_timeout() {
+    fn combine_failures_prioritizes_host_key_mismatch() {
         let ed = DeviceKey::from_seed([7u8; 32])
             .private_key()
             .public_key()
@@ -2401,19 +2463,68 @@ mod tests {
         let details = combined.details.unwrap();
         assert_eq!(details["reason"], json!(REASON_HOST_KEY_MISMATCH));
         assert_eq!(details["offered"], json!("SHA256:badkey"));
+    }
 
-        assert_eq!(
-            per_addr_connect_timeout(Duration::from_secs(10), 1),
-            Duration::from_secs(10)
+    fn race_over(hosts: &[&str], port: u16) -> TcpRace {
+        let target = SshTarget {
+            hosts: hosts.iter().map(|h| (*h).to_owned()).collect(),
+            port,
+            user: "me".to_owned(),
+            host_keys: Vec::new(),
+        };
+        TcpRace::new(&target, Duration::from_secs(30), ConnectPolicy::default())
+    }
+
+    #[tokio::test]
+    async fn a_silent_address_costs_a_moment_and_not_its_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut race = race_over(&["192.0.2.1", "127.0.0.1"], port);
+        // The first host never answers and never fails, as when its packets are dropped.
+        race.waiting.pop_front();
+        race.running.spawn(std::future::pending());
+
+        let started = Instant::now();
+        let (host, addr, _tcp) = tokio::time::timeout(Duration::from_secs(20), race.next())
+            .await
+            .expect("the second host answers while the first is silent")
+            .unwrap();
+        assert_eq!((host, addr.port()), (1, port));
+        assert!(
+            started.elapsed() >= CONNECT_STAGGER,
+            "the first host gets a head start"
         );
-        assert_eq!(
-            per_addr_connect_timeout(Duration::from_secs(10), 2),
-            Duration::from_secs(5)
+    }
+
+    #[tokio::test]
+    async fn the_next_host_is_left_alone_while_the_first_answers_in_time() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut race = race_over(&["127.0.0.1", "192.0.2.1"], port);
+        // Starting late on a busy machine must not look like a slow first host.
+        race.last_start = Instant::now() + Duration::from_secs(60);
+        let (host, _, _tcp) = race.next().await.unwrap();
+        assert_eq!(host, 0);
+        assert!(matches!(race.waiting.front(), Some((1, TcpStep::Resolve))));
+    }
+
+    #[tokio::test]
+    async fn every_host_that_failed_is_named_in_order() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut race = race_over(&["127.0.0.1", "127.0.0.1"], port);
+        assert!(race.next().await.is_none());
+        race.failed(
+            1,
+            "198.51.100.1:22".to_owned(),
+            ErrorBody::new(ErrorCode::Timeout, "silent"),
         );
-        assert_eq!(
-            per_addr_connect_timeout(Duration::from_secs(10), 4),
-            Duration::from_millis(2500)
-        );
+        let failures = race.into_failures();
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0].1.code, ErrorCode::Unreachable);
+        assert!(failures[0].1.message.contains("Could not connect to"));
+        assert!(failures[1].1.message.contains("198.51.100.1:22: silent"));
     }
 
     #[tokio::test]
@@ -2443,11 +2554,8 @@ mod tests {
                 false,
             )
             .unwrap_err();
-            let HostAttemptError::Failed(body) = err else {
-                panic!("expected Failed for {ip}");
-            };
-            assert_eq!(body.code, ErrorCode::Denied, "expected Denied for {ip}");
-            assert_eq!(body.details.unwrap()["reason"], json!("disallowed_address"));
+            assert_eq!(err.code, ErrorCode::Denied, "expected Denied for {ip}");
+            assert_eq!(err.details.unwrap()["reason"], json!("disallowed_address"));
         }
 
         // Mixed resolved list drops disallowed addresses and keeps allowed ones.

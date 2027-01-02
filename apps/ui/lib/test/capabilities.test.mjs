@@ -4,10 +4,12 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  allowedOn,
   computeFileCapabilities,
   createCapabilitiesStore,
   describeMissingFeatures,
   makeNeedsNewerLegionError,
+  NOT_SAID,
   parseUnknownFieldError,
 } from '../capabilities.js';
 import {
@@ -331,7 +333,7 @@ test('errors.js hides CLI hints, backticks, config paths, and dotted tool names 
 
   // Plain mode: no CLI hint, no backticks, no dotted tool name.
   const plain = formatErrorForDisplay({ error: realBugErr, technical: false });
-  assert.equal(plain.heading, 'This machine did not understand the request. It may be running an older Legion.');
+  assert.equal(plain.heading, 'studio did not understand that. Updating its Legion may help.');
   assert.equal(plain.detail, null);
   assert.equal(plain.machinePrefix, '');
   assert.ok(!plain.heading.includes('fs.'));
@@ -356,14 +358,14 @@ test('errors.js hides CLI hints, backticks, config paths, and dotted tool names 
   // plainErrorMessage sanitizes toasts in plain mode.
   assert.equal(
     plainErrorMessage(realBugErr, 'Fallback.', { technical: false }),
-    plainMessageForCode('invalid_args'),
+    plainMessageForCode('invalid_args', { machine: 'studio' }),
   );
   assert.equal(
     plainErrorMessage({ code: 'denied', message: 'Principal "phone" (role "observer") may not call fs.remove' }, 'Fallback.', {
       technical: false,
       deviceNoun: 'phone',
     }),
-    'This phone is not allowed to do that here.',
+    "This machine doesn't let this phone do that.",
   );
 });
 
@@ -499,5 +501,118 @@ test('cancelling one view during reconnect leaves the shared catalogue available
   assert.equal(entry.tools, NEW_TOOLS);
   assert.equal(store.hasTool('pi', 'fs.thumb'), true);
   assert.equal(calls, 2);
+  store.dispose();
+});
+
+test('a tool list that fails once says nothing about the machine and is asked for again', async () => {
+  let broken = true;
+  const store = createCapabilitiesStore({
+    async tools() {
+      if (broken) throw { code: 'internal', message: 'Something went wrong' };
+      return NEW_TOOLS;
+    },
+    async call(tool) {
+      return tool === 'meta.whoami' ? { role: 'owner', tools: NEW_TOOLS.map((t) => t.name) } : {};
+    },
+  });
+  await assert.rejects(store.ensure('tower'), { code: 'internal' });
+  assert.deepEqual(store.missingFeatures('tower'), []);
+
+  broken = false;
+  await store.ensure('tower');
+  assert.equal(store.hasTool('tower', 'fs.thumb'), true);
+
+  // Only names are known, as of a machine with another build that is asked through this one.
+  store.seed('pi', { tools: [{ name: 'fs.list' }], schemaComplete: false });
+  assert.deepEqual(store.missingFeatures('pi'), []);
+  store.dispose();
+});
+
+test('a tool list whose answer was lost does not hold up the next one that asks', async () => {
+  let calls = 0;
+  let giveUp;
+  const store = createCapabilitiesStore({
+    tools: () => (++calls === 1 ? new Promise((_, fail) => { giveUp = fail; }) : NEW_TOOLS),
+  });
+  await assert.rejects(store.ensure('tower', { timeoutMs: 20 }), { code: 'unreachable' });
+  await store.ensure('tower', { timeoutMs: 20 });
+  assert.equal(calls, 2);
+  giveUp({ code: 'unreachable', message: 'The connection closed.' });
+  await new Promise((next) => setTimeout(next));
+  assert.equal(store.hasTool('tower', 'fs.thumb'), true);
+  store.dispose();
+});
+
+test('a lost answer about what this device may do never makes everything look allowed', async () => {
+  const lost = [];
+  const store = createCapabilitiesStore({
+    tools: async () => NEW_TOOLS,
+    call: (tool) =>
+      tool !== 'meta.whoami' ? Promise.resolve({ version: '1', build: 'b' })
+        : lost.length === 0 ? new Promise((_, fail) => lost.push(fail))
+          : Promise.resolve({ role: 'viewer', tools: ['fs.list'] }),
+  });
+  await assert.rejects(store.ensure('tower', { timeoutMs: 20 }), { code: 'unreachable' });
+  await store.ensure('tower', { timeoutMs: 20 });
+  assert.equal(store.hasTool('tower', 'fs.thumb'), false);
+  lost[0]({ code: 'timeout', message: 'tower did not answer in time.' });
+  await new Promise((next) => setTimeout(next));
+  assert.equal(store.hasTool('tower', 'fs.thumb'), false);
+  store.dispose();
+});
+
+test('checkAccess takes over access that changed, and asks for the list again only for a tool that is new to it', async () => {
+  let allowed = ['fs.list', 'fs.read'];
+  let listed = 0;
+  const link = {
+    tools: async () => {
+      listed += 1;
+      return NEW_TOOLS.filter((t) => t.name !== 'fs.find' || allowed.includes('fs.find'));
+    },
+    call: async (tool) => (tool === 'meta.whoami' ? { role: 'member', tools: allowed } : { version: '1', build: 'b' }),
+  };
+  const store = createCapabilitiesStore(link);
+  await store.checkAccess('pi');
+  assert.equal(store.isKnown('pi'), false, 'a machine nobody opened is not read');
+  await store.ensure('pi');
+  let told = 0;
+  store.subscribe(() => (told += 1));
+  await store.checkAccess('pi');
+  assert.deepEqual([listed, told], [1, 0], 'nothing changed');
+
+  allowed = ['fs.list'];
+  await store.checkAccess('pi');
+  assert.equal(store.hasTool('pi', 'fs.read'), false);
+  assert.deepEqual([listed, told], [1, 1]);
+
+  allowed = ['fs.list', 'fs.find'];
+  await store.checkAccess('pi');
+  assert.equal(store.hasTool('pi', 'fs.find'), true);
+  assert.equal(listed, 2);
+
+  link.call = async () => {
+    throw { code: 'unreachable' };
+  };
+  assert.equal(await store.checkAccess('pi'), null);
+  assert.equal(store.hasTool('pi', 'fs.find'), true, 'silence takes nothing away');
+});
+
+test('what a machine allowed last holds while it is asked again', async () => {
+  const store = createCapabilitiesStore({
+    tools: async () => NEW_TOOLS,
+    call: async (tool) => (tool === 'meta.whoami' ? { role: 'member', tools: ['fs.list'] } : { version: '1', build: 'b' }),
+  });
+  const allowed = () => allowedOn({ capsStore: store, nodeInfo: { node: 'tower' }, allowedSet: new Set() }, 'pi');
+  assert.equal(allowed(), NOT_SAID);
+  await store.ensure('pi');
+  const before = [...allowed()];
+
+  store.invalidate();
+  assert.deepEqual([...allowed()], before);
+  store.ensure('pi').catch(() => {});
+  assert.deepEqual([...allowed()], before);
+  await store.ensure('pi');
+  store.syncMachineMeta('pi', { version: '2', build: 'c', reachable: true });
+  assert.deepEqual([...allowed()], before);
   store.dispose();
 });

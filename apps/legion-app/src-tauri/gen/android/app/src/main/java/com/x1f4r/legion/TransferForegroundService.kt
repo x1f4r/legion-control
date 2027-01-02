@@ -94,7 +94,8 @@ class TransferForegroundService : Service() {
 
   private fun promoteMinimalAndStop(startId: Int) {
     val placeholder = NotificationCompat.Builder(this, CHANNEL_ONGOING)
-      .setSmallIcon(R.mipmap.ic_launcher)
+      .setSmallIcon(R.drawable.ic_notification)
+      .setColor(ContextCompat.getColor(this, R.color.mark_ground))
       .setContentTitle("Legion transfers")
       .setContentText("Finishing up")
       .setSilent(true)
@@ -329,6 +330,8 @@ class TransferForegroundService : Service() {
       val direction = params.optString("direction", "download")
       val name = params.optString("name", "File")
       val localUri = params.optString("localUri", "").trim()
+      // What it said when this failed before.
+      cancelBatchNotification(context, transferId)
 
       // Decide notification tap behavior strictly on this device from the sanitized file name:
       // safe downloads always go through Intent.createChooser with device-derived MIME; refused
@@ -367,7 +370,8 @@ class TransferForegroundService : Service() {
       )
 
       val notification = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_notification)
+        .setColor(ContextCompat.getColor(context, R.color.mark_ground))
         .setContentTitle(decision.title)
         .setContentText(decision.body)
         .setGroup("legion_complete_$requestCode")
@@ -379,8 +383,9 @@ class TransferForegroundService : Service() {
 
     /**
      * Posts the one notification a batch (a share, or several picked files) gets when its last
-     * member ends. Rust writes the words; tapping opens the folder in Legion when everything
-     * arrived, otherwise Legion itself, and Retry sends the batch again to the same place.
+     * member ends, or a transfer that belongs to none when it fails. Rust writes the words;
+     * tapping opens the folder in Legion when everything arrived, otherwise Legion itself, and
+     * Retry sends the batch again to the same place.
      */
     fun notifyBatch(context: Context, params: JSONObject) {
       ensureChannels(context)
@@ -398,7 +403,8 @@ class TransferForegroundService : Service() {
         }
       }
       val builder = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_notification)
+        .setColor(ContextCompat.getColor(context, R.color.mark_ground))
         .setContentTitle(title)
         .setContentText(params.optString("text", ""))
         .setAutoCancel(true)
@@ -417,7 +423,7 @@ class TransferForegroundService : Service() {
         }
         builder.addAction(
           0,
-          "Retry",
+          "Try again",
           PendingIntent.getBroadcast(
             context,
             id,
@@ -436,6 +442,43 @@ class TransferForegroundService : Service() {
       runCatching { nm.cancel(batchNotificationId(batch)) }
     }
 
+    /** Batch [batch]'s Retry reached nobody, as Legion was not running. */
+    fun askToOpenForBatch(context: Context, batch: String) =
+      askToOpen(context, "Open Legion to go on.", batchNotificationId(batch))
+
+    /** Pause, Resume or Cancel reached nobody, as Legion was not running. */
+    fun askToOpenForTransfers(context: Context, toCancel: Boolean) = askToOpen(
+      context,
+      if (toCancel) "Open Legion to cancel." else "Open Legion to go on.",
+      ONGOING_NOTIFICATION_ID,
+      PAUSED_NOTIFICATION_ID,
+    )
+
+    /**
+     * Shows notifications [ids] again with [text] and without their buttons. A tap on one opens
+     * Legion, which a button's receiver may not do.
+     */
+    private fun askToOpen(context: Context, text: String, vararg ids: Int) {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        ?: return
+      for (shown in nm.activeNotifications) {
+        if (shown.id !in ids) continue
+        val notification = Notification.Builder.recoverBuilder(context, shown.notification)
+          .setContentText(text)
+          .setOnlyAlertOnce(true)
+          .build()
+        // The builder keeps the old buttons when it is given none.
+        notification.actions = null
+        notifySafely(context, nm, shown.id, notification)
+      }
+    }
+
+    /** Legion is on screen again, where its transfers go on. */
+    fun cancelTimeoutNotice(context: Context) {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+      nm?.cancel(TIMEOUT_NOTIFICATION_ID)
+    }
+
     private fun batchNotificationId(batch: String): Int =
       BATCH_NOTIFICATION_BASE + (batch.hashCode() and 0x7FFF)
 
@@ -452,9 +495,10 @@ class TransferForegroundService : Service() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
       val notification = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_notification)
+        .setColor(ContextCompat.getColor(context, R.color.mark_ground))
         .setContentTitle("Transfers paused by Android")
-        .setContentText("Background transfer time limit reached. Open Legion to resume.")
+        .setContentText("Background transfer time limit reached. Open Legion to go on.")
         .setAutoCancel(true)
         .setContentIntent(openApp)
         .build()
@@ -485,7 +529,8 @@ class TransferForegroundService : Service() {
       )
 
       val builder = NotificationCompat.Builder(context, CHANNEL_ONGOING)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_notification)
+        .setColor(ContextCompat.getColor(context, R.color.mark_ground))
         .setContentTitle(title)
         .setContentText(detail)
         .setOnlyAlertOnce(true)

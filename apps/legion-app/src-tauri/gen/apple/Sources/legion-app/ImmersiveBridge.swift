@@ -1,4 +1,5 @@
 import Foundation
+import ObjectiveC
 import UIKit
 import WebKit
 
@@ -9,6 +10,9 @@ import WebKit
 /// `WKWebView` is initialized (`main.mm`), with window-activation notifications kept as a
 /// non-polling fallback. Immersive state and the idle timer are reset on every main-frame load,
 /// on `webViewWebContentProcessDidTerminate`, and when the app terminates.
+///
+/// The page also reports its look: the theme chosen in Appearance, which iOS's own sheets, keyboard
+/// and status bar then follow, and whether it is dark under the status bar.
 @objcMembers
 final class LegionImmersiveBridge: NSObject, WKScriptMessageHandler {
   static let shared = LegionImmersiveBridge()
@@ -18,10 +22,65 @@ final class LegionImmersiveBridge: NSObject, WKScriptMessageHandler {
   (function(){try{var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.legionImmersive;if(h&&typeof h.postMessage==='function'){h.postMessage({type:'reset'});}}catch(_){}})();
   """
 
+  /// Reports the look once the page has a body and after everything that can change it.
+  private static let lookUserScriptSource = """
+  (function(){
+    var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.legionImmersive;
+    if (!handler) return;
+    var systemDark = window.matchMedia('(prefers-color-scheme: dark)');
+    var last = '';
+    function isDarkAt(y){
+      var stack = document.elementsFromPoint(window.innerWidth / 2, y);
+      for (var i = 0; i < stack.length; i++) {
+        var colour = getComputedStyle(stack[i]).backgroundColor;
+        var v = (colour.match(/-?[\\d.]+(?:e-?\\d+)?/g) || []).map(Number);
+        if (v.length < 3 || (v.length > 3 && v[3] < 0.5)) continue;
+        var scale = colour.indexOf('rgb') === 0 ? 255 : 1;
+        return (0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2]) / scale < 0.5;
+      }
+      return systemDark.matches;
+    }
+    function send(){
+      if (!document.body) return;
+      var theme = document.documentElement.getAttribute('data-theme');
+      var look = {
+        type: 'look',
+        theme: theme === 'dark' || theme === 'light' ? theme : 'system',
+        darkTop: isDarkAt(2)
+      };
+      var key = JSON.stringify(look);
+      if (key === last) return;
+      last = key;
+      handler.postMessage(look);
+    }
+    var timers = [];
+    function soon(){
+      timers.forEach(clearTimeout);
+      // At once for a tap that changes the theme, and again when a viewer has finished opening.
+      timers = [setTimeout(send, 40), setTimeout(send, 320)];
+    }
+    systemDark.addEventListener('change', soon);
+    window.addEventListener('resize', soon);
+    window.addEventListener('popstate', soon);
+    document.addEventListener('click', soon, true);
+    document.addEventListener('keyup', soon, true);
+    document.addEventListener('DOMContentLoaded', function(){
+      new MutationObserver(soon).observe(document.documentElement, {
+        attributes: true, attributeFilter: ['data-theme']
+      });
+      soon();
+    });
+  })();
+  """
+  private static let themeKey = "legion.theme"
+
   private let attachedWebViews = NSHashTable<WKWebView>.weakObjects()
   private var observersInstalled = false
   private var immersiveActive = false
   private var orientationLocked = false
+  /// Nil until the page has reported one: the status bar then follows the theme.
+  private var darkUnderStatusBar: Bool?
+  private var statusBarStyled = false
 
   func install() {
     let setup = { [weak self] in
@@ -96,10 +155,16 @@ final class LegionImmersiveBridge: NSObject, WKScriptMessageHandler {
       forMainFrameOnly: true
     )
     controller.addUserScript(resetScript)
+    controller.addUserScript(WKUserScript(
+      source: Self.lookUserScriptSource,
+      injectionTime: .atDocumentStart,
+      forMainFrameOnly: true
+    ))
     attachedWebViews.add(webView)
   }
 
   @objc private func handleWindowEvent() {
+    applyTheme()
     attachIfReady()
   }
 
@@ -136,6 +201,49 @@ final class LegionImmersiveBridge: NSObject, WKScriptMessageHandler {
       return key
     }
     return windows.first
+  }
+
+  /// The theme of the last start holds from the first window on, before the page can report it.
+  private func applyTheme() {
+    let style: UIUserInterfaceStyle
+    switch UserDefaults.standard.string(forKey: Self.themeKey) {
+    case "dark": style = .dark
+    case "light": style = .light
+    default: style = .unspecified
+    }
+    for window in allApplicationWindows() where window.overrideUserInterfaceStyle != style {
+      window.overrideUserInterfaceStyle = style
+    }
+  }
+
+  private func applyLook(theme: String, darkTop: Bool) {
+    guard ["system", "dark", "light"].contains(theme) else { return }
+    UserDefaults.standard.set(theme, forKey: Self.themeKey)
+    applyTheme()
+    darkUnderStatusBar = darkTop
+    guard let vc = activeWindow()?.rootViewController else { return }
+    styleStatusBar(of: vc)
+    vc.setNeedsStatusBarAppearanceUpdate()
+  }
+
+  /// tao's view controller leaves the style of the status bar to UIKit, which knows only the theme.
+  /// A picture on black needs light text in the light theme too, so the controller's class learns it.
+  private func styleStatusBar(of vc: UIViewController) {
+    guard !statusBarStyled, let cls = object_getClass(vc) else { return }
+    statusBarStyled = true
+    let style: @convention(block) (AnyObject) -> Int = { _ in
+      switch LegionImmersiveBridge.shared.darkUnderStatusBar {
+      case true?: return UIStatusBarStyle.lightContent.rawValue
+      case false?: return UIStatusBarStyle.darkContent.rawValue
+      case nil: return UIStatusBarStyle.default.rawValue
+      }
+    }
+    class_addMethod(
+      cls,
+      #selector(getter: UIViewController.preferredStatusBarStyle),
+      imp_implementationWithBlock(style),
+      "q@:"
+    )
   }
 
   private func findWebViews(in view: UIView) -> [WKWebView] {
@@ -175,6 +283,11 @@ final class LegionImmersiveBridge: NSObject, WKScriptMessageHandler {
     case "haptic":
       let kind = (body["kind"] as? String) ?? ""
       performHaptic(kind: kind)
+    case "look":
+      applyLook(
+        theme: (body["theme"] as? String) ?? "system",
+        darkTop: (body["darkTop"] as? Bool) ?? false
+      )
     case "reset":
       resetAll()
     default:

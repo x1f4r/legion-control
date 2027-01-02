@@ -1,10 +1,13 @@
 // Hash routing for the Legion interface, Files path encoding, and one-time #token= extraction.
 
-export const ROOT_SECTIONS = ['machines', 'files', 'activity', 'actions'];
-export const MACHINE_PARTS = ['overview', 'files', 'power', 'more'];
-export const MACHINE_TABS = ['overview', 'files', 'power', 'command', 'services', 'projects', 'activity', 'more'];
-export const WIDE_MACHINE_TABS = ['overview', 'files', 'power', 'command', 'services', 'projects', 'activity'];
-export const SETTINGS_PAGES = ['device', 'connections', 'appearance', 'refreshing', 'about'];
+export const ROOT_SECTIONS = ['machines', 'files', 'activity'];
+/** A machine's sections, the same on every size. Power is a menu in its header, not a section. */
+export const MACHINE_TABS = ['overview', 'files', 'command', 'services', 'projects', 'activity'];
+/** Pages of Settings that look after every machine. They are actions too, so either address opens them. */
+export const FLEET_PAGES = ['checkup', 'sync', 'agents', 'tokens', 'custom-tools', 'history', 'update', 'add-machine'];
+/** Fleet pages that are opened from another page of Settings, which is where Back leads. */
+export const PAGE_PARENTS = { update: 'about', 'add-machine': 'connections' };
+export const SETTINGS_PAGES = ['device', 'connections', 'appearance', 'refreshing', 'transfers', 'about', ...FLEET_PAGES];
 
 function safeDecode(value) {
   try {
@@ -224,6 +227,10 @@ export function parseRoute(hash) {
     if (rawTab === 'activity' && segments[3]) {
       return { section: 'machines', machine, tab: 'activity', jobId: segments[3] };
     }
+    // `/power` is the machine's screen with its power menu open.
+    if (rawTab === 'power') {
+      return { section: 'machines', machine, tab: 'overview', jobId: null, power: true };
+    }
     const tab = MACHINE_TABS.includes(rawTab) ? rawTab : 'overview';
     return { section: 'machines', machine, tab, jobId: null };
   }
@@ -245,11 +252,15 @@ export function parseRoute(hash) {
         action: null,
       };
     }
+    if (FLEET_PAGES.includes(segments[1]) && !segments[2]) {
+      return { section: 'settings', page: segments[1], sub: null, item: null };
+    }
     return {
       section: 'actions',
       allTools: false,
       tool: null,
       action: segments[1] || null,
+      ...(segments[1] && segments[2] ? { item: segments[2] } : {}),
     };
   }
 
@@ -289,6 +300,7 @@ export function routeHref(route) {
   if (!route || route.section === 'machines') {
     if (!route?.machine) return '#/machines';
     if (route.jobId) return `#/machines/${enc(route.machine)}/activity/${enc(route.jobId)}`;
+    if (route.power) return `#/machines/${enc(route.machine)}/power`;
     const tab = route.tab && route.tab !== 'overview' ? `/${enc(route.tab)}` : '';
     return `#/machines/${enc(route.machine)}${tab}`;
   }
@@ -335,6 +347,7 @@ export function routeHref(route) {
     if (route.allTools) {
       return route.tool ? `#/actions/all/${enc(route.tool)}` : '#/actions/all';
     }
+    if (route.action && route.item) return `#/actions/${enc(route.action)}/${enc(route.item)}`;
     return route.action ? `#/actions/${enc(route.action)}` : '#/actions';
   }
   if (route.section === 'tools') {
@@ -351,4 +364,24 @@ export function routeHref(route) {
     return `#/settings/${enc(route.page)}`;
   }
   return '#/machines';
+}
+
+/** The Files route a route shows: its own, or the machine's home in the Files tab of a machine. */
+export function filesRouteOf(route) {
+  if (route?.section === 'files') return route;
+  if (route?.section !== 'machines' || route.tab !== 'files' || !route.machine) return null;
+  return { section: 'files', view: 'folder', machine: route.machine, path: '~' };
+}
+
+/**
+ * Names the place a route's scroll position belongs to, or null where the screen looks after its
+ * own (a folder keeps its position per path, a command's output follows its last line).
+ */
+export function scrollPlace(route) {
+  if (!route) return null;
+  if (route.section === 'files') {
+    return route.view === 'folder' ? null : routeHref({ ...route, viewer: null });
+  }
+  if (route.section === 'machines' && (route.tab === 'files' || route.tab === 'command')) return null;
+  return routeHref({ ...route, power: false });
 }

@@ -449,11 +449,11 @@ impl TransferCapabilities {
             Self {
                 background: false,
                 pauses_in_background: true,
-                can_upload: false,
-                can_open_externally: false,
-                can_open_downloads: false,
+                can_upload: true,
+                can_open_externally: true,
+                can_open_downloads: true,
                 background_note: Some(
-                    "Transfers pause when you leave Legion on iPhone and iPad, and resume when you open it again."
+                    "iPhone and iPad let transfers run only briefly after you leave Legion. They go on when you open it again."
                         .to_owned(),
                 ),
             }
@@ -676,6 +676,12 @@ pub trait Backend: Send + Sync {
 
     /// Closes cached transport sessions so the next call opens a fresh connection.
     fn invalidate_sessions(&self) -> BoxFuture<'_, Result<(), AppError>>;
+
+    /// Connects to the machine the interface asks first, while the web view is still starting.
+    /// Whatever goes wrong is left for the interface's own request to report.
+    fn warm(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 
     /// Called synchronously as the app returns from the background, before the interface can
     /// make a request: stops reusing sessions opened before the app was suspended, since their

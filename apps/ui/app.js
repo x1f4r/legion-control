@@ -1,29 +1,35 @@
 // Legion interface entry point: startup, hash routing, settings, gestures, polling, and shell.
 
 import { html, render, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
-import { JumpButton, JumpDialog } from './views/jump.js';
+import { JumpButton, JumpDialog, jumpShortcut } from './views/jump.js';
 import { Icon, IconSprite } from './icons.js';
-import { findActionById } from './lib/actions.js';
+import { findActionById, hasManageScreen } from './lib/actions.js';
 import {
-  describeDryRunSummary,
-  formatMachineDetailSubtitle,
   formatMachinesHeaderSubtitle,
   friendlyJobName,
-  plainRefusalParts,
+  machineRefused,
 } from './lib/activity.js';
 import { createCache } from './lib/cache.js';
-import { createCapabilitiesStore } from './lib/capabilities.js';
-import { containsTechnicalText, isTerminalHint, plainErrorMessage } from './lib/errors.js';
+import { withLimits } from './lib/call-limit.js';
+import { allowedOn, createCapabilitiesStore, isSameAccess } from './lib/capabilities.js';
+import { isAnswerLost, isCutOff, isPairingError, plainErrorMessage } from './lib/errors.js';
 import {
+  ACTION_TIMEOUT_MS,
+  callWithTimeout,
   hydrateFleetCache,
+  isOn,
+  machineDot,
+  pickShown,
   refreshFleetProgressive,
   serializeFleetCache,
 } from './lib/fleet.js';
+import { formatMachineStateLine, recordFleetLoad } from './lib/machine-monitor.js';
 import {
   filesFallbackBackRoute,
   folderDisplayName,
   parentFilePath,
   selectAllEntries,
+  selectAllLabel,
   selectionSummary,
   toggleSelection,
 } from './lib/files.js';
@@ -45,25 +51,33 @@ import {
   isForegroundVisible,
   subscribeForegroundVisibility,
 } from './lib/resume.js';
+import { keepFocus } from './lib/focus.js';
+import { useWide } from './lib/layout.js';
 import { createThumbCache } from './lib/thumb-cache.js';
+import { followTransfers } from './lib/transfers.js';
 import {
   classifyHorizontalSwipe,
   EDGE_BACK_ZONE_PX,
+  guardPresses,
   hasNativeEdgeBack,
   shouldIgnoreSwipeTarget,
   stepTab,
 } from './lib/gestures.js';
 import {
   extractHashToken,
-  MACHINE_PARTS,
+  filesRouteOf,
+  MACHINE_TABS,
   parseRoute,
   ROOT_SECTIONS,
   routeHref,
+  scrollPlace,
 } from './lib/route.js';
 import {
   applySettingsToRoot,
   detectDeviceNoun,
+  formatPairSyncNotice,
   readSettings,
+  settingsPageTitle,
   writeSettings,
 } from './lib/settings.js';
 import {
@@ -73,18 +87,21 @@ import {
   isSafeForAutoInstall,
   shouldCheckOnResume,
 } from './lib/updates.js';
-import { createWakeController, setDefaultWakeController } from './lib/wake.js';
+import { createWakeController, mayWake, setDefaultWakeController } from './lib/wake.js';
+import { ActionsView, FilesDock, FilesView, FilesViewer, loadOtherViews, ManageScreen, SettingsView } from './lazy.js';
 import { createLink } from './link/index.js';
-import { ActionsView } from './views/actions.js';
 import { ActivityView } from './views/activity.js';
-import { MachineName, Notice, Sheet, WakeSheet } from './views/common.js';
-import { FilesDock, FilesView } from './views/files.js';
-import { FilesViewer } from './views/files-viewer.js';
-import { CommandComposer } from './views/machine.js';
+import { CutOff, CutOffContext, Notice, Sheet, useAskAgain, WakeSheet } from './views/common.js';
+import { FileNameSingle } from './views/file-name.js';
+import { sayLate, useSending } from './views/kept.js';
+import { commandAccess, CommandComposer, hasCommandLine, mayCommand } from './views/command.js';
+import { MachineTabs, openTab } from './views/machine.js';
+import { goUp, leaveEntry, pushOver, watchDialogHistory } from './lib/history.js';
 import { MachinesView } from './views/machines.js';
+import { leaveOverlay } from './views/menu.js';
 import { MiniPlayer } from './views/music-mini.js';
+import { onOpenPower, pendingSentence, PowerButton, PowerMenu, powerRequest } from './views/power.js';
 import { ScrollContainer } from './views/scroll-container.js';
-import { SettingsView } from './views/settings.js';
 import { ShareFlow } from './views/share.js';
 import { StartView } from './views/start.js';
 
@@ -121,6 +138,9 @@ function safeSessionStorage() {
 }
 
 const WAKE_TTL_MS = 120_000;
+const ASK_BEFORE_DRAWING_MS = 30;
+const ONLINE_AGAIN_MS = 60_000;
+const NO_TOOLS = [];
 const PASSIVE_REFRESH_TOOLS = new Set([
   'fleet.list',
   'fleet.ping',
@@ -140,11 +160,25 @@ const PASSIVE_REFRESH_TOOLS = new Set([
   'sync.list',
 ]);
 
-function ConfirmSheet({ request, technical, onClose }) {
+/** Once a machine takes long it can be closed, and what came of it is said then. */
+function ConfirmSheet({ request, technical, onClose, onLeft }) {
+  // What the request says at first, until it looked at how things are now.
+  const [seen, setSeen] = useState(null);
+  const isSeen = seen?.request === request;
+  const { summary, jobs } = isSeen ? seen : request;
+  useEffect(() => {
+    request.look?.().then((now) => setSeen({ request, ...now }));
+  }, [request]);
   const [dryResult, setDryResult] = useState(null);
   const [dryError, setDryError] = useState(null);
-  const [realError, setRealError] = useState(null);
-  const [busy, setBusy] = useState(false);
+  const [isDry, setDry] = useState(false);
+  const { busy: isReal, slow, error: realError, isOpen, send } = useSending();
+  const busy = isDry || isReal;
+  const isRunning = useRef(false);
+  isRunning.current = isReal;
+  useEffect(() => () => {
+    if (isRunning.current) onLeft();
+  }, []);
 
   const resultRef = useRef(null);
   useLayoutEffect(() => {
@@ -154,7 +188,7 @@ function ConfirmSheet({ request, technical, onClose }) {
 
   async function runDry() {
     if (!request.onDryRun) return;
-    setBusy(true);
+    setDry(true);
     setDryError(null);
     try {
       const res = await request.onDryRun();
@@ -162,21 +196,25 @@ function ConfirmSheet({ request, technical, onClose }) {
     } catch (err) {
       setDryError(err);
     } finally {
-      setBusy(false);
+      setDry(false);
     }
   }
 
-  async function runReal() {
-    setBusy(true);
-    setRealError(null);
-    try {
-      await request.onConfirm();
-      onClose();
-    } catch (err) {
-      setRealError(err);
-    } finally {
-      setBusy(false);
-    }
+  const refusalRef = useRef(null);
+  const [forceReady, setForceReady] = useState(false);
+  useLayoutEffect(() => {
+    if (!realError) return undefined;
+    // The button under the finger now forces. A double tap or a held Enter must not reach it.
+    refusalRef.current?.focus();
+    setForceReady(false);
+    const timer = window.setTimeout(() => setForceReady(true), 800);
+    return () => window.clearTimeout(timer);
+  }, [realError]);
+
+  async function runReal(run) {
+    const done = await send(request.doing, run);
+    // Closed while it ran: another sheet may be open by now.
+    if (done && isOpen()) onClose(typeof done.result === 'function' ? done.result : null);
   }
 
   const commands = Array.isArray(dryResult?.commands)
@@ -184,36 +222,25 @@ function ConfirmSheet({ request, technical, onClose }) {
     : Array.isArray(dryResult?.would_send)
       ? dryResult.would_send.map((addr) => `WoL packet -> ${addr}`)
       : [];
-  const refusalParts = dryResult?.would_refuse ? plainRefusalParts(dryResult.would_refuse) : null;
-  const plainRefusalDetailMsg =
-    refusalParts?.detailMessage && !containsTechnicalText(refusalParts.detailMessage)
-      ? refusalParts.detailMessage
-      : null;
-  const plainRefusalDetailHint =
-    refusalParts?.detailHint &&
-    !isTerminalHint(refusalParts.detailHint) &&
-    !containsTechnicalText(refusalParts.detailHint)
-      ? refusalParts.detailHint
-      : null;
-  const plainDrySummary = dryResult
-    ? describeDryRunSummary(request.tool, request.targetName || request.target, request.args)
-    : '';
+  // A busy machine refuses. The person has seen why, so the same button now offers to go ahead.
+  // It cannot where a program on the machine asked not to be interrupted.
+  const force =
+    realError?.code === 'busy' && !realError.details?.inhibitors && request.onForce ? request.onForce : null;
 
   return html`
-    <${Sheet} title=${request.title} onClose=${onClose}>
-      <p>${request.summary}</p>
-      ${request.jobs?.length > 0
+    <${Sheet} title=${request.title} onClose=${onClose} entry=${false}>
+      <p class=${request.look && !isSeen ? 'late' : undefined} role=${request.look ? 'status' : undefined}>${summary}</p>
+      ${jobs?.length > 0
         ? html`
             <div class="list">
-              ${request.jobs.map(
+              ${jobs.map(
                 (j) => html`
                   <div class="row" key=${`${j.machine}:${j.id}`}>
                     <span class="body">
-                      <span class=${technical ? 'title mono' : 'title'}>
-                        ${technical ? j.command || j.name || j.id : friendlyJobName(j)}
-                      </span>
+                      <${FileNameSingle} className=${technical ? 'title mono fn-title' : 'title fn-title'} lines=${technical ? 1 : 2}
+                        name=${technical ? j.command || j.name || j.id : friendlyJobName(j)} />
                       <span class="sub">
-                        running${j.created ? ` · started ${formatRelativeTime(j.created)}` : ''}
+                        ${j.created ? `Started ${formatRelativeTime(j.created)}` : 'Running'}
                       </span>
                     </span>
                   </div>
@@ -224,77 +251,54 @@ function ConfirmSheet({ request, technical, onClose }) {
         : null}
 
       ${dryError ? html`<${Notice} error=${dryError} technical=${technical} />` : null}
-      ${realError ? html`<${Notice} error=${realError} technical=${technical} />` : null}
+      ${realError
+        ? html`<div ref=${refusalRef} tabIndex="-1"><${Notice} error=${realError} technical=${technical} /></div>`
+        : null}
 
       ${dryResult
         ? html`
             <div class="spaced" ref=${resultRef} tabIndex="-1">
-              ${dryResult.would_refuse
-                ? technical
-                  ? html`
-                      <div class="notice neutral">
-                        <strong>It would refuse right now</strong>
-                        <span>${dryResult.would_refuse.message || String(dryResult.would_refuse)}</span>
-                        ${dryResult.would_refuse.hint
-                          ? html`<span class="hint">${dryResult.would_refuse.hint}</span>`
-                          : null}
-                      </div>
-                    `
-                  : html`
-                      <div class="notice neutral">
-                        <strong>It would refuse right now: ${refusalParts.first}</strong>
-                        ${plainRefusalDetailMsg || plainRefusalDetailHint
-                          ? html`
-                              <details class="more">
-                                <summary>More</summary>
-                                ${plainRefusalDetailMsg
-                                  ? html`<p>${plainRefusalDetailMsg}</p>`
-                                  : null}
-                                ${plainRefusalDetailHint
-                                  ? html`<p>${plainRefusalDetailHint}</p>`
-                                  : null}
-                              </details>
-                            `
-                          : null}
-                      </div>
-                    `
-                : !technical
-                  ? html`
-                      <div class="notice neutral">
-                        <strong>${plainDrySummary}</strong>
-                      </div>
-                    `
-                  : null}
-              ${technical
-                ? commands.length > 0
-                  ? html`
-                      <p class="label">Dry run commands</p>
-                      <pre class="out wrap">${commands.join('\n')}</pre>
-                    `
-                  : !dryResult.would_refuse
-                    ? html`<pre class="out wrap">${JSON.stringify(dryResult, null, 2)}</pre>`
-                    : null
+              ${dryResult.would_refuse && dryResult.would_refuse.message !== realError?.message
+                ? html`
+                    <div class="notice neutral">
+                      <strong>It would refuse right now</strong>
+                      <span>${dryResult.would_refuse.message || String(dryResult.would_refuse)}</span>
+                      ${dryResult.would_refuse.hint
+                        ? html`<span class="hint">${dryResult.would_refuse.hint}</span>`
+                        : null}
+                    </div>
+                  `
                 : null}
+              ${commands.length > 0
+                ? html`
+                    <h3 class="label">Dry run commands</h3>
+                    <pre class="out wrap">${commands.join('\n')}</pre>
+                  `
+                : !dryResult.would_refuse
+                  ? html`<pre class="out wrap">${JSON.stringify(dryResult, null, 2)}</pre>`
+                  : null}
             </div>
           `
         : null}
 
       <div class="actions">
-        <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
-        ${request.canDryRun && !dryResult
+        <button type="button" class="btn" disabled=${isReal && !slow} onClick=${onClose}>${slow ? 'Close' : 'Cancel'}</button>
+        ${technical && request.canDryRun && !dryResult
           ? html`
-              <button type="button" class="btn" disabled=${busy} onClick=${runDry}>
-                ${busy ? 'Checking…' : 'Try it (dry run)'}
+              <button type="button" class="btn" disabled=${busy}
+                aria-busy=${isDry ? 'true' : undefined} onClick=${runDry}>
+                Dry run
               </button>
             `
           : null}
         <button
           type="button"
           class=${request.danger === false ? 'btn primary full' : 'btn danger full'}
-          disabled=${busy}
-          onClick=${runReal}
+          disabled=${busy || (force && !forceReady)}
+          aria-busy=${isReal ? 'true' : undefined}
+          onClick=${() => runReal(force || request.onConfirm)}
         >
-          ${busy ? 'Running…' : request.confirmLabel || 'Confirm'}
+          <span>${force ? request.forceLabel : request.confirmLabel || 'Confirm'}</span>
         </button>
       </div>
     <//>
@@ -306,13 +310,14 @@ function App() {
   const activeCallsRef = useRef(0);
   const link = useMemo(() => {
     if (typeof rawLink.call !== 'function') return rawLink;
+    const limited = withLimits(rawLink);
     return {
-      ...rawLink,
+      ...limited,
       async call(tool, args, options) {
         const isInteractive = Boolean(options?.onEvent) || !PASSIVE_REFRESH_TOOLS.has(tool);
         if (isInteractive) activeCallsRef.current += 1;
         try {
-          return await rawLink.call(tool, args, options);
+          return await limited.call(tool, args, options);
         } finally {
           if (isInteractive) activeCallsRef.current = Math.max(0, activeCallsRef.current - 1);
         }
@@ -321,7 +326,7 @@ function App() {
   }, [rawLink]);
   const sessionCache = useMemo(() => createSessionCache(), []);
   const persistentCache = useMemo(() => createPersistentCache(), []);
-  const thumbCache = useMemo(() => createThumbCache({ maxEntries: 180, storage: null }), []);
+  const thumbCache = useMemo(() => createThumbCache(), []);
   const capsStore = useMemo(() => createCapabilitiesStore(link), [link]);
   const folderChanges = useMemo(() => createFolderChangesStore(), []);
   const musicController = useMemo(
@@ -350,6 +355,7 @@ function App() {
   const mainRef = useRef(null);
   const refreshAbortRef = useRef(null);
   const refreshInFlightRef = useRef(false);
+  const onlineAtRef = useRef(0);
   const resumingRef = useRef(false);
   const screenRefreshRef = useRef(null);
   const popStateInterceptorRef = useRef(null);
@@ -361,7 +367,12 @@ function App() {
   const closingOverlay = useRef(false);
   function popOverlay() {
     closingOverlay.current = true;
-    window.history.back();
+    leaveEntry();
+  }
+  /** Runs `go` once the entry of an overlay that just closed is gone. */
+  function afterOverlay(go) {
+    if (closingOverlay.current) window.addEventListener('popstate', () => window.setTimeout(go), { once: true });
+    else go();
   }
   const filesSheetHistoryRef = useRef(false);
   const filesSelectHistoryRef = useRef(false);
@@ -370,6 +381,8 @@ function App() {
   const toastTimerRef = useRef(null);
   const toastSeqRef = useRef(0);
   const toastRef = useRef(null);
+  // Messages about work that still runs. They come back after any other one.
+  const lastingToastsRef = useRef([]);
   const deviceTransfersRef = useRef([]);
   const prevTransferStatesRef = useRef(null);
   const activeTransferJobsRef = useRef(new Map());
@@ -387,25 +400,31 @@ function App() {
     return loaded;
   });
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
-  const wide = viewportWidth >= 820;
+  const wide = useWide(viewportWidth);
   const [route, setRoute] = useState(() => parseRoute(window.location.hash));
   const [booting, setBooting] = useState(true);
   const [linkState, setLinkState] = useState(null);
-  const [tools, setTools] = useState([]);
-  const [snapshot, setSnapshot] = useState(null);
+  const [tools, setTools] = useState(NO_TOOLS);
+  // Until the link answers, the Machines screen shows the machines this device knew last.
+  const [remembered] = useState(() =>
+    typeof link.initialFleetCache === 'function' || extractHashToken(window.location.hash).token
+      ? null
+      : hydrateFleetCache(persistentCache.get('fleet')?.value),
+  );
+  const [showRemembered, setShowRemembered] = useState(false);
+  const [answered, setSnapshot] = useState(null);
+  const snapshot = !booting ? answered : showRemembered ? remembered : null;
   const [fleetError, setFleetError] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
   const [confirmRequest, setConfirmRequest] = useState(null);
   const [jumpOpen, setJumpOpen] = useState(false);
-  const [actionsQuery, setActionsQuery] = useState('');
+  // The machine whose power menu is open.
+  const [powerFor, setPowerFor] = useState(null);
+  // The machine whose power menu opens once it has answered, and has its button.
+  const [powerWanted, setPowerWanted] = useState(null);
   const [commandRunsByMachine, setCommandRunsByMachine] = useState({});
-  const [commandDraft, setCommandDraft] = useState({
-    cmd: '',
-    asJob: false,
-    jobName: '',
-    running: false,
-    error: null,
-  });
+  // What is typed on a machine's command line stays with that machine.
+  const [commandDrafts, setCommandDrafts] = useState({});
   const [pairingOpen, setPairingOpen] = useState(false);
   const [pairNotice, setPairNotice] = useState(null);
   const [updateState, setUpdateState] = useState(null);
@@ -423,8 +442,8 @@ function App() {
   const [filesSheet, setFilesSheet] = useState(null);
   const [filesViewModeOverride, setFilesViewModeOverride] = useState(null);
   const [filesResolvedViewMode, setFilesResolvedViewMode] = useState('list');
-  const [filesMeta, setFilesMeta] = useState({ caps: null, resolvedPath: '~', entries: [], syncFolders: [] });
-  const [filesSearchSummary, setFilesSearchSummary] = useState({ count: 0, machineCount: 0, searching: false });
+  const [filesMeta, setFilesMeta] = useState({ caps: null, resolvedPath: null, entries: [], syncFolders: [] });
+  const [filesSearchSummary, setFilesSearchSummary] = useState({ count: 0, machineCount: 0 });
   const sheetHistoryRef = useRef(false);
   const learnInFlightRef = useRef(false);
   const updateCheckInFlightRef = useRef(false);
@@ -437,20 +456,26 @@ function App() {
   confirmRequestRef.current = confirmRequest;
   const whatIsNewOpenRef = useRef(whatIsNewOpen);
   whatIsNewOpenRef.current = whatIsNewOpen;
-  const commandDraftRef = useRef(commandDraft);
-  commandDraftRef.current = commandDraft;
+  const commandDraftsRef = useRef(commandDrafts);
+  commandDraftsRef.current = commandDrafts;
+  const anyDraft = (test) => Object.values(commandDraftsRef.current).some(test);
   const pairingOpenRef = useRef(pairingOpen);
   pairingOpenRef.current = pairingOpen;
   const filesSheetRef = useRef(filesSheet);
   filesSheetRef.current = filesSheet;
+  const filesSelectedPathsRef = useRef(filesSelectedPaths);
+  filesSelectedPathsRef.current = filesSelectedPaths;
   const wakeSheetOpenRef = useRef(false);
-  wakeSheetOpenRef.current = Boolean(wakeUiState?.sheet);
+  // Work that waits for a machine is lost in a restart.
+  wakeSheetOpenRef.current = Boolean(wakeUiState?.sheet || wakeUiState?.hasWork);
   const activeTransfersCountRef = useRef(0);
   activeTransfersCountRef.current = countActiveTransfers(deviceTransfers);
 
   const nodeInfo = linkState?.nodes?.[0] || null;
   const nodeInfoRef = useRef(nodeInfo);
   nodeInfoRef.current = nodeInfo;
+  // What stands beside the list of a wide window until a machine is opened.
+  const shownRef = useRef(null);
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
   const wideRef = useRef(wide);
@@ -464,11 +489,19 @@ function App() {
   );
   const allowedSetRef = useRef(allowedSet);
   allowedSetRef.current = allowedSet;
+  // What this device may do differs between machines.
+  const [capsRev, setCapsRev] = useState(0);
+  useEffect(() => capsStore.subscribe(() => setCapsRev((n) => n + 1)), [capsStore]);
+  const allowedOnMachine = useCallback(
+    (name) => allowedOn({ capsStore, nodeInfo, allowedSet }, name),
+    [capsStore, capsRev, nodeInfo, allowedSet],
+  );
   const wakeControllerRef = useRef(null);
 
   const deviceNoun = useMemo(
-    () => detectDeviceNoun(link.kind, typeof navigator !== 'undefined' ? navigator.userAgent : '', viewportWidth),
-    [link.kind, viewportWidth],
+    () => link.deviceNoun
+      || detectDeviceNoun(link.kind, typeof navigator !== 'undefined' ? navigator.userAgent : '', viewportWidth),
+    [link, viewportWidth],
   );
 
   const updateSettings = useCallback((patch) => {
@@ -513,26 +546,36 @@ function App() {
         ? plainErrorMessage(errObj, '', { technical: Boolean(settingsRef.current?.technical), deviceNoun })
         : '';
       const detail = detailText ? ` ${detailText}` : '';
+      if (item.unsure || isAnswerLost(item.error)) return `${name} may not have been ${verb.toLowerCase()}ed.${detail}`;
       return `${verb} of ${name} failed.${detail}`;
     }
     return `${failedList.length} transfers failed.`;
   };
 
+  function startToastTimer() {
+    clearTimeout(toastTimerRef.current);
+    const { ttlMs, tone } = toastRef.current || {};
+    // What went wrong while nobody could see it stays until the window was in sight long enough to read it.
+    const waits = tone === 'error' && !isForegroundVisible(link);
+    toastTimerRef.current = ttlMs && !waits ? window.setTimeout(clearToast, ttlMs) : null;
+  }
+  function presentToast(next) {
+    toastRef.current = next;
+    setToast(next);
+    startToastTimer();
+  }
   const clearToast = useCallback(() => {
-    if (toastTimerRef.current) {
-      clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
-    toastRef.current = null;
-    setToast(null);
+    lastingToastsRef.current = lastingToastsRef.current.filter((t) => t !== toastRef.current);
+    presentToast(lastingToastsRef.current.find((t) => t.late) || lastingToastsRef.current.at(-1) || null);
   }, []);
 
-  useEffect(() => () => {
-    if (toastTimerRef.current) {
+  useEffect(() => {
+    const unsubscribe = subscribeForegroundVisibility(link, () => toastRef.current?.tone === 'error' && startToastTimer());
+    return () => {
+      unsubscribe();
       clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
-  }, []);
+    };
+  }, [link]);
 
   const registerScreenRefresh = useCallback((fn) => {
     if (typeof fn !== 'function') return () => {};
@@ -556,12 +599,15 @@ function App() {
     if (clean.length === 0) return;
     let added = false;
     let started = false;
+    // What one toast spoke of, to say once all of it has arrived.
+    const batch = toastSeq === null ? null : { jobs: clean, arrived: 0 };
     for (const job of clean) {
       const key = `${job.machine || ''}:${job.id}`;
       if (!activeTransferJobsRef.current.has(key)) started = true;
       activeTransferJobsRef.current.set(key, {
         ...job,
         toastSeq,
+        batch,
         startedAt: Date.now(),
       });
       if (!seenTransferJobsRef.current.has(key)) {
@@ -616,10 +662,6 @@ function App() {
       if (transferIds.length > 0 && allTrackedTransfersTerminal(transferIds, deviceTransfersRef.current)) {
         return;
       }
-      if (toastTimerRef.current) {
-        clearTimeout(toastTimerRef.current);
-        toastTimerRef.current = null;
-      }
       const tracksTransfer =
         transferIds.length > 0 ||
         transferJobs.length > 0 ||
@@ -636,24 +678,26 @@ function App() {
         suppressOnActivity,
         transferIds,
         transferJobs,
+        late: Boolean(opts.late),
+        ttlMs: opts.until
+          ? null
+          : typeof opts.ttlMs === 'number'
+            ? opts.ttlMs
+            : tracksTransfer || typeof opts.onAction === 'function'
+              ? 8000
+              : opts.tone === 'error'
+                ? 6000
+                : 4500,
       };
-      toastRef.current = nextToast;
-      setToast(nextToast);
-      const ttlMs =
-        typeof opts.ttlMs === 'number'
-          ? opts.ttlMs
-          : tracksTransfer || nextToast.onAction
-            ? 8000
-            : opts.tone === 'error'
-              ? 6000
-              : 4500;
-      toastTimerRef.current = window.setTimeout(() => {
-        toastTimerRef.current = null;
-        if (toastRef.current?.seq === seq) {
-          toastRef.current = null;
-          setToast(null);
-        }
-      }, ttlMs);
+      if (opts.until || opts.late) lastingToastsRef.current.push(nextToast);
+      opts.until?.finally(() => {
+        if (toastRef.current === nextToast) clearToast();
+        else lastingToastsRef.current = lastingToastsRef.current.filter((t) => t !== nextToast);
+      });
+      // What failed unseen is read first, one after the other. Only what answers a press comes in
+      // between, and what goes on waits until the rest was read.
+      if (opts.until ? toastRef.current?.ttlMs : opts.late && toastRef.current?.late) return;
+      presentToast(nextToast);
 
       if (opts.transferIdsPromise && typeof opts.transferIdsPromise.then === 'function') {
         opts.transferIdsPromise
@@ -691,9 +735,7 @@ function App() {
       setDeviceTransfers([]);
       return undefined;
     }
-    let alive = true;
     const applyTransfers = (list) => {
-      if (!alive || !Array.isArray(list)) return;
       const prevStates = prevTransferStatesRef.current;
       const nextStates = new Map(list.map((t) => [t.id, t.state]));
       const newlyFailed = [];
@@ -727,18 +769,7 @@ function App() {
         });
       }
     };
-    link
-      .transfers()
-      .then(applyTransfers)
-      .catch(() => {});
-    const unsub =
-      typeof link.onTransferEvent === 'function'
-        ? link.onTransferEvent(applyTransfers)
-        : null;
-    return () => {
-      alive = false;
-      if (typeof unsub === 'function') unsub();
-    };
+    return followTransfers(link, applyTransfers).stop;
   }, [link, linkState?.ready, clearToast, showToast, folderChanges]);
 
   // Track background fs.transfer jobs until they finish — even minutes after the toast closes —
@@ -749,7 +780,7 @@ function App() {
     }
     let alive = true;
     let timer = null;
-    const isTerminalJob = (s) => s === 'succeeded' || s === 'failed' || s === 'cancelled';
+    const isTerminalJob = (s) => ['succeeded', 'failed', 'cancelled', 'interrupted', 'unknown'].includes(s);
 
     const checkJobs = async () => {
       if (!alive) return;
@@ -759,17 +790,20 @@ function App() {
         return;
       }
 
+      // One that is off is asked again when it is back.
+      const isOff = (name) => snapshotRef.current?.machines?.find((m) => m.name === name)?.reachable === false;
       const statuses = await Promise.all(
-        entries.map(([key, job]) =>
-          link
-            .call('job.status', { id: job.id }, { on: job.machine || nodeInfoRef.current?.node })
+        entries.filter(([, job]) => !isOff(job.machine)).map(([key, job]) =>
+          callWithTimeout(link, 'job.status', { id: job.id }, { on: job.machine || nodeInfoRef.current?.node })
             .then((st) => ({ key, job, status: st }))
-            .catch(() => ({ key, job, status: null })),
+            // Asking again would not change that answer.
+            .catch((err) => ({ key, job, status: ['not_found', 'denied'].includes(err?.code) ? { state: 'unknown' } : null })),
         ),
       );
       if (!alive) return;
 
       const failed = [];
+      let arrived = null;
       const completedToastSeqs = new Set();
 
       for (const { key, job, status } of statuses) {
@@ -809,7 +843,8 @@ function App() {
         if (isTerminalJob(status.state)) {
           activeTransferJobsRef.current.delete(key);
           if (job.toastSeq != null) completedToastSeqs.add(job.toastSeq);
-          if (status.state === 'failed') failed.push(job);
+          if (status.state === 'succeeded' && job.batch && ++job.batch.arrived === job.batch.jobs.length) arrived = job.batch.jobs;
+          if (!['succeeded', 'cancelled'].includes(status.state)) failed.push({ ...job, state: status.state });
         }
       }
 
@@ -830,20 +865,27 @@ function App() {
         const first = failed[0];
         const msg =
           failed.length === 1
-            ? `${first.move ? 'Move' : 'Copy'} of ${first.label || 'item'} to ${first.destMachine || 'machine'} failed.`
+            ? first.state === 'unknown'
+              ? `${first.label || 'It'} may not have been ${first.move ? 'moved' : 'copied'} to ${first.destMachine || 'the other machine'}.`
+              : `${first.move ? 'Move' : 'Copy'} of ${first.label || 'item'} to ${first.destMachine || 'machine'} failed.`
             : `${failed.length} transfers failed.`;
         showToast(msg, {
           tone: 'error',
           suppressOnActivity: false,
           ...(onActivity ? {} : { actionLabel: 'Activity', actionHref: '#/activity' }),
         });
+      } else if (arrived && !toastRef.current?.actionLabel && toastRef.current?.tone !== 'error') {
+        const [{ move, label, destMachine }] = arrived;
+        const what = arrived.length > 1 ? `${arrived.length} items` : label || '1 item';
+        showToast(`${move ? 'Moved' : 'Copied'} ${what} to ${destMachine}`, { suppressOnActivity: true });
       }
 
       if (activeTransferJobsRef.current.size > 0 && alive) {
         const oldest = Math.min(
           ...Array.from(activeTransferJobsRef.current.values()).map((j) => j.startedAt || Date.now()),
         );
-        const delayMs = Date.now() - oldest > 15_000 ? 1500 : 700;
+        const isAnswered = statuses.some(({ status }) => status);
+        const delayMs = !isAnswered ? 5000 : Date.now() - oldest > 15_000 ? 1500 : 700;
         timer = window.setTimeout(checkJobs, delayMs);
       }
     };
@@ -873,17 +915,7 @@ function App() {
   }, [snapshot, folderChanges]);
 
   useEffect(() => {
-    if (mainRef.current && route.section !== 'files') mainRef.current.scrollTop = 0;
-  }, [route.section]);
-
-  useEffect(() => {
-    if (!wide && mainRef.current && route.tab !== 'command' && route.section !== 'files') {
-      mainRef.current.scrollTop = 0;
-    }
-  }, [wide, route.section, route.machine, route.tab, route.tool, route.action, route.jobId, route.page, route.sub]);
-
-  useEffect(() => {
-    const el = shellRef.current;
+    const el = shellRef.current?.parentElement;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -892,6 +924,26 @@ function App() {
     });
     ro.observe(el);
     return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => guardPresses(), []);
+  // A phone's keyboard lies over the page: what is typed in scrolls to where it shows.
+  useEffect(() => {
+    function onInsets() {
+      if (!document.documentElement.hasAttribute('data-keyboard')) return;
+      const field = document.activeElement;
+      if (field?.matches('input, textarea')) field.scrollIntoView({ block: 'nearest' });
+    }
+    window.addEventListener('legion-insets', onInsets);
+    return () => window.removeEventListener('legion-insets', onInsets);
+  }, []);
+  // A folder and an open file place the focus themselves, by the name of the file.
+  useEffect(() => {
+    const isPlaced = () => {
+      const files = filesRouteOf(routeRef.current);
+      return Boolean(files?.viewer || files?.view === 'folder');
+    };
+    return keepFocus(shellRef.current, isPlaced);
   }, []);
 
   useEffect(() => {
@@ -925,12 +977,10 @@ function App() {
         setFilesViewModeOverride(null);
         setFilesKindFilter('');
       }
-      setRoute((prev) => {
-        if (mainRef.current && next.section !== 'files' && (prev.section !== next.section || !wideRef.current)) {
-          mainRef.current.scrollTop = 0;
-        }
-        return next;
-      });
+      // One change of the address can arrive twice. Only leaving the machine closes its menu.
+      setPowerFor((open) => (open === next.machine ? open : null));
+      setPowerWanted((wanted) => (wanted === next.machine && next.tab === 'overview' ? wanted : null));
+      setRoute(next);
     }
     function onPopState() {
       closingOverlay.current = false;
@@ -976,8 +1026,11 @@ function App() {
         syncRoute();
       }
     }
+    watchDialogHistory();
     window.addEventListener('hashchange', syncRoute);
     window.addEventListener('popstate', onPopState);
+    // A link followed while this was starting.
+    if (window.location.hash !== lastHashRef.current) syncRoute();
     return () => {
       window.removeEventListener('hashchange', syncRoute);
       window.removeEventListener('popstate', onPopState);
@@ -1080,11 +1133,12 @@ function App() {
     if (typeof link.installUpdate !== 'function') return null;
     const promptConfirm = () => {
       if (!sheetHistoryRef.current) {
-        window.history.pushState({ legionSheet: true }, '');
+        pushOver({ legionSheet: true });
         sheetHistoryRef.current = true;
       }
       setConfirmRequest({
         title: 'Update and restart now?',
+        doing: 'Installing the update',
         summary:
           'Something is still running in Legion. Installing the update will restart the app and interrupt it.',
         confirmLabel: 'Update now',
@@ -1096,9 +1150,10 @@ function App() {
       });
     };
     if (
-      commandDraftRef.current.running ||
+      anyDraft((d) => d.running) ||
       activeCallsRef.current > 0 ||
       activeTransfersCountRef.current > 0 ||
+      wakeControllerRef.current?.getState().hasWork ||
       resumingRef.current
     ) {
       promptConfirm();
@@ -1282,18 +1337,9 @@ function App() {
         nodeInfoRef.current = nextNodes[0] || null;
         return nextState;
       });
-      capsStore
-        .ensure(realName)
-        .then((entry) => {
-          const toolList = entry?.tools;
-          if (Array.isArray(toolList) && toolList.length > 0 && nodeInfoRef.current?.node === realName) {
-            setTools(toolList);
-            sessionCache.set(`tools:${realName}`, toolList);
-          }
-        })
-        .catch(() => {});
+      capsStore.ensure(realName).catch(() => {});
     },
-    [link, applyLocalNodeMigration, capsStore, sessionCache],
+    [link, applyLocalNodeMigration, capsStore],
   );
 
   const refreshFleet = useCallback(
@@ -1309,8 +1355,8 @@ function App() {
       refreshAbortRef.current = ctrl;
       refreshInFlightRef.current = true;
       setRefreshing(true);
-      setFleetError(null);
 
+      let settled = null;
       const baseSnap = options.initialSnapshot !== undefined ? options.initialSnapshot : snapshotRef.current;
 
       try {
@@ -1323,14 +1369,21 @@ function App() {
           cachedAt: baseSnap?.cachedAt ?? null,
           forceOffline: Boolean(options.forceOffline),
           checkOffline: settingsRef.current.checkOffline !== false,
+          waking: wakePendingRef.current,
+          // The way to the other machines can come back a little after the network.
+          offlineRecheckMs: Date.now() - onlineAtRef.current < ONLINE_AGAIN_MS ? 0 : undefined,
           signal: ctrl.signal,
           onLocalNodeResolved: handleLocalNodeResolved,
           onUpdate(next) {
             if (ctrl.signal.aborted) return;
             setSnapshot(next);
+            if (next.heard) setFleetError((prev) => (isCutOff(prev) ? null : prev));
           },
           onSettled(finalSnap) {
             if (ctrl.signal.aborted) return;
+            settled = finalSnap;
+            // What went wrong is said until the fleet answers again, not taken away by every new try.
+            setFleetError(finalSnap.error);
             if (link.kind !== 'mock') {
               const activeName = nodeInfoRef.current?.node || targetNode.node;
               if (isRealMachineName(activeName)) {
@@ -1348,6 +1401,8 @@ function App() {
           setRefreshing(false);
         }
       }
+      // Undefined where a newer refresh took over: that one has the answer.
+      return ctrl.signal.aborted ? undefined : settled;
     },
     [link, persistentCache, handleLocalNodeResolved],
   );
@@ -1379,7 +1434,7 @@ function App() {
         setBooting(false);
         return;
       }
-      if (nextState.error) {
+      if (nextState.error && !isPairingError(nextState.error)) {
         setFleetError(nextState.error);
         setBooting(false);
         return;
@@ -1393,32 +1448,22 @@ function App() {
         cachedSnap = hydrateFleetCache(link.initialFleetCache(), primary.node);
         if (cachedSnap) setSnapshot(cachedSnap);
       } else if (link.kind !== 'mock') {
-        const stored = persistentCache.get('fleet')?.value;
-        cachedSnap = hydrateFleetCache(stored, primary.node);
+        cachedSnap = hydrateFleetCache(persistentCache.get('fleet')?.value, primary.node);
+        // Without it, the machines this device is connected to are all it knows, and all it can ask.
+        if (!cachedSnap && nextState.nodes.length > 1) {
+          const machines = nextState.nodes.map((n) => ({ name: n.node, thisNode: n === primary, isLocalComputer: n.isLocalComputer }));
+          cachedSnap = hydrateFleetCache({ machines }, primary.node);
+        }
         if (cachedSnap) setSnapshot(cachedSnap);
       }
       setBooting(false);
 
-      const toolsCacheKey = `tools:${primary.node}`;
-      const cachedNodeTools = sessionCache.get(toolsCacheKey)?.value;
-      setTools(Array.isArray(cachedNodeTools) ? cachedNodeTools : []);
       capsStore.syncMachineMeta(primary.node, {
         version: primary.version || null,
         build: primary.build || null,
         reachable: primary.reachable !== false,
       });
-      if (primary.reachable !== false) {
-        capsStore
-          .ensure(primary.node)
-          .then((entry) => {
-            const toolList = entry?.tools;
-            if (Array.isArray(toolList) && toolList.length > 0 && nodeInfoRef.current?.node === primary.node) {
-              setTools(toolList);
-              sessionCache.set(toolsCacheKey, toolList);
-            }
-          })
-          .catch(() => {});
-      }
+      if (primary.reachable !== false) capsStore.ensure(primary.node).catch(() => {});
 
       refreshFleet(primary, { initialSnapshot: cachedSnap });
       triggerLearnInBackground();
@@ -1426,14 +1471,28 @@ function App() {
         checkUpdatesQuietly();
       }
     },
-    [link, capsStore, sessionCache, persistentCache, applyLocalNodeMigration, refreshFleet, triggerLearnInBackground, checkUpdatesQuietly],
+    [link, capsStore, persistentCache, applyLocalNodeMigration, refreshFleet, triggerLearnInBackground, checkUpdatesQuietly],
   );
+
+  // Once the first screen is up, load what the other screens need.
+  useEffect(() => {
+    if (!booting) loadOtherViews();
+  }, [booting]);
 
   const linkReadyRef = useRef(Boolean(linkState?.ready));
   linkReadyRef.current = Boolean(linkState?.ready);
   const hydrateRef = useRef(hydrate);
   hydrateRef.current = hydrate;
   const showToastRef = useRef(showToast);
+  useEffect(() => {
+    const onLate = ({ detail: { message, error, until } }) => {
+      if (!error) return showToastRef.current(message, { until });
+      const why = plainErrorMessage(error, '', { technical: Boolean(settingsRef.current.technical), deviceNoun });
+      return showToastRef.current([message, why].filter(Boolean).join(' '), { tone: 'error', late: true });
+    };
+    window.addEventListener('legion:late', onLate);
+    return () => window.removeEventListener('legion:late', onLate);
+  }, [deviceNoun]);
   showToastRef.current = showToast;
   const deviceNounRef = useRef(deviceNoun);
   deviceNounRef.current = deviceNoun;
@@ -1454,7 +1513,7 @@ function App() {
         folderChanges.clearCache();
         if (onPairingScreen) {
           if (startedScreen === 'settings') {
-            window.location.hash = '#/settings/connections';
+            goUp('#/settings/connections');
           } else {
             window.location.hash = '#/machines';
           }
@@ -1468,7 +1527,10 @@ function App() {
           );
         }
         hydrateRef.current(next);
-        showToastRef.current(node ? `Paired with ${node}` : 'Paired');
+        // The notice on the next screen already says so.
+        if (!(onPairingScreen && formatPairSyncNotice(next?.last_paired))) {
+          showToastRef.current(node ? `Paired with ${node}` : 'Paired');
+        }
       },
       onBackgroundOutcome: ({ kind, message, error, retryable, restorable }) => {
         if (kind === 'already_paired') {
@@ -1525,6 +1587,54 @@ function App() {
       }
     }
   }, [capsStore, snapshot]);
+
+  // The tools of the machine used first, as its own list has them; until it answers, those it had
+  // earlier in this session.
+  const toolsNode = nodeInfo?.node || null;
+  useLayoutEffect(() => {
+    const key = `tools:${toolsNode}`;
+    function read() {
+      const listed = capsStore.getTools(toolsNode);
+      if (listed.length > 0 && sessionCache.get(key)?.value !== listed) sessionCache.set(key, listed);
+      setTools(sessionCache.get(key)?.value || NO_TOOLS);
+    }
+    read();
+    return capsStore.subscribe(read);
+  }, [capsStore, sessionCache, toolsNode]);
+
+  // What the machines on screen let this device do. A list that could not be read is asked for again
+  // with each refresh the machine answers.
+  const isForAll = jumpOpen || ['actions', 'activity'].includes(route.section);
+  useEffect(() => {
+    for (const m of snapshot?.machines || []) {
+      const isShown = isForAll || m.thisNode || [route.machine, shownRef.current?.name, powerFor].includes(m.name);
+      const isDue = !capsStore.isKnown(m.name) && !(refreshing && capsStore.get(m.name).error);
+      if (isShown && isOn(m) && isDue) capsStore.ensure(m.name).catch(() => {});
+    }
+  }, [capsStore, snapshot, refreshing, isForAll, route.machine, powerFor]);
+
+  // What this device may do can be changed on a machine while the app is open. The machine used first and
+  // the one on screen are asked with each refresh; their screens follow only where something changed.
+  useEffect(() => {
+    if (refreshing) return;
+    const answering = (snapshotRef.current?.machines || []).filter((m) => m.reachable);
+    const here = answering.find((m) => m.thisNode);
+    const shown = answering.find((m) => m !== here && m.name === routeRef.current?.machine);
+    if (shown) capsStore.checkAccess(shown.name);
+    if (here) {
+      capsStore.checkAccess(here.name).then((whoami) => {
+        const known = nodeInfoRef.current;
+        if (!whoami || known?.node !== here.name || !known.whoami || isSameAccess(whoami, known.whoami)) return;
+        link.state().then(mergeBackendState, () => {});
+      });
+    }
+  }, [link, capsStore, refreshing, mergeBackendState]);
+
+  // Who this device is there is read at the start. A machine that was silent then is asked once it answers.
+  const isFirstBack = nodeInfo?.reachable === false && Boolean(snapshot?.machines?.some((m) => m.thisNode && m.reachable));
+  useEffect(() => {
+    if (isFirstBack) link.state().then(mergeBackendState, () => {});
+  }, [link, isFirstBack, mergeBackendState]);
 
   // Track any user interaction (including wheel/scroll) and subscribe to live updater state.
   // Startup auto-install runs once during boot before the first full screen renders — never on
@@ -1662,8 +1772,8 @@ function App() {
                     filesSheetRef.current ||
                     wakeSheetOpenRef.current,
                 ),
-                hasCommandDraft: Boolean(commandDraftRef.current.cmd?.trim()),
-                isRunningCommand: Boolean(commandDraftRef.current.running),
+                hasCommandDraft: anyDraft((d) => d.cmd?.trim()),
+                isRunningCommand: anyDraft((d) => d.running),
                 activeCalls: activeCallsRef.current + activeTransfersCountRef.current,
                 isPairingOpen: Boolean(pairingOpenRef.current),
                 isResuming: resumingRef.current,
@@ -1702,7 +1812,7 @@ function App() {
           if (alive) await hydrate(next);
           return;
         } catch (err) {
-          const fallback = await link.state();
+          const fallback = await link.state().catch(() => ({ ready: false, nodes: [] }));
           if (alive) {
             setLinkState({ ...fallback, error: err });
             setBooting(false);
@@ -1710,7 +1820,12 @@ function App() {
           return;
         }
       }
-      const st = await link.state();
+      const answer = link.state();
+      // Drawing a screen of machines holds up the calls that ask for the real ones. They go first.
+      const show = window.setTimeout(() => setShowRemembered(true), ASK_BEFORE_DRAWING_MS);
+      const st = await answer
+        .catch((error) => ({ ready: false, nodes: [], error }))
+        .finally(() => window.clearTimeout(show));
       if (alive) await hydrate(st);
     })();
     return () => {
@@ -1773,8 +1888,8 @@ function App() {
                 filesSheetRef.current ||
                 wakeSheetOpenRef.current,
             ),
-            hasCommandDraft: Boolean(commandDraftRef.current.cmd?.trim()),
-            isRunningCommand: Boolean(commandDraftRef.current.running),
+            hasCommandDraft: anyDraft((d) => d.cmd?.trim()),
+            isRunningCommand: anyDraft((d) => d.running),
             activeCalls: activeCallsRef.current + activeTransfersCountRef.current,
             isPairingOpen: Boolean(pairingOpenRef.current),
             isResuming: resumingRef.current,
@@ -1788,6 +1903,11 @@ function App() {
       },
       onRefresh: () => {
         refreshFleet(nodeInfo, { background: true });
+        // A machine's lists are read once when they open, so coming back reads them again. Its
+        // Overview reads by itself as soon as it is seen.
+        const at = routeRef.current;
+        const inMachine = at?.section === 'machines' && at.machine && at.tab && at.tab !== 'overview';
+        if (inMachine || at?.section === 'activity') screenRefreshRef.current?.({ fleetAsked: true });
         restartPollTimer();
       },
       onCheckUpdates: () => {
@@ -1822,13 +1942,22 @@ function App() {
         : () => {};
 
     const onFocus = () => {
-      if (settings.refreshSeconds > 0 && checkVisible()) {
-        resumeController.handleFocus();
-      }
+      if (checkVisible()) resumeController.handleFocus();
     };
 
     restartPollTimer();
 
+    const onOnline = () => {
+      onlineAtRef.current = Date.now();
+      if (checkVisible()) refreshFleet(nodeInfo);
+    };
+    // Also when it is not: that tells a machine that is off from a device without a network.
+    const onSilent = () => {
+      if (checkVisible()) refreshFleet(nodeInfo, { background: true });
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onSilent);
+    window.addEventListener('legion:silent', onSilent);
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
@@ -1836,6 +1965,9 @@ function App() {
       resumingRef.current = false;
       unsubNativeResume();
       unsubNativeSuspend();
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onSilent);
+      window.removeEventListener('legion:silent', onSilent);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
@@ -1861,29 +1993,44 @@ function App() {
         window.history.back();
       }
     } else if (!sheetHistoryRef.current) {
-      window.history.pushState({ legionSheet: true }, '');
+      pushOver({ legionSheet: true });
       sheetHistoryRef.current = true;
     }
     setConfirmRequest(req);
   }, []);
 
-  const closeConfirm = useCallback(() => {
+  /** `then` may go to another screen, which has to wait until the sheet's entry is gone. */
+  const closeConfirm = useCallback((next = null) => {
+    // Buttons hand over their click event.
+    const then = typeof next === 'function' ? next : null;
     setConfirmRequest(null);
     if (sheetHistoryRef.current) {
       sheetHistoryRef.current = false;
+      if (then) window.addEventListener('popstate', () => window.setTimeout(then), { once: true });
       popOverlay();
+    } else {
+      then?.();
     }
   }, []);
 
   const commandRunsApi = useMemo(
     () => ({
-      setDraft(patch) {
-        setCommandDraft((prev) => ({ ...prev, ...patch }));
+      setDraft(machineName, patch) {
+        setCommandDrafts((prev) => {
+          const now = prev[machineName] || {};
+          return { ...prev, [machineName]: { ...now, ...(typeof patch === 'function' ? patch(now) : patch) } };
+        });
       },
       appendRun(machineName, entry) {
         setCommandRunsByMachine((prev) => ({
           ...prev,
           [machineName]: [...(prev[machineName] || []), entry].slice(-25),
+        }));
+      },
+      clearRuns(machineName) {
+        setCommandRunsByMachine((prev) => ({
+          ...prev,
+          [machineName]: (prev[machineName] || []).filter((run) => run.status === 'running'),
         }));
       },
       updateRun(machineName, runId, updater) {
@@ -1954,6 +2101,15 @@ function App() {
     return out;
   }, [wakeSentAt, wakeUiState]);
 
+  const wakePendingRef = useRef(wakePendingSet);
+  wakePendingRef.current = wakePendingSet;
+
+  // Every reply of a refresh is one sample of the machines' traces, whichever screen is open.
+  useMemo(
+    () => recordFleetLoad(snapshot?.machines, { refreshMs: settings.refreshSeconds * 1000 }),
+    [snapshot, settings.refreshSeconds],
+  );
+
   const handleUpdateMachineSys = useCallback((machineName, sys) => {
     if (!machineName || !sys) return;
     setSnapshot((prev) => {
@@ -1967,6 +2123,8 @@ function App() {
           reachable: true,
           status: 'answering',
           asking: false,
+          unanswered: false,
+          lastSeenAt: Date.now(),
           sys,
         };
       });
@@ -1998,19 +2156,25 @@ function App() {
           return next;
         });
       },
-      async onMachineAwake(machineName) {
-        setSnapshot((prev) => {
-          if (!prev || !Array.isArray(prev.machines)) return prev;
-          return {
-            ...prev,
-            machines: prev.machines.map((m) =>
-              m.name === machineName
-                ? { ...m, reachable: true, status: 'answering', asking: false, error: null, reason: null }
-                : m,
-            ),
-          };
-        });
-        await refreshFleet(nodeInfoRef.current, { forceOffline: true });
+      onWakeFailed(machineName, err) {
+        sayLate(`Waking ${machineName}`, err);
+      },
+      onMachineAwake(machineName) {
+        const prev = snapshotRef.current;
+        const next = prev && {
+          ...prev,
+          machines: (prev.machines || []).map((m) =>
+            m.name === machineName
+              ? { ...m, reachable: true, status: 'answering', asking: false, unanswered: false, error: null, reason: null }
+              : m,
+          ),
+        };
+        // What waited runs right after this, and the refresh starts from here: neither may still find it off.
+        snapshotRef.current = next;
+        setSnapshot(next);
+        // The screen that opens now would ask what it can do before this was forgotten, and then again.
+        capsStore.syncMachineMeta(machineName, { reachable: true });
+        refreshFleet(nodeInfoRef.current, { forceOffline: true });
       },
       onBackgroundComplete({ machine, kind }) {
         const noun = kind === 'transfer' ? 'Transfer' : kind === 'command' ? 'Command' : 'Action';
@@ -2021,7 +2185,7 @@ function App() {
       },
     });
     return ctrl;
-  }, [link, markWakeSent, refreshFleet, showToast]);
+  }, [link, capsStore, markWakeSent, refreshFleet, showToast]);
 
   wakeControllerRef.current = wakeController;
 
@@ -2038,19 +2202,114 @@ function App() {
     };
   }, [wakeController, link]);
 
+  useEffect(() => wakeController.onMachinesChange(), [wakeController, snapshot]);
+
   const ensureAwakeMachine = useCallback(
-    (machine, options) => wakeController.ensureAwake(machine, options),
+    // One that is being woken already is waited for. Nothing asks again whether to wake it.
+    (machine, options) =>
+      wakeController.ensureAwake(machine, { ...options, immediate: options?.immediate || wakePendingRef.current.has(machine?.name) }),
     [wakeController],
   );
+
+  const cancelPower = useCallback(
+    async (machine) => {
+      try {
+        const res = await callWithTimeout(link, 'power.cancel', {}, { on: machine.name }, ACTION_TIMEOUT_MS);
+        if (res?.cancelled === false) {
+          showToast(`There was nothing left to cancel on ${machine.name}.`, { tone: 'error' });
+        } else {
+          showToast(`${machine.name} stays on`);
+        }
+      } catch (err) {
+        showToast(
+          plainErrorMessage(err, `Could not cancel on ${machine.name}.`, {
+            technical: Boolean(settingsRef.current?.technical),
+            deviceNoun,
+          }),
+          { tone: 'error' },
+        );
+      }
+      refreshFleet(nodeInfoRef.current);
+    },
+    [link, showToast, refreshFleet, deviceNoun],
+  );
+
+  /** Carries out one power choice: waking starts at once, everything else asks first. */
+  const requestPower = useCallback(
+    (machine, choice) => {
+      if (choice.tool === 'power.wake') {
+        ensureAwakeMachine(machine, { kind: 'wake', immediate: true, forgettable: true });
+        return;
+      }
+      const allowed = allowedOnMachine(machine.name);
+      const canCancel = !allowed || allowed.has('power.cancel');
+      openConfirm(
+        powerRequest({
+          machine,
+          choice,
+          link,
+          onDone(result) {
+            showToast(
+              pendingSentence(machine.name, result),
+              canCancel ? { actionLabel: 'Cancel', onAction: () => cancelPower(machine) } : {},
+            );
+            refreshFleet(nodeInfoRef.current);
+          },
+        }),
+      );
+    },
+    [link, allowedOnMachine, ensureAwakeMachine, openConfirm, cancelPower, showToast, refreshFleet],
+  );
+
+  useEffect(() => onOpenPower(setPowerFor), []);
+
+  // A link to a machine's power opens its menu over the machine's screen.
+  useLayoutEffect(() => {
+    if (!route.power) return;
+    const plain = { ...route, power: false };
+    window.history.replaceState(window.history.state, '', routeHref(plain));
+    lastHashRef.current = window.location.hash;
+    setRoute(plain);
+    setPowerWanted(route.machine);
+  }, [route]);
+
+  // What can be done about a machine that is off, silent or refuses stands on its page. What was opened
+  // while it was asked stays in front.
+  useLayoutEffect(() => {
+    if (!powerWanted || !snapshot?.machines?.length) return;
+    const machine = snapshot.machines.find((m) => m.name === powerWanted);
+    if (machine && !machine.reachable && !machine.unanswered && (machine.asking || machine.status === 'asking')) return;
+    setPowerWanted(null);
+    const isCovered = document.querySelector('.scrim, dialog[open]');
+    if (machine?.reachable && !machineRefused(machine) && !isCovered) setPowerFor(powerWanted);
+  }, [powerWanted, snapshot]);
+
+  // On that screen already, such a link only opens the menu: nothing to go back from.
+  function onShellClick(e) {
+    if (e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const hash = e.target.closest?.('a[href^="#/"]')?.hash;
+    if (filesSelecting && hash && hash !== window.location.hash) {
+      // Replace the temporary selection entry so Back reaches the original folder.
+      e.preventDefault();
+      filesActions.pushHref(hash);
+      return;
+    }
+    const target = parseRoute(hash);
+    if (!target.power || target.machine !== (routeRef.current?.machine || null)) return;
+    e.preventDefault();
+    setPowerFor(target.machine);
+  }
 
   const filesActions = useMemo(
     () => ({
       folderPositions: new Map(),
       get confirmation() { return confirmRequestRef.current; },
+      get sheet() { return filesSheetRef.current; },
+      get selectedPaths() { return filesSelectedPathsRef.current; },
       closeConfirm,
       pushHref(href) {
         const pushDirect = (targetHref) => {
-          const cur = routeRef.current;
+          const cur = filesRouteOf(routeRef.current);
           if (targetHref && targetHref !== window.location.hash) {
             const parsedTarget = parseRoute(targetHref);
             const sameUnderlyingRoute =
@@ -2081,11 +2340,12 @@ function App() {
             const targetMachine = (snapshotRef.current?.machines || []).find(
               (m) => m.name === parsed.machine,
             );
-            const canWake = allowedSetRef.current ? allowedSetRef.current.has('power.wake') : false;
-            if (targetMachine && !targetMachine.reachable && targetMachine.canWake && canWake) {
+            const target = parsed.viewer?.path || parsed.path;
+            if (targetMachine && !targetMachine.reachable && mayWake(targetMachine, allowedSetRef.current)) {
               wakeControllerRef.current?.ensureAwake(targetMachine, {
                 kind: 'files',
-                label: 'open its files',
+                immediate: wakePendingRef.current.has(targetMachine.name),
+                label: target && target !== '~' ? `open ${folderDisplayName(target)}` : 'open its files',
                 onContinue: () => pushDirect(href),
               });
               return;
@@ -2097,18 +2357,17 @@ function App() {
       closeViewer() {
         const cur = routeRef.current;
         const folderHref = routeHref({ ...cur, viewer: null });
-        const hadSheet = sheetHistoryRef.current;
+        // Whichever sheet lies over it goes with it.
+        const hadSheet = sheetHistoryRef.current || filesSheetHistoryRef.current;
         if (hadSheet) {
           sheetHistoryRef.current = false;
+          filesSheetHistoryRef.current = false;
           setConfirmRequest(null);
+          setFilesSheet(null);
         }
         if (viewerHistoryPushedRef.current) {
           viewerHistoryPushedRef.current = false;
-          if (hadSheet) {
-            window.history.go(-2);
-          } else {
-            window.history.back();
-          }
+          leaveEntry(hadSheet ? 2 : 1);
           return;
         }
         if (hadSheet) {
@@ -2123,7 +2382,9 @@ function App() {
       },
       openSheet(nextSheet) {
         if (!filesSheetHistoryRef.current) {
-          window.history.pushState({ legionFilesSheet: true, legionFolder: history.state?.legionFolder }, '');
+          // A step back inside the sheet lands on this entry, which must not end the selection below it.
+          const { legionFolder, legionFilesSelect } = history.state || {};
+          pushOver({ legionFilesSheet: true, legionFolder, legionFilesSelect });
           filesSheetHistoryRef.current = true;
         }
         setFilesSheet(nextSheet);
@@ -2149,7 +2410,7 @@ function App() {
           window.history.pushState({ legionFilesSelect: true, legionFolder: history.state?.legionFolder }, '');
           filesSelectHistoryRef.current = true;
         }
-        if (toastRef.current?.tone !== 'error') clearToast();
+        if (toastRef.current?.tone !== 'error' && !lastingToastsRef.current.includes(toastRef.current)) clearToast();
         setFilesSelecting(true);
         setFilesSelectedPaths(initialPath instanceof Set ? initialPath : new Set(initialPath ? [initialPath] : []));
       },
@@ -2175,7 +2436,7 @@ function App() {
           pops += 1;
         }
         if (pops > 0) {
-          window.history.go(-pops);
+          leaveEntry(pops);
         }
       },
       toggleSelect(path) {
@@ -2253,6 +2514,7 @@ function App() {
                 technical: Boolean(settingsRef.current?.technical),
                 deviceNoun,
               }),
+          { tone: 'error' },
         );
       }
     },
@@ -2286,6 +2548,7 @@ function App() {
                   technical: Boolean(settingsRef.current?.technical),
                   deviceNoun,
                 }),
+            { tone: 'error' },
           );
           return;
         }
@@ -2322,53 +2585,70 @@ function App() {
   const isRootPlace =
     (route.section === 'machines' && !route.machine) ||
     isFilesRoot ||
-    (route.section === 'activity' && !route.jobId) ||
-    (route.section === 'actions' && !route.action && !route.allTools);
+    (route.section === 'activity' && !route.jobId);
 
   const inMachinePhone = !wide && route.section === 'machines' && Boolean(route.machine);
   const isPhoneCommand =
     inMachinePhone &&
     route.tab === 'command' &&
-    Boolean(selectedMachine?.reachable || (selectedMachine?.canWake && allowedSet?.has('power.wake')));
+    mayCommand(commandAccess(allowedOnMachine(route.machine))) &&
+    Boolean(selectedMachine && hasCommandLine(selectedMachine, allowedSet, commandDrafts[selectedMachine.name]));
+  const filesRoute = useMemo(() => filesRouteOf(route), [route]);
   const isPhoneMachineFiles =
     inMachinePhone && route.tab === 'files' && Boolean(selectedMachine?.reachable);
-  const isActionsRoot =
-    route.section === 'actions' && !route.action && !route.allTools;
+  // On a wide window adding a project to a machine happens in that machine's own pane.
+  const projectsFor =
+    wide && route.section === 'actions' && route.action === 'add-project'
+      ? machines.find((m) => m.name === route.item)?.name || null
+      : null;
+  const place = projectsFor ? 'machines' : route.section;
+  const showsFirst = wide && ((place === 'machines' && !projectsFor && !route.machine) || (place === 'files' && route.view === 'home'));
+  shownRef.current = showsFirst ? pickShown(machines, shownRef.current) : null;
+  const shownName = shownRef.current?.name || null;
   const isWideSplitHost =
     wide &&
-    (route.section === 'machines' ||
+    (place === 'machines' ||
       route.section === 'files' ||
       route.section === 'activity' ||
       route.section === 'settings' ||
       (route.section === 'actions' && Boolean(route.allTools)));
+  // Nothing to search or sort in a folder that cannot be reached.
+  const folderMachine = isFilesFolder ? machines.find((m) => m.name === route.machine) : null;
+  const folderAway =
+    isFilesFolder &&
+    (folderMachine ? !folderMachine.reachable : machines.length > 0 && route.machine !== PENDING_LOCAL_MACHINE_NAME);
   const hasFilesDock =
-    (route.section === 'files' &&
+    (route.section === 'files' && !folderAway &&
       !wide && (filesSelecting || isFilesRoot || isFilesFolder || isFilesSearch)) ||
     isPhoneMachineFiles;
-  const hasDock = isActionsRoot || isPhoneCommand || hasFilesDock;
+  const hasDock = isPhoneCommand || hasFilesDock;
 
   // Hide bottom bar on phone for Settings, single-item detail pages, and Files selection mode.
   const showBottomNav =
     wide ||
     isRootPlace ||
-    inMachinePhone ||
-    (route.section === 'files' && !filesSelecting);
+    ((inMachinePhone || route.section === 'files') && !filesSelecting);
 
   function goBack() {
+    // Opened from Jump to: back is where the person came from, not one level up.
+    if (window.history.state?.legionFromJump && !filesSheet && !filesSelecting) {
+      window.history.back();
+      return;
+    }
+    if (filesSheet) {
+      filesActions.closeSheet();
+      return;
+    }
+    if (filesSelecting) {
+      filesActions.endSelect();
+      return;
+    }
     if (route.section === 'files') {
-      if (filesSheet) {
-        filesActions.closeSheet();
-        return;
-      }
-      if (filesSelecting) {
-        filesActions.endSelect();
-        return;
-      }
       if (filesHistoryDepthRef.current > 0) {
         window.history.back();
         return;
       }
-      const step = filesFallbackBackRoute(route, { hasSheet: Boolean(filesSheet), selecting: filesSelecting });
+      const step = filesFallbackBackRoute(route);
       if (step?.action === 'navigate' && step.href) {
         window.location.hash = step.href;
         return;
@@ -2382,38 +2662,36 @@ function App() {
     }
     if (route.section === 'machines' && route.machine) {
       if (route.jobId) {
-        window.location.hash = routeHref({ section: 'machines', machine: route.machine, tab: 'activity' });
+        goUp(routeHref({ section: 'machines', machine: route.machine, tab: 'activity' }));
         return;
       }
-      if (['command', 'services', 'projects', 'activity'].includes(route.tab)) {
-        window.location.hash = routeHref({ section: 'machines', machine: route.machine, tab: 'more' });
-        return;
-      }
-      window.location.hash = '#/machines';
+      goUp('#/machines');
       return;
     }
     if (route.section === 'activity' && route.jobId) {
-      window.location.hash = '#/activity';
+      goUp('#/activity');
       return;
     }
     if (route.section === 'actions') {
       if (route.allTools && route.tool) {
-        window.location.hash = '#/actions/all';
+        goUp('#/actions/all');
         return;
       }
-      window.location.hash = '#/actions';
+      // Opened from Settings, a machine or "Jump to": that is where Back leads.
+      if (window.history.length > 1) window.history.back();
+      else window.location.hash = route.action ? '#/settings' : '#/machines';
       return;
     }
     if (route.section === 'settings') {
       if (route.sub) {
-        window.location.hash = routeHref({ section: 'settings', page: route.page });
+        goUp(routeHref({ section: 'settings', page: route.page }));
         return;
       }
       if (route.page) {
-        window.location.hash = '#/settings';
+        goUp('#/settings');
         return;
       }
-      window.location.hash = '#/machines';
+      goUp('#/machines');
       return;
     }
     if (window.history.length > 1) {
@@ -2423,9 +2701,11 @@ function App() {
     }
   }
 
-  // Horizontal navigation gestures: root-place swipe, machine-part swipe, non-Android edge back.
+  // Horizontal gestures: between places, between a machine's sections, and back from the edge.
   function finishHorizontalSwipe(start, endX, endY) {
-    if (wide || !start) return;
+    if (wide || !start || document.querySelector('.scrim, dialog[open]')) return;
+    const selected = String(window.getSelection());
+    if (selected && selected !== start.selected) return;
 
     const dx = endX - start.x;
     const dy = endY - start.y;
@@ -2456,20 +2736,15 @@ function App() {
       return;
     }
 
-    if (inMachinePhone && route.machine) {
-      const currentPart = MACHINE_PARTS.includes(route.tab) ? route.tab : 'more';
-      const nextPart = stepTab(MACHINE_PARTS, currentPart, swipe);
-      if (nextPart) {
-        window.location.hash = routeHref({
-          section: 'machines',
-          machine: route.machine,
-          tab: nextPart,
-        });
-      }
+    // Leaving the command line ends what runs on it, which takes more than a stroke.
+    if (inMachinePhone && !filesSelecting && !document.querySelector('[data-hold]')) {
+      const nextTab = route.jobId ? null : stepTab(MACHINE_TABS, route.tab, swipe);
+      if (nextTab) openTab(route.machine, nextTab);
     }
   }
 
   function onMainTouchStart(e) {
+    swipeRef.current = null;
     if (!e.touches || e.touches.length !== 1) {
       touchSwipeRef.current = null;
       return;
@@ -2483,12 +2758,12 @@ function App() {
       return;
     }
     // Own real touch swipes via touch events so browser pointercancel on links never drops edge-back.
-    swipeRef.current = null;
     touchSwipeRef.current = {
       id: t.identifier,
       x: t.clientX,
       y: t.clientY,
       t: Date.now(),
+      selected: String(window.getSelection()),
       edgeBackOnly: ignored && allowEdgeBack,
     };
   }
@@ -2513,6 +2788,7 @@ function App() {
   }
 
   function onMainPointerDown(e) {
+    swipeRef.current = null;
     if (e.button > 0) return;
     const allowEdgeBack =
       !wide && !isRootPlace && !hasNativeEdgeBack() && e.clientX <= EDGE_BACK_ZONE_PX;
@@ -2523,6 +2799,7 @@ function App() {
       x: e.clientX,
       y: e.clientY,
       t: Date.now(),
+      selected: String(window.getSelection()),
       edgeBackOnly: ignored && allowEdgeBack,
     };
   }
@@ -2537,6 +2814,14 @@ function App() {
   function onMainPointerCancel() {
     swipeRef.current = null;
   }
+
+  const askFleet = useCallback(() => {
+    triggerLearnInBackground();
+    return refreshFleet(nodeInfoRef.current, { forceOffline: true });
+  }, [refreshFleet, triggerLearnInBackground]);
+  const cutOff = isCutOff(fleetError);
+  // Also with Refresh set to Manual: an answer that was lost is not for the person to ask for again.
+  useAskAgain(cutOff || machines.some((m) => m.unanswered) ? {} : null, () => refreshFleet(nodeInfoRef.current, { background: true }));
 
   const handlePullRefresh = useCallback(async () => {
     if (typeof screenRefreshRef.current === 'function') {
@@ -2559,18 +2844,13 @@ function App() {
       const primary = nodeInfoRef.current?.node;
       if (primary) {
         capsStore.invalidate(primary);
-        const entry = await capsStore.ensure(primary, { force: true }).catch(() => null);
-        if (Array.isArray(entry?.tools) && entry.tools.length > 0 && nodeInfoRef.current?.node === primary) {
-          setTools(entry.tools);
-          sessionCache.set(`tools:${primary}`, entry.tools);
-        }
+        await capsStore.ensure(primary, { force: true }).catch(() => null);
       }
       await refreshFleet(nodeInfoRef.current, { forceOffline: true });
       return;
     }
-    await refreshFleet(nodeInfoRef.current, { forceOffline: true });
-    triggerLearnInBackground();
-  }, [link, capsStore, sessionCache, checkUpdatesQuietly, mergeBackendState, refreshFleet, triggerLearnInBackground]);
+    await askFleet();
+  }, [link, capsStore, checkUpdatesQuietly, mergeBackendState, refreshFleet, askFleet]);
 
   const pullDisabled = Boolean(
     confirmRequest ||
@@ -2597,10 +2877,64 @@ function App() {
     }
     setJumpOpen(true);
   }, [canJump]);
-  function closeJump() {
+  /** Closes Jump to, then runs `then` once its history entry is gone. */
+  function closeJump(then = null) {
     setJumpOpen(false);
-    if (history.state?.legionJump) popOverlay();
+    closingOverlay.current = Boolean(history.state?.legionJump);
+    leaveOverlay('legionJump', then);
   }
+
+  async function checkMachines() {
+    showToast('Checking machines');
+    triggerLearnInBackground();
+    const startedAt = Date.now();
+    const settled = await refreshFleet(nodeInfoRef.current, { forceOffline: true });
+    if (settled === undefined) return;
+    const all = settled?.machines || [];
+    // The machine this app talks to keeps its last state on screen, so only a new answer counts.
+    const on = all.filter((m) => m.reachable && m.lastSeenAt >= startedAt).length;
+    if (on === 0) showToast('No machine answered.', { tone: 'error' });
+    else if (on < all.length) showToast(`${on} of ${all.length} machines answered`);
+    else showToast(on === 1 ? `${all[0].name} answered` : `All ${on} machines answered`);
+  }
+
+  function runJump(entry) {
+    if (entry.run === 'check') {
+      screenRefreshRef.current?.();
+      checkMachines();
+      return;
+    }
+    const machine = (snapshotRef.current?.machines || []).find((m) => m.name === entry.power?.machine);
+    if (machine) requestPower(machine, entry.power.choice);
+  }
+
+  function chooseJump(entry) {
+    if (!entry.href) {
+      if (jumpOpen) closeJump(() => runJump(entry));
+      else runJump(entry);
+    } else if (entry.href === window.location.hash) {
+      closeJump();
+    } else if (history.state?.legionJump) {
+      // The result takes the overlay's place in history, so Back returns to where it was opened.
+      history.replaceState({ legionFromJump: true }, '', entry.href);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    } else {
+      window.location.hash = entry.href;
+    }
+  }
+
+  const jumpSource = {
+    deviceNoun,
+    machines,
+    tools,
+    allowedSet,
+    allowedOnMachine,
+    whoami: nodeInfo?.whoami || null,
+    showOffline: settings.showOffline !== false,
+    technical: Boolean(settings.technical),
+    canPair: link.kind === 'app',
+    canWaitForWifi: link.canWaitForWifi,
+  };
 
   useLayoutEffect(() => {
     function shortcut(e) {
@@ -2614,320 +2948,150 @@ function App() {
     return () => window.removeEventListener('keydown', shortcut);
   }, [canJump, openJump]);
 
-  function phoneTools() {
-    if (wide) return null;
-    return html`
-      <${JumpButton} compact onOpen=${openJump} />
-      <a class="btn icon" href="#/settings" aria-label="Settings">
-        <${Icon} name="gear" />
-      </a>
-    `;
-  }
-
-  function settingsHeaderTitle() {
-    if (!route.page) return 'Settings';
-    if (route.page === 'device') return `This ${deviceNoun}`;
-    if (route.page === 'connections') {
-      if (route.sub === 'pair') return 'Pair a machine';
-      if (route.sub === 'invite') return 'Let another device in';
-      if (route.sub === 'add') return 'Add a machine';
-      if (route.sub === 'node' && route.item) return route.item;
-      if (route.sub === 'incoming' && route.item) return route.item;
-      return 'Connections';
-    }
-    if (route.page === 'appearance') return 'Appearance';
-    if (route.page === 'refreshing') return 'Refreshing';
-    if (route.page === 'about') return 'About';
-    return 'Settings';
-  }
-
-  function renderHeader() {
-    if (isWideSplitHost) {
-      return null;
-    }
-
-    // Files headers: selection mode, folder, search, sync, favourites, recent, and root.
+  /** What the screen is called: in its heading, in the title of the window and for who cannot see it. */
+  function namePage() {
     if (route.section === 'files') {
-      if (filesSelecting) {
-        const sum = selectionSummary(filesMeta.entries, filesSelectedPaths);
-        const allPicked = filesMeta.entries.length > 0 && sum.count >= filesMeta.entries.length;
-        return html`
-          <header class="top sub">
-            <button
-              type="button"
-              class="btn icon back"
-              aria-label="Stop selecting"
-              onClick=${() => filesActions.endSelect()}
-            >
-              <${Icon} name="back" />
-            </button>
-            <h1>
-              ${`${sum.count} selected`}
-              ${sum.allSizesKnown ? html`<small>${formatBytes(sum.totalBytes)}</small>` : null}
-            </h1>
-            <button
-              type="button"
-              class="btn small quiet"
-              onClick=${() => filesActions.toggleSelectAll(filesMeta.entries)}
-            >
-              ${allPicked ? 'Deselect all' : 'Select all'}
-            </button>
-          </header>
-        `;
-      }
-      if (!wide && route.view === 'folder') {
-        const homePath = folderChanges.getHome(route.machine);
-        const title = folderDisplayName(filesMeta.resolvedPath || route.path, {
+      if (route.view === 'folder') {
+        return folderDisplayName(filesMeta.resolvedPath || route.path, {
           technical: Boolean(settings.technical),
-          homePath,
+          homePath: folderChanges.getHome(route.machine),
         });
-        return html`
-          <header class="top sub">
-            <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-              <${Icon} name="back" />
-            </button>
-            <h1>${title}</h1>
-            ${inFolderTitle && banner}
-          </header>
-        `;
       }
-      if (!wide && route.view === 'search') {
-        const sub = filesSearchSummary.searching
-          ? 'Searching…'
-          : route.machine
-            ? `${filesSearchSummary.count} found in ${folderDisplayName(route.path, { homePath: folderChanges.getHome(route.machine) })}`
-            : filesSearchSummary.machineCount > 0
-              ? `${filesSearchSummary.count} found on ${filesSearchSummary.machineCount} ${filesSearchSummary.machineCount === 1 ? 'machine' : 'machines'}`
-              : 'Search across your machines';
-        return html`
-          <header class="top sub">
-            <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-              <${Icon} name="back" />
-            </button>
-            <h1>Search<small>${sub}</small></h1>
-          </header>
-        `;
-      }
-      if (!wide && route.view === 'sync') {
-        const sf = (filesMeta.syncFolders || []).find((f) => f.id === route.syncId);
-        const memberCount = sf?.members?.length || 0;
-        return html`
-          <header class="top sub">
-            <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-              <${Icon} name="back" />
-            </button>
-            <h1>
-              ${sf?.name || 'Synced folder'}
-              ${memberCount > 0 ? html`<small>Kept in sync on ${memberCount} machines</small>` : null}
-            </h1>
-          </header>
-        `;
-      }
-      if (!wide && route.view === 'favourites') {
-        return html`
-          <header class="top sub">
-            <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-              <${Icon} name="back" />
-            </button>
-            <h1>Favourites</h1>
-          </header>
-        `;
-      }
-      if (!wide && route.view === 'recent') {
-        return html`
-          <header class="top sub">
-            <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-              <${Icon} name="back" />
-            </button>
-            <h1>Recent<small>Opened on this ${deviceNoun}</small></h1>
-          </header>
-        `;
-      }
-
-      const onlineCount = machines.filter((m) => m.reachable).length;
-      const filesSub =
-        onlineCount === 0
-          ? 'No machines are on'
-          : onlineCount === 1
-            ? '1 machine is on'
-            : `${onlineCount} machines are on`;
-      return html`
-        <header class="top">
-          <h1>
-            Files
-            ${machines.length > 0 ? html`<small>${filesSub}</small>` : null}
-          </h1>
-          ${phoneTools()}
-        </header>
-      `;
+      if (route.view === 'sync') return syncedFolder?.name || 'Synced folder';
+      return { search: 'Search', favourites: 'Favourites', recent: 'Recent' }[route.view] || 'Files';
     }
+    if (route.section === 'machines') return route.machine || 'Machines';
+    if (route.section === 'activity') return 'Activity';
+    if (route.section === 'settings') return settingsPageTitle(route);
+    if (route.allTools) return route.tool || 'All tools';
+    return route.action ? findActionById(route.action, tools, allowedSet, nodeInfo?.whoami)?.title || 'Action' : 'Jump to';
+  }
+  const syncedFolder = route.view === 'sync' ? (filesMeta.syncFolders || []).find((f) => f.id === route.syncId) : null;
+  const pageName = namePage();
+  const windowTitle = !booting && linkState?.ready && !pairingOpen ? `${pageName}, Legion` : 'Legion';
+  useLayoutEffect(() => {
+    document.title = windowTitle;
+  }, [windowTitle]);
 
-    // Phone inside a machine.
-    if (inMachinePhone && route.machine) {
-      const m = selectedMachine;
-      const dotClass =
-        m?.status === 'asking' || m?.asking
-          ? 'dot asking'
-          : !m?.reachable
-            ? 'dot off'
-            : m.busy
-              ? 'dot busy'
-              : 'dot';
-      const subTabNames = {
-        command: 'Command',
-        services: 'Services',
-        projects: 'Projects',
-        activity: 'Activity',
-      };
-      if (subTabNames[route.tab]) {
-        return html`
-          <header class="top sub">
-            <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-              <${Icon} name="back" />
-            </button>
-            <h1>
-              ${subTabNames[route.tab]}
-              <small>${route.machine}</small>
-            </h1>
-          </header>
-        `;
-      }
-      return html`
-        <header class="top sub">
-          <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-            <${Icon} name="back" />
-          </button>
-          <span class=${dotClass} aria-hidden="true"></span>
-          <h1>
-            ${route.machine}
-            ${m
-              ? html`<small>
-                  ${formatMachineDetailSubtitle(m, Date.now(), {
-                    wakePending: wakePendingSet.has(m.name),
-                  })}
-                </small>`
-              : null}
-          </h1>
-        </header>
-      `;
-    }
-
-    // Phone Activity detail.
-    if (!wide && route.section === 'activity' && route.jobId) {
-      return html`
-        <header class="top sub">
-          <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-            <${Icon} name="back" />
-          </button>
-          <h1>Activity</h1>
-        </header>
-      `;
-    }
-
-    // Actions sub-pages (All tools or one Action).
-    if (route.section === 'actions' && route.allTools) {
-      const spec = route.tool ? (tools || []).find((t) => t.name === route.tool) : null;
-      return html`
-        <header class="top sub">
-          <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-            <${Icon} name="back" />
-          </button>
-          <h1>${!wide && route.tool ? route.tool : 'All tools'}</h1>
-          ${!wide && spec ? html`<span class=${`chip fx ${spec.effect}`}>${spec.effect}</span>` : null}
-        </header>
-      `;
-    }
-
-    if (route.section === 'actions' && route.action) {
-      const act = findActionById(route.action, tools, allowedSet, nodeInfo?.whoami);
-      return html`
-        <header class="top sub">
-          <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-            <${Icon} name="back" />
-          </button>
-          <h1>${act ? act.title : 'Action'}</h1>
-        </header>
-      `;
-    }
-
-    // Settings (phone gets Back + title; wide gets big "Settings" title, or sub-back for deep connections flows).
-    if (route.section === 'settings') {
-      if (!wide || route.sub) {
-        return html`
-          <header class="top sub">
-            <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
-              <${Icon} name="back" />
-            </button>
-            <h1>${settingsHeaderTitle()}</h1>
-          </header>
-        `;
-      }
-      return html`
-        <header class="top">
-          <h1>Settings</h1>
-        </header>
-      `;
-    }
-
-    // Root places: Machines, Activity, Actions.
-    if (route.section === 'activity') {
-      const activeDeviceCount = deviceTransfers.filter(
-        (t) => t.state === 'running' || t.state === 'queued',
-      ).length;
-      const runningCount = (snapshot?.runningJobs || []).length + activeDeviceCount;
-      return html`
-        <header class="top">
-          <h1>
-            Activity
-            ${runningCount > 0
-              ? html`<small>${runningCount} ${runningCount === 1 ? 'thing' : 'things'} running</small>`
-              : html`<small>Nothing running</small>`}
-          </h1>
-          ${phoneTools()}
-        </header>
-      `;
-    }
-
-    if (route.section === 'actions') {
-      return html`
-        <header class="top">
-          <h1>Actions<small>Choose a task, then a machine</small></h1>
-          ${phoneTools()}
-        </header>
-      `;
-    }
-
-    const machinesSub = formatMachinesHeaderSubtitle(machines, {
-      cachedAt: snapshot?.cachedAt ?? null,
-    });
+  /** The header of a place: its name, one fact when there is one worth saying, search and settings. */
+  function rootHeader(fact = null) {
     return html`
-      <header class="top">
-        <h1>
-          Machines
-          ${machinesSub ? html`<small>${machinesSub}</small>` : null}
-        </h1>
-        ${phoneTools()}
+      <header class="top" data-tauri-drag-region>
+        <h1 data-tauri-drag-region>${pageName}${fact ? html`<small>${fact}</small>` : null}</h1>
+        ${wide
+          ? null
+          : html`
+              <span class="top-actions">
+                <${JumpButton} onOpen=${openJump} />
+                <a class="btn icon" href="#/settings" aria-label="Settings"><${Icon} name="gear" /></a>
+              </span>
+            `}
       </header>
     `;
   }
 
+  /**
+   * The header of a screen inside a place: back, its title, and what belongs beside it. `isName`: the
+   * title is a name that someone gave, so where it is cut its end stays, and it is not taken for one of `peers`.
+   */
+  function subHeader(title, { isName = false, peers = null, fact = null, before = null, after = null, back = goBack, backLabel = 'Back', className = '' } = {}) {
+    return html`
+      <header class=${`top sub ${className}`.trim()} data-tauri-drag-region>
+        <button type="button" class="btn icon back" aria-label=${backLabel} onClick=${back}>
+          <${Icon} name="back" />
+        </button>
+        ${before}
+        <h1 aria-label=${isName ? [title, fact?.trim()].filter(Boolean).join(', ') : undefined} data-tauri-drag-region><span data-tauri-drag-region>${isName ? html`<${FileNameSingle} name=${title} peers=${peers} lines=${inFolderTitle && banner ? 1 : 2} data-tauri-drag-region />` : title}</span>${fact ? html`<small>${fact}</small>` : null}</h1>
+        ${after}
+      </header>
+    `;
+  }
+
+  function filesHeader() {
+    if (filesSelecting) {
+      const sum = selectionSummary(filesMeta.entries, filesSelectedPaths);
+      const allPicked = filesMeta.entries.length > 0 && sum.count >= filesMeta.entries.length;
+      return subHeader(`${sum.count} selected`, {
+        fact: sum.allSizesKnown ? formatBytes(sum.totalBytes) : null,
+        back: () => filesActions.endSelect(),
+        backLabel: 'Stop selecting',
+        after: html`
+          <button
+            type="button"
+            class="btn small quiet"
+            onClick=${() => filesActions.toggleSelectAll(filesMeta.entries)}
+          >
+            ${allPicked ? 'Deselect all' : selectAllLabel(filesMeta.entries.length, filesMeta.partial)}
+          </button>
+        `,
+      });
+    }
+    if (route.view === 'folder') return subHeader(pageName, { isName: true, after: inFolderTitle ? banner : null });
+    if (route.view === 'search') {
+      const { count, machineCount, more } = filesSearchSummary;
+      const where = route.machine
+        ? `in ${folderDisplayName(route.path, { homePath: folderChanges.getHome(route.machine) })}`
+        : machineCount > 0
+          ? `on ${machineCount} ${machineCount === 1 ? 'machine' : 'machines'}`
+          : null;
+      return subHeader(pageName, { fact: where && count > 0 ? `${count}${more ? '+' : ''} found ${where}` : null });
+    }
+    if (route.view === 'sync') {
+      const members = syncedFolder?.members?.length || 0;
+      return subHeader(pageName, {
+        isName: true,
+        fact: members > 0 ? `Kept in sync on ${members === 1 ? '1 machine' : `${members} machines`}` : null,
+      });
+    }
+    return route.view === 'home' ? rootHeader() : subHeader(pageName);
+  }
+
+  function renderHeader() {
+    if (isWideSplitHost) return null;
+    if (route.section === 'files' || (isPhoneMachineFiles && filesSelecting)) return filesHeader();
+
+    if (inMachinePhone) {
+      const m = selectedMachine;
+      // What is wrong with a machine that is off is what its page is about.
+      const isChecked = !m?.unanswered && (m?.asking || m?.status === 'asking');
+      return subHeader(pageName, {
+        isName: true,
+        peers: machines.map((other) => other.name),
+        className: 'with-tabs',
+        // The other tabs say that it is asked. They keep the line its state will take.
+        fact: cutOff || !(m?.reachable || isChecked) ? null : m.reachable || route.tab === 'overview' ? formatMachineStateLine(m) : '\u00a0',
+        before: m || !snapshot ? html`<span class=${machineDot(m)} aria-hidden="true"></span>` : null,
+        after: html`
+          <${PowerButton} machine=${m} />
+          ${m || !snapshot ? html`<${MachineTabs} machineName=${route.machine} tab=${route.tab} />` : null}
+        `,
+      });
+    }
+
+    if (route.section === 'actions') {
+      if (route.allTools) {
+        const spec = route.tool ? (tools || []).find((t) => t.name === route.tool) : null;
+        return subHeader(pageName, {
+          after: spec ? html`<span class=${`chip fx ${spec.effect}`}>${spec.effect}</span>` : null,
+        });
+      }
+      return subHeader(pageName);
+    }
+
+    if (route.section === 'settings') return subHeader(pageName, { isName: Boolean(route.item) });
+    if (route.section === 'activity') return route.jobId ? subHeader(pageName) : rootHeader();
+    return rootHeader(cutOff ? null : formatMachinesHeaderSubtitle(machines, { cachedAt: snapshot?.cachedAt ?? null }));
+  }
+
   function renderDock() {
     if (hasFilesDock) {
-      const dockRoute = isPhoneMachineFiles
-        ? {
-            section: 'files',
-            view: 'folder',
-            machine: route.machine,
-            path: filesMeta.resolvedPath || '~',
-          }
-        : route;
       return html`
         <${FilesDock}
-          route=${dockRoute}
+          route=${filesRoute}
           filesState=${{
             caps: filesMeta.caps,
             machine: filesMeta.machine,
-            selecting: isPhoneMachineFiles ? false : filesSelecting,
+            selecting: filesSelecting,
             selectedPaths: filesSelectedPaths,
             entries: filesMeta.entries,
             resolvedPath: filesMeta.resolvedPath,
@@ -2940,40 +3104,19 @@ function App() {
         />
       `;
     }
-    if (isActionsRoot) {
-      return html`
-        <div class="dock">
-          <input
-            class="input plain"
-            type="search"
-            value=${actionsQuery}
-            onInput=${(e) => setActionsQuery(e.target.value)}
-            placeholder="Find something to do"
-            aria-label="Find something to do"
-          />
-        </div>
-      `;
-    }
     if (isPhoneCommand && selectedMachine) {
       return html`
         <div class="dock">
           <${CommandComposer}
             machine=${selectedMachine}
-            nodeInfo=${nodeInfo}
             link=${link}
-            allowedSet=${allowedSet}
-            state=${commandDraft}
+            allowedSet=${commandAccess(allowedOnMachine(selectedMachine.name))}
+            runs=${commandRunsByMachine[selectedMachine.name]}
+            state=${commandDrafts[selectedMachine.name]}
             onStateChange=${commandRunsApi.setDraft}
             onAppendRun=${commandRunsApi.appendRun}
             onUpdateRun=${commandRunsApi.updateRun}
-            onOpenJob=${(id) => {
-              window.location.hash = routeHref({
-                section: 'machines',
-                machine: selectedMachine.name,
-                tab: 'activity',
-                jobId: id,
-              });
-            }}
+            onClearRuns=${commandRunsApi.clearRuns}
             onEnsureAwake=${ensureAwakeMachine}
           />
         </div>
@@ -2984,89 +3127,36 @@ function App() {
 
   function renderNav() {
     if (!showBottomNav) return null;
-
-    // Phone inside a machine: 4 parts of this machine.
-    if (inMachinePhone && route.machine) {
-      const moreActive = ['more', 'command', 'services', 'projects', 'activity'].includes(route.tab);
-      return html`
-        <nav class="nav parts" aria-label=${`${route.machine} sections`}>
-          <a
-            href=${routeHref({ section: 'machines', machine: route.machine, tab: 'overview' })}
-            aria-current=${route.tab === 'overview' ? 'page' : undefined}
-          >
-            <${Icon} name="overview" />Overview
-          </a>
-          <a
-            href=${routeHref({ section: 'machines', machine: route.machine, tab: 'files' })}
-            aria-current=${route.tab === 'files' ? 'page' : undefined}
-          >
-            <${Icon} name="files" />Files
-          </a>
-          <a
-            href=${routeHref({ section: 'machines', machine: route.machine, tab: 'power' })}
-            aria-current=${route.tab === 'power' ? 'page' : undefined}
-          >
-            <${Icon} name="power" />Power
-          </a>
-          <a
-            href=${routeHref({ section: 'machines', machine: route.machine, tab: 'more' })}
-            aria-current=${moreActive ? 'page' : undefined}
-          >
-            <${Icon} name="more" />More
-          </a>
-        </nav>
-      `;
-    }
-
-    // Root 4 places (plus Settings at the foot of the wide rail).
+    const link = (section, icon, label, className) => html`
+      <a
+        class=${className}
+        href=${routeHref({ section })}
+        aria-current=${place === section ? 'page' : undefined}
+      >
+        <span class="nav-icon"><${Icon} name=${icon} /></span>${label}
+      </a>
+    `;
     return html`
-      <nav class="nav" aria-label="Main" onClick=${(e) => {
-        // Replace the temporary selection entry so Back reaches the original folder.
-        if (!filesSelecting || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-        const hash = e.target.closest('a')?.hash;
-        if (!hash || hash === location.hash) return;
-        e.preventDefault();
-        filesActions.pushHref(hash);
-      }}>
-        ${wide && html`
-          <div class="identity"><img width="34" height="34" src="/icons/legion.svg" alt="" /><span>Legion</span></div>
-          <${JumpButton} onOpen=${openJump} disabled=${!canJump} />
-        `}
-        <a
-          href="#/machines"
-          aria-current=${route.section === 'machines' ? 'page' : undefined}
-        >
-          <${Icon} name="machines" />Machines
-        </a>
-        <a
-          href="#/files"
-          aria-current=${route.section === 'files' ? 'page' : undefined}
-        >
-          <${Icon} name="files" />Files
-        </a>
-        <a
-          href="#/activity"
-          aria-current=${route.section === 'activity' ? 'page' : undefined}
-        >
-          <${Icon} name="activity" />Activity
-        </a>
-        <a
-          href="#/actions"
-          aria-current=${route.section === 'actions' ? 'page' : undefined}
-        >
-          <${Icon} name="actions" />Actions
-        </a>
+      <nav class="nav" aria-label="Main" data-tauri-drag-region>
         ${wide
           ? html`
-              <a
-                class="last"
-                href="#/settings"
-                aria-current=${route.section === 'settings' ? 'page' : undefined}
+              <button
+                type="button"
+                aria-label="Jump to"
+                aria-haspopup="dialog"
+                aria-keyshortcuts="Control+k Meta+k"
+                title=${`Jump to (${jumpShortcut()})`}
+                disabled=${!canJump}
+                onClick=${openJump}
               >
-                <${Icon} name="gear" />Settings
-              </a>
+                <span class="nav-icon"><${Icon} name="search" /></span>Jump to
+              </button>
             `
           : null}
+        ${link('machines', 'machines', 'Machines')}
+        ${link('files', 'files', 'Files')}
+        ${link('activity', 'activity', 'Activity')}
+        ${wide ? link('settings', 'gear', 'Settings', 'last') : null}
       </nav>
     `;
   }
@@ -3075,7 +3165,7 @@ function App() {
     if (!musicController.getState().loaded) return;
     setMusicTransitionFromRect(fromRect || null);
     if (!musicOverlayHistoryRef.current) {
-      window.history.pushState({ legionMusicOverlay: true }, '');
+      window.history.pushState({ legionMusicOverlay: true, legionFilesSelect: history.state?.legionFilesSelect }, '');
       musicOverlayHistoryRef.current = true;
     }
     setMusicOverlayOpen(true);
@@ -3086,7 +3176,7 @@ function App() {
     setMusicTransitionFromRect(null);
     if (musicOverlayHistoryRef.current) {
       musicOverlayHistoryRef.current = false;
-      window.history.back();
+      leaveEntry();
     }
   }, []);
 
@@ -3142,11 +3232,11 @@ function App() {
   const hideToastOnRoute =
     route.section === 'activity' &&
     Boolean(toast?.suppressOnActivity || toast?.actionHref === '#/activity');
-  const visibleToast = hideToastOnRoute ? null : toast;
+  const visibleToast = hideToastOnRoute || (filesSelecting && lastingToastsRef.current.includes(toast) && !toast.late) ? null : toast;
   // Keep the list and its controls stationary. Share the folder title row for
   // confirmations, leaving the full message area available for errors.
   const inFolderTitle = (isFilesFolder || (wide && isFilesRoot && filesMeta.machine)) &&
-    !filesSelecting && visibleToast && visibleToast.tone !== 'error' &&
+    !filesSelecting && !route.viewer && !musicOverlayOpen && visibleToast && visibleToast.tone !== 'error' &&
     (!visibleToast.actionLabel || visibleToast.actionHref === '#/activity');
   const transferSummary = inFolderTitle && visibleToast.summary;
   const banner = visibleToast
@@ -3180,7 +3270,7 @@ function App() {
                     title=${transferSummary ? visibleToast.message : undefined}
                     onClick=${clearToast}
                   >
-                    ${transferSummary && html`<b aria-hidden="true"><${MachineName} name=${transferSummary} /></b>`}
+                    ${transferSummary && html`<b aria-hidden="true">${transferSummary}</b>`}
                     ${visibleToast.actionLabel}
                   </a>
                 `
@@ -3196,6 +3286,7 @@ function App() {
         </div>
       `
     : null;
+  const powerMachine = powerFor ? machines.find((m) => m.name === powerFor) || null : null;
   const showMiniPlayer = Boolean(
     linkState?.ready && !booting && !pairingOpen && musicState.loaded && !musicOverlayOpen && !route.viewer,
   );
@@ -3210,19 +3301,83 @@ function App() {
     .filter(Boolean)
     .join(' ');
 
+  const refreshPane = pullDisabled ? null : handlePullRefresh;
+  // The same screen in its own place and in the Files tab of a machine.
+  const filesView = filesRoute && html`
+    <${FilesView}
+      folderNote=${inFolderTitle ? banner : null}
+      dialogOpen=${Boolean(jumpOpen || confirmRequest || filesSheet)}
+      route=${filesRoute}
+      inMachine=${route.section === 'machines'}
+      shownName=${shownName}
+      wide=${wide}
+      snapshot=${snapshot}
+      link=${link}
+      capsStore=${capsStore}
+      folderChanges=${folderChanges}
+      onRegisterRefresh=${registerScreenRefresh}
+      onScreenRefresh=${refreshPane}
+      onRegisterPopState=${registerPopStateInterceptor}
+      nodeInfo=${nodeInfo}
+      tools=${tools}
+      allowedSet=${allowedSet}
+      settings=${settings}
+      deviceNoun=${deviceNoun}
+      thumbCache=${thumbCache}
+      musicController=${musicController}
+      musicState=${musicState}
+      filesState=${{
+        sortPref: filesSortPref,
+        kindFilter: filesKindFilter,
+        showHidden: filesShowHidden,
+        selecting: filesSelecting,
+        selectedPaths: filesSelectedPaths,
+        sheet: filesSheet,
+        viewModeOverride: filesViewModeOverride,
+        resolvedViewMode: filesResolvedViewMode,
+      }}
+      filesActions=${filesActions}
+      wakePendingSet=${wakePendingSet}
+      onRefreshFleet=${(opts) => refreshFleet(nodeInfo, opts)}
+      onEnsureAwake=${ensureAwakeMachine}
+      onRequestConfirm=${openConfirm}
+      onToast=${showToast}
+    />
+  `;
+
+  const manageView = route.section === 'actions' && html`
+    <${ManageScreen}
+      action=${route.action}
+      item=${route.item}
+      inMachine=${Boolean(projectsFor)}
+      link=${link}
+      capsStore=${capsStore}
+      snapshot=${snapshot}
+      nodeInfo=${nodeInfo}
+      tools=${tools}
+      allowedSet=${allowedSet}
+      technical=${Boolean(settings.technical)}
+      onRequestConfirm=${openConfirm}
+      onRegisterRefresh=${registerScreenRefresh}
+      onRefreshFleet=${() => refreshFleet(nodeInfo)}
+      onEnsureAwake=${ensureAwakeMachine}
+    />
+  `;
+
   return html`
-    <div ref=${shellRef} class="shell">
+    <div ref=${shellRef} class=${wide || viewportWidth < 820 ? 'shell' : 'shell narrow'} onClick=${onShellClick}>
       <${IconSprite} />
       ${startupUpdating
         ? html`<div class="startup-update" role="status" aria-live="polite">Updating…</div>`
-        : booting
+        : booting && !(snapshot && route.section === 'machines')
         ? html`
             <div class="app standalone">
-              <header class="top"><h1>Machines</h1></header>
-              <main class="main"><div class="empty">Connecting…</div></main>
+              <main class="main">
+                ${remembered && !showRemembered ? null : html`<div class="empty late" role="status">Connecting</div>`}
+              </main>
             </div>
           `
-        : !linkState?.ready || pairingOpen
+        : (!booting && !linkState?.ready) || pairingOpen
           ? html`
               <${StartView}
                 link=${link}
@@ -3242,12 +3397,15 @@ function App() {
               />
             `
           : html`
+              <${CutOffContext.Provider} value=${cutOff ? askFleet : null}>
               <div class=${appClasses}>
                 ${renderHeader()}
                 ${!inFolderTitle && banner}
                 <${ScrollContainer}
                   as="main"
+                  aria-label=${pageName}
                   containerRef=${mainRef}
+                  place=${isWideSplitHost ? null : scrollPlace(route)}
                   className=${isPhoneCommand ? 'main command-stream' : isWideSplitHost ? 'main split-host' : 'main'}
                   onRefresh=${isWideSplitHost ? null : handlePullRefresh}
                   disabled=${pullDisabled || isWideSplitHost}
@@ -3258,95 +3416,42 @@ function App() {
                   onPointerUp=${onMainPointerUp}
                   onPointerCancel=${onMainPointerCancel}
                 >
-                  ${route.section === 'machines'
+                  ${place === 'machines'
                     ? html`
                         <${MachinesView}
                           snapshot=${snapshot}
-                          error=${fleetError}
+                          error=${cutOff ? null : fleetError}
                           pairNotice=${pairNotice?.screen === 'machines' ? pairNotice.summary : null}
                           onDismissPairNotice=${() => setPairNotice(null)}
                           updateState=${updateState}
                           onOpenWhatIsNew=${() => setWhatIsNewOpen(true)}
                           onDismissUpdateNotice=${handleDismissUpdateNotice}
                           loading=${refreshing}
+                          shownName=${shownName}
                           wide=${wide}
-                          route=${route}
+                          route=${projectsFor ? { section: 'machines', machine: projectsFor, tab: 'projects' } : route}
+                          projects=${projectsFor ? manageView : null}
+                          onScreenRefresh=${refreshPane}
                           link=${link}
                           capsStore=${capsStore}
-                          folderChanges=${folderChanges}
                           onObserveTransferJobs=${observeTransferJobs}
                           transferStartSeq=${transferStartSeq}
                           onRegisterRefresh=${registerScreenRefresh}
                           nodeInfo=${nodeInfo}
-                          tools=${tools}
                           allowedSet=${allowedSet}
+                          allowedOnMachine=${allowedOnMachine}
                           settings=${settings}
-                          deviceNoun=${deviceNoun}
-                          thumbCache=${thumbCache}
-                          filesState=${{
-                            sortPref: filesSortPref,
-                            kindFilter: filesKindFilter,
-                            showHidden: filesShowHidden,
-                            selecting: filesSelecting,
-                            selectedPaths: filesSelectedPaths,
-                            sheet: filesSheet,
-                            viewModeOverride: filesViewModeOverride,
-                            resolvedViewMode: filesResolvedViewMode,
-                          }}
-                          filesActions=${filesActions}
+                          files=${filesView}
                           wakePendingSet=${wakePendingSet}
                           onEnsureAwake=${ensureAwakeMachine}
-                          onWakeSent=${markWakeSent}
-                          onRequestConfirm=${openConfirm}
-                          onRefresh=${() => {
-                            const p = refreshFleet(nodeInfo, { forceOffline: true });
-                            triggerLearnInBackground();
-                            return p;
-                          }}
+                          onRefresh=${askFleet}
                           onUpdateMachineSys=${handleUpdateMachineSys}
-                          commandRuns=${{ byMachine: commandRunsByMachine, draft: commandDraft }}
+                          commandRuns=${{ byMachine: commandRunsByMachine, drafts: commandDrafts }}
                           onCommandRunsChange=${commandRunsApi}
                         />
                       `
                     : route.section === 'files'
-                      ? html`
-                          <${FilesView}
-                            folderNote=${inFolderTitle ? banner : null}
-                            dialogOpen=${Boolean(jumpOpen || confirmRequest || filesSheet)}
-                            route=${route}
-                            wide=${wide}
-                            snapshot=${snapshot}
-                            link=${link}
-                            capsStore=${capsStore}
-                            folderChanges=${folderChanges}
-                            onRegisterRefresh=${registerScreenRefresh}
-                            onRegisterPopState=${registerPopStateInterceptor}
-                            nodeInfo=${nodeInfo}
-                            tools=${tools}
-                            allowedSet=${allowedSet}
-                            settings=${settings}
-                            deviceNoun=${deviceNoun}
-                            thumbCache=${thumbCache}
-                            musicController=${musicController}
-                            musicState=${musicState}
-                            filesState=${{
-                              sortPref: filesSortPref,
-                              kindFilter: filesKindFilter,
-                              showHidden: filesShowHidden,
-                              selecting: filesSelecting,
-                              selectedPaths: filesSelectedPaths,
-                              sheet: filesSheet,
-                              viewModeOverride: filesViewModeOverride,
-                              resolvedViewMode: filesResolvedViewMode,
-                            }}
-                            filesActions=${filesActions}
-                            wakePendingSet=${wakePendingSet}
-                            onRefreshFleet=${(opts) => refreshFleet(nodeInfo, opts)}
-                            onEnsureAwake=${ensureAwakeMachine}
-                            onRequestConfirm=${openConfirm}
-                            onToast=${showToast}
-                          />
-                        `
+                      ? filesView
                       : route.section === 'activity'
                         ? html`
                             <${ActivityView}
@@ -3354,7 +3459,7 @@ function App() {
                               snapshot=${snapshot}
                               link=${link}
                               nodeInfo=${nodeInfo}
-                              allowedSet=${allowedSet}
+                              allowedOnMachine=${allowedOnMachine}
                               settings=${settings}
                               wide=${wide}
                               deviceNoun=${deviceNoun}
@@ -3362,6 +3467,7 @@ function App() {
                               onObserveTransferJobs=${observeTransferJobs}
                               transferStartSeq=${transferStartSeq}
                               onRegisterRefresh=${registerScreenRefresh}
+                              onScreenRefresh=${refreshPane}
                               onOpenTransfer=${handleOpenDeviceTransfer}
                               onShowTransferInFolder=${
                                 typeof link?.showTransferInFolder === 'function'
@@ -3371,24 +3477,27 @@ function App() {
                               onRefreshFleet=${() => refreshFleet(nodeInfo)}
                             />
                           `
+                        : route.section === 'actions' && hasManageScreen(findActionById(route.action, tools, allowedSet), snapshot?.machines)
+                          ? manageView
                         : route.section === 'actions'
                           ? html`
                               <${ActionsView}
                                 route=${route}
                                 tools=${tools}
                                 allowedSet=${allowedSet}
+                                capsStore=${capsStore}
+                                allowedOnMachine=${allowedOnMachine}
                                 nodeInfo=${nodeInfo}
                                 snapshot=${snapshot}
                                 link=${link}
                                 folderChanges=${folderChanges}
-                                onRegisterRefresh=${registerScreenRefresh}
                                 settings=${settings}
                                 wide=${wide}
-                                query=${actionsQuery}
-                                onWakeSent=${markWakeSent}
+                                jumpSource=${jumpSource}
+                                onJump=${chooseJump}
+                                onPower=${requestPower}
                                 onEnsureAwake=${ensureAwakeMachine}
                                 onRequestConfirm=${openConfirm}
-                                onRefreshFleet=${() => refreshFleet(nodeInfo)}
                               />
                             `
                           : html`
@@ -3399,6 +3508,7 @@ function App() {
                                 link=${link}
                                 capsStore=${capsStore}
                                 onRegisterRefresh=${registerScreenRefresh}
+                                onScreenRefresh=${refreshPane}
                                 linkState=${linkState}
                                 pairingController=${pairingController}
                                 pairingState=${pairingState}
@@ -3406,6 +3516,8 @@ function App() {
                                 tools=${tools}
                                 allowedSet=${allowedSet}
                                 snapshot=${snapshot}
+                                onRefreshFleet=${() => refreshFleet(nodeInfo)}
+                                onEnsureAwake=${ensureAwakeMachine}
                                 settings=${settings}
                                 pairNotice=${pairNotice?.screen === 'connections' ? pairNotice.summary : null}
                                 onDismissPairNotice=${() => setPairNotice(null)}
@@ -3432,6 +3544,8 @@ function App() {
                                 onSelectNode=${
                                   link.kind === 'app' && typeof link.selectNode === 'function'
                                     ? async (node) => {
+                                        // What is on the screen stays until the switch worked.
+                                        const next = await link.selectNode(node);
                                         if (refreshAbortRef.current) {
                                           refreshAbortRef.current.abort();
                                           refreshAbortRef.current = null;
@@ -3443,13 +3557,12 @@ function App() {
                                         folderChanges.clearCache();
                                         musicController.dismiss();
                                         setSnapshot(null);
-                                        setTools([]);
-                                        const next = await link.selectNode(node);
                                         await hydrate(next);
                                       }
                                     : null
                                 }
                                 onDisconnected=${async () => {
+                                  const st = await link.state();
                                   if (refreshAbortRef.current) {
                                     refreshAbortRef.current.abort();
                                     refreshAbortRef.current = null;
@@ -3460,13 +3573,12 @@ function App() {
                                   capsStore.invalidate();
                                   folderChanges.clearCache();
                                   setSnapshot(null);
-                                  setTools([]);
-                                  const st = await link.state();
                                   await hydrate(st);
                                 }}
                               />
                             `}
                 <//>
+                ${cutOff ? html`<${CutOff} bar=${true} />` : null}
                 ${renderDock()}
                 ${showMiniPlayer
                   ? html`
@@ -3478,11 +3590,25 @@ function App() {
                     `
                   : null}
                 ${renderNav()}
-                ${jumpOpen && html`
-                  <${JumpDialog} deviceNoun=${deviceNoun} machines=${machines} tools=${tools} allowedSet=${allowedSet}
-                    showOffline=${settings.showOffline !== false} technical=${settings.technical} onClose=${closeJump} />
+                ${jumpOpen &&
+                html`<${JumpDialog} source=${jumpSource} onChoose=${chooseJump} onClose=${() => closeJump()} />`}
+                ${powerMachine &&
+                html`
+                  <${PowerMenu}
+                    key=${powerMachine.name}
+                    machine=${powerMachine}
+                    link=${link}
+                    allowedSet=${powerMachine.reachable ? allowedOnMachine(powerMachine.name) : allowedSet}
+                    whoami=${(powerMachine.thisNode && nodeInfo?.whoami) || null}
+                    technical=${Boolean(settings.technical)}
+                    wakePending=${wakePendingSet.has(powerMachine.name)}
+                    onChoose=${requestPower}
+                    onCancelPending=${cancelPower}
+                    onClose=${() => setPowerFor(null)}
+                  />
                 `}
               </div>
+              <//>
             `}
       ${!musicState.usingNative
         ? html`
@@ -3514,9 +3640,8 @@ function App() {
               entry=${musicState.entry}
               siblings=${musicState.siblings}
               link=${link}
-              caps=${musicState.caps}
+              caps=${capsStore.fileCapabilities(musicState.machine, { fallbackAllowedSet: allowedSet })}
               capsStore=${capsStore}
-              thumbCache=${thumbCache}
               musicController=${musicController}
               musicState=${musicState}
               transitionFromRect=${musicTransitionFromRect}
@@ -3525,18 +3650,6 @@ function App() {
               deviceNoun=${deviceNoun}
               technical=${Boolean(settings.technical)}
               onClose=${closeMusicOverlay}
-              onDownload=${
-                typeof link?.download === 'function'
-                  ? (item) =>
-                      link.download({
-                        machine: musicState.machine,
-                        path: item.path,
-                        name: item.name,
-                        size: item.size,
-                        mime: item.mime,
-                      })
-                  : null
-              }
               onOpenExternally=${
                 typeof link?.openExternally === 'function'
                   ? (item) =>
@@ -3549,7 +3662,6 @@ function App() {
                       })
                   : null
               }
-              onToast=${showToast}
             />
           `
         : null}
@@ -3587,7 +3699,8 @@ function App() {
             <${ConfirmSheet}
               request=${confirmRequest}
               technical=${Boolean(settings.technical)}
-              onClose=${() => { if (confirmRequestRef.current === confirmRequest) closeConfirm(); }}
+              onClose=${(then) => { if (confirmRequestRef.current === confirmRequest) closeConfirm(then); }}
+              onLeft=${() => confirmRequest.onLeft && afterOverlay(confirmRequest.onLeft)}
             />
           `
         : null}
@@ -3602,9 +3715,11 @@ function App() {
       ${wakeUiState?.sheet
         ? html`
             <${WakeSheet}
+              key=${wakeUiState.sheet.machineName}
               sheet=${wakeUiState.sheet}
               onConfirm=${() => wakeController.confirmWake(wakeUiState.sheet.machineName)}
               onRetry=${() => wakeController.retry(wakeUiState.sheet.machineName)}
+              onStop=${() => wakeController.stop(wakeUiState.sheet.machineName)}
               onDismiss=${() => wakeController.dismiss(wakeUiState.sheet.machineName)}
             />
           `

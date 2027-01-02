@@ -27,7 +27,6 @@ base64 = "0.23.1"
 blake3 = "1.8.7"
 getrandom = "0.4.3"
 http = "1.5.0"
-http-body = "1.1.0"
 hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 legion-content = { path = "../../../crates/legion-content" }
@@ -47,12 +46,13 @@ gethostname = "1.1.0"
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15.1"
 log = "0.4.35"
+tauri-plugin-barcode-scanner = "=2.5.3"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+legion-os = { path = "../../../crates/legion-os" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["fs", "process"] }
-
-[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
-tauri-plugin-barcode-scanner = "=2.5.3"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 flate2 = "1.1.11"
@@ -70,7 +70,7 @@ webkit2gtk = "2.0.2"
 zbus = "5.19.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-legion-os = { path = "../../../crates/legion-os", features = ["webview2"] }
+legion-os = { path = "../../../crates/legion-os", features = ["desktop-shell", "webview2"] }
 
 [dev-dependencies]
 qrcode = { version = "0.15.0", default-features = false }
@@ -96,3 +96,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# ring builds its C with this level too. At "z" that C takes half of all the time a picture, a video
+# or a download costs the app on x86_64; at 3 the program grows by 2 KB.
+[profile.release.package.ring]
+opt-level = 3

@@ -862,6 +862,7 @@ mod tests {
 
     #[test]
     fn a_cancel_and_the_runner_firing_never_both_win() {
+        let _skip = legion_core::config::testing::skip_disk_flushes();
         let (_dir, paths) = paths();
         let dir = dir(&paths);
         // The runner first: too late to call off.

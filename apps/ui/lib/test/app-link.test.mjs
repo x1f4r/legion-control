@@ -47,6 +47,43 @@ test('createAppLink uses a distinct random call ID prefix per page load', async 
   }
 });
 
+test('createAppLink opens an event channel only for a call that shows events', async () => {
+  const calls = [];
+  const prevWindow = globalThis.window;
+  let channels = 0;
+  globalThis.window = {
+    __TAURI__: {
+      core: {
+        invoke(command, payload) {
+          calls.push(payload);
+          payload.onEvent?.onmessage?.({ event: 'stdout', text: 'hello' });
+          return Promise.resolve({ ok: true });
+        },
+        Channel: class FakeChannel {
+          constructor() {
+            channels += 1;
+            this.onmessage = null;
+          }
+        },
+      },
+    },
+  };
+  try {
+    const link = createAppLink();
+    for (let i = 0; i < 3; i += 1) await link.call('sys.info', {}, { on: 'tower' });
+    assert.equal(channels, 0);
+    assert.ok(calls.every((payload) => !('onEvent' in payload)));
+
+    const events = [];
+    await link.call('sh.exec', { command: 'true' }, { on: 'tower', onEvent: (evt) => events.push(evt.text) });
+    assert.equal(channels, 1);
+    assert.deepEqual(events, ['hello']);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
 test('createAppLink uses origin-scoped Android bridge for deviceModel and local network permission', async () => {
   const prevWindow = globalThis.window;
   let requested = 0;
@@ -182,80 +219,123 @@ test('createAppLink exposes learn, acceptIdentityChange, and preserves last_pair
   }
 });
 
-test('createAppLink state() keeps selected node unreachable with last known role and never substitutes another node', async () => {
-  const prevWindow = globalThis.window;
-  const seenCalls = [];
-  const checkedAt = '2026-11-24T22:00:00Z';
-  globalThis.window = {
-    __TAURI__: {
-      core: {
-        invoke(command, payload) {
-          seenCalls.push({ command, payload });
-          if (command === 'state') {
-            return Promise.resolve({
-              ready: true,
-              nodes: [
-                {
-                  node: 'tower',
-                  principal: 'device:my-phone',
-                  role: 'operator',
-                  role_checked_at: checkedAt,
-                  via: 'ssh',
-                },
-                {
-                  node: 'pi',
-                  principal: 'device:my-phone',
-                  role: 'observer',
-                  via: 'ssh',
-                },
-              ],
-            });
-          }
-          if (command === 'call' && payload.tool === 'meta.whoami') {
-            assert.equal(payload.on, 'tower');
-            return Promise.reject({
-              code: 'unreachable',
-              message: 'Could not reach tower.',
-              machine: 'tower',
-            });
-          }
-          if (command === 'call' && payload.tool === 'meta.version') {
-            assert.equal(payload.on, 'tower');
-            return Promise.reject({
-              code: 'unreachable',
-              message: 'Could not reach tower.',
-              machine: 'tower',
-            });
-          }
-          return Promise.resolve({});
-        },
-        Channel: class FakeChannel {
-          constructor() {
-            this.onmessage = null;
-          }
+for (const silent of [false, true]) {
+  test(`createAppLink state() keeps a ${silent ? 'silent' : 'dead'} selected node with its last known role and never substitutes another`, async (t) => {
+    if (silent) t.mock.timers.enable({ apis: ['setTimeout'] });
+    const prevWindow = globalThis.window;
+    const seenCalls = [];
+    const checkedAt = '2026-11-24T22:00:00Z';
+    globalThis.window = {
+      __TAURI__: {
+        core: {
+          invoke(command, payload) {
+            seenCalls.push({ command, payload });
+            if (command === 'state') {
+              return Promise.resolve({
+                ready: true,
+                nodes: [
+                  {
+                    node: 'tower',
+                    principal: 'device:my-phone',
+                    role: 'operator',
+                    role_checked_at: checkedAt,
+                    via: 'ssh',
+                  },
+                  {
+                    node: 'pi',
+                    principal: 'device:my-phone',
+                    role: 'observer',
+                    via: 'ssh',
+                  },
+                ],
+              });
+            }
+            if (command === 'call' && payload.tool === 'meta.whoami') {
+              assert.equal(payload.on, 'tower');
+              if (silent) return new Promise(() => {});
+              return Promise.reject({
+                code: 'unreachable',
+                message: 'Could not reach tower.',
+                machine: 'tower',
+              });
+            }
+            if (command === 'call' && payload.tool === 'meta.version') {
+              assert.equal(payload.on, 'tower');
+              if (silent) return new Promise(() => {});
+              return Promise.reject({
+                code: 'unreachable',
+                message: 'Could not reach tower.',
+                machine: 'tower',
+              });
+            }
+            return Promise.resolve({});
+          },
+          Channel: class FakeChannel {
+            constructor() {
+              this.onmessage = null;
+            }
+          },
         },
       },
-    },
-  };
+    };
 
-  try {
-    const link = createAppLink();
-    const st = await link.state();
-    assert.equal(st.ready, true);
-    assert.equal(st.error, undefined);
-    assert.equal(st.nodes[0].node, 'tower');
-    assert.equal(st.nodes[0].reachable, false);
-    assert.equal(st.nodes[0].whoamiStale, true);
-    assert.equal(st.nodes[0].role, 'operator');
-    assert.equal(st.nodes[0].roleCheckedAt, checkedAt);
-    assert.equal(st.nodes[0].whoami?.role, 'operator');
-    assert.equal(st.nodes[0].whoami?.stale, true);
-    assert.equal(st.nodes[1].node, 'pi');
-  } finally {
-    if (prevWindow === undefined) {
-      delete globalThis.window;
-    } else {
-      globalThis.window = prevWindow;
+    try {
+      const link = createAppLink();
+      const asked = link.state();
+      await new Promise(setImmediate);
+      if (silent) t.mock.timers.tick(6_000);
+      const st = await asked;
+      assert.equal(st.ready, true);
+      assert.equal(st.error, undefined);
+      assert.equal(st.nodes[0].node, 'tower');
+      assert.equal(st.nodes[0].reachable, false);
+      assert.equal(st.nodes[0].whoamiStale, true);
+      assert.equal(st.nodes[0].role, 'operator');
+      assert.equal(st.nodes[0].roleCheckedAt, checkedAt);
+      assert.equal(st.nodes[0].whoami?.role, 'operator');
+      assert.equal(st.nodes[0].whoami?.stale, true);
+      assert.equal(st.nodes[1].node, 'pi');
+    } finally {
+      if (prevWindow === undefined) {
+        delete globalThis.window;
+      } else {
+        globalThis.window = prevWindow;
+      }
+    }
+  });
+}
+
+test('createAppLink state() drops the answer about a machine that is no longer first', async () => {
+  const prevWindow = globalThis.window;
+  for (const towerAnswers of [true, false]) {
+    for (const change of ['select', 'forget']) {
+      let nodes = ['tower', 'pi'];
+      let settleTower;
+      const tower = new Promise((resolve, reject) => {
+        settleTower = towerAnswers ? () => resolve({ node: 'tower', role: 'owner' }) : () => reject({ code: 'unreachable', message: 'No answer.' });
+      });
+      globalThis.window = {
+        __TAURI__: {
+          core: {
+            invoke(command, payload) {
+              if (command === 'state') return Promise.resolve({ ready: true, nodes: nodes.map((node) => ({ node, via: 'ssh' })) });
+              if (command === 'call') return payload.on === 'tower' ? tower : Promise.resolve({ node: 'pi', role: 'owner' });
+              return Promise.resolve({});
+            },
+          },
+        },
+      };
+      try {
+        const link = createAppLink();
+        const asked = link.state();
+        await new Promise((r) => setTimeout(r, 5));
+        nodes = change === 'select' ? ['pi', 'tower'] : ['pi'];
+        settleTower();
+        assert.deepEqual((await asked).nodes.map((n) => n.node), nodes);
+      } finally {
+        if (prevWindow === undefined) delete globalThis.window;
+        else globalThis.window = prevWindow;
+      }
     }
   }
 });
@@ -501,24 +581,55 @@ test('createAppLink implements files-contract contentUrl and device transfer que
   }
 });
 
-test('createAppLink hides unsupported upload and openExternally methods on iOS', () => {
+test('createAppLink offers uploads, sharing both ways and the native scanner on iOS', async () => {
   const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const prevWindow = globalThis.window;
   Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
     value: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15' },
   });
+  const seen = [];
+  const listeners = {};
+  globalThis.window = {
+    __TAURI__: {
+      core: {
+        invoke(command, payload) {
+          seen.push([command, payload]);
+          if (command === 'scan_invite') return Promise.resolve({ mode: 'scanned', content: 'invite-text' });
+          if (command === 'share_pending') return Promise.resolve({ id: 'share-1', kind: 'files', items: [] });
+          return Promise.resolve(null);
+        },
+      },
+      event: {
+        listen(name, handler) {
+          listeners[name] = handler;
+          return Promise.resolve(() => {});
+        },
+      },
+    },
+  };
   try {
     const link = createAppLink();
-    assert.equal(typeof link.download, 'function');
-    assert.equal(typeof link.upload, 'undefined');
-    assert.equal(typeof link.pickUploads, 'undefined');
-    assert.equal(typeof link.openExternally, 'undefined');
-  } finally {
-    if (prevNavigator) {
-      Object.defineProperty(globalThis, 'navigator', prevNavigator);
-    } else {
-      delete globalThis.navigator;
+    for (const name of ['download', 'upload', 'pickUploads', 'openExternally']) {
+      assert.equal(typeof link[name], 'function', name);
     }
+    assert.equal(await link.scanInvite(), 'invite-text');
+    assert.equal(seen.some(([command]) => command.startsWith('plugin:')), false);
+
+    assert.equal((await link.share.pending()).id, 'share-1');
+    let shared = 0;
+    const stop = link.share.watch(() => (shared += 1));
+    listeners['legion://share']();
+    assert.equal(shared, 1);
+    stop();
+    listeners['legion://share']();
+    assert.equal(shared, 1);
+    assert.doesNotThrow(() => link.share.leave());
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator);
+    else delete globalThis.navigator;
   }
 });
 
@@ -1389,9 +1500,19 @@ test('createForegroundResumeController runs session invalidation on native resum
   visibility = 'visible';
   assert.equal(await ctrl.handleVisibilityChange(), true);
   assert.equal(invalidations, 2);
-  assert.equal(capsInvalidated, 2);
+  assert.equal(capsInvalidated, 1, 'what machines can do is still known after a short time away');
   assert.equal(refreshes, 2);
   assert.equal(updateChecks, 2);
+
+  clock += 2000;
+  visibility = 'hidden';
+  await ctrl.handleVisibilityChange();
+  clock += 4 * 60_000;
+  await ctrl.handleVisibilityChange();
+  clock += 2 * 60_000;
+  visibility = 'visible';
+  assert.equal(await ctrl.handleVisibilityChange(), true);
+  assert.equal(capsInvalidated, 2, 'after minutes away it is asked again');
 
   // 4) While resume recovery is mid-flight re-establishing sessions, background auto-install hook
   // must NOT fire and onResumingChange reflects the active window accurately.
@@ -2458,7 +2579,7 @@ test('createAppLink restorePairing() invokes restore_pairing with existingPrinci
   }
 });
 
-test('createAppLink exposes nativeAudio only on Android, asks notification permission once on first play, and forwards state events', async () => {
+test('createAppLink exposes nativeAudio only on Android, plays without asking for a permission, and forwards state events', async () => {
   const prevWindow = globalThis.window;
   const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const calls = [];
@@ -2474,9 +2595,6 @@ test('createAppLink exposes nativeAudio only on Android, asks notification permi
       core: {
         invoke(command, payload) {
           calls.push({ command, payload });
-          if (command === 'audio_request_notification_permission') {
-            return Promise.resolve(false);
-          }
           if (command === 'audio_state') {
             return Promise.resolve({ loaded: true, playing: true, path: '/music/01.mp3' });
           }
@@ -2503,14 +2621,12 @@ test('createAppLink exposes nativeAudio only on Android, asks notification permi
     assert.equal(seen.length, 1);
     assert.equal(seen[0].path, '/music/01.mp3');
 
-    // Loading paused does not ask notification permission yet.
     await link.nativeAudio.loadQueue({ machine: 'tower', tracks: [{ path: '/music/01.mp3', name: '01.mp3' }], startIndex: 0, autoPlay: false });
-    assert.equal(calls.filter((c) => c.command === 'audio_request_notification_permission').length, 0);
 
-    // First play asks notification permission once and still sends play even if refused.
+    // Android shows playback controls without the notification permission, so playing asks nothing.
     await link.nativeAudio.command('play');
     await link.nativeAudio.command('play');
-    assert.equal(calls.filter((c) => c.command === 'audio_request_notification_permission').length, 1);
+    assert.equal(calls.filter((c) => /permission/.test(c.command)).length, 0);
     assert.equal(calls.filter((c) => c.command === 'audio_command' && c.payload?.action === 'play').length, 2);
 
     const st = await link.nativeAudio.getState();

@@ -1,12 +1,24 @@
 {
+  "id": "/",
   "name": "Legion",
   "short_name": "Legion",
   "description": "Control your Legion machines and tools.",
+  "lang": "en",
+  "categories": [
+    "utilities",
+    "productivity"
+  ],
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#0d0e10",
-  "theme_color": "#0d0e10",
+  "launch_handler": {
+    "client_mode": [
+      "navigate-existing",
+      "auto"
+    ]
+  },
+  "background_color": "#17181b",
+  "theme_color": "#17181b",
   "icons": [
     {
       "src": "/icons/legion.svg",
@@ -18,13 +30,43 @@
       "src": "/icons/icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
     },
     {
       "src": "/icons/icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Files",
+      "url": "/#/files",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Activity",
+      "url": "/#/activity",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
     }
   ]
 }

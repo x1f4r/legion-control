@@ -1,6 +1,6 @@
 // Pure JSON Schema form helpers and tool catalog grouping.
 
-import { firstSentence, formatBusyReasonLines } from './format.js';
+import { firstSentence, formatBusyReasonLines, osLabel, shortName } from './format.js';
 
 function baseType(prop) {
   if (!prop || typeof prop !== 'object') return 'json';
@@ -376,50 +376,57 @@ export function describeRoleAccess(whoami, tools) {
   return lines;
 }
 
-export function describePowerConfirm(toolName, target, args = {}, runningJobs = [], busyReasons = []) {
-  const machine = args?.machine || target || 'this machine';
-  const jobs = Array.isArray(runningJobs) ? runningJobs : [];
+/** `runningJobs` is null where they could not be read, and left out while they are being read. */
+export function describePowerConfirm(toolName, target, args = {}, runningJobs = undefined, busyReasons = []) {
+  const on = shortName(target);
+  const machine = shortName(args?.machine || target || 'this machine');
   const reasonLines = formatBusyReasonLines(busyReasons);
 
   function interruptionSummary() {
-    if (jobs.length === 1) return 'One job is running on it and may be interrupted.';
-    if (jobs.length > 1) return `${jobs.length} jobs are running on it and may be interrupted.`;
+    if (runningJobs === undefined) return 'Looking at what runs there…';
+    if (runningJobs?.length === 1) return 'One job is running on it and may be interrupted.';
+    if (runningJobs?.length > 1) return `${runningJobs.length} jobs are running on it and may be interrupted.`;
     if (reasonLines.length > 0) return `It is busy right now: ${reasonLines.join('; ')}.`;
-    return 'Nothing is running on it.';
+    return runningJobs ? 'No job is running on it.' : 'Could not read what is running on it.';
   }
 
   switch (toolName) {
     case 'power.restart':
       return args?.into
         ? {
-            title: `Restart ${target} into ${args.into}?`,
-            confirmLabel: `Restart into ${args.into}`,
-            buttonLabel: `Restart ${target}`,
+            title: `Restart ${on} into ${osLabel(args.into)}?`,
+            doing: `Restarting ${on} into ${osLabel(args.into)}`,
+            confirmLabel: `Restart into ${osLabel(args.into)}`,
+            buttonLabel: `Restart ${on}`,
             summary: interruptionSummary(),
           }
         : {
-            title: `Restart ${target} now?`,
-            confirmLabel: args?.force ? 'Force restart' : `Restart ${target}`,
-            buttonLabel: `Restart ${target}`,
+            title: `Restart ${on} now?`,
+            doing: `Restarting ${on}`,
+            confirmLabel: args?.force ? 'Force restart' : `Restart ${on}`,
+            buttonLabel: `Restart ${on}`,
             summary: interruptionSummary(),
           };
     case 'power.shutdown':
       return {
-        title: `Shut down ${target} now?`,
-        confirmLabel: args?.force ? 'Force shut down' : `Shut down ${target}`,
-        buttonLabel: `Shut down ${target}`,
+        title: `Shut down ${on} now?`,
+        doing: `Shutting down ${on}`,
+        confirmLabel: args?.force ? 'Force shut down' : `Shut down ${on}`,
+        buttonLabel: `Shut down ${on}`,
         summary: interruptionSummary(),
       };
     case 'power.sleep':
       return {
-        title: `Put ${target} to sleep now?`,
+        title: `Put ${on} to sleep now?`,
+        doing: `Putting ${on} to sleep`,
         confirmLabel: args?.force ? 'Force sleep' : 'Sleep',
-        buttonLabel: `Sleep ${target}`,
+        buttonLabel: `Sleep ${on}`,
         summary: interruptionSummary(),
       };
     case 'power.wake':
       return {
         title: `Wake ${machine}?`,
+        doing: `Waking ${machine}`,
         confirmLabel: 'Wake',
         buttonLabel: `Wake ${machine}`,
         summary: `Send a wake signal to ${machine}.`,
@@ -427,23 +434,26 @@ export function describePowerConfirm(toolName, target, args = {}, runningJobs = 
     case 'power.switch':
       return {
         title: args?.into ? `Switch ${machine} to ${args.into}?` : `Switch ${machine}?`,
+        doing: args?.into ? `Switching ${machine} to ${args.into}` : `Switching ${machine}`,
         confirmLabel: args?.into ? `Switch to ${args.into}` : `Switch ${machine}`,
         buttonLabel: args?.into ? `Switch ${machine} to ${args.into}` : `Switch ${machine}`,
         summary: interruptionSummary(),
       };
     case 'power.cancel':
       return {
-        title: `Cancel pending power action on ${target}?`,
+        title: `Cancel pending power action on ${on}?`,
+        doing: `Cancelling the power action on ${on}`,
         confirmLabel: 'Cancel action',
         buttonLabel: 'Cancel pending action',
-        summary: `Stops any sleep, restart, or shutdown scheduled on ${target}.`,
+        summary: `Stops any sleep, restart, or shutdown scheduled on ${on}.`,
       };
     default:
       return {
-        title: `Run ${toolName} on ${target}?`,
+        title: `Run ${toolName} on ${on}?`,
+        doing: `Running ${toolName} on ${on}`,
         confirmLabel: `Run ${toolName}`,
         buttonLabel: `Run ${toolName}`,
-        summary: `This action will run on ${target}.`,
+        summary: `This action will run on ${on}.`,
       };
   }
 }

@@ -5,19 +5,58 @@
 //! command shapes built from a fixed [`Subcommand`] and, optionally, a strictly validated program
 //! name or path.
 
+use std::ffi::OsStr;
 use std::future::Future;
+use std::io::Cursor;
+use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 pub use legion_link::{RemoteOs, StderrTail, Subcommand, TransportHandle, remote_command};
+use legion_os::lock::FileLock;
 use legion_proto::{ErrorBody, ErrorCode};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, Chain, ReadBuf};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
 use crate::config::validate_ssh_target;
+use crate::reuse::{Shared, Socket};
+
+/// The output of a connector process, after what was read of it to see whether it greets.
+pub struct PipeReader {
+    from: Chain<Cursor<Vec<u8>>, ChildStdout>,
+    /// Where to say that it greeted, until it did.
+    greets: Option<(Socket, Greeting)>,
+}
+
+impl AsyncRead for PipeReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let old = buf.filled().len();
+        ready!(Pin::new(&mut self.from).poll_read(cx, buf))?;
+        if let Some((socket, greeting)) = &mut self.greets
+            && let Some(greeted) = greeting.is_in(&buf.filled()[old..])
+        {
+            if greeted {
+                socket.greeted();
+            }
+            self.greets = None;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// How long a process may take to end after its output did.
+const ENDS_WITHIN: Duration = Duration::from_millis(500);
+
+/// The most that is read while a greeting is waited for, as in a transfer.
+const MOST_BEFORE_GREETING: usize = 64 * 1024;
 
 /// Builds the exact argument vector passed to `ssh` (excluding `"ssh"` itself).
 pub fn ssh_args(
@@ -43,6 +82,21 @@ pub fn ssh_args(
         target.to_owned(),
         remote_cmd.to_owned(),
     ])
+}
+
+/// The arguments of the `ssh` that runs `legion <subcommand>` on `target`.
+pub(crate) fn ssh_args_for(
+    target: &str,
+    os: RemoteOs,
+    subcommand: Subcommand,
+    program: Option<&str>,
+    connect_timeout: Duration,
+) -> Result<Vec<String>, ErrorBody> {
+    let remote_cmd = remote_command(os, subcommand, program)?;
+    // ssh takes whole seconds. What is left of 10 s a moment later is still 10, but ssh should not
+    // get much more than there is, since it says more about what went wrong than whoever stops it.
+    let seconds = (connect_timeout + Duration::from_millis(250)).as_secs();
+    ssh_args(target, seconds, &remote_cmd)
 }
 
 /// Derives the command argv for `subcommand` from a `fleet.toml` `command` entry.
@@ -85,6 +139,10 @@ pub(crate) fn command_argv_for_subcommand(
 pub struct Pipe {
     stdin: ChildStdin,
     stdout: ChildStdout,
+    /// What was read of `stdout` already.
+    said: Vec<u8>,
+    /// The connection it has to itself, where a greeting is noted.
+    socket: Option<Socket>,
     handle: PipeHandle,
 }
 
@@ -103,15 +161,55 @@ impl Pipe {
         program: Option<&str>,
         connect_timeout: Duration,
     ) -> Result<Pipe, ErrorBody> {
-        let remote_cmd = remote_command(os, subcommand, program)?;
-        let timeout_secs = connect_timeout.as_secs().max(1);
-        let args = ssh_args(target, timeout_secs, &remote_cmd)?;
-        spawn_process("ssh", &args)
+        let args = ssh_args_for(target, os, subcommand, program, connect_timeout)?;
+        Pipe::spawn_ssh_over(args, None)
+    }
+
+    /// Runs `ssh` with `args`, over the connection `shared` names when there is one.
+    pub(crate) fn spawn_ssh_over(
+        args: Vec<String>,
+        shared: Option<&Shared>,
+    ) -> Result<Pipe, ErrorBody> {
+        match shared {
+            // The connection outlives this process, so Ctrl-C in its terminal must not end it
+            // under the sessions of others.
+            Some(shared) => {
+                let args: Vec<String> = shared.args().into_iter().chain(args).collect();
+                spawn(Command::new("ssh").args(args).own_group(), "ssh")
+            }
+            None => spawn_process("ssh", &args),
+        }
+    }
+
+    /// Keeps others from the connection until this process has ended, and notes on it when the
+    /// other end greets.
+    pub(crate) fn hold(&mut self, shared: Shared) {
+        let (socket, lane) = shared.into_transfer();
+        self.socket = Some(socket);
+        self.handle.lane = lane;
+    }
+
+    /// Waits up to `limit` for `legion stream` at the other end to greet, which stays in the pipe
+    /// to be read with whatever came before it. `false` when it does not, or ends first.
+    pub(crate) async fn greets_within(&mut self, limit: Duration) -> bool {
+        let greeting = reads_greeting(&mut self.stdout, &mut self.said);
+        tokio::time::timeout(limit, greeting).await == Ok(true)
+    }
+
+    /// Whether it ended because what it ran on the other machine did, as where `legion` is not
+    /// installed. `ssh` itself ends with 255 when it has no connection.
+    pub(crate) async fn ended_there(&mut self) -> bool {
+        let (code, _) = self.handle.collect_exit_info(ENDS_WITHIN).await;
+        code.is_some_and(|code| code != 255)
     }
 
     /// Splits the pipe into its raw stdin, stdout, and process lifecycle handle.
-    pub fn into_parts(self) -> (ChildStdin, ChildStdout, PipeHandle) {
-        (self.stdin, self.stdout, self.handle)
+    pub fn into_parts(self) -> (ChildStdin, PipeReader, PipeHandle) {
+        let stdout = PipeReader {
+            from: Cursor::new(self.said).chain(self.stdout),
+            greets: self.socket.map(|socket| (socket, Greeting::default())),
+        };
+        (self.stdin, stdout, self.handle)
     }
 
     /// Borrowed access to the bounded stderr collector.
@@ -127,12 +225,56 @@ impl Pipe {
     }
 }
 
+/// Reads `from` into `said` until the other end has greeted. `false` if it does not.
+async fn reads_greeting(from: &mut (impl AsyncRead + Unpin), said: &mut Vec<u8>) -> bool {
+    let mut greeting = Greeting::default();
+    loop {
+        let old = said.len();
+        if !matches!(from.read_buf(said).await, Ok(1..)) {
+            return false;
+        }
+        if let Some(greeted) = greeting.is_in(&said[old..]) {
+            return greeted;
+        }
+    }
+}
+
+/// Looks for the line that says which stream protocol is spoken. A login script can print other
+/// lines before it, which say nothing about the node behind it.
+#[derive(Default)]
+struct Greeting {
+    /// What there is of a line that has not ended.
+    line: Vec<u8>,
+    seen: usize,
+}
+
+impl Greeting {
+    /// Whether the other end greeted, now that it said `more`. `None` if that is still open.
+    fn is_in(&mut self, more: &[u8]) -> Option<bool> {
+        self.seen += more.len();
+        for part in more.split_inclusive(|byte| *byte == b'\n') {
+            self.line.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                let value = serde_json::from_slice::<serde_json::Value>(&self.line);
+                if value.is_ok_and(|value| value.get("protocol").is_some()) {
+                    return Some(true);
+                }
+                self.line.clear();
+            }
+        }
+        (self.seen >= MOST_BEFORE_GREETING).then_some(false)
+    }
+}
+
 /// Owns the connector child process and its background stderr drain task after stdin/stdout have
 /// been split out.
 pub struct PipeHandle {
     child: Child,
     stderr: Arc<StderrTail>,
     stderr_task: Option<JoinHandle<()>>,
+    /// Kept from others for as long as this process runs.
+    lane: Option<FileLock>,
+    is_ssh: bool,
 }
 
 impl PipeHandle {
@@ -162,6 +304,17 @@ impl PipeHandle {
             task.abort();
         }
         (exit_code, self.stderr.text())
+    }
+
+    /// How long it may take to end once the file it is sent is not wanted any more: `grace`, or no
+    /// time at all for `ssh`.
+    ///
+    /// The node at the other end asks by writing a line, which `ssh` takes until it writes itself
+    /// and learns that nobody reads any more. What it ran outlives it and cleans up on its own, and
+    /// a connection it shares goes on. Any other command may be that node, which sees its output
+    /// closed at once.
+    pub(crate) fn grace_when_unwanted(&self, grace: Duration) -> Duration {
+        if self.is_ssh { Duration::ZERO } else { grace }
     }
 
     /// Waits up to `grace` for the child to exit cleanly (after stdin has been closed), then kills
@@ -209,10 +362,25 @@ impl Drop for PipeHandle {
     }
 }
 
+/// Puts a command in a process group of its own, where the system has them.
+trait OwnGroup {
+    fn own_group(&mut self) -> &mut Self;
+}
+
+impl OwnGroup for Command {
+    fn own_group(&mut self) -> &mut Self {
+        #[cfg(unix)]
+        self.process_group(0);
+        self
+    }
+}
+
 fn spawn_process(program: &str, args: &[String]) -> Result<Pipe, ErrorBody> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::piped())
+    spawn(Command::new(program).args(args), program)
+}
+
+fn spawn(cmd: &mut Command, program: &str) -> Result<Pipe, ErrorBody> {
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -253,10 +421,14 @@ fn spawn_process(program: &str, args: &[String]) -> Result<Pipe, ErrorBody> {
     Ok(Pipe {
         stdin,
         stdout,
+        said: Vec::new(),
+        socket: None,
         handle: PipeHandle {
             child,
             stderr,
             stderr_task: Some(stderr_task),
+            lane: None,
+            is_ssh: Path::new(program).file_stem() == Some(OsStr::new("ssh")),
         },
     })
 }
@@ -279,7 +451,54 @@ async fn drain_stderr(stderr: ChildStderr, tail: Arc<StderrTail>) {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt as _;
+
     use super::*;
+
+    #[tokio::test]
+    async fn only_a_greeting_counts_as_one_and_nothing_that_was_read_is_lost() {
+        let greeting = "{\"protocol\": 1, \"capabilities\": []}\n";
+        let banner = "Welcome\n{\"motd\": 1}\n\n";
+        for (parts, greets) in [
+            (vec![greeting], true),
+            (vec![banner, greeting, "\0more"], true),
+            (vec!["Wel", "come\n{\"proto", "col\": 1}\n"], true),
+            (vec![banner], false),
+            (vec!["{\"protocol\": 1"], false),
+            (vec![], false),
+        ] {
+            let (mut to, mut from) = tokio::io::duplex(1024);
+            let sent = parts.clone();
+            tokio::spawn(async move {
+                for part in sent {
+                    to.write_all(part.as_bytes()).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+            });
+            let mut said = Vec::new();
+            assert_eq!(
+                reads_greeting(&mut from, &mut said).await,
+                greets,
+                "{parts:?}"
+            );
+            from.read_to_end(&mut said).await.unwrap();
+            assert_eq!(said, parts.concat().into_bytes());
+        }
+        let mut endless = tokio::io::repeat(b'x');
+        assert!(!reads_greeting(&mut endless, &mut Vec::new()).await);
+    }
+
+    #[test]
+    fn ssh_gets_the_whole_seconds_that_are_left_to_connect() {
+        for (left, seconds) in [(10_000, 10), (9990, 10), (7490, 7), (1, 1), (0, 1)] {
+            let left = Duration::from_millis(left);
+            let args = ssh_args_for("pi", RemoteOs::Unix, Subcommand::Rpc, None, left).unwrap();
+            assert!(
+                args.contains(&format!("ConnectTimeout={seconds}")),
+                "{args:?}"
+            );
+        }
+    }
 
     #[test]
     fn default_remote_commands_match_the_design_shapes() {
@@ -436,7 +655,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn collect_exit_info_bounds_total_wait_for_running_child_to_single_limit() {
         let pipe = Pipe::spawn_command(
             &[
@@ -449,7 +668,7 @@ mod tests {
         .unwrap();
         let (_stdin, _stdout, mut handle) = pipe.into_parts();
         let limit = Duration::from_millis(600);
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let (code, _stderr) = handle.collect_exit_info(limit).await;
         let elapsed = started.elapsed();
         assert_eq!(code, None);
@@ -457,9 +676,9 @@ mod tests {
             handle.stderr_task.is_some(),
             "collect_exit_info must not wait on or abort stderr_task while the child is still running"
         );
-        assert!(
-            elapsed < Duration::from_millis(1100),
-            "collect_exit_info waited twice ({elapsed:?}) for a single {limit:?} limit"
+        assert_eq!(
+            elapsed, limit,
+            "collect_exit_info must wait for its limit once, not twice"
         );
         handle.close(Duration::from_millis(50)).await;
     }

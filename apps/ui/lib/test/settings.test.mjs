@@ -7,9 +7,10 @@ import {
   applySettingsToRoot,
   buildDeviceInviteArgs,
   buildDeviceRemoveArgs,
+  buildDeviceSetArgs,
   buildRelayedConnections,
-  describeAppearance,
   describeConnectionRoute,
+  describeIncomingDevice,
   describePolicyRolePlain,
   describeRefreshing,
   detectDeviceNoun,
@@ -17,18 +18,23 @@ import {
   findIncomingDevice,
   formatDeviceRemovedNotice,
   formatDisagreementNotice,
-  formatIncomingDeviceSubtitle,
   formatInvitedDeviceSyncNotice,
   formatLearnRejectionTechnical,
   formatPairSyncNotice,
+  inviteTimeLeft,
   isInviteOwnerStrength,
+  isOwnDevice,
   isPairingId,
   isReservedNameConnection,
   isRoleOwnerStrength,
+  missedByFleet,
   normalizeNodeRoles,
   normalizeSettings,
   parsePolicyForInvite,
   readSettings,
+  recordedDeviceRole,
+  shortAccess,
+  splitRoleDescription,
   summarizeInvitedDeviceFleet,
   writeSettings,
 } from '../settings.js';
@@ -59,7 +65,7 @@ test('readSettings migrates legacy legion.theme and writeSettings persists', () 
   const store = memoryStorage({ 'legion.theme': 'light' });
   const migrated = readSettings(store);
   assert.equal(migrated.theme, 'light');
-  assert.equal(migrated.accent, 'green');
+  assert.equal(migrated.accent, 'neutral');
 
   const updated = writeSettings(store, {
     ...migrated,
@@ -73,6 +79,16 @@ test('readSettings migrates legacy legion.theme and writeSettings persists', () 
   });
   assert.ok(store.getItem(SETTINGS_KEY));
   assert.deepEqual(readSettings(store), updated);
+});
+
+test('a green that was only the old default becomes graphite, a chosen green stays', () => {
+  const old = memoryStorage({ [SETTINGS_KEY]: JSON.stringify({ theme: 'dark', accent: 'green' }) });
+  assert.equal(readSettings(old).accent, 'neutral');
+  assert.equal(readSettings(old).theme, 'dark');
+  const chosen = memoryStorage({ [SETTINGS_KEY]: JSON.stringify({ accent: 'rose' }) });
+  assert.equal(readSettings(chosen).accent, 'rose');
+  writeSettings(chosen, { ...readSettings(chosen), accent: 'green' });
+  assert.equal(readSettings(chosen).accent, 'green');
 });
 
 test('applySettingsToRoot toggles data attributes cleanly without inline styles', () => {
@@ -89,7 +105,7 @@ test('applySettingsToRoot toggles data attributes cleanly without inline styles'
   assert.equal(root.dataset.density, 'compact');
 
   applySettingsToRoot(root, DEFAULT_SETTINGS);
-  assert.deepEqual(root.dataset, {});
+  assert.deepEqual(root.dataset, { accent: 'neutral' });
 });
 
 test('detectDeviceNoun and summary descriptions read cleanly', () => {
@@ -98,17 +114,9 @@ test('detectDeviceNoun and summary descriptions read cleanly', () => {
   assert.equal(detectDeviceNoun('app', 'Mozilla/5.0 (Linux; Android 15; Android Tablet)', 1100), 'tablet');
   assert.equal(detectDeviceNoun('app', 'Mozilla/5.0 (Macintosh; Intel Mac OS X)', 1200), 'computer');
 
-  assert.equal(
-    describeAppearance({ theme: 'dark', accent: 'green', textSize: 'medium' }, 'phone'),
-    'Dark · green · medium text',
-  );
-  assert.equal(
-    describeAppearance({ theme: 'system', accent: 'blue', textSize: 'small' }, 'phone'),
-    'Like the phone · blue · small text',
-  );
-  assert.equal(describeRefreshing({ refreshSeconds: 0 }), 'Only when you refresh');
-  assert.equal(describeRefreshing({ refreshSeconds: 15 }), 'Every 15 seconds while open');
-  assert.equal(describeRefreshing({ refreshSeconds: 60 }), 'Every minute while open');
+  assert.equal(describeRefreshing({ refreshSeconds: 0 }), 'Manual');
+  assert.equal(describeRefreshing({ refreshSeconds: 15 }), 'Every 15 s');
+  assert.equal(describeRefreshing({ refreshSeconds: 60 }), 'Every minute');
 });
 
 test('buildDeviceInviteArgs and buildDeviceRemoveArgs match fleet device tool schemas', () => {
@@ -344,6 +352,19 @@ test('formatDeviceRemovedNotice never lists fleet machines for a local-only devi
     { removed: true, still_trusted_by: ['pi'] },
   );
   assert.ok(notice && notice.includes('pi') && notice.includes('My phone'));
+  assert.equal(
+    formatDeviceRemovedNotice({ name: 'My phone' }, { sessions_not_ended: true, jobs_left_running: ['a', 'b'] }),
+    'What My phone has open now could not be closed. 2 jobs it started still run.',
+  );
+});
+
+test('a device that waits says what it gets, and a change which machines missed it', () => {
+  const toml = '[devices.aa]\nname = "a"\nrole = "owner"\n\n[devices.bb]\nname = "b"\n\n[removed.cc]\nrole = "editor"\n';
+  assert.equal(recordedDeviceRole(toml, 'aa'), 'owner');
+  assert.equal(recordedDeviceRole(toml, 'bb'), '', 'not the role of the one after it');
+  assert.equal(recordedDeviceRole(toml, 'dd'), '');
+  const fleet = { pi: { status: 'synced' }, den: { status: 'not_reached' }, nas: { status: 'partial' } };
+  assert.deepEqual(missedByFleet({ fleet }), ['den', 'nas']);
 });
 
 test('formatPairSyncNotice describes synced and pending fleet machines without leaking tool names in plain mode', () => {
@@ -355,7 +376,8 @@ test('formatPairSyncNotice describes synced and pending fleet machines without l
   );
   assert.equal(allSynced.kind, 'neutral');
   assert.match(allSynced.title, /Paired with tower and shared with pi and studio/);
-  assert.ok(!allSynced.detail.includes('fleet.sync'));
+  // The list below shows which route each takes; this does not guess.
+  assert.equal(allSynced.detail, null);
 
   const partialPlain = formatPairSyncNotice(
     {
@@ -402,17 +424,17 @@ test('formatPairSyncNotice describes synced and pending fleet machines without l
 });
 
 test('describeConnectionRoute and buildRelayedConnections render direct, relay, unsynced, and identity-changed routes cleanly', () => {
-  assert.equal(describeConnectionRoute({ node: 'tower', route: 'direct' }, false).label, 'directly');
+  assert.equal(describeConnectionRoute({ node: 'tower', route: 'direct' }, false).short, 'Direct');
   assert.equal(
-    describeConnectionRoute({ node: 'nas', route: 'relay', route_via: 'tower' }, false).label,
-    'through tower',
+    describeConnectionRoute({ node: 'nas', route: 'relay', route_via: 'tower' }, false).short,
+    'Through tower',
   );
 
   const unsyncedPlain = describeConnectionRoute(
     { node: 'studio', route: 'not_synced', learned_from: 'tower', route_via: 'tower' },
     false,
   );
-  assert.equal(unsyncedPlain.label, 'not yet: tower has not passed this device on to it');
+  assert.equal(unsyncedPlain.short, 'Not shared yet');
   assert.equal(unsyncedPlain.hint, 'Ask the owner to sync the machines');
   assert.ok(!unsyncedPlain.hint.includes('fleet.sync'));
 
@@ -432,7 +454,7 @@ test('describeConnectionRoute and buildRelayedConnections render direct, relay, 
     false,
   );
   assert.equal(changed.isIdentityChanged, true);
-  assert.equal(changed.label, 'Identity changed');
+  assert.equal(changed.short, 'Identity changed');
   assert.match(changed.hint, /tower reported a change for mini/);
 
   const changedPaired = describeConnectionRoute(
@@ -552,6 +574,9 @@ allow = ["effect:read", "effect:exec"]
   assert.match(describePolicyRolePlain('helper', policy), /allows running commands/);
   assert.equal(roles.find((r) => r.name === 'owner').ownerStrength, true);
   assert.equal(roles.find((r) => r.name === 'observer').ownerStrength, false);
+  // One admin tool is a way to more, so the node asks for the owner's word there too.
+  const keeper = parsePolicyForInvite('[roles.keeper]\nallow = ["token.add"]\n');
+  assert.equal(extractInviteRoles(keeper, null, { tools: [{ name: 'token.add', effect: 'admin' }] })[0].ownerStrength, true);
 
   const summary = summarizeInvitedDeviceFleet(
     {
@@ -613,13 +638,13 @@ test('buildRelayedConnections attaches learn rejections and formats technical re
   assert.equal(byName.get('broken')?.learn_rejection?.code, 'malformed_endpoint');
 
   // Plain route line for relayed machine is short ("through tower").
-  assert.equal(describeConnectionRoute(byName.get('studio'), false).label, 'through tower');
+  assert.equal(describeConnectionRoute(byName.get('studio'), false).short, 'Through tower');
 
   // Technical details formats the rejection code, reason, and reporter.
   const tech = formatLearnRejectionTechnical(byName.get('studio').learn_rejection);
   assert.equal(
     tech,
-    'Direct route skipped (name_mismatch): studio calls itself someones-laptop. — reported by tower',
+    'Direct route skipped (name_mismatch): studio calls itself someones-laptop. (reported by tower)',
   );
   assert.equal(formatLearnRejectionTechnical(null), null);
 });
@@ -637,8 +662,7 @@ test('describeConnectionRoute and buildRelayedConnections never show Through or 
     false,
   );
   assert.equal(localRoute.kind, 'direct');
-  assert.equal(localRoute.label, 'This computer');
-  assert.equal(localRoute.isWarning, false);
+  assert.equal(localRoute.short, 'This computer');
 
   // Pending local name ("This computer") + fleet snapshot containing `this_node: true` ("studio"):
   // `studio` must never appear under relayed connections, and peer hops through `local` rewrite cleanly.
@@ -701,52 +725,72 @@ test('describeConnectionRoute and buildRelayedConnections never show Through or 
     resolvedRelayed.map((r) => [r.node, r.route_via]),
     [['pi', 'studio']],
   );
-  assert.equal(describeConnectionRoute(resolvedRelayed[0], false).label, 'through studio');
+  assert.equal(describeConnectionRoute(resolvedRelayed[0], false).short, 'Through studio');
 });
 
-test('formatIncomingDeviceSubtitle highlights unconfirmed devices as Pairing not finished', () => {
-  assert.equal(
-    formatIncomingDeviceSubtitle(
-      {
-        id: '0123456789abcdef0123456789abcdef',
-        name: 'My phone',
-        principal: 'device:my-phone',
-        role: 'operator',
-        unconfirmed: true,
-      },
-      { technical: false, relativeTime: '2m ago' },
-    ),
-    'Pairing not finished · paired 2m ago',
-  );
-  assert.equal(
-    formatIncomingDeviceSubtitle(
-      {
-        id: '0123456789abcdef0123456789abcdef',
-        name: 'My phone',
-        principal: 'device:my-phone',
-        role: 'operator',
-        unconfirmed: true,
-      },
-      { technical: true, relativeTime: '2m ago' },
-    ),
-    'Pairing not finished · device:my-phone · operator · paired 2m ago',
-  );
-  // Confirmed devices (or entries from older machines omitting `unconfirmed`) keep normal wording.
-  assert.equal(
-    formatIncomingDeviceSubtitle(
-      {
-        name: 'My phone',
-        principal: 'device:my-phone',
-        role: 'operator',
-      },
-      {
-        roleDescriptions: { operator: 'view, edit, run commands and restart' },
-        technical: false,
-        relativeTime: '5m ago',
-      },
-    ),
-    'View, edit, run commands and restart · paired 5m ago',
-  );
+test('describeIncomingDevice says in a word how each device stands', () => {
+  const roleDescriptions = { operator: 'operate (read, change files, and run commands)' };
+  const kinds = [
+    [{ role: 'operator' }, 'ok', 'Operate', false],
+    [{ role: 'observer' }, 'ok', 'Look only', false],
+    [{ role: 'operator', unconfirmed: true }, 'unfinished', 'Pairing not finished', false],
+    [{ role: 'operator', quarantined: true, unconfirmed: true }, 'approve', 'Needs approval', true],
+    [{ role: 'nobody', status: 'conflicting role updates' }, 'conflict', 'Access disputed', true],
+    [{ role: 'operator', foreign: true }, 'foreign', 'Another Legion', false],
+    [{ role: 'operator', foreign: true, missing_home: true }, 'foreign', 'Left over', false],
+    [{ role: 'operator', status: 'not active here: no key' }, 'inactive', 'Not active', true],
+    [{ role: 'operator', local_only: true }, 'local_only', 'Operate', false],
+  ];
+  for (const [dev, kind, value, warn] of kinds) {
+    const state = describeIncomingDevice(dev, { roleDescriptions, node: 'tower' });
+    assert.deepEqual([state.kind, state.value, state.warn], [kind, value, warn]);
+    assert.ok(!/device\.[a-z]|legion /.test(state.explain), `${kind} names a command: ${state.explain}`);
+    assert.equal(Boolean(state.explain), kind !== 'ok');
+    // Whether this device may choose is not known here.
+    assert.ok(!/choose/i.test(state.explain), kind);
+  }
+});
+
+test('roles read as a title and what it means, in the words of the machine', () => {
+  assert.deepEqual(splitRoleDescription('look only (read status and files, change nothing)', 'observer'), {
+    title: 'Look only',
+    detail: 'Read status and files, change nothing',
+  });
+  assert.deepEqual(splitRoleDescription('operate (run commands — as strong as this account)', 'operator'), {
+    title: 'Operate',
+    detail: 'Run commands, as strong as this account',
+  });
+  assert.deepEqual(splitRoleDescription('', 'backup'), { title: 'Backup', detail: '' });
+  assert.equal(shortAccess('owner'), 'Everything');
+  assert.equal(shortAccess('nobody', { nobody: 'anything' }), 'No access');
+  assert.equal(shortAccess('backup'), 'Backup');
+});
+
+test('buildDeviceSetArgs sends only what changed, and owner access only when allowed', () => {
+  const device = { id: 'a'.repeat(32), name: 'phone', role: 'operator' };
+  assert.equal(buildDeviceSetArgs(device, { name: 'phone', role: 'operator' }), null);
+  assert.equal(buildDeviceSetArgs(device, { name: '  ', role: '' }), null);
+  assert.deepEqual(buildDeviceSetArgs(device, { name: 'spare', role: 'operator' }), {
+    id: device.id,
+    rename: 'spare',
+  });
+  const owner = { name: 'phone', role: 'owner', ownerStrength: true };
+  assert.deepEqual(buildDeviceSetArgs(device, owner), { id: device.id, role: 'owner' });
+  assert.deepEqual(buildDeviceSetArgs(device, { ...owner, allowOwner: true }), {
+    id: device.id,
+    role: 'owner',
+    allow_owner: true,
+  });
+});
+
+test('inviteTimeLeft counts down and ends; isOwnDevice needs an identity of its own', () => {
+  const now = Date.parse('2026-01-01T12:00:00Z');
+  assert.equal(inviteTimeLeft('2026-01-01T12:11:10Z', now), '12 min left');
+  assert.equal(inviteTimeLeft('2026-01-01T14:00:00Z', now), '2 h left');
+  assert.equal(inviteTimeLeft('2026-01-01T12:00:00Z', now), null);
+  assert.equal(inviteTimeLeft('', now), '');
+  assert.equal(isOwnDevice({ principal: 'device:phone' }, { principal: 'device:phone' }), true);
+  assert.equal(isOwnDevice({ principal: 'phone' }, { principal: 'phone' }), false);
 });
 
 test('isReservedNameConnection flags only a stored machine named local that the app marked', () => {

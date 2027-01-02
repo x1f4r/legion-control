@@ -47,8 +47,14 @@ pub const DEFAULT_CAPTURE_LIMIT: usize = 1024 * 1024;
 /// cancelled command tree.
 pub const DEFAULT_KILL_GRACE: Duration = Duration::from_secs(2);
 
-/// Maximum time to drain buffered output from pipes after the process tree has been killed.
-const POST_KILL_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+/// How long the readers wait in all for more output once the program and its tree are gone. A
+/// descendant that escaped on Unix can hold a pipe open. On Windows none outlives the job, so the end
+/// of the pipe always comes and may be late.
+const POST_KILL_DRAIN_TIMEOUT: Duration =
+    Duration::from_millis(if cfg!(windows) { 2000 } else { 200 });
+
+/// The most a pipe holds, and so the most a program that has ended can have left in one.
+const PIPE_CAPACITY: usize = 1024 * 1024;
 
 /// Which standard stream an [`OutputChunk`] arrived on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -468,8 +474,8 @@ pub(crate) async fn run_with_survivor(
         None
     };
 
-    let drain_stop = CancellationToken::new();
-    let _drain_guard = drain_stop.clone().drop_guard();
+    let ended = CancellationToken::new();
+    let _ended_guard = ended.clone().drop_guard();
     let raw_stdout = options.raw_stdout;
     let mut stdout_task = child.stdout().take().map(|pipe| {
         tokio::spawn(read_bounded_stream(
@@ -477,7 +483,7 @@ pub(crate) async fn run_with_survivor(
             options.capture_limit,
             OutputStream::Stdout,
             options.on_output.clone(),
-            drain_stop.clone(),
+            ended.clone(),
             raw_stdout,
         ))
     });
@@ -487,7 +493,7 @@ pub(crate) async fn run_with_survivor(
             options.capture_limit,
             OutputStream::Stderr,
             options.on_output.clone(),
-            drain_stop.clone(),
+            ended.clone(),
             false,
         ))
     });
@@ -539,20 +545,10 @@ pub(crate) async fn run_with_survivor(
         cleanup_after_direct_exit(&mut child, child_pid, options.kill_grace).await;
     }
 
-    // Phase 3: drain buffered pipe output within a time bound so any escaped descendant holding
-    // stdout/stderr open can never hang the caller.
-    let _ = tokio::time::timeout(
-        POST_KILL_DRAIN_TIMEOUT,
-        drain_pipes(
-            &mut stdout_task,
-            &mut stderr_task,
-            &mut stdout_captured,
-            &mut stderr_captured,
-        ),
-    )
-    .await;
-
-    drain_stop.cancel();
+    // Phase 3: have the readers take what is left in the pipes, however late they get to it. They
+    // stop by themselves, so any escaped descendant holding stdout/stderr open can never hang the
+    // caller.
+    ended.cancel();
     drain_pipes(
         &mut stdout_task,
         &mut stderr_task,
@@ -724,12 +720,14 @@ async fn drain_pipes(
     }
 }
 
+/// Reads until the end of the pipe. After `ended` it takes only what the program can have left in it:
+/// at most [`PIPE_CAPACITY`], waiting [`POST_KILL_DRAIN_TIMEOUT`] in all.
 async fn read_bounded_stream<R>(
     mut reader: R,
     limit: usize,
     stream: OutputStream,
     on_output: Option<ChunkCallback>,
-    stop: CancellationToken,
+    ended: CancellationToken,
     keep_raw: bool,
 ) -> (CapturedOutput, Vec<u8>)
 where
@@ -738,38 +736,45 @@ where
     let mut capture = BoundedCapture::new(limit);
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
+    let mut patience = POST_KILL_DRAIN_TIMEOUT;
+    let mut left = PIPE_CAPACITY;
 
-    loop {
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => break,
-            read_res = reader.read(&mut buf) => {
-                match read_res {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let chunk = &buf[..n];
-                        if keep_raw {
-                            let room = limit.saturating_sub(raw.len());
-                            if room > 0 {
-                                raw.extend_from_slice(&chunk[..room.min(chunk.len())]);
-                            }
-                            capture.total_bytes = capture.total_bytes.saturating_add(chunk.len() as u64);
-                            if chunk.len() > room {
-                                capture.truncated = true;
-                            }
-                        } else {
-                            capture.push(chunk);
-                        }
-                        if let Some(ref cb) = on_output {
-                            cb(OutputChunk {
-                                stream,
-                                bytes: chunk.to_vec(),
-                            });
-                        }
-                    }
-                    Err(_) => break,
-                }
+    while left > 0 {
+        let read = if ended.is_cancelled() {
+            let asked = Instant::now();
+            // It looks for output before it looks at the time, so what is there is always taken.
+            let read = tokio::time::timeout(patience, reader.read(&mut buf)).await;
+            patience = patience.saturating_sub(asked.elapsed());
+            let Ok(read) = read else { break };
+            left = left.saturating_sub(*read.as_ref().unwrap_or(&0));
+            read
+        } else {
+            tokio::select! {
+                read = reader.read(&mut buf) => read,
+                () = ended.cancelled() => continue,
             }
+        };
+        let chunk = match read {
+            Ok(0) | Err(_) => break,
+            Ok(n) => &buf[..n],
+        };
+        if keep_raw {
+            let room = limit.saturating_sub(raw.len());
+            if room > 0 {
+                raw.extend_from_slice(&chunk[..room.min(chunk.len())]);
+            }
+            capture.total_bytes = capture.total_bytes.saturating_add(chunk.len() as u64);
+            if chunk.len() > room {
+                capture.truncated = true;
+            }
+        } else {
+            capture.push(chunk);
+        }
+        if let Some(ref cb) = on_output {
+            cb(OutputChunk {
+                stream,
+                bytes: chunk.to_vec(),
+            });
         }
     }
 

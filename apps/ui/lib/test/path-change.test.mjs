@@ -62,6 +62,12 @@ test('pathMatchesTarget and rewriteMatchedPath enforce separator boundaries and 
   );
 });
 
+test('a backslash at the end of a Unix name stays', () => {
+  assert.equal(rewriteMatchedPath('/home/me/a', '/home/me/a', '/home/me/odd\\'), '/home/me/odd\\');
+  assert.equal(rewriteMatchedPath('/home/me/a/b', '/home/me/a', '/home/me/odd\\', true), '/home/me/odd\\/b');
+  assert.equal(rewriteMatchedPath('~\\a\\b', '~\\a', '~\\c\\', true), '~\\c\\b');
+});
+
 test('applyPathChange updates recents, recent destinations, view modes, resume positions, music, and route', () => {
   const storage = makeMemoryStorage();
   recordRecentFile(storage, {

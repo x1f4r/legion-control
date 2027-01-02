@@ -1,39 +1,84 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  describeDryRunSummary,
+  awayReasons,
+  machineStanding,
+  combineActivity,
   describePlainPermissions,
   describeRolePlain,
+  deviceTransferProblem,
   formatActivityDuration,
-  formatActivitySubtitle,
-  formatCommandMeta,
-  formatDeviceTransferSubtitle,
+  formatClock,
+  formatDay,
   formatDeviceTransferTitle,
-  formatInviteValidity,
-  formatMachineDetailSubtitle,
-  formatMachineStatusPhrase,
   formatMachinesHeaderSubtitle,
+  formatMoment,
+  formatPastLine,
+  formatPastTransferLine,
+  formatTransferAmount,
   formatTransferEta,
-  formatTransferJobSubtitle,
+  formatTransferFiles,
   friendlyDeviceTransferState,
   friendlyJobName,
+  shortLine,
   friendlyJobState,
   groupActivity,
-  plainRefusalParts,
   transferProgressPct,
 } from '../activity.js';
 
-test('friendlyJobName hides raw commands and preserves meaningful names', () => {
+test('friendlyJobName keeps the name someone gave and else says the program, never its arguments', () => {
   assert.equal(friendlyJobName({ name: 'Photo backup', command: 'rsync -a photos/ nas:' }), 'Photo backup');
   assert.equal(friendlyJobName({ name: 'Build', command: 'cargo build --release' }), 'Build');
   assert.equal(friendlyJobName({ name: 'proj:website:tests', command: 'npm test' }), 'Tests for website');
   assert.equal(friendlyJobName({ project: 'website', task: 'tests' }), 'Tests for website');
   assert.equal(friendlyJobName({ tool: 'power.restart' }), 'Restart');
-  // Auto-generated shell/program names fall back to "Command".
-  assert.equal(friendlyJobName({ name: 'sh', command: 'sh -c "sleep 30"' }), 'Command');
-  assert.equal(friendlyJobName({ name: 'sleep', command: 'sleep 600' }), 'Command');
-  assert.equal(friendlyJobName({ name: 'for', command: 'for i in 1 2 3; do echo tick; done' }), 'Command');
-  assert.equal(friendlyJobName({ command: 'echo hi' }), 'Command');
+  assert.equal(friendlyJobName({ name: 'sleep', command: 'sleep 600' }), 'sleep');
+  assert.equal(friendlyJobName({ command: '/usr/bin/mysql --password=secret' }), 'mysql');
+  assert.equal(friendlyJobName({ name: 'TOKEN=secret', command: 'TOKEN=secret sudo deploy.sh now' }), 'deploy.sh');
+  for (const command of ['for f in *; do rm $f; done', '"$SECRET" run', '$(cat secret)', '']) {
+    assert.equal(friendlyJobName({ command }), 'Command');
+  }
+  assert.equal(friendlyJobName({ name: 'sh' }), 'sh');
+  assert.equal(friendlyJobName({}), 'Command');
+});
+
+test('friendlyJobName never shows a piece of a value, neither from the command nor from the name its machine made of it', () => {
+  // The machine takes the end of the first word.
+  const cases = [
+    ["NOTE='one", "NOTE='one two three' make"],
+    ['PASS="a', 'PASS="a secret b" run'],
+    ['PW=a\\', 'PW=a\\ secret make'],
+    ['Secret', 'TOKEN=abc/Secret "$X"'],
+    ["Secret'", "TOKEN='abc/Secret' make"],
+    ['x', "TOKEN='abc/Secret/x y' make"],
+    ['Secret…', `TOKEN='abc/Secret${'x'.repeat(80)} y' make`],
+    ['Secret', `TOKEN='${'x'.repeat(190)}…`],
+    ['X=$(cat', 'X=$(cat secret) make'],
+    ['X=`cat', 'X=`cat secret` make'],
+    ['PASS=abc;make', 'PASS=abc;make secret'],
+    ['PASS=a', 'PASS=a\u00a0secret make'],
+    ['secret', 'my-token=abc/secret run'],
+    ['2FA=12', '2FA=12 secret'],
+    ['PASS=', 'PASS= secret'],
+  ];
+  for (const [name, command] of cases) {
+    assert.equal(friendlyJobName({ name, command }), 'Command', command);
+    assert.equal(friendlyJobName({ command }), 'Command', command);
+  }
+  // What follows can be one word of several, as the machine joins the words of a call with spaces.
+  assert.equal(friendlyJobName({ name: 'env', command: 'env PASS=one two make' }), 'env');
+  assert.equal(friendlyJobName({ name: 'sudo', command: 'sudo -p/my/secret make' }), 'sudo');
+  // A name someone gave stays, and a plain value hides nothing.
+  assert.equal(friendlyJobName({ name: 'Nightly', command: "PASS='a b' run" }), 'Nightly');
+  assert.equal(friendlyJobName({ name: 'backup', command: 'C:\\Tools\\backup.exe /all' }), 'backup');
+  assert.equal(friendlyJobName({ name: 'A=1', command: 'A=1 B=x/y:z ~/bin/run.sh all' }), 'run.sh');
+});
+
+test('shortLine cuts a long command in the middle', () => {
+  assert.equal(shortLine('make \\\n  all', 60), 'make \\ all');
+  const long = shortLine(`rsync -a ${'photos/'.repeat(20)} nas:/volume1/photos/2024`, 60);
+  assert.match(long, /^rsync -a photos.*….*photos\/2024$/);
+  assert.ok(long.length <= 60);
 });
 
 test('friendlyJobState uses plain words by default and exit codes in technical mode', () => {
@@ -48,75 +93,88 @@ test('friendlyJobState uses plain words by default and exit codes in technical m
   assert.deepEqual(friendlyJobState({ state: 'cancelled' }, true), { label: 'cancelled', cls: '' });
 });
 
-test('groupActivity buckets into Running now, Today, Yesterday, and Earlier', () => {
-  const now = new Date('2026-06-15T14:00:00').getTime();
-  const items = [
-    { id: '1', state: 'running', created: new Date('2026-06-15T13:00:00').toISOString() },
-    { id: '2', state: 'succeeded', finished: new Date('2026-06-15T12:00:00').toISOString() },
-    { id: '3', state: 'succeeded', finished: new Date('2026-06-14T18:00:00').toISOString() },
-    { id: '4', state: 'failed', finished: new Date('2026-06-10T09:00:00').toISOString() },
-  ];
-  const groups = groupActivity(items, now);
-  assert.deepEqual(
-    groups.map((g) => g.label),
-    ['Running now', 'Today', 'Yesterday', 'Earlier'],
+test('groupActivity puts what runs first and the past under its day', () => {
+  const now = new Date('2026-06-15T14:00:00').getTime(); // a Monday
+  const at = (iso) => new Date(iso).toISOString();
+  const groups = groupActivity(
+    [
+      { id: 'old', state: 'failed', finished: at('2026-05-03T09:00:00') },
+      { id: 'run', state: 'running', created: at('2026-06-14T13:00:00') },
+      { id: 'noon', state: 'succeeded', finished: at('2026-06-15T12:00:00') },
+      { id: 'one', state: 'succeeded', finished: at('2026-06-15T13:00:00') },
+      { id: 'yesterday', state: 'succeeded', finished: at('2026-06-14T18:00:00') },
+      { id: 'week', state: 'failed', finished: at('2026-06-10T09:00:00') },
+      { id: 'year', state: 'succeeded', finished: at('2025-06-10T09:00:00') },
+      // A machine whose clock runs ahead has done nothing tomorrow.
+      { id: 'ahead', state: 'succeeded', finished: at('2026-06-16T09:00:00') },
+    ],
+    now,
   );
-  assert.equal(groups[0].items[0].id, '1');
-  assert.equal(groups[1].items[0].id, '2');
-  assert.equal(groups[2].items[0].id, '3');
-  assert.equal(groups[3].items[0].id, '4');
+  assert.deepEqual(
+    groups.map((g) => [g.label, g.items.map((i) => i.id)]),
+    [
+      ['Running now', ['run']],
+      ['Today', ['ahead', 'one', 'noon']],
+      ['Yesterday', ['yesterday']],
+      ['Wednesday', ['week']],
+      ['3 May', ['old']],
+      ['10 June 2025', ['year']],
+    ],
+  );
+  assert.deepEqual(groupActivity([], now), []);
 });
 
-test('formatActivityDuration and formatActivitySubtitle switch cleanly between plain and technical', () => {
-  assert.equal(formatActivityDuration(3.1, false), 'took 3 seconds');
+test('this device\'s own transfers join the list in the words of a job', () => {
+  const rows = combineActivity(
+    [{ id: 'j', state: 'running' }],
+    ['queued', 'paused', 'cancelling', 'done', 'failed', 'cancelled'].map((state) => ({ id: state, state })),
+  );
+  assert.deepEqual(
+    rows.map((r) => r.state),
+    ['running', 'running', 'running', 'running', 'succeeded', 'failed', 'cancelled'],
+  );
+  assert.equal(rows[1]._transfer.id, 'queued');
+});
+
+test('a past row says when, where, and how long only when that is worth saying', () => {
+  assert.equal(formatActivityDuration(3.1, false), 'took 3 s');
+  assert.equal(formatActivityDuration(0.2, false), 'took under 1 s');
   assert.equal(formatActivityDuration(3.1, true), '3.1 s');
-  assert.equal(formatActivityDuration(124, false), 'took 2 minutes');
+  assert.equal(formatActivityDuration(124, false), 'took 2 min');
   assert.equal(formatActivityDuration(124, true), '2 min 4 s');
 
-  const now = Date.parse('2026-06-15T14:00:00Z');
-  const job = {
-    machine: 'studio',
-    state: 'succeeded',
-    created: '2026-06-15T12:00:00Z',
-    finished: '2026-06-15T12:00:03.100Z',
-    duration_s: 3.1,
-  };
-  assert.equal(
-    formatActivitySubtitle(job, { technical: false, nowMs: now }),
-    'studio · 2 hours ago · took 3 seconds',
-  );
-  assert.equal(
-    formatActivitySubtitle(job, { technical: true, nowMs: now }),
-    'studio · 2 hours ago · 3.1 s',
-  );
+  const job = { machine: 'studio', state: 'succeeded', created: '2026-06-15T12:00:00Z', finished: '2026-06-15T12:00:03.100Z', duration_s: 3.1 };
+  const clock = formatClock(job.finished);
+  assert.equal(formatPastLine(job), `${clock} on studio`);
+  assert.equal(formatPastLine(job, { technical: true }), `${clock} on studio, 3.1 s`);
+  assert.equal(formatPastLine({ ...job, duration_s: 124 }), `${clock} on studio, took 2 min`);
+  assert.equal(formatPastLine({ ...job, duration_s: 124 }, { includeMachine: false }), `${clock}, took 2 min`);
+  assert.equal(formatPastLine({ ...job, state: 'cancelled', duration_s: 124 }), `${clock} on studio`);
+  assert.equal(formatPastLine({ ...job, kind: 'transfer' }), `${clock} from studio`);
 });
 
-test('machine status phrases and header subtitle read in plain words', () => {
-  const now = 1_700_000_000_000;
-  assert.equal(formatMachineStatusPhrase({ reachable: true, busy: false, runningJobs: 0 }), 'Idle');
-  assert.equal(
-    formatMachineStatusPhrase({ reachable: true, busy: true, runningJobs: 2 }),
-    'Busy · 2 things running',
-  );
-  assert.equal(
-    formatMachineStatusPhrase({
-      reachable: true,
-      busy: true,
-      runningJobs: 0,
-      busyReasons: [{ source: 'rule', name: 'agents', detail: '2 running' }],
-    }),
-    'Busy · agents',
-  );
-  assert.equal(
-    formatMachineStatusPhrase({ reachable: false, lastSeenAt: now - 14 * 86_400_000 }, now),
-    'Last on 14 days ago',
-  );
-  assert.equal(formatMachineStatusPhrase({ reachable: false, lastSeenAt: null }, now), 'Off');
+test('days and moments read as a person says them', () => {
+  const now = new Date('2026-06-15T14:00:00').getTime();
+  const clock = formatClock(new Date('2026-06-15T09:30:00').getTime());
+  assert.equal(formatDay(new Date('2026-06-14T23:59:00').getTime(), now), 'Yesterday');
+  assert.equal(formatMoment(new Date('2026-06-15T09:30:00').getTime(), now), clock);
+  assert.equal(formatMoment(new Date('2026-06-14T09:30:00').getTime(), now), `yesterday ${clock}`);
+  assert.equal(formatMoment(new Date('2026-06-10T09:30:00').getTime(), now), `Wednesday ${clock}`);
+  assert.equal(formatMoment(new Date('2026-05-03T09:30:00').getTime(), now), `3 May, ${clock}`);
+  assert.equal(formatMoment('nonsense', now), '');
+});
 
-  assert.equal(
-    formatMachineDetailSubtitle({ reachable: true, busy: true, sys: { uptime_s: 11 * 3600 } }),
-    'Busy · on for 11 hours',
-  );
+test('why nothing comes from machines is said for each reason, and a refusal is never called off', () => {
+  const off = { status: 'offline', reachable: false };
+  const machines = [
+    { ...off, name: 'laptop' }, { ...off, name: 'nas' }, { ...off, name: 'pi', error: { code: 'denied' } },
+    { name: 'attic', reachable: true, unanswered: true }, { name: 'tower', reachable: true }, { name: 'studio', status: 'asking', asking: true },
+  ];
+  assert.deepEqual(machines.map(machineStanding), ['off', 'off', 'refused', 'silent', 'on', 'asking']);
+  assert.deepEqual(awayReasons(machines), ['laptop and nas are off', 'attic is not reachable', 'pi refused this device']);
+});
+
+test('the header subtitle reads in plain words', () => {
   assert.equal(
     formatMachinesHeaderSubtitle([
       { reachable: true },
@@ -128,7 +186,7 @@ test('machine status phrases and header subtitle read in plain words', () => {
   );
 });
 
-test('describePlainPermissions and formatCommandMeta summarize cleanly', () => {
+test('describePlainPermissions summarizes cleanly', () => {
   const tools = [
     { name: 'sys.info', effect: 'read' },
     { name: 'fs.write', effect: 'write' },
@@ -154,61 +212,25 @@ test('describePlainPermissions and formatCommandMeta summarize cleanly', () => {
     ),
     'May do everything',
   );
-  assert.equal(formatCommandMeta({ exitCode: 0, durationMs: 38 }, false), 'Finished · 38 ms');
-  assert.equal(formatCommandMeta({ exitCode: 0, durationMs: 38 }, true), 'exit 0 · 38 ms');
+  // Before the list of tools is read, only the role says something.
+  const names = tools.map((t) => t.name);
+  assert.equal(describePlainPermissions({ role: 'owner', tools: names }, []), 'May do everything');
+  assert.equal(describePlainPermissions({ role: 'operator', tools: names }, []), '');
 });
 
-test('wakePending phrases, dry-run summaries, refusal splitting, and invite copy read plainly', () => {
-  assert.equal(
-    formatMachineStatusPhrase({ reachable: false, lastSeenAt: null }, Date.now(), { wakePending: true }),
-    'Wake sent · waiting for it to answer',
-  );
-  assert.equal(
-    formatMachineDetailSubtitle({ reachable: false, lastSeenAt: null }, Date.now(), { wakePending: true }),
-    'Wake sent · waiting for it to answer',
-  );
-  assert.equal(
-    formatMachineStatusPhrase({ reachable: true, busy: false, runningJobs: 0 }, Date.now(), { wakePending: true }),
-    'Idle',
-  );
-
-  assert.equal(describeDryRunSummary('power.sleep', 'tower'), 'tower would go to sleep.');
-  assert.equal(
-    describeDryRunSummary('power.restart', 'tower', { into: 'windows' }),
-    'tower would restart into Windows.',
-  );
-  assert.equal(describeDryRunSummary('power.shutdown', 'tower'), 'tower would switch off.');
-  assert.equal(
-    describeDryRunSummary('power.wake', 'tower', { machine: 'laptop' }),
-    'A wake signal would be sent to laptop.',
-  );
-
-  const busyCheckRefusal = plainRefusalParts({
-    message: 'node.toml does not say what keeps this machine busy. Add busy = "none" or a probe.',
-    hint: 'Edit node.toml to configure busy detection.',
-  });
-  assert.equal(busyCheckRefusal.first, 'this machine does not have a busy check set up yet.');
-  assert.match(busyCheckRefusal.detailMessage, /node\.toml/);
-  assert.match(busyCheckRefusal.detailHint, /busy detection/);
-
-  const genericRefusal = plainRefusalParts({
-    message: 'Refused to power.sleep: agents is busy. Wait for it to finish.',
-    hint: 'Pass force = true to override.',
-  });
-  assert.equal(genericRefusal.first, 'agents is busy.');
-  assert.match(genericRefusal.detailMessage, /Wait for it to finish/);
-
+test('roles read plainly', () => {
   assert.equal(describeRolePlain('owner'), 'do everything on this machine');
   assert.equal(describeRolePlain('operator'), 'do everything except change permissions');
   assert.equal(describeRolePlain('observer'), 'look only');
-  assert.equal(formatInviteValidity(15), '15 minutes');
-  assert.equal(formatInviteValidity(60), '1 hour');
-  assert.equal(formatInviteValidity(1440), '1 day');
 });
 
 test('transfer job and device transfer formatting uses plain words by default and paths in technical mode', () => {
   assert.equal(transferProgressPct({ bytes_done: 498_000_000, bytes_total: 1_200_000_000 }), 42);
-  assert.equal(formatTransferEta(498_000_000, 1_200_000_000, 12_000_000), 'about 1 minute left');
+  assert.equal(formatTransferEta(498_000_000, 1_200_000_000, 12_000_000), '1 min left');
+  assert.equal(formatTransferEta(0, 220, 10), '25 s left');
+  assert.equal(formatTransferEta(0, 20, 10), 'Almost done');
+  assert.equal(formatTransferEta(0, 48_000, 10), '1 h 20 min left');
+  assert.equal(formatTransferEta(0, 220, 0), '');
 
   const runningTransfer = {
     kind: 'transfer',
@@ -218,7 +240,11 @@ test('transfer job and device transfer formatting uses plain words by default an
     progress: { bytes_done: 498_000_000, bytes_total: 1_200_000_000, rate: 12_000_000 },
   };
   assert.equal(friendlyJobName(runningTransfer), 'Copying Arrival.mp4 to pi');
-  assert.match(formatTransferJobSubtitle(runningTransfer, { technical: false }), /tower .* 1\.2 GB .* about 1 minute left/);
+  assert.equal(formatTransferAmount(runningTransfer.progress), '498 MB of 1.2 GB');
+  assert.equal(formatTransferAmount(runningTransfer.progress, true), '498000000 of 1200000000 B');
+  assert.equal(formatTransferAmount({ bytes_done: 498_000_000 }), '498 MB');
+  assert.equal(formatTransferFiles({ files_done: 2, files_total: 6 }), '2 of 6 files');
+  assert.equal(formatTransferFiles({ files_done: 0, files_total: 1 }), '');
 
   const doneDl = {
     id: 'dt-1',
@@ -234,10 +260,15 @@ test('transfer job and device transfer formatting uses plain words by default an
     canOpen: true,
   };
   assert.equal(formatDeviceTransferTitle(doneDl, false), 'Downloaded Tickets.pdf');
-  assert.equal(formatDeviceTransferSubtitle(doneDl, { deviceNoun: 'phone', technical: false }), 'To this phone · tap to open');
-  assert.deepEqual(friendlyDeviceTransferState(doneDl, false), { label: 'Finished', cls: 'done' });
+  const clock = formatClock('2026-06-15T12:00:00Z');
+  const finished = { ...doneDl, finished: '2026-06-15T12:00:00Z' };
+  assert.equal(formatPastTransferLine(finished), `${clock} from tower, 310 KB`);
+  assert.equal(formatPastTransferLine({ ...finished, direction: 'upload' }), `${clock}, 310 KB`);
+  assert.equal(deviceTransferProblem(doneDl), '');
+  // What simply finished has no word.
+  assert.deepEqual(friendlyDeviceTransferState(doneDl, false), { label: '', cls: 'done' });
   assert.match(formatDeviceTransferTitle(doneDl, true), /tower:\/home\/me\/Tickets\.pdf/);
-  assert.match(formatDeviceTransferSubtitle(doneDl, { technical: true }), /310000 B/);
+  assert.match(formatPastTransferLine(finished, true), /310000 B/);
 
   const runningDl = {
     direction: 'download',
@@ -248,6 +279,7 @@ test('transfer job and device transfer formatting uses plain words by default an
   };
   assert.equal(formatDeviceTransferTitle(runningDl, false), 'Downloading Beach.mp4');
   assert.deepEqual(friendlyDeviceTransferState(runningDl, false), { label: '25%', cls: 'running' });
+  assert.equal(friendlyDeviceTransferState({ ...runningDl, machine: 'tower', waiting: true }).label, 'Waiting for tower');
 
   const cancellingDl = {
     direction: 'download',
@@ -255,9 +287,9 @@ test('transfer job and device transfer formatting uses plain words by default an
     state: 'cancelling',
     error: { code: 'failed', message: 'Could not remove Beach.mp4: file in use.' },
   };
-  assert.equal(formatDeviceTransferTitle(cancellingDl, false), 'Cancelling Beach.mp4');
+  assert.equal(formatDeviceTransferTitle(cancellingDl, false), 'Download Beach.mp4');
   assert.equal(
-    formatDeviceTransferSubtitle(cancellingDl, { deviceNoun: 'computer', technical: false }),
+    deviceTransferProblem(cancellingDl, { deviceNoun: 'computer', technical: false }),
     'Could not remove Beach.mp4: file in use.',
   );
   assert.deepEqual(friendlyDeviceTransferState(cancellingDl, false), { label: 'Cancelling', cls: 'failed' });
@@ -266,20 +298,28 @@ test('transfer job and device transfer formatting uses plain words by default an
     cls: '',
   });
   assert.equal(
-    formatDeviceTransferSubtitle({ ...cancellingDl, error: null }, { deviceNoun: 'phone', technical: false }),
-    'Removing partial files…',
+    deviceTransferProblem({ ...cancellingDl, error: null }, { deviceNoun: 'phone', technical: false }),
+    'Removing what was copied.',
   );
+  assert.equal(deviceTransferProblem({ ...cancellingDl, direction: 'upload', error: null }), '', 'what was sent stays');
+  const unread = { code: 'failed', message: 'The file to upload could no longer be read.' };
+  const failedUl = { direction: 'upload', name: 'a', machine: 'tower', state: 'failed', error: unread };
+  assert.equal(deviceTransferProblem(failedUl), unread.message, 'the file is not on tower');
+  const inPart = { direction: 'upload', name: 'Trip', finished: '2026-07-01T14:16:00', unsent: { names: [], count: 22, total: 40 } };
+  for (const state of ['cancelled', 'failed']) assert.match(formatPastTransferLine({ ...inPart, state }), /, 18 of 40 sent$/);
+  assert.match(formatPastTransferLine({ ...inPart, state: 'failed', unsure: true }), /, at least 18 of 40 sent$/);
+  assert.match(formatPastTransferLine({ ...inPart, state: 'cancelled', unsent: null, unsure: true }), /, may have arrived$/);
   const cancellingProtocolErr = {
     ...cancellingDl,
     error: { code: 'unknown_tool', message: 'Unknown tool: fs.remove', machine: 'studio' },
   };
-  const plainCancelErr = formatDeviceTransferSubtitle(cancellingProtocolErr, {
+  const plainCancelErr = deviceTransferProblem(cancellingProtocolErr, {
     deviceNoun: 'phone',
     technical: false,
   });
   assert.ok(!plainCancelErr.includes('fs.remove'), `Cancelling error must use plain formatting: ${plainCancelErr}`);
   assert.match(
-    formatDeviceTransferSubtitle(cancellingProtocolErr, { deviceNoun: 'phone', technical: true }),
+    deviceTransferProblem(cancellingProtocolErr, { deviceNoun: 'phone', technical: true }),
     /fs\.remove/,
   );
 });

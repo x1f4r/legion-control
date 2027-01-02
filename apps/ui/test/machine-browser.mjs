@@ -49,8 +49,8 @@ browserTest(
 
       await page.goto(`${server.url}/?mock=minimal#/machines/pi`, { waitUntil: 'domcontentloaded' });
       await page.getByText('Nothing much is running.').waitFor({ timeout: 10_000 });
-      assert.equal(await page.locator('.gauge').count(), 0, 'Minimal machine must render zero empty meters');
-      assert.equal(await page.locator('p.label', { hasText: /^Now$/ }).count(), 0, 'Now heading omitted when no rows exist');
+      assert.equal(await page.locator('.ov-line, .meter, .trace').count(), 0, 'Minimal machine must render zero empty meters');
+      assert.equal(await page.locator('.label', { hasText: /^Now$/ }).count(), 0, 'Now heading omitted when no rows exist');
       assert.equal(await page.locator('.machine-state').count(), 0, 'Phone already shows state in header subtitle');
       assert.equal(await page.locator('dt', { hasText: 'Status' }).count(), 0, 'About must not repeat Status');
       await captureShot(page, 'phone-minimal-overview');
@@ -154,7 +154,7 @@ browserTest(
 
       await deskPage.goto(`${server.url}/?mock=amber#/machines/tower`, { waitUntil: 'domcontentloaded' });
       await deskPage.locator('.ov-strip', { hasText: /running hot/ }).waitFor({ timeout: 10_000 });
-      await deskPage.locator('.machine-state', { hasText: 'Busy · on for 11 hours' }).waitFor();
+      await deskPage.locator('.machine-state', { hasText: 'Busy, on for 11 hours' }).waitFor();
       // Wide is a table: the figure sits in the Processor column, not in a line of words.
       await deskPage.locator('button.ov-prog', { hasText: 'rustc' }).locator('.ov-cell[data-col="cpu"]', { hasText: '62%' }).waitFor();
       await captureShot(deskPage, 'desktop-overview-busy');
@@ -174,6 +174,8 @@ browserTest(
       await captureShot(deskPage, 'desktop-program-still-running');
       await deskSheet.getByRole('button', { name: 'Close' }).click();
       await deskSheet.waitFor({ state: 'hidden' });
+      // The sheet's step back in the history must be over, or it takes the next address away again.
+      await deskPage.waitForFunction(() => !history.state);
 
       await deskPage.goto(`${server.url}/?mock#/machines/studio`, { waitUntil: 'domcontentloaded' });
       await deskPage.getByText('Battery').waitFor({ timeout: 10_000 });
@@ -256,7 +258,7 @@ browserTest(
 
       const sheet = page.locator('.sheet');
       await sheet.waitFor();
-      await sheet.getByRole('heading', { name: 'laptop is off.' }).waitFor();
+      await sheet.getByRole('heading', { name: 'laptop is off' }).waitFor();
       await sheet.getByText('Then: open laptop').waitFor();
       await captureShot(page, 'phone-wake-prompt');
 
@@ -264,7 +266,6 @@ browserTest(
       await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
       await sheet.locator('.wake-elapsed', { hasText: '0:00' }).waitFor();
       await sheet.getByRole('button', { name: 'Stop waiting' }).waitFor();
-      await sheet.getByText('The wake signal has already been sent.').waitFor();
       await page.evaluate(() => window.__LEGION_TEST_WAKE_CLOCK__.advance(3000));
       await sheet.locator('.wake-elapsed', { hasText: '0:03' }).waitFor();
       await captureShot(page, 'phone-wake-waking');
@@ -284,7 +285,7 @@ browserTest(
       await page.evaluate(() => window.__LEGION_TEST_WAKE_CLOCK__.advance(180_000));
       await sheet.getByRole('heading', { name: 'laptop did not answer' }).waitFor({ timeout: 5_000 });
       await sheet
-        .getByText('It has been 3 minutes. It may need longer to start, or waking it may not be working.')
+        .getByText('It may need longer than 3 minutes, or waking it may not work.')
         .waitFor({ timeout: 5_000 });
       await sheet.getByRole('button', { name: 'Try again' }).waitFor();
       await captureShot(page, 'phone-wake-timeout');
@@ -313,7 +314,94 @@ browserTest(
       await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
       await sheet.getByRole('button', { name: 'Stop waiting' }).click();
       await sheet.waitFor({ state: 'hidden' });
-      await page.locator('.machine.off', { hasText: 'laptop' }).getByText('Wake sent · waiting for it to answer').waitFor();
+      await page.locator('.machine.off', { hasText: 'laptop' }).getByText('Waking…').waitFor();
+
+      // 4e. A command waits where it was typed: once, also after coming back, until it ran.
+      const line = page.getByRole('textbox', { name: 'Command' });
+      const runs = page.locator('.run-cmd', { hasText: 'echo hello' });
+      const advance = (ms) => page.evaluate((n) => window.__LEGION_TEST_WAKE_CLOCK__.advance(n), ms);
+      const begin = async () => {
+        await page.goto('about:blank');
+        await page.goto(`${server.url}/?mock=wake-ticks=2#/machines/laptop/command`, { waitUntil: 'domcontentloaded' });
+        await line.fill('echo hello');
+        await line.press('Enter');
+        await sheet.getByRole('button', { name: 'Wake it and continue' }).click();
+        await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
+      };
+      const waits = page.getByText('Runs when laptop is on, even if you leave this screen');
+      const escape = async () => {
+        await page.keyboard.press('Escape');
+        await sheet.waitFor({ state: 'hidden' });
+        await page.waitForFunction(() => !window.history.state?.legionDialog);
+      };
+      await begin();
+      await escape();
+      await waits.waitFor();
+      assert.equal(await page.getByRole('button', { name: 'Run', exact: true }).count(), 0);
+      await line.press('Enter');
+      await page.evaluate(() => { window.location.hash = '#/activity'; });
+      await page.locator('header.top h1', { hasText: 'Activity' }).waitFor();
+      await page.evaluate(() => { window.location.hash = '#/machines/laptop/command'; });
+      await waits.waitFor();
+      await captureShot(page, 'phone-wake-command-waits');
+      await advance(6_000);
+      await runs.waitFor();
+      await waits.waitFor({ state: 'hidden' });
+      assert.equal(await runs.count(), 1, 'a command that waited must run once');
+
+      // "Stop waiting" and Cancel both call it off.
+      for (const how of ['Stop waiting', 'Cancel']) {
+        await begin();
+        if (how === 'Cancel') await escape();
+        await page.getByRole('button', { name: how, exact: true }).click();
+        await page.getByRole('button', { name: 'Run', exact: true }).waitFor();
+        await advance(9_000);
+        assert.equal(await runs.count(), 0, `${how} must call the command off`);
+      }
+
+      // 4f. A tool form waits with what was filled in.
+      await page.goto('about:blank');
+      await page.goto(`${server.url}/?mock=wake-ticks=2#/actions/copy`, { waitUntil: 'domcontentloaded' });
+      await page.locator('#arg-to').fill('laptop:/home/me/');
+      await page.getByRole('button', { name: 'Run', exact: true }).click();
+      await page.locator('#arg-from[aria-invalid="true"]:focus').fill('tower:/home/me/notes.txt');
+      assert.equal(await page.locator('.field-err').count(), 0);
+      await page.getByRole('button', { name: 'Run', exact: true }).click();
+      await sheet.getByRole('button', { name: 'Wake it and continue' }).click();
+      await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
+      await escape();
+      await waits.waitFor();
+      await page.evaluate(() => { window.location.hash = '#/activity'; });
+      await waits.waitFor({ state: 'hidden' });
+      await page.evaluate(() => { window.location.hash = '#/actions/copy'; });
+      await waits.waitFor();
+      assert.equal(await page.locator('#arg-from').inputValue(), 'tower:/home/me/notes.txt');
+      await advance(6_000);
+      await page.locator('dl.kv').first().waitFor();
+      await page.getByRole('button', { name: 'Run', exact: true }).waitFor();
+
+      // Cancel there is not a press on the Run that takes its place.
+      await page.goto('about:blank');
+      await page.goto(`${server.url}/?mock=wake-never#/actions/copy`, { waitUntil: 'domcontentloaded' });
+      await page.locator('#arg-from').fill('tower:/home/me/notes.txt');
+      await page.locator('#arg-to').fill('laptop:/home/me/');
+      await page.getByRole('button', { name: 'Run', exact: true }).click();
+      await sheet.getByRole('button', { name: 'Wake it and continue' }).click();
+      await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
+      await escape();
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await page.getByRole('button', { name: 'Run', exact: true }).waitFor();
+      await page.waitForTimeout(200);
+      assert.equal(await sheet.count(), 0, 'Cancel must not start it again');
+      // The machine is still waking, so nothing asks whether to wake it.
+      await page.getByRole('button', { name: 'Run', exact: true }).click();
+      await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
+      await sheet.getByRole('button', { name: 'Stop waiting' }).click();
+      await sheet.waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => !window.history.state?.legionDialog);
+      await page.evaluate(() => { window.location.hash = '#/files'; });
+      await page.locator('main .row', { hasText: 'laptop' }).last().click();
+      await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
 
       await ctx.close();
     }

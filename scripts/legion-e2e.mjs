@@ -149,6 +149,35 @@ export function realPowerTiming(maximum, env) {
   return { maximum, delay: maximum, timeout: undefined };
 }
 
+// What a delayed restart is made of: the power tools, the job check they ask, the detached
+// processes and shells under them, and the binary that starts the runner.
+const POWER_CODE = [
+  'crates/legion-tools/src/power', 'crates/legion-tools/src/job', 'crates/legion-os/',
+  'crates/legion-cli/src/main.rs', 'Cargo.lock', 'rust-toolchain.toml',
+  'scripts/legion-e2e.mjs', '.github/workflows/legion-e2e.yml',
+];
+
+/**
+ * Whether step l4 waits until the cancelled restart and shutdown would have happened. By then l2
+ * and l3 have already seen the only thing that could act gone: the runner process on Unix, and
+ * Windows' own scheduled shutdown. So a pull request that touches none of that code skips the wait
+ * of about two minutes. So does the one that tries cmd: Windows holds the shutdown whatever shell
+ * asked for it, and the one that tries PowerShell waits. `changed` is null when the changed files
+ * are unknown, and then it waits.
+ */
+export function waitsOutPower(env, changed) {
+  if (env.GITHUB_EVENT_NAME !== 'pull_request') return true;
+  if (env.E2E_SHELL === 'cmd') return false;
+  if (!changed?.length) return true;
+  return changed.some(file => POWER_CODE.some(prefix => file.startsWith(prefix)));
+}
+
+/** The files a pull request changes, from the merge commit GitHub checks out, or null. */
+function changedFiles() {
+  const result = spawnSync('git', ['diff', '--name-only', '--no-renames', 'HEAD^1', 'HEAD'], { cwd: repository, encoding: 'utf8', windowsHide: true });
+  return result.status === 0 ? result.stdout.split('\n').filter(Boolean) : null;
+}
+
 /**
  * The operating system's own way of stopping what the far node may have scheduled: Windows'
  * `shutdown /a`; on Unix killing the far node's delayed runner, by the mode and the directory only
@@ -714,6 +743,162 @@ step('b7 fs.thumb --on far decodes a real PNG through the sandboxed worker over 
   }
   return `${verified.mime} ${verified.width}x${verified.height} (${verified.byteLength} bytes)`;
 });
+
+// --- l. power for real, called off ---------------------------------------------------------------
+//
+// Schedule a real restart and a real shutdown of this runner and call each off with power.cancel.
+// On Windows this is the operating system's own `shutdown /r /t <n>` accepted and its own
+// `shutdown /a` calling it off. On Linux and macOS the delayed runner really started, detached, and
+// really stopped.
+//
+// These steps come early because of l4, the last of all: it waits past the time they were due to
+// see the machine still up on the same boot, except on a pull request that leaves the power code
+// alone (waitsOutPower), and every step in between is part of that wait.
+//
+// If calling off ever fails, the runner restarts or powers off under this job: the job then ends
+// red with GitHub saying it lost communication with the runner, or that the runner received a
+// shutdown signal, and no verdict from this script. That is what a broken power.cancel looks
+// like here. To make it unlikely, calls during a short countdown are bounded and every way out of these
+// steps first calls the operating system's own abort (abortPowerOutright) whatever Legion said.
+
+/** Calls the operating system's own abort for what the far node may have scheduled. */
+function abortPowerOutright() {
+  if (!opts.realPower) return;
+  const [program, args] = emergencyAbort(windows, opts.farHome);
+  const result = spawnSync(program, args, { encoding: 'utf8', windowsHide: true });
+  record({ program, args, status: result.status, stdout: clip(result.stdout), stderr: clip(result.stderr), note: 'emergency abort' });
+}
+
+// Interrupted or told to stop (a cancelled job, a timeout), the script calls the operating
+// system's own abort before it goes, as every other way out of the power steps does.
+for (const signal of isMain ? ['SIGINT', 'SIGTERM', 'SIGHUP'] : []) {
+  process.on(signal, () => {
+    abortPowerOutright();
+    console.error(`legion e2e: stopped by ${signal}; anything the far node had scheduled was aborted.`);
+    process.exit(signal === 'SIGINT' ? 130 : 143);
+  });
+}
+
+/**
+ * Runs `body` with a far node that counts as not busy and, on Unix, acts through sudo when asked.
+ * Nothing is left scheduled after it, and the far node is as the other steps expect it again.
+ */
+async function withFarPower(sudo, body) {
+  const nodeToml = lines => ok('fs.write', { path: path.join(opts.farHome, 'config', 'node.toml'), content: `${lines.join('\n')}\n` }, { on: 'far' });
+  nodeToml(['name = "far"', 'busy = "none"', ...(sudo ? ['', '[power]', 'sudo = true'] : [])]);
+  try {
+    return await body();
+  } finally {
+    abortPowerOutright();
+    nodeToml(['name = "far"']);
+  }
+}
+
+/** The delay_s maximum power.restart and power.shutdown take, from the binary's own schema. */
+function longestDelay() {
+  const result = exec(near, ['help', 'power.restart', '--json'], { env: nearEnv() });
+  return JSON.parse(result.stdout).input_schema.properties.delay_s.maximum;
+}
+
+/**
+ * The runner processes the far node has, by the directory only its own are started with: tests that
+ * run beside this script start others.
+ */
+function runners(options = { on: 'far' }) {
+  const { procs } = ok('sys.procs', { filter: path.join(opts.farHome, 'state', 'power'), limit: 50 }, options);
+  return procs.filter(({ cmd }) => cmd.includes('power-delay'));
+}
+
+const realPower = { boot: null, lastDue: 0, said: [] };
+
+/** Schedules `action` for real, sees it pending, calls it off and checks that it is gone. */
+async function scheduleAndCallOff(action) {
+  const tool = `power.${action}`;
+  const before = ok('power.status', {}, { on: 'far' });
+  check(before.pending === undefined, `something is already pending on far before ${tool}`, before);
+  if (!windows) check(runners().length === 0, 'a delayed runner is already running on far');
+  const { delay, timeout, maximum } = realPower.timing;
+  const scheduling = { on: 'far', timeout };
+  const expected = seconds => ({
+    linux: ['sudo', '-n', 'systemctl', action === 'restart' ? 'reboot' : 'poweroff'],
+    macos: ['sudo', '-n', 'shutdown', action === 'restart' ? '-r' : '-h', 'now'],
+    windows: ['shutdown', action === 'restart' ? '/r' : '/s', '/t', String(seconds)],
+  })[expectedOs];
+  if (delay !== maximum) {
+    const plan = ok(tool, { delay_s: maximum, dry_run: true }, { on: 'far' });
+    check(plan.dry_run === true && plan.scheduled === false && plan.in_s === maximum,
+      `${tool} did not plan the maximum delay of ${maximum} s`, plan);
+    check(isDeepStrictEqual(plan.commands.at(-1), expected(maximum)), `${tool} planned the wrong command`, plan);
+  }
+  const done = ok(tool, { delay_s: delay }, scheduling);
+  check(done.scheduled === true && done.in_s === delay, `${tool} was not scheduled ${delay} s out`, done);
+  const argv = done.commands.at(-1);
+  check(isDeepStrictEqual(argv, expected(delay)), `${tool} scheduled ${JSON.stringify(argv)}, expected ${JSON.stringify(expected(delay))}`, done);
+  realPower.lastDue = Math.max(realPower.lastDue, Date.now() + delay * 1000);
+
+  const pending = ok('power.status', {}, scheduling);
+  check(pending.pending?.action === action && isDeepStrictEqual(pending.pending?.argv, argv), `power.status does not show the ${action} pending with its command`, pending);
+  if (!windows) {
+    const started = runners(scheduling);
+    check(started.length >= 1, `no delayed runner is running on far for the ${action}`, started);
+  }
+
+  const cancelled = ok('power.cancel', {}, scheduling);
+  check(cancelled.cancelled === true && cancelled.action === action && cancelled.id === pending.pending.id, `power.cancel did not call the ${action} off`, cancelled);
+  realPower.said.push(`${action}: ${cancelled.detail}`);
+
+  const after = ok('power.status', {}, scheduling);
+  check(after.pending === undefined, `power.status still shows something pending after power.cancel`, after);
+  check(after.last?.id === pending.pending.id && after.last?.fate === 'cancelled' && after.last?.cancelled_by === 'owner', `power.status does not show the ${action} as the last action, cancelled by owner`, after);
+  if (windows) {
+    // Windows' own word that nothing is left to abort.
+    const again = ok('exec.run', { argv: ['shutdown', '/a'] }, scheduling);
+    const said = `${again.stdout}${again.stderr}`.trim();
+    check(again.exit_code === 1116, `a second shutdown /a did not find nothing to abort: exit ${again.exit_code}`, again);
+    realPower.said.push(`second shutdown /a: exit ${again.exit_code}: ${said}`);
+  } else {
+    const left = runners(scheduling);
+    check(left.length === 0, `the delayed runner for the ${action} is still running after power.cancel`, left);
+  }
+  const twice = ok('power.cancel', {}, { on: 'far' });
+  check(twice.cancelled === false, 'a second power.cancel claims to have called something off', twice);
+  return cancelled.detail;
+}
+
+step('l1 without [power] sudo, a restart this account may not do is refused rather than scheduled', async () => {
+  if (!opts.realPower) return 'not run: needs --real-power';
+  realPower.timing = realPowerTiming(longestDelay(), process.env);
+  const { delay, timeout } = realPower.timing;
+  const scheduling = { on: 'far', timeout };
+  realPower.boot = ok('power.status', {}, { on: 'far' }).boot_id;
+  return withFarPower(false, () => {
+    const outcome = call('power.restart', { delay_s: delay }, scheduling);
+    if (outcome.ok) {
+      // This account may restart the machine without sudo (Windows' administrator, or a logind
+      // that says yes): then it is a real restart to call off at once.
+      check(outcome.value.scheduled === true, 'power.restart neither refused nor scheduled', outcome.value);
+      realPower.lastDue = Math.max(realPower.lastDue, Date.now() + delay * 1000);
+      const cancelled = ok('power.cancel', {}, scheduling);
+      check(cancelled.cancelled === true, 'power.cancel did not call off the restart scheduled without sudo', cancelled);
+      check(expectedOs !== 'macos', 'macOS scheduled shutdown -r without root or sudo', outcome.value);
+      return `allowed without sudo, and called off: ${cancelled.detail}`;
+    }
+    const error = outcome.error;
+    check(error.code === 'denied' && /sudo/.test(error.hint ?? ''), 'the refusal is not a denied with a hint about sudo', error);
+    check(ok('power.status', {}, { on: 'far' }).pending === undefined, 'a refused restart left something pending');
+    return `${error.message} (hint: ${error.hint})`;
+  });
+});
+
+step('l2 a real restart is pending with its real command and power.cancel calls it off', async () => {
+  if (!opts.realPower) return 'not run: needs --real-power';
+  return withFarPower(!windows, () => scheduleAndCallOff('restart'));
+}, ['l1']);
+
+step('l3 the same for a real shutdown', async () => {
+  if (!opts.realPower) return 'not run: needs --real-power';
+  return withFarPower(!windows, () => scheduleAndCallOff('shutdown'));
+}, ['l2']);
 
 // --- c. routed calls -----------------------------------------------------------------------------
 
@@ -1819,159 +2004,14 @@ step('k2 an extension tool with a shell command on far prints the argument verba
   check(printed.output === TRICKY_TEXT, 'the shell printed something else', { sent: TRICKY_TEXT, received: printed.output });
 });
 
-// --- l. power for real, called off ---------------------------------------------------------------
-//
-// Schedule a real restart and a real shutdown of this runner and call each off with power.cancel.
-// Wait past the time they were due to see the machine still up on the same boot. On Windows this
-// is the operating system's own `shutdown /r /t <n>` accepted and its own `shutdown /a` calling it
-// off. On Linux and macOS the delayed runner really started, detached, and really stopped.
-//
-// If calling off ever fails, the runner restarts or powers off under this job: the job then ends
-// red with GitHub saying it lost communication with the runner, or that the runner received a
-// shutdown signal, and no verdict from this script. That is what a broken power.cancel looks
-// like here. To make it unlikely, calls during a short countdown are bounded and every way out of these
-// steps first calls the operating system's own abort (abortPowerOutright) whatever Legion said.
+// --- l. power for real, the end of it ------------------------------------------------------------
 
-/** Calls the operating system's own abort for what the far node may have scheduled. */
-function abortPowerOutright() {
-  if (!opts.realPower) return;
-  const [program, args] = emergencyAbort(windows, opts.farHome);
-  const result = spawnSync(program, args, { encoding: 'utf8', windowsHide: true });
-  record({ program, args, status: result.status, stdout: clip(result.stdout), stderr: clip(result.stderr), note: 'emergency abort' });
-}
-
-// Interrupted or told to stop (a cancelled job, a timeout), the script calls the operating
-// system's own abort before it goes, as every other way out of the power steps does.
-for (const signal of isMain ? ['SIGINT', 'SIGTERM', 'SIGHUP'] : []) {
-  process.on(signal, () => {
-    abortPowerOutright();
-    console.error(`legion e2e: stopped by ${signal}; anything the far node had scheduled was aborted.`);
-    process.exit(signal === 'SIGINT' ? 130 : 143);
-  });
-}
-
-/** The far node's node.toml for these steps: not busy, and on Unix acting through sudo when asked. */
-function farNodeToml(sudo) {
-  const lines = ['name = "far"', 'busy = "none"'];
-  if (sudo) lines.push('', '[power]', 'sudo = true');
-  ok('fs.write', { path: path.join(opts.farHome, 'config', 'node.toml'), content: `${lines.join('\n')}\n` }, { on: 'far' });
-}
-
-/** The delay_s maximum power.restart and power.shutdown take, from the binary's own schema. */
-function longestDelay() {
-  const result = exec(near, ['help', 'power.restart', '--json'], { env: nearEnv() });
-  return JSON.parse(result.stdout).input_schema.properties.delay_s.maximum;
-}
-
-/** The runner processes the far node has, by the mode they run in. */
-function runners(options = { on: 'far' }) {
-  return ok('sys.procs', { filter: 'power-delay', limit: 50 }, options).procs;
-}
-
-const realPower = { boot: null, lastDue: 0, said: [] };
-
-/** Schedules `action` for real, sees it pending, calls it off and checks that it is gone. */
-async function scheduleAndCallOff(action) {
-  const tool = `power.${action}`;
-  try {
-    const before = ok('power.status', {}, { on: 'far' });
-    check(before.pending === undefined, `something is already pending on far before ${tool}`, before);
-    if (!windows) check(runners().length === 0, 'a delayed runner is already running on far');
-    const { delay, timeout, maximum } = realPower.timing;
-    const scheduling = { on: 'far', timeout };
-    const expected = seconds => ({
-      linux: ['sudo', '-n', 'systemctl', action === 'restart' ? 'reboot' : 'poweroff'],
-      macos: ['sudo', '-n', 'shutdown', action === 'restart' ? '-r' : '-h', 'now'],
-      windows: ['shutdown', action === 'restart' ? '/r' : '/s', '/t', String(seconds)],
-    })[expectedOs];
-    if (delay !== maximum) {
-      const plan = ok(tool, { delay_s: maximum, dry_run: true }, { on: 'far' });
-      check(plan.dry_run === true && plan.scheduled === false && plan.in_s === maximum,
-        `${tool} did not plan the maximum delay of ${maximum} s`, plan);
-      check(isDeepStrictEqual(plan.commands.at(-1), expected(maximum)), `${tool} planned the wrong command`, plan);
-    }
-    const done = ok(tool, { delay_s: delay }, scheduling);
-    check(done.scheduled === true && done.in_s === delay, `${tool} was not scheduled ${delay} s out`, done);
-    const argv = done.commands.at(-1);
-    check(isDeepStrictEqual(argv, expected(delay)), `${tool} scheduled ${JSON.stringify(argv)}, expected ${JSON.stringify(expected(delay))}`, done);
-    realPower.lastDue = Math.max(realPower.lastDue, Date.now() + delay * 1000);
-
-    const pending = ok('power.status', {}, scheduling);
-    check(pending.pending?.action === action && isDeepStrictEqual(pending.pending?.argv, argv), `power.status does not show the ${action} pending with its command`, pending);
-    if (!windows) {
-      const started = runners(scheduling);
-      check(started.length >= 1, `no delayed runner is running on far for the ${action}`, started);
-    }
-
-    const cancelled = ok('power.cancel', {}, scheduling);
-    check(cancelled.cancelled === true && cancelled.action === action && cancelled.id === pending.pending.id, `power.cancel did not call the ${action} off`, cancelled);
-    realPower.said.push(`${action}: ${cancelled.detail}`);
-
-    const after = ok('power.status', {}, scheduling);
-    check(after.pending === undefined, `power.status still shows something pending after power.cancel`, after);
-    check(after.last?.id === pending.pending.id && after.last?.fate === 'cancelled' && after.last?.cancelled_by === 'owner', `power.status does not show the ${action} as the last action, cancelled by owner`, after);
-    if (windows) {
-      // Windows' own word that nothing is left to abort.
-      const again = ok('exec.run', { argv: ['shutdown', '/a'] }, scheduling);
-      const said = `${again.stdout}${again.stderr}`.trim();
-      check(again.exit_code === 1116, `a second shutdown /a did not find nothing to abort: exit ${again.exit_code}`, again);
-      realPower.said.push(`second shutdown /a: exit ${again.exit_code}: ${said}`);
-    } else {
-      const left = runners(scheduling);
-      check(left.length === 0, `the delayed runner for the ${action} is still running after power.cancel`, left);
-    }
-    const twice = ok('power.cancel', {}, { on: 'far' });
-    check(twice.cancelled === false, 'a second power.cancel claims to have called something off', twice);
-    return cancelled.detail;
-  } finally {
-    abortPowerOutright();
-  }
-}
-
-step('l1 without [power] sudo, a restart this account may not do is refused rather than scheduled', async () => {
+step('l4 far still answers on the same boot, after the time they were due when power code changed', async () => {
   if (!opts.realPower) return 'not run: needs --real-power';
-  realPower.timing = realPowerTiming(longestDelay(), process.env);
-  const { delay, timeout } = realPower.timing;
-  const scheduling = { on: 'far', timeout };
-  realPower.boot = ok('power.status', {}, { on: 'far' }).boot_id;
-  farNodeToml(false);
-  try {
-    const outcome = call('power.restart', { delay_s: delay }, scheduling);
-    if (outcome.ok) {
-      // This account may restart the machine without sudo (Windows' administrator, or a logind
-      // that says yes): then it is a real restart to call off at once.
-      check(outcome.value.scheduled === true, 'power.restart neither refused nor scheduled', outcome.value);
-      realPower.lastDue = Math.max(realPower.lastDue, Date.now() + delay * 1000);
-      const cancelled = ok('power.cancel', {}, scheduling);
-      check(cancelled.cancelled === true, 'power.cancel did not call off the restart scheduled without sudo', cancelled);
-      check(expectedOs !== 'macos', 'macOS scheduled shutdown -r without root or sudo', outcome.value);
-      return `allowed without sudo, and called off: ${cancelled.detail}`;
-    }
-    const error = outcome.error;
-    check(error.code === 'denied' && /sudo/.test(error.hint ?? ''), 'the refusal is not a denied with a hint about sudo', error);
-    check(ok('power.status', {}, { on: 'far' }).pending === undefined, 'a refused restart left something pending');
-    return `${error.message} (hint: ${error.hint})`;
-  } finally {
-    abortPowerOutright();
-  }
-});
-
-step('l2 a real restart is pending with its real command and power.cancel calls it off', async () => {
-  if (!opts.realPower) return 'not run: needs --real-power';
-  farNodeToml(!windows);
-  return scheduleAndCallOff('restart');
-}, ['l1']);
-
-step('l3 the same for a real shutdown', async () => {
-  if (!opts.realPower) return 'not run: needs --real-power';
-  return scheduleAndCallOff('shutdown');
-}, ['l2']);
-
-step('l4 after the time they were due, far still answers on the same boot', async () => {
-  if (!opts.realPower) return 'not run: needs --real-power';
+  const wait = waitsOutPower(process.env, changedFiles());
   try {
     // A little past the later of the two, then once more to be sure nothing was merely late.
-    while (Date.now() < realPower.lastDue + 30_000) {
+    while (wait && Date.now() < realPower.lastDue + 30_000) {
       const status = ok('power.status', {}, { on: 'far' });
       check(status.boot_id === realPower.boot, 'far booted again while the cancelled actions were due', status);
       await sleep(Math.min(60_000, Math.max(1000, realPower.lastDue + 30_000 - Date.now())));
@@ -1981,6 +2021,7 @@ step('l4 after the time they were due, far still answers on the same boot', asyn
     const version = ok('meta.version', {}, { on: 'far' });
     check(version.node === 'far', 'far does not answer as far', version);
     for (const line of realPower.said) console.log(`    ${line}`);
+    if (!wait) return `on boot ${status.boot_id} with nothing pending; the due time was not waited out, because no power code changed or the run with PowerShell does it`;
     return `still up on boot ${status.boot_id}, ${Math.round((Date.now() - realPower.lastDue) / 1000)} s past the last due time`;
   } finally {
     abortPowerOutright();

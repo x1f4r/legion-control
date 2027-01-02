@@ -16,34 +16,110 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::time::Duration;
 
 use serde_json::json;
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::backend::{AppError, BoxFuture, ErrorCode};
+use crate::notify;
+use crate::transfers::desktop_share::DesktopShares;
 use crate::transfers::file_policy::{
     MAX_OPEN_EXTERNALLY_CACHE_AGE, MAX_OPEN_EXTERNALLY_CACHE_BYTES,
     MAX_OPEN_EXTERNALLY_CACHE_FILES, REFUSED_OPEN_HINT, REFUSED_OPEN_MESSAGE, can_open_file_name,
-    mime_for_file_name, place_file_without_overwrite, prune_cache_dir, sanitize_file_name,
-    validate_child_in_dir,
+    make_room_in_open_cache, mime_for_file_name, place_file_without_overwrite, prune_cache_dir,
+    sanitize_file_name, upload_file_name, validate_child_in_dir,
 };
 #[cfg(any(windows, test))]
 use crate::transfers::local::shell_path_from_canonical;
 #[cfg(windows)]
 use crate::transfers::local::{GONE_HINT, GONE_MESSAGE, NO_PERMISSION_HINT, NO_PERMISSION_MESSAGE};
-use crate::transfers::{PickedUploadFile, QueueNotificationSummary, TransferPlatform};
+use crate::transfers::share::{NativeShare, parse_share_path};
+use crate::transfers::{
+    BatchNotice, DeviceTransfer, FileUploadSource, OPEN_TO_GO_ON, PickedUploadFile,
+    QueueNotificationSummary, TransferDirection, TransferManager, TransferPlatform,
+    UploadByteSource,
+};
+
+/// What became of the transfers that were unfinished when the window was closed.
+#[derive(Default)]
+struct Drain {
+    /// Transfers that failed and that were cancelled since the app started.
+    ended: (usize, usize),
+    /// The same two counts when the window was closed, until the queue is done or the window is
+    /// back.
+    closed_at: Option<(usize, usize)>,
+}
+
+impl Drain {
+    /// The window was closed. `before` is the queue the choice to go on was made on, and `now` the
+    /// one after it: what ended in between is done without another word from the queue.
+    fn close(
+        &mut self,
+        before: &QueueNotificationSummary,
+        now: &QueueNotificationSummary,
+    ) -> Option<(&'static str, String)> {
+        self.closed_at = Some((before.failed_since_start, before.cancelled_since_start));
+        self.update(now)
+    }
+
+    fn reopen(&mut self) {
+        self.closed_at = None;
+    }
+
+    /// Takes in the queue's latest state. Returns the closing notice, title and text, once nothing
+    /// of a closed app's queue moves any more.
+    fn update(&mut self, summary: &QueueNotificationSummary) -> Option<(&'static str, String)> {
+        self.ended = (
+            self.ended.0.max(summary.failed_since_start),
+            self.ended.1.max(summary.cancelled_since_start),
+        );
+        if summary.active_count > 0 || summary.cancelling_count > 0 {
+            return None;
+        }
+        let (failed_before, cancelled_before) = self.closed_at.take()?;
+        let failed = self.ended.0 - failed_before;
+        let cancelled = self.ended.1 - cancelled_before;
+        let missing = match (failed, cancelled) {
+            (0, 0) => String::new(),
+            (0, _) => format!("{cancelled} cancelled. "),
+            (_, 0) => format!("{failed} failed. "),
+            _ => format!("{failed} failed, {cancelled} cancelled. "),
+        };
+        Some(if summary.paused_count > 0 {
+            // What waits for a silent machine nobody paused.
+            let title = if summary.can_pause {
+                "Not everything arrived"
+            } else {
+                "Transfers paused"
+            };
+            (title, format!("{missing}{OPEN_TO_GO_ON}"))
+        } else if failed > 0 {
+            (
+                "Not everything arrived",
+                format!("{missing}Open Legion to see why."),
+            )
+        } else if cancelled > 0 {
+            ("Transfers finished", missing.trim_end().to_owned())
+        } else {
+            ("Transfers finished", "Everything has arrived.".to_owned())
+        })
+    }
+}
 
 /// Desktop implementation of [`TransferPlatform`].
 pub struct DesktopTransferPlatform {
     app: AppHandle,
     downloads_dir: PathBuf,
     cache_dir: PathBuf,
-    hidden_while_draining: Arc<AtomicBool>,
+    shares: DesktopShares,
+    drain: Mutex<Drain>,
+    /// While the closed app only finishes its queue, one notice at the end stands for all.
+    quiet: AtomicBool,
     exit_requested: Arc<AtomicBool>,
 }
 
@@ -71,7 +147,9 @@ impl DesktopTransferPlatform {
             app,
             downloads_dir,
             cache_dir,
-            hidden_while_draining: Arc::new(AtomicBool::new(false)),
+            shares: DesktopShares::load(data_dir),
+            drain: Mutex::new(Drain::default()),
+            quiet: AtomicBool::new(false),
             exit_requested,
         }
     }
@@ -82,41 +160,152 @@ impl DesktopTransferPlatform {
         &self.cache_dir
     }
 
+    fn drain(&self) -> std::sync::MutexGuard<'_, Drain> {
+        self.drain
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Marks that the user closed the window while transfers are still active so the app hides and
-    /// exits automatically once the queue drains.
-    pub fn mark_hidden_for_drain(&self) {
-        self.hidden_while_draining.store(true, Ordering::SeqCst);
-        notify_background_transfer(
-            "Legion is still transferring",
-            "Legion will stay open in the background until your transfers finish.",
-        );
+    /// exits automatically once the queue drains. `before` is the queue from before it was found
+    /// to be active.
+    pub fn mark_hidden_for_drain(
+        &self,
+        transfers: &TransferManager,
+        before: &QueueNotificationSummary,
+    ) {
+        self.quiet.store(true, Ordering::SeqCst);
+        let notice = {
+            // Held while the queue is read, so a later change of it finds the window closed.
+            let mut drain = self.drain();
+            drain.close(before, &transfers.notification_summary())
+        };
+        match notice {
+            Some(notice) => self.finish_drain(notice),
+            None => notify::post(
+                &self.app,
+                "Still transferring",
+                "Legion closes by itself when everything has arrived.",
+            ),
+        }
+    }
+
+    /// Says how the closed app's queue ended, then quits.
+    fn finish_drain(&self, (title, text): (&'static str, String)) {
+        notify::post(&self.app, title, &text);
+        let app = self.app.clone();
+        let exit_requested = Arc::clone(&self.exit_requested);
+        crate::transfers::spawn_bg(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            // If the app is already quitting or the session is ending, never start a close-time
+            // update supervisor that the OS will immediately terminate.
+            if exit_requested.load(Ordering::SeqCst) {
+                return;
+            }
+            // If the user reopened the window during the grace period, stay running instead of
+            // exiting or installing an update under them. A machine that answers only now does not
+            // count: nothing would end the hidden app any more, and its files go on after a start.
+            if app
+                .get_webview_window("main")
+                .and_then(|w| w.is_visible().ok())
+                == Some(true)
+            {
+                return;
+            }
+            if !exit_requested.load(Ordering::SeqCst)
+                && let (Some(updater), Some(backend), Some(transfers)) = (
+                    app.try_state::<crate::updater::SharedUpdater>(),
+                    app.try_state::<crate::commands::SharedBackend>(),
+                    app.try_state::<crate::transfers::SharedTransfers>(),
+                )
+            {
+                let updater = Arc::clone(&updater.0);
+                let backend = Arc::clone(&backend.0);
+                let transfers = Arc::clone(&transfers.0);
+                let spawned = tokio::task::spawn_blocking(move || {
+                    crate::try_spawn_close_install_after_drain(
+                        &updater,
+                        backend.as_ref(),
+                        &transfers,
+                    )
+                })
+                .await
+                .unwrap_or(false);
+                if spawned {
+                    if let (Some(transfers), Some(content), Some(backend)) = (
+                        app.try_state::<crate::transfers::SharedTransfers>(),
+                        app.try_state::<crate::content::SharedContentServer>(),
+                        app.try_state::<crate::commands::SharedBackend>(),
+                    ) {
+                        crate::commands::quiesce_for_update_exit(
+                            &transfers.0,
+                            &content.0,
+                            &backend.0,
+                            crate::UPDATE_EXIT_QUIESCE_TIMEOUT,
+                        )
+                        .await;
+                    }
+                    tauri_plugin_single_instance::destroy(&app);
+                }
+            }
+            app.exit(0);
+        });
     }
 
     /// Clears the hidden-for-drain flag when the user reopens the main window (e.g. second launch
     /// or macOS dock click).
     pub fn clear_hidden_for_drain(&self) {
-        self.hidden_while_draining.store(false, Ordering::SeqCst);
+        self.drain().reopen();
+        self.quiet.store(false, Ordering::SeqCst);
     }
+
+    /// Takes files handed over from outside and tells the page to ask where they go.
+    pub fn offer_files(&self, paths: &[PathBuf]) -> bool {
+        let in_use = self
+            .app
+            .try_state::<crate::transfers::SharedTransfers>()
+            .map(|transfers| transfers.0.shares_in_use())
+            .unwrap_or_default();
+        let offered = self.shares.offer(paths, &in_use);
+        if offered {
+            let _ = self.app.emit("legion://share", json!({}));
+        }
+        offered
+    }
+}
+
+async fn choose_upload_files() -> Vec<PathBuf> {
+    const TITLE: &str = "Add files to machine";
+    #[cfg(target_os = "linux")]
+    if let Some(paths) = crate::linux_desktop::choose_files(crate::linux_desktop::FileQuestion {
+        title: TITLE,
+        multiple: true,
+        only: None,
+    })
+    .await
+    {
+        return paths;
+    }
+    rfd::AsyncFileDialog::new()
+        .set_title(TITLE)
+        .pick_files()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|handle| handle.path().to_path_buf())
+        .collect()
 }
 
 impl TransferPlatform for DesktopTransferPlatform {
     fn pick_upload_files(&self) -> BoxFuture<'_, Result<Vec<PickedUploadFile>, AppError>> {
         Box::pin(async move {
-            let handles = rfd::AsyncFileDialog::new()
-                .set_title("Add files to machine")
-                .pick_files()
-                .await;
-            let Some(handles) = handles else {
-                return Ok(Vec::new());
-            };
-            let mut out = Vec::with_capacity(handles.len());
-            for handle in handles {
-                let path = handle.path().to_path_buf();
+            let paths = choose_upload_files().await;
+            let mut out = Vec::with_capacity(paths.len());
+            for path in paths {
                 let name = path
                     .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(sanitize_file_name)
-                    .unwrap_or_else(|| "download".to_owned());
+                    .map(|s| upload_file_name(&s.to_string_lossy()))
+                    .unwrap_or_default();
                 let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 let mime = Some(mime_for_file_name(&name).to_owned());
                 out.push(PickedUploadFile {
@@ -140,12 +329,7 @@ impl TransferPlatform for DesktopTransferPlatform {
     ) -> BoxFuture<'a, Result<String, AppError>> {
         Box::pin(async move {
             let dir = if open_after_done {
-                prune_cache_dir(
-                    &self.cache_dir,
-                    MAX_OPEN_EXTERNALLY_CACHE_FILES.saturating_sub(1),
-                    MAX_OPEN_EXTERNALLY_CACHE_AGE,
-                    MAX_OPEN_EXTERNALLY_CACHE_BYTES,
-                );
+                make_room_in_open_cache(&self.cache_dir, part_path);
                 &self.cache_dir
             } else {
                 &self.downloads_dir
@@ -207,13 +391,24 @@ impl TransferPlatform for DesktopTransferPlatform {
                 )
                 .with_hint("Download the file again if it was moved or removed."));
             }
-            open::that_detached(&path).map_err(|err| {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            return open::that_detached(&path).map_err(|err| {
                 AppError::new(
                     ErrorCode::Failed,
                     format!("Could not open {} in another app: {err}.", path.display()),
                 )
                 .with_hint("Download the file to save it instead.")
-            })
+            });
+            // Without the libraries of an AppImage, which would break the other app.
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            tokio::task::spawn_blocking(move || open_in_place_linux(&path))
+                .await
+                .map_err(|err| {
+                    AppError::new(
+                        ErrorCode::Internal,
+                        format!("The opener stopped unexpectedly: {err}."),
+                    )
+                })?
         })
     }
 
@@ -307,84 +502,56 @@ impl TransferPlatform for DesktopTransferPlatform {
         })
     }
 
+    fn open_upload_source<'a>(
+        &'a self,
+        local_path: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn UploadByteSource>, AppError>> {
+        Box::pin(async move {
+            let path = match parse_share_path(local_path) {
+                Some((share_id, n)) => self.shares.path(share_id, n)?,
+                None => PathBuf::from(local_path),
+            };
+            let source = FileUploadSource::open(&path).await?;
+            Ok(Box::new(source) as Box<dyn UploadByteSource>)
+        })
+    }
+
+    fn take_pending_share(
+        &self,
+        _wait: bool,
+    ) -> BoxFuture<'_, Result<Option<NativeShare>, AppError>> {
+        Box::pin(async { Ok(self.shares.take()) })
+    }
+
+    fn release_share<'a>(&'a self, share_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move { self.shares.release(share_id) })
+    }
+
+    fn device_noun(&self) -> String {
+        "computer".to_owned()
+    }
+
+    fn on_transfer_completed(&self, transfer: &DeviceTransfer) {
+        if self.quiet.load(Ordering::SeqCst) {
+            return;
+        }
+        let end = match transfer.direction {
+            TransferDirection::Download => "Saved to Downloads".to_owned(),
+            TransferDirection::Upload => format!("Sent to {}", transfer.machine),
+        };
+        notify::when_away(&self.app, &end, &transfer.name);
+    }
+
+    fn on_batch_finished(&self, notice: &BatchNotice) {
+        if !self.quiet.load(Ordering::SeqCst) {
+            notify::when_away(&self.app, &notice.title, &notice.text);
+        }
+    }
+
     fn on_queue_updated(&self, summary: QueueNotificationSummary) {
-        if summary.active_count == 0
-            && summary.cancelling_count == 0
-            && self.hidden_while_draining.swap(false, Ordering::SeqCst)
-        {
-            if summary.paused_count > 0 {
-                notify_background_transfer(
-                    "Transfers paused",
-                    "Remaining transfers are paused. Open Legion again to resume.",
-                );
-            } else {
-                notify_background_transfer(
-                    "Transfers finished",
-                    "All Legion transfers have finished.",
-                );
-            }
-            let app = self.app.clone();
-            let exit_requested = Arc::clone(&self.exit_requested);
-            crate::transfers::spawn_bg(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                // If the app is already quitting or the session is ending, never start a close-time
-                // update supervisor that the OS will immediately terminate.
-                if exit_requested.load(Ordering::SeqCst) {
-                    return;
-                }
-                // If the user reopened the window or started a new transfer during the grace
-                // period, stay running instead of exiting or installing an update under them.
-                if app
-                    .try_state::<crate::transfers::SharedTransfers>()
-                    .is_some_and(|t| t.0.has_active_work())
-                {
-                    return;
-                }
-                if app
-                    .get_webview_window("main")
-                    .and_then(|w| w.is_visible().ok())
-                    == Some(true)
-                {
-                    return;
-                }
-                if !exit_requested.load(Ordering::SeqCst)
-                    && let (Some(updater), Some(backend), Some(transfers)) = (
-                        app.try_state::<crate::updater::SharedUpdater>(),
-                        app.try_state::<crate::commands::SharedBackend>(),
-                        app.try_state::<crate::transfers::SharedTransfers>(),
-                    )
-                {
-                    let updater = Arc::clone(&updater.0);
-                    let backend = Arc::clone(&backend.0);
-                    let transfers = Arc::clone(&transfers.0);
-                    let spawned = tokio::task::spawn_blocking(move || {
-                        crate::try_spawn_close_install_after_drain(
-                            &updater,
-                            backend.as_ref(),
-                            &transfers,
-                        )
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if spawned {
-                        if let (Some(transfers), Some(content), Some(backend)) = (
-                            app.try_state::<crate::transfers::SharedTransfers>(),
-                            app.try_state::<crate::content::SharedContentServer>(),
-                            app.try_state::<crate::commands::SharedBackend>(),
-                        ) {
-                            crate::commands::quiesce_for_update_exit(
-                                &transfers.0,
-                                &content.0,
-                                &backend.0,
-                                crate::UPDATE_EXIT_QUIESCE_TIMEOUT,
-                            )
-                            .await;
-                        }
-                        tauri_plugin_single_instance::destroy(&app);
-                    }
-                }
-                app.exit(0);
-            });
+        let notice = self.drain().update(&summary);
+        if let Some(notice) = notice {
+            self.finish_drain(notice);
         }
     }
 }
@@ -981,47 +1148,97 @@ pub fn confirm_update_with_active_work() -> bool {
         || matches!(choice, rfd::MessageDialogResult::Custom(ref s) if s == "Update now")
 }
 
-/// Emits a best-effort desktop system notification using the platform's standard mechanism.
-pub fn notify_background_transfer(title: &str, body: &str) {
-    #[cfg(debug_assertions)]
-    println!("legion-app: background notification: {title} — {body}");
-    let title = title.to_owned();
-    let body = body.to_owned();
-    std::thread::spawn(move || {
-        #[cfg(target_os = "linux")]
-        {
-            let _ = Command::new("notify-send")
-                .args(["--app-name=Legion", &title, &body])
-                .status();
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = Command::new("osascript")
-                .args([
-                    "-e",
-                    "on run argv",
-                    "-e",
-                    "display notification (item 2 of argv) with title (item 1 of argv)",
-                    "-e",
-                    "end run",
-                    "--",
-                    &title,
-                    &body,
-                ])
-                .status();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = (&title, &body);
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn a_closed_app_says_what_did_not_arrive() {
+        let queue = |active_count, paused_count, failed, cancelled| QueueNotificationSummary {
+            active_count,
+            running_count: active_count,
+            paused_count,
+            cancelling_count: 0,
+            failed_since_start: failed,
+            cancelled_since_start: cancelled,
+            title: String::new(),
+            detail: String::new(),
+            bytes_done: 0,
+            bytes_total: 0,
+            indeterminate: false,
+            can_pause: false,
+            can_resume: false,
+            primary_transfer_id: None,
+        };
+        // Two failed and one was cancelled while the window was still there.
+        let closing = |paused, failed: usize, cancelled: usize| {
+            let mut drain = Drain::default();
+            assert_eq!(drain.update(&queue(0, 0, 2, 1)), None, "the window is open");
+            let open = queue(1, paused, 2, 1);
+            assert_eq!(drain.close(&open, &open), None);
+            assert_eq!(drain.update(&queue(1, paused, 2 + failed, 1)), None);
+            let end = queue(0, paused, 2 + failed, 1 + cancelled);
+            let notice = drain.update(&end);
+            assert_eq!(drain.update(&end), None, "said once");
+            notice.unwrap()
+        };
+        let said = |title, text: &str| (title, text.to_owned());
+        assert_eq!(
+            closing(0, 0, 0),
+            said("Transfers finished", "Everything has arrived.")
+        );
+        assert_eq!(
+            closing(0, 1, 0),
+            said(
+                "Not everything arrived",
+                "1 failed. Open Legion to see why."
+            )
+        );
+        assert_eq!(
+            closing(0, 2, 1),
+            said(
+                "Not everything arrived",
+                "2 failed, 1 cancelled. Open Legion to see why."
+            )
+        );
+        assert_eq!(closing(0, 0, 1), said("Transfers finished", "1 cancelled."));
+        assert_eq!(
+            closing(1, 0, 0),
+            said("Transfers paused", "Open Legion to go on.")
+        );
+        assert_eq!(
+            closing(1, 1, 0),
+            said("Transfers paused", "1 failed. Open Legion to go on.")
+        );
+
+        // A silent machine is not a pause.
+        let mut drain = Drain::default();
+        drain.close(&queue(1, 0, 0, 0), &queue(1, 0, 0, 0));
+        let mut waiting = queue(0, 1, 0, 0);
+        waiting.can_pause = true;
+        assert_eq!(
+            drain.update(&waiting),
+            Some(said("Not everything arrived", "Open Legion to go on."))
+        );
+
+        let mut reopened = Drain::default();
+        reopened.close(&queue(1, 0, 0, 0), &queue(1, 0, 0, 0));
+        reopened.reopen();
+        assert_eq!(reopened.update(&queue(0, 0, 1, 0)), None);
+
+        // The last transfer ends between the look at the queue and the closing.
+        for (failed, title) in [(0, "Transfers finished"), (1, "Not everything arrived")] {
+            let mut drain = Drain::default();
+            let (before, end) = (queue(1, 0, 2, 0), queue(0, 0, 2 + failed, 0));
+            assert_eq!(drain.update(&before), None);
+            assert_eq!(drain.update(&end), None, "the window is still open");
+            let notice = drain.close(&before, &end);
+            assert_eq!(notice.map(|(title, _)| title), Some(title));
+            assert_eq!(drain.update(&end), None, "said once");
+        }
+    }
 
     #[test]
     fn linux_launch_is_no_handler_only_when_xdg_mime_says_nobody_handles_the_type() {

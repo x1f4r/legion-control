@@ -2,7 +2,8 @@
 
 Every operation Legion performs is a tool with a name, an effect, and a JSON Schema for its
 arguments. The command line, MCP, HTTP, and RPC doors expose the same registry, so a tool listed
-here behaves identically through every door.
+here behaves identically through every door. Only MCP gives long lists another form, as
+[tables](agents.md#long-lists-come-as-tables).
 
 Run `legion tools` on any machine to see its live registry (including any local extensions in
 `tools.d/`), or `legion help <tool>` for one tool's schema.
@@ -652,7 +653,7 @@ Generate thumbnails for 1 to 32 image, audio or video paths on this node (size 9
 
 Effect: `write`
 
-Copy a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent and deleted without changing anything.
+Copy a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches; of a big file the destination holds an older version of, only the changed blocks are sent. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}, warnings} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent and deleted without changing anything.
 
 | Argument | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -660,10 +661,10 @@ Copy a file or a directory tree between machines, or within one. Each of from an
 | `to` | `string` | yes | - | Where it goes, in the same form. It names the destination itself; a file sent to an existing directory lands inside it. |
 | `delete` | `boolean` | no | `false` | Remove from the destination tree what the source no longer has. |
 | `checksum` | `boolean` | no | `false` | Compare files by BLAKE3 hash instead of size and modification time, which reads them all. |
-| `exclude` | `array of string` | no | `[]` | Globs of paths to leave out at both ends, relative to the tree; a trailing `/` matches directories only. What is left out at the destination is never deleted. |
+| `exclude` | `array of string` | no | `[]` | Globs of paths to leave out at both ends, relative to the tree; a trailing `/` matches directories only. What is left out at the destination is never deleted. At most 20000 patterns, and 4 MiB of them. |
 | `dry_run` | `boolean` | no | `false` | List and plan, and report what would be sent, deleted and removed, without changing anything. |
 | `if_exists` | `string` | no | `"replace"` | What to do when a destination entry already exists: `replace` (default), `fail`, `skip`, or `rename` (`name (2).ext`, decided atomically at the destination). `replace`: Overwrite the destination entry atomically (default). `fail`: Refuse with `exists` before overwriting anything. `skip`: Keep the existing destination entry untouched and skip sending. `rename`: Write beside the existing entry as `name (2).ext`, counting up atomically at the destination. Allowed values: `replace`, `fail`, `skip`, `rename`. |
-| `background` | `boolean` | no | `false` | Run the transfer as a detached job on this node and return `{job: {id, machine}}` at once. The job runs under the caller's principal and grant, survives the caller disconnecting, and finishes with the same result object a foreground transfer returns. |
+| `background` | `boolean` | no | `false` | Run the transfer as a detached job on this node and return `{job: {id, machine}, warnings}` at once. The job runs under the caller's principal and grant, survives the caller disconnecting, and finishes with the same result object a foreground transfer returns. |
 
 ### `fs.write`
 
@@ -678,6 +679,7 @@ Write UTF-8 text or base64 bytes to a file atomically, supporting overwrite, cre
 | `encoding` | `string` | no | `"utf8"` | Encoding of `content` (`utf8` or `base64`, default `utf8`). `utf8`: UTF-8 text. `base64`: Standard base64-encoded bytes. Allowed values: `utf8`, `base64`. |
 | `mode` | `string` | no | - | Write mode (`overwrite`, `create` or `append`, default `overwrite`). `overwrite`: Create the file or atomically replace its contents. `create`: Create a new file and fail with `exists` if anything is already at the path. `append`: Append to an existing file in OS append mode or create it if missing. Allowed values: `overwrite`, `create`, `append`. |
 | `expect_hash` | `string` | no | - | Require the existing file's BLAKE3 hash (`blake3:<hex>`) to match before writing. |
+| `expect_size` | `integer` | no | - | With `append`, require the file to have exactly this many bytes before writing (0 also for a missing file), so that a call repeated after a lost answer never adds its content twice. Minimum: 0. |
 | `parents` | `boolean` | no | `false` | Create missing parent directories before writing. |
 | `unix_mode` | `string` | no | - | Unix permissions as an octal string, such as `"0600"` or `"0644"`. Ignored on Windows. |
 
@@ -711,7 +713,7 @@ List background jobs recorded on this node, newest first, with their id, name, c
 
 | Argument | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `state` | `string` | no | - | Keep only jobs currently in this derived state. `starting`: The job record is written and the detached supervisor is starting up. `running`: The supervisor holds the job's kernel lock and is running the command. `succeeded`: The command exited with code 0. `failed`: The command exited with a non-zero code, ended on a signal, or failed to start. `cancelled`: The job was stopped via `job.cancel`. `interrupted`: No exit record exists and the supervisor's lock is free (the supervisor died or the machine rebooted). Allowed values: `starting`, `running`, `succeeded`, `failed`, `cancelled`, `interrupted`. |
+| `state` | `string` | no | - | Keep only jobs currently in this derived state. `starting`: The job is recorded, and its supervisor has not run it yet but still may. `running`: The supervisor holds the job's kernel lock and is running the command. `succeeded`: The command exited with code 0. `failed`: The command exited with a non-zero code, ended on a signal, or failed to start. `cancelled`: The job was stopped via `job.cancel`. `interrupted`: The job ran and has no exit record, and its supervisor's lock is free (the supervisor died), or the machine rebooted. Allowed values: `starting`, `running`, `succeeded`, `failed`, `cancelled`, `interrupted`. |
 | `limit` | `integer` | no | - | Maximum number of jobs to return, 1 to 500; 50 when absent. Range: 1 to 500. |
 
 ### `job.logs`
@@ -731,7 +733,7 @@ Read captured stdout and stderr from a background job without loading the whole 
 
 Effect: `exec`
 
-Start a command as a detached background job that outlives this call, this legion process, and any ssh session. Give `argv` to run a program with exact arguments or `cmd` for the platform shell (sh on Linux and macOS, PowerShell on Windows). Returns as soon as the job supervisor holds its lock; afterwards poll `job.logs` with `next_offset` to read output as it arrives, call `job.wait` to wait for completion, or inspect `job.status`. Pass `key` to make retries after a dropped connection idempotent: a key matches an active job or one whose supervisor took the lock and ran (succeeded, failed, cancelled, or interrupted mid-run); a failed start whose supervisor never took the lock does not match and is replaced. Set `exclusive: true` when the job should mark this machine busy.
+Start a command as a detached background job that outlives this call, this legion process, and any ssh session. Give `argv` to run a program with exact arguments or `cmd` for the platform shell (sh on Linux and macOS, PowerShell on Windows). Returns as soon as the job supervisor has the job; afterwards poll `job.logs` with `next_offset` to read output as it arrives, call `job.wait` to wait for completion, or inspect `job.status`. Pass `key` to make retries after a dropped connection idempotent: a key matches an active job or one that ran (succeeded, failed, cancelled, or interrupted mid-run); a failed start whose supervisor never took the lock, or never got to run the command, does not match and is replaced. When the launch goes wrong, `details.started` of the error is false if the job never ran and never will, and null if that is unknown: look at the job `details.id` before you start it again. Set `exclusive: true` when the job should mark this machine busy.
 
 | Argument | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -740,7 +742,7 @@ Start a command as a detached background job that outlives this call, this legio
 | `cwd` | `string` | no | - | The absolute directory to run in (accepts `~`); legion's own when absent. |
 | `env` | `object` | no | - | Environment variables to set on top of legion's own. Values are stored in a private file and never included in job records or replies. |
 | `name` | `string` | no | - | Short human-readable name for the job; defaults to the command's program name. |
-| `key` | `string` | no | - | Caller-chosen idempotency key. Matches an active job or one whose supervisor took the lock and ran (succeeded, failed, cancelled, or interrupted mid-run): re-calling with the same key and identical command, `cwd`, and environment variable names returns that job instead of starting a second one, while differing arguments fail with `conflict`. A failed start whose supervisor never took the lock does not match and is replaced. |
+| `key` | `string` | no | - | Caller-chosen idempotency key. Matches an active job or one that ran (succeeded, failed, cancelled, or interrupted mid-run): re-calling with the same key and identical command, `cwd`, and environment variable names returns that job instead of starting a second one, while differing arguments fail with `conflict`. A failed start that never ran the command does not match and is replaced. |
 | `exclusive` | `boolean` | no | `false` | Mark this machine busy while the job runs (blocks unattended `power.*` operations). |
 
 ### `job.status`

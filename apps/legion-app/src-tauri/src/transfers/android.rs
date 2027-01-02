@@ -40,6 +40,15 @@ use crate::transfers::{
 /// Managed Tauri plugin handle for `com.x1f4r.legion.FilesTransferPlugin` on Android.
 pub struct AndroidTransferPluginHandle(pub tauri::plugin::PluginHandle<tauri::Wry>);
 
+/// How long Kotlin may take to answer.
+const CALL_LIMIT: Duration = Duration::from_secs(60);
+
+/// How long Kotlin may take to go through `bytes` of a file: a second more for each megabyte, as
+/// an answer that comes later is lost although its work was done.
+fn limit_for(bytes: u64) -> Duration {
+    CALL_LIMIT + Duration::from_secs(bytes / 1_000_000)
+}
+
 struct BridgeClient {
     writer: AsyncMutex<tokio::net::unix::OwnedWriteHalf>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, AppError>>>>,
@@ -48,6 +57,15 @@ struct BridgeClient {
 
 impl BridgeClient {
     async fn call(&self, method: &str, params: Value) -> Result<Value, AppError> {
+        self.call_within(CALL_LIMIT, method, params).await
+    }
+
+    async fn call_within(
+        &self,
+        limit: Duration,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, AppError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -85,7 +103,7 @@ impl BridgeClient {
             ));
         }
 
-        tokio::time::timeout(Duration::from_secs(60), rx)
+        tokio::time::timeout(limit, rx)
             .await
             .map_err(|_| {
                 self.pending
@@ -105,14 +123,21 @@ impl BridgeClient {
             })?
     }
 
-    fn resolve(&self, id: u64, res: Result<Value, AppError>) {
-        if let Some(tx) = self
+    fn resolve(self: &Arc<Self>, id: u64, res: Result<Value, AppError>) {
+        let asked = self
             .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&id)
+            .remove(&id);
+        let unheard = match asked {
+            Some(tx) => tx.send(res).err(),
+            None => Some(res),
+        };
+        // Nobody waits for this file any more, so nobody else closes it.
+        if let Some(Ok(late)) = unheard
+            && let Some(handle) = late.get("handle").and_then(Value::as_u64)
         {
-            let _ = tx.send(res);
+            AndroidUriUploadSource::close(Arc::clone(self), handle);
         }
     }
 
@@ -579,20 +604,21 @@ struct AndroidUriUploadSource {
     client: Arc<BridgeClient>,
     handle: u64,
     size: Option<u64>,
-    closed: bool,
+}
+
+impl AndroidUriUploadSource {
+    fn close(client: Arc<BridgeClient>, handle: u64) {
+        tokio::spawn(async move {
+            let _ = client
+                .call("closeUriRead", json!({ "handle": handle }))
+                .await;
+        });
+    }
 }
 
 impl Drop for AndroidUriUploadSource {
     fn drop(&mut self) {
-        if !self.closed {
-            let client = Arc::clone(&self.client);
-            let handle = self.handle;
-            tokio::spawn(async move {
-                let _ = client
-                    .call("closeUriRead", json!({ "handle": handle }))
-                    .await;
-            });
-        }
+        Self::close(Arc::clone(&self.client), self.handle);
     }
 }
 
@@ -631,7 +657,8 @@ impl UploadByteSource for AndroidUriUploadSource {
         Box::pin(async move {
             let _ = self
                 .client
-                .call(
+                .call_within(
+                    limit_for(offset),
                     "skipUriBytes",
                     json!({ "handle": self.handle, "bytes": offset }),
                 )
@@ -662,6 +689,10 @@ struct AndroidPickedFile {
 }
 
 impl TransferPlatform for AndroidTransferPlatform {
+    fn keeps_shares(&self) -> bool {
+        false
+    }
+
     fn before_user_transfer(&self) -> BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async move {
             if self
@@ -748,7 +779,6 @@ impl TransferPlatform for AndroidTransferPlatform {
                 client,
                 handle,
                 size,
-                closed: false,
             }) as Box<dyn UploadByteSource>)
         })
     }
@@ -859,8 +889,10 @@ impl TransferPlatform for AndroidTransferPlatform {
             } else {
                 "saveToDownloads"
             };
+            let size = fs::metadata(part_path).map_or(0, |meta| meta.len());
             let resp = client
-                .call(
+                .call_within(
+                    limit_for(size),
                     method,
                     json!({
                         "transferId": id,

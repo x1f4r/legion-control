@@ -11,16 +11,14 @@
 //!   limit when every member knowing a re-save destroys its entire `.legion-sync`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod safety_common;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::safety_common::*;
 use legion_sync::{
     FileInstanceTokenStore, IndexStore, MIN_MIGRATABLE_SCHEMA_VERSION, MemberState, ProblemKind,
     RealFs, RecordProvenance, RedbIndexStore, SYNC_INDEX_FILE, SyncEngine, SyncError,
 };
-use safety_common::*;
 
 type E = SyncEngine<RealFs, RedbIndexStore>;
 

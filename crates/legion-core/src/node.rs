@@ -21,9 +21,23 @@ use crate::policy::Policy;
 use crate::registry::{Registry, SourceCheck};
 use crate::tool::Tool;
 
+static BUILD: OnceLock<&'static str> = OnceLock::new();
+
 /// The source revision this binary was built from (for example `a59ec0d12345` or
-/// `a59ec0d12345, modified`), or `None` when built outside git without `LEGION_BUILD_REV`.
-pub const BUILD: Option<&str> = option_env!("LEGION_BUILD_ID");
+/// `a59ec0d12345, modified`), or `None` when built outside git without `LEGION_BUILD_REV`, or when
+/// the running program never recorded one.
+pub fn build() -> Option<&'static str> {
+    BUILD.get().copied()
+}
+
+/// Records the source revision for [`build`]. The binary calls it first thing in `main`; the first
+/// call wins. The revision is not compiled into this library, because every other crate depends on
+/// it and each commit would then rebuild all of them.
+pub fn record_build(revision: Option<&'static str>) {
+    if let Some(revision) = revision {
+        let _ = BUILD.set(revision);
+    }
+}
 
 /// Formats the `legion --version` line for `version` and optional `build`.
 pub fn format_version_line(version: &str, build: Option<&str>) -> String {
@@ -276,7 +290,7 @@ impl Node {
             node_explicit,
             node_id: allow_node_id.then(|| self.node_id()).flatten(),
             version: VERSION.to_owned(),
-            build: BUILD.map(str::to_owned),
+            build: build().map(str::to_owned),
             protocol: PROTOCOL,
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
@@ -645,7 +659,7 @@ mod tests {
         let other_dir = tempfile::tempdir().unwrap();
         let other_node = Node::new(Paths::under(other_dir.path()), Registry::new());
         assert_ne!(other_node.node_id(), bare.node_id);
-        assert_eq!(bare.build.as_deref(), BUILD);
+        assert_eq!(bare.build.as_deref(), build());
         assert_eq!(bare.system, None);
         assert!(bare.systems.is_empty());
         assert_eq!(bare.boot_id, node.boot_id());

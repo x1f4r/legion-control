@@ -14,18 +14,22 @@
 pub mod android;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod desktop;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod desktop_share;
 pub mod file_policy;
 #[cfg(target_os = "ios")]
 pub mod ios;
+#[cfg(any(target_os = "ios", test))]
+mod ios_paths;
 mod local;
 pub mod share;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{SeekFrom, Write};
+use std::io::{ErrorKind, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use legion_content::extract_file_name;
@@ -42,7 +46,8 @@ use tokio_util::sync::CancellationToken;
 use crate::backend::{AppError, Backend, BoxFuture, ContentTarget, ErrorCode};
 pub use crate::transfers::file_policy::{
     REFUSED_OPEN_HINT, REFUSED_OPEN_MESSAGE, can_open_file_name, is_refused_open_file_name,
-    mime_for_file_name, place_file_without_overwrite, sanitize_file_name, validate_child_in_dir,
+    mime_for_file_name, place_file_without_overwrite, sanitize_file_name, upload_file_name,
+    validate_child_in_dir, windows_file_name,
 };
 pub use crate::transfers::share::{
     BatchNotice, NativeShare, NativeShareItem, ShareKind, ShareSendResult, ShareSummary,
@@ -55,8 +60,23 @@ pub const DEFAULT_MAX_CONCURRENT: usize = 2;
 /// (50 MB, matching the interface's SI byte units).
 pub const DEFAULT_LARGE_THRESHOLD_BYTES: u64 = 50 * 1000 * 1000;
 
-/// Default progress stall timeout when a connected machine stops sending or accepting bytes.
+/// How long a connected machine may send or accept no bytes before the call is given up.
 pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// How long a machine may keep a place without an answer while another one's work waits for it.
+const PLACE_PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
+
+/// How long a machine that fell silent is left alone at least before it is asked whether it is back.
+const SILENT_ASK_BREAK: Duration = Duration::from_millis(if cfg!(test) { 30 } else { 1_000 });
+
+/// How long that break gets while it stays silent.
+const SILENT_ASK_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 900 } else { 30_000 });
+
+/// How long its answer to that may take.
+const SILENT_ASK_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
+
+/// Said where nothing goes on without the app.
+const OPEN_TO_GO_ON: &str = "Open Legion to go on.";
 
 /// Maximum session-scoped upload handles retained in memory at once.
 const MAX_PICKED_UPLOAD_HANDLES: usize = 128;
@@ -76,7 +96,7 @@ const NOTIFY_PROGRESS_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// How long a single transfer keeps retrying transient network drops without making progress
 /// before surfacing `failed` (enough to ride through a 20+ second `sshd` restart or brief
-/// network switch).
+/// network switch). What had begun goes back to the queue instead when its machine is silent.
 const DEFAULT_RETRY_WINDOW: Duration = Duration::from_secs(90);
 
 /// Maximum terminal (`done`, `failed`, `cancelled`) entries retained in `queue.json`.
@@ -88,6 +108,14 @@ const QUEUE_FILE_VERSION: u32 = 1;
 /// Default retry interval when removing a cancelled transfer's leftover files fails (for example,
 /// when another process briefly holds a file lock on Windows).
 const DEFAULT_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long a cancelled upload whose bytes were all sent may take to learn whether the file is
+/// there: from the machine's own answer, and then by asking.
+const CANCELLED_UPLOAD_LIMIT: Duration =
+    Duration::from_millis(if cfg!(test) { 1_000 } else { 5_000 });
+
+/// The part of [`CANCELLED_UPLOAD_LIMIT`] kept for asking.
+const CANCELLED_UPLOAD_LOOK: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 2_000 });
 
 /// Quick immediate retry backoffs inside [`TransferManager::control`] before surfacing a
 /// `Cancelling` removal failure to the UI and handing off to the background cleanup retry loop.
@@ -151,7 +179,7 @@ pub enum PauseReason {
     Background,
     /// Automatically paused when Android's `dataSync` foreground-service time limit fired.
     FgsTimeout,
-    /// Automatically paused after the peer stopped making transfer progress within the stall timeout.
+    /// Only in the queue of an older version, whose machine had stopped answering.
     Stalled,
 }
 
@@ -303,6 +331,12 @@ pub struct DeviceTransfer {
     /// Bytes read so far by the preparing pass. Only present while `phase == Preparing`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase_bytes: Option<u64>,
+    /// True when an upload ended without an answer to its last step, so that the file may be there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unsure: bool,
+    /// True while the machine gives no answer, so that this goes on only once it does.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub waiting: bool,
 }
 
 /// User-configurable queue settings persisted alongside the queue.
@@ -436,15 +470,22 @@ pub struct OpenTransferResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueNotificationSummary {
-    /// Count of queued + running transfers.
+    /// Count of queued + running transfers, without those that wait for a machine that fell silent.
     pub active_count: usize,
     /// Count of currently running transfers.
     pub running_count: usize,
-    /// Count of paused transfers (kept visible on Android so Resume/Cancel buttons stay usable).
+    /// Count of transfers that are paused or wait for a machine that fell silent (kept visible on
+    /// Android so that the buttons stay usable, without holding its foreground service).
     pub paused_count: usize,
     /// Count of transfers in `cancelling` state still waiting for worker exit or file removal.
     #[serde(default)]
     pub cancelling_count: usize,
+    /// Transfers that failed since the app started. The history may no longer hold them all.
+    #[serde(skip)]
+    pub failed_since_start: usize,
+    /// Transfers that were cancelled since the app started.
+    #[serde(skip)]
+    pub cancelled_since_start: usize,
     /// Notification title line.
     pub title: String,
     /// Notification detail line.
@@ -484,13 +525,18 @@ pub struct FileUploadSource {
 impl FileUploadSource {
     /// Opens `path` as a streaming read-only upload source.
     pub async fn open(path: &Path) -> Result<Self, AppError> {
-        let meta = tokio::fs::metadata(path).await.map_err(|err| {
+        let refused = |err: std::io::Error| {
+            // Anything else, as a missing permission, may be over when it is tried again.
+            let code = match err.kind() {
+                ErrorKind::NotFound => ErrorCode::NotFound,
+                _ => ErrorCode::Failed,
+            };
             AppError::new(
-                ErrorCode::NotFound,
+                code,
                 format!("Could not read local file {}: {err}.", path.display()),
             )
-            .with_hint("Check that the selected file still exists and is readable.")
-        })?;
+        };
+        let meta = tokio::fs::metadata(path).await.map_err(refused)?;
         if !meta.is_file() {
             return Err(AppError::new(
                 ErrorCode::InvalidArgs,
@@ -498,12 +544,7 @@ impl FileUploadSource {
             )
             .with_hint("Pick a regular file to upload."));
         }
-        let file = AsyncFile::open(path).await.map_err(|err| {
-            AppError::new(
-                ErrorCode::Failed,
-                format!("Could not open local file {}: {err}.", path.display()),
-            )
-        })?;
+        let file = AsyncFile::open(path).await.map_err(refused)?;
         Ok(Self {
             file,
             size: meta.len(),
@@ -545,8 +586,7 @@ impl UploadByteSource for FileUploadSource {
 
 /// Platform hook implemented for Android, Desktop, iOS, and unit tests.
 pub trait TransferPlatform: Send + Sync + 'static {
-    /// Runs before the first user-initiated transfer (on Android, requests `POST_NOTIFICATIONS`
-    /// with a one-sentence rationale).
+    /// Runs before the first user-initiated transfer (on Android, requests `POST_NOTIFICATIONS`).
     fn before_user_transfer(&self) -> BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async { Ok(()) })
     }
@@ -571,6 +611,12 @@ pub trait TransferPlatform: Send + Sync + 'static {
         true
     }
 
+    /// True when files another app shared can still be read after Legion itself ended. Android
+    /// takes the permission back with the process.
+    fn keeps_shares(&self) -> bool {
+        true
+    }
+
     /// Opens the platform's native file picker and returns chosen upload files (empty if cancelled).
     fn pick_upload_files(&self) -> BoxFuture<'_, Result<Vec<PickedUploadFile>, AppError>>;
 
@@ -585,7 +631,8 @@ pub trait TransferPlatform: Send + Sync + 'static {
         })
     }
 
-    /// Releases any platform-held permission on an upload source once terminal (Android URIs).
+    /// Lets go of an upload's source once no upload needs it: the permission to read it (Android)
+    /// or the copy made of it (iOS).
     fn release_upload_source<'a>(&'a self, _local_path: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
@@ -682,10 +729,11 @@ pub trait TransferPlatform: Send + Sync + 'static {
     /// called for members of a batch; [`Self::on_batch_finished`] covers those.
     fn on_transfer_completed(&self, _transfer: &DeviceTransfer) {}
 
-    /// Called once when every member of a batch has ended (drives the one batch notification).
+    /// Called once when every member of a batch has ended (drives the one batch notification), and
+    /// when a transfer that belongs to none has failed.
     fn on_batch_finished(&self, _notice: &BatchNotice) {}
 
-    /// Hands over the share another app sent to Legion, if one is waiting (Android only). With
+    /// Hands over the share another app sent to Legion, if one is waiting (Android and iOS). With
     /// `wait`, a share still being read is waited for.
     fn take_pending_share(
         &self,
@@ -739,6 +787,12 @@ struct TransferRecord {
     /// sending again or stepping to a numbered sibling.
     #[serde(default)]
     pub upload_started: bool,
+    /// True from an upload's last byte until the machine says whether the file is there.
+    #[serde(default)]
+    pub answer_missing: bool,
+    /// When Cancel was pressed, in this run of the app.
+    #[serde(skip)]
+    pub cancelled_at: Option<Instant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_mtime_secs: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -785,9 +839,20 @@ impl Default for PersistedQueue {
     }
 }
 
+/// Whether a worker has one of the few places.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Held,
+    /// Its machine gives no answer, so it left its place to others.
+    Away,
+    /// Its machine answers again, and it is the first to get a free place.
+    Wanted,
+}
+
 #[derive(Clone)]
 struct RunningWorker {
     worker_id: u64,
+    place: Place,
     cancel: CancellationToken,
     finished: watch::Receiver<bool>,
 }
@@ -821,10 +886,66 @@ struct QueueState {
     next_watcher_id: u64,
     items: Vec<TransferRecord>,
     running: HashMap<String, RunningWorker>,
+    /// Machines that fell silent for longer than a transfer retries. One task for each asks whether
+    /// it is back, and what is queued for it waits.
+    silent: HashSet<String>,
     watchers: HashMap<u64, IpcChannel<Vec<DeviceTransfer>>>,
     picked_uploads: HashMap<String, PickedUploadFile>,
+    failed_since_start: usize,
+    cancelled_since_start: usize,
     last_ui_broadcast: Instant,
     last_notify_broadcast: Instant,
+}
+
+impl QueueState {
+    fn free_places(&self, max: usize) -> usize {
+        let held = self.running.values().filter(|w| w.place == Place::Held);
+        max.saturating_sub(held.count())
+    }
+
+    /// Machines that give no answer to a transfer. The others for them wait for that one.
+    fn silent_machines(&self) -> HashSet<String> {
+        self.items
+            .iter()
+            .filter(|r| {
+                let worker = self.running.get(&r.transfer.id);
+                worker.is_some_and(|w| w.place == Place::Away)
+                    && r.transfer.state == TransferState::Running
+            })
+            .map(|r| r.transfer.machine.clone())
+            .chain(self.silent.iter().cloned())
+            .collect()
+    }
+
+    fn mark_waiting<'a>(&self, transfers: impl Iterator<Item = &'a mut DeviceTransfer>) {
+        let silent = self.silent_machines();
+        for t in transfers {
+            t.waiting = silent.contains(&t.machine)
+                && match t.state {
+                    TransferState::Queued => true,
+                    TransferState::Running => {
+                        (self.running.get(&t.id)).is_some_and(|w| w.place == Place::Away)
+                    }
+                    _ => false,
+                };
+        }
+    }
+
+    fn snapshot(&self) -> Vec<DeviceTransfer> {
+        let mut list = snapshot_transfers(&self.items);
+        self.mark_waiting(list.iter_mut());
+        list
+    }
+
+    fn notification_summary(&self) -> QueueNotificationSummary {
+        let mut items = self.items.clone();
+        self.mark_waiting(items.iter_mut().map(|r| &mut r.transfer));
+        QueueNotificationSummary {
+            failed_since_start: self.failed_since_start,
+            cancelled_since_start: self.cancelled_since_start,
+            ..build_notification_summary(&items)
+        }
+    }
 }
 
 /// Spawns an async task on the current Tokio runtime if entered (e.g. unit tests), or on Tauri's
@@ -856,8 +977,13 @@ pub struct TransferManager {
     state: Mutex<QueueState>,
     persist_seq: AtomicU64,
     persist_lock: Mutex<u64>,
-    cleanup_lock: AsyncMutex<()>,
+    /// One lock for each transfer whose cancel is being finished, so that they do not wait for
+    /// each other's machine.
+    cleanup_locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     schedule_notify: Notify,
+    /// Wakes the tasks that ask the machines in [`QueueState::silent`].
+    ask_silent: watch::Sender<()>,
+    place_notify: Notify,
     cleanup_notify: Notify,
     scheduler_started: AtomicBool,
     shutdown_token: CancellationToken,
@@ -983,7 +1109,10 @@ impl TransferManager {
         let mut live_download_ids = std::collections::HashSet::new();
         for rec in &mut loaded.items {
             rec.open_after_done = false;
-            let safe_name = sanitize_file_name(&rec.transfer.name);
+            let safe_name = match rec.transfer.direction {
+                TransferDirection::Upload => upload_file_name(&rec.transfer.name),
+                TransferDirection::Download => sanitize_file_name(&rec.transfer.name),
+            };
             if rec.transfer.name != safe_name {
                 rec.transfer.name = safe_name;
                 changed = true;
@@ -1024,6 +1153,9 @@ impl TransferManager {
                     }
                 }
             }
+            if !platform.keeps_shares() && share::fail_for_good(&mut rec.transfer) {
+                changed = true;
+            }
             if rec.transfer.state == TransferState::Cancelling {
                 if rec.transfer.direction == TransferDirection::Download {
                     live_download_ids.insert(rec.transfer.id.clone());
@@ -1036,8 +1168,8 @@ impl TransferManager {
                         push_unique_cleanup_path(&mut rec.pending_cleanup_paths, lp);
                         changed = true;
                     }
+                    rec.finalized_hash = None;
                 }
-                rec.finalized_hash = None;
                 rec.finalized_in_cache = false;
             }
             rec.transfer.rate = None;
@@ -1048,7 +1180,9 @@ impl TransferManager {
                     changed = true;
                 }
                 TransferState::Paused => match rec.transfer.paused_reason {
-                    Some(PauseReason::Background | PauseReason::FgsTimeout) => {
+                    Some(
+                        PauseReason::Background | PauseReason::FgsTimeout | PauseReason::Stalled,
+                    ) => {
                         rec.transfer.state = TransferState::Queued;
                         rec.transfer.paused_reason = None;
                         changed = true;
@@ -1089,15 +1223,20 @@ impl TransferManager {
                 next_watcher_id: 1,
                 items: loaded.items,
                 running: HashMap::new(),
+                silent: HashSet::new(),
                 watchers: HashMap::new(),
                 picked_uploads: HashMap::new(),
+                failed_since_start: 0,
+                cancelled_since_start: 0,
                 last_ui_broadcast: Instant::now() - UI_PROGRESS_INTERVAL,
                 last_notify_broadcast: Instant::now() - NOTIFY_PROGRESS_INTERVAL,
             }),
             persist_seq: AtomicU64::new(0),
             persist_lock: Mutex::new(0),
-            cleanup_lock: AsyncMutex::new(()),
+            cleanup_locks: Mutex::new(HashMap::new()),
             schedule_notify: Notify::new(),
+            ask_silent: watch::Sender::new(()),
+            place_notify: Notify::new(),
             cleanup_notify: Notify::new(),
             scheduler_started: AtomicBool::new(false),
             shutdown_token: CancellationToken::new(),
@@ -1114,9 +1253,11 @@ impl TransferManager {
     }
 
     /// Starts the background scheduler and cancellation-cleanup loops on the active Tokio runtime
-    /// and resumes any queued or cancelling transfers loaded from disk.
+    /// and resumes any queued or cancelling transfers loaded from disk. Called again for
+    /// what a person adds or resumes.
     pub fn start(self: &Arc<Self>) {
         if self.scheduler_started.swap(true, Ordering::SeqCst) {
+            self.ask_silent_machines();
             self.schedule_notify.notify_one();
             self.cleanup_notify.notify_one();
             return;
@@ -1185,16 +1326,18 @@ impl TransferManager {
     }
 
     /// Returns true if any transfer is currently `queued`, `running`, or `cancelling` (still
-    /// stopping its worker or removing partial/saved files).
+    /// stopping its worker or removing partial/saved files). What only waits for a machine that
+    /// fell silent does not count: it goes on after a restart too.
     pub fn has_active_work(&self) -> bool {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .items
-            .iter()
-            .any(|r| r.transfer.state.is_active() || r.transfer.state == TransferState::Cancelling)
+        let summary = self.notification_summary();
+        summary.active_count > 0 || summary.cancelling_count > 0
+    }
+
+    /// Like [`Self::has_active_work`], and also true for what only waits for a silent machine.
+    /// Nobody paused that, so a closing app says that it did not arrive.
+    pub fn has_unfinished_work(&self) -> bool {
+        let summary = self.notification_summary();
+        summary.can_pause || summary.cancelling_count > 0
     }
 
     /// Returns true if any transfer is `queued`, `running`, `paused`, or `cancelling` (used on
@@ -1213,13 +1356,21 @@ impl TransferManager {
         })
     }
 
+    /// The queue as its notification describes it.
+    pub fn notification_summary(&self) -> QueueNotificationSummary {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .notification_summary()
+    }
+
     /// Returns the current list of transfers (newest first).
     pub fn list(&self) -> Vec<DeviceTransfer> {
         let guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        snapshot_transfers(&guard.items)
+        guard.snapshot()
     }
 
     /// Returns current queue settings (`wifi_only_large`, `large_threshold_bytes`).
@@ -1275,9 +1426,16 @@ impl TransferManager {
         updated
     }
 
-    /// Notifies the queue that network meter status changed (e.g. from Android
+    /// Asks the machines that fell silent now whether they are back: a person or the network gave
+    /// a reason to expect it.
+    pub fn ask_silent_machines(&self) {
+        self.ask_silent.send_replace(());
+    }
+
+    /// Notifies the queue that the network or its meter status changed (e.g. from Android
     /// `ConnectivityManager`).
     pub fn on_network_changed(self: &Arc<Self>, unmetered_wifi: bool) {
+        self.ask_silent_machines();
         let mut to_cancel = Vec::new();
         let mut changed = false;
         {
@@ -1357,7 +1515,26 @@ impl TransferManager {
         }
     }
 
-    /// Resumes transfers previously paused for `reason` (used when iOS returns to foreground).
+    /// Where every upload that is not done or cancelled reads from, so a platform that keeps
+    /// copies (iOS) can tell which ones it still needs.
+    pub fn upload_sources(&self) -> Vec<String> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .items
+            .iter()
+            .map(|rec| &rec.transfer)
+            .filter(|t| {
+                t.direction == TransferDirection::Upload
+                    && !matches!(t.state, TransferState::Done | TransferState::Cancelled)
+            })
+            .filter_map(|t| t.local_path.clone())
+            .collect()
+    }
+
+    /// Resumes transfers previously paused for `reason` (used when the app is on screen again).
     pub fn resume_paused_for(&self, reason: PauseReason) {
         let mut changed = false;
         {
@@ -1415,9 +1592,18 @@ impl TransferManager {
                 .map(|r| r.transfer.id.clone())
                 .collect()
         };
-        for id in target_ids {
-            let _ = self.control(&id, action).await;
+        self.control_all(target_ids, action).await;
+    }
+
+    /// Does `action` to all of `ids` at once: while one cancel waits for its machine, the next
+    /// upload in the queue would otherwise start.
+    async fn control_all(self: &Arc<Self>, ids: Vec<String>, action: TransferControlAction) {
+        let mut each = tokio::task::JoinSet::new();
+        for id in ids {
+            let mgr = Arc::clone(self);
+            each.spawn(async move { mgr.control(&id, action).await });
         }
+        while each.join_next().await.is_some() {}
     }
 
     /// Subscribes an IPC channel to live transfer queue snapshots, immediately sending the current
@@ -1435,7 +1621,7 @@ impl TransferManager {
             {
                 guard.watchers.remove(&oldest_id);
             }
-            let snap = snapshot_transfers(&guard.items);
+            let snap = guard.snapshot();
             guard.watchers.insert(id, channel.clone());
             (id, snap)
         };
@@ -1544,6 +1730,8 @@ impl TransferManager {
                 batch: None,
                 phase: None,
                 phase_bytes: None,
+                unsure: false,
+                waiting: false,
             },
             open_after_done,
             finalized_local_path: None,
@@ -1551,6 +1739,8 @@ impl TransferManager {
             finalized_in_cache: false,
             remote_path_resolved: false,
             upload_started: false,
+            answer_missing: false,
+            cancelled_at: None,
             remote_mtime_secs: None,
             remote_mtime_nanos: None,
             remote_file_id: None,
@@ -1565,7 +1755,7 @@ impl TransferManager {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.items.push(record);
-            prune_terminal_locked(&mut guard.items)
+            self.prune_finished_locked(&mut guard.items)
         };
         self.cleanup_pruned_records(pruned).await;
 
@@ -1766,7 +1956,7 @@ impl TransferManager {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for mut file in chosen {
-                file.name = sanitize_file_name(&file.name);
+                file.name = upload_file_name(&file.name);
                 let mime = mime_for_file_name(&file.name).to_owned();
                 file.mime = Some(mime.clone());
                 let token = random_opaque_handle()?;
@@ -1786,7 +1976,7 @@ impl TransferManager {
             }
         }
         for old_path in to_release {
-            self.platform.release_upload_source(&old_path).await;
+            self.release_upload_source("", &old_path).await;
         }
         Ok(handles)
     }
@@ -1803,7 +1993,7 @@ impl TransferManager {
         dir: String,
         handles: Option<Vec<String>>,
     ) -> Result<Option<UploadEnqueueResult>, AppError> {
-        let (machine_trimmed, dir_trimmed) = self.validate_upload_target(&machine, &dir)?;
+        let (machine_trimmed, dir) = self.validate_upload_target(&machine, &dir)?;
 
         let picked: Vec<PickedUploadFile> = match handles {
             Some(supplied) if !supplied.is_empty() => {
@@ -1839,7 +2029,7 @@ impl TransferManager {
             }
         };
 
-        self.enqueue_picked_uploads(machine_trimmed, dir_trimmed, picked)
+        self.enqueue_picked_uploads(machine_trimmed, dir, picked)
             .await
     }
 
@@ -1852,7 +2042,7 @@ impl TransferManager {
         dir: String,
         files: Vec<UploadFileInput>,
     ) -> Result<Option<UploadEnqueueResult>, AppError> {
-        let (machine_trimmed, dir_trimmed) = self.validate_upload_target(&machine, &dir)?;
+        let (machine_trimmed, dir) = self.validate_upload_target(&machine, &dir)?;
         if files.is_empty() {
             return Ok(None);
         }
@@ -1869,7 +2059,7 @@ impl TransferManager {
                         "Supplied upload file is missing a local path or URI.",
                     )
                 })?;
-            let safe_name = sanitize_file_name(&item.name);
+            let safe_name = upload_file_name(&item.name);
             let size = item
                 .size
                 .unwrap_or_else(|| fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0));
@@ -1881,7 +2071,7 @@ impl TransferManager {
                 mime,
             });
         }
-        self.enqueue_picked_uploads(machine_trimmed, dir_trimmed, picked)
+        self.enqueue_picked_uploads(machine_trimmed, dir, picked)
             .await
     }
 
@@ -1897,8 +2087,8 @@ impl TransferManager {
                     .with_hint("Pass the name of a paired machine."),
             );
         }
-        let dir_trimmed = dir.trim().to_owned();
-        if dir_trimmed.is_empty() {
+        // Spaces around a folder's name belong to it.
+        if dir.trim().is_empty() {
             return Err(AppError::new(
                 ErrorCode::InvalidArgs,
                 "Destination folder path cannot be empty.",
@@ -1907,13 +2097,13 @@ impl TransferManager {
         }
         // Verify machine is paired before opening the file picker.
         let _ = self.backend.content_target(&machine_trimmed)?;
-        Ok((machine_trimmed, dir_trimmed))
+        Ok((machine_trimmed, dir.to_owned()))
     }
 
     async fn enqueue_picked_uploads(
         self: &Arc<Self>,
         machine_trimmed: String,
-        dir_trimmed: String,
+        dir: String,
         picked: Vec<PickedUploadFile>,
     ) -> Result<Option<UploadEnqueueResult>, AppError> {
         // Ask Android notification permission lazily on first user-initiated transfer.
@@ -1944,7 +2134,7 @@ impl TransferManager {
                 guard.items.push(new_upload_record(
                     id.clone(),
                     &machine_trimmed,
-                    &dir_trimmed,
+                    &dir,
                     file,
                     &created,
                     wait_for_wifi,
@@ -1952,7 +2142,7 @@ impl TransferManager {
                 ));
                 ids.push(id);
             }
-            prune_terminal_locked(&mut guard.items)
+            self.prune_finished_locked(&mut guard.items)
         };
         self.cleanup_pruned_records(pruned).await;
 
@@ -2019,6 +2209,7 @@ impl TransferManager {
                         guard.items[pos].transfer.paused_reason = None;
                         guard.items[pos].transfer.error = None;
                         guard.items[pos].transfer.finished = None;
+                        guard.items[pos].transfer.unsure = false;
                     }
                 }
                 TransferControlAction::Cancel => unreachable!(),
@@ -2062,6 +2253,7 @@ impl TransferManager {
                 guard.items[pos].transfer.rate = None;
                 if !was_cancelling {
                     guard.items[pos].transfer.error = None;
+                    guard.items[pos].cancelled_at = Some(Instant::now());
                 }
                 guard.items[pos].open_after_done = false;
                 if is_download {
@@ -2075,10 +2267,11 @@ impl TransferManager {
                     if let Some(lp) = guard.items[pos].transfer.local_path.take() {
                         push_unique_cleanup_path(&mut guard.items[pos].pending_cleanup_paths, lp);
                     }
+                    guard.items[pos].finalized_hash = None;
                 } else {
+                    // An upload's hash stays: with it the file is known to be there.
                     guard.items[pos].finalized_local_path = None;
                 }
-                guard.items[pos].finalized_hash = None;
                 guard.items[pos].finalized_in_cache = false;
                 let tok = guard.running.get(id).map(|w| w.cancel.clone());
                 let running = tok.is_some();
@@ -2093,7 +2286,7 @@ impl TransferManager {
         if let Some(tok) = cancel_token {
             tok.cancel();
         }
-        if worker_running {
+        if worker_running || self.cancelled_upload_to_ask_about(id).is_some() {
             self.persist_locked_snapshot();
             self.broadcast_state_change();
         }
@@ -2125,12 +2318,27 @@ impl TransferManager {
         self.attempt_cancel_cleanup(id, true).await
     }
 
+    fn cleanup_lock(&self, id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self
+            .cleanup_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
     async fn attempt_cancel_cleanup(
         self: &Arc<Self>,
         id: &str,
         quick_retries: bool,
     ) -> Result<DeviceTransfer, AppError> {
-        let _cleanup_guard = self.cleanup_lock.lock().await;
+        let cleanup_lock = self.cleanup_lock(id);
+        let _cleanup_guard = cleanup_lock.lock().await;
 
         let (is_download, mut need_part, mut pending_paths, release_upload_uri) = {
             let guard = self
@@ -2159,6 +2367,18 @@ impl TransferManager {
                 rec.pending_cleanup_paths.clone(),
                 release_uri,
             )
+        };
+
+        let there = match self.cancelled_upload_to_ask_about(id) {
+            None => Some(false),
+            Some((record, hash)) => {
+                let there = self.cancelled_upload_arrived(&record, &hash).await;
+                if there.is_none() && self.shutdown_token.is_cancelled() {
+                    // It stays `Cancelling`, and the next start asks.
+                    return Ok(record.transfer);
+                }
+                there
+            }
         };
 
         let part_path = self.part_path(id);
@@ -2210,9 +2430,6 @@ impl TransferManager {
         }
 
         if !need_part && pending_paths.is_empty() {
-            if let Some(uri) = release_upload_uri {
-                self.platform.release_upload_source(&uri).await;
-            }
             let (snapshot, pruned) = {
                 let mut guard = self
                     .state
@@ -2230,21 +2447,37 @@ impl TransferManager {
                 guard.items[pos].cleanup_part = false;
                 guard.items[pos].pending_cleanup_paths.clear();
                 guard.items[pos].finalized_local_path = None;
-                guard.items[pos].finalized_hash = None;
+                let arrived = !is_download
+                    && (guard.items[pos].finalized_hash.take().is_some() || there == Some(true));
+                guard.items[pos].transfer.unsure = !arrived && there.is_none();
                 guard.items[pos].finalized_in_cache = false;
                 guard.items[pos].open_after_done = false;
-                guard.items[pos].transfer.state = TransferState::Cancelled;
+                guard.items[pos].transfer.state = if arrived {
+                    TransferState::Done
+                } else {
+                    TransferState::Cancelled
+                };
                 guard.items[pos].transfer.paused_reason = None;
                 guard.items[pos].transfer.rate = None;
                 guard.items[pos].transfer.error = None;
                 guard.items[pos].transfer.finished = Some(now_rfc3339_utc());
                 let snap = guard.items[pos].transfer.clone();
-                let pruned = prune_terminal_locked(&mut guard.items);
+                if !arrived {
+                    guard.cancelled_since_start += 1;
+                }
+                let pruned = self.prune_finished_locked(&mut guard.items);
                 (snap, pruned)
             };
             self.cleanup_pruned_records(pruned).await;
+            // After its end is noted: of two that end at once, the later one lets go.
+            if let Some(uri) = release_upload_uri {
+                self.release_upload_source(id, &uri).await;
+            }
             self.persist_locked_snapshot();
             self.broadcast_state_change();
+            if snapshot.state == TransferState::Done && snapshot.batch.is_none() {
+                self.platform.on_transfer_completed(&snapshot);
+            }
             self.schedule_notify.notify_one();
             return Ok(snapshot);
         }
@@ -2315,16 +2548,15 @@ impl TransferManager {
                     .collect()
             };
 
-            let mut any_still_pending = false;
+            let mut each = tokio::task::JoinSet::new();
             for id in cancelling_ids {
-                if self.shutdown_token.is_cancelled() {
-                    return;
-                }
-                if let Ok(snap) = self.attempt_cancel_cleanup(&id, false).await
-                    && snap.state == TransferState::Cancelling
-                {
-                    any_still_pending = true;
-                }
+                let mgr = Arc::clone(&self);
+                each.spawn(async move { mgr.attempt_cancel_cleanup(&id, false).await });
+            }
+            let mut any_still_pending = false;
+            while let Some(ended) = each.join_next().await {
+                any_still_pending |=
+                    matches!(ended, Ok(Ok(snap)) if snap.state == TransferState::Cancelling);
             }
 
             if any_still_pending {
@@ -2444,6 +2676,33 @@ impl TransferManager {
         Ok(OpenTransferResult { ok: true })
     }
 
+    /// Lets go of `source`, which upload `id` needs no more, unless another one still does: one
+    /// that is not done or cancelled, as a failed one can be retried, or a file just picked.
+    async fn release_upload_source(&self, id: &str, source: &str) {
+        let needed = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let reads = |t: &DeviceTransfer| {
+                t.direction == TransferDirection::Upload
+                    && !matches!(t.state, TransferState::Done | TransferState::Cancelled)
+                    && t.local_path.as_deref() == Some(source)
+            };
+            guard
+                .items
+                .iter()
+                .any(|r| r.transfer.id != id && reads(&r.transfer))
+                || guard
+                    .picked_uploads
+                    .values()
+                    .any(|file| file.local_path == source)
+        };
+        if !needed {
+            self.platform.release_upload_source(source).await;
+        }
+    }
+
     async fn cleanup_pruned_records(&self, pruned: Vec<TransferRecord>) {
         for rec in pruned {
             if rec.transfer.direction == TransferDirection::Download {
@@ -2452,7 +2711,7 @@ impl TransferManager {
                     .delete_part_file(&self.part_path(&rec.transfer.id))
                     .await;
             } else if let Some(uri) = rec.transfer.local_path.as_deref() {
-                self.platform.release_upload_source(uri).await;
+                self.release_upload_source(&rec.transfer.id, uri).await;
             }
         }
     }
@@ -2524,8 +2783,8 @@ impl TransferManager {
             let now = Instant::now();
             guard.last_ui_broadcast = now;
             guard.last_notify_broadcast = now;
-            let snap = snapshot_transfers(&guard.items);
-            let sum = build_notification_summary(&guard.items);
+            let snap = guard.snapshot();
+            let sum = guard.notification_summary();
             let watchers: Vec<(u64, IpcChannel<Vec<DeviceTransfer>>)> = guard
                 .watchers
                 .iter()
@@ -2556,7 +2815,7 @@ impl TransferManager {
                         .iter()
                         .map(|(&id, ch)| (id, ch.clone()))
                         .collect();
-                    Some((snapshot_transfers(&guard.items), watchers))
+                    Some((guard.snapshot(), watchers))
                 } else {
                     None
                 };
@@ -2564,7 +2823,7 @@ impl TransferManager {
                 >= NOTIFY_PROGRESS_INTERVAL
             {
                 guard.last_notify_broadcast = now;
-                Some(build_notification_summary(&guard.items))
+                Some(guard.notification_summary())
             } else {
                 None
             };
@@ -2620,12 +2879,23 @@ impl TransferManager {
                 let mut spawned = Vec::new();
                 let mut wifi_paused_any = false;
 
-                while guard.running.len() < self.max_concurrent {
+                let silent = guard.silent_machines();
+                while guard.free_places(self.max_concurrent) > 0 {
+                    let back = guard.running.values_mut();
+                    if let Some(worker) = back
+                        .filter(|w| w.place == Place::Wanted)
+                        .min_by_key(|w| w.worker_id)
+                    {
+                        worker.place = Place::Held;
+                        self.place_notify.notify_waiters();
+                        continue;
+                    }
                     // Never spawn a second worker while an earlier worker for the same transfer id
                     // still holds its slot (e.g. pause -> resume during final save).
                     let next_pos = guard.items.iter().position(|r| {
                         r.transfer.state == TransferState::Queued
                             && !guard.running.contains_key(&r.transfer.id)
+                            && !silent.contains(&r.transfer.machine)
                     });
                     let Some(pos) = next_pos else {
                         break;
@@ -2650,6 +2920,7 @@ impl TransferManager {
                         id.clone(),
                         RunningWorker {
                             worker_id,
+                            place: Place::Held,
                             cancel: tok.clone(),
                             finished: finished_rx,
                         },
@@ -2739,21 +3010,21 @@ impl TransferManager {
                                 .then(|| record.transfer.local_path.clone())
                                 .flatten(),
                         },
+                        // An upload that got there before Cancel did is done: its file stays.
                         Some(rec)
-                            if matches!(
-                                rec.transfer.state,
-                                TransferState::Cancelling | TransferState::Cancelled
-                            ) =>
+                            if rec.transfer.direction == TransferDirection::Download
+                                && matches!(
+                                    rec.transfer.state,
+                                    TransferState::Cancelling | TransferState::Cancelled
+                                ) =>
                         {
                             rec.open_after_done = false;
                             rec.finalized_local_path = None;
                             rec.finalized_hash = None;
                             rec.finalized_in_cache = false;
-                            if rec.transfer.direction == TransferDirection::Download {
-                                rec.cleanup_part = true;
-                                if let Some(saved) = outcome.local_path {
-                                    push_unique_cleanup_path(&mut rec.pending_cleanup_paths, saved);
-                                }
+                            rec.cleanup_part = true;
+                            if let Some(saved) = outcome.local_path {
+                                push_unique_cleanup_path(&mut rec.pending_cleanup_paths, saved);
                             }
                             rec.transfer.state = TransferState::Cancelling;
                             PostFinalize::CancellingTracked
@@ -2788,6 +3059,13 @@ impl TransferManager {
                             rec.transfer.finished = Some(now_rfc3339_utc());
                             rec.transfer.hash = Some(outcome.hash);
                             if let Some(local_path) = outcome.local_path {
+                                // Saved as "name (2)" when the name was taken.
+                                if !outcome.finalized_in_cache
+                                    && !local_path.starts_with("content://")
+                                    && let Some(saved) = Path::new(&local_path).file_name()
+                                {
+                                    rec.transfer.name = saved.to_string_lossy().into_owned();
+                                }
                                 rec.transfer.local_path = Some(local_path);
                             }
                             if rec.transfer.direction == TransferDirection::Download {
@@ -2814,7 +3092,7 @@ impl TransferManager {
                             rec.pending_cleanup_paths.clear();
                             rec.cleanup_part = false;
                             let done = rec.transfer.clone();
-                            let pruned = prune_terminal_locked(&mut guard.items);
+                            let pruned = self.prune_finished_locked(&mut guard.items);
                             PostFinalize::Completed {
                                 done: Box::new(done),
                                 open_after_done,
@@ -2842,7 +3120,7 @@ impl TransferManager {
                             }
                         }
                         if let Some(uri) = release_upload_uri {
-                            self.platform.release_upload_source(&uri).await;
+                            self.release_upload_source(id, &uri).await;
                         }
                         finished_guard.signal();
                         self.persist_locked_snapshot();
@@ -2865,7 +3143,7 @@ impl TransferManager {
                         if done.direction == TransferDirection::Upload
                             && let Some(uri) = done.local_path.as_deref()
                         {
-                            self.platform.release_upload_source(uri).await;
+                            self.release_upload_source(id, uri).await;
                         }
                         if open_after_done
                             && done.can_open
@@ -2898,6 +3176,42 @@ impl TransferManager {
                     }
                 }
             }
+            Err(WorkerStop::Silent) => {
+                let (is_cancelling, newly_silent) = {
+                    let mut guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    clear_own_worker_slot(&mut guard, id, worker_id);
+                    let state = &mut *guard;
+                    match state.items.iter_mut().find(|r| r.transfer.id == id) {
+                        Some(rec) if rec.transfer.state == TransferState::Running => {
+                            rec.transfer.state = TransferState::Queued;
+                            rec.transfer.rate = None;
+                            // Much later, nobody expects another app to come up.
+                            rec.open_after_done = false;
+                            (false, state.silent.insert(rec.transfer.machine.clone()))
+                        }
+                        rec => (
+                            rec.is_some_and(|r| r.transfer.state == TransferState::Cancelling),
+                            false,
+                        ),
+                    }
+                };
+                finished_guard.signal();
+                if newly_silent {
+                    let mgr = Arc::clone(&self);
+                    let machine = record.transfer.machine.clone();
+                    tokio::spawn(async move { mgr.ask_until_it_answers(machine).await });
+                }
+                if is_cancelling {
+                    self.cleanup_notify.notify_one();
+                } else {
+                    self.persist_locked_snapshot();
+                    self.broadcast_state_change();
+                }
+                self.schedule_notify.notify_one();
+            }
             Err(WorkerStop::WifiOnlyPause) => {
                 let is_cancelling = {
                     let mut guard = self
@@ -2910,34 +3224,6 @@ impl TransferManager {
                             rec.transfer.state = TransferState::Paused;
                             rec.transfer.paused_reason = Some(PauseReason::WifiOnly);
                             rec.transfer.rate = None;
-                        }
-                        rec.transfer.state == TransferState::Cancelling
-                    } else {
-                        false
-                    }
-                };
-                finished_guard.signal();
-                if is_cancelling {
-                    self.cleanup_notify.notify_one();
-                } else {
-                    self.persist_locked_snapshot();
-                    self.broadcast_state_change();
-                }
-                self.schedule_notify.notify_one();
-            }
-            Err(WorkerStop::Stalled(err)) => {
-                let is_cancelling = {
-                    let mut guard = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    clear_own_worker_slot(&mut guard, id, worker_id);
-                    if let Some(rec) = guard.items.iter_mut().find(|r| r.transfer.id == id) {
-                        if rec.transfer.state == TransferState::Running {
-                            rec.transfer.state = TransferState::Paused;
-                            rec.transfer.paused_reason = Some(PauseReason::Stalled);
-                            rec.transfer.rate = None;
-                            rec.transfer.error = Some(TransferError::from(&err));
                         }
                         rec.transfer.state == TransferState::Cancelling
                     } else {
@@ -2999,9 +3285,8 @@ impl TransferManager {
             Err(WorkerStop::Failed(err)) => {
                 let mut delete_part = false;
                 let mut delete_saved_path: Option<String> = None;
-                let mut release_upload_uri: Option<String> = None;
                 let mut pruned = Vec::new();
-                let mut should_mark_failed = false;
+                let mut failed: Option<DeviceTransfer> = None;
                 let mut is_cancelling = false;
 
                 {
@@ -3016,12 +3301,12 @@ impl TransferManager {
                         } else if !self.shutdown_token.is_cancelled()
                             && rec.transfer.state == TransferState::Running
                         {
-                            should_mark_failed = true;
                             rec.transfer.state = TransferState::Failed;
                             rec.transfer.paused_reason = None;
                             rec.transfer.rate = None;
                             rec.transfer.finished = Some(now_rfc3339_utc());
                             rec.transfer.error = Some(TransferError::from(&err));
+                            rec.transfer.unsure = rec.answer_missing;
                             rec.open_after_done = false;
                             delete_part = rec.transfer.direction == TransferDirection::Download;
                             if delete_part {
@@ -3031,16 +3316,11 @@ impl TransferManager {
                             }
                             rec.finalized_hash = None;
                             rec.finalized_in_cache = false;
-                            // A shared file stays held after a failure so the share can be
-                            // retried or sent elsewhere; the share lets go of it later.
-                            if rec.transfer.direction == TransferDirection::Upload {
-                                release_upload_uri = rec
-                                    .transfer
-                                    .local_path
-                                    .clone()
-                                    .filter(|p| !share::is_share_path(p));
-                            }
-                            pruned = prune_terminal_locked(&mut guard.items);
+                            // An upload's source stays held, as the upload can be retried. It
+                            // goes when that is done or cancelled or leaves the history.
+                            failed = Some(rec.transfer.clone());
+                            guard.failed_since_start += 1;
+                            pruned = self.prune_finished_locked(&mut guard.items);
                         }
                     }
                 }
@@ -3051,20 +3331,21 @@ impl TransferManager {
                     self.schedule_notify.notify_one();
                     return;
                 }
-                if should_mark_failed {
+                if failed.is_some() {
                     if delete_part {
                         let _ = self.platform.delete_part_file(&self.part_path(id)).await;
                     }
                     if let Some(saved) = delete_saved_path {
                         let _ = self.platform.delete_saved_download(&saved).await;
                     }
-                    if let Some(uri) = release_upload_uri {
-                        self.platform.release_upload_source(&uri).await;
-                    }
                     self.cleanup_pruned_records(pruned).await;
                 }
                 self.persist_locked_snapshot();
                 self.broadcast_state_change();
+                if let Some(alone) = failed.filter(|t| t.batch.is_none()) {
+                    let notice = share::failed_notice(&alone, &self.platform.device_noun());
+                    self.platform.on_batch_finished(&notice);
+                }
                 self.schedule_notify.notify_one();
             }
         }
@@ -3163,7 +3444,7 @@ impl TransferManager {
         let mut retry_started: Option<Instant> = None;
         let mut attempt: u32 = 0;
 
-        let total_size = loop {
+        let total_size = 'attempt: loop {
             if cancel.is_cancelled() {
                 return Err(WorkerStop::Interrupted);
             }
@@ -3181,14 +3462,16 @@ impl TransferManager {
             // Probe metadata first when we already have a partial file so we detect size/mtime
             // changes or an already-complete partial file cleanly without hitting OutOfRange.
             let opened = if offset > 0 {
-                let probe = match target
-                    .link
-                    .open_content_for_transfer_with_cancel(
-                        &target.link_node,
-                        &initial.transfer.path,
-                        0,
-                        Some(0),
-                        cancel.clone(),
+                let probe = match self
+                    .patiently(
+                        id,
+                        target.link.open_content_for_transfer_with_cancel(
+                            &target.link_node,
+                            &initial.transfer.path,
+                            0,
+                            Some(0),
+                            cancel.clone(),
+                        ),
                     )
                     .await
                 {
@@ -3196,7 +3479,7 @@ impl TransferManager {
                     Err(err) => {
                         let app_err = AppError::from(err);
                         if self
-                            .should_retry(&app_err, &mut retry_started, &mut attempt, cancel)
+                            .should_retry(id, &app_err, &mut retry_started, &mut attempt, cancel)
                             .await?
                         {
                             continue;
@@ -3238,14 +3521,16 @@ impl TransferManager {
                     break remote_size;
                 }
 
-                match target
-                    .link
-                    .open_content_for_transfer_with_cancel(
-                        &target.link_node,
-                        &initial.transfer.path,
-                        offset,
-                        None,
-                        cancel.clone(),
+                match self
+                    .patiently(
+                        id,
+                        target.link.open_content_for_transfer_with_cancel(
+                            &target.link_node,
+                            &initial.transfer.path,
+                            offset,
+                            None,
+                            cancel.clone(),
+                        ),
                     )
                     .await
                 {
@@ -3253,7 +3538,7 @@ impl TransferManager {
                     Err(err) => {
                         let app_err = AppError::from(err);
                         if self
-                            .should_retry(&app_err, &mut retry_started, &mut attempt, cancel)
+                            .should_retry(id, &app_err, &mut retry_started, &mut attempt, cancel)
                             .await?
                         {
                             continue;
@@ -3262,14 +3547,16 @@ impl TransferManager {
                     }
                 }
             } else {
-                match target
-                    .link
-                    .open_content_for_transfer_with_cancel(
-                        &target.link_node,
-                        &initial.transfer.path,
-                        0,
-                        None,
-                        cancel.clone(),
+                match self
+                    .patiently(
+                        id,
+                        target.link.open_content_for_transfer_with_cancel(
+                            &target.link_node,
+                            &initial.transfer.path,
+                            0,
+                            None,
+                            cancel.clone(),
+                        ),
                     )
                     .await
                 {
@@ -3277,7 +3564,7 @@ impl TransferManager {
                     Err(err) => {
                         let app_err = AppError::from(err);
                         if self
-                            .should_retry(&app_err, &mut retry_started, &mut attempt, cancel)
+                            .should_retry(id, &app_err, &mut retry_started, &mut attempt, cancel)
                             .await?
                         {
                             continue;
@@ -3286,6 +3573,12 @@ impl TransferManager {
                     }
                 }
             };
+
+            if !self.take_place(id) {
+                drop(opened);
+                self.wait_for_place(id, &mut retry_started, cancel).await?;
+                continue;
+            }
 
             let remote_size = opened.size();
             let remote_mtime = opened.mtime();
@@ -3338,21 +3631,13 @@ impl TransferManager {
                         let _ = file.flush().await;
                         return Err(WorkerStop::Interrupted);
                     }
-                    timed = tokio::time::timeout(self.stall_timeout, stream.read(&mut buf)) => {
-                        match timed {
-                            Ok(res) => res,
-                            Err(_) => {
-                                let _ = file.flush().await;
-                                return Err(WorkerStop::Stalled(
-                                    AppError::new(
-                                        ErrorCode::Timeout,
-                                        "Download paused: the machine stopped sending data.",
-                                    )
-                                    .with_hint("Resume the download once the connection recovers."),
-                                ));
-                            }
-                        }
-                    }
+                    timed = tokio::time::timeout(
+                        self.stall_timeout,
+                        self.patiently(id, stream.read(&mut buf)),
+                    ) => match timed {
+                        Ok(res) => res,
+                        Err(_) => break Some(no_answer_error()),
+                    },
                 };
                 match read_res {
                     Ok(0) => break None,
@@ -3378,6 +3663,12 @@ impl TransferManager {
                         }
                         self.update_progress(id, done, remote_size, current_rate);
                         self.maybe_broadcast_progress();
+                        if !self.take_place(id) {
+                            let _ = file.flush().await;
+                            drop(stream);
+                            self.wait_for_place(id, &mut retry_started, cancel).await?;
+                            continue 'attempt;
+                        }
                         #[cfg(test)]
                         {
                             let pause_gate = self
@@ -3404,12 +3695,19 @@ impl TransferManager {
                 }
             };
 
-            let _ = file.flush().await;
+            // The last write reports only here that it failed.
+            if let Err(err) = file.flush().await {
+                return Err(WorkerStop::Failed(AppError::new(
+                    ErrorCode::Failed,
+                    format!("Could not write downloaded bytes to disk: {err}."),
+                )));
+            }
             drop(file);
+            drop(stream);
 
             if let Some(err) = stream_err {
                 if self
-                    .should_retry(&err, &mut retry_started, &mut attempt, cancel)
+                    .should_retry(id, &err, &mut retry_started, &mut attempt, cancel)
                     .await?
                 {
                     continue;
@@ -3424,7 +3722,7 @@ impl TransferManager {
                 format!("Download ended early at {done} of {remote_size} bytes."),
             );
             if self
-                .should_retry(&short_err, &mut retry_started, &mut attempt, cancel)
+                .should_retry(id, &short_err, &mut retry_started, &mut attempt, cancel)
                 .await?
             {
                 continue;
@@ -3439,10 +3737,15 @@ impl TransferManager {
         // Verify completed partial file against remote `fs.hash` (BLAKE3) using bounded memory.
         let local_hash = hash_file_blake3(&part_path, cancel).await?;
         let remote_hash = self
-            .fetch_remote_hash(&initial.transfer.machine, &initial.transfer.path, cancel)
+            .fetch_remote_hash(
+                id,
+                &initial.transfer.machine,
+                &initial.transfer.path,
+                cancel,
+            )
             .await?;
 
-        if local_hash != remote_hash {
+        if remote_hash.is_some_and(|hash| hash != local_hash) {
             let _ = self.platform.delete_part_file(&part_path).await;
             return Err(WorkerStop::Failed(
                 AppError::new(
@@ -3479,12 +3782,15 @@ impl TransferManager {
         })
     }
 
+    /// The hash `machine` has of the file, or `None` for a role that may read it but not ask for
+    /// that.
     async fn fetch_remote_hash(
         &self,
+        id: &str,
         machine: &str,
         remote_path: &str,
         cancel: &CancellationToken,
-    ) -> Result<String, WorkerStop> {
+    ) -> Result<Option<String>, WorkerStop> {
         let mut retry_started: Option<Instant> = None;
         let mut attempt: u32 = 0;
 
@@ -3505,7 +3811,7 @@ impl TransferManager {
             let res = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(WorkerStop::Interrupted),
-                res = call_fut => res,
+                res = self.patiently(id, call_fut) => res,
             };
             match res {
                 Ok(routed) => {
@@ -3521,12 +3827,18 @@ impl TransferManager {
                             "The remote machine returned an unexpected `fs.hash` response.",
                         )));
                     };
-                    return Ok(hash.to_owned());
+                    if !self.take_place(id) {
+                        self.wait_for_place(id, &mut retry_started, cancel).await?;
+                    }
+                    return Ok(Some(hash.to_owned()));
                 }
                 Err(err) => {
                     let app_err = AppError::from(err);
+                    if app_err.code == ErrorCode::Denied {
+                        return Ok(None);
+                    }
                     if self
-                        .should_retry(&app_err, &mut retry_started, &mut attempt, cancel)
+                        .should_retry(id, &app_err, &mut retry_started, &mut attempt, cancel)
                         .await?
                     {
                         continue;
@@ -3537,21 +3849,75 @@ impl TransferManager {
         }
     }
 
+    /// The name `name` gets on `machine`: itself, unless Windows forbids it and runs there. A machine
+    /// that does not say what it runs is taken for Windows.
+    async fn name_on_machine(
+        &self,
+        id: &str,
+        machine: &str,
+        name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, WorkerStop> {
+        let on_windows = windows_file_name(name);
+        if on_windows == name {
+            return Ok(on_windows);
+        }
+        let mut retry_started: Option<Instant> = None;
+        let mut attempt: u32 = 0;
+        loop {
+            let target = self
+                .backend
+                .content_target(machine)
+                .map_err(WorkerStop::Failed)?;
+            let call_fut =
+                target
+                    .link
+                    .call_machine(&target.link_node, "meta.version", json!({}), |_| {});
+            let res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(WorkerStop::Interrupted),
+                timed = tokio::time::timeout(
+                    self.stall_timeout,
+                    self.patiently(id, call_fut),
+                ) => timed.map_or_else(|_| Err(no_answer_error()), |res| res.map_err(AppError::from)),
+            };
+            match res {
+                Ok(routed) => {
+                    return Ok(match routed.value.get("os").and_then(Value::as_str) {
+                        Some(os) if os != "windows" => name.to_owned(),
+                        _ => on_windows,
+                    });
+                }
+                Err(app_err) => {
+                    if !is_transient_error(&app_err) {
+                        return Ok(on_windows);
+                    }
+                    if !self
+                        .should_retry(id, &app_err, &mut retry_started, &mut attempt, cancel)
+                        .await?
+                    {
+                        return Err(WorkerStop::Failed(app_err));
+                    }
+                }
+            }
+        }
+    }
+
     async fn resolve_unique_remote_path(
         &self,
+        id: &str,
         machine: &str,
         requested_path: &str,
         requested_name: &str,
         cancel: &CancellationToken,
     ) -> Result<(String, String, u32), WorkerStop> {
         let (dir_prefix, sep) = split_remote_dir(requested_path);
-        let safe_base = sanitize_file_name(requested_name);
-        let path_ref = Path::new(&safe_base);
+        let path_ref = Path::new(requested_name);
         let stem = path_ref
             .file_stem()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or(&safe_base)
+            .unwrap_or(requested_name)
             .to_owned();
         let ext = path_ref
             .extension()
@@ -3563,7 +3929,7 @@ impl TransferManager {
         let mut attempt: u32 = 0;
 
         for n in 1..=9999u32 {
-            let candidate_name = file_policy::numbered_candidate_name(&safe_base, n);
+            let candidate_name = file_policy::numbered_candidate_name(requested_name, n);
             let candidate_path = join_remote_with_sep(&dir_prefix, sep, &candidate_name);
 
             loop {
@@ -3583,20 +3949,10 @@ impl TransferManager {
                 let res = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return Err(WorkerStop::Interrupted),
-                    timed = tokio::time::timeout(self.stall_timeout, call_fut) => {
-                        match timed {
-                            Ok(res) => res,
-                            Err(_) => {
-                                return Err(WorkerStop::Stalled(
-                                    AppError::new(
-                                        ErrorCode::Timeout,
-                                        "Upload paused: the machine stopped responding.",
-                                    )
-                                    .with_hint("Resume the upload once the connection recovers."),
-                                ));
-                            }
-                        }
-                    }
+                    timed = tokio::time::timeout(
+                        self.stall_timeout,
+                        self.patiently(id, call_fut),
+                    ) => timed.map_or_else(|_| Err(no_answer_error()), |res| res.map_err(AppError::from)),
                 };
                 match res {
                     Ok(_) => {
@@ -3606,19 +3962,19 @@ impl TransferManager {
                         attempt = 0;
                         break;
                     }
-                    Err(err) => {
-                        let app_err = AppError::from(err);
-                        let is_unknown_machine = app_err
-                            .details
-                            .as_ref()
-                            .and_then(|d| d.get("reason"))
-                            .and_then(Value::as_str)
-                            == Some(legion_link::REASON_UNKNOWN_MACHINE);
-                        if app_err.code == ErrorCode::NotFound && !is_unknown_machine {
+                    Err(app_err) => {
+                        // A role may add files without looking. Then the machine itself refuses a
+                        // name that is taken, except for one known to be too old for that.
+                        let may_not_look = app_err.code == ErrorCode::Denied
+                            && target
+                                .link
+                                .stream_supports(&target.link_node, CAP_IF_EXISTS)
+                                != Some(false);
+                        if says_nothing_is_there(&app_err) || may_not_look {
                             return Ok((candidate_path, candidate_name, n));
                         }
                         if self
-                            .should_retry(&app_err, &mut retry_started, &mut attempt, cancel)
+                            .should_retry(id, &app_err, &mut retry_started, &mut attempt, cancel)
                             .await?
                         {
                             continue;
@@ -3648,10 +4004,27 @@ impl TransferManager {
                 rec.transfer.name = name.to_owned();
                 rec.remote_path_resolved = true;
                 rec.upload_started = false;
+                rec.answer_missing = false;
             }
         }
         self.persist_locked_snapshot();
         self.broadcast_state_change();
+    }
+
+    /// Notes that only the machine's answer is still missing, also for after a restart.
+    fn mark_all_sent(&self, id: &str) {
+        self.set_answer_missing(id, true);
+        self.persist_locked_snapshot();
+    }
+
+    fn set_answer_missing(&self, id: &str, missing: bool) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(rec) = guard.items.iter_mut().find(|r| r.transfer.id == id) {
+            rec.answer_missing = missing;
+        }
     }
 
     fn mark_upload_started(&self, id: &str) {
@@ -3704,7 +4077,17 @@ impl TransferManager {
         }
 
         let (dir_prefix, sep) = split_remote_dir(&initial.transfer.path);
-        let base_name = sanitize_file_name(&initial.transfer.name);
+        let mut base_name = if initial.remote_path_resolved {
+            initial.transfer.name.clone()
+        } else {
+            self.name_on_machine(
+                id,
+                &initial.transfer.machine,
+                &initial.transfer.name,
+                cancel,
+            )
+            .await?
+        };
 
         // Choose the remote destination path without overwriting existing files:
         // - When the machine is already known to support `if_exists`, skip `fs.stat` and rely on
@@ -3733,9 +4116,10 @@ impl TransferManager {
         } else {
             let (resolved_path, resolved_name, resolved_n) = self
                 .resolve_unique_remote_path(
+                    id,
                     &initial.transfer.machine,
                     &initial.transfer.path,
-                    &initial.transfer.name,
+                    &base_name,
                     cancel,
                 )
                 .await?;
@@ -3753,7 +4137,7 @@ impl TransferManager {
         // engages; it is opened again once, over the machine's own route.
         let mut reopened_after_ratchet = false;
 
-        loop {
+        'attempt: loop {
             if cancel.is_cancelled() {
                 return Err(WorkerStop::Interrupted);
             }
@@ -3761,17 +4145,20 @@ impl TransferManager {
                 return Err(WorkerStop::WifiOnlyPause);
             }
 
-            if sent_any_bytes
-                && self
-                    .verify_uploaded_destination(
-                        &initial.transfer.machine,
-                        &remote_path,
-                        total_size,
-                        &local_hash,
-                        cancel,
-                    )
-                    .await?
-            {
+            let there = if sent_any_bytes {
+                self.verify_uploaded_destination(
+                    id,
+                    &initial.transfer.machine,
+                    &remote_path,
+                    total_size,
+                    &local_hash,
+                    cancel,
+                )
+                .await?
+            } else {
+                Ok(false)
+            };
+            if matches!(there, Ok(true)) {
                 self.update_progress(id, total_size, total_size, None);
                 self.maybe_broadcast_progress();
                 return Ok(WorkerOutcome {
@@ -3805,15 +4192,39 @@ impl TransferManager {
                 },
             };
 
-            let mut put = match target
-                .link
-                .open_put_with_cancel(&target.link_node, req, cancel.clone())
-                .await
-            {
+            // Its own, because Cancel does not end it at once when only the answer is missing.
+            let put_cancel = CancellationToken::new();
+            let mut opening = std::pin::pin!(target.link.open_put_with_cancel(
+                &target.link_node,
+                req,
+                put_cancel.clone()
+            ));
+            let opened = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    put_cancel.cancel();
+                    opening.await
+                }
+                res = self.patiently(id, &mut opening) => res,
+            };
+            let mut put = match opened {
                 Ok(put) => put,
                 Err(err) => {
-                    if use_if_exists_fail
-                        && err.code == legion_link::proto::ErrorCode::Exists
+                    let exists =
+                        use_if_exists_fail && err.code == legion_link::proto::ErrorCode::Exists;
+                    if exists && let Err(unknown) = &there {
+                        // The name was free when this upload began, so the file is most likely its
+                        // own. Under another name all of it would be there twice.
+                        if self
+                            .should_retry(id, unknown, &mut retry_started, &mut attempt, cancel)
+                            .await?
+                        {
+                            continue;
+                        }
+                        self.set_answer_missing(id, true);
+                        return Err(WorkerStop::Failed(no_answer_error()));
+                    }
+                    if exists
                         && let Some((next_path, next_name)) = advance_upload_candidate(
                             &dir_prefix,
                             sep,
@@ -3832,9 +4243,35 @@ impl TransferManager {
                         consecutive_cancelled_no_progress = 0;
                         continue;
                     }
+                    // Older versions refuse a colon on every system, and a disk in a format of
+                    // Windows refuses what Windows does.
+                    let safe_name = windows_file_name(&base_name);
+                    if matches!(
+                        err.code,
+                        legion_link::proto::ErrorCode::InvalidArgs
+                            | legion_link::proto::ErrorCode::Failed
+                    ) && safe_name != base_name
+                    {
+                        let (next_path, next_name, next_n) = self
+                            .resolve_unique_remote_path(
+                                id,
+                                &initial.transfer.machine,
+                                &initial.transfer.path,
+                                &safe_name,
+                                cancel,
+                            )
+                            .await?;
+                        remote_path = next_path;
+                        candidate_n = next_n;
+                        base_name = safe_name;
+                        sent_any_bytes = false;
+                        self.lock_resolved_upload_path(id, &remote_path, &next_name);
+                        continue;
+                    }
                     let app_err = AppError::from(err);
                     if self
                         .should_retry_upload(
+                            id,
                             &app_err,
                             &mut retry_started,
                             &mut attempt,
@@ -3848,6 +4285,12 @@ impl TransferManager {
                     return Err(WorkerStop::Failed(app_err));
                 }
             };
+
+            if !self.take_place(id) {
+                put.cancel();
+                self.wait_for_place(id, &mut retry_started, cancel).await?;
+                continue;
+            }
 
             let resume_offset = put.offset();
             if resume_offset > highest_ack_offset {
@@ -3863,21 +4306,18 @@ impl TransferManager {
             // sending bytes so an updater close or crash that loses the final `ok` reply checks
             // `verify_uploaded_destination` on restart instead of re-uploading or duplicating.
             self.mark_upload_started(id);
+            self.set_answer_missing(id, false);
             sent_any_bytes = true;
             self.update_progress(id, resume_offset, total_size, None);
             self.maybe_broadcast_progress();
 
-            let mut source = self
-                .platform
-                .open_upload_source(local_path)
-                .await
-                .map_err(WorkerStop::Failed)?;
-            if resume_offset > 0 {
-                source
-                    .seek_to(resume_offset)
-                    .await
-                    .map_err(WorkerStop::Failed)?;
-            }
+            let mut source = match self.open_source(local_path, resume_offset, cancel).await {
+                Ok(source) => source,
+                Err(stop) => {
+                    put.cancel();
+                    return Err(stop);
+                }
+            };
 
             let mut buf = vec![0u8; COPY_BUF_BYTES];
             let mut sent = resume_offset;
@@ -3914,13 +4354,10 @@ impl TransferManager {
                             Ok(res) => res.map_err(WorkerStop::Failed)?,
                             Err(_) => {
                                 put.cancel();
-                                return Err(WorkerStop::Stalled(
-                                    AppError::new(
-                                        ErrorCode::Timeout,
-                                        "Upload paused: reading the source file stopped responding.",
-                                    )
-                                    .with_hint("Resume the upload once the file is accessible."),
-                                ));
+                                return Err(WorkerStop::Failed(AppError::new(
+                                    ErrorCode::Failed,
+                                    "The file to upload could no longer be read.",
+                                )));
                             }
                         }
                     }
@@ -3944,22 +4381,15 @@ impl TransferManager {
                     }
                     timed = tokio::time::timeout(
                         self.stall_timeout,
-                        put.write_all(&buf[..read_n]),
-                    ) => {
-                        match timed {
-                            Ok(res) => res,
-                            Err(_) => {
-                                put.cancel();
-                                return Err(WorkerStop::Stalled(
-                                    AppError::new(
-                                        ErrorCode::Timeout,
-                                        "Upload paused: the machine stopped accepting data.",
-                                    )
-                                    .with_hint("Resume the upload once the connection recovers."),
-                                ));
-                            }
+                        self.patiently(id, put.write_all(&buf[..read_n])),
+                    ) => match timed {
+                        Ok(res) => res,
+                        Err(_) => {
+                            put.cancel();
+                            self.leave_place(id);
+                            break Some(no_answer_error());
                         }
-                    }
+                    },
                 };
                 sent_any_bytes = true;
                 if let Err(err) = write_res {
@@ -3983,21 +4413,27 @@ impl TransferManager {
                 }
                 self.update_progress(id, sent, total_size, current_rate);
                 self.maybe_broadcast_progress();
+                if !self.take_place(id) && sent < total_size {
+                    put.cancel();
+                    self.wait_for_place(id, &mut retry_started, cancel).await?;
+                    continue 'attempt;
+                }
             };
 
             if let Some(err) = write_err {
                 let refused_by_gate = put.refused_by_gate();
                 let peer_err = put.read_error_after_write_failure().await;
-                if self
+                let there = self
                     .verify_uploaded_destination(
+                        id,
                         &initial.transfer.machine,
                         &remote_path,
                         total_size,
                         &local_hash,
                         cancel,
                     )
-                    .await?
-                {
+                    .await?;
+                if matches!(there, Ok(true)) {
                     self.update_progress(id, total_size, total_size, None);
                     self.maybe_broadcast_progress();
                     return Ok(WorkerOutcome {
@@ -4036,6 +4472,7 @@ impl TransferManager {
                 }
                 if self
                     .should_retry_upload(
+                        id,
                         &effective_err,
                         &mut retry_started,
                         &mut attempt,
@@ -4049,7 +4486,16 @@ impl TransferManager {
                 return Err(WorkerStop::Failed(effective_err));
             }
 
-            match put.finish().await {
+            self.mark_all_sent(id);
+            let mut finishing = std::pin::pin!(put.finish());
+            let finished = tokio::select! {
+                res = self.patiently(id, &mut finishing) => res,
+                () = self.cancelled_without_answer(id, cancel) => {
+                    put_cancel.cancel();
+                    finishing.await
+                }
+            };
+            match finished {
                 Ok(done) => {
                     return Ok(WorkerOutcome {
                         bytes_total: done.size,
@@ -4082,16 +4528,17 @@ impl TransferManager {
                         consecutive_cancelled_no_progress = 0;
                         continue;
                     }
-                    if self
+                    let there = self
                         .verify_uploaded_destination(
+                            id,
                             &initial.transfer.machine,
                             &remote_path,
                             total_size,
                             &local_hash,
                             cancel,
                         )
-                        .await?
-                    {
+                        .await?;
+                    if matches!(there, Ok(true)) {
                         self.update_progress(id, total_size, total_size, None);
                         self.maybe_broadcast_progress();
                         return Ok(WorkerOutcome {
@@ -4104,6 +4551,7 @@ impl TransferManager {
                     let app_err = AppError::from(err);
                     if self
                         .should_retry_upload(
+                            id,
                             &app_err,
                             &mut retry_started,
                             &mut attempt,
@@ -4121,52 +4569,152 @@ impl TransferManager {
     }
 
     /// Checks whether `remote_path` already exists on `machine` with the exact `expected_size`
-    /// and BLAKE3 `expected_hash` that were uploaded.
+    /// and BLAKE3 `expected_hash` that were uploaded. The inner error is why nobody can tell, which
+    /// never means that the file is not there.
     ///
     /// Called whenever an upload ends without its final `ok` reply (on any route, direct or
     /// relayed) so a transfer whose bytes were already verified and renamed on the target is
     /// reported `Done` instead of `Failed` or duplicated.
     async fn verify_uploaded_destination(
         &self,
+        id: &str,
         machine: &str,
         remote_path: &str,
         expected_size: u64,
         expected_hash: &str,
         cancel: &CancellationToken,
-    ) -> Result<bool, WorkerStop> {
-        if cancel.is_cancelled() {
-            return Err(WorkerStop::Interrupted);
-        }
-        let Ok(target) = self.backend.content_target(machine) else {
-            return Ok(false);
-        };
-        let call_fut = target.link.call_machine(
-            &target.link_node,
-            "fs.hash",
-            json!({ "path": remote_path }),
-            |_| {},
-        );
-        let res = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(WorkerStop::Interrupted),
-            timed = tokio::time::timeout(self.stall_timeout, call_fut) => {
-                match timed {
-                    Ok(res) => res,
-                    Err(_) => return Ok(false),
-                }
+    ) -> Result<Result<bool, AppError>, WorkerStop> {
+        // Reading a large file takes the machine long, and meanwhile it says how far it is.
+        let heard = Notify::new();
+        let asked =
+            self.ask_destination(machine, remote_path, expected_size, expected_hash, || {
+                heard.notify_one()
+            });
+        let mut answer = std::pin::pin!(self.patiently(id, asked));
+        let there = loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(WorkerStop::Interrupted),
+                there = &mut answer => break there,
+                () = heard.notified() => {}
+                () = tokio::time::sleep(self.stall_timeout) => break Err(no_answer_error()),
             }
         };
-        let Ok(routed) = res else {
-            return Ok(false);
+        if there.is_ok() {
+            self.set_answer_missing(id, false);
+        }
+        Ok(there)
+    }
+
+    /// Whether the file is at `remote_path`, or why the machine does not say. `heard` is called
+    /// whenever it says how far it has read. Where a role may not ask for the hash, the size counts.
+    async fn ask_destination(
+        &self,
+        machine: &str,
+        remote_path: &str,
+        expected_size: u64,
+        expected_hash: &str,
+        heard: impl Fn(),
+    ) -> Result<bool, AppError> {
+        let target = self.backend.content_target(machine)?;
+        let ask = |tool| {
+            let path = json!({ "path": remote_path });
+            target
+                .link
+                .call_machine(&target.link_node, tool, path, |_| heard())
         };
-        let size_matches = routed.value.get("size").and_then(Value::as_u64) == Some(expected_size);
-        let hash_matches = routed
-            .value
-            .get("hash")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            == Some(expected_hash);
-        Ok(size_matches && hash_matches)
+        let mut answer = ask("fs.hash").await.map_err(AppError::from);
+        let by_size = matches!(&answer, Err(err) if err.code == ErrorCode::Denied);
+        if by_size {
+            answer = ask("fs.stat").await.map_err(AppError::from);
+        }
+        match answer {
+            Ok(routed) => {
+                let size = routed.value.get("size").and_then(Value::as_u64);
+                let hash = routed.value.get("hash").and_then(Value::as_str);
+                Ok(size == Some(expected_size)
+                    && (by_size || hash.map(str::trim) == Some(expected_hash)))
+            }
+            Err(err) if says_nothing_is_there(&err) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Ends once an upload whose bytes were all sent is stopped. After a Cancel the machine gets a
+    /// moment: it may be putting the file in its place right now, and its answer says so.
+    async fn cancelled_without_answer(&self, id: &str, cancel: &CancellationToken) {
+        cancel.cancelled().await;
+        let cancelling = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .items
+            .iter()
+            .any(|r| r.transfer.id == id && r.transfer.state == TransferState::Cancelling);
+        if cancelling {
+            tokio::select! {
+                () = tokio::time::sleep(CANCELLED_UPLOAD_LIMIT - CANCELLED_UPLOAD_LOOK) => {}
+                () = self.shutdown_token.cancelled() => {}
+            }
+        }
+    }
+
+    /// A cancelled upload whose bytes had all been sent, with its hash: only the machine knows
+    /// whether the file is there.
+    fn cancelled_upload_to_ask_about(&self, id: &str) -> Option<(TransferRecord, String)> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rec = guard.items.iter().find(|r| r.transfer.id == id)?;
+        let unknown = rec.transfer.state == TransferState::Cancelling
+            && rec.finalized_hash.is_none()
+            && rec.answer_missing;
+        let hash = rec.transfer.hash.clone().filter(|_| unknown)?;
+        Some((rec.clone(), hash))
+    }
+
+    /// Whether the file of a cancelled upload is there, or `None` when the machine does not say.
+    async fn cancelled_upload_arrived(&self, rec: &TransferRecord, hash: &str) -> Option<bool> {
+        let waited = rec.cancelled_at.map_or(Duration::ZERO, |at| at.elapsed());
+        let limit = CANCELLED_UPLOAD_LIMIT
+            .saturating_sub(waited)
+            .max(CANCELLED_UPLOAD_LOOK);
+        let t = &rec.transfer;
+        let asked = self.ask_destination(&t.machine, &t.path, t.bytes_total, hash, || {});
+        tokio::select! {
+            () = self.shutdown_token.cancelled() => None,
+            there = tokio::time::timeout(limit, asked) => there.ok()?.ok(),
+        }
+    }
+
+    /// Opens the file to upload at `offset`, which a phone may have to read its way to.
+    async fn open_source(
+        &self,
+        local_path: &str,
+        offset: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Box<dyn UploadByteSource>, WorkerStop> {
+        let opening = async {
+            let mut source = self.platform.open_upload_source(local_path).await?;
+            if offset > 0 {
+                source.seek_to(offset).await?;
+            }
+            Ok(source)
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(WorkerStop::Interrupted),
+            source = opening => source.map_err(|err: AppError| {
+                // It is this device that says so, not the machine.
+                let gone = matches!(err.code, ErrorCode::NotFound | ErrorCode::Denied);
+                WorkerStop::Failed(if gone && err.details.is_none() {
+                    share::source_gone_error(local_path)
+                } else {
+                    err
+                })
+            }),
+        }
     }
 
     async fn hash_upload_source(
@@ -4176,11 +4724,7 @@ impl TransferManager {
         cancel: &CancellationToken,
     ) -> Result<(u64, String), WorkerStop> {
         self.set_upload_phase(id, TransferPhase::Preparing, Some(0));
-        let mut source = self
-            .platform
-            .open_upload_source(local_path)
-            .await
-            .map_err(WorkerStop::Failed)?;
+        let mut source = self.open_source(local_path, 0, cancel).await?;
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; COPY_BUF_BYTES];
         let mut total: u64 = 0;
@@ -4225,6 +4769,7 @@ impl TransferManager {
 
     async fn should_retry_upload(
         &self,
+        id: &str,
         err: &AppError,
         retry_started: &mut Option<Instant>,
         attempt: &mut u32,
@@ -4243,11 +4788,14 @@ impl TransferManager {
         } else {
             *consecutive_cancelled_no_progress = 0;
         }
-        self.should_retry(err, retry_started, attempt, cancel).await
+        self.should_retry(id, err, retry_started, attempt, cancel)
+            .await
     }
 
+    /// Waits before the machine is asked again. What goes to other machines moves up meanwhile.
     async fn should_retry(
         &self,
+        id: &str,
         err: &AppError,
         retry_started: &mut Option<Instant>,
         attempt: &mut u32,
@@ -4261,7 +4809,14 @@ impl TransferManager {
         }
         let started = *retry_started.get_or_insert_with(Instant::now);
         if started.elapsed() >= self.retry_window {
-            return Ok(false);
+            let Some(machine) = self.machine_of_begun_work(id) else {
+                return Ok(false);
+            };
+            if !self.answers(&machine, cancel).await {
+                return Err(WorkerStop::Silent);
+            }
+            // It may be back only now, so it gets one more try.
+            return Ok(std::mem::replace(attempt, u32::MAX) != u32::MAX);
         }
         *attempt = attempt.saturating_add(1);
         let delay = match *attempt {
@@ -4272,11 +4827,203 @@ impl TransferManager {
         };
         let remaining = self.retry_window.saturating_sub(started.elapsed());
         let wait_for = delay.min(remaining);
+        self.leave_place(id);
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(WorkerStop::Interrupted),
             () = tokio::time::sleep(wait_for) => Ok(true),
         }
+    }
+
+    /// The machine of `id` if it had begun with what is queued for it or took a part of this batch.
+    fn machine_of_begun_work(&self, id: &str) -> Option<String> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let own = &guard.items.iter().find(|r| r.transfer.id == id)?.transfer;
+        let begun = guard.items.iter().any(|r| {
+            r.transfer.machine == own.machine
+                && match r.transfer.state {
+                    TransferState::Done => own.batch.is_some() && r.transfer.batch == own.batch,
+                    state => state.is_active() && (r.upload_started || r.transfer.bytes_done > 0),
+                }
+        });
+        begun.then(|| own.machine.clone())
+    }
+
+    async fn answers(&self, machine: &str, cancel: &CancellationToken) -> bool {
+        // A machine that was removed gives the queue its reason itself.
+        let Ok(target) = self.backend.content_target(machine) else {
+            return true;
+        };
+        let call = target
+            .link
+            .call_machine(&target.link_node, "meta.version", json!({}), |_| {});
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => true,
+            timed = tokio::time::timeout(SILENT_ASK_LIMIT, call) => match timed {
+                Ok(Ok(_)) => true,
+                Ok(Err(err)) => !matches!(
+                    AppError::from(err).code,
+                    ErrorCode::Unreachable | ErrorCode::Timeout | ErrorCode::Cancelled
+                ),
+                Err(_) => false,
+            },
+        }
+    }
+
+    /// Asks a machine that fell silent now and then, and at [`Self::ask_silent_machines`]. What is
+    /// queued for it goes on once it answers.
+    async fn ask_until_it_answers(self: Arc<Self>, machine: String) {
+        let mut wanted = self.ask_silent.subscribe();
+        let mut pause = SILENT_ASK_BREAK;
+        loop {
+            let time_to_ask = async {
+                tokio::time::sleep(SILENT_ASK_BREAK).await;
+                tokio::time::timeout(pause, wanted.changed()).await.is_ok()
+            };
+            pause = tokio::select! {
+                () = self.shutdown_token.cancelled() => return,
+                // It, or the network here, may need a moment more.
+                is_wanted = time_to_ask => if is_wanted {
+                    SILENT_ASK_BREAK
+                } else {
+                    (pause * 2).min(SILENT_ASK_INTERVAL)
+                },
+            };
+            let needed = {
+                let guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.items.iter().any(|r| {
+                    r.transfer.machine == machine && r.transfer.state == TransferState::Queued
+                })
+            };
+            if !needed {
+                break;
+            }
+            tokio::select! {
+                is_back = self.answers(&machine, &self.shutdown_token) => if is_back {
+                    break;
+                },
+                // What was asked before the change may get no answer any more.
+                _ = wanted.changed() => wanted.mark_changed(),
+            }
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .silent
+            .remove(&machine);
+        self.broadcast_state_change();
+        self.schedule_notify.notify_one();
+    }
+
+    /// Waits for the machine of `id`. When that takes a while, work for another one gets its place;
+    /// [`Self::take_place`] takes it back.
+    async fn patiently<T>(&self, id: &str, answer: impl Future<Output = T>) -> T {
+        let mut answer = std::pin::pin!(answer);
+        let mut patience = PLACE_PATIENCE;
+        loop {
+            if let Ok(res) = tokio::time::timeout(patience, &mut answer).await {
+                return res;
+            }
+            if self.place_is_wanted(id) {
+                self.leave_place(id);
+            }
+            patience = PLACE_PATIENCE / 10;
+        }
+    }
+
+    /// Whether work for another machine than that of `id` waits for a place.
+    fn place_is_wanted(&self, id: &str) -> bool {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let silent = guard.silent_machines();
+        let own = guard.items.iter().find(|r| r.transfer.id == id);
+        guard.items.iter().map(|r| &r.transfer).any(|t| {
+            own.is_some_and(|r| r.transfer.machine != t.machine)
+                && match guard.running.get(&t.id) {
+                    Some(worker) => worker.place == Place::Wanted,
+                    None => t.state == TransferState::Queued && !silent.contains(&t.machine),
+                }
+        })
+    }
+
+    fn leave_place(&self, id: &str) {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.running.get_mut(id) {
+                Some(worker) if worker.place != Place::Away => worker.place = Place::Away,
+                _ => return,
+            }
+        }
+        self.schedule_notify.notify_one();
+        self.broadcast_state_change();
+    }
+
+    /// Takes a place again now that the machine answers. False when others have them all: then
+    /// [`Self::wait_for_place`] gets the next free one.
+    fn take_place(&self, id: &str) -> bool {
+        let free = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let free = guard.free_places(self.max_concurrent) > 0;
+            match guard.running.get_mut(id) {
+                Some(worker) if worker.place == Place::Away => {
+                    worker.place = if free { Place::Held } else { Place::Wanted };
+                }
+                _ => return true,
+            }
+            free
+        };
+        self.schedule_notify.notify_one();
+        self.broadcast_state_change();
+        free
+    }
+
+    async fn wait_for_place(
+        &self,
+        id: &str,
+        retry_started: &mut Option<Instant>,
+        cancel: &CancellationToken,
+    ) -> Result<(), WorkerStop> {
+        let asked = Instant::now();
+        loop {
+            let mut given = std::pin::pin!(self.place_notify.notified());
+            given.as_mut().enable();
+            let wanted = {
+                let guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let worker = guard.running.get(id);
+                worker.is_some_and(|w| w.place == Place::Wanted)
+            };
+            if !wanted {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(WorkerStop::Interrupted),
+                () = given => {}
+            }
+        }
+        // The machine was not silent all that time.
+        if let Some(started) = retry_started {
+            *started += asked.elapsed();
+        }
+        Ok(())
     }
 
     fn update_remote_meta(&self, id: &str, size: u64, mtime: ContentTime, file_id: Option<u64>) {
@@ -4357,7 +5104,10 @@ fn new_upload_record(
     wait_for_wifi: bool,
     batch: Option<String>,
 ) -> TransferRecord {
-    let safe_name = sanitize_file_name(&file.name);
+    let mut safe_name = upload_file_name(&file.name);
+    if remote_separators(dir).contains(&'\\') {
+        safe_name = windows_file_name(&safe_name);
+    }
     let remote_path = join_remote_path(dir, &safe_name);
     let mime = Some(mime_for_file_name(&safe_name).to_owned());
     TransferRecord {
@@ -4390,6 +5140,8 @@ fn new_upload_record(
             batch,
             phase: None,
             phase_bytes: None,
+            unsure: false,
+            waiting: false,
         },
         open_after_done: false,
         finalized_local_path: None,
@@ -4397,6 +5149,8 @@ fn new_upload_record(
         finalized_in_cache: false,
         remote_path_resolved: false,
         upload_started: false,
+        answer_missing: false,
+        cancelled_at: None,
         remote_mtime_secs: None,
         remote_mtime_nanos: None,
         remote_file_id: None,
@@ -4482,7 +5236,8 @@ struct WorkerOutcome {
 enum WorkerStop {
     Interrupted,
     WifiOnlyPause,
-    Stalled(AppError),
+    /// Its machine gives no answer any more, so that it goes back to the queue.
+    Silent,
     Failed(AppError),
 }
 
@@ -4491,6 +5246,17 @@ const MAX_CONSECUTIVE_UNSOLICITED_UPLOAD_CANCELS: u32 = 3;
 fn unsolicited_upload_cancel_error() -> AppError {
     AppError::new(ErrorCode::Cancelled, "The upload kept being interrupted.")
         .with_hint("Resume the upload to try again.")
+}
+
+fn no_answer_error() -> AppError {
+    AppError::new(ErrorCode::Timeout, "The machine stopped answering.")
+}
+
+/// Whether the machine said that there is nothing at a path, and not that it is unknown itself.
+fn says_nothing_is_there(err: &AppError) -> bool {
+    let reason = err.details.as_ref().and_then(|d| d.get("reason"));
+    err.code == ErrorCode::NotFound
+        && reason.and_then(Value::as_str) != Some(legion_link::REASON_UNKNOWN_MACHINE)
 }
 
 fn is_transient_error(err: &AppError) -> bool {
@@ -4628,35 +5394,65 @@ fn snapshot_transfers(items: &[TransferRecord]) -> Vec<DeviceTransfer> {
         .collect()
 }
 
-fn prune_terminal_locked(items: &mut Vec<TransferRecord>) -> Vec<TransferRecord> {
-    let terminal_count = items
-        .iter()
-        .filter(|r| r.transfer.state.is_terminal())
-        .count();
-    if terminal_count <= MAX_RETAINED_TERMINAL {
-        return Vec::new();
-    }
-    let mut to_drop = terminal_count - MAX_RETAINED_TERMINAL;
-    let mut pruned = Vec::with_capacity(to_drop);
-    let mut kept = Vec::with_capacity(items.len() - to_drop);
-    for rec in items.drain(..) {
-        if to_drop > 0 && rec.transfer.state.is_terminal() {
-            to_drop -= 1;
-            pruned.push(rec);
-        } else {
-            kept.push(rec);
+/// Drops the oldest finished transfers past the limit. A batch in `open` still owes its notice,
+/// which counts every member, so those stay until it is given. A share that can still be retried
+/// needs to know what has arrived, so all of it stays or goes, by its newest member.
+fn prune_terminal_locked(
+    items: &mut Vec<TransferRecord>,
+    open: &HashSet<String>,
+) -> Vec<TransferRecord> {
+    let droppable = |r: &TransferRecord| {
+        r.transfer.state.is_terminal()
+            && r.transfer.batch.as_ref().is_none_or(|b| !open.contains(b))
+    };
+    // Whether each share with something left to send is kept, once that is known.
+    let mut retryable: HashMap<String, Option<bool>> = HashMap::new();
+    for rec in items.iter() {
+        let state = rec.transfer.state;
+        if let Some((share, _)) = share::share_of(&rec.transfer)
+            && !matches!(state, TransferState::Done | TransferState::Cancelled)
+        {
+            let kept = retryable.entry(share.to_owned()).or_default();
+            if !droppable(rec) {
+                *kept = Some(true);
+            }
         }
     }
+    let mut finished = 0;
+    let mut pruned = Vec::new();
+    let mut kept = Vec::with_capacity(items.len());
+    for rec in items.drain(..).rev() {
+        if !droppable(&rec) {
+            kept.push(rec);
+            continue;
+        }
+        let fits = finished < MAX_RETAINED_TERMINAL;
+        let share = share::share_of(&rec.transfer).and_then(|(id, _)| retryable.get_mut(id));
+        if share.map_or(fits, |whole| *whole.get_or_insert(fits)) {
+            finished += 1;
+            kept.push(rec);
+        } else {
+            pruned.push(rec);
+        }
+    }
+    kept.reverse();
+    pruned.reverse();
     *items = kept;
     pruned
 }
 
 fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSummary {
-    let active: Vec<&DeviceTransfer> = items
+    let (active, resting): (Vec<&DeviceTransfer>, Vec<&DeviceTransfer>) = items
         .iter()
         .map(|r| &r.transfer)
         .filter(|t| t.state.is_active())
-        .collect();
+        .partition(|t| {
+            // Nothing of its machine is being tried any more.
+            let tried = |r: &TransferRecord| {
+                r.transfer.state == TransferState::Running && r.transfer.machine == t.machine
+            };
+            !t.waiting || items.iter().any(tried)
+        });
     let running_count = active
         .iter()
         .filter(|t| t.state == TransferState::Running)
@@ -4672,8 +5468,16 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
         .filter(|t| t.state == TransferState::Cancelling)
         .collect();
 
+    // What only waits says so for itself, whatever else of its batch has arrived.
+    let moves = active.iter().any(|t| !t.waiting);
+    let (sending, batch_title) = moves
+        .then(|| share::sending_batch(items, &active))
+        .flatten()
+        .unzip();
     let focus: &[&DeviceTransfer] = if !active.is_empty() {
-        &active
+        sending.as_deref().unwrap_or(&active)
+    } else if !resting.is_empty() {
+        &resting
     } else if !paused.is_empty() {
         &paused
     } else {
@@ -4684,8 +5488,26 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
     let bytes_total: u64 = focus.iter().map(|t| t.bytes_total).sum();
     let indeterminate = bytes_total == 0 || focus.iter().any(|t| t.bytes_total == 0);
 
-    let batch_title = share::batch_sending_title(items, &active);
-    let (title, detail, primary_transfer_id) = if active.len() == 1 {
+    let (title, detail, primary_transfer_id) = if let Some(first) = focus.first()
+        && focus.iter().all(|t| t.waiting)
+    {
+        let machine = &first.machine;
+        let title = match focus.len() {
+            1 => format!("Waiting for {machine}: {}", first.name),
+            n if focus.iter().all(|t| t.machine == *machine) => {
+                format!("{n} transfers waiting for {machine}")
+            }
+            n => format!("{n} transfers waiting"),
+        };
+        // Once nothing else is at work either, a phone stops the app.
+        let detail = if active.is_empty() && cancelling.is_empty() {
+            OPEN_TO_GO_ON.to_owned()
+        } else {
+            format_progress_line(bytes_done, bytes_total)
+        };
+        let only = (focus.len() == 1).then(|| first.id.clone());
+        (title, detail, only)
+    } else if active.len() == 1 {
         let t = active[0];
         let heading = match t.direction {
             TransferDirection::Download => format!("Downloading {}", t.name),
@@ -4693,7 +5515,7 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
                 batch_title.unwrap_or_else(|| format!("Uploading {} to {}", t.name, t.machine))
             }
         };
-        let detail = format_progress_line(t.bytes_done, t.bytes_total);
+        let detail = format_progress_line(bytes_done, bytes_total);
         (heading, detail, Some(t.id.clone()))
     } else if active.len() > 1 {
         let detail = format_progress_line(bytes_done, bytes_total);
@@ -4707,11 +5529,10 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
         let reason = match t.paused_reason {
             Some(PauseReason::WifiOnly) => "Waiting for Wi-Fi",
             Some(PauseReason::FgsTimeout) => "Paused by Android",
-            Some(PauseReason::Stalled) => "Stopped responding",
             _ => "Paused",
         };
         (
-            format!("{reason} · {}", t.name),
+            format!("{reason}: {}", t.name),
             format_progress_line(t.bytes_done, t.bytes_total),
             Some(t.id.clone()),
         )
@@ -4742,15 +5563,17 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
     QueueNotificationSummary {
         active_count: active.len(),
         running_count,
-        paused_count: paused.len(),
+        paused_count: paused.len() + resting.len(),
         cancelling_count: cancelling.len(),
+        failed_since_start: 0,
+        cancelled_since_start: 0,
         title,
         detail,
         bytes_done,
         bytes_total,
         indeterminate,
-        can_pause: !active.is_empty(),
-        can_resume: active.is_empty() && !paused.is_empty(),
+        can_pause: !active.is_empty() || !resting.is_empty(),
+        can_resume: active.is_empty() && resting.is_empty() && !paused.is_empty(),
         primary_transfer_id,
     }
 }
@@ -4817,6 +5640,17 @@ pub fn format_byte_pair(used: u64, total: u64) -> String {
     )
 }
 
+/// The characters that separate folders in `path` on its machine. Elsewhere than on Windows a
+/// backslash is part of a name.
+fn remote_separators(path: &str) -> &'static [char] {
+    let drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    if drive || path.starts_with(r"\\") || (path.contains('\\') && !path.contains('/')) {
+        &['/', '\\']
+    } else {
+        &['/']
+    }
+}
+
 /// Joins a remote destination folder and filename without creating duplicate separators.
 fn join_remote_path(dir: &str, name: &str) -> String {
     let sep = if dir.contains('\\') && !dir.contains('/') {
@@ -4833,7 +5667,7 @@ fn split_remote_dir(full_path: &str) -> (String, char) {
     } else {
         '/'
     };
-    match full_path.rfind(['/', '\\']) {
+    match full_path.rfind(remote_separators(full_path)) {
         Some(0) => (sep.to_string(), sep),
         Some(idx) => (full_path[..idx].to_owned(), sep),
         None => (String::new(), sep),
@@ -4843,7 +5677,7 @@ fn split_remote_dir(full_path: &str) -> (String, char) {
 fn join_remote_with_sep(dir: &str, sep: char, name: &str) -> String {
     if dir.is_empty() {
         name.to_owned()
-    } else if dir.ends_with('/') || dir.ends_with('\\') {
+    } else if dir.ends_with(remote_separators(dir)) {
         format!("{dir}{name}")
     } else {
         format!("{dir}{sep}{name}")
@@ -4940,7 +5774,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use legion_link::proto::{
-        ErrorBody, ErrorCode as ProtoCode, HelloResult, PROTOCOL, Response as ProtoResp, VERSION,
+        ErrorBody, ErrorCode as ProtoCode, EventKind, EventParams, HelloResult, Notification,
+        PROTOCOL, Response as ProtoResp, VERSION, method,
     };
     use legion_link::{
         Link, LinkConfig, LinkOptions, NodeLink, RawStream, Session, SessionOpener, SshTarget,
@@ -4984,19 +5819,45 @@ mod tests {
         fail_first_gets: usize,
         stall_get: bool,
         stall_put: bool,
+        /// Gives no answer and moves no byte, without closing what is open.
+        silent: bool,
         pub(super) advertise_cap_if_exists: bool,
+        /// What `meta.version` names as the system; Linux when empty.
+        os: &'static str,
+        refuses_colons: Option<ProtoCode>,
         race_create_after_stat: std::collections::HashSet<String>,
         race_create_on_put_finish: std::collections::HashSet<String>,
         cancel_after_put_commit: bool,
+        /// How long it takes to put a received file in its place, whatever is cancelled meanwhile.
+        place_after: Duration,
+        /// Keeps the answer to a finished upload back until the stream is cancelled.
+        hold_put_answer: bool,
+        /// Never answers whether a file is there.
+        hold_hash: bool,
+        /// How often it says that it still reads, every 100 ms, before it answers with a hash.
+        reads_before_hash: usize,
+        /// Tools the role of this device does not include.
+        denied: Vec<&'static str>,
         cancel_mid_put_once: bool,
         cancel_mid_put_no_progress: bool,
         cancel_mid_put_with_progress_remaining: usize,
         pub(super) drop_mid_put_no_progress: bool,
         stat_calls: AtomicUsize,
+        /// How often it was asked for its version, answered or not.
+        version_calls: AtomicUsize,
         put_requests: Mutex<Vec<Value>>,
         active_streams: AtomicUsize,
         max_concurrent_observed: AtomicUsize,
         opened_get_streams: AtomicUsize,
+    }
+
+    impl MockRemoteState {
+        /// Files arrive from now on, but nothing says so.
+        pub(super) fn lose_every_answer(&mut self) {
+            self.cancel_after_put_commit = true;
+            self.hold_hash = true;
+            self.advertise_cap_if_exists = false;
+        }
     }
 
     struct MockStreamOpener {
@@ -5016,6 +5877,10 @@ mod tests {
             let remote = Arc::clone(&self.remote);
             let supports_keep_open = self.window_policy.is_some();
             Box::pin(async move {
+                if remote.lock().unwrap().silent {
+                    let gone = ErrorBody::new(ProtoCode::Unreachable, "no answer");
+                    return Err(StreamOpenError::Failed(gone));
+                }
                 let (client_in, mut server_out) = tokio::io::duplex(64 * 1024);
                 let (server_in, client_out) = tokio::io::duplex(64 * 1024);
                 let stream_cancel = CancellationToken::new();
@@ -5144,6 +6009,12 @@ mod tests {
                                         () = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
                                     }
                                 }
+                                while remote.lock().unwrap().silent
+                                    && !watch_cancel.is_cancelled()
+                                    && !watch_park.is_cancelled()
+                                {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
                                 if watch_cancel.is_cancelled() || watch_park.is_cancelled() {
                                     stopped = true;
                                     break;
@@ -5206,6 +6077,13 @@ mod tests {
                                 exists,
                             )
                         };
+                        let refusal = remote.lock().unwrap().refuses_colons;
+                        if let Some(code) = refusal.filter(|_| path.contains(':')) {
+                            let err = json!({ "error": ErrorBody::new(code, "colon") });
+                            let _ = server_out.write_all(format!("{err}\n").as_bytes()).await;
+                            let _ = server_out.shutdown().await;
+                            return;
+                        }
                         if fail_if_exists && already_exists {
                             let err = json!({
                                 "error": ErrorBody::new(
@@ -5268,6 +6146,15 @@ mod tests {
                                     Ok(0) => break,
                                     Ok(n) => {
                                         got.extend_from_slice(&buf[..n]);
+                                        let delay = remote.lock().unwrap().per_chunk_delay_ms;
+                                        if delay > 0 {
+                                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                                        }
+                                        while remote.lock().unwrap().silent
+                                            && !watch_cancel.is_cancelled()
+                                        {
+                                            tokio::time::sleep(Duration::from_millis(5)).await;
+                                        }
                                         if drop_no_progress {
                                             // Discard bytes without saving partials and close
                                             // without a reply (simulates abrupt transport drop).
@@ -5322,6 +6209,8 @@ mod tests {
                             let _ = server_out.write_all(format!("{err}\n").as_bytes()).await;
                             return;
                         }
+                        let place_after = remote.lock().unwrap().place_after;
+                        tokio::time::sleep(place_after).await;
                         let raced_exists = {
                             let mut st = remote.lock().unwrap();
                             if fail_if_exists {
@@ -5367,6 +6256,10 @@ mod tests {
                             let _ = server_out.shutdown().await;
                             return;
                         }
+                        if remote.lock().unwrap().hold_put_answer {
+                            watch_cancel.cancelled().await;
+                            return;
+                        }
                         let done = json!({ "ok": true, "size": size, "hash": actual });
                         let _ = server_out.write_all(format!("{done}\n").as_bytes()).await;
                     }
@@ -5389,6 +6282,8 @@ mod tests {
         link: Link,
         /// The one machine transfers may target.
         machine: &'static str,
+        /// Or this one, which has its own connection.
+        other: Option<(&'static str, Link)>,
     }
 
     impl MockBackend {
@@ -5443,8 +6338,47 @@ mod tests {
                                     .pointer("/args/path")
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
+                                let reads = match tool {
+                                    "fs.hash" => remote.lock().unwrap().reads_before_hash,
+                                    _ => 0,
+                                };
+                                for _ in 0..reads {
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                    let event = EventParams {
+                                        id: req.id.clone().unwrap(),
+                                        kind: EventKind::Progress,
+                                        data: json!({}),
+                                        machine: None,
+                                    };
+                                    let event = Notification::new(
+                                        method::EVENT,
+                                        serde_json::to_value(event).unwrap(),
+                                    );
+                                    let event = serde_json::to_string(&event).unwrap();
+                                    let _ =
+                                        server_out.write_all(format!("{event}\n").as_bytes()).await;
+                                }
                                 let mut st = remote.lock().unwrap();
-                                if tool == "fs.stat" {
+                                if tool == "meta.version" {
+                                    st.version_calls.fetch_add(1, Ordering::SeqCst);
+                                }
+                                if st.silent || (st.hold_hash && tool == "fs.hash") {
+                                    drop(st);
+                                    line.clear();
+                                    continue;
+                                }
+                                if tool == "meta.version" {
+                                    let os = if st.os.is_empty() { "linux" } else { st.os };
+                                    ProtoResp::ok(req.id, json!({ "os": os }))
+                                } else if st.denied.contains(&tool) {
+                                    ProtoResp::error(
+                                        req.id,
+                                        legion_link::proto::RpcError::new(
+                                            -32000,
+                                            ErrorBody::new(ProtoCode::Denied, "not in this role"),
+                                        ),
+                                    )
+                                } else if tool == "fs.stat" {
                                     st.stat_calls.fetch_add(1, Ordering::SeqCst);
                                     if let Some(data) =
                                         st.files.get(path).or_else(|| st.uploaded.get(path))
@@ -5533,6 +6467,7 @@ mod tests {
             Self {
                 link: Link::with_opener(cfg, link_options, opener),
                 machine: "tower",
+                other: None,
             }
         }
     }
@@ -5590,11 +6525,13 @@ mod tests {
             Box::pin(async { Err(AppError::not_paired()) })
         }
         fn content_target(&self, machine: &str) -> Result<ContentTarget, AppError> {
-            if machine != self.machine {
-                return Err(AppError::new(ErrorCode::NotFound, "unknown machine"));
-            }
+            let link = match &self.other {
+                _ if machine == self.machine => &self.link,
+                Some((name, link)) if machine == *name => link,
+                _ => return Err(AppError::new(ErrorCode::NotFound, "unknown machine")),
+            };
             Ok(ContentTarget {
-                link: self.link.clone(),
+                link: link.clone(),
                 link_node: self.machine.to_owned(),
                 machine: self.machine.to_owned(),
                 principal: "phone".to_owned(),
@@ -5641,6 +6578,9 @@ mod tests {
         next_content_id: Arc<AtomicU64>,
         live_content_uris: Arc<Mutex<HashMap<String, Vec<u8>>>>,
         open_error_once: Arc<Mutex<Option<AppError>>>,
+        /// How many upload sources open before one hangs.
+        sources_before_hang: AtomicUsize,
+        notices: Mutex<Vec<BatchNotice>>,
         supports_open_externally: bool,
         supports_open_downloads: bool,
         supports_show_in_folder: bool,
@@ -5672,6 +6612,8 @@ mod tests {
                 next_content_id: Arc::new(AtomicU64::new(1)),
                 live_content_uris: Arc::new(Mutex::new(HashMap::new())),
                 open_error_once: Arc::new(Mutex::new(None)),
+                sources_before_hang: AtomicUsize::new(usize::MAX),
+                notices: Mutex::default(),
                 supports_open_externally: true,
                 supports_open_downloads: true,
                 supports_show_in_folder: true,
@@ -5699,6 +6641,19 @@ mod tests {
         fn pick_upload_files(&self) -> BoxFuture<'_, Result<Vec<PickedUploadFile>, AppError>> {
             let files = self.picked_files.lock().unwrap().clone();
             Box::pin(async move { Ok(files) })
+        }
+
+        fn open_upload_source<'a>(
+            &'a self,
+            local_path: &'a str,
+        ) -> BoxFuture<'a, Result<Box<dyn UploadByteSource>, AppError>> {
+            Box::pin(async move {
+                if self.sources_before_hang.fetch_sub(1, Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                let source = FileUploadSource::open(Path::new(local_path)).await?;
+                Ok(Box::new(source) as Box<dyn UploadByteSource>)
+            })
         }
 
         fn release_upload_source<'a>(&'a self, local_path: &'a str) -> BoxFuture<'a, ()> {
@@ -5863,6 +6818,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(transfer.id.clone());
+        }
+
+        fn on_batch_finished(&self, notice: &BatchNotice) {
+            self.notices.lock().unwrap().push(notice.clone());
         }
     }
 
@@ -6116,6 +7075,136 @@ mod tests {
         let done = wait_for_state(&mgr3, &rid, |s| s == TransferState::Done).await;
         assert_eq!(fs::read(done.local_path.as_deref().unwrap()).unwrap(), data);
         mgr3.shutdown();
+    }
+
+    /// A manager with one place, a `tower` that gives no answer and a `pi` that does.
+    fn silent_tower_and_pi(
+        dir: &Path,
+    ) -> (
+        Arc<TransferManager>,
+        Arc<Mutex<MockRemoteState>>,
+        Arc<Mutex<MockRemoteState>>,
+    ) {
+        let machine = |fail_first_gets, per_chunk_delay_ms| {
+            let file = |name: &str| (format!("/{name}"), vec![7u8; 256 * 1024]);
+            Arc::new(Mutex::new(MockRemoteState {
+                files: ["a", "b", "c"].map(file).into(),
+                fail_first_gets,
+                per_chunk_delay_ms,
+                ..MockRemoteState::default()
+            }))
+        };
+        let (tower, pi) = (machine(usize::MAX, 0), machine(0, 100));
+        let mut backend = MockBackend::new(Arc::clone(&tower));
+        backend.other = Some(("pi", MockBackend::new(Arc::clone(&pi)).link));
+        let mgr = TransferManager::with_options(
+            dir,
+            Arc::new(backend),
+            Arc::new(MockPlatform::new(dir)),
+            1,
+            Duration::from_secs(60),
+        );
+        (mgr, tower, pi)
+    }
+
+    async fn download(mgr: &Arc<TransferManager>, machine: &str, name: &str) -> String {
+        let path = format!("/{name}");
+        mgr.enqueue_download(machine.into(), path, None, None, None, false)
+            .await
+            .unwrap()
+    }
+
+    async fn upload(mgr: &Arc<TransferManager>, machine: &str, file: &Path) -> String {
+        let file = UploadFileInput {
+            path: Some(file.to_string_lossy().into_owned()),
+            uri: None,
+            name: file.file_name().unwrap().to_string_lossy().into_owned(),
+            size: None,
+            mime: None,
+        };
+        mgr.enqueue_upload_paths_for_test(machine.into(), "/up".into(), vec![file])
+            .await
+            .unwrap()
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test]
+    async fn a_silent_machine_holds_up_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, tower, pi) = silent_tower_and_pi(dir.path());
+        let first = download(&mgr, "tower", "a").await;
+        let second = download(&mgr, "tower", "b").await;
+        let a = download(&mgr, "pi", "a").await;
+        let b = download(&mgr, "pi", "b").await;
+
+        wait_for_entry(&mgr, &a, "its turn", |t| t.bytes_done > 0).await;
+        let waits = |id: &str| {
+            let list = mgr.list();
+            let t = list.iter().find(|t| t.id == id).unwrap();
+            (t.state, t.waiting)
+        };
+        assert_eq!(waits(&first), (TransferState::Running, true));
+        assert_eq!(waits(&second), (TransferState::Queued, true));
+        assert_eq!(waits(&b), (TransferState::Queued, false));
+
+        // Answers again: the first one gets the next free place, and never is more than one in use.
+        tower.lock().unwrap().fail_first_gets = 0;
+        let mut ended = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while ended.len() < 4 {
+            assert!(Instant::now() < deadline, "{:?}", mgr.list());
+            let busy = |m: &Arc<Mutex<MockRemoteState>>| {
+                let st = m.lock().unwrap();
+                st.active_streams.load(Ordering::SeqCst)
+            };
+            assert!(busy(&tower) + busy(&pi) <= 1);
+            for t in mgr.list() {
+                if t.state == TransferState::Done && !ended.contains(&t.id) {
+                    ended.push(t.id);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(mgr.list().iter().all(|t| !t.waiting));
+        let place = |id| ended.iter().position(|e| e == id);
+        assert!(place(&first) < place(&second), "the order of one machine");
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn what_waits_for_a_silent_machine_can_be_paused_and_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, tower, _) = silent_tower_and_pi(dir.path());
+        let first = download(&mgr, "tower", "a").await;
+        wait_for_entry(&mgr, &first, "no answer", |t| t.waiting).await;
+        let a = download(&mgr, "pi", "a").await;
+        wait_for_state(&mgr, &a, |s| s == TransferState::Running).await;
+
+        mgr.control(&first, TransferControlAction::Pause)
+            .await
+            .unwrap();
+        assert!(!mgr.list().iter().any(|t| t.waiting));
+        let second = download(&mgr, "tower", "b").await;
+        wait_for_state(&mgr, &a, |s| s == TransferState::Done).await;
+        wait_for_entry(&mgr, &second, "no answer", |t| t.waiting).await;
+        mgr.control(&first, TransferControlAction::Resume)
+            .await
+            .unwrap();
+        // The second answers, and waits for the place that another one has.
+        let b = download(&mgr, "pi", "b").await;
+        wait_for_state(&mgr, &b, |s| s == TransferState::Running).await;
+        tower.lock().unwrap().fail_first_gets = 0;
+        wait_for_entry(&mgr, &second, "an answer", |t| !t.waiting).await;
+        let ended = tokio::time::timeout(
+            Duration::from_secs(2),
+            mgr.control(&second, TransferControlAction::Cancel),
+        );
+        let ended = ended.await.unwrap().unwrap();
+        assert_eq!(ended.state, TransferState::Cancelled);
+        wait_for_state(&mgr, &b, |s| s == TransferState::Done).await;
+        wait_for_state(&mgr, &first, |s| s == TransferState::Done).await;
+        mgr.shutdown();
     }
 
     #[tokio::test]
@@ -6846,94 +7935,312 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn progress_stall_timeout_pauses_download_and_upload_with_stalled_reason() {
+    async fn what_a_silent_machine_interrupts_goes_on_by_itself_once_it_answers() {
         let dir = tempfile::tempdir().unwrap();
-        let payload = vec![0x42u8; 256 * 1024];
-        let local_src = dir.path().join("big-upload.dat");
-        fs::write(&local_src, &payload).unwrap();
-
-        let remote = Arc::new(Mutex::new(MockRemoteState::default()));
-        {
-            let mut st = remote.lock().unwrap();
-            st.files
-                .insert("/home/me/stalled.dat".into(), payload.clone());
-            st.stall_get = true;
-            st.stall_put = true;
-        }
-        let backend: Arc<dyn Backend> = Arc::new(MockBackend::new(Arc::clone(&remote)));
-        let platform = Arc::new(MockPlatform::new(dir.path()));
-        platform
-            .picked_files
-            .lock()
-            .unwrap()
-            .push(PickedUploadFile {
-                local_path: local_src.to_string_lossy().into_owned(),
-                name: "big-upload.dat".into(),
-                size: payload.len() as u64,
-                mime: None,
-            });
-
+        let payload: Vec<u8> = (0..256 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            files: ["/a", "/b", "/c"]
+                .map(|path| (path.to_owned(), payload.clone()))
+                .into(),
+            per_chunk_delay_ms: 20,
+            stall_put: true,
+            ..MockRemoteState::default()
+        }));
+        let src = dir.path().join("up.dat");
+        fs::write(&src, &payload).unwrap();
         let mgr = TransferManager::with_timeouts(
             dir.path(),
-            backend,
-            platform,
+            Arc::new(MockBackend::new(Arc::clone(&remote))),
+            Arc::new(MockPlatform::new(dir.path())),
             2,
-            Duration::from_secs(2),
-            Duration::from_millis(120),
+            Duration::from_millis(900),
+            Duration::from_millis(300),
         );
-
-        // Stalled download pauses with PauseReason::Stalled and visible reason, then finishes on resume.
-        let dl_id = mgr
-            .enqueue_download(
-                "tower".into(),
-                "/home/me/stalled.dat".into(),
-                None,
-                None,
-                None,
-                false,
-            )
+        let down = download(&mgr, "tower", "a").await;
+        let up = upload(&mgr, "tower", &src).await;
+        let next = download(&mgr, "tower", "b").await;
+        let paused = download(&mgr, "tower", "c").await;
+        mgr.control(&paused, TransferControlAction::Pause)
             .await
             .unwrap();
-        let dl_paused = wait_for_state(&mgr, &dl_id, |s| s == TransferState::Paused).await;
-        assert_eq!(dl_paused.paused_reason, Some(PauseReason::Stalled));
-        assert!(dl_paused.error.is_some());
-
-        remote.lock().unwrap().stall_get = false;
-        mgr.control(&dl_id, TransferControlAction::Resume)
-            .await
-            .unwrap();
-        let _ = wait_for_state(&mgr, &dl_id, |s| s == TransferState::Done).await;
-
-        // Stalled upload pauses with PauseReason::Stalled and finishes cleanly after unstall + resume.
-        let picked = mgr.pick_uploads().await.unwrap();
-        let up = mgr
-            .enqueue_upload(
-                "tower".into(),
-                "/home/me/uploads".into(),
-                Some(vec![picked[0].handle.clone()]),
-            )
-            .await
+        wait_for_entry(&mgr, &down, "a part", |t| t.bytes_done > 0).await;
+        wait_for_entry(&mgr, &up, "its start", |t| t.bytes_total > 0).await;
+        while remote
+            .lock()
             .unwrap()
-            .unwrap();
-        let up_paused = wait_for_state(&mgr, &up.id, |s| s == TransferState::Paused).await;
-        assert_eq!(up_paused.paused_reason, Some(PauseReason::Stalled));
-        assert!(up_paused.error.is_some());
+            .put_requests
+            .lock()
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        remote.lock().unwrap().silent = true;
 
-        remote.lock().unwrap().stall_put = false;
-        mgr.control(&up.id, TransferControlAction::Resume)
+        // Longer than it retries: back in the queue, with its part, and nothing counts as at work.
+        for id in [&down, &up, &next] {
+            wait_for_entry(&mgr, id, "the queue", |t| {
+                t.state == TransferState::Queued && t.waiting
+            })
+            .await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mgr.has_active_work() {
+            assert!(Instant::now() < deadline, "{:?}", mgr.list());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(fs::metadata(mgr.part_path(&down)).unwrap().len() > 0);
+        let summary = mgr.notification_summary();
+        assert_eq!(summary.title, "3 transfers waiting for tower");
+        assert_eq!(summary.detail, "Open Legion to go on.");
+        assert_eq!((summary.active_count, summary.paused_count), (0, 4));
+        assert!(summary.can_pause && !summary.can_resume);
+        // A window closed now says that this did not arrive.
+        let updater = crate::updater::UpdateManager::for_app(dir.path(), None);
+        let backend = MockBackend::new(Arc::clone(&remote));
+        let closes = || crate::handle_desktop_close_request(&updater, &backend, &mgr);
+        assert_eq!(closes(), crate::DesktopCloseOutcome::HideForDrain);
+
+        {
+            let mut st = remote.lock().unwrap();
+            st.silent = false;
+            st.stall_put = false;
+            st.per_chunk_delay_ms = 0;
+        }
+        for id in [&down, &up, &next] {
+            let done = wait_for_state(&mgr, id, TransferState::is_terminal).await;
+            assert_eq!(done.state, TransferState::Done, "{done:?}");
+            assert!(!done.waiting);
+        }
+        let saved = wait_for_state(&mgr, &down, |s| s == TransferState::Done).await;
+        assert_eq!(fs::read(saved.local_path.unwrap()).unwrap(), payload);
+        assert_eq!(remote.lock().unwrap().uploaded["/up/up.dat"], payload);
+        let kept = wait_for_state(&mgr, &paused, |_| true).await;
+        assert_eq!(kept.state, TransferState::Paused);
+        assert_eq!(kept.paused_reason, Some(PauseReason::User));
+        // Nothing is left but what was paused on purpose.
+        assert_eq!(closes(), crate::DesktopCloseOutcome::CloseNormally);
+        mgr.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_machine_is_asked_at_once_when_wanted_but_never_without_a_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, tower, _) = silent_tower_and_pi(dir.path());
+        tower.lock().unwrap().silent = true;
+        let file = PickedUploadFile {
+            local_path: "/a".into(),
+            name: "a".into(),
+            size: 9,
+            mime: None,
+        };
+        let rec = new_upload_record("a".into(), "tower", "/up", file, "", false, None);
+        {
+            let mut guard = mgr.state.lock().unwrap();
+            guard.items.push(rec);
+            guard.silent.insert("tower".into());
+        }
+        let asker = tokio::spawn(Arc::clone(&mgr).ask_until_it_answers("tower".into()));
+        let asked = || {
+            let st = tower.lock().unwrap();
+            st.version_calls.swap(0, Ordering::SeqCst)
+        };
+
+        // Less and less often.
+        tokio::time::sleep(SILENT_ASK_INTERVAL * 5).await;
+        asked();
+        tokio::time::sleep(SILENT_ASK_INTERVAL * 20).await;
+        assert!((10..=20).contains(&asked()));
+
+        // However often it is wanted, a break lies between two tries.
+        for _ in 0..100 {
+            mgr.ask_silent_machines();
+            tokio::time::sleep(SILENT_ASK_BREAK / 10).await;
+        }
+        let often = asked();
+        assert!((5..=11).contains(&often), "{often}");
+
+        // Back right after a try that nobody answered.
+        tokio::time::sleep(SILENT_ASK_INTERVAL * 5).await;
+        asked();
+        while asked() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tower.lock().unwrap().silent = false;
+        mgr.ask_silent_machines();
+        tokio::time::sleep(SILENT_ASK_BREAK * 2).await;
+        assert!(asker.is_finished());
+        assert!(mgr.state.lock().unwrap().silent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_or_resumed_transfer_and_another_network_ask_the_silent_machines() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, _, _) = silent_tower_and_pi(dir.path());
+        mgr.start();
+        let mut wanted = mgr.ask_silent.subscribe();
+        let mut was_wanted = move || {
+            let was = wanted.has_changed().unwrap();
+            wanted.mark_unchanged();
+            was
+        };
+        let id = download(&mgr, "tower", "a").await;
+        assert!(was_wanted());
+        mgr.control(&id, TransferControlAction::Pause)
             .await
             .unwrap();
-        let _ = wait_for_state(&mgr, &up.id, |s| s == TransferState::Done).await;
-        assert_eq!(
-            remote
-                .lock()
-                .unwrap()
-                .uploaded
-                .get("/home/me/uploads/big-upload.dat")
-                .unwrap(),
-            &payload
-        );
+        assert!(!was_wanted());
+        mgr.control(&id, TransferControlAction::Resume)
+            .await
+            .unwrap();
+        assert!(was_wanted());
+        mgr.on_network_changed(true);
+        assert!(was_wanted());
         mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_is_back_when_the_retries_end_gets_one_more_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, tower, _) = silent_tower_and_pi(dir.path());
+        {
+            let mut st = tower.lock().unwrap();
+            st.fail_first_gets = 0;
+            st.per_chunk_delay_ms = 200;
+        }
+        let id = download(&mgr, "tower", "a").await;
+        wait_for_entry(&mgr, &id, "a part", |t| t.bytes_done > 0).await;
+        let (err, cancel) = (no_answer_error(), CancellationToken::new());
+        let mut started = Instant::now().checked_sub(mgr.retry_window);
+        let mut attempt = 20;
+        for again in [true, false] {
+            let retry = mgr.should_retry(&id, &err, &mut started, &mut attempt, &cancel);
+            assert!(matches!(retry.await, Ok(now) if now == again));
+        }
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn only_what_has_begun_waits_for_a_silent_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, _, _) = silent_tower_and_pi(dir.path());
+        let add = |id: &str, batch: Option<&str>, state, bytes_done| {
+            let file = PickedUploadFile {
+                local_path: format!("/{id}"),
+                name: id.into(),
+                size: 9,
+                mime: None,
+            };
+            let batch = batch.map(str::to_owned);
+            let mut rec = new_upload_record(id.into(), "tower", "/up", file, "", false, batch);
+            rec.transfer.state = state;
+            rec.transfer.bytes_done = bytes_done;
+            mgr.state.lock().unwrap().items.push(rec);
+        };
+        add("sent", Some("one"), TransferState::Done, 9);
+        add("rest", Some("one"), TransferState::Running, 0);
+        add("paused", None, TransferState::Paused, 4);
+        add("other", None, TransferState::Running, 0);
+        assert!(mgr.machine_of_begun_work("rest").is_some());
+        assert_eq!(mgr.machine_of_begun_work("other"), None);
+        add("part", None, TransferState::Running, 4);
+        assert!(mgr.machine_of_begun_work("other").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_falls_silent_gives_up_its_place_and_takes_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, tower, pi) = silent_tower_and_pi(dir.path());
+        {
+            let mut st = tower.lock().unwrap();
+            st.fail_first_gets = 0;
+            st.per_chunk_delay_ms = 20;
+        }
+        let first = download(&mgr, "tower", "a").await;
+        wait_for_entry(&mgr, &first, "a part", |t| t.bytes_done > 0).await;
+        tower.lock().unwrap().silent = true;
+        // With nobody else waiting it keeps its place.
+        tokio::time::sleep(PLACE_PATIENCE * 2).await;
+        assert!(!mgr.list()[0].waiting);
+
+        // The call itself goes on all the while, and then nothing is asked for twice.
+        let a = download(&mgr, "pi", "a").await;
+        wait_for_state(&mgr, &a, |s| s == TransferState::Done).await;
+        let opened = |m: &Arc<Mutex<MockRemoteState>>| {
+            m.lock().unwrap().opened_get_streams.load(Ordering::SeqCst)
+        };
+        assert_eq!(opened(&tower), 1);
+        let part = wait_for_entry(&mgr, &first, "no answer", |t| t.waiting).await;
+
+        // Back while another one has the place: it goes on after that, from its part.
+        let b = download(&mgr, "pi", "b").await;
+        wait_for_entry(&mgr, &b, "its turn", |t| t.bytes_done > 0).await;
+        tower.lock().unwrap().silent = false;
+        let resting = wait_for_entry(&mgr, &first, "an answer", |t| !t.waiting).await;
+        assert!(resting.bytes_done >= part.bytes_done);
+        wait_for_state(&mgr, &b, |s| s == TransferState::Done).await;
+        let now = wait_for_state(&mgr, &first, |_| true).await;
+        assert!(now.bytes_done < now.bytes_total, "it moved without a place");
+        let done = wait_for_state(&mgr, &first, |s| s == TransferState::Done).await;
+        assert_eq!(
+            fs::read(done.local_path.unwrap()).unwrap(),
+            vec![7u8; 256 * 1024]
+        );
+        assert_eq!(opened(&pi), 2);
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_upload_gives_up_its_place_and_goes_on_from_its_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, tower, _) = silent_tower_and_pi(dir.path());
+        tower.lock().unwrap().per_chunk_delay_ms = 20;
+        let payload: Vec<u8> = (0..512 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let src = dir.path().join("up.dat");
+        fs::write(&src, &payload).unwrap();
+        let up = upload(&mgr, "tower", &src).await;
+        wait_for_entry(&mgr, &up, "a part", |t| t.bytes_done > 0).await;
+        tower.lock().unwrap().silent = true;
+        let a = download(&mgr, "pi", "a").await;
+        wait_for_state(&mgr, &a, |s| s == TransferState::Done).await;
+        wait_for_entry(&mgr, &up, "no answer", |t| t.waiting).await;
+
+        let b = download(&mgr, "pi", "b").await;
+        wait_for_entry(&mgr, &b, "its turn", |t| t.bytes_done > 0).await;
+        tower.lock().unwrap().silent = false;
+        wait_for_state(&mgr, &b, |s| s == TransferState::Done).await;
+        assert!(tower.lock().unwrap().uploaded.is_empty());
+        wait_for_state(&mgr, &up, |s| s == TransferState::Done).await;
+        let st = tower.lock().unwrap();
+        assert_eq!(st.uploaded["/up/up.dat"], payload);
+        assert_eq!(st.put_requests.lock().unwrap().len(), 2);
+        drop(st);
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn what_an_older_version_left_stalled_goes_on_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, _, _) = silent_tower_and_pi(dir.path());
+        let stalled = download(&mgr, "tower", "a").await;
+        let paused = download(&mgr, "tower", "b").await;
+        mgr.shutdown();
+        assert!(mgr.wait_for_workers_stopped(Duration::from_secs(5)).await);
+        for rec in &mut mgr.state.lock().unwrap().items {
+            rec.transfer.state = TransferState::Paused;
+            let reason = if rec.transfer.id == stalled {
+                PauseReason::Stalled
+            } else {
+                PauseReason::User
+            };
+            rec.transfer.paused_reason = Some(reason);
+        }
+        mgr.persist_locked_snapshot();
+
+        let (again, _, _) = silent_tower_and_pi(dir.path());
+        let state = |id: &str| again.list().into_iter().find(|t| t.id == id).unwrap().state;
+        assert_eq!(state(&stalled), TransferState::Queued);
+        assert_eq!(state(&paused), TransferState::Paused);
     }
 
     #[tokio::test]
@@ -6992,6 +8299,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_download_is_listed_under_the_name_it_was_saved_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState::default()));
+        let path = "/home/me/a.txt";
+        remote
+            .lock()
+            .unwrap()
+            .files
+            .insert(path.into(), b"a".to_vec());
+        let backend: Arc<dyn Backend> = Arc::new(MockBackend::new(remote));
+        let platform = Arc::new(MockPlatform::new(dir.path()));
+        let mgr = TransferManager::load_or_new(dir.path(), backend, platform.clone());
+        for name in ["a.txt", "a (2).txt"] {
+            let id = mgr
+                .enqueue_download("tower".into(), path.into(), None, None, None, false)
+                .await
+                .unwrap();
+            let done = wait_for_state(&mgr, &id, |s| s == TransferState::Done).await;
+            assert_eq!(done.name, name);
+            assert!(platform.downloads_dir.join(name).is_file());
+        }
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_upload_keeps_its_name_unless_the_machine_runs_windows() {
+        let own = [".env", "Scan 10:20.pdf", r"a\b.txt"];
+        let no_colon = [".env", "Scan 10_20.pdf", r"a\b.txt"];
+        let on_windows = [".env", "Scan 10_20.pdf", "a_b.txt"];
+        for (os, refuses_colons, dir, expected) in [
+            ("linux", None, "/home/me/in", own),
+            // An older version, and a disk in a format of Windows.
+            (
+                "linux",
+                Some(ProtoCode::InvalidArgs),
+                "/home/me/in",
+                no_colon,
+            ),
+            ("linux", Some(ProtoCode::Failed), "/home/me/in", no_colon),
+            ("windows", None, "~/in", on_windows),
+            ("windows", None, r"C:\Users\me\in", on_windows),
+        ] {
+            let local = tempfile::tempdir().unwrap();
+            let src = local.path().join("source");
+            fs::write(&src, b"bytes").unwrap();
+            let remote = Arc::new(Mutex::new(MockRemoteState::default()));
+            remote.lock().unwrap().os = os;
+            remote.lock().unwrap().refuses_colons = refuses_colons;
+            let backend: Arc<dyn Backend> = Arc::new(MockBackend::new(Arc::clone(&remote)));
+            let platform = Arc::new(MockPlatform::new(local.path()));
+            *platform.picked_files.lock().unwrap() = own
+                .map(|name| PickedUploadFile {
+                    local_path: src.to_string_lossy().into_owned(),
+                    name: name.into(),
+                    size: 5,
+                    mime: None,
+                })
+                .into();
+            let mgr = TransferManager::with_options(
+                local.path(),
+                backend,
+                platform,
+                2,
+                Duration::from_secs(2),
+            );
+            let picked = mgr.pick_uploads().await.unwrap();
+            assert_eq!(picked.iter().map(|p| &p.name).collect::<Vec<_>>(), own);
+            for (handle, name) in picked.iter().zip(expected) {
+                let up = mgr
+                    .enqueue_upload(
+                        "tower".into(),
+                        dir.into(),
+                        Some(vec![handle.handle.clone()]),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let done = wait_for_state(&mgr, &up.id, |s| s == TransferState::Done).await;
+                let sep = if dir.contains('\\') { '\\' } else { '/' };
+                assert_eq!(done.name, name);
+                assert_eq!(done.path, format!("{dir}{sep}{name}"));
+                assert!(remote.lock().unwrap().uploaded.contains_key(&done.path));
+            }
+            mgr.shutdown();
+        }
+    }
+
+    #[tokio::test]
     async fn startup_sweeps_orphaned_parts_and_pruning_cleans_resources() {
         let dir = tempfile::tempdir().unwrap();
         let parts_dir = dir.path().join("transfers").join("parts");
@@ -7040,6 +8435,8 @@ mod tests {
                     batch: None,
                     phase: None,
                     phase_bytes: None,
+                    unsure: false,
+                    waiting: false,
                 },
                 open_after_done: false,
                 finalized_local_path: None,
@@ -7047,6 +8444,8 @@ mod tests {
                 finalized_in_cache: false,
                 remote_path_resolved: false,
                 upload_started: false,
+                answer_missing: false,
+                cancelled_at: None,
                 remote_mtime_secs: None,
                 remote_mtime_nanos: None,
                 remote_file_id: None,
@@ -7080,6 +8479,8 @@ mod tests {
                     batch: None,
                     phase: None,
                     phase_bytes: None,
+                    unsure: false,
+                    waiting: false,
                 },
                 open_after_done: false,
                 finalized_local_path: None,
@@ -7087,6 +8488,8 @@ mod tests {
                 finalized_in_cache: false,
                 remote_path_resolved: true,
                 upload_started: false,
+                answer_missing: false,
+                cancelled_at: None,
                 remote_mtime_secs: None,
                 remote_mtime_nanos: None,
                 remote_file_id: None,
@@ -7121,6 +8524,8 @@ mod tests {
                         batch: None,
                         phase: None,
                         phase_bytes: None,
+                        unsure: false,
+                        waiting: false,
                     },
                     open_after_done: false,
                     finalized_local_path: None,
@@ -7128,6 +8533,8 @@ mod tests {
                     finalized_in_cache: false,
                     remote_path_resolved: false,
                     upload_started: false,
+                    answer_missing: false,
+                    cancelled_at: None,
                     remote_mtime_secs: None,
                     remote_mtime_nanos: None,
                     remote_file_id: None,
@@ -7136,7 +8543,7 @@ mod tests {
                     cached_open: false,
                 });
             }
-            prune_terminal_locked(&mut guard.items)
+            mgr.prune_finished_locked(&mut guard.items)
         };
         assert_eq!(pruned_records.len(), 2);
         mgr.cleanup_pruned_records(pruned_records).await;
@@ -7149,6 +8556,90 @@ mod tests {
                 .contains(&"content://example/old-upload".to_owned())
         );
         pruned_part.clear();
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn remote_folders_keep_to_the_separator_of_their_machine() {
+        for (dir, path) in [
+            ("/home/me/odd\\", "/home/me/odd\\/a.txt"),
+            ("/home/me/a\\b", "/home/me/a\\b/a.txt"),
+            ("/home/me/", "/home/me/a.txt"),
+            ("/", "/a.txt"),
+            ("~/odd\\", "~/odd\\/a.txt"),
+            ("C:\\Users\\me", "C:\\Users\\me\\a.txt"),
+            ("C:\\", "C:\\a.txt"),
+            ("C:/Users/me", "C:/Users/me/a.txt"),
+            ("\\\\nas\\media", "\\\\nas\\media\\a.txt"),
+            ("~\\Downloads", "~\\Downloads\\a.txt"),
+        ] {
+            assert_eq!(join_remote_path(dir, "a.txt"), path);
+            // Every attempt splits the path and puts it together again.
+            let (folder, sep) = split_remote_dir(path);
+            assert_eq!(join_remote_with_sep(&folder, sep, "a.txt"), path);
+        }
+        assert_eq!(split_remote_dir("/home/me/odd\\/a.txt").0, "/home/me/odd\\");
+        // Windows takes either one, also mixed.
+        let mixed = join_remote_path("C:/Users\\me\\", "a.txt");
+        assert_eq!(mixed, "C:/Users\\me\\a.txt");
+        assert_eq!(split_remote_dir(&mixed).0, "C:/Users\\me");
+    }
+
+    #[tokio::test]
+    async fn a_picked_file_is_kept_until_no_upload_can_need_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState::default()));
+        let backend: Arc<dyn Backend> = Arc::new(MockBackend::new(Arc::clone(&remote)));
+        let platform = Arc::new(MockPlatform::new(dir.path()));
+        let mgr = TransferManager::load_or_new(dir.path(), backend, platform.clone());
+        let released = || platform.released_uris.lock().unwrap().clone();
+        let send = async |path: &Path| {
+            let file = UploadFileInput {
+                name: "a.jpg".into(),
+                path: Some(path.to_string_lossy().into_owned()),
+                uri: None,
+                size: Some(3),
+                mime: None,
+            };
+            mgr.enqueue_upload_paths_for_test("tower".into(), "/home/me".into(), vec![file])
+                .await
+                .unwrap()
+                .unwrap()
+                .id
+        };
+        let failed = |s| s == TransferState::Failed;
+        let done = |s| s == TransferState::Done;
+
+        // Not there yet, so the upload fails the way one does whose machine refuses it.
+        let photo = dir.path().join("photo.jpg");
+        let first = send(&photo).await;
+        wait_for_state(&mgr, &first, failed).await;
+        let second = send(&photo).await;
+        wait_for_state(&mgr, &second, failed).await;
+        assert!(released().is_empty(), "a failed upload can be retried");
+
+        fs::write(&photo, b"abc").unwrap();
+        let resume = TransferControlAction::Resume;
+        mgr.control(&second, resume).await.unwrap();
+        wait_for_state(&mgr, &second, done).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(released().is_empty(), "the first upload still reads it");
+        mgr.control(&first, resume).await.unwrap();
+        wait_for_state(&mgr, &first, done).await;
+        let path = photo.to_string_lossy().into_owned();
+        wait_for_entry(&mgr, &first, "the release", |_| {
+            released() == [path.clone()]
+        })
+        .await;
+
+        // Giving up on a failed one lets go of its file as well.
+        let gone = dir.path().join("gone.jpg");
+        let third = send(&gone).await;
+        wait_for_state(&mgr, &third, failed).await;
+        mgr.control(&third, TransferControlAction::Cancel)
+            .await
+            .unwrap();
+        assert_eq!(released(), [path, gone.to_string_lossy().into_owned()]);
         mgr.shutdown();
     }
 
@@ -7195,6 +8686,8 @@ mod tests {
                 batch: None,
                 phase: None,
                 phase_bytes: None,
+                unsure: false,
+                waiting: false,
             },
             open_after_done: false,
             finalized_local_path: None,
@@ -7202,6 +8695,8 @@ mod tests {
             finalized_in_cache: false,
             remote_path_resolved: true,
             upload_started: false,
+            answer_missing: false,
+            cancelled_at: None,
             remote_mtime_secs: None,
             remote_mtime_nanos: None,
             remote_file_id: None,
@@ -9446,6 +10941,478 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_upload_cancelled_while_its_file_is_put_in_place_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            advertise_cap_if_exists: true,
+            place_after: Duration::from_millis(200),
+            ..MockRemoteState::default()
+        }));
+        let platform = Arc::new(MockPlatform::new(dir.path()));
+        let mgr = TransferManager::with_options(
+            dir.path(),
+            Arc::new(MockBackend::new(Arc::clone(&remote))),
+            platform.clone(),
+            2,
+            Duration::from_secs(4),
+        );
+        let src = dir.path().join("photo.jpg");
+        fs::write(&src, vec![7u8; 100_000]).unwrap();
+        *platform.picked_files.lock().unwrap() = vec![PickedUploadFile {
+            local_path: src.to_string_lossy().into_owned(),
+            name: "photo.jpg".into(),
+            size: 100_000,
+            mime: None,
+        }];
+        let id = mgr
+            .enqueue_upload("tower".into(), "/home/me".into(), None)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let all_sent = async {
+            while mgr
+                .list()
+                .iter()
+                .any(|t| t.id == id && t.bytes_done < t.bytes_total)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), all_sent)
+            .await
+            .unwrap();
+        assert!(remote.lock().unwrap().uploaded.is_empty());
+        let ended = mgr
+            .control(&id, TransferControlAction::Cancel)
+            .await
+            .unwrap();
+        assert_eq!(ended.state, TransferState::Done);
+        assert_eq!(remote.lock().unwrap().uploaded.len(), 1);
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_upload_cancelled_before_its_answer_is_done_if_the_file_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            advertise_cap_if_exists: true,
+            hold_put_answer: true,
+            ..MockRemoteState::default()
+        }));
+        let platform = Arc::new(MockPlatform::new(dir.path()));
+        let mgr = TransferManager::with_options(
+            dir.path(),
+            Arc::new(MockBackend::new(Arc::clone(&remote))),
+            platform.clone(),
+            2,
+            Duration::from_secs(4),
+        );
+        let src = dir.path().join("photo.jpg");
+        fs::write(&src, vec![7u8; 100_000]).unwrap();
+
+        for (machine_keeps_it, ends_as) in [
+            (true, TransferState::Done),
+            (false, TransferState::Cancelled),
+        ] {
+            *platform.picked_files.lock().unwrap() = vec![PickedUploadFile {
+                local_path: src.to_string_lossy().into_owned(),
+                name: "photo.jpg".into(),
+                size: 100_000,
+                mime: None,
+            }];
+            let id = mgr
+                .enqueue_upload("tower".into(), "/home/me".into(), None)
+                .await
+                .unwrap()
+                .unwrap()
+                .id;
+            let arrived = async {
+                while remote.lock().unwrap().uploaded.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), arrived)
+                .await
+                .unwrap();
+            if !machine_keeps_it {
+                remote.lock().unwrap().uploaded.clear();
+            }
+            let ended = mgr
+                .control(&id, TransferControlAction::Cancel)
+                .await
+                .unwrap();
+            assert_eq!(ended.state, ends_as);
+            remote.lock().unwrap().uploaded.clear();
+        }
+
+        mgr.shutdown();
+    }
+
+    /// An upload of `photo.jpg` that the machine has in full, while its answer is missing.
+    async fn upload_without_an_answer(
+        dir: &Path,
+        remote: &Arc<Mutex<MockRemoteState>>,
+    ) -> (Arc<TransferManager>, Arc<MockPlatform>, String) {
+        let src = dir.join("photo.jpg");
+        fs::write(&src, vec![7u8; 100_000]).unwrap();
+        let (mgr, platform) = quick_manager(dir, remote);
+        *platform.picked_files.lock().unwrap() = vec![PickedUploadFile {
+            local_path: src.to_string_lossy().into_owned(),
+            name: "photo.jpg".into(),
+            size: 100_000,
+            mime: None,
+        }];
+        let queued = mgr.enqueue_upload("tower".into(), "/home/me".into(), None);
+        let id = queued.await.unwrap().unwrap().id;
+        let arrived = async {
+            while remote.lock().unwrap().uploaded.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), arrived)
+            .await
+            .unwrap();
+        (mgr, platform, id)
+    }
+
+    fn quick_manager(
+        dir: &Path,
+        remote: &Arc<Mutex<MockRemoteState>>,
+    ) -> (Arc<TransferManager>, Arc<MockPlatform>) {
+        let platform = Arc::new(MockPlatform::new(dir));
+        let mgr = TransferManager::with_timeouts(
+            dir,
+            Arc::new(MockBackend::new(Arc::clone(remote))),
+            platform.clone(),
+            2,
+            Duration::from_millis(900),
+            Duration::from_millis(300),
+        );
+        (mgr, platform)
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_upload_that_no_longer_runs_is_asked_about() {
+        for failed in [false, true] {
+            for silent in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                // Failing takes a machine that never says what became of the file.
+                let remote = Arc::new(Mutex::new(MockRemoteState {
+                    hold_put_answer: !failed,
+                    cancel_after_put_commit: failed,
+                    hold_hash: failed,
+                    ..MockRemoteState::default()
+                }));
+                let (mgr, _, id) = upload_without_an_answer(dir.path(), &remote).await;
+                if failed {
+                    let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+                    assert_eq!(ended.state, TransferState::Failed);
+                    assert!(ended.unsure, "nobody said whether it is there");
+                } else {
+                    mgr.control(&id, TransferControlAction::Pause)
+                        .await
+                        .unwrap();
+                    assert!(mgr.wait_for_workers_stopped(Duration::from_secs(5)).await);
+                }
+                remote.lock().unwrap().hold_hash = silent;
+                let asked = Instant::now();
+                let ended = mgr
+                    .control(&id, TransferControlAction::Cancel)
+                    .await
+                    .unwrap();
+                let wanted = if silent {
+                    TransferState::Cancelled
+                } else {
+                    TransferState::Done
+                };
+                assert_eq!((ended.state, ended.unsure), (wanted, silent));
+                assert!(asked.elapsed() < CANCELLED_UPLOAD_LIMIT * 2);
+                mgr.shutdown();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_nobody_can_tell_about_is_not_sent_under_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            advertise_cap_if_exists: true,
+            cancel_after_put_commit: true,
+            hold_hash: true,
+            ..MockRemoteState::default()
+        }));
+        let (mgr, platform, id) = upload_without_an_answer(dir.path(), &remote).await;
+        let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+        assert_eq!((ended.state, ended.unsure), (TransferState::Failed, true));
+        assert_eq!(remote.lock().unwrap().uploaded.len(), 1);
+        // It belongs to no batch, and still says that it failed.
+        let notices = platform.notices.lock().unwrap().clone();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].title, "photo.jpg may not have arrived on tower");
+        assert_eq!(notices[0].batch, id);
+
+        remote.lock().unwrap().hold_hash = false;
+        mgr.retry_batch(&id).await;
+        wait_for_state(&mgr, &id, |s| s == TransferState::Done).await;
+        assert_eq!(remote.lock().unwrap().uploaded.len(), 1);
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_checked_for_as_long_as_the_machine_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            advertise_cap_if_exists: true,
+            cancel_after_put_commit: true,
+            reads_before_hash: 12,
+            ..MockRemoteState::default()
+        }));
+        let (mgr, _, id) = upload_without_an_answer(dir.path(), &remote).await;
+        let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+        assert_eq!(ended.state, TransferState::Done, "{:?}", ended.error);
+        assert_eq!(remote.lock().unwrap().uploaded.len(), 1);
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_role_that_may_only_add_or_only_read_files_is_enough() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = "/home/me/photo.jpg".to_owned();
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            advertise_cap_if_exists: true,
+            cancel_after_put_commit: true,
+            denied: vec!["fs.hash"],
+            files: HashMap::from([(taken.clone(), vec![1; 10])]),
+            ..MockRemoteState::default()
+        }));
+        // Where the hash is not to be had, the size says whether an upload arrived.
+        let (mgr, _, id) = upload_without_an_answer(dir.path(), &remote).await;
+        let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+        assert_eq!(ended.state, TransferState::Done, "{:?}", ended.error);
+        mgr.shutdown();
+
+        // Where nothing may be asked, the machine itself refuses a name that is taken.
+        {
+            let mut st = remote.lock().unwrap();
+            st.uploaded.clear();
+            st.cancel_after_put_commit = false;
+            st.denied.push("fs.stat");
+        }
+        let (mgr, _, id) = upload_without_an_answer(dir.path(), &remote).await;
+        let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+        assert_eq!(ended.state, TransferState::Done, "{:?}", ended.error);
+        assert_eq!(ended.path, "/home/me/photo (2).jpg");
+
+        let download = mgr.enqueue_download("tower".into(), taken, None, Some(10), None, false);
+        let id = download.await.unwrap();
+        let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+        assert_eq!(ended.state, TransferState::Done, "{:?}", ended.error);
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_picked_file_that_is_gone_is_not_to_be_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, platform) = quick_manager(dir.path(), &Arc::default());
+        let path = dir.path().join("gone.txt").to_string_lossy().into_owned();
+        *platform.picked_files.lock().unwrap() = vec![PickedUploadFile {
+            local_path: path,
+            name: "gone.txt".into(),
+            size: 10,
+            mime: None,
+        }];
+        let queued = mgr.enqueue_upload("tower".into(), "/home/me".into(), None);
+        let id = queued.await.unwrap().unwrap().id;
+        let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+        let reason = ended.error.and_then(|err| err.reason);
+        assert_eq!(reason.as_deref(), Some(share::SHARE_SOURCE_GONE));
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_file_the_machine_said_is_not_there_is_not_asked_about_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            cancel_after_put_commit: true,
+            ..MockRemoteState::default()
+        }));
+        let other = "/home/me/photo.jpg".to_owned();
+        let hash = "blake3:another".to_owned();
+        remote.lock().unwrap().override_hash.insert(other, hash);
+        let (mgr, _, id) = upload_without_an_answer(dir.path(), &remote).await;
+        let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+        assert_eq!((ended.state, ended.unsure), (TransferState::Failed, false));
+        remote.lock().unwrap().hold_hash = true;
+        let ended = mgr
+            .control(&id, TransferControlAction::Cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            (ended.state, ended.unsure),
+            (TransferState::Cancelled, false)
+        );
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_upload_cancelled_as_the_app_ends_is_asked_about_at_the_next_start() {
+        for killed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let remote = Arc::new(Mutex::new(MockRemoteState {
+                hold_put_answer: true,
+                ..MockRemoteState::default()
+            }));
+            let (mgr, _, id) = upload_without_an_answer(dir.path(), &remote).await;
+            let cancel = {
+                let (mgr, id) = (Arc::clone(&mgr), id.clone());
+                tokio::spawn(async move { mgr.control(&id, TransferControlAction::Cancel).await })
+            };
+            wait_for_state(&mgr, &id, |s| s == TransferState::Cancelling).await;
+            let queue = dir.path().join("transfers/queue.json");
+            let saved = fs::read(&queue).unwrap();
+            let asked = Instant::now();
+            mgr.shutdown();
+            let ended = cancel.await.unwrap().unwrap();
+            assert_eq!(ended.state, TransferState::Cancelling);
+            assert!(
+                asked.elapsed() < CANCELLED_UPLOAD_LOOK,
+                "it holds nothing up"
+            );
+            if killed {
+                fs::write(&queue, saved).unwrap();
+            }
+
+            let (again, platform) = quick_manager(dir.path(), &remote);
+            again.start();
+            let ended = wait_for_state(&again, &id, |s| s.is_terminal()).await;
+            assert_eq!(ended.state, TransferState::Done);
+            let completed = || platform.completed_notifications.lock().unwrap().len();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while completed() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            again.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_to_a_silent_machine_are_asked_about_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            hold_put_answer: true,
+            ..MockRemoteState::default()
+        }));
+        let (mgr, _, id) = upload_without_an_answer(dir.path(), &remote).await;
+        mgr.control(&id, TransferControlAction::Pause)
+            .await
+            .unwrap();
+        assert!(mgr.wait_for_workers_stopped(Duration::from_secs(5)).await);
+        remote.lock().unwrap().hold_hash = true;
+        {
+            let mut guard = mgr.state.lock().unwrap();
+            let paused = guard.items[0].clone();
+            for n in 0..5 {
+                let mut copy = paused.clone();
+                copy.transfer.id = format!("copy-{n}");
+                guard.items.push(copy);
+            }
+        }
+        let asked = Instant::now();
+        mgr.handle_notification_action(TransferControlAction::Cancel, None)
+            .await;
+        assert!(asked.elapsed() < CANCELLED_UPLOAD_LIMIT * 2);
+        let list = mgr.list();
+        assert_eq!(list.len(), 6);
+        assert!(
+            list.iter()
+                .all(|t| t.state == TransferState::Cancelled && t.unsure)
+        );
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_upload_whose_file_does_not_open_can_be_cancelled() {
+        for opened_before in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mgr, platform) = quick_manager(dir.path(), &Arc::default());
+            let hang = &platform.sources_before_hang;
+            hang.store(opened_before, Ordering::SeqCst);
+            let src = dir.path().join("photo.jpg");
+            fs::write(&src, vec![7u8; 1_000]).unwrap();
+            *platform.picked_files.lock().unwrap() = vec![PickedUploadFile {
+                local_path: src.to_string_lossy().into_owned(),
+                name: "photo.jpg".into(),
+                size: 1_000,
+                mime: None,
+            }];
+            let queued = mgr.enqueue_upload("tower".into(), "/home/me".into(), None);
+            let id = queued.await.unwrap().unwrap().id;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while hang.load(Ordering::SeqCst) != usize::MAX {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let cancel = mgr.control(&id, TransferControlAction::Cancel);
+            let ended = tokio::time::timeout(Duration::from_secs(2), cancel).await;
+            assert_eq!(ended.unwrap().unwrap().state, TransferState::Cancelled);
+            mgr.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_everything_leaves_nothing_queued_while_one_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(MockPlatform::new(dir.path()));
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            hold_put_answer: true,
+            hold_hash: true,
+            ..MockRemoteState::default()
+        }));
+        let mgr = TransferManager::with_options(
+            dir.path(),
+            Arc::new(MockBackend::new(Arc::clone(&remote))),
+            platform.clone(),
+            1,
+            Duration::from_secs(4),
+        );
+        let src = dir.path().join("photo.jpg");
+        fs::write(&src, vec![7u8; 1_000]).unwrap();
+        for name in ["a.jpg", "b.jpg", "c.jpg"] {
+            *platform.picked_files.lock().unwrap() = vec![PickedUploadFile {
+                local_path: src.to_string_lossy().into_owned(),
+                name: name.into(),
+                size: 1_000,
+                mime: None,
+            }];
+            mgr.enqueue_upload("tower".into(), "/home/me".into(), None)
+                .await
+                .unwrap();
+        }
+        let sent = async {
+            while remote.lock().unwrap().uploaded.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), sent)
+            .await
+            .unwrap();
+
+        let cancel_all = mgr.handle_notification_action(TransferControlAction::Cancel, None);
+        let waits = tokio::time::timeout(Duration::from_millis(200), cancel_all).await;
+        assert!(waits.is_err(), "the first one is still asked about");
+        let states: Vec<_> = mgr.list().iter().map(|t| t.state).collect();
+        assert!(!states.contains(&TransferState::Queued), "{states:?}");
+
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
     async fn relayed_upload_checks_destination_when_relay_dies_before_final_ok_and_retries_unsolicited_cancel()
      {
         use legion_link::proto::{
@@ -10410,6 +12377,56 @@ mod tests {
                 b"new-direct-upload-2"
             );
 
+            // The real machine takes every name this system can have, the longest too.
+            let long = upload_file_name(&format!("{}.txt", "日".repeat(85)));
+            for name in [
+                ".env",
+                "Scan 10:20.pdf",
+                r"a\b.txt",
+                "line\nbreak.",
+                " spaced ",
+                "e\u{301}.txt",
+                long.as_str(),
+            ] {
+                for machine in ["tower", "pi"] {
+                    *platform.picked_files.lock().unwrap() = vec![PickedUploadFile {
+                        local_path: src2.to_string_lossy().into_owned(),
+                        name: name.to_owned(),
+                        size: 19,
+                        mime: None,
+                    }];
+                    let uploads = if machine == "tower" {
+                        &uploads_a
+                    } else {
+                        &uploads_b
+                    };
+                    let armed = machine == "pi" && trigger_b.exists();
+                    if armed {
+                        fs::remove_file(&trigger_b).unwrap();
+                    }
+                    let picked = mgr.pick_uploads().await.unwrap();
+                    let up = mgr
+                        .enqueue_upload(
+                            machine.into(),
+                            uploads.to_string_lossy().into_owned(),
+                            Some(vec![picked[0].handle.clone()]),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let done = wait_for_state(&mgr, &up.id, |s| s.is_terminal()).await;
+                    assert_eq!(done.state, TransferState::Done, "err={:?}", done.error);
+                    assert_eq!(done.name, name);
+                    assert_eq!(
+                        fs::read(uploads.join(name)).unwrap(),
+                        b"new-direct-upload-2"
+                    );
+                    if armed {
+                        fs::write(&trigger_b, b"arm").unwrap();
+                    }
+                }
+            }
+
             // Relayed upload to `pi` via `tower`: `fs.stat` sees NotFound, then `pi.sh` creates
             // `raced-relayed.txt` right as `legion stream` opens on `pi` -> atomic `if_exists: "fail"`.
             let src3 = root.path().join("src3.txt");
@@ -10584,7 +12601,7 @@ mod tests {
     async fn updater_close_path_tears_down_relayed_stream_and_resumes_or_verifies_relayed_uploads_on_restart()
      {
         use crate::backend::NodeRouteIdentity;
-        use crate::content::{AppContentServer, ContentMountMode};
+        use crate::content::AppContentServer;
         use legion_content::TicketConfig;
         use legion_link::proto::{
             ErrorBody, ErrorCode as ProtoCode, HelloResult, PROTOCOL, Response as ProtoResp,
@@ -11095,7 +13112,6 @@ mod tests {
         // concurrently, then invoke the updater's real close path (`quiesce_for_update_exit`).
         let content_a = Arc::new(AppContentServer::with_config(
             Arc::clone(&backend),
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -11264,7 +13280,6 @@ mod tests {
 
         let content_b = Arc::new(AppContentServer::with_config(
             Arc::clone(&backend),
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -11556,6 +13571,7 @@ mod tests {
         MockBackend {
             link,
             machine: "pi",
+            other: None,
         }
     }
 

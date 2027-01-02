@@ -57,6 +57,7 @@ fn live_record() -> impl Strategy<Value = IndexRecord> {
             modified_by: member,
             seq: 1,
             recent_hashes: Vec::new(),
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         })

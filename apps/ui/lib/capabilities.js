@@ -3,7 +3,7 @@
 // Rule: the interface asks each machine what it can do, per machine, and never sends a machine
 // something it has not said it understands. Not knowing yet means assuming the least.
 
-export const DEFAULT_CAPS_TIMEOUT_MS = 8_000;
+const DEFAULT_CAPS_TIMEOUT_MS = 8_000;
 const UNREACHABLE_COOLDOWN_MS = 2_000;
 
 /**
@@ -53,6 +53,23 @@ export function parseUnknownFieldError(err) {
   return { field, expected };
 }
 
+const allowedBy = (entry) => entry.allowedSet || new Set(entry.toolMap.keys());
+
+/** What this device may do on a machine that never said so: nothing is offered there. */
+export const NOT_SAID = new Set();
+
+/**
+ * The tools this device may use on `machine`, as that machine itself has it, or `NOT_SAID`. While it
+ * is asked again, what it said last holds. Null, where nobody knows, leaves it to the machine to
+ * refuse. `nodeInfo` and `allowedSet` are the machine used first and what it said at the start.
+ */
+export function allowedOn({ capsStore, nodeInfo, allowedSet }, machine) {
+  const entry = capsStore.get(machine);
+  if (entry.status === 'known') return allowedBy(entry);
+  if (machine === nodeInfo?.node) return allowedSet;
+  return entry.lastAllowed || (entry.error ? null : NOT_SAID);
+}
+
 function buildToolMap(tools) {
   const map = new Map();
   for (const spec of tools || []) {
@@ -78,7 +95,18 @@ function isUnsupportedOrUnknown(err) {
   return code === 'unknown_tool' || code === 'unsupported';
 }
 
-function withBoundedWait(promise, { signal, timeoutMs, machine }) {
+function sameNames(a, b) {
+  return a.size === b.size && [...a].every((name) => b.has(name));
+}
+
+/** Whether two answers about who this device is on a machine give it the same access. */
+export function isSameAccess(a, b) {
+  return a?.role === b?.role
+    && JSON.stringify(a?.paths ?? null) === JSON.stringify(b?.paths ?? null)
+    && sameNames(new Set(a?.tools || []), new Set(b?.tools || []));
+}
+
+function withBoundedWait(promise, { signal, timeoutMs, machine, onTimeout }) {
   if (signal?.aborted) {
     return Promise.reject({
       code: 'cancelled',
@@ -120,6 +148,7 @@ function withBoundedWait(promise, { signal, timeoutMs, machine }) {
         if (settled) return;
         settled = true;
         cleanup();
+        onTimeout();
         const secs = Math.max(1, Math.round(timeoutMs / 1000));
         reject({
           code: 'unreachable',
@@ -274,10 +303,11 @@ export function computeFileCapabilities({
 
 /**
  * Lists notable features missing from a machine's binary catalog (independent of role policy).
- * Returns an empty array when capabilities are unknown or the machine supports the current set.
+ * Returns an empty array when the machine supports the current set, or when what it can do is not
+ * known for certain.
  */
 export function describeMissingFeatures(entry) {
-  if (!entry || entry.status !== 'known' || !(entry.toolMap instanceof Map) || entry.toolMap.size === 0) {
+  if (entry?.status !== 'known' || !entry.schemaComplete || !(entry.toolMap instanceof Map) || entry.toolMap.size === 0) {
     return [];
   }
   const map = entry.toolMap;
@@ -350,6 +380,7 @@ export function createCapabilitiesStore(link, options = {}) {
   const nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
 
   const entries = new Map(); // machine -> entry
+  const lastAllowed = new Map(); // machine -> the tools this device could use there when it was last asked
   const inFlight = new Map(); // machine -> { promise, generation }
   const observedMeta = new Map(); // machine -> { version, build, reachable }
   const machineGeneration = new Map(); // machine -> number
@@ -394,6 +425,7 @@ export function createCapabilitiesStore(link, options = {}) {
       tools: [],
       toolMap: new Map(),
       allowedSet: null,
+      lastAllowed: lastAllowed.get(machine) || null,
       version: meta?.version || null,
       build: meta?.build || null,
       schemaComplete: false,
@@ -483,19 +515,24 @@ export function createCapabilitiesStore(link, options = {}) {
     notify();
   }
 
+  function drop(k) {
+    const entry = entries.get(k);
+    if (entry?.status === 'known') lastAllowed.set(k, allowedBy(entry));
+    entries.delete(k);
+    inFlight.delete(k);
+  }
+
   function invalidate(machine) {
     if (machine) {
       const k = keyOf(machine);
       if (!k) return;
       bumpMachineGeneration(k);
-      entries.delete(k);
-      inFlight.delete(k);
+      drop(k);
       notify();
       return;
     }
     globalGeneration += 1;
-    entries.clear();
-    inFlight.clear();
+    for (const k of [...entries.keys()]) drop(k);
     notify();
   }
 
@@ -574,8 +611,7 @@ export function createCapabilitiesStore(link, options = {}) {
 
     if (buildChanged || versionChanged || reconnected) {
       bumpMachineGeneration(k);
-      entries.delete(k);
-      inFlight.delete(k);
+      drop(k);
       notify();
       return true;
     }
@@ -651,13 +687,15 @@ export function createCapabilitiesStore(link, options = {}) {
           if (res.schemaComplete === false) schemaComplete = false;
         }
       } catch (err) {
+        // Only a machine that cannot list its tools is described by their names alone. One whose
+        // list failed this time is asked again.
+        if (!isUnsupportedOrUnknown(err) && err?.code !== 'denied') throw err;
         toolsErr = err;
-        if (isUnreachableError(err)) throw err;
       }
     }
 
     // 2. Fallback: `meta.tools` tool if link.tools was absent or unsupported.
-    if ((!toolsList || toolsList.length === 0) && typeof link?.call === 'function' && (!toolsErr || isUnsupportedOrUnknown(toolsErr))) {
+    if ((!toolsList || toolsList.length === 0) && typeof link?.call === 'function' && toolsErr?.code !== 'denied') {
       try {
         const res = await link.call('meta.tools', {}, { on: machine });
         if (Array.isArray(res?.tools)) {
@@ -678,7 +716,11 @@ export function createCapabilitiesStore(link, options = {}) {
     const [whoami, ver] =
       typeof link?.call === 'function'
         ? await Promise.all([
-            link.call('meta.whoami', {}, { on: machine }).catch(() => null),
+            // Without this answer everything would look allowed, so one that was lost is asked for again.
+            link.call('meta.whoami', {}, { on: machine }).catch((err) => {
+              if (isUnreachableError(err)) throw err;
+              return null;
+            }),
             !meta?.build || !meta?.version
               ? link.call('meta.version', {}, { on: machine }).catch(() => null)
               : Promise.resolve(null),
@@ -743,6 +785,7 @@ export function createCapabilitiesStore(link, options = {}) {
         entries.set(k, {
           ...makeUnknownEntry(k),
           status: 'loading',
+          error: existing?.error || null,
           version: existing?.version || prevMeta?.version || null,
           build: existing?.build || prevMeta?.build || null,
           generation: gen,
@@ -790,7 +833,8 @@ export function createCapabilitiesStore(link, options = {}) {
           if (inFlight.get(k)?.promise === rawPromise) {
             inFlight.delete(k);
           }
-          if (gen === generationOf(k)) {
+          // One that was given up on does not undo what a later one found.
+          if (gen === generationOf(k) && entries.get(k)?.status !== 'known') {
             const unreachable = isUnreachableError(err);
             entries.set(k, {
               ...makeUnknownEntry(k),
@@ -808,7 +852,34 @@ export function createCapabilitiesStore(link, options = {}) {
       inFlight.set(k, flight);
     }
 
-    return withBoundedWait(flight.promise, { signal, timeoutMs, machine: k });
+    // An answer that was lost never comes, so whoever asks next asks anew.
+    const onTimeout = () => inFlight.get(k) === flight && inFlight.delete(k);
+    return withBoundedWait(flight.promise, { signal, timeoutMs, machine: k, onTimeout });
+  }
+
+  /**
+   * Asks `machine` what this device may do there now, and takes it over where it changed while the
+   * app was open. Returns the answer, or null where there was none.
+   */
+  async function checkAccess(machine, { signal, timeoutMs = defaultTimeoutMs } = {}) {
+    const k = keyOf(machine);
+    if (!k || typeof link?.call !== 'function') return null;
+    const gen = generationOf(k);
+    const asked = link.call('meta.whoami', {}, { on: k, signal });
+    const whoami = await withBoundedWait(asked, { signal, timeoutMs, machine: k, onTimeout() {} }).catch(() => null);
+    const entry = entries.get(k);
+    if (!Array.isArray(whoami?.tools) || entry?.status !== 'known' || gen !== generationOf(k)) return whoami;
+    const allowedSet = new Set(whoami.tools);
+    if (entry.allowedSet && sameNames(entry.allowedSet, allowedSet)) return whoami;
+    if (whoami.tools.every((name) => entry.toolMap.has(name))) {
+      entries.set(k, { ...entry, allowedSet });
+      notify();
+    } else {
+      // A tool it did not list before: only its own list says what that one takes.
+      invalidate(k);
+      await ensure(k, { signal, timeoutMs }).catch(() => {});
+    }
+    return whoami;
   }
 
   /**
@@ -975,6 +1046,7 @@ export function createCapabilitiesStore(link, options = {}) {
     markArgUnsupported,
     markToolAbsent,
     ensure,
+    checkAccess,
     fileCapabilities,
     missingFeatures,
     call,

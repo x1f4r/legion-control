@@ -1,7 +1,7 @@
 // Shared folder change announcements, staleness tracking, lightweight folder cache,
 // and non-overlapping coalesced refetching for live folder views.
 
-import { parentFilePath } from './files.js';
+import { isUnixPath, parentFilePath } from './files.js';
 
 export const DEFAULT_THROTTLE_MS = 500;
 export const STALE_AFTER_MS = 10_000;
@@ -18,7 +18,7 @@ export function normalizeFolderPath(rawPath) {
   if (/^[a-zA-Z]:[\\/]?$/.test(s)) {
     return `${s[0]}:\\`;
   }
-  const trimmed = s.replace(/[\\/]+$/, '');
+  const trimmed = s.replace(isUnixPath(s) ? /\/+$/ : /[\\/]+$/, '');
   if (!trimmed) return s.startsWith('\\') ? '\\' : '/';
   if (/^[a-zA-Z]:$/.test(trimmed)) return `${trimmed}\\`;
   return trimmed;
@@ -430,7 +430,8 @@ export function createFolderChangesStore({
     const newlyCompletedUploads = [];
     for (const item of list) {
       if (!item || item.direction !== 'upload' || !item.id) continue;
-      if (item.state === 'done' && prevStates.get(item.id) !== 'done') {
+      // Of a folder that failed, some files are there, and what nobody could tell may be.
+      if ((item.state === 'done' || item.unsent || item.unsure) && prevStates.get(item.id) !== item.state) {
         newlyCompletedUploads.push(item);
       }
     }

@@ -99,16 +99,16 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
 
     await page.waitForFunction(() => !history.state?.legionFilesSheet);
     tracker.setStep('Delete preview keeps focus across the split view breakpoint');
-    await page.goto(`${server.url}/?mock#/files/tower//home/me/Documents`);
+    await page.goto(`${server.url}/?mock=tech#/files/tower//home/me/Documents`);
     await page.locator('[data-entry-path][aria-label="long-log.txt"]').focus();
     await press('Delete');
-    await sheet.getByText('Try it (dry run)').click();
+    await sheet.getByText('Dry run').click();
     await sheet.locator('.spaced:focus').waitFor();
     await press('Shift+Tab');
     assert.equal(await sheet.locator(':focus').innerText(), 'Cancel');
     await page.setViewportSize({ width: 819, height: 720 });
-    await page.locator('header.top h1', { hasText: 'Documents' }).waitFor();
     await press('Escape');
+    await page.locator('header.top h1', { hasText: 'Documents' }).waitFor();
     await focused('long-log.txt');
 
     tracker.setStep('Reverse a selection across the split view breakpoint');
@@ -146,7 +146,8 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
     await pane.evaluate(el => { el.scrollTop = 1500; });
     await waitForLayoutSettled(page);
     const bottom = await pane.locator('a[data-entry-path]').evaluateAll(rows =>
-      rows.filter(row => row.getBoundingClientRect().bottom <= innerHeight).at(-1).ariaLabel);
+      // Playwright scrolls a row at the very edge into view before it clicks.
+      rows.filter(row => row.getBoundingClientRect().bottom <= innerHeight - 8).at(-1).ariaLabel);
     const row = pane.locator(`a[data-entry-path][aria-label="${bottom}"]`);
     const before = await row.boundingBox();
     await row.click({ modifiers: ['Control'] });
@@ -168,7 +169,7 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
 
     tracker.setStep('A missing folder on another machine cannot select the previous listing');
     await page.evaluate(() => { location.hash = '#/files/pi//home/me/missing'; });
-    await page.locator('.folder-not-found').waitFor();
+    await page.getByText('It may have been moved, renamed or deleted.').waitFor();
     assert.equal(await page.locator('a[data-entry-path], .folder-select, .folder-pager').count(), 0);
     await page.getByRole('button', { name: 'More', exact: true }).last().click();
     await sheet.waitFor();

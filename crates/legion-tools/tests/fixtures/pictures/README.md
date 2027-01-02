@@ -1,7 +1,7 @@
 # Picture fixtures
 
 Small pictures for the `fs.thumb` tests, all made for this repository and covered by its
-license. Each is a 128x96 (or 256x192) "quadrant" picture: red top-left, green top-right, blue
+license. Except for the lossy WebP files, each is a 128x96 (or 256x192) "quadrant" picture: red top-left, green top-right, blue
 bottom-left, white bottom-right, so a test can tell whether orientation was applied.
 
 | File | What it exercises |
@@ -13,6 +13,7 @@ bottom-left, white bottom-right, so a test can tell whether orientation was appl
 | `quadrants-10bit-444.heic` | 10-bit 4:4:4 coding. |
 | `alpha.heic` | Alpha plane (red and translucent blue on transparent). |
 | `alpha-thumb.heic` | The same picture with a 64x48 thumbnail item, which must not replace the transparent picture. |
+| `lossy-1920x1080.webp`, `lossy-alpha-1920x1080.webp`, `lossy-animated-1280x720.webp` | Lossy WebP, which nothing in the tests can write. |
 
 How they were made (ImageMagick 7, libheif 1.23.6 `heif-enc` with its x265 encoder):
 
@@ -36,8 +37,13 @@ heif-enc -q 70 alpha.png -o alpha.heic
 heif-enc -q 70 -t 64 alpha.png -o alpha-thumb.heic
 ```
 
+The three `lossy-*.webp` are waves of colour in the size their names give, smooth so that they stay
+small: plain, with an alpha plane, and with two frames. Pillow wrote them with libwebp 1.6.0, at
+quality 80 and the animation at 75. What decoding them takes depends on their size and kind, which
+is what `fs.thumb` has to foresee.
+
 The encoders' licenses do not extend to their output. TIFF and camera raw fixtures are built in
-test code instead (`tests/support/picture_fixtures.rs`).
+test code instead (`crates/legion-testkit/src/pictures.rs`).
 
 ## Hostile files
 

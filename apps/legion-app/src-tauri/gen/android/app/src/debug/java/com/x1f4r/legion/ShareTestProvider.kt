@@ -11,6 +11,7 @@ import android.provider.OpenableColumns
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.OutputStream
 
 /**
@@ -55,7 +56,11 @@ class ShareTestProvider : ContentProvider() {
     val spec = parse(uri)
     if (spec.pipe) {
       return openPipeHelper(uri, getType(uri), null as Bundle?, spec) { output, _, _, _, s ->
-        FileOutputStream(output.fileDescriptor).use { write(it, s ?: spec) }
+        try {
+          FileOutputStream(output.fileDescriptor).use { write(it, s ?: spec) }
+        } catch (_: IOException) {
+          // Nobody reads any more: the upload was paused or cancelled.
+        }
       }
     }
     val dir = File(requireNotNull(context).cacheDir, "sharetest").apply { mkdirs() }

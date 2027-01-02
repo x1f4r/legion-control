@@ -3,7 +3,8 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { describe } from 'node:test';
+import { run } from './run.mjs';
 
 const repository = path.resolve(import.meta.dirname, '..');
 const installer = path.join(repository, 'install', 'legion.sh');
@@ -48,7 +49,7 @@ function fakeShell(dir, name, { profile = '', calls }) {
 // `/bin/sh -l` reads. `pathHas` puts a directory on the installer's own PATH, `homeSuffix` is
 // appended to HOME, `pathPrefix` goes in front of PATH, `wrap` runs the installer inside another
 // command (to give it a terminal), and `collect` names files under the root to read back.
-function install({
+async function install({
   shell = 'bash',
   profile = '',
   dotProfile,
@@ -89,14 +90,9 @@ function install({
     const command = ['sh', installer, '--from', fake];
     const [file, ...args] = wrap ? wrap(command, env) : command;
     const started = Date.now();
-    const result = spawnSync(file, args, {
-      encoding: 'utf8',
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 4 * PROBE_BOUND_MS,
-    });
+    const result = await run(file, args, { env, timeout: 4 * PROBE_BOUND_MS });
     const elapsed = Date.now() - started;
-    stray(root);
+    const outlived = stray(root);
     assert.equal(result.error, undefined, `${result.error}`);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /Installed legion 0\.0\.0 \(test\)/);
@@ -111,6 +107,7 @@ function install({
       out: result.stdout.replaceAll('\r\n', '\n'),
       err: result.stderr,
       elapsed,
+      outlived,
       calls: fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean),
       collected,
     };
@@ -144,69 +141,65 @@ function alive(pid) {
   return true;
 }
 
-// The pid a hanging profile left behind, if it is still running; the test kills it either way.
+// Whether what a hanging profile left behind is still running, which is then killed.
 function stray(root) {
   const file = path.join(root, 'child');
-  if (!fs.existsSync(file)) {
-    return;
-  }
+  if (!fs.existsSync(file)) return false;
   const pid = Number(fs.readFileSync(file, 'utf8').trim());
-  if (pid > 0 && alive(pid)) {
-    strays.push(pid);
-    process.kill(pid, 'SIGKILL');
-  }
+  if (!(pid > 0 && alive(pid))) return false;
+  process.kill(pid, 'SIGKILL');
+  return true;
 }
-const strays = [];
 
-test('the installer says a login profile already adds ~/.local/bin instead of asking for an edit', { skip }, () => {
-  const { out, calls } = install({ profile: addsBin });
+test('the installer says a login profile already adds ~/.local/bin instead of asking for an edit', { skip }, async () => {
+  const { out, calls } = await install({ profile: addsBin });
   assert.match(out, ADDS_IT);
   assert.doesNotMatch(out, /Add it to your shell profile/);
   assert.equal(calls.length, 1);
 });
 
-test('the installer asks for a profile edit when no login shell has ~/.local/bin', { skip }, () => {
-  const { out } = install();
+test('the installer asks for a profile edit when no login shell has ~/.local/bin', { skip }, async () => {
+  const { out } = await install();
   assert.match(out, STANDARD_NOTE);
   assert.doesNotMatch(out, ADDS_IT);
 });
 
-test('the installer prints no PATH note when the running shell already has ~/.local/bin', { skip }, () => {
-  const { out, calls } = install({ pathHas: ({ bin }) => bin });
+test('the installer prints no PATH note when the running shell already has ~/.local/bin', { skip }, async () => {
+  const { out, calls } = await install({ pathHas: ({ bin }) => bin });
   assert.doesNotMatch(out, /Note:/);
   assert.deepEqual(calls, []);
 });
 
 for (const shell of ['zsh', 'dash', 'fish']) {
-  test(`the installer asks a ${shell} login shell, with -l -c, whether it adds ~/.local/bin`, { skip }, () => {
-    const adds = install({ shell, profile: addsBin });
+  test(`the installer asks a ${shell} login shell, with -l -c, whether it adds ~/.local/bin`, { skip }, async () => {
+    const adds = await install({ shell, profile: addsBin });
     assert.match(adds.out, ADDS_IT);
     assert.deepEqual(adds.calls.map((call) => path.basename(call)), [shell]);
-    const lacks = install({ shell });
+    const lacks = await install({ shell });
     assert.match(lacks.out, STANDARD_NOTE);
   });
 }
 
-test('a login banner that names ~/.local/bin is not taken for the PATH', { skip }, () => {
-  const { out } = install({
+test('a login banner that names ~/.local/bin is not taken for the PATH', { skip }, async () => {
+  const { out } = await install({
     profile: 'echo "Tools live in :$HOME/.local/bin: on this machine"',
   });
   assert.match(out, STANDARD_NOTE);
   assert.doesNotMatch(out, ADDS_IT);
 });
 
-test('a login shell that never prints the marked PATH counts as not adding it', { skip }, () => {
-  const { out } = install({
+test('a login shell that never prints the marked PATH counts as not adding it', { skip }, async () => {
+  const { out } = await install({
     profile: `PATH="/usr/bin:$HOME/.local/bin:$PATH"\nexec /bin/sh -c 'printf "%s" "$PATH"'`,
   });
   assert.match(out, STANDARD_NOTE);
 });
 
 for (const shell of ['tcsh', 'nu', 'pwsh']) {
-  test(`the installer does not guess for a ${shell} login and shows the standard note`, { skip }, () => {
+  test(`the installer does not guess for a ${shell} login and shows the standard note`, { skip }, async () => {
     // ~/.profile adds the directory, but only sh-family logins read it, so it says nothing
     // about a ${shell} login.
-    const { out, calls } = install({ shell, profile: addsBin, dotProfile: addsBin });
+    const { out, calls } = await install({ shell, profile: addsBin, dotProfile: addsBin });
     assert.match(out, STANDARD_NOTE);
     assert.doesNotMatch(out, ADDS_IT);
     assert.deepEqual(calls, []);
@@ -217,27 +210,27 @@ for (const [label, shell] of [
   ['unset', null],
   ['empty', ''],
 ]) {
-  test(`with SHELL ${label} the installer asks /bin/sh as a login shell`, { skip }, () => {
-    const { out } = install({ shell, dotProfile: addsBin });
+  test(`with SHELL ${label} the installer asks /bin/sh as a login shell`, { skip }, async () => {
+    const { out } = await install({ shell, dotProfile: addsBin });
     assert.match(out, ADDS_IT);
   });
 }
 
-test('a login profile that adds ~/.local/bin/ with a trailing or doubled slash counts', { skip }, () => {
+test('a login profile that adds ~/.local/bin/ with a trailing or doubled slash counts', { skip }, async () => {
   for (const entry of ['$HOME/.local/bin/', '$HOME//.local//bin']) {
-    const { out } = install({ profile: `PATH="${entry}:$PATH"` });
+    const { out } = await install({ profile: `PATH="${entry}:$PATH"` });
     assert.match(out, ADDS_IT, entry);
   }
 });
 
-test('with HOME ending in a slash the installer still sees ~/.local/bin on PATH', { skip }, () => {
-  const { out, calls } = install({ homeSuffix: '/', pathHas: ({ bin }) => bin });
+test('with HOME ending in a slash the installer still sees ~/.local/bin on PATH', { skip }, async () => {
+  const { out, calls } = await install({ homeSuffix: '/', pathHas: ({ bin }) => bin });
   assert.doesNotMatch(out, /Note:/);
   assert.deepEqual(calls, []);
 });
 
-test('a PATH entry that links to ~/.local/bin counts as having it, as doctor sees it', { skip }, () => {
-  const { out } = install({
+test('a PATH entry that links to ~/.local/bin counts as having it, as doctor sees it', { skip }, async () => {
+  const { out } = await install({
     pathHas: ({ root, bin }) => {
       const link = path.join(root, 'bin-link');
       fs.symlinkSync(bin, link);
@@ -247,17 +240,22 @@ test('a PATH entry that links to ~/.local/bin counts as having it, as doctor see
   assert.doesNotMatch(out, /Note:/);
 });
 
-test('the installer gives up on a login shell that hangs and shows the standard note', { skip }, () => {
-  strays.length = 0;
-  const { out, err, elapsed } = install({ profile: hangs });
+const canDetach =
+  process.platform === 'linux' &&
+  spawnSync('sh', ['-c', 'setsid -w true && command -v script'], { stdio: 'ignore' }).status === 0;
+
+// Each of these waits out the installer's five seconds, so they do it at the same time.
+describe('a login shell that hangs', { concurrency: 3 }, () => {
+test('the installer gives up on a login shell that hangs and shows the standard note', { skip }, async () => {
+  const { out, err, elapsed } = await install({ profile: hangs });
   assert.ok(elapsed < PROBE_BOUND_MS, `took ${elapsed} ms`);
   assert.equal(err, '', 'killing the probe printed to stderr');
   assert.match(out, STANDARD_NOTE);
   assert.doesNotMatch(out, ADDS_IT);
 });
 
-test('without setsid the installer still gives up on a login shell that hangs', { skip }, () => {
-  const { out, err, elapsed } = install({
+test('without setsid the installer still gives up on a login shell that hangs', { skip }, async () => {
+  const { out, err, elapsed } = await install({
     profile: hangs,
     // A setsid that refuses, as BusyBox's does `-w`; macOS has none at all.
     pathPrefix: ({ root }) => {
@@ -272,16 +270,11 @@ test('without setsid the installer still gives up on a login shell that hangs', 
   assert.match(out, STANDARD_NOTE);
 });
 
-const canDetach =
-  process.platform === 'linux' &&
-  spawnSync('sh', ['-c', 'setsid -w true && command -v script'], { stdio: 'ignore' }).status === 0;
-
 test(
   'with setsid the login shell has no terminal to prompt on, and what it started is stopped with it',
   { skip: skip || (!canDetach && 'needs util-linux setsid and script') },
-  () => {
-    strays.length = 0;
-    const { out, elapsed, collected } = install({
+  async () => {
+    const { out, elapsed, outlived, collected } = await install({
       // Opens the terminal the way ssh-add or gpg would, then hangs.
       profile: (context) =>
         `if (: </dev/tty) 2>/dev/null; then echo tty; else echo none; fi > ${sh(path.join(context.root, 'tty'))}\n` +
@@ -301,6 +294,7 @@ test(
     assert.equal(collected.tty, 'none');
     assert.ok(elapsed < PROBE_BOUND_MS, `took ${elapsed} ms`);
     assert.match(out, STANDARD_NOTE);
-    assert.deepEqual(strays, [], 'the child the profile started outlived the probe');
+    assert.equal(outlived, false, 'the child the profile started outlived the probe');
   },
 );
+});

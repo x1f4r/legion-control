@@ -1,16 +1,25 @@
 // Persistent UI preferences: appearance, density, machine card options, technical mode, refreshing.
 
+import { joinNames, shortName } from './format.js';
+
 export const SETTINGS_KEY = 'legion.settings.v1';
 const LEGACY_THEME_KEY = 'legion.theme';
 
+/** The default comes first: graphite is the interface's own ink, the rest are a choice. */
 export const ACCENT_SWATCHES = [
+  { id: 'neutral', label: 'Graphite' },
   { id: 'green', label: 'Green' },
   { id: 'blue', label: 'Blue' },
   { id: 'violet', label: 'Violet' },
   { id: 'amber', label: 'Amber' },
   { id: 'rose', label: 'Rose' },
-  { id: 'neutral', label: 'Neutral' },
 ];
+
+/**
+ * Written beside the stored settings since graphite became the default accent. Before that, every
+ * saved setting also saved `green`, so a green without this mark is the old default, not a choice.
+ */
+const LOOK_VERSION = 2;
 
 const VALID_THEMES = new Set(['system', 'light', 'dark']);
 const VALID_ACCENTS = new Set(ACCENT_SWATCHES.map((s) => s.id));
@@ -20,7 +29,7 @@ const VALID_REFRESH = new Set([0, 15, 30, 60]);
 
 export const DEFAULT_SETTINGS = Object.freeze({
   theme: 'system',
-  accent: 'green',
+  accent: 'neutral',
   textSize: 'medium',
   density: 'roomy',
   showMetrics: true,
@@ -56,7 +65,9 @@ export function readSettings(storage) {
   try {
     const raw = storage.getItem(SETTINGS_KEY);
     if (raw) {
-      return normalizeSettings(JSON.parse(raw));
+      const stored = JSON.parse(raw);
+      const oldDefaultAccent = stored?.accent === 'green' && !(stored?.look >= LOOK_VERSION);
+      return normalizeSettings(oldDefaultAccent ? { ...stored, accent: undefined } : stored);
     }
     // Migrate legacy theme preference if no v1 settings exist yet.
     const legacyTheme = storage.getItem(LEGACY_THEME_KEY);
@@ -73,7 +84,7 @@ export function writeSettings(storage, settings) {
   const normalized = normalizeSettings(settings);
   if (!storage || typeof storage.setItem !== 'function') return normalized;
   try {
-    storage.setItem(SETTINGS_KEY, JSON.stringify(normalized));
+    storage.setItem(SETTINGS_KEY, JSON.stringify({ ...normalized, look: LOOK_VERSION }));
   } catch {
     // Ignore quota or disabled storage errors.
   }
@@ -91,11 +102,7 @@ export function applySettingsToRoot(root, settings) {
   } else {
     delete root.dataset.theme;
   }
-  if (s.accent && s.accent !== 'green') {
-    root.dataset.accent = s.accent;
-  } else {
-    delete root.dataset.accent;
-  }
+  root.dataset.accent = s.accent;
   if (s.textSize && s.textSize !== 'medium') {
     root.dataset.text = s.textSize;
   } else {
@@ -126,20 +133,12 @@ export function detectDeviceNoun(linkKind, userAgent = '', width = 0) {
   return 'computer';
 }
 
-export function describeAppearance(settings, deviceNoun = 'device') {
-  const s = normalizeSettings(settings);
-  const themeLabel =
-    s.theme === 'dark' ? 'Dark' : s.theme === 'light' ? 'Light' : `Like the ${deviceNoun}`;
-  const accentLabel = s.accent;
-  const sizeLabel = `${s.textSize} text`;
-  return `${themeLabel} · ${accentLabel} · ${sizeLabel}`;
-}
-
+/** How often machines are checked, as the one value shown beside "Machine list". */
 export function describeRefreshing(settings) {
   const s = normalizeSettings(settings);
-  if (s.refreshSeconds === 0) return 'Only when you refresh';
-  if (s.refreshSeconds === 60) return 'Every minute while open';
-  return `Every ${s.refreshSeconds} seconds while open`;
+  if (s.refreshSeconds === 0) return 'Manual';
+  if (s.refreshSeconds === 60) return 'Every minute';
+  return `Every ${s.refreshSeconds} s`;
 }
 
 /**
@@ -173,11 +172,33 @@ export function buildDeviceInviteArgs(inviteSpec, { label, role, validMinutes, a
 
 /**
  * Builds `device.remove` arguments, preferring the unique pairing `id` when present so two paired
- * devices sharing a display name can still be removed unambiguously.
+ * devices sharing a display name can still be removed unambiguously. A device that another Legion
+ * on the same computer let in is only removed when the call says so.
  */
 export function buildDeviceRemoveArgs(device) {
-  if (device?.id) return { id: device.id };
-  return { name: device?.name };
+  const args = device?.id ? { id: device.id } : { name: device?.name };
+  if (device?.foreign) args.foreign = true;
+  return args;
+}
+
+/**
+ * Builds the `device.set` arguments that turn `device` into what the person chose, or `null` when
+ * nothing changed. `allow_owner` is sent only for an owner-strength role the person confirmed.
+ */
+export function buildDeviceSetArgs(device, { name = '', role = '', ownerStrength = false, allowOwner = false } = {}) {
+  const args = device?.id ? { id: device.id } : { name: device?.name };
+  const rename = String(name || '').trim();
+  let changed = false;
+  if (rename && rename !== device?.name) {
+    args.rename = rename;
+    changed = true;
+  }
+  if (role && role !== device?.role) {
+    args.role = role;
+    if (ownerStrength && allowOwner) args.allow_owner = true;
+    changed = true;
+  }
+  return changed ? args : null;
 }
 
 const PAIRING_ID_RE = /^[0-9a-f]{32}$/;
@@ -210,41 +231,133 @@ export function findIncomingDevice(devices, routeItem) {
 }
 
 /**
- * Formats the subtitle for an incoming device row in Settings ("Devices that may come in").
- * Unconfirmed enrolments (where the client vanished before receiving the confirmation reply)
- * always surface `"Pairing not finished"` cleanly in both plain and technical modes.
+ * Splits a role's one-line description into a short title and the rest, so a list of roles can be
+ * read at a glance: "look only (read status and files)" is "Look only" and "Read status and files".
+ * The words stay the machine's own; only a role without any falls back to its name.
  */
-export function formatIncomingDeviceSubtitle(
-  dev,
-  { roleDescriptions = {}, technical = false, relativeTime = '', describeRole = null } = {},
-) {
-  const addedPart = relativeTime ? `paired ${relativeTime}` : '';
+export function splitRoleDescription(description, roleName = '') {
+  const text = String(description || '').trim().replace(/\s+—\s+/g, ', ');
+  if (!text) return { title: sentenceCase(roleName), detail: '' };
+  const m = text.match(/^([^,(]+)(?:,\s*|\s*\()(.*)$/);
+  let title = (m ? m[1] : text).trim();
+  let detail = (m ? m[2] : '').trim();
+  const opens = (detail.match(/\(/g) || []).length;
+  if (detail.endsWith(')') && (detail.match(/\)/g) || []).length > opens) detail = detail.slice(0, -1);
+  if (title === 'custom' && roleName) title = roleName;
+  return { title: sentenceCase(title), detail: sentenceCase(detail) };
+}
+
+function sentenceCase(text) {
+  const s = String(text || '');
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
+}
+
+const SHORT_ACCESS = {
+  owner: 'Everything',
+  operator: 'Operate',
+  editor: 'Change files',
+  observer: 'Look only',
+  nobody: 'No access',
+};
+
+/** A role as one or two words, from the machine's own description when it gave one. */
+export function shortAccess(role, roleDescriptions = {}) {
+  const name = String(role || '').trim();
+  if (!name) return '';
+  if (name !== 'nobody' && roleDescriptions?.[name]) {
+    return splitRoleDescription(roleDescriptions[name], name).title;
+  }
+  return SHORT_ACCESS[name] || sentenceCase(name);
+}
+
+/**
+ * How a device that may use this machine stands: `{ kind, value, warn, explain }`. `value` is the
+ * one fact its row shows, `explain` the sentence its page opens with (never a raw command).
+ */
+export function describeIncomingDevice(dev, { roleDescriptions = {}, node = '' } = {}) {
+  const here = node || 'this machine';
+  const status = String(dev?.status || '');
+  if (dev?.quarantined) {
+    return {
+      kind: 'approve',
+      value: 'Needs approval',
+      warn: true,
+      explain: `The device that let it in was removed. It cannot use ${here} until you allow it.`,
+    };
+  }
   if (dev?.unconfirmed) {
-    if (technical) {
-      const parts = ['Pairing not finished', dev.principal || ''];
-      if (dev.role) parts.push(dev.role);
-      if (addedPart) parts.push(addedPart);
-      return parts.filter(Boolean).join(' · ');
-    }
-    return ['Pairing not finished', addedPart].filter(Boolean).join(' · ');
+    return {
+      kind: 'unfinished',
+      value: 'Pairing not finished',
+      warn: false,
+      explain: 'It has not connected since it was paired. Remove it if it never will.',
+    };
   }
-  if (technical) {
-    const parts = [dev?.principal || ''];
-    if (dev?.role) parts.push(dev.role);
-    if (addedPart) parts.push(addedPart);
-    return parts.filter(Boolean).join(' · ');
+  if (/conflicting role/i.test(status)) {
+    return {
+      kind: 'conflict',
+      value: 'Access disputed',
+      warn: true,
+      explain: 'Two machines gave this device different access, so it has none here.',
+    };
   }
-  const roleLabel =
-    (dev?.role && roleDescriptions?.[dev.role]) ||
-    (dev?.role === 'owner'
-      ? 'everything, including changing who may do what'
-      : dev?.role && typeof describeRole === 'function'
-        ? describeRole(dev.role)
-        : '');
-  const accessPart = roleLabel
-    ? roleLabel.charAt(0).toUpperCase() + roleLabel.slice(1)
-    : 'Allowed in';
-  return [accessPart, addedPart].filter(Boolean).join(' · ');
+  if (dev?.foreign) {
+    return {
+      kind: 'foreign',
+      value: dev?.missing_home ? 'Left over' : 'Another Legion',
+      warn: false,
+      explain: dev?.missing_home
+        ? 'A Legion that is no longer on this computer let it in, and it can still connect.'
+        : 'Another Legion on this computer let it in.',
+    };
+  }
+  if (/^not active here/i.test(status)) {
+    return {
+      kind: 'inactive',
+      value: 'Not active',
+      warn: true,
+      explain: `${here} does not accept this device. Remove it and pair it again.`,
+    };
+  }
+  return {
+    kind: dev?.local_only ? 'local_only' : 'ok',
+    value: shortAccess(dev?.role, roleDescriptions) || 'Allowed in',
+    warn: false,
+    explain: dev?.local_only
+      ? `Only ${here} knows this device. Pair it again to use it with your other machines.`
+      : '',
+  };
+}
+
+/** Whether `dev` is the very device this interface runs on: only a name of its own can prove it. */
+export function isOwnDevice(dev, whoami) {
+  const principal = String(whoami?.principal || '');
+  return principal.startsWith('device:') && dev?.principal === principal;
+}
+
+/** Whole minutes, hours or days until an invite expires; `null` once it has. */
+export function inviteTimeLeft(expires, nowMs = Date.now()) {
+  const at = Date.parse(expires);
+  if (!Number.isFinite(at)) return '';
+  const min = Math.ceil((at - nowMs) / 60_000);
+  if (min <= 0) return null;
+  if (min < 60) return `${min} min left`;
+  const hours = Math.round(min / 60);
+  if (hours < 24) return `${hours} h left`;
+  return `${Math.round(hours / 24)} d left`;
+}
+
+/** The role devices.toml's text has on file for a device, or `''`. One that waits for approval shows none. */
+export function recordedDeviceRole(toml, id) {
+  const [, section = ''] = String(toml || '').split(new RegExp(`^\\[devices\\.(?:${id}|"${id}")\\]\\s*$`, 'm'));
+  return /^role\s*=\s*"([^"]+)"/m.exec(section.split(/^\[/m)[0])?.[1] || '';
+}
+
+/** What a machine's list of outcomes says about the others: the ones that did not take a change. */
+export function missedByFleet(result) {
+  return Object.entries(result?.fleet || {})
+    .filter(([, outcome]) => outcome?.status !== 'synced')
+    .map(([machine]) => machine);
 }
 
 /**
@@ -252,17 +365,17 @@ export function formatIncomingDeviceSubtitle(
  * attention. Never lists fleet machines as still trusting a `local_only` device.
  */
 export function formatDeviceRemovedNotice(device, result) {
-  if (device?.local_only) return null;
-  const stillTrusted = Array.isArray(result?.still_trusted_by)
-    ? result.still_trusted_by.filter(Boolean)
-    : [];
-  if (stillTrusted.length === 0) return null;
   const name = device?.name || result?.name || 'This device';
-  const verb =
-    stillTrusted.length === 1
-      ? 'was unreachable and still trusts'
-      : 'were unreachable and still trust';
-  return `${name} was removed here, but ${stillTrusted.join(', ')} ${verb} it until the next sync.`;
+  const stillTrusted = device?.local_only ? [] : (result?.still_trusted_by || []).filter(Boolean);
+  const jobs = result?.jobs_left_running?.length || 0;
+  const lines = [];
+  if (stillTrusted.length > 0) {
+    const verb = stillTrusted.length === 1 ? 'was unreachable and still trusts' : 'were unreachable and still trust';
+    lines.push(`${name} was removed here, but ${joinNames(stillTrusted)} ${verb} it until the next sync.`);
+  }
+  if (result?.sessions_not_ended) lines.push(`What ${name} has open now could not be closed.`);
+  if (jobs > 0) lines.push(`${jobs === 1 ? 'A job' : `${jobs} jobs`} it started still ${jobs === 1 ? 'runs' : 'run'}.`);
+  return lines.join(' ') || null;
 }
 
 function stripTomlComment(line) {
@@ -562,14 +675,6 @@ export function isInviteOwnerStrength({
   return false;
 }
 
-function joinNamesPlain(names) {
-  const list = (names || []).filter(Boolean);
-  if (list.length === 0) return '';
-  if (list.length === 1) return list[0];
-  if (list.length === 2) return `${list[0]} and ${list[1]}`;
-  return `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
-}
-
 /**
  * Plain-language summary of which fleet machines received this device right after pairing
  * and which will receive it at their next sync (distinguishing `partial` from `not_reached`).
@@ -594,24 +699,24 @@ export function formatPairSyncNotice(lastPaired, technical = false) {
   }
   if (synced.length === 0 && partialPeers.length === 0 && unreachedPeers.length === 0) return null;
 
-  const syncedNames = joinNamesPlain(synced);
+  const syncedNames = joinNames(synced);
   const title =
     synced.length > 0
-      ? `Paired with ${node || 'this machine'} and shared with ${syncedNames}.`
-      : `Paired with ${node || 'this machine'}.`;
+      ? `Paired with ${shortName(node) || 'this machine'} and shared with ${syncedNames}.`
+      : `Paired with ${shortName(node) || 'this machine'}.`;
 
   if (partialPeers.length === 0 && unreachedPeers.length === 0) {
     return {
       kind: 'neutral',
       title,
-      detail: 'This device can reach them directly.',
+      detail: null,
     };
   }
 
   const parts = [];
   if (partialPeers.length > 0) {
-    const names = joinNamesPlain(partialPeers.map((p) => p.node));
-    let part = `${names} received removals, but not this device yet — it will get this device at the next sync.`;
+    const names = joinNames(partialPeers.map((p) => p.node));
+    let part = `${names} received removals, but not this device yet. That comes with the next sync.`;
     if (technical) {
       const reasons = partialPeers
         .filter((p) => p.reason)
@@ -623,7 +728,7 @@ export function formatPairSyncNotice(lastPaired, technical = false) {
     parts.push(part);
   }
   if (unreachedPeers.length > 0) {
-    const names = joinNamesPlain(unreachedPeers.map((p) => p.node));
+    const names = joinNames(unreachedPeers.map((p) => p.node));
     parts.push(`${names} did not answer and will get this device at the next sync.`);
   }
 
@@ -650,15 +755,8 @@ export function formatDisagreementNotice(disagreement, technical = false) {
   if (!disagreement || typeof disagreement !== 'object' || !disagreement.machine) return null;
   const reports = Array.isArray(disagreement.reports) ? disagreement.reports : [];
   const reporters = reports.map((r) => String(r?.reported_by || '').trim()).filter(Boolean);
-  const who =
-    reporters.length === 0
-      ? 'Paired machines'
-      : reporters.length === 1
-        ? reporters[0]
-        : reporters.length === 2
-          ? `${reporters[0]} and ${reporters[1]}`
-          : `${reporters.slice(0, -1).join(', ')} and ${reporters[reporters.length - 1]}`;
-  const title = `${who} describe ${disagreement.machine} differently; not connecting to it directly`;
+  const who = joinNames(reporters) || 'Paired machines';
+  const title = `${who} describe ${shortName(disagreement.machine)} differently; not connecting to it directly`;
   const details = technical
     ? reports.map((r) => {
         const hosts = Array.isArray(r?.hosts) && r.hosts.length > 0 ? r.hosts.join(', ') : 'unknown';
@@ -692,26 +790,25 @@ export const RESERVED_NAME_HINT =
   "Legion keeps that name for this computer, so this computer isn't available while that machine is paired. Forget it, then pair it again under another name.";
 
 /**
- * Describes how this device reaches a machine for Settings -> Connections.
- * Never exposes tool names when `technical` is false.
+ * Describes how this device reaches a machine for Settings -> Connections: `short` for its row,
+ * `hint` for its page. Never exposes tool names when `technical` is false.
  */
 export function describeConnectionRoute(entry, technical = false) {
   if (entry?.via === 'local' || entry?.isLocalComputer) {
     return {
       kind: 'direct',
-      label: 'This computer',
+      short: 'This computer',
       hint: null,
-      isWarning: false,
       isIdentityChanged: false,
     };
   }
 
-  const node = entry?.node || 'this machine';
+  const node = shortName(entry?.node) || 'this machine';
   const idChanged = entry?.identity_changed || null;
   const route = idChanged ? 'identity_changed' : entry?.route || 'direct';
 
   if (route === 'identity_changed') {
-    const reporter = idChanged?.reported_by || entry?.route_via || entry?.learned_from || 'another machine';
+    const reporter = shortName(idChanged?.reported_by || entry?.route_via || entry?.learned_from) || 'another machine';
     const isPaired = Boolean(idChanged?.is_paired || entry?.origin === 'paired');
     const hasConflicts = Array.isArray(idChanged?.conflicts) && idChanged.conflicts.length > 0;
     const hint = isPaired
@@ -721,9 +818,8 @@ export function describeConnectionRoute(entry, technical = false) {
         : `${reporter} reported a change for ${node}. Review the details and accept only if ${node} was reinstalled or its keys or address changed.`;
     return {
       kind: 'identity_changed',
-      label: 'Identity changed',
+      short: 'Identity changed',
       hint,
-      isWarning: true,
       isIdentityChanged: true,
     };
   }
@@ -732,11 +828,10 @@ export function describeConnectionRoute(entry, technical = false) {
     const introducer = entry?.learned_from || entry?.route_via || 'another machine';
     return {
       kind: 'not_synced',
-      label: `not yet: ${introducer} has not passed this device on to it`,
+      short: 'Not shared yet',
       hint: technical
         ? `Run \`legion fleet.sync\` on ${introducer}.`
         : 'Ask the owner to sync the machines',
-      isWarning: false,
       isIdentityChanged: false,
     };
   }
@@ -745,18 +840,16 @@ export function describeConnectionRoute(entry, technical = false) {
     const via = entry?.route_via || 'another machine';
     return {
       kind: 'relay',
-      label: `through ${via}`,
+      short: `Through ${shortName(via)}`,
       hint: null,
-      isWarning: false,
       isIdentityChanged: false,
     };
   }
 
   return {
     kind: 'direct',
-    label: 'directly',
+    short: 'Direct',
     hint: null,
-    isWarning: false,
     isIdentityChanged: false,
   };
 }
@@ -767,7 +860,7 @@ export function describeConnectionRoute(entry, technical = false) {
 export function formatLearnRejectionTechnical(rejection) {
   if (!rejection || typeof rejection !== 'object' || !rejection.reason) return null;
   const code = rejection.code ? ` (${rejection.code})` : '';
-  const by = rejection.reported_by ? ` — reported by ${rejection.reported_by}` : '';
+  const by = rejection.reported_by ? ` (reported by ${rejection.reported_by})` : '';
   return `Direct route skipped${code}: ${rejection.reason}${by}`;
 }
 
@@ -979,7 +1072,8 @@ function analyzePolicyRole(roleName, policy, tools = []) {
     }
   }
 
-  eff.ownerStrength = eff.broadAdmin || eff.canWritePolicy;
+  // Any admin tool, as the node counts it: each one is a way to more.
+  eff.ownerStrength = eff.admin || eff.canWritePolicy;
   return eff;
 }
 
@@ -1075,7 +1169,7 @@ export function describePolicyRolePlain(
 const STANDARD_ROLE_ORDER = ['observer', 'editor', 'operator'];
 
 /**
- * Builds the list of selectable roles for "Let another device in" from `policy.toml` + `owner`
+ * Builds the list of selectable roles for "Let a device in" from `policy.toml` + `owner`
  * (fallback path when `device.roles` is not offered by the node).
  */
 export function extractInviteRoles(
@@ -1163,11 +1257,11 @@ export function formatInvitedDeviceSyncNotice(deviceName, summary, technical = f
     return {
       kind: 'neutral',
       title,
-      detail: `Received by ${joinNamesPlain(received)}.`,
+      detail: `Received by ${joinNames(received)}.`,
     };
   }
   if (received.length > 0 && pending.length > 0) {
-    let detail = `Received by ${joinNamesPlain(received)}. ${joinNamesPlain(pending)} will get it at the next sync.`;
+    let detail = `Received by ${joinNames(received)}. ${joinNames(pending)} will get it at the next sync.`;
     if (technical) {
       detail = `${detail} Run \`legion fleet.sync direction=push documents='["devices.toml"]'\` to sync now.`;
     }
@@ -1181,7 +1275,7 @@ export function formatInvitedDeviceSyncNotice(deviceName, summary, technical = f
     return {
       kind: 'warn',
       title,
-      detail: `${joinNamesPlain(pending)} will get it at the next sync.`,
+      detail: `${joinNames(pending)} will get it at the next sync.`,
     };
   }
   return {
@@ -1189,4 +1283,35 @@ export function formatInvitedDeviceSyncNotice(deviceName, summary, technical = f
     title,
     detail: 'Ready to connect.',
   };
+}
+
+const SUB_TITLES = {
+  pair: 'Pair a machine',
+  invite: 'Let a device in',
+  incoming: 'Device',
+};
+
+export const PAGE_TITLES = {
+  connections: 'Connections',
+  appearance: 'Appearance',
+  refreshing: 'Machine list',
+  transfers: 'Transfers',
+  about: 'Updates',
+  checkup: 'Check-up',
+  sync: 'Shared settings',
+  agents: 'AI agents',
+  tokens: 'Access tokens',
+  'custom-tools': 'Your tools',
+  history: 'History',
+  update: 'Update your machines',
+  'add-machine': 'Add a machine',
+};
+
+/** The title of a settings page; `#/settings/device` is where Connections begins. */
+export function settingsPageTitle(route) {
+  const page = route?.page === 'device' ? 'connections' : route?.page;
+  if (page === 'connections' && route?.sub) {
+    return SUB_TITLES[route.sub] || route.item || PAGE_TITLES.connections;
+  }
+  return PAGE_TITLES[page] || 'Settings';
 }

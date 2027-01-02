@@ -1,9 +1,13 @@
 // Pure logic for the share screen: where a share goes by default, which machines can take it, the
 // state a send is in (read from the device's transfer queue), and every string the screen shows.
 
+import { machineStanding, STANDING_WORDS } from './activity.js';
 import { plainErrorMessage } from './errors.js';
-import { categoryFromName, entryIconName, folderDisplayName } from './files.js';
-import { formatBytePair, formatBytes } from './format.js';
+import { categoryFromName, entryIconName, folderDisplayName, isUnixPath } from './files.js';
+import { normalizeFolderPath } from './folder-changes.js';
+import { formatBytePair, formatBytes, shortName } from './format.js';
+import { pathMatchesTarget } from './path-change.js';
+import { shortAccess } from './settings.js';
 
 /** Folder a share lands in on a machine it was never sent to before (owner question Q1). */
 export const DEFAULT_SHARE_FOLDER = '~/Downloads';
@@ -20,7 +24,7 @@ const MAX_LISTED_NAMES = 3;
 /** Title text of a link or text share keeps this many characters. */
 const TEXT_TITLE_CHARS = 60;
 
-const UNREACHABLE_CODES = new Set(['unreachable', 'timeout', 'busy']);
+const UNREACHABLE_CODES = new Set(['unreachable', 'timeout', 'busy', 'cancelled']);
 const ACTIVE_STATES = new Set(['queued', 'running', 'paused', 'cancelling']);
 
 // ── Remembered destination ──────────────────────────────────────────────────────────────────────
@@ -64,25 +68,12 @@ export function confinedRoots(paths) {
   const roots = [];
   for (const raw of paths) {
     if (typeof raw !== 'string' || !raw) continue;
-    const parts = raw.split('/');
-    const keep = [];
-    for (const part of parts) {
-      if (/[*?[\]{}]/.test(part)) break;
-      keep.push(part);
-    }
-    let root = keep.join('/');
-    if (root.length > 1) root = root.replace(/\/+$/, '');
-    if (!root) root = '/';
+    const glob = raw.search(/[*?[\]{}]/);
+    const folder = glob < 0 ? raw : raw.slice(0, glob).replace(isUnixPath(raw) ? /[^/]*$/ : /[^/\\]*$/, '');
+    const root = normalizeFolderPath(folder) || '/';
     if (!roots.includes(root)) roots.push(root);
   }
   return roots.length > 0 ? roots : null;
-}
-
-/** True when `path` is `root` or inside it (both as written, `~` or absolute). */
-export function isInsideFolder(path, root) {
-  if (!path || !root) return false;
-  if (root === '/' && path.startsWith('/')) return true;
-  return path === root || path.startsWith(`${root}/`);
 }
 
 /**
@@ -92,30 +83,26 @@ export function isInsideFolder(path, root) {
 export function defaultShareFolder({ machine, memory = null, whoami = null } = {}) {
   const roots = confinedRoots(whoami?.paths);
   const remembered = memory?.dirByMachine?.[machine] || null;
-  if (remembered && (!roots || roots.some((r) => isInsideFolder(remembered, r)))) return remembered;
-  if (!roots || roots.some((r) => isInsideFolder(DEFAULT_SHARE_FOLDER, r))) return DEFAULT_SHARE_FOLDER;
+  if (remembered && (!roots || roots.some((r) => pathMatchesTarget(remembered, r, true)))) return remembered;
+  if (!roots || roots.some((r) => pathMatchesTarget(DEFAULT_SHARE_FOLDER, r, true))) return DEFAULT_SHARE_FOLDER;
   return roots[0];
 }
 
 // ── Machines ────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * How a machine stands for this share: `on`, `off`, `checking`, or `unable` (its role here has no
- * fs.write). A machine whose role is not known yet stays selectable; the send tells the truth.
+ * How a machine stands for this share: as `machineStanding` has it, or `unable` (its role here has
+ * no fs.write). A machine whose role is not known yet stays selectable; the send tells the truth.
  */
 export function shareMachineStatus(machine, caps = null) {
   const allowed = caps?.allowedSet;
   if (caps?.known && allowed && typeof allowed.has === 'function' && !allowed.has(SHARE_WRITE_TOOL)) {
     return 'unable';
   }
-  if (machine?.status === 'offline' || (machine?.reachable === false && !machine?.asking && machine?.status !== 'asking')) {
-    return 'off';
-  }
-  if (machine?.asking || machine?.status === 'asking') return 'checking';
-  return 'on';
+  return machineStanding(machine);
 }
 
-const STATUS_RANK = { on: 0, checking: 0, off: 1, unable: 2 };
+const STATUS_RANK = { on: 0, asking: 0, silent: 0, off: 1, refused: 2, unable: 2 };
 
 /**
  * Machine rows for the TO group: this computer is never listed, then reachable and able first,
@@ -127,8 +114,7 @@ export function shareMachineRows(machines, capsFor = () => null, frozenOrder = n
   const rows = list.map((m) => {
     const status = shareMachineStatus(m, capsFor(m.name));
     // The dot always shows whether the machine answers, even on a row it cannot take files on.
-    const reach = shareMachineStatus(m, null);
-    return { name: m.name, status, dot: reach === 'checking' ? 'checking' : reach, available: status !== 'unable' };
+    return { name: m.name, status, dot: machineStanding(m), available: STATUS_RANK[status] < 2 };
   });
   if (Array.isArray(frozenOrder) && frozenOrder.length > 0) {
     const index = new Map(frozenOrder.map((name, i) => [name, i]));
@@ -146,7 +132,7 @@ export function shareMachineRows(machines, capsFor = () => null, frozenOrder = n
 /** True once no machine is still being asked for its status. */
 export function firstStatusPassEnded(machines) {
   const list = Array.isArray(machines) ? machines : [];
-  return list.length > 0 && !list.some((m) => m && (m.asking || m.status === 'asking'));
+  return list.length > 0 && !list.some((m) => m && !m.unanswered && (m.asking || m.status === 'asking'));
 }
 
 /**
@@ -164,12 +150,14 @@ export function shareOrderSettled(machines, capsFor = () => null) {
 
 /**
  * The machine selected when the screen opens: the direct-share machine, else the last machine
- * sent to, else the first reachable machine that can take files, else the first machine.
+ * sent to, else the first reachable machine that can take files, else the first machine. Which of
+ * several is the first shows once all have answered (`settled`), and null until then.
  */
-export function defaultShareMachine({ rows = [], memory = null, shortcutMachine = null } = {}) {
+export function defaultShareMachine({ rows = [], memory = null, shortcutMachine = null, settled = true } = {}) {
   const usable = (name) => rows.find((r) => r.name === name && r.available);
   if (shortcutMachine && usable(shortcutMachine)) return shortcutMachine;
   if (memory?.machine && usable(memory.machine)) return memory.machine;
+  if (!settled && rows.length > 1) return null;
   const reachable = rows.find((r) => r.available && r.status === 'on');
   if (reachable) return reachable.name;
   const able = rows.find((r) => r.available);
@@ -177,16 +165,7 @@ export function defaultShareMachine({ rows = [], memory = null, shortcutMachine 
 }
 
 export function machineSubLine(status, { deviceNoun = 'phone' } = {}) {
-  switch (status) {
-    case 'on':
-      return 'On';
-    case 'off':
-      return 'Off';
-    case 'unable':
-      return `View only from this ${deviceNoun}`;
-    default:
-      return 'Checking…';
-  }
+  return status === 'unable' ? `Look only from this ${deviceNoun}` : STANDING_WORDS[status];
 }
 
 // ── Summary ─────────────────────────────────────────────────────────────────────────────────────
@@ -208,7 +187,7 @@ function firstChars(text, n) {
 }
 
 function itemsIcon(items) {
-  const cats = new Set(items.map((it) => categoryFromName(it?.name || '')));
+  const cats = new Set(items.map((it) => (it?.folder ? 'folder' : categoryFromName(it?.name || ''))));
   if (cats.size === 1) return entryIconName([...cats][0]);
   return 'doc';
 }
@@ -220,11 +199,11 @@ function itemsIcon(items) {
 export function shareSummaryLines(summary) {
   if (!summary) return null;
   if (summary.kind === 'link') {
-    const save = summary.saveName ? ` · saves as ${summary.saveName}` : '';
+    const save = summary.saveName ? `, saves as ${summary.saveName}` : '';
     return { icon: 'link', name: linkHost(summary.textPreview), more: '', sub: `Link${save}`, plain: true };
   }
   if (summary.kind === 'text') {
-    const save = summary.saveName ? ` · saves as ${summary.saveName}` : '';
+    const save = summary.saveName ? `, saves as ${summary.saveName}` : '';
     return { icon: 'doc', name: firstChars(summary.textPreview, TEXT_TITLE_CHARS), more: '', sub: `Text${save}`, plain: true };
   }
   const items = Array.isArray(summary.items) ? summary.items : [];
@@ -237,16 +216,17 @@ export function shareSummaryLines(summary) {
     icon: itemsIcon(items),
     name: items[0].name,
     more: ` and ${items.length - 1} more`,
-    sub: size ? `${items.length} items · ${size}` : `${items.length} items`,
+    sub: size ? `${items.length} items, ${size}` : `${items.length} items`,
   };
 }
 
-/** Notes under the summary: what could not be read (T6) and the item limit (T7). */
+/** Notes under the summary: what could not be read (T6), folders an app leaves out, and the item limit (T7). */
 export function shareSummaryNotes(summary) {
   const notes = [];
   if (!summary) return notes;
   const skipped = Number(summary.skipped) || 0;
-  if (skipped > 0) notes.push(`${skipped} could not be read and will not be sent.`);
+  if (skipped > 0) notes.push(`${listNames(summary.unread || []) || skipped} could not be read and will not be sent.`);
+  if (summary.folders > 0) notes.push('Folders are not included.');
   if (summary.truncated) notes.push('Only the first 500 items are included. Share the rest again.');
   return notes;
 }
@@ -262,20 +242,33 @@ function reasonOf(t) {
   return err?.reason || err?.details?.reason || null;
 }
 
-function listNames(names) {
-  if (names.length <= MAX_LISTED_NAMES) {
-    if (names.length <= 1) return names.join('');
-    return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
-  }
-  return `${names.slice(0, MAX_LISTED_NAMES).join(', ')} and ${names.length - MAX_LISTED_NAMES} more`;
+/** Whether this device can no longer read what `transfer` was to send, so that trying again cannot help. */
+export const isSourceGone = (transfer) => reasonOf(transfer) === 'share_source_gone';
+
+/** `count` is how many there are when `names` are not all of them. */
+function listNames(names, count = names.length) {
+  const shown = names.slice(0, MAX_LISTED_NAMES);
+  if (count > shown.length) return `${shown.join(', ')} and ${count - shown.length} more`;
+  if (shown.length <= 1) return shown.join('');
+  return `${shown.slice(0, -1).join(', ')} and ${shown.at(-1)}`;
+}
+
+/**
+ * Whether `saved` is `original` with the number a taken name gets, as "a (2).txt" is of "a.txt". A
+ * long name is cut to make room for the number.
+ */
+function isNumbered({ original, saved }) {
+  const [, start, end] = /^(.*) \(\d+\)(.*)$/s.exec(saved) || [];
+  return start !== undefined && start.length + end.length <= original.length && original.startsWith(start) && original.endsWith(end);
 }
 
 /**
  * Reads where a sent share stands from the device's transfer list. `send` is `{ ids, machine, dir }`
  * (item order). Returns `{ kind, ... }` with kind one of: sending, paused, wifi, paused_android,
- * done, unreachable, denied, view_only, failed, gone, partial, stopped, no_space.
+ * done, unreachable, denied, view_only, failed, gone, partial, stopped, no_space. Once the person
+ * `cancelled` it, it only ends: nothing of it is held any more that could be sent again.
  */
-export function deriveSendState({ summary = null, send, transfers = [], targetStatus = 'on', canWrite = null } = {}) {
+export function deriveSendState({ summary = null, send, transfers = [], targetStatus = 'on', canWrite = null, cancelled: calledOff = false } = {}) {
   const ids = Array.isArray(send?.ids) ? send.ids : [];
   const byId = new Map((Array.isArray(transfers) ? transfers : []).map((t) => [t?.id, t]));
   const members = ids.map((id) => byId.get(id)).filter(Boolean);
@@ -293,15 +286,19 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
     0,
   );
   const sizeKnown = summary ? Boolean(summary.sizeKnown) : true;
-  const base = { n, k, totalBytes, sentBytes, sizeKnown: sizeKnown && totalBytes > 0 };
+  const unsure = [...failed, ...cancelled].some((t) => t.unsure);
+  const base = { n, k, totalBytes, sentBytes, sizeKnown: sizeKnown && totalBytes > 0, unsure };
+  // Of a single folder, its files count.
+  const [folder] = n === 1 ? members : [];
+  if (folder?.unsent) Object.assign(base, { k: folder.unsent.total - folder.unsent.count, n: folder.unsent.total });
 
   if (active.length > 0 || missing > 0 || members.length === 0) {
-    const running = active.filter((t) => t.state === 'running' || t.state === 'queued' || t.state === 'cancelling');
-    if (running.length === 0 && active.length > 0) {
-      const reasons = active.map((t) => t.pausedReason || 'user');
+    const running = active.filter((t) => t.state === 'running' || t.state === 'queued');
+    const paused = active.filter((t) => t.state === 'paused');
+    if (!calledOff && running.length === 0 && paused.length > 0) {
+      const reasons = paused.map((t) => t.pausedReason || 'user');
       if (reasons.includes('fgs_timeout')) return { ...base, kind: 'paused_android' };
       if (reasons.includes('wifi_only')) return { ...base, kind: 'wifi' };
-      if (reasons.includes('stalled')) return { ...base, kind: 'unreachable', resumable: true };
       return { ...base, kind: 'paused' };
     }
     const preparing =
@@ -314,41 +311,57 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
       }, 0);
       return { ...base, kind: 'sending', preparing: true, preparedBytes };
     }
-    return { ...base, kind: 'sending', preparing: false, waiting: targetStatus === 'off' };
+    const silent = running.length > 0 && running.every((t) => t.waiting);
+    const stopping = calledOff || (active.length > 0 && active.every((t) => t.state === 'cancelling'));
+    return { ...base, kind: 'sending', preparing: false, stopping, waiting: targetStatus === 'off' || targetStatus === 'silent' || silent };
   }
 
-  if (failed.length > 0) {
-    if (failed.some((t) => reasonOf(t) === 'share_source_gone')) return { ...base, kind: 'gone' };
+  if (failed.length > 0 && !calledOff) {
+    const inPart = k > 0 || failed.some((t) => t.unsent);
+    const readable = failed.filter((t) => !isSourceGone(t));
+    if (readable.length === 0 && !inPart) return { ...base, kind: 'gone' };
     const noSpace = failed.find((t) => reasonOf(t) === 'no_space');
     if (noSpace) {
       const index = ids.indexOf(noSpace.id);
       const name = summary?.items?.[index]?.name || noSpace.name;
       return { ...base, kind: 'no_space', name };
     }
-    if (k > 0) {
-      const names = failed.map((t) => {
-        const index = ids.indexOf(t.id);
-        return summary?.items?.[index]?.name || t.name;
-      });
-      return { ...base, kind: 'partial', failedNames: names };
+    // Of a folder, some files may have arrived.
+    if (inPart) {
+      const names = failed.flatMap((t) => t.unsent?.names || [summary?.items?.[ids.indexOf(t.id)]?.name || t.name]);
+      const count = failed.reduce((sum, t) => sum + (t.unsent?.count || 1), 0);
+      return {
+        ...base,
+        kind: 'partial',
+        failedNames: names,
+        failedCount: count,
+        // It names the one file, or why the machine takes no more.
+        error: names.length === 0 || (count === 1 && errorOf(failed[0])?.named) ? errorOf(failed[0]) : null,
+        final: readable.length === 0,
+      };
     }
-    const codes = failed.map((t) => String(errorOf(t)?.code || '').toLowerCase());
+    const codes = readable.map((t) => String(errorOf(t)?.code || '').toLowerCase());
+    if (codes[unsure ? 'some' : 'every']((c) => UNREACHABLE_CODES.has(c))) return { ...base, kind: 'unreachable' };
+    if (unsure) return { ...base, kind: 'failed', error: errorOf(readable.find((t) => t.unsure) || readable[0]) };
     if (codes.every((c) => c === 'denied')) {
       return { ...base, kind: canWrite === false ? 'view_only' : 'denied' };
     }
-    if (codes.every((c) => UNREACHABLE_CODES.has(c))) return { ...base, kind: 'unreachable' };
-    return { ...base, kind: 'failed', error: errorOf(failed[0]) };
+    return { ...base, kind: 'failed', error: errorOf(readable[0]) };
   }
 
-  if (cancelled.length > 0) return { ...base, kind: 'stopped' };
+  const ended = [...failed, ...cancelled];
+  if (ended.length > 0) {
+    // Of several things, a folder may have arrived in part.
+    const several = ids.length > 1 || Boolean(summary?.items?.[0]?.folder);
+    const unknown = unsure && base.k === 0;
+    return { ...base, kind: 'stopped', inPart: several && (unknown || (ids.length > 1 && ended.some((t) => t.unsent))) };
+  }
 
-  const renamed = done
-    .map((t) => {
-      const index = ids.indexOf(t.id);
-      const original = summary?.items?.[index]?.name;
-      return original && t.name && t.name !== original ? { original, saved: t.name } : null;
-    })
-    .filter(Boolean);
+  const renamed = done.flatMap((t) => {
+    const original = summary?.items?.[ids.indexOf(t.id)]?.name;
+    const own = original && t.name && t.name !== original ? [{ original, saved: t.name }] : [];
+    return [...own, ...(t.renamed || []).map((each) => ({ ...each, inside: true }))];
+  });
   return { ...base, kind: 'done', renamed };
 }
 
@@ -365,7 +378,7 @@ function progressLine(state) {
   const { n, k, sentBytes, totalBytes, sizeKnown } = state;
   if (!sizeKnown) return `${k} of ${n} done`;
   const pair = formatBytePair(sentBytes, totalBytes);
-  return n > 1 ? `${pair} · ${k} of ${n} done` : pair;
+  return n > 1 ? `${pair}, ${k} of ${n} done` : pair;
 }
 
 /**
@@ -373,7 +386,7 @@ function progressLine(state) {
  * `screen` is `{ kind, ... }`: choose, reading, empty, no_machines, no_writable, or a send state.
  */
 export function shareView(screen, ctx = {}) {
-  const machine = ctx.machine || '';
+  const machine = shortName(ctx.machine);
   const noun = ctx.deviceNoun || 'phone';
   const folder = folderDisplayName(ctx.dir || DEFAULT_SHARE_FOLDER, { technical: false });
   const view = {
@@ -393,6 +406,20 @@ export function shareView(screen, ctx = {}) {
   const problem = (title, sentence, bar, extra = {}) =>
     Object.assign(view, { title, sentence, bar, tone: 'bad', announce: title, assertive: true, back: 'hide', ...extra });
   const final = { back: 'close' };
+  const elsewhere = [
+    { action: 'cancel', label: 'Cancel' },
+    ...(ctx.onlyMachine ? [] : [{ action: 'choose_machine', label: 'Change machine', primary: true }]),
+  ];
+  // Nothing went wrong: there is only nothing to do here.
+  const nothing = { ...final, tone: 'neutral' };
+
+  // What the last answer was missing for may be there too.
+  const atLeast = screen?.unsure ? 'At least ' : '';
+  const reason = () =>
+    plainErrorMessage(screen.error, 'Something went wrong on this machine.', {
+      technical: Boolean(ctx.technical),
+      deviceNoun: noun,
+    });
 
   switch (screen?.kind) {
     case 'reading':
@@ -403,32 +430,31 @@ export function shareView(screen, ctx = {}) {
         closeLabel: 'Cancel',
         bar: [{ action: 'send', label: machine ? `Send to ${machine}` : 'Send', primary: true, disabled: !machine }],
       });
-    case 'empty':
-      return problem('Nothing to send', "The app you shared from didn't give Legion access to that.", [
-        { action: 'close', label: 'Close', primary: true },
-      ], final);
+    case 'empty': {
+      let why = "The app you shared from didn't give Legion access to that.";
+      if (screen.words) why = 'Legion can send files, not text or links.';
+      else if (ctx.folders > 0) why = 'Legion can send files, not folders.';
+      else if (ctx.ownFiles) why = `${listNames(ctx.unread || []) || 'This'} could not be read. Try again.`;
+      return problem('Nothing to send', why, [], nothing);
+    }
     case 'no_machines':
       return problem('No machines yet', 'Pair a machine, then share again.', [
-        { action: 'close', label: 'Close' },
         { action: 'pair', label: 'Pair a machine', primary: true },
-      ], final);
+      ], nothing);
     case 'no_writable':
-      return problem(`No machine can take files from this ${noun}`, 'Its role on every machine is view only.', [
-        { action: 'close', label: 'Close', primary: true },
-      ], final);
+      return problem(`No machine can take files from this ${noun}`, 'It may only look at your machines.', [], final);
     case 'sending': {
-      const hideBar = [
-        { action: 'cancel', label: 'Cancel' },
-        { action: 'hide', label: 'Hide', primary: true },
-      ];
-      const notes = ctx.notifications === false
-        ? 'Notifications are off, so progress shows only here.'
-        : 'You can leave. It keeps sending.';
+      // Back hides it. The note says that it goes on.
+      const hideBar = [{ action: 'cancel', label: 'Cancel' }];
+      let notes = `You can leave. ${ctx.notifications === false ? 'Progress is in Activity' : 'It keeps sending'}.`;
+      if (ctx.mustStayOpen) notes = 'Keep Legion open until it is sent.';
+      // Whether what waits goes on without the app differs by system, so nothing is promised then.
+      if (screen.waiting) notes = 'Progress is in Activity.';
       if (screen.preparing) {
         const pair = screen.sizeKnown ? formatBytePair(screen.preparedBytes || 0, screen.totalBytes) : '';
         return Object.assign(view, {
           title: 'Preparing',
-          sentence: pair ? `${pair} · checking before sending` : 'Checking before sending',
+          sentence: pair ? `${pair}, checking before sending` : 'Checking before sending',
           progress: screen.sizeKnown
             ? {
                 value: (100 * (screen.preparedBytes || 0)) / screen.totalBytes,
@@ -443,19 +469,20 @@ export function shareView(screen, ctx = {}) {
           announce: 'Preparing',
         });
       }
-      const title = screen.waiting ? `Waiting for ${machine}` : `Sending to ${machine}`;
+      let title = screen.waiting ? `Waiting for ${machine}` : `Sending to ${machine}`;
+      if (screen.stopping) title = 'Stopping';
       return Object.assign(view, {
         title,
         sentence: progressLine(screen),
         progress: screen.sizeKnown
           ? {
               value: (100 * screen.sentBytes) / screen.totalBytes,
-              quiet: false,
+              quiet: Boolean(screen.stopping),
               valueText: bytePairInWords(screen.sentBytes, screen.totalBytes),
             }
           : null,
-        detail: notes,
-        bar: hideBar,
+        detail: screen.stopping ? '' : notes,
+        bar: screen.stopping ? [{ ...hideBar[0], disabled: true }] : hideBar,
         back: 'hide',
         closeLabel: 'Hide',
         announce: title,
@@ -484,10 +511,7 @@ export function shareView(screen, ctx = {}) {
       return Object.assign(view, {
         title: 'Waiting for Wi-Fi',
         sentence: 'Large transfers wait for Wi-Fi. You can change this in Settings.',
-        bar: [
-          { action: 'cancel', label: 'Cancel' },
-          { action: 'hide', label: 'Hide', primary: true },
-        ],
+        bar: [{ action: 'cancel', label: 'Cancel' }],
         back: 'hide',
         closeLabel: 'Hide',
         tone: 'warn',
@@ -500,24 +524,35 @@ export function shareView(screen, ctx = {}) {
       ], { tone: 'warn', closeLabel: 'Hide' });
     case 'done': {
       const renamed = Array.isArray(screen.renamed) ? screen.renamed : [];
-      const size = screen.sizeKnown ? ` · ${formatBytes(screen.totalBytes)}` : '';
+      const size = screen.sizeKnown ? `, ${formatBytes(screen.totalBytes)}` : '';
+      // One file says its name in the sentence already.
+      const own = screen.n === 1 ? renamed.find((each) => !each.inside) : null;
       const sentence =
         screen.n === 1 && ctx.firstName
-          ? `${ctx.firstName} · in ${folder}`
-          : `${screen.n} items${size} · in ${folder}`;
-      let detail = '';
-      if (renamed.length === 1) {
-        detail = `Saved as ${renamed[0].saved}, because ${renamed[0].original} already existed.`;
-      } else if (renamed.length > 1) {
-        detail = `${renamed.length} already existed there and were saved with a number in the name.`;
+          ? `${own && isNumbered(own) ? own.saved : ctx.firstName} in ${folder}`
+          : `${screen.n} items${size} in ${folder}`;
+      const details = [];
+      const taken = renamed.filter(isNumbered);
+      if (taken.length === 1) {
+        const [one] = taken;
+        details.push(`${one.original} already existed there${one === own ? '' : ` and was saved as ${one.saved}`}.`);
+      } else if (taken.length > 1) {
+        details.push(`${taken.length} already existed there and were saved with a number in the name.`);
+      }
+      const changed = renamed.filter((each) => !isNumbered(each));
+      if (changed.length === 1) {
+        const [one] = changed;
+        details.push(one === own ? `Saved as ${one.saved}.` : `${one.original} was saved as ${one.saved}.`);
+      } else if (changed.length > 1) {
+        details.push(`${changed.length} names can't be used on ${machine} and were changed.`);
       }
       return Object.assign(view, {
         title: `Sent to ${machine}`,
         sentence,
-        detail,
+        detail: details.join(' '),
         tone: 'good',
         bar: [
-          { action: 'show_files', label: 'Show in Files' },
+          ...(ctx.canList === false ? [] : [{ action: 'show_files', label: 'Show in Files' }]),
           { action: 'done', label: 'Done', primary: true },
         ],
         back: 'done',
@@ -528,60 +563,65 @@ export function shareView(screen, ctx = {}) {
     case 'unreachable':
       return problem(`Couldn't reach ${machine}`, 'It may be off or away from the network. Nothing was lost.', [
         { action: 'cancel', label: 'Cancel' },
-        { action: 'retry', label: 'Retry', primary: true },
+        { action: 'retry', label: 'Try again', primary: true },
       ]);
     case 'denied':
       return problem(
         `This ${noun} can't add files to ${folder} on ${machine}`,
-        ctx.role ? `Its role there is ${ctx.role}.` : '',
-        [
-          { action: 'cancel', label: 'Cancel' },
-          { action: 'choose_machine', label: 'Change machine', primary: true },
-        ],
+        ctx.role ? `Its access there: ${shortAccess(ctx.role)}.` : '',
+        elsewhere,
       );
     case 'view_only':
-      return problem(`This ${noun} can only look at ${machine}`, ctx.role ? `Its role there is ${ctx.role}.` : '', [
-        { action: 'cancel', label: 'Cancel' },
-        { action: 'choose_machine', label: 'Change machine', primary: true },
-      ]);
+      return problem(`This ${noun} can only look at ${machine}`, '', elsewhere);
     case 'failed':
       return problem(
-        `Couldn't send to ${machine}`,
-        plainErrorMessage(screen.error, 'Something went wrong on this machine.', {
-          technical: Boolean(ctx.technical),
-          deviceNoun: noun,
-        }),
+        screen.unsure ? `May not have arrived on ${machine}` : `Couldn't send to ${machine}`,
+        reason(),
         [
           { action: 'cancel', label: 'Cancel' },
-          { action: 'retry', label: 'Retry', primary: true },
+          { action: 'retry', label: 'Try again', primary: true },
         ],
         { code: ctx.technical ? screen.error?.code || '' : '' },
       );
-    case 'gone':
-      return problem('Android withdrew access to these files', 'Share them again from the app you were in.', [
-        { action: 'close', label: 'Close', primary: true },
-      ], final);
+    case 'gone': {
+      const one = screen.n === 1;
+      const them = one ? 'it' : 'them';
+      return problem(
+        one ? 'This file can no longer be read' : 'These files can no longer be read',
+        ctx.ownFiles ? `Choose ${them} again.` : `Share ${them} again from the app you were in.`,
+        [],
+        final,
+      );
+    }
     case 'partial':
       return problem(
-        `${screen.k} of ${screen.n} sent`,
-        `${listNames(screen.failedNames || [])} couldn't be sent.`,
-        [
-          { action: 'done', label: 'Done' },
-          { action: 'retry', label: 'Retry', primary: true },
-        ],
+        screen.k > 0 ? `${atLeast}${screen.k} of ${screen.n} sent` : `${screen.unsure ? 'At least' : 'Only'} partly sent to ${machine}`,
+        screen.error
+          ? reason()
+          : `${listNames(screen.failedNames || [], screen.failedCount)} ${screen.unsure ? 'may not have arrived' : "couldn't be sent"}.`,
+        screen.final
+          ? [{ action: 'done', label: 'Done', primary: true }]
+          : [
+              { action: 'done', label: 'Done' },
+              { action: 'retry', label: 'Try again', primary: true },
+            ],
+        screen.final ? final : {},
       );
-    case 'stopped':
+    case 'stopped': {
+      let stay = screen.unsure ? `It may already be on ${machine}.` : '';
+      if (screen.k > 0) stay = `${atLeast}${screen.k} of ${screen.n} were already sent and stay on ${machine}.`;
       return Object.assign(view, {
         title: 'Stopped',
-        sentence: screen.k > 0 ? `${screen.k} of ${screen.n} were already sent and stay on ${machine}.` : '',
+        sentence: screen.inPart ? `What was already sent stays on ${machine}.` : stay,
         bar: [{ action: 'done', label: 'Done', primary: true }],
         back: 'done',
         announce: 'Stopped',
       });
+    }
     case 'no_space':
       return problem(`Not enough space on this ${noun} to prepare ${screen.name || 'it'}`, '', [
         { action: 'cancel', label: 'Cancel' },
-        { action: 'retry', label: 'Retry', primary: true },
+        { action: 'retry', label: 'Try again', primary: true },
       ]);
     default:
       return view;

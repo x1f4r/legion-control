@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use common::Home;
+use common::{Home, PUSH_TIMEOUT};
 use legion_tools::device::keys::{InvitePayload, ed25519_public_key_from_seed};
 use legion_tools::testing::sshd::{
     TestSshd, generate_ed25519_keypair, key_fingerprint, write_known_hosts,
@@ -50,22 +50,9 @@ fn read_json_line(reader: &mut BufReader<impl std::io::Read>, what: &str) -> Val
     }
 }
 
-fn require_sshd_or_skip(test_name: &str) -> bool {
-    if TestSshd::available() {
-        return true;
-    }
-    if common::require_real_binary() {
-        panic!(
-            "{test_name}: sshd/ssh/ssh-keygen unavailable (required because LEGION_REQUIRE_REAL_BINARY is enabled)"
-        );
-    }
-    eprintln!("skipping {test_name}: sshd/ssh/ssh-keygen unavailable");
-    false
-}
-
 #[test]
 fn real_sshd_pairing_enrol_rpc_gate_revoke_and_expiry() {
-    if !require_sshd_or_skip("real_sshd_pairing_enrol_rpc_gate_revoke_and_expiry") {
+    if !common::require_sshd_or_skip("real_sshd_pairing_enrol_rpc_gate_revoke_and_expiry") {
         return;
     }
 
@@ -789,14 +776,15 @@ fn non_admin_roles_cannot_edit_ssh_or_configured_authorized_keys_via_file_tools(
         ),
     );
 
+    let mut home_rpc = home.caller();
     // Non-admin role cannot read or write ~/.ssh/authorized_keys or [devices] authorized_keys.
     for target in [&default_auth, &custom_auth] {
         let p = target.to_string_lossy();
-        let read = home.run(&["fs.read", &format!("path={p}"), "--as", "helper"]);
+        let read = home_rpc.run(&["fs.read", &format!("path={p}"), "--as", "helper"]);
         assert_eq!(read.code, 1);
         assert_eq!(read.json()["code"], json!("denied"));
 
-        let write = home.run(&[
+        let write = home_rpc.run(&[
             "fs.write",
             &format!("path={p}"),
             "content=ssh-ed25519 AAAA evil",
@@ -813,7 +801,7 @@ fn non_admin_roles_cannot_edit_ssh_or_configured_authorized_keys_via_file_tools(
         ".authorized_keys.legion-tmp-1-0-0",
     ] {
         let p = custom_dir.join(sibling_name);
-        let write = home.run(&[
+        let write = home_rpc.run(&[
             "fs.write",
             &format!("path={}", p.to_string_lossy()),
             "content=evil",
@@ -827,7 +815,7 @@ fn non_admin_roles_cannot_edit_ssh_or_configured_authorized_keys_via_file_tools(
     // Sibling file in custom_dir is still writable by editor, proving only authorized_keys
     // and its lock/staging siblings are blocked.
     let sibling = custom_dir.join("ok.txt");
-    let ok_write = home.run(&[
+    let ok_write = home_rpc.run(&[
         "fs.write",
         &format!("path={}", sibling.to_string_lossy()),
         "content=hello",
@@ -854,7 +842,7 @@ fn non_admin_roles_cannot_edit_ssh_or_configured_authorized_keys_via_file_tools(
             dotfiles.join(".authorized_keys.legion.lock"),
             dotfiles.join(".authorized_keys.legion-tmp-42-0-999"),
         ] {
-            let write = home.run(&[
+            let write = home_rpc.run(&[
                 "fs.write",
                 &format!("path={}", target.to_string_lossy()),
                 "content=ssh-ed25519 AAAA evil",
@@ -875,7 +863,7 @@ fn non_admin_roles_cannot_edit_ssh_or_configured_authorized_keys_via_file_tools(
         );
 
         let other_dotfile = dotfiles.join("other.txt");
-        let ok_dotfile = home.run(&[
+        let ok_dotfile = home_rpc.run(&[
             "fs.write",
             &format!("path={}", other_dotfile.to_string_lossy()),
             "content=ok",
@@ -887,7 +875,7 @@ fn non_admin_roles_cannot_edit_ssh_or_configured_authorized_keys_via_file_tools(
 
     // And the device.* admin tools themselves are denied to editor.
     for tool in ["device.invite", "device.list", "device.remove"] {
-        let run = home.run(&[tool, "--as", "helper"]);
+        let run = home_rpc.run(&[tool, "--as", "helper"]);
         assert_eq!(run.code, 1);
         assert_eq!(run.json()["code"], json!("denied"));
     }
@@ -1013,7 +1001,7 @@ fn gate_account_pinning_refuses_other_accounts_and_scopes_list_and_remove() {
 
 #[test]
 fn device_invite_refuses_disjoint_keyscan_when_host_key_files_exist_and_falls_back_when_absent() {
-    if !require_sshd_or_skip(
+    if !common::require_sshd_or_skip(
         "device_invite_refuses_disjoint_keyscan_when_host_key_files_exist_and_falls_back_when_absent",
     ) {
         return;
@@ -1176,7 +1164,7 @@ fn device_invite_refuses_disjoint_keyscan_when_host_key_files_exist_and_falls_ba
 
 #[test]
 fn accept_env_cannot_redirect_gate_home_to_crafted_policy() {
-    if !require_sshd_or_skip("accept_env_cannot_redirect_gate_home_to_crafted_policy") {
+    if !common::require_sshd_or_skip("accept_env_cannot_redirect_gate_home_to_crafted_policy") {
         return;
     }
 
@@ -1523,7 +1511,7 @@ fn gate_refuses_missing_pinned_home_without_creating_anything() {
 #[cfg(unix)]
 #[test]
 fn real_sshd_control_master_revocation_ends_connection_and_refuses_new_channels() {
-    if !require_sshd_or_skip(
+    if !common::require_sshd_or_skip(
         "real_sshd_control_master_revocation_ends_connection_and_refuses_new_channels",
     ) {
         return;
@@ -2189,7 +2177,7 @@ fn device_remove_leaves_running_jobs_alive_and_reports_them() {
 #[cfg(unix)]
 #[test]
 fn real_sshd_two_node_fleet_devices_sync_roles_revocation_and_legacy_adoption() {
-    if !require_sshd_or_skip(
+    if !common::require_sshd_or_skip(
         "real_sshd_two_node_fleet_devices_sync_roles_revocation_and_legacy_adoption",
     ) {
         return;
@@ -2204,13 +2192,13 @@ fn real_sshd_two_node_fleet_devices_sync_roles_revocation_and_legacy_adoption() 
 
     let home_a_str = node_a.home().to_string_lossy().into_owned();
     let home_b_str = node_b.home().to_string_lossy().into_owned();
-    let Some(sshd_a) =
-        TestSshd::start(auth_a.clone(), &[("HOME", &home_a_str)]).expect("sshd_a failed to start")
+    let Some(sshd_a) = TestSshd::start(auth_a.clone(), &[("HOME", &home_a_str), PUSH_TIMEOUT])
+        .expect("sshd_a failed to start")
     else {
         return;
     };
-    let Some(sshd_b) =
-        TestSshd::start(auth_b.clone(), &[("HOME", &home_b_str)]).expect("sshd_b failed to start")
+    let Some(sshd_b) = TestSshd::start(auth_b.clone(), &[("HOME", &home_b_str), PUSH_TIMEOUT])
+        .expect("sshd_b failed to start")
     else {
         return;
     };
@@ -2269,7 +2257,7 @@ fn real_sshd_two_node_fleet_devices_sync_roles_revocation_and_legacy_adoption() 
             "-o".to_owned(),
             "ControlMaster=no".to_owned(),
             "-o".to_owned(),
-            "ConnectTimeout=3".to_owned(),
+            "ConnectTimeout=30".to_owned(),
             "-o".to_owned(),
             "LogLevel=ERROR".to_owned(),
             "-p".to_owned(),
@@ -2583,7 +2571,11 @@ fn real_sshd_two_node_fleet_devices_sync_roles_revocation_and_legacy_adoption() 
 
     // Restore reachability and check `meta.doctor` warns about device drift before syncing.
     write_fleet_a(sshd_b.port());
-    let doc_drifted = node_a.run(&["meta.doctor"]).json();
+    let doc_drifted = node_a
+        .doctor(&[], |checks| {
+            !checks.iter().any(|c| c["name"] == json!("fleet devices"))
+        })
+        .json();
     let drift_check = doc_drifted["checks"]
         .as_array()
         .unwrap()
@@ -2738,21 +2730,23 @@ fn real_sshd_two_node_fleet_devices_sync_roles_revocation_and_legacy_adoption() 
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        {
-            let mut stdin = child.stdin.take().unwrap();
-            writeln!(
-                stdin,
-                "{}",
-                rpc_request(json!(1), "call", json!({"tool": "meta.whoami", "args": {}}))
-            )
-            .unwrap();
-        }
+        // A session that is refused may be gone before it is written to; its output says why.
+        let _ = writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            rpc_request(json!(1), "call", json!({"tool": "meta.whoami", "args": {}}))
+        );
         child.wait_with_output().unwrap()
     };
 
     // Prime the ControlMaster so A records its parent sshd session before B revokes phone-a.
     let before_revoke = whoami_via_ctl();
-    assert!(before_revoke.status.success());
+    assert!(
+        before_revoke.status.success()
+            && String::from_utf8_lossy(&before_revoke.stdout).contains("phone-a"),
+        "{before_revoke:?}\n{}",
+        sshd_a.logs()
+    );
     assert!(ctl_is_alive());
 
     // Make A unreachable from B while keeping sshd_a and phone-a's ControlMaster live.
@@ -2956,8 +2950,8 @@ fn real_sshd_two_node_fleet_devices_sync_roles_revocation_and_legacy_adoption() 
     let node_c = Home::new_strict();
     let auth_c = node_c.home().join("authorized_keys_c");
     let home_c_str = node_c.home().to_string_lossy().into_owned();
-    let Some(sshd_c) =
-        TestSshd::start(auth_c.clone(), &[("HOME", &home_c_str)]).expect("sshd_c failed to start")
+    let Some(sshd_c) = TestSshd::start(auth_c.clone(), &[("HOME", &home_c_str), PUSH_TIMEOUT])
+        .expect("sshd_c failed to start")
     else {
         return;
     };
@@ -3709,6 +3703,7 @@ role = \"ops\"
             .env("SSH_ORIGINAL_COMMAND", "legion rpc")
             .env("HOME", home.home())
             .env("USERPROFILE", home.home())
+            .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
             .stdin(Stdio::piped())
@@ -3746,6 +3741,7 @@ role = \"ops\"
         ])
         .env("HOME", home.home())
         .env("USERPROFILE", home.home())
+        .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
         .stdin(Stdio::piped())
@@ -4219,6 +4215,7 @@ allow = [\"effect:read\"]
             ])
             .env("HOME", home.home())
             .env("USERPROFILE", home.home())
+            .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
             .stdin(Stdio::piped())
@@ -4372,7 +4369,9 @@ allow = [\"effect:read\"]
 fn real_sshd_gate_denies_stale_key_on_disk_when_registry_key_differs() {
     use legion_tools::device::registry::DevicesFile;
 
-    if !require_sshd_or_skip("real_sshd_gate_denies_stale_key_on_disk_when_registry_key_differs") {
+    if !common::require_sshd_or_skip(
+        "real_sshd_gate_denies_stale_key_on_disk_when_registry_key_differs",
+    ) {
         return;
     }
 
@@ -4609,6 +4608,7 @@ fn f3_cli_invite_enrol_push_audit_omits_triggering_device_while_paired_device_in
         ])
         .env("HOME", node_a.home())
         .env("USERPROFILE", node_a.home())
+        .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
         .stdin(Stdio::piped())
@@ -4752,6 +4752,7 @@ fn f3_cli_invite_enrol_push_audit_omits_triggering_device_while_paired_device_in
         .env("SSH_ORIGINAL_COMMAND", "legion rpc")
         .env("HOME", node_a.home())
         .env("USERPROFILE", node_a.home())
+        .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
         .stdin(Stdio::piped())
@@ -4899,6 +4900,7 @@ allow = [\"effect:read\"]
             ])
             .env("HOME", home.home())
             .env("USERPROFILE", home.home())
+            .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
             .stdin(Stdio::piped())
@@ -4961,25 +4963,21 @@ allow = [\"effect:read\"]
             .insert(format!("e{:031x}", 0u32), make_pad_tomb(0));
         one.to_toml_string().len() - "version = 1\n".len()
     };
-    let init_n = ((MAX_DEVICES_TOML_BYTES - 4500) / per_tomb) as u32;
-    for i in 0..init_n {
+    // Every one of them is as long as the first, so what fits is a division.
+    let room = MAX_DEVICES_TOML_BYTES - 150 - b_devs.to_toml_string().len();
+    for i in 0..u32::try_from(room / per_tomb).unwrap() {
         b_devs
             .removed
             .insert(format!("e{i:031x}"), make_pad_tomb(i));
     }
-    let mut idx = init_n;
-    loop {
-        let mut probe = b_devs.clone();
-        probe
-            .removed
-            .insert(format!("e{idx:031x}"), make_pad_tomb(idx));
-        if probe.to_toml_string().len() > MAX_DEVICES_TOML_BYTES - 150 {
-            break;
-        }
-        b_devs = probe;
-        idx += 1;
-    }
-    node_b.write_config("devices.toml", &b_devs.to_toml_string());
+    let filled = b_devs.to_toml_string();
+    assert!(
+        (MAX_DEVICES_TOML_BYTES - 150 - per_tomb..=MAX_DEVICES_TOML_BYTES - 150)
+            .contains(&filled.len()),
+        "{} bytes",
+        filled.len()
+    );
+    node_b.write_config("devices.toml", &filled);
 
     // 3. While offline from B, A removes `x` and pairs new live device `z`.
     let rem_x = node_a.run(&["device.remove", &format!("id={id_x}")]);
@@ -5155,6 +5153,7 @@ allow = [\"effect:read\"]
             ])
             .env("HOME", home.home())
             .env("USERPROFILE", home.home())
+            .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
             .stdin(Stdio::piped())

@@ -2,8 +2,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-#[path = "support/audio_fixtures.rs"]
-mod audio_fixtures;
 #[path = "support/picture_fixtures.rs"]
 mod picture_fixtures;
 
@@ -13,6 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use legion_core::proto::{Effect, ErrorBody, ErrorCode};
 use legion_core::{Call, Door, Node, Paths};
+use legion_testkit::audio as audio_fixtures;
 use serde_json::{Value, json};
 
 struct Fixture {
@@ -633,6 +632,21 @@ async fn write_supports_modes_parents_base64_expect_hash_and_redacts_audit() {
         .code,
         ErrorCode::Exists
     );
+
+    // So does a directory, whose name is as taken; only replacing one is a wrong argument.
+    for (mode, code) in [
+        ("create", ErrorCode::Exists),
+        ("overwrite", ErrorCode::InvalidArgs),
+    ] {
+        let err = f
+            .call(
+                "fs.write",
+                json!({"path": f.p(nested.parent().unwrap()), "content": "x", "mode": mode}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, code, "{mode}");
+    }
 
     // `expect_hash` mismatch fails with `conflict` and a hint.
     let conflict = f
@@ -1909,6 +1923,46 @@ async fn writing_and_editing_through_a_symlink_updates_target_and_refuses_dangli
 }
 
 #[tokio::test]
+async fn an_append_that_expects_a_size_is_never_added_twice() {
+    let f = Fixture::new();
+    let part = f.work.join("upload.part");
+    let append = |content: &str, size: u64| json!({"path": f.p(&part), "content": content, "mode": "append", "expect_size": size});
+    // A file that is missing has no bytes, and only that.
+    let gone = f.call("fs.write", append("x", 3)).await.unwrap_err();
+    assert_eq!(gone.code, ErrorCode::NotFound);
+    assert!(!part.exists());
+
+    let first = f.call("fs.write", append("one", 0)).await.unwrap();
+    assert_eq!(first["size"], json!(3));
+    let again = f.call("fs.write", append("one", 0)).await.unwrap_err();
+    assert_eq!(again.code, ErrorCode::Conflict);
+    f.call("fs.write", append("two", 3)).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&part).unwrap(), "onetwo");
+
+    // Of many calls for the same place exactly one lands.
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let node = f.node.clone();
+        let args = append("three", 6);
+        tasks.push(tokio::spawn(async move {
+            node.call(Call::new(Door::Cli, "fs.write", args))
+                .await
+                .is_ok()
+        }));
+    }
+    let mut landed = 0;
+    for task in tasks {
+        landed += u32::from(task.await.unwrap());
+    }
+    assert_eq!(landed, 1);
+    assert_eq!(std::fs::read_to_string(&part).unwrap(), "onetwothree");
+
+    let overwrite = json!({"path": f.p(&part), "content": "x", "expect_size": 11});
+    let refused = f.call("fs.write", overwrite).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidArgs);
+}
+
+#[tokio::test]
 async fn append_preserves_open_file_identity_and_never_loses_concurrent_appends() {
     use std::io::Write as _;
 
@@ -1992,7 +2046,8 @@ async fn cancelled_recursive_copy_and_remove_wait_for_worker_and_report_honest_c
     let task = tokio::spawn(async move { node.call(call).await });
 
     // Wait until at least one file has been committed in `dst`, then cancel.
-    for _ in 0..1000 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !task.is_finished() && std::time::Instant::now() < deadline {
         if let Ok(entries) = std::fs::read_dir(&dst)
             && entries
                 .flatten()
@@ -3042,10 +3097,11 @@ async fn find_large_directory_cuts_off_within_budget() {
     let big = f.work.join("huge");
     std::fs::create_dir_all(&big).unwrap();
 
-    // 200,000 files on Unix; use a smaller count on Windows CI where Defender scans each newly
-    // created file on NTFS so the fixture setup itself stays fast.
+    // Some twenty times what a fast machine reads within the 1 ms budget below. Making the files is
+    // all the time this test takes; use a smaller count on Windows CI where Defender scans each
+    // newly created file on NTFS.
     #[cfg(not(windows))]
-    const TOTAL_FILES: usize = 200_000;
+    const TOTAL_FILES: usize = 50_000;
     #[cfg(windows)]
     const TOTAL_FILES: usize = 10_000;
 
@@ -3698,6 +3754,23 @@ async fn thumb_refuses_heif_structures_that_cost_far_more_than_their_size() {
         std::fs::write(&path, bytes).unwrap();
         paths.push(f.p(&path));
     }
+    // What the call takes for as many files with nothing in them, to leave out how busy the machine
+    // is.
+    let mut empties = Vec::new();
+    for (name, ..) in &cases {
+        let path = f.work.join(format!("empty-{name}"));
+        std::fs::write(&path, b"\0\0\0\x10ftypheic\0\0\0\0").unwrap();
+        empties.push(f.p(&path));
+    }
+    let started = std::time::Instant::now();
+    let res = f
+        .call("fs.thumb", json!({"paths": empties, "size": 128}))
+        .await
+        .unwrap();
+    let baseline = started.elapsed();
+    for item in res["results"].as_array().unwrap() {
+        assert_eq!(item["error"]["code"], json!("failed"), "{item}");
+    }
     let started = std::time::Instant::now();
     let res = f
         .call("fs.thumb", json!({"paths": paths, "size": 128}))
@@ -3715,10 +3788,10 @@ async fn thumb_refuses_heif_structures_that_cost_far_more_than_their_size() {
         let message = error["message"].as_str().unwrap();
         assert!(message.contains(says), "{name}: {message}");
     }
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
+        elapsed < baseline + std::time::Duration::from_secs(5),
+        "{elapsed:?}, where files with nothing in them take {baseline:?}"
     );
 }
 
@@ -4071,14 +4144,7 @@ paths = ["~/projects/**"]
 #[tokio::test]
 async fn thumb_extracts_video_posters_when_ffmpeg_is_installed() {
     // Only run the positive ffmpeg extraction check when `ffmpeg` is present on PATH.
-    let has_ffmpeg = std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !has_ffmpeg {
+    if !legion_testkit::has_ffmpeg() {
         return;
     }
 
@@ -4217,14 +4283,7 @@ async fn thumb_blocks_ffmpeg_manifest_playlist_symlink_and_http_attacks() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let has_ffmpeg = std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !has_ffmpeg {
+    if !legion_testkit::has_ffmpeg() {
         return;
     }
 
@@ -4619,7 +4678,7 @@ paths = ["~/projects/**"]
 
     let copy_dst = f.work.join("copy_dst.bin");
     let move_dst = f.work.join("move_dst.bin");
-    let timeout = Duration::from_secs(5);
+    let timeout = Duration::from_secs(60);
 
     for (label, target) in [("fifo", &fifo), ("socket", &sock), ("dev_zero", &dev_link)] {
         let target_str = f.p(target);

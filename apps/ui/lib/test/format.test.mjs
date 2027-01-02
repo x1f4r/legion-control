@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   busyReasonLabel,
   clampPct,
+  cleanOutput,
   diskUsagePct,
   firstSentence,
   formatBusyReasonLine,
@@ -18,6 +19,7 @@ import {
   osLabel,
   primaryDisk,
   realDisks,
+  shortName,
   splitFirstSentence,
   tokenizeCode,
 } from '../format.js';
@@ -154,4 +156,22 @@ test('busy reason helpers format object, job, string, and empty reasons without 
     'render: blender frame 42/120',
   ]);
   assert.deepEqual(formatBusyReasonLines([]), []);
+});
+
+test('cleanOutput shows what a terminal would have been left showing', () => {
+  assert.equal(cleanOutput(null), '');
+  assert.equal(cleanOutput('\u001b[32mok\u001b[0m done\n'), 'ok done\n');
+  assert.equal(cleanOutput('\u001b]0;title\u0007hello'), 'hello');
+  assert.equal(cleanOutput('one\r\ntwo\r\n'), 'one\ntwo\n');
+  assert.equal(cleanOutput('10%\r50%\r100%\nnext'), '100%\nnext');
+  assert.equal(cleanOutput('  indented stays\n\ttabs too'), '  indented stays\n\ttabs too');
+});
+
+test('shortName keeps both ends of a name that is too long for a sentence', () => {
+  assert.equal(shortName(null), '');
+  assert.equal(shortName('tower'), 'tower');
+  assert.equal(shortName('a'.repeat(64)), 'a'.repeat(64));
+  const cut = shortName(`${'a'.repeat(190)}north-tower`);
+  assert.equal(Array.from(cut).length, 64);
+  assert.match(cut, /^a+…a+north-tower$/);
 });

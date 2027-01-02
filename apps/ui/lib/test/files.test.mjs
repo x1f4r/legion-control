@@ -7,7 +7,6 @@ import {
   categoryFromName,
   changedPresetCutoff,
   computeVirtualGridWindow,
-  computeVirtualWindow,
   createThumbQueue,
   createVirtualListLayout,
   detectFileCapabilities,
@@ -16,6 +15,7 @@ import {
   extractThumbMap,
   filesFallbackBackRoute,
   filterEntries,
+  findRequests,
   folderDisplayName,
   formatFolderTotal,
   formatPathForDisplay,
@@ -41,8 +41,6 @@ import {
   THUMB_MAX_RETRIES,
   THUMB_RETRY_BASE_MS,
   toggleSelection,
-  viewerElsewhereSentence,
-  viewerFailedOpenSentence,
   viewerModeFromName,
 } from '../files.js';
 import { createThumbCache, thumbCacheKey } from '../thumb-cache.js';
@@ -341,6 +339,15 @@ test('filterEntries, shouldDefaultToGrid, and selection helpers behave accuratel
     filterEntries(entries, { query: 'arr mp4' }).map((e) => e.name),
     ['Arrival.mp4'],
   );
+  // How much is in a folder is not known, so it is neither small nor large.
+  assert.deepEqual(
+    filterEntries(entries, { maxSize: 5000 }).map((e) => e.name),
+    ['IMG_1.jpg', 'notes.txt'],
+  );
+  assert.deepEqual(findRequests([]), [{}]);
+  assert.deepEqual(findRequests(['folder', 'image']), [{ kind: 'dir' }, { categories: ['image'] }]);
+  assert.deepEqual(findRequests(['folder', 'image'], true), [{ categories: ['image'] }]);
+  assert.deepEqual(findRequests(['folder'], true), []);
   assert.equal(shouldDefaultToGrid(entries), true);
   assert.equal(
     shouldDefaultToGrid([
@@ -397,11 +404,36 @@ test('path helpers, crumbs, and fallback history stepping handle Unix and Window
   assert.equal(parentFilePath('C:\\Users\\me\\Photos'), 'C:\\Users\\me');
   assert.equal(parentFilePath('C:\\Users'), 'C:\\');
   assert.equal(parentFilePath('C:\\'), null);
+  assert.equal(parentFilePath('\\\\nas\\media\\Films'), '\\\\nas\\media');
+  for (const top of ['\\\\nas\\media', '\\\\nas\\media\\', '\\\\nas']) assert.equal(parentFilePath(top), null, top);
 
   assert.equal(joinFilePath('/home/me', 'Holiday'), '/home/me/Holiday');
   assert.equal(joinFilePath('/', 'etc'), '/etc');
   assert.equal(joinFilePath('C:\\Users\\me', 'Photos'), 'C:\\Users\\me\\Photos');
   assert.equal(buildTransferDestination('/home/me/Films', '/home/me/Videos/Arrival.mp4'), '/home/me/Films/Arrival.mp4');
+
+  // A backslash separates folders on Windows only. Elsewhere it is part of a name.
+  assert.equal(joinFilePath('/home/me', '\\..'), '/home/me/\\..');
+  assert.equal(joinFilePath('~', '\\a'), '~/\\a');
+  assert.equal(joinFilePath('C:\\Users', '\\me'), 'C:\\Users\\me');
+  assert.equal(baseFileName('/home/me/a\\b.txt'), 'a\\b.txt');
+  assert.equal(baseFileName('/home/me/a\\'), 'a\\');
+  assert.equal(baseFileName('C:/Users/me/'), 'me');
+  assert.equal(buildTransferDestination('/srv', '/home/me/x\\..'), '/srv/x\\..');
+  for (const dir of ['C:\\in', '~']) {
+    assert.equal(buildTransferDestination(dir, '/home/me/..\\..\\x'), joinFilePath(dir, '.._.._x'), dir);
+  }
+
+  assert.deepEqual(splitFileCrumbs(null, '\\\\nas\\media\\Films\\2026'), [
+    { label: '\\\\nas\\media', path: '\\\\nas\\media' },
+    { label: 'Films', path: '\\\\nas\\media\\Films' },
+    { label: '2026', path: '\\\\nas\\media\\Films\\2026' },
+  ]);
+  assert.deepEqual(splitFileCrumbs(null, 'D:\\Films\\2026').map((crumb) => crumb.path), [
+    'D:\\',
+    'D:\\Films',
+    'D:\\Films\\2026',
+  ]);
 
   const plainCrumbs = splitFileCrumbs('tower', '/home/me/Videos/Holiday', { technical: false });
   assert.deepEqual(
@@ -437,7 +469,7 @@ test('path helpers, crumbs, and fallback history stepping handle Unix and Window
 
 test('thumb cache enforces LRU bounds and files-store persists device preferences', () => {
   const storage = memoryStorage();
-  const cache = createThumbCache({ maxEntries: 2, storage });
+  const cache = createThumbCache({ maxEntries: 2 });
   const k1 = thumbCacheKey('tower', '/a.jpg', '1');
   const k2 = thumbCacheKey('tower', '/b.jpg', '1');
   const k3 = thumbCacheKey('tower', '/c.jpg', '1');
@@ -915,6 +947,34 @@ test('createThumbQueue batches at most 32 paths and retries busy errors with exp
   qOldAudio.dispose();
 });
 
+test('createThumbQueue keeps two batches out at most and never asks for rows scrolled past meanwhile', async () => {
+  const asked = [];
+  const answers = [];
+  const q = createThumbQueue({
+    machine: 'tower',
+    link: {
+      call: (_tool, args) => {
+        asked.push(...args.paths);
+        return new Promise((resolve) => answers.push(() => resolve({ thumbs: [] })));
+      },
+    },
+    thumbCache: createThumbCache(),
+    debounceMs: 0,
+    batchGapMs: 0,
+  });
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+  for (let i = 0; i < 20; i += 1) {
+    if (i >= 5) q.dequeue(`/p/${i - 5}.jpg`);
+    q.enqueue({ path: `/p/${i}.jpg` });
+    await tick();
+  }
+  assert.deepEqual(asked, ['/p/0.jpg', '/p/1.jpg']);
+  answers.shift()();
+  await tick();
+  assert.deepEqual(asked.slice(2), ['/p/15.jpg', '/p/16.jpg', '/p/17.jpg', '/p/18.jpg', '/p/19.jpg']);
+  q.dispose();
+});
+
 test('createThumbQueue pauses queued flushes and retry backoff while hidden and resumes once visible', async () => {
   const timers = new Map();
   let nextTimerId = 1;
@@ -1298,22 +1358,7 @@ test('createVirtualListLayout handles mixed variable heights, estimate correctio
   assert.equal(layout.getTotalHeight(), 5500 * 58);
 });
 
-test('computeVirtualWindow and computeVirtualGridWindow bound rendered slices and preserve geometry', () => {
-  assert.deepEqual(
-    computeVirtualWindow({ total: 0, rowHeight: 56, scrollOffset: 0, viewportHeight: 720 }),
-    { start: 0, end: 0, topPad: 0, bottomPad: 0 },
-  );
-
-  const mid = computeVirtualWindow({
-    total: 5000,
-    rowHeight: 56,
-    scrollOffset: 140_000,
-    viewportHeight: 720,
-    overscan: 20,
-  });
-  assert.equal(mid.start, 2480);
-  assert.equal(mid.topPad + (mid.end - mid.start) * 56 + mid.bottomPad, 5000 * 56);
-
+test('computeVirtualGridWindow bounds rendered slices and preserves geometry', () => {
   // Grid: 5,000 square cells in 4 columns, 124px cells + 3px gap.
   const gridTop = computeVirtualGridWindow({
     total: 5000,
@@ -1458,23 +1503,6 @@ test('A file on this computer offers Show in folder and never Download', () => {
   const phone = detectFileCapabilities({ tools, allowedSet, link: phoneLink, machine: 'studio' });
   assert.equal(phone.hasReveal, false);
   assert.equal(phone.hasDownload, true);
-});
-
-test('viewer cards point a file on this computer to its folder, never to a download', () => {
-  const local = { hasDownload: false, canReveal: true, deviceNoun: 'computer', machine: 'studio', reveal: 'Show in Finder' };
-  assert.equal(viewerElsewhereSentence(local), 'Show in Finder to open it yourself.');
-  assert.equal(viewerFailedOpenSentence(local), 'Try again, or open it from its folder.');
-  for (const sentence of [viewerElsewhereSentence(local), viewerFailedOpenSentence(local)]) {
-    assert.doesNotMatch(sentence, /download/i);
-  }
-  const remote = { hasDownload: true, canReveal: false, deviceNoun: 'phone', machine: 'tower' };
-  assert.equal(viewerElsewhereSentence(remote), 'Download it to this phone to open it.');
-  assert.equal(viewerElsewhereSentence({ ...remote, verb: 'play' }), 'Download it to this phone to play it.');
-  assert.equal(viewerFailedOpenSentence(remote), 'Try again, or download the file instead.');
-  // Neither a download nor a folder: no sentence names a button the card does not show.
-  const neither = { hasDownload: false, canReveal: false, deviceNoun: 'phone', machine: 'tower' };
-  assert.equal(viewerElsewhereSentence(neither), 'Open it on tower instead.');
-  assert.equal(viewerFailedOpenSentence(neither), 'Try again.');
 });
 
 test('revealLabel uses the platform file manager name', () => {

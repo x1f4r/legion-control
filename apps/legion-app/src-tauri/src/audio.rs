@@ -176,6 +176,15 @@ pub fn classify_audio_failure(
         };
     }
 
+    // The file arrived and the machine answers, so it is the player that cannot use it.
+    if matches!(status.status, Some(200 | 206)) && !status.stream_failed && whoami_err.is_none() {
+        return AudioFailure {
+            code: "decode".to_owned(),
+            message: "This kind of audio can't be played here.".to_owned(),
+            revoked: false,
+        };
+    }
+
     let trimmed_machine = machine.trim();
     let fallback = if trimmed_machine.is_empty() {
         "Playback stopped because the machine could not be reached.".to_owned()
@@ -383,7 +392,6 @@ mod platform {
         active_playing: AtomicBool,
         active_machine: Mutex<Option<String>>,
         active_url: Mutex<Option<String>>,
-        notification_permission_asked: AtomicBool,
         shutting_down: AtomicBool,
     }
 
@@ -434,7 +442,6 @@ mod platform {
                 active_playing: AtomicBool::new(false),
                 active_machine: Mutex::new(None),
                 active_url: Mutex::new(None),
-                notification_permission_asked: AtomicBool::new(false),
                 shutting_down: AtomicBool::new(false),
             });
 
@@ -528,33 +535,6 @@ mod platform {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
-        }
-
-        /// Asks for Android 13+ notification permission once when music starts for the first time,
-        /// showing a single-sentence rationale before the system prompt. Never blocks playback if
-        /// refused.
-        pub async fn request_notification_permission(&self) -> bool {
-            if self
-                .notification_permission_asked
-                .swap(true, Ordering::SeqCst)
-            {
-                return true;
-            }
-            let plugin = self
-                .plugin
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            let Some(plugin) = plugin else {
-                return false;
-            };
-            let res: Result<Value, _> = plugin
-                .0
-                .run_mobile_plugin_async("ensureMusicNotificationPermission", json!({}))
-                .await;
-            res.ok()
-                .and_then(|v| v.get("granted").and_then(Value::as_bool))
-                .unwrap_or(false)
         }
 
         /// Loads a folder queue into `MusicPlaybackService` and starts preparing/playing the
@@ -1356,11 +1336,6 @@ mod platform {
             json!({ "loaded": false })
         }
 
-        /// Returns `false` off Android.
-        pub async fn request_notification_permission(&self) -> bool {
-            false
-        }
-
         /// Returns `Unsupported` off Android.
         pub async fn load_queue(&self, _payload: Value) -> Result<Value, AppError> {
             Err(AppError::new(
@@ -1508,6 +1483,16 @@ mod tests {
         assert_eq!(o.code, "unreachable");
         assert!(!o.revoked);
         assert_eq!(o.message, "Could not reach tower to keep playing.");
+
+        let odd = ContentUrlStatus {
+            request_count: 1,
+            status: Some(206),
+            ..ContentUrlStatus::default()
+        };
+        assert_eq!(classify_audio_failure(&odd, None, "tower").code, "decode");
+        let silent = AppError::new(ErrorCode::Timeout, "Timed out.");
+        let d = classify_audio_failure(&odd, Some(&silent), "tower");
+        assert_eq!(d.code, "unreachable");
     }
 
     #[test]

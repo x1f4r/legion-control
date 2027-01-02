@@ -1,12 +1,10 @@
-// Bounded LRU thumbnail cache (memory + optional Web Storage) keyed by machine, path, mtime, and size.
-
-const STORAGE_PREFIX = 'legion.thumb.v1.';
+// Bounded LRU thumbnail cache in memory, keyed by machine, path, mtime, and size.
 
 export function thumbCacheKey(machine, path, mtime = '', size = 128) {
   return `${machine}\0${path}\0${mtime || ''}\0${size}`;
 }
 
-export function createThumbCache({ maxEntries = 180, maxBytes = 4 * 1024 * 1024, storage = null } = {}) {
+export function createThumbCache({ maxEntries = 180, maxBytes = 4 * 1024 * 1024 } = {}) {
   const entries = new Map();
   let totalBytes = 0;
 
@@ -22,13 +20,6 @@ export function createThumbCache({ maxEntries = 180, maxBytes = 4 * 1024 * 1024,
       const old = entries.get(oldestKey);
       entries.delete(oldestKey);
       totalBytes = Math.max(0, totalBytes - estimateBytes(old));
-      if (storage && typeof storage.removeItem === 'function') {
-        try {
-          storage.removeItem(STORAGE_PREFIX + oldestKey);
-        } catch {
-          // Ignore storage eviction errors.
-        }
-      }
     }
   }
 
@@ -40,22 +31,6 @@ export function createThumbCache({ maxEntries = 180, maxBytes = 4 * 1024 * 1024,
         entries.delete(key);
         entries.set(key, val);
         return val;
-      }
-      if (storage && typeof storage.getItem === 'function') {
-        try {
-          const raw = storage.getItem(STORAGE_PREFIX + key);
-          if (raw) {
-            const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === 'object') {
-              entries.set(key, parsed);
-              totalBytes += estimateBytes(parsed);
-              evictIfNeeded();
-              return parsed;
-            }
-          }
-        } catch {
-          // Ignore corrupt storage entry.
-        }
       }
       return null;
     },
@@ -69,13 +44,6 @@ export function createThumbCache({ maxEntries = 180, maxBytes = 4 * 1024 * 1024,
       entries.set(key, value);
       totalBytes += estimateBytes(value);
       evictIfNeeded();
-      if (storage && typeof storage.setItem === 'function' && value && !value.failed) {
-        try {
-          storage.setItem(STORAGE_PREFIX + key, JSON.stringify(value));
-        } catch {
-          // Ignore quota exceeded.
-        }
-      }
     },
 
     has(key) {
@@ -109,19 +77,6 @@ export function createThumbCache({ maxEntries = 180, maxBytes = 4 * 1024 * 1024,
         if (!entries.has(nextKey)) {
           entries.set(nextKey, val);
           totalBytes += estimateBytes(val);
-        }
-        if (storage && typeof storage.removeItem === 'function') {
-          try {
-            if (typeof storage.getItem === 'function' && storage.getItem(STORAGE_PREFIX + nextKey) == null) {
-              const raw = storage.getItem(STORAGE_PREFIX + key);
-              if (raw != null && typeof storage.setItem === 'function') {
-                storage.setItem(STORAGE_PREFIX + nextKey, raw);
-              }
-            }
-            storage.removeItem(STORAGE_PREFIX + key);
-          } catch {
-            // Ignore storage migration errors.
-          }
         }
         moved = true;
       }

@@ -230,14 +230,19 @@ The existing move implementation and its tests remain behind the off-by-default 
   Only temporaries and empty claims backed by an explicit ownership record under the node's state
   directory whose recorded `(dev, ino, ctime, btime)` identity matches (together with single link
   and 0-byte size for claims) are ever cleaned up automatically; files without a matching ownership
-  record (including leftovers from older versions) are never deleted by name. Partial metadata,
-  claim, temp-ownership, and rename recovery sidecars live under the node's state directory.
+  record (including leftovers from older versions) are never deleted by name. When a copy or a move of
+  a folder removes a file at either end, its `<name>.legion-part` goes too if it is the very file the
+  node has a record of and the node is not writing it. Two nodes that share a network folder do not
+  see each other's records: what the other one left stays, and a partial file that both have a record
+  of can go while the other one writes it, whose transfer then fails and can be started again. When an
+  archive replaces a file, its `<name>.legion-part` goes as well. Partial metadata, claim,
+  temp-ownership, and rename recovery sidecars live under the node's state directory.
 - `background`: start the transfer as a job on the node that runs it and return
-  `{job: {id, machine}}` at once. The job belongs to the caller's principal (and pairing id when
+  `{job: {id, machine}, warnings}` at once. The job belongs to the caller's principal (and pairing id when
   started by a paired device), is listed by `job.list` with `kind: "transfer"` and a `title` a
   person can read ("Copy Holiday.mp4 to pi"), reports `progress` (`bytes_done`, `bytes_total`,
-  `files_done`, `files_total`, `current`, `rate`, and `attempt` when a stale partial restarts from
-  offset 0 so `bytes_done` stays honest per attempt) in `job.status`, and survives the caller
+  `files_done`, `files_total`, `current`, `rate`, and `attempt` when a file is sent again from
+  an earlier place, so `bytes_done` stays honest per attempt) in `job.status`, and survives the caller
   disconnecting. Its owner may cancel it with `job.cancel` without holding `effect:exec`;
   cancelling keeps the partial file, so starting the same transfer again resumes. Removing the
   paired device, revoking its transfer permissions, or leaving `policy.toml` or `devices.toml`
@@ -491,7 +496,8 @@ The interface's content security policy grows by exactly what this needs: `img-s
 
 - **Download to this device** (app): a native command streams the file into a private `.part` file
   with bounded 64 KiB memory, resumes from the partial file's byte offset across network drops,
-  pauses, or restarts, verifies the completed file against `fs.hash` (BLAKE3), sanitizes the file
+  pauses, or restarts, verifies the completed file against `fs.hash` (BLAKE3; the
+  size alone where the role does not include it), sanitizes the file
   name against the union of Windows, POSIX and Unicode control/format rules (stripping separators,
   drive prefixes, NTFS streams, BiDi overrides and reserved Windows device names), and places it
   without overwriting existing files (atomic `hard_link` / exclusive create with `name (2).ext`
@@ -522,8 +528,27 @@ The interface's content security policy grows by exactly what this needs: `img-s
   over the bulk pipe's `put` through `Link::open_put` with `"if_exists": "fail"` (stepping to a
   numbered `name (2).ext` sibling on `exists` when the node advertises `if_exists`, and keeping an
   `fs.stat` pre-check for older nodes that do not), remote `.legion-part` resume and BLAKE3
-  verification.
-- **Share to Legion** (Android app): Legion appears in Android's share sheet (an `activity-alias`
+  verification. When the last answer is lost, `fs.hash` says whether the file is there, for as long
+  as the machine reads it. If nobody can tell, the upload ends as one that may have arrived and is
+  not sent again under another name.
+- **Add from this device** (browser, `apps/ui/link/uploads.js`): the browser's picker, or files and
+  folders dropped on the page or pasted into it, which go through the share screen with the open
+  folder as its first choice. A page has no bulk pipe, so files go through ordinary calls, each
+  authorised and recorded, and work with every node that has the `fs` tools. Up to 1 MiB is one
+  `fs.write` with `mode: "create"`. A larger file grows in pieces of up to 2.75 MiB, sized to take
+  about 1.5 seconds each, in a hidden `.legion-put-<random>.legion-part` beside its destination, and
+  `fs.move` gives it its name when every byte is there. A taken name becomes `name (2).ext`, and
+  a backslash in a name becomes `_` unless the machine says it does not run Windows, with a number
+  where that name is taken beside it. Names in a folder that differ only in case, or in how they spell
+  a letter, get a number too where the disk would take them for one, or where the role may not
+  look. When an answer is lost,
+  `fs.stat` says how much arrived before anything is sent again. The size is checked after every piece and at the end; unlike the app there
+  is no BLAKE3 comparison. A folder is one row in Activity, and never merges into one of the same
+  name. Going on after a pause or a failure, `fs.stat` checks each file already sent, and what is
+  gone is sent again. What the browser cannot read of a drop is named on the share screen, and the
+  rest is sent. Closing the page ends its uploads, so the browser asks first.
+- **Share to Legion** (Android app; desktops hand files over through
+  `transfers/desktop_share.rs`, see [platforms](platforms.md)): Legion appears in Android's share sheet (an `activity-alias`
   for `SEND` and `SEND_MULTIPLE`, no new activity). Everything an intent carries is untrusted: only
   `content:` addresses from another app are taken (never `file:`, never Legion's own provider), at
   most 500 items. Each item is opened at once and its descriptor held, so the send survives the
@@ -533,13 +558,20 @@ The interface's content security policy grows by exactly what this needs: `img-s
   the allowed roots for a confined role, then the last folder used on that machine), queued as
   one batch through the same upload queue as "Add from this device", with a "Preparing" phase
   while each file is checked before sending. Back cancels before sending and hides while sending;
-  the send carries on in the background. Text and links show "Nothing to send" for now.
-- **One notification per batch** (Android): uploads started together (a share, or several picked
+  the send carries on in the background. Text and links show "Nothing to send" for now, with the reason.
+- **Share to Legion** (iPhone and iPad app): the share sheet offers "Open in Legion" for files, and
+  for nothing else. iOS lends a file for a moment, so Legion copies it at once below `transfers/` in
+  its own data, where it stays until it has been sent or the share is dropped, also across a
+  restart. Folders are left out. The share screen and the limit of 500 items are the same.
+- **One notification per batch** (Android, iPhone and iPad): uploads started together (a share, or several picked
   files) post no per-file completion. While they run the ongoing notification reads "Sending 3
   items to tower"; when the last one ends, one notification says "Sent to tower" (tapping it opens
-  the folder in Legion), "Not sent to tower" with Retry when the machine could not be reached, or
-  "2 of 3 sent to tower". Retry resends only what did not arrive, to the same folder, while
-  Legion's process holds the share.
+  the folder in Legion), "Not sent to tower" with "Try again" when the machine could not be reached, or
+  "2 of 3 sent to tower". "Try again" resends only what did not arrive, to the same folder, while
+  Legion's process holds the share. On Android, a button pressed after that process ended changes
+  its notification to "Open Legion to go on." ("Open Legion to cancel." for Cancel), and what was
+  pressed is done when Legion opens (a pause is over by then). A transfer that belongs to no batch posts such a notification when
+  it fails, on desktops too: "a.bin not sent to tower" or "Couldn't download a.bin".
 
 Nothing here makes a person wait. Starting a download, an upload or a transfer returns at once;
 the interface stays free to browse, play something else or leave Files, and the work shows in
@@ -549,31 +581,48 @@ Transfers to and from the device run in a queue on the app's native side, not in
 so they do not depend on a screen being open:
 
 - **Android**: a `dataSync` foreground service (`TransferForegroundService`) with one ongoing
-  notification (what is moving, progress, Pause/Resume and Cancel; `POST_NOTIFICATIONS` requested
-  lazily on first user transfer with a one-sentence rationale). It keeps going when the person
+  notification (what is moving, progress, Pause/Resume and Cancel; `POST_NOTIFICATIONS` is asked for
+  by the first transfer a person starts). It keeps going when the person
   switches apps, locks the screen or swipes Legion away from Recents. While all transfers are
   paused, the service detaches from foreground state so paused jobs do not consume Android 15+'s
   6-hour rolling `dataSync` quota while keeping Resume and Cancel buttons live. If Android's
-  `dataSync` time limit fires (`onTimeout`), active transfers pause cleanly with a tap-to-resume
-  notification and the service stops within Android's grace window. The queue is persisted to disk;
+  `dataSync` time limit fires (`onTimeout`), active transfers pause cleanly with a notification and
+  the service stops within Android's grace window. They go on when Legion is open
+  again. The queue is persisted to disk;
   after process death (`force-stop`, OOM) or reboot (Android 15+ forbids `BOOT_COMPLETED` receivers
   from starting `dataSync` foreground services), unfinished transfers resume from their partial
   files the next time Legion opens, and finished downloads post a notification that opens the file.
 - **Desktop (Linux, macOS, Windows)**: the same queue. Closing the window while it is working
-  hides the window, sends a system notification, and exits automatically once the queue drains;
+  hides the window, sends a system notification, and exits automatically once the queue drains, or once
+  nothing but a silent machine is waited for, which a last notification says;
   quitting outright asks for confirmation first. Unfinished transfers resume on the next start.
-- **iPhone and iPad**: runs the same queue while Legion is in the foreground; when iOS suspends
-  the app, active transfers pause automatically and resume when Legion returns to the foreground.
-  `state()` reports `transfer_capabilities: { background: false, pauses_in_background: true,
-  can_upload: false, can_open_externally: false, can_open_downloads: false }` and the app link
-  omits upload and open-in-another-app until native iOS document picker / share-sheet bridges exist.
-  Downloads land in `Documents/Downloads` visible in Apple Files (`UIFileSharingEnabled` and
-  `LSSupportsOpeningDocumentsInPlace`).
+- **iPhone and iPad**: the same queue. When the person leaves Legion, transfers go on for as long as
+  iOS lets an app run (about half a minute), then pause, and resume when Legion returns. What ended
+  meanwhile, and that the rest is paused, is said in a notification. iOS asks about those
+  with the first transfer a person starts, and the transfer does not wait for the answer. `state()` reports `transfer_capabilities:
+  { background: false, pauses_in_background: true, can_upload: true, can_open_externally: true,
+  can_open_downloads: true }`. "Add from this device" offers the photo library and Files. "Open in
+  another app" shows iOS's share sheet. Downloads land in `Documents/Downloads`, and "Show in
+  folder" opens them in Apple Files (`UIFileSharingEnabled` and `LSSupportsOpeningDocumentsInPlace`).
 
-Two transfers run at once by default while the rest wait in order, stalled streams pause
-automatically with a visible reason, and a persisted Wi-Fi-only setting (default off; threshold
-50 MB in SI decimal units matching the interface) pauses large transfers on metered networks and
-resumes them automatically on unmetered Wi-Fi.
+Two transfers run at once by default while the rest wait in order. A persisted Wi-Fi-only setting
+(default off; threshold 50 MB in SI decimal units matching the interface) pauses large transfers on
+metered networks and resumes them automatically on unmetered Wi-Fi.
+
+A machine that falls silent during a transfer loses its place after 10 seconds when a file for
+another machine waits, and the open call ends after 45 seconds. The transfer then retries for 90
+seconds. If the machine still gives no answer, the transfer goes back to the queue with its part and
+says "Waiting for tower". Legion asks the machine again after a few seconds, then less often, down
+to about every 30 seconds, and goes on once it answers, also after a restart. A new or resumed
+transfer, another network on a phone or tablet, and the return to Legion make it ask at once, though
+never twice within a second. A transfer fails after the 90 seconds if nothing for that machine had
+begun, neither a queued file nor its own batch, or if the machine answers but moves nothing in one
+more try.
+
+Such waiting keeps neither a closed app nor Android's foreground service running, and on an iPhone
+or iPad Legion gives back the time iOS lends it off the screen. Android's notification about
+transfers says "Open Legion to go on." then. An iPhone or iPad posts one with these words once that
+time is over, and takes it away when Legion returns.
 
 ## The interface
 
@@ -664,19 +713,20 @@ Scroll or use **Show more** to load another page. Actions depend on the machine'
 
 Two different names in a listing never look the same.
 
-- **Wrapping and breaks.** List rows wrap up to two lines, grid cells up to three, and pinned
-  tiles up to two. Rows are only as tall as their name needs, so a one-line name keeps its usual
-  height. A run of digits joined by `.`, `:`, `-`, or `,` (such as a time `14.03.19`, a date
-  `2026-11-25`, a version `1.4.2`, or a number `1,024`) counts as one atomic word: it is never
-  broken across lines unless that single run alone is wider than a line. When a name needs another
-  line, breaks prefer better places before worse ones: the last space in the last 40% of the line;
-  if there is none there, the last `_` or `-` outside a digit run; then `.` outside a digit run;
-  then a letter-digit or lower-to-upper case change; and inside a word only when a single word or
-  digit run is wider than a line. Within the winning break tier in the last 40% of the line, the
-  shared-lead boundary is preferred when the rest fits on the remaining line so the second line
-  begins with a whole word, ideally the part that differs (for example, line 1 `Screen Recording
-  2026-11-25 at ` and line 2 `14.03.19.mov`). Grapheme clusters are never torn apart, so emoji,
-  combining marks, and right-to-left names stay intact.
+- **Wrapping and breaks.** List rows wrap up to two lines, grid cells up to three, and pinned tiles
+  up to two. Rows are only as tall as their name needs, so a one-line name keeps its usual height. A
+  run of digits joined by `.`, `:`, `-`, or `,` (such as a time `14.03.19`, a date `2026-11-25`, a
+  version `1.4.2`, or a number `1,024`) counts as one atomic word: it is never broken across lines
+  unless that single run alone is wider than a line. When a name needs another line, breaks prefer
+  better places before worse ones: the last space in the last 40% of the line; if there is none
+  there, the last `_` or `-` outside a digit run; then `.` outside a digit run (but not where only
+  the extension would be left over, unless nothing else fits); then a letter-digit or lower-to-upper
+  case change; and inside a word only when a single word or digit run is wider than a line. Within
+  the winning break tier in the last 40% of the line, the shared-lead boundary is preferred when the
+  rest fits on the remaining line so the second line begins with a whole word, ideally the part that
+  differs (for example, line 1 `Screen Recording 2026-11-25 at ` and line 2 `14.03.19.mov`).
+  Grapheme clusters are never torn apart, so emoji, combining marks, and right-to-left names stay
+  intact.
 - **Ellipsis placement.** When a name still does not fit, it is shortened with an ellipsis and
   never cut at the end. The ending always stays: the extension and the eight characters before it
   (with names without an extension, dotfiles, and very long extensions handled cleanly). When a
@@ -758,14 +808,19 @@ across sooner when others are off.
    pull starts with a bidirectional handshake carrying `(incarnation, seq, chained_fingerprint)`
    backed by a dense per-sequence chained digest table pruned only below the minimum direct
    acknowledgement across other members. A member detects a same-install backup rollback from one
-   fact in the handshake: if a peer reports it has already received a higher sequence of our current
+   fact in the handshake: if a peer reports it has already seen a higher sequence of our current
    incarnation than we have produced (or a contradicting chained fingerprint at a sequence we have),
-   we rotate to a fresh incarnation and token while keeping all history, re-keying any
-   unacknowledged forked records onto the new incarnation so post-restore edits made before first
-   exchange cannot collide with pre-restore counters held by peers. Nothing else forces a rotation
-   from outside; peer-triggered rotations are capped per peer at one per day and stop after three
-   until a person confirms in status whether to keep honouring or ignore that peer. Two live
-   machines alternating incarnations under one member id are detected and refused rather than synced.
+   also when it skipped a file or stopped before the end, we rotate to a fresh incarnation and token
+   while keeping all history, re-keying any unacknowledged forked records onto the new incarnation so
+   post-restore edits made before first exchange cannot collide with pre-restore counters held by
+   peers. A record with a later change of our own than we ever made shows the same, also at a member
+   that has it from someone else. Nothing else forces a rotation from outside; peer-triggered
+   rotations are capped per peer at one per day and stop after three until a person confirms in
+   status whether to keep honouring or ignore that peer. Until then such a record is refused, and
+   everything else from that peer still arrives. Rotations by such records are counted apart from
+   those by what a peer says that it received, as it may only pass on what someone else made up. Two
+   live machines alternating incarnations under one member id are detected and refused rather than
+   synced.
 3. **A file without history has no version, and wins nothing.** A file found on disk with no record
    — on first join of a folder that already holds files, or after `.legion-sync/index.redb` is
    missing or unreadable — carries an explicit unversioned provenance (`Unversioned`), not an empty
@@ -776,27 +831,54 @@ across sooner when others are off.
    records are offered to peers like any other so files only the joiner holds still spread (received
    unversioned by a peer with no record for the path). The first real edit or deletion authors a
    `(member, incarnation)` version key and records the hash it replaced or deleted.
-4. **Content decides what a change was made on top of.** Every edit records the content hash it
-   replaced and every deletion records the hash it deleted (`base_hash`). When two records for a
-   path are concurrent (or one is unversioned), before any conflict rule runs: a deletion whose
-   deleted hash equals the other side's live content wins, takes over both sides' version keys, and
-   moves the other copy to the bin; an edit whose `base_hash` equals the other side's live content
-   (non-symmetrically) wins without a conflict copy and takes over both sides' version keys. The
-   reasoning is one sentence: **if my change was made on top of content H, a copy that is still H
-   holds nothing I have not seen.** Otherwise the existing rules apply unchanged: a real change
-   beats a deletion, and two real concurrent changes produce a conflict copy.
+4. **Nothing replaces what its maker had not seen.** The counters do not show what that was: a member
+   restored from a backup counts from there again, so its new edit can look older or newer than one
+   it made before. So every change has a name of its own: a random number that is new whenever the
+   index is opened, rotated or forgets missing files (a session), and the author's counter. A
+   version carries the names of the changes it was made on top of, the last one of each session and
+   up to 16 sessions. It replaces a file only if the change that made that file is among them; if it
+   is not, both are kept. When the counters do not say that it is newer, as after a restore, all the
+   changes that the other version names must be among them. Going back to an earlier content is a new
+   change, too. If all 16 are in use and do not reach back far enough, the counters decide, except
+   that a member never lets a later count of its own that it does not know replace a file, under
+   whichever incarnation it counted, and that a member that learns that it was restored no longer
+   trusts them for what it already has.
+   Every edit also records the content hash it replaced and every deletion the hash it deleted
+   (`base_hash`). They decide when one of the two records has no version, or both have one but not
+   one change in common: a deletion whose deleted hash equals the other side's live content wins,
+   takes over both sides' version keys, and moves the other copy to the bin; an edit whose
+   `base_hash` equals the other side's live content (non-symmetrically) wins without a conflict copy
+   and takes over both sides' version keys. The reasoning is one sentence: **if my change was made
+   on top of content H, a copy that is still H holds nothing I have not seen.** Otherwise a real
+   change beats a deletion, and two real concurrent changes produce a conflict copy.
 
 ### Scanning, pulling, serving, and the runner
 
 - **Scanning and deletion brakes.** Before every scan and apply, the engine checks
   `.legion-sync/marker.json` (folder id, member id, incarnation); a missing or mismatched marker
-  with a non-empty store stops without deleting anything. Changes are found by watching the folder
+  stops without deleting or writing anything, whatever else is in the folder, and a missing one is
+  never made again by itself: only rebuilding from disk does that, when a person asks for it. The
+  marker is looked at once more right before a new one is written over it, in case the folder was
+  swapped in the meantime. The index is written before the first marker and says so until the marker
+  is there, so a first start that was interrupted goes on. Changes are found by watching the folder
   (inotify, FSEvents, `ReadDirectoryChangesW`, incremental subtree scans) plus periodic full scans
   (with optional checksum verification) and bin late-write checks. Still-changing files wait;
   unreadable paths are skipped and never deleted. The outbound brake ignores hash-matched moves,
   holds unmatched deletions for 30 seconds inside `.legion-sync/index.redb`, and pauses if distinct
   deletions over 10 minutes exceed 50 files and 25% of live files; a matching inbound brake looks
-  ahead across pending peer pages so the person confirms once for the whole batch.
+  ahead across pending peer pages so the person confirms once for the whole batch. Both count
+  everything that went in those 10 minutes together, whether it was deleted here or by any other
+  member, also after one of the two rotated, after a rebuild, or when that member left, and what was
+  confirmed counts no more. Both also pause when a folder that had five or more files would lose
+  every one of them. A folder of up to 50 files passes other deletions on at once, so if it is
+  emptied in several scans, only what is still held when the last files go waits for the answer.
+- **Three answers to the outbound brake.** The files were really deleted: the deletions go to the
+  others. They were not: scan again. Or bring them back: this member forgets the missing files and
+  reads the lists of the other members once more from the start. Versions decide like in any pull,
+  so what comes back is the newest that the members it reaches have. What is written at the place of
+  a missing file before it is back does not replace it: both stay. Nobody else sees a deletion. A
+  file that no other member has does not come back, and neither do deletions that were passed on
+  before the brake; those files are in the bins of the others.
 - **Direct acknowledgements, pulling, and safe replacement.** Each member tracks per peer both its
   pull cursor (`seq`) and its applied acknowledgement (`applied_ack_seq`), which never advances past
   any unapplied record (held back, deferred, invalid, locally unplaceable, or waiting on an
@@ -807,8 +889,14 @@ across sooner when others are off.
   held back (capped at 4,096 per peer) without stalling unrelated files and reported back in the
   handshake. Files stream with a 60-second idle timeout, cancellation, ranged resume, and a
   declared-size+1 read cap into write-ahead staged temps (`.legion-sync/tmp` or beside the target
-  `.legion-*.tmp` on separate mounts). Hash-matched delete+create applies as a local rename; new
-  files group-commit per page. Replacements and deletions use non-replacing renames or atomic swaps
+  `.legion-*.tmp` on separate mounts). What has arrived of a file of 1 MiB or more stays when the
+  link, the member or Legion itself stops, and the next pull asks only for the rest; the whole file
+  is checked against its hash before it is placed, and if that fails it is fetched once from the
+  start. Different contents of one file each keep their part, at most one for every other member,
+  until one of them is whole. A part also goes when nobody continues it for 7 days or the file would
+  not fit otherwise. A long pull makes way when a scan waits: it stops after the next piece and the
+  next pull goes on there. Hash-matched delete+create applies as a local rename; new files
+  group-commit per page. Replacements and deletions use non-replacing renames or atomic swaps
   (`renameat2`, `renamex_np`, `ReplaceFileW`/`MoveFileExW`, or claim-then-rename), verifying
   displaced bytes in at most two reads and rescuing unseen saves as conflict copies. Deleted
   directories holding only fixed OS litter bin the litter and remove the directory; directories with
@@ -816,7 +904,8 @@ across sooner when others are off.
   another node's disk.
 - **Serving, policy, ignores, and runner.** A node serves only listed members, inside the folder,
   while its marker is valid, never `.legion-sync/`, verifying disk stat before streaming and
-  queuing stale paths for re-hashing. `sync.toml` merges entry by entry; nested sync folders are
+  queuing stale paths for re-hashing. Serving and status go on while the folder is scanned or
+  pulled. `sync.toml` merges entry by entry; nested sync folders are
   refused; `legion sync run` watches, scans, pulls with backoff, and reconciles on boot/wake. Fixed
   ignores are strictly `.legion-sync` (case-folded and NFKC-normalized), OS litter (`.DS_Store`,
   `Thumbs.db`, `desktop.ini`), and in-flight temps (`*.legion-part`, `.legion-*.tmp`); `.git` is
@@ -833,14 +922,51 @@ across sooner when others are off.
   the re-saved file to the bin. It is in the bin, not gone. Because all history lives in
   `.legion-sync/index.redb` and upgrades migrate in place, reaching this requires destroying the
   folder's own `.legion-sync` on every such member; an upgrade or reinstall no longer does it.
+- **Checking a continued file takes time:** a large file that arrived in several pulls is read once
+  more as a whole before it is placed, about 0.4 seconds for each GiB on a fast disk. Scans and
+  other pulls of this folder wait for that, and it cannot be interrupted; status and serving go on.
 - **Version vectors are never pruned:** dropping a retired `(member, incarnation)` key is unsafe
   without global agreement across offline, restored, or joining members (it lets deleted copies
   resurrect or turns concurrent edits into silent overwrites). Untouched files and deletions add
   zero keys across migrations, reinstalls, and rebuilds; a 64-incarnation-per-member cap per record
   bounds growth if one file is edited across 64 distinct rotations (if ever hit, affected records
   are refused on both sides without losing data or blocking other files, and the folder is set up
-  afresh from one healthy member). Per-path ancestry keeps 16 recent hashes, so a joiner more than
-  16 edits behind keeps both copies as a conflict rather than overwriting.
+  afresh from one healthy member). Per-path ancestry keeps 16 recent hashes, so a file without a
+  version that is more than 16 edits behind stays as a conflict copy.
+- **After a restore, an old edit can end up in the bin only:** a member is restored from a backup,
+  and one file is then saved in 16 or more sessions, which takes as many restarts of Legion, or in
+  15 if that many came before the lost edit as well. Another member has an edit of this file from
+  between the backup and the restore. If it got that edit from a third member, or gets the new
+  version from a third one before it meets the restored one, neither notices the restore, and
+  nothing in the two versions shows that they parted. Once the new version counts more, it stays,
+  and the edit from before the restore goes to the bin without a conflict copy. If a member that has
+  the edit from the restored one itself meets it first, both are kept, and until the new version
+  counts more they always are. How often the file is saved in one session does not matter. A virtual
+  machine that is set back to a snapshot of its memory goes on in the same session, so there a
+  single save is enough.
+- **After a restore there can be copies of old versions:** if a file was saved in 16 or more
+  sessions between the backup and the restore, and the restored member was among those who saved it,
+  its newest version does not show any more that it was made on top of the one in the backup. What
+  looks the same could be an edit from after the restore, so the version of the backup, or one soon
+  after it, stays as a conflict copy.
+- **Lists from before changes had names:** a list of files that an earlier version of Legion wrote
+  has no names of changes. Until a file is saved again, the counters alone decide about it, so a
+  restore just after the update can lose one of two edits of it to the bin.
+- **A conflict copy is on one machine first:** the member that meets two versions of a file makes
+  the copy, and the others get it from there. If that folder loses its files before anyone fetched
+  the copy, and no one else met both versions, that version is only in the bin of the member that
+  made it. The same happens to a file that was moved, if the folder of the member that moved it
+  loses its files before anyone fetched the new name: the others have put the old one into their
+  bins by then.
+- **Going back to an old content can lose to what came after it:** two members can have a file
+  without one change in common: after a rebuild, while missing files are brought back, or when a
+  member was restored to a time before it knew the file. If one of them then writes the very content
+  that the other one replaced or deleted, the newer version or the deletion wins. What goes to the
+  bin is nothing that the other one had not seen.
+- **A restored member can stay refused:** when another member hears from it first, and all it lost
+  were confirmations, neither can tell that it has to join again. Nothing is lost, and status says
+  which machine it waits for. It rarely happens when the restored member asks the others first, as a
+  starting node does.
 - **Power-loss durability by OS:** on Linux and macOS, every staged write, metadata update, marker
   write, bin write, directory creation (including nested ancestors), rename, atomic exchange, and
   unlink flushes file data and every touched parent directory with `fsync` (propagating errors)

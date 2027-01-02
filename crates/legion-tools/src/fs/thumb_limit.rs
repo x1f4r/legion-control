@@ -527,7 +527,7 @@ mod tests {
             let who = principals[i % principals.len()];
             tasks.push(tokio::spawn(async move {
                 let _permit = p
-                    .acquire(who, cost, Duration::from_secs(5), &c)
+                    .acquire(who, cost, Duration::from_secs(60), &c)
                     .await
                     .unwrap();
                 let now = live_t.fetch_add(cost, Ordering::SeqCst) + cost;
@@ -551,7 +551,8 @@ mod tests {
 
     #[tokio::test]
     async fn round_robin_fairness_prevents_one_principal_from_starving_others() {
-        let pool = FairPool::new(2, 2);
+        // Nobody waits long enough here to go first for that alone, however slow the machine is.
+        let pool = FairPool::with_aging(2, 2, Duration::from_secs(600), DEFAULT_MAX_BYPASSES);
         let cancel = CancellationToken::new();
 
         let hold1 = pool
@@ -571,7 +572,7 @@ mod tests {
             let o = Arc::clone(&order);
             alice_tasks.push(tokio::spawn(async move {
                 let _permit = p
-                    .acquire("alice", 1, Duration::from_secs(5), &c)
+                    .acquire("alice", 1, Duration::from_secs(60), &c)
                     .await
                     .unwrap();
                 o.lock().unwrap().push("alice");
@@ -591,7 +592,7 @@ mod tests {
         let bob_order = Arc::clone(&order);
         let bob_task = tokio::spawn(async move {
             let _permit = bob_pool
-                .acquire("bob", 1, Duration::from_secs(5), &bob_cancel)
+                .acquire("bob", 1, Duration::from_secs(60), &bob_cancel)
                 .await
                 .unwrap();
             bob_order.lock().unwrap().push("bob");
@@ -633,7 +634,7 @@ mod tests {
         let wc = waiter_cancel.clone();
         let handle = tokio::spawn(async move {
             wait_pool
-                .acquire("bob", 1, Duration::from_secs(5), &wc)
+                .acquire("bob", 1, Duration::from_secs(60), &wc)
                 .await
                 .err()
         });
@@ -672,7 +673,7 @@ mod tests {
         let large_flag = Arc::clone(&large_granted);
         let large_task = tokio::spawn(async move {
             let _permit = large_pool
-                .acquire("bob", 250 * MIB, Duration::from_secs(5), &large_cancel)
+                .acquire("bob", 250 * MIB, Duration::from_secs(60), &large_cancel)
                 .await
                 .unwrap();
             large_flag.store(true, Ordering::SeqCst);
@@ -704,7 +705,7 @@ mod tests {
         let s3_flag = Arc::clone(&small3_done);
         let s3_task = tokio::spawn(async move {
             let _permit = s3_pool
-                .acquire("carol", 50 * MIB, Duration::from_secs(5), &s3_cancel)
+                .acquire("carol", 50 * MIB, Duration::from_secs(60), &s3_cancel)
                 .await
                 .unwrap();
             s3_flag.store(true, Ordering::SeqCst);

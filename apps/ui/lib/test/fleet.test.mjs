@@ -3,9 +3,12 @@ import test from 'node:test';
 import {
   callWithTimeout,
   hydrateFleetCache,
+  isOn,
+  pickShown,
   refreshFleetProgressive,
   serializeFleetCache,
 } from '../fleet.js';
+import { machineStanding } from '../activity.js';
 
 test('serializeFleetCache keeps only non-secret machine fields and hydrateFleetCache restores them', () => {
   const saved = serializeFleetCache(
@@ -34,6 +37,7 @@ test('serializeFleetCache keeps only non-secret machine fields and hydrateFleetC
         system: null,
         version: null,
         canWake: true,
+        byHand: 'tower',
         lastSeenAt: 1699990000000,
       },
     ],
@@ -57,6 +61,7 @@ test('serializeFleetCache keeps only non-secret machine fields and hydrateFleetC
   assert.equal(hydrated.machines[1].status, 'offline');
   assert.equal(hydrated.machines[1].asking, false);
   assert.equal(hydrated.machines[1].canWake, true);
+  assert.equal(hydrated.machines[1].byHand, 'tower');
   assert.equal(hydrated.machines[1].lastSeenAt, 1699990000000);
 
   // Different node does not reuse another node's cached fleet.
@@ -129,6 +134,21 @@ test('refreshFleetProgressive keeps previously-off machines offline without aski
   });
   assert.deepEqual(pinged, ['laptop']);
   assert.ok(seenStatuses.every((s) => s === 'offline'));
+
+  // One that is waking is looked for each time, also where machines that are off are not.
+  for (const checkOffline of [true, false]) {
+    pinged.length = 0;
+    await refreshFleetProgressive({
+      link,
+      localNode: 'tower',
+      initialMachines: hydrated.machines,
+      checkOffline,
+      waking: new Set(['laptop']),
+      now: () => t0 + 30_000,
+      onUpdate() {},
+    });
+    assert.deepEqual(pinged, ['laptop']);
+  }
 });
 
 test('refreshFleetProgressive shows local node first, pings once per remote, and skips detail calls for offline machines', async () => {
@@ -235,6 +255,191 @@ test('refreshFleetProgressive shows local node first, pings once per remote, and
     callsForDead.map((c) => c.tool),
     ['fleet.ping'],
   );
+});
+
+const silence = { code: 'unreachable', message: 'Did not answer.' };
+const known = (name, more = {}) => ({
+  name, status: 'answering', reachable: true, lastSeenAt: 1, sys: { os: { family: 'linux' } }, thisNode: name === 'tower', ...more,
+});
+/** A link whose machines answer only while `up` names them. With `app`, each can be asked by itself. */
+function partlyUp(up, { app = false } = {}) {
+  return {
+    kind: app ? 'app' : 'http',
+    async call(tool, args = {}, { on = null } = {}) {
+      if (!up.has('tower') && (!app || !on || on === 'tower')) throw silence;
+      if (tool === 'fleet.list') return { node: 'tower', machines: ['tower', 'pi', 'nas'].map((name) => ({ name, this_node: name === 'tower' })) };
+      if (tool === 'fleet.ping') return { results: [{ machine: args.machines[0], reachable: up.has(args.machines[0]), error: silence }] };
+      if (on && !up.has(on)) throw silence;
+      if (tool === 'sys.info') return { os: { family: 'linux' } };
+      if (tool === 'job.list') return { jobs: [] };
+      return {};
+    },
+  };
+}
+const states = (snap) => snap.machines.map((m) => `${m.name} ${m.reachable ? 'on' : m.status}`).sort();
+
+test('a device that reaches nothing keeps what it knew, says so, and sees every machine again at the next answer', async () => {
+  for (const app of [false, true]) {
+    const up = new Set();
+    const link = partlyUp(up, { app });
+    let last = null;
+    const before = [known('tower'), known('pi', { canWake: true }), known('nas', { byHand: 'tower' })];
+    await assert.rejects(
+      refreshFleetProgressive({ link, localNode: 'tower', initialMachines: before, onUpdate: (snap) => { last = snap; } }),
+      { code: 'unreachable', message: 'No machine can be reached right now.', details: { reason: 'cut_off' } },
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    assert.deepEqual(states(last), ['nas on', 'pi on', 'tower on']);
+    assert.equal(last.heard, false);
+    // They were on, and nobody hears them now.
+    assert.ok(last.machines.every((m) => m.unanswered && !isOn(m)));
+    assert.equal(last.machines.find((m) => m.name === 'pi').canWake, true);
+    assert.deepEqual(last.machines.map((m) => m.byHand).sort(), ['', '', 'tower']);
+
+    ['tower', 'pi'].forEach((name) => up.add(name));
+    const back = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines: last.machines });
+    assert.deepEqual(states(back), ['nas offline', 'pi on', 'tower on']);
+    assert.equal(back.heard, true);
+    assert.ok(back.machines.every((m) => !m.unanswered));
+  }
+});
+
+test('in the app, a silent chosen machine does not take the others with it', async () => {
+  const link = partlyUp(new Set(['pi']), { app: true });
+  const settled = await refreshFleetProgressive({
+    link, localNode: 'tower', initialMachines: [known('tower'), known('pi'), known('nas')],
+  });
+  assert.deepEqual(states(settled), ['nas offline', 'pi on', 'tower offline']);
+});
+
+test('in the app, a machine that refuses this device has answered', async () => {
+  const refusal = { code: 'denied', message: 'No.', details: { reason: 'device_removed_or_unknown' } };
+  const link = { kind: 'app', call: (tool, args, { on }) => Promise.reject(on === 'pi' ? refusal : silence) };
+  const settled = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines: [known('tower'), known('pi')] });
+  assert.deepEqual(states(settled), ['pi offline', 'tower offline']);
+  assert.equal(settled.machines.find((m) => m.name === 'pi').error, refusal);
+});
+
+test('a first machine that refuses this device does not hide the others, in the app and in a browser', async () => {
+  const refusal = { code: 'denied', message: 'No.', details: { reason: 'device_removed_or_unknown' } };
+  const initialMachines = [known('tower'), known('pi'), known('nas')];
+  const ofTower = (on) => !on || on === 'tower';
+  const app = partlyUp(new Set(['tower', 'pi']), { app: true });
+  const inApp = await refreshFleetProgressive({
+    link: { ...app, call: (tool, args, options) => (ofTower(options.on) ? Promise.reject(refusal) : app.call(tool, args, options)) },
+    localNode: 'tower', initialMachines,
+  });
+  assert.deepEqual(states(inApp), ['nas offline', 'pi on', 'tower offline']);
+  assert.equal(inApp.error, refusal);
+  assert.equal(inApp.machines.find((m) => m.name === 'tower').error, refusal);
+
+  // There everything goes through tower, so its refusal says nothing about the others.
+  const inBrowser = await refreshFleetProgressive({ link: { kind: 'http', call: () => Promise.reject(refusal) }, localNode: 'tower', initialMachines });
+  assert.deepEqual(inBrowser.machines.map((m) => `${m.name} ${machineStanding(m)}`).sort(), ['nas silent', 'pi silent', 'tower refused']);
+});
+
+test('a machine that never answered is not said to be checked for ever', async () => {
+  const up = new Set();
+  const asked = { name: 'tower', thisNode: true, status: 'asking', reachable: false, asking: true };
+  let last = null;
+  const refresh = () => refreshFleetProgressive({
+    link: partlyUp(up), localNode: 'tower', initialMachines: last?.machines || [asked, { ...asked, name: 'pi', thisNode: false }], onUpdate: (snap) => { last = snap; },
+  });
+  await assert.rejects(refresh());
+  assert.deepEqual(last.machines.map((m) => m.unanswered), [true, true]);
+  await assert.rejects(refresh());
+  assert.deepEqual(last.machines.map((m) => m.unanswered), [true, true]);
+  ['tower', 'pi'].forEach((name) => up.add(name));
+  assert.deepEqual(states(await refresh()), ['nas offline', 'pi on', 'tower on']);
+});
+
+test('a machine nobody hears any more is neither on nor off, and one lost answer changes nothing', async () => {
+  const link = partlyUp(new Set(['tower', 'pi', 'nas']));
+  const { call } = link;
+  let toLose = 0;
+  link.call = (tool, args, options) =>
+    tool === 'fleet.ping' && args.machines[0] === 'pi' && toLose-- > 0 ? Promise.reject(silence) : call(tool, args, options);
+  let machines = [known('tower'), known('pi')];
+  for (const [lost, isHeard] of [[1, true], [2, false], [0, true]]) {
+    toLose = lost;
+    ({ machines } = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines: machines }));
+    assert.deepEqual(states({ machines }), ['nas on', 'pi on', 'tower on']);
+    assert.equal(isOn(machines.find((m) => m.name === 'pi')), isHeard);
+  }
+});
+
+test('refreshFleetProgressive shows a new machine at once and passes newer figures on together', async () => {
+  let load = 10;
+  const names = ['tower', 'pi', 'studio'];
+  const link = {
+    async call(tool, args = {}) {
+      // Every answer arrives on its own, as it does from real machines.
+      await new Promise((r) => setTimeout(r, 1 + Math.random() * 4));
+      if (tool === 'fleet.list') return { node: 'tower', machines: names.map((name) => ({ name, this_node: name === 'tower' })) };
+      if (tool === 'fleet.ping') return { results: [{ machine: args.machines[0], reachable: true, os: 'linux' }] };
+      if (tool === 'sys.info') return { os: { family: 'linux' }, cpu: { usage_pct: load } };
+      if (tool === 'job.list') return { jobs: [] };
+      if (tool === 'power.status') return { system: 'linux', busy: { state: 'idle' } };
+      return { version: '0.1.0' };
+    },
+  };
+  const refresh = async (initialMachines) => {
+    const shown = [];
+    const last = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines, onUpdate: (snap) => shown.push(snap) });
+    assert.equal(shown.at(-1), last);
+    return { shown, last };
+  };
+
+  const first = await refresh([]);
+  const outline = (snap) => snap.machines.map((m) => `${m.name} ${m.status} ${Boolean(m.sys)}`).join();
+  const steps = new Set(first.shown.map(outline));
+  assert.ok(steps.size >= 4, 'each machine appears by itself');
+
+  load = 90;
+  const second = await refresh(first.last.machines);
+  assert.ok(second.shown.length <= 2, `a refresh of known machines drew ${second.shown.length} times`);
+  assert.ok(second.last.machines.every((m) => m.sys.cpu.usage_pct === 90));
+});
+
+test('one lost answer about a new machine does not leave it checking, and the next one shows it', async () => {
+  let isLost = true;
+  const link = partlyUp(new Set(['tower', 'pi']));
+  const { call } = link;
+  link.call = async (tool, args, options) => {
+    if (isLost && tool === 'fleet.ping' && args.machines[0] === 'pi') throw silence;
+    return call(tool, args, options);
+  };
+  const first = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines: [known('tower')] });
+  const pi = first.machines.find((m) => m.name === 'pi');
+  assert.ok(pi.asking && pi.unanswered);
+  isLost = false;
+  const next = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines: first.machines });
+  assert.ok(isOn(next.machines.find((m) => m.name === 'pi')));
+});
+
+test('a machine that was heard a moment ago is asked again at every refresh', async () => {
+  const up = new Set(['tower']);
+  const now = () => 1_700_000_000_000;
+  const refresh = (initialMachines) => refreshFleetProgressive({ link: partlyUp(up), localNode: 'tower', initialMachines, now });
+  const first = await refresh([known('tower'), known('pi', { lastSeenAt: now() - 60_000 }), known('nas', { lastSeenAt: now() - 3_600_000 })]);
+  assert.deepEqual(states(first), ['nas offline', 'pi offline', 'tower on']);
+  ['pi', 'nas'].forEach((name) => up.add(name));
+  assert.deepEqual(states(await refresh(first.machines)), ['nas offline', 'pi on', 'tower on']);
+});
+
+test('the machine shown beside the list stays until it leaves the list', () => {
+  const off = (name) => known(name, { reachable: false, status: 'offline' });
+  const asked = (name) => known(name, { reachable: false, status: 'asking' });
+  let held = pickShown([asked('tower'), known('pi')]);
+  assert.equal(held.name, 'tower', 'a machine that answers first does not take the place');
+  assert.equal(pickShown([off('tower'), known('pi')], held).name, 'pi', 'one that was off from the start gives way');
+  held = pickShown([known('tower'), known('pi')], held);
+  held = pickShown([asked('tower'), known('pi')], held);
+  assert.equal(pickShown([off('tower'), known('pi')], held).name, 'tower');
+  assert.equal(pickShown([known('pi')], held).name, 'pi');
+  held = pickShown([off('tower'), off('pi')]);
+  assert.equal(pickShown([off('tower'), known('pi')], held).name, 'tower', 'waking another one moves nothing');
+  assert.equal(pickShown([]), null);
 });
 
 test('callWithTimeout aborts a slow call independently without hanging', async () => {
@@ -506,15 +711,19 @@ test('pending local node shows one row named This computer until known, then set
   };
 
   // Phase 1: node name cannot be read yet -> one row named "This computer".
-  const firstSnap = await refreshFleetProgressive({
+  let firstSnap = null;
+  await assert.rejects(refreshFleetProgressive({
     link,
     localNode: 'This computer',
     isLocalComputer: true,
     nodeNamePending: true,
     onLocalNodeResolved: (n) => resolvedCallbacks.push(n),
-    onUpdate() {},
+    onUpdate(snap) {
+      firstSnap = snap;
+    },
     now: () => 1700000600000,
-  });
+  }), { code: 'unreachable' });
+  await new Promise((r) => setTimeout(r, 120));
 
   assert.deepEqual(
     firstSnap.machines.map((m) => m.name),

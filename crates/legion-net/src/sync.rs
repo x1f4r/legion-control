@@ -27,7 +27,8 @@ use legion_core::config::{
 };
 use legion_core::policy::{OWNER, Policy};
 use legion_core::{
-    BoxFuture, Ctx, EventSink, NoArgs, Registry, Tool, ToolError, input_schema, parse_args,
+    BoxFuture, Ctx, EventSink, LazySpec, NoArgs, Registry, Tool, ToolError, input_schema,
+    parse_args,
 };
 use legion_os::OsError;
 use legion_os::lock::{FileLock, LockMode};
@@ -121,7 +122,7 @@ pub(crate) fn register(registry: &mut Registry, fleet: Fleet) {
 }
 
 struct SyncTool<A, O, F> {
-    spec: ToolSpec,
+    spec: LazySpec,
     fleet: Fleet,
     handler: F,
     types: PhantomData<fn(A) -> O>,
@@ -138,12 +139,7 @@ where
 {
     fn new(name: &str, effect: Effect, description: &str, fleet: Fleet, handler: F) -> Self {
         Self {
-            spec: ToolSpec {
-                name: name.to_owned(),
-                description: description.to_owned(),
-                effect,
-                input_schema: input_schema::<A>(),
-            },
+            spec: LazySpec::new(name, effect, description, input_schema::<A>),
             fleet,
             handler,
             types: PhantomData,
@@ -161,19 +157,27 @@ where
         + 'static,
 {
     fn spec(&self) -> &ToolSpec {
-        &self.spec
+        self.spec.get()
+    }
+
+    fn name(&self) -> &str {
+        self.spec.name()
+    }
+
+    fn effect(&self) -> Effect {
+        self.spec.effect()
     }
 
     fn call<'a>(&'a self, ctx: &'a Ctx, args: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
-            let parsed = parse_args::<A>(&self.spec.name, args)?;
+            let parsed = parse_args::<A>(self.spec.name(), args)?;
             let out = (self.handler)(&self.fleet, ctx, parsed).await?;
             serde_json::to_value(&out).map_err(|error| {
                 ErrorBody::new(
                     ErrorCode::Internal,
                     format!(
                         "{} returned a result that cannot be written as JSON: {error}.",
-                        self.spec.name
+                        self.spec.name()
                     ),
                 )
             })
@@ -3225,7 +3229,7 @@ async fn apply_one_machine_node_name(
 
 /// Drives borrowed machine-sync futures concurrently on the current task so every remote call
 /// goes straight through [`Fleet::call_remote`] with the caller's live [`Ctx`].
-async fn join_all_concurrent<T>(futures: Vec<BoxFuture<'_, T>>) -> Vec<T> {
+pub(crate) async fn join_all_concurrent<T>(futures: Vec<BoxFuture<'_, T>>) -> Vec<T> {
     let mut pending: Vec<Option<BoxFuture<'_, T>>> = futures.into_iter().map(Some).collect();
     let mut done: Vec<Option<T>> = (0..pending.len()).map(|_| None).collect();
     std::future::poll_fn(|cx| {

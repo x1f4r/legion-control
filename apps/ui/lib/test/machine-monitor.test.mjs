@@ -6,6 +6,7 @@ import {
   ATTENTION_LIVE_MS,
   ATTENTION_PAUSE_MS,
   FULL_TICK_EVERY,
+  HISTORY_WINDOW_MS,
   TICK_PARTS,
   TRACE_POINTS,
   TRACE_WINDOW_MS,
@@ -20,6 +21,8 @@ import {
   describeUnreported,
   diskDisplayName,
   formatAttentionStrip,
+  formatMachineRowState,
+  formatMachineStateLine,
   formatNotReportedLine,
   formatOverviewStateLine,
   formatPendingPower,
@@ -27,17 +30,25 @@ import {
   formatUsedOfTotal,
   gpuDisplayName,
   isOverviewBusy,
+  isMachineOld,
+  machineHeardAt,
+  isSampleCurrent,
   isStorageAlmostFull,
+  isStorageWatched,
   machineAttentionLabel,
+  machineFigures,
+  machineLook,
   mergeSysInfo,
   nextTimedOutStreaks,
   overviewTickPlan,
   programProtection,
   protectionSentence,
+  recordFleetLoad,
   selectBusyPrograms,
   stopConfirmText,
   stopSnapshot,
   storageDisks,
+  traceSpan,
   transientParts,
 } from '../machine-monitor.js';
 
@@ -145,9 +156,74 @@ test('state line leads with Busy above 60 percent of the processor or a graphics
   assert.equal(isOverviewBusy({ cpu: { usage_pct: 60 }, gpus: [{ utilization_pct: 60 }] }), false);
   assert.equal(isOverviewBusy({ cpu: { usage_pct: 61 }, gpus: [] }), true);
   assert.equal(isOverviewBusy({ cpu: { usage_pct: 10 }, gpus: [{ utilization_pct: 65 }] }), true);
-  assert.equal(formatOverviewStateLine({ uptime_s: 3 * 86400, cpu: { usage_pct: 72 } }), 'Busy · on for 3 days');
-  assert.equal(formatOverviewStateLine({ uptime_s: 3 * 86400, cpu: { usage_pct: 12 } }), 'Idle · on for 3 days');
-  assert.equal(formatStaleLine(1_000_000 - 20_000, 1_000_000), 'Not answering · last update 20 s ago');
+  assert.equal(formatOverviewStateLine({ uptime_s: 3 * 86400, cpu: { usage_pct: 72 } }), 'Busy, on for 3 days');
+  assert.equal(formatOverviewStateLine({ uptime_s: 3 * 86400, cpu: { usage_pct: 12 } }), 'Idle, on for 3 days');
+  assert.equal(formatStaleLine(1_000_000 - 20_000, 1_000_000), 'Not answering, updated 20 s ago');
+});
+
+test('a row says one plain thing about its machine', () => {
+  const now = Date.parse('2026-12-20T12:00:00Z');
+  const say = (m, opts) => formatMachineRowState({ name: 'tower', reachable: true, sys: TOWER, jobs: [], busyState: 'idle', ...m }, now, opts);
+  assert.equal(say({ runningJobs: 1 }), '1 thing running');
+  assert.equal(say({ runningJobs: 2, busy: true, busyReasons: ['agents'] }), '2 things running');
+  assert.equal(say({ busy: true, busyReasons: ['agents'] }), 'Busy with agents');
+  assert.match(say({ busy: true, busyReasons: ['agents', 'build', 'sync'] }), /^Busy with agents and 2 more$/);
+  assert.equal(say({ busy: true }), 'Busy');
+  assert.equal(say({}), 'Idle');
+  assert.equal(say({ jobs: null }), 'On', 'it did not say yet what runs there');
+  assert.equal(say({ busyState: null }), 'On');
+  assert.equal(say({ isLocalComputer: true }), 'This computer, idle');
+  assert.equal(say({ isLocalComputer: true, name: 'This computer' }), 'Idle');
+  assert.equal(say({}, { seenAt: now - 180_000 }), 'Updated 3 min ago');
+  const silent = { unanswered: true, lastSeenAt: now - 90_000 };
+  assert.equal(say(silent, { seenAt: now - 38_000 }), 'Not reachable', 'as its head says');
+  assert.equal(say(silent, { seenAt: now - 38_000, saidWhy: true }), 'Updated 38 s ago');
+  assert.equal(say(silent, { saidWhy: true }), 'Updated 2 min ago');
+  assert.equal(say({ unanswered: true }, { saidWhy: true }), '');
+  assert.equal(say({ reachable: false, asking: true }), 'Checking…');
+  const off = { reachable: false, lastSeenAt: '2026-12-06T12:00:00Z' };
+  assert.equal(say(off), '14 days ago');
+  assert.equal(say(off, { wakePending: true }), 'Waking…');
+  assert.equal(say({ reachable: false }), '', 'never seen here: the heading Off says it all');
+  assert.equal(say({ ...off, error: { code: 'denied' } }), 'No access');
+});
+
+test('the state beside a machine title names off, denied, waking and asking machines', () => {
+  const now = Date.parse('2026-12-20T12:00:00Z');
+  const off = { name: 'laptop', reachable: false, lastSeenAt: '2026-12-06T12:00:00Z' };
+  assert.equal(formatMachineStateLine(off, now), 'Off, last on 14 days ago');
+  assert.equal(formatMachineStateLine({ ...off, lastSeenAt: null }, now), 'Off');
+  assert.equal(formatMachineStateLine({ ...off, lastSeenAt: now - 5000 }, now), 'Off');
+  assert.equal(formatMachineStateLine(off, now, { wakePending: true }), 'Waking…');
+  assert.equal(formatMachineStateLine({ ...off, error: { code: 'denied' } }, now), 'No access');
+  assert.equal(formatMachineStateLine({ ...off, asking: true }, now), 'Checking…');
+  assert.equal(formatMachineStateLine({ name: 'tower', reachable: true, sys: TOWER }, now), 'On for 3 days');
+  assert.equal(formatMachineStateLine({ name: 'tower', reachable: true, sys: TOWER, busy: true }, now), 'Busy, on for 3 days');
+});
+
+test('a row keeps its three figures in place and marks the one that needs a look', () => {
+  const pick = (sys) => machineFigures(sys).map((f) => [f.label, f.pct, f.look]);
+  assert.deepEqual(pick(STUDIO), [
+    ['Processor', 12, false],
+    ['Memory', 69, false],
+    ['Storage', 93, true],
+  ]);
+  assert.deepEqual(pick({ cpu: { usage_pct: 5 }, memory: {}, disks: [] }), [
+    ['Processor', 5, false],
+    ['Memory', null, false],
+    ['Storage', null, false],
+  ]);
+  assert.equal(machineFigures(null), null);
+  assert.equal(machineFigures({}), null);
+  // A disk past 90 percent is an amber figure; without the figures it needs the words.
+  assert.equal(machineLook(STUDIO), null);
+  assert.equal(machineLook(STUDIO, { figures: false }), 'Storage 93%');
+  assert.equal(machineLook(TOWER, { figures: false }), 'Storage almost full');
+  assert.equal(machineLook({ cpu: { usage_pct: 5 } }, { figures: false }), null);
+  assert.equal(isStorageWatched({ mount: '/', total: 100e9, available: 10e9 }), true);
+  assert.equal(isStorageWatched({ mount: '/', total: 100e9, available: 20e9 }), false);
+  assert.equal(line(STUDIO, 'disk:/').look, true);
+  assert.equal(line(STUDIO, 'disk:/').amber, false, 'a figure to look at is not yet a sentence in the strip');
 });
 
 // ── Rows ──────────────────────────────────────────────────────────────────────────────────────
@@ -155,17 +231,17 @@ test('state line leads with Busy above 60 percent of the processor or a graphics
 test('a desktop draws processor and graphics traces, bars for capacity, and fans', () => {
   const all = lines(TOWER);
   assert.deepEqual(
-    all.map((l) => [l.id, l.kind, l.label, l.value]),
+    all.map((l) => [l.id, l.kind, l.label, l.value, l.aside ?? null]),
     [
-      ['cpu', 'trace', 'Processor', '34% · 64 °C'],
-      ['memory', 'bar', 'Memory', '10 of 64 GB'],
-      ['gpu:nvidia:0:load', 'trace', 'Graphics', '12% · 41 °C'],
-      ['gpu:nvidia:0:memory', 'bar', 'Graphics memory', '0.5 of 16 GB'],
-      ['disk:/', 'bar', 'Storage', '710 GB free'],
-      ['disk:/mnt/Photos', 'bar', 'Photos', '38 GB free'],
-      ['disk:/mnt/Backup', 'bar', 'Backup', '1.2 TB free'],
-      ['disk:more', 'link', '1 more disk', ''],
-      ['fans', 'plain', 'Fans', '1,150 rpm'],
+      ['cpu', 'trace', 'Processor', '34%', '64 °C'],
+      ['memory', 'bar', 'Memory', '10 of 64 GB', null],
+      ['gpu:nvidia:0:load', 'trace', 'Graphics', '12%', '41 °C'],
+      ['gpu:nvidia:0:memory', 'bar', 'Graphics memory', '0.5 of 16 GB', null],
+      ['disk:/', 'bar', 'Storage', '710 GB free', null],
+      ['disk:/mnt/Photos', 'bar', 'Photos', '38 GB free', null],
+      ['disk:/mnt/Backup', 'bar', 'Backup', '1.2 TB free', null],
+      ['disk:more', 'link', '1 more disk', '', null],
+      ['fans', 'plain', 'Fans', '1,150 rpm', null],
     ],
   );
   assert.equal(line(TOWER, 'cpu').aria, 'Processor, 34 percent, 64 degrees');
@@ -182,7 +258,7 @@ test('a desktop draws processor and graphics traces, bars for capacity, and fans
       ],
     },
   };
-  assert.equal(line(twoFans, 'fans').value, '2 fans · up to 1,150 rpm');
+  assert.equal(line(twoFans, 'fans').value, '2 fans, up to 1,150 rpm');
   assert.equal(line(twoFans, 'fans').aria, '2 fans, up to 1150 revolutions per minute');
   assert.equal(line({ sensors: { fans: [{ chip: 'x', rpm: 0 }] } }, 'fans').aria, 'Fan, stopped');
 });
@@ -190,24 +266,26 @@ test('a desktop draws processor and graphics traces, bars for capacity, and fans
 test('plain mode never shows jargon; technical details add the raw names and figures', () => {
   const jargon = /\b(CPU|RAM|VRAM|PID|process)\b/;
   for (const l of lines(TOWER)) {
-    assert.doesNotMatch(`${l.label} ${l.value} ${l.aria || ''}`, jargon, l.id);
+    assert.doesNotMatch(`${l.label} ${l.value} ${l.aside || ''} ${l.note || ''} ${l.aria || ''}`, jargon, l.id);
     assert.equal(l.tech ?? null, null, `${l.id} has no technical text in plain mode`);
   }
   const tech = lines(TOWER, { technical: true });
   const gpu = tech.find((l) => l.id === 'gpu:nvidia:0:load');
-  assert.equal(gpu.tech, '24 W · fan 30% · RTX 4070');
-  assert.equal(tech.find((l) => l.id === 'cpu').tech, 'load 1.2 · 32 cores');
+  // The card's name and the core count are in About, for everyone.
+  assert.equal(gpu.tech, '24 W, fan 30%');
+  assert.equal(tech.find((l) => l.id === 'cpu').tech, 'load 1.2');
   assert.equal(tech.find((l) => l.id === 'disk:/mnt/Photos').tech, '/mnt/Photos');
 });
 
 test('a Mac shows shared graphics memory without a bar and names what it does not report', () => {
   const mem = line(STUDIO, 'gpu:apple:0:memory');
   assert.equal(mem.kind, 'plain');
-  assert.equal(mem.value, '0.8 GB · shared');
+  assert.equal(mem.value, '0.8 GB');
+  assert.equal(mem.aside, 'shared');
   assert.equal(line(STUDIO, 'cpu').value, '12%');
   assert.equal(line(STUDIO, 'fans'), undefined);
   const items = describeUnreported(STUDIO, { machine: 'studio' });
-  assert.equal(formatNotReportedLine(items, 'studio'), 'Not reported by studio: processor temperature, fan speed');
+  assert.equal(formatNotReportedLine(items), 'Processor temperature, fan speed');
   assert.deepEqual(
     items.map((i) => [i.title, i.sentence]),
     [
@@ -234,7 +312,15 @@ test('a laptop adds battery, and short memory reads as what is left', () => {
       { mount: 'D:\\', total: 1e12, available: 400e9 },
     ],
   };
-  assert.equal(line(laptop, 'battery').value, '82% · 3 h 10 min left');
+  assert.equal(line(laptop, 'battery').value, '82%');
+  assert.equal(line(laptop, 'battery').note, '3 h 10 min left');
+  assert.equal(line(laptop, 'battery').aria, 'Battery, 82 percent, 3 h 10 min left');
+  const batteryNote = (battery) => line({ battery: { percent: 50, ...battery } }, 'battery').note;
+  assert.equal(batteryNote({ state: 'charging', time_left_s: 3900 }), 'charging, 1 h 5 min left');
+  assert.equal(batteryNote({ state: 'charging' }), 'charging');
+  assert.equal(batteryNote({ state: 'full' }), 'full');
+  assert.equal(batteryNote({ on_ac: true }), 'plugged in');
+  assert.equal(batteryNote({}), null);
   assert.equal(line(laptop, 'battery').amber, false);
   assert.equal(line(laptop, 'memory').value, '0.5 GB left');
   assert.equal(line(laptop, 'memory').amber, true);
@@ -264,6 +350,7 @@ test('two cards are labelled by name, and a card with no figures is not drawn', 
   assert.equal(all.find((l) => l.id === 'gpu:drm:card1:memory').label, 'Radeon 780M memory');
   assert.ok(!all.some((l) => l.id.startsWith('gpu:drm:card2')));
   assert.equal(formatOverviewStateLine(sys), 'Busy');
+  assert.equal(formatOverviewStateLine(null), 'On', 'nothing is known yet');
 });
 
 test('built-in graphics the node names only by maker reads as built-in graphics, with no bar', () => {
@@ -278,7 +365,9 @@ test('built-in graphics the node names only by maker reads as built-in graphics,
   const mem = all.find((l) => l.id === 'gpu:drm:card1:memory');
   assert.equal(mem.kind, 'plain');
   assert.equal(mem.pct, undefined);
-  assert.match(mem.value, /· shared$/);
+  assert.equal(mem.aside, 'shared');
+  assert.equal(all.find((l) => l.id === 'gpu:nvidia:0:load').label, 'RTX 5080', 'without the maker and the family');
+  assert.equal(all.find((l) => l.id === 'gpu:nvidia:0:memory').label, 'RTX 5080 memory');
   assert.equal(gpuDisplayName({ name: 'Intel GPU', memory_shared: true }, 1), 'Built-in graphics');
   assert.equal(gpuDisplayName({ name: 'GPU', memory_shared: true }, 1), 'Built-in graphics');
   assert.equal(gpuDisplayName({ memory_shared: true }, 1), 'Built-in graphics');
@@ -306,6 +395,8 @@ test('hot parts, full storage and short memory make amber rows and the attention
   assert.equal(formatAttentionStrip(items), 'Processor running hot and 1 more');
   assert.equal(formatAttentionStrip(attentionItems(buildOverviewRows(TOWER))), 'Storage almost full on Photos');
   assert.equal(formatAttentionStrip([]), null);
+  const bothHot = { cpu: { temperature_c: 90 }, gpus: [{ name: 'RTX 4070', temperature_c: 88 }] };
+  assert.equal(formatAttentionStrip(attentionItems(buildOverviewRows(bothHot))), 'Processor and graphics running hot');
 });
 
 // ── Storage ───────────────────────────────────────────────────────────────────────────────────
@@ -352,8 +443,8 @@ test('the not-reported line keeps the node order, lists three, then counts the r
   };
   const items = describeUnreported(nas, { machine: 'nas' });
   assert.equal(
-    formatNotReportedLine(items, 'nas'),
-    'Not reported by nas: processor temperature, graphics load, graphics memory and 2 more',
+    formatNotReportedLine(items),
+    'Processor temperature, graphics load, graphics memory and 2 more',
   );
   assert.deepEqual(
     items.map((i) => i.sentence),
@@ -366,7 +457,7 @@ test('the not-reported line keeps the node order, lists three, then counts the r
     ],
   );
   assert.equal(items[1].tech, 'nvidia-smi was not found.');
-  assert.equal(formatNotReportedLine([], 'nas'), null);
+  assert.equal(formatNotReportedLine([]), null);
   const win = { os: { family: 'windows' }, unreported: [{ part: 'fans', reason: 'not_exposed' }] };
   assert.equal(describeUnreported(win, { machine: 'laptop' })[0].sentence, 'Windows does not share this with apps like Legion.');
   const gpuFan = { gpus: [{ name: 'RTX', fan_pct: 30 }], unreported: [{ part: 'fans', reason: 'no_sensor' }] };
@@ -460,8 +551,8 @@ test('a part that has no sensor stays named while its probe is busy for a moment
   const merged = mergeSysInfo(before, tick, TICK_PARTS, { carry: transientParts(tick.unreported, streaks) });
   assert.deepEqual(merged.unreported, [{ part: 'fans', reason: 'no_sensor' }]);
   assert.equal(
-    formatNotReportedLine(describeUnreported(merged, { machine: 'tower', timedOutStreaks: streaks }), 'tower'),
-    'Not reported by tower: fan speed',
+    formatNotReportedLine(describeUnreported(merged, { machine: 'tower', timedOutStreaks: streaks })),
+    'Fan speed',
   );
   // Busy three times in a row is a gap of its own, and says so.
   let three = null;
@@ -609,7 +700,13 @@ test('traces keep 24 points from the last two minutes for the three latest machi
 });
 
 test('trace geometry puts the newest sample at the right edge and never bridges a gap', () => {
-  assert.deepEqual(buildTraceGeometry([]), { lines: [], areas: [], dotY: null });
+  assert.deepEqual(buildTraceGeometry([]), {
+    lines: [],
+    areas: [],
+    gaps: [[0, 100]],
+    dotX: null,
+    dotY: null,
+  });
   const one = buildTraceGeometry([{ t: 0, v: 50, gapMs: 15_000 }]);
   assert.deepEqual(one.lines, ['M95.83,14L100,14'], 'a first sample is a short level stroke into the dot');
   assert.deepEqual(one.areas, []);
@@ -627,6 +724,76 @@ test('trace geometry puts the newest sample at the right edge and never bridges 
     { t: 5_000, v: 0 },
   ]);
   assert.match(full.lines[0], /,2L100,26$/, 'y runs from 0 to 100 percent inside the inset');
+});
+
+test('a trace names the time it saw nothing in: before, between and after its samples', () => {
+  const at = (list) => list.map((s) => ({ t: s * 1000, v: 50, gapMs: 15_000 }));
+  assert.deepEqual(buildTraceGeometry(at([0, 60, 120])).gaps.length, 2);
+  const middle = buildTraceGeometry(at([0, 5, 10, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120]));
+  assert.deepEqual(middle.gaps, [[8.33, 50]], 'the line starts at the left edge and breaks once');
+  assert.equal(middle.dotX, 100);
+  const late = buildTraceGeometry(at([60, 65, 70]), { nowMs: 72_000 });
+  assert.equal(late.dotX, 100, 'a sample that is still current sits at the edge');
+  const old = buildTraceGeometry(at([0, 5, 10]), { nowMs: 70_000 });
+  assert.equal(old.dotX, 50, 'an old one stays where it was');
+  assert.deepEqual(old.gaps.at(-1), [50, 100], 'and the time since is a gap');
+});
+
+test('traces side by side share one stretch of time, from two minutes up to ten', () => {
+  const series = (from, to) => [from, to].map((t) => ({ t: t * 1000, v: 1, gapMs: 15_000 }));
+  assert.equal(traceSpan([], 0), TRACE_WINDOW_MS);
+  assert.equal(traceSpan([series(0, 30)], 30_000), TRACE_WINDOW_MS);
+  assert.equal(traceSpan([series(0, 300), series(200, 300)], 300_000), 300_000);
+  assert.equal(traceSpan([series(0, 5_000)], 5_000_000), HISTORY_WINDOW_MS);
+  assert.equal(traceSpan([series(0, 100)], 200_000), 200_000, 'an old trace reaches from its start to now');
+});
+
+test('a fleet refresh adds one sample per reply, however often it is seen', () => {
+  const store = createTraceStore({ maxMachines: 200, windowMs: HISTORY_WINDOW_MS, maxPoints: 180 });
+  const sys = { cpu: { usage_pct: 30 }, gpus: [{ id: 'nvidia:0', utilization_pct: 12 }, { name: 'no load' }] };
+  const fleet = [
+    { name: 'tower', reachable: true, sys },
+    { name: 'laptop', reachable: false, sys: { cpu: { usage_pct: 1 } } },
+    { name: 'pi', reachable: true, sys: null },
+  ];
+  recordFleetLoad(fleet, { refreshMs: 10_000, at: 1_000, store });
+  recordFleetLoad(fleet, { refreshMs: 10_000, at: 2_000, store });
+  assert.deepEqual(store.machines(), ['tower'], 'a machine that did not answer has no load');
+  assert.deepEqual(store.get('tower', 'cpu', 2_000), [{ t: 1_000, v: 30, gapMs: 30_000 }]);
+  assert.equal(store.get('tower', 'gpu:nvidia:0', 2_000).length, 1);
+  recordFleetLoad([{ ...fleet[0], sys: { ...sys } }], { refreshMs: 10_000, at: 11_000, store });
+  assert.equal(store.get('tower', 'cpu', 11_000).length, 2);
+  const [, last] = store.get('tower', 'cpu', 11_000);
+  assert.equal(isSampleCurrent(last, 41_000), true);
+  assert.equal(isSampleCurrent(last, 42_000), false, 'three missed refreshes');
+  // "Only when you refresh": a figure is not old just because nothing asks.
+  recordFleetLoad([{ ...fleet[0], sys: { ...sys } }], { refreshMs: 0, at: 50_000, store });
+  assert.equal(isSampleCurrent(store.get('tower', 'cpu', 50_000).at(-1), 110_000), true);
+});
+
+test('a sample from an open Overview ends no wait that the refresh before it allowed', () => {
+  const store = createTraceStore();
+  store.push('tower', 'cpu', 0, 10, 180_000);
+  store.push('tower', 'cpu', 5_000, 10, 15_000);
+  const newest = store.get('tower', 'cpu').at(-1);
+  assert.equal(isSampleCurrent(newest, 180_000), true);
+  assert.equal(isSampleCurrent(newest, 180_001), false);
+});
+
+test('the figures shown of a machine are as old as its newest sample, and old once that is', () => {
+  const store = createTraceStore({ windowMs: HISTORY_WINDOW_MS });
+  const tower = { name: 'tower', reachable: true, lastSeenAt: 20_000 };
+  store.push('tower', 'cpu', 10_000, 30, 15_000);
+  assert.equal(machineHeardAt(tower, { store }), 10_000, 'an answer without figures makes them no newer');
+  assert.equal(machineHeardAt(tower, { store, freshAt: 30_000 }), 30_000);
+  assert.equal(isMachineOld(tower, 25_000, { store }), false);
+  assert.equal(isMachineOld(tower, 26_000, { store }), true);
+  assert.equal(isMachineOld({ ...tower, unanswered: true }, 11_000, { store }), true);
+
+  store.get('tower', 'cpu', 10_001 + HISTORY_WINDOW_MS); // the sample has gone by then
+  assert.equal(machineHeardAt(tower, { store }), 20_000);
+  assert.equal(isMachineOld(tower, 20_001 + HISTORY_WINDOW_MS, { store }), true, 'and is not taken for a fresh one');
+  assert.equal(isMachineOld({ name: 'pi', reachable: true, lastSeenAt: null }, 1e9, { store }), false);
 });
 
 // ── Polling ───────────────────────────────────────────────────────────────────────────────────
@@ -715,6 +882,50 @@ test('the poller never overlaps, goes stale after 15 s, and asks nothing while h
   assert.equal(state.calls.length, 4, 'coming back asks once, even when told twice');
   poller.stop();
   assert.equal(clock.pending(), 0);
+});
+
+test('a minute of live values wakes the page for the ticks and little else', async () => {
+  const clock = createFakeClock();
+  let wakes = 0;
+  const counting = {
+    ...clock,
+    setTimeout: (fn, ms) =>
+      clock.setTimeout(() => {
+        wakes += 1;
+        fn();
+      }, ms),
+  };
+  const { poller, state } = makePoller(counting, { answer: () => true });
+  poller.start({ immediate: true });
+  await clock.advance(60_000);
+  assert.equal(state.calls.length, 13);
+  assert.ok(wakes <= 20, `${wakes} wake-ups`);
+
+  // Back from relaxed to live, a machine that stops answering is old after the live limit again.
+  await clock.advance(140_000);
+  assert.equal(poller.getState().mode, 'relaxed');
+  state.input = clock.now();
+  poller.noteInput();
+  await clock.advance(5_000);
+  assert.equal(poller.getState().mode, 'live');
+  assert.equal(poller.getState().stale, false);
+  poller.stop();
+  assert.equal(clock.pending(), 0);
+});
+
+test('a machine that goes quiet right after relaxing ends is shown as old within seconds', async () => {
+  const clock = createFakeClock();
+  let quiet = false;
+  const { poller, state } = makePoller(clock, { answer: () => (quiet ? new Promise(() => {}) : true) });
+  poller.start({ immediate: true });
+  await clock.advance(200_000);
+  assert.equal(poller.getState().mode, 'relaxed');
+  quiet = true;
+  state.input = clock.now();
+  poller.noteInput();
+  await clock.advance(16_000);
+  assert.equal(poller.getState().stale, true);
+  poller.stop();
 });
 
 test('the poller relaxes after three idle minutes, pauses after fifteen, and wakes on input', async () => {

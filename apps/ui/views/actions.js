@@ -1,344 +1,138 @@
-// Actions screen: plain-word tiles grouped by task, Which machine? step, and technical All tools door.
+// The screens behind `#/actions`: the "Jump to" index as a page, one action with its machine still
+// to choose, and, in technical mode, every tool.
 
-import { html, useMemo, useState } from '../vendor/preact-htm.js';
-import { buildActionGroups, findActionById } from '../lib/actions.js';
-import { formatMachineStatusPhrase } from '../lib/activity.js';
+import { html } from '../vendor/preact-htm.js';
+import { findActionById } from '../lib/actions.js';
+import { machineStanding } from '../lib/activity.js';
+import { NOT_SAID } from '../lib/capabilities.js';
+import { machineDot } from '../lib/fleet.js';
+import { formatMachineStateLine } from '../lib/machine-monitor.js';
 import { routeHref } from '../lib/route.js';
-import { describePowerConfirm } from '../lib/schema.js';
-import { Icon } from '../icons.js';
-import { Notice } from './common.js';
-import { ToolDetail, ToolsView } from './tools.js';
+import { mayWake } from '../lib/wake.js';
+import { CutOff, Loading, Notice, useCutOff } from './common.js';
+import { JumpPage } from './jump.js';
+import { TAB_LABELS } from './machine.js';
+import { NoTools, ToolDetail, ToolsView } from './tools.js';
 
-const taskIcon = {
-  sleep: 'timer', wake: 'power', restart: 'refresh', shutdown: 'power', browse: 'files', copy: 'copy',
-  command: 'actions', update: 'download', projects: 'archive', services: 'gear', ping: 'activity', 'add-machine': 'link',
-};
+/**
+ * The machines an action can run on, and whether others are still asked (`isAsking`). `hrefFor` makes
+ * a row a link, otherwise it calls `onPick`.
+ */
+function MachinePicker({ machines, isAsking, hrefFor = null, onPick, emptyText }) {
+  const cutOff = useCutOff();
+  if (machines.length === 0) {
+    if (isAsking) return html`<${Loading} label="Checking machines" />`;
+    return cutOff ? html`<${CutOff} />` : html`<div class="empty">${emptyText}</div>`;
+  }
+  return html`
+    <div class="list picker">
+      ${machines.map((m) => {
+        const row = html`
+          <span
+            class=${machineDot(m)}
+            aria-hidden="true"
+          ></span>
+          <span class="body">
+            <span class="title"><bdi>${m.name}</bdi></span>
+            <span class="sub">${formatMachineStateLine(m)}</span>
+          </span>
+        `;
+        return hrefFor && m.reachable
+          ? html`<a key=${m.name} class="row" href=${hrefFor(m)}>${row}</a>`
+          : html`<button type="button" key=${m.name} class="row" onClick=${() => onPick(m)}>${row}</button>`;
+      })}
+    </div>
+  `;
+}
 
 function ActionDetail({
   action,
   snapshot,
   nodeInfo,
   link,
-  folderChanges = null,
+  folderChanges,
   allowedSet,
+  capsStore,
+  allowedOnMachine,
   technical,
+  onPower,
   onRequestConfirm,
   onEnsureAwake,
-  onWakeSent,
-  onRefreshFleet,
 }) {
-  const [pickedMachine, setPickedMachine] = useState(null);
-  const [resultMsg, setResultMsg] = useState(null);
-  const [error, setError] = useState(null);
   const machines = snapshot?.machines || [];
-  const localNode = nodeInfo?.node || 'this node';
-  const canWake = allowedSet ? allowedSet.has('power.wake') : false;
+  const allowedHere = (m) => m.reachable && allowedOnMachine(m.name);
+  const on = machines.filter((m) => m.reachable && (allowedHere(m)?.has(action?.tool) ?? true));
+  const wakeable = machines.filter((m) => machineStanding(m) === 'off' && mayWake(m, allowedSet));
+  const isAsking = !snapshot || machines.some((m) => machineStanding(m) === 'asking' || allowedHere(m) === NOT_SAID);
+  // That some are on and refuse is no reason to say that none is.
+  const noneText = machines.some((m) => m.reachable) ? 'No machine lets this device do that.' : 'No machine is on.';
 
-  if (!action) {
-    return html`<div class="empty">That action is not available here.</div>`;
-  }
+  if (!action) return html`<div class="empty">That action is not available here.</div>`;
+  if (!action.allowed) return html`<${Notice} kind="neutral" title=${`${action.reason}.`} />`;
 
-  if (!action.allowed) {
+  if (action.kind === 'wake') {
     return html`
-      <${Notice}
-        kind="warn"
-        title=${`${action.title} is not allowed on this device.`}
-        hint=${action.reason}
+      <${MachinePicker}
+        machines=${wakeable}
+        isAsking=${isAsking}
+        onPick=${(m) => onPower(m, { tool: action.tool, args: { machine: m.name } })}
+        emptyText="No machine that is off can be woken."
       />
     `;
   }
 
-  // Machine-tab actions (Browse, Command, Projects, Services): pick which answering (or off wakeable) machine, then open its tab.
-  if (action.mode === 'machine-tab') {
-    const candidates = machines.filter((m) => m.reachable);
-    const wakeableOff = canWake ? machines.filter((m) => !m.reachable && m.canWake) : [];
-    const wakeKind =
-      action.machineTab === 'files'
-        ? 'files'
-        : action.machineTab === 'command'
-          ? 'command'
-          : 'action';
+  if (action.kind === 'power') {
     return html`
-      <div>
-        <p class="lede">Choose a machine for ${action.title.toLowerCase()}.</p>
-        ${candidates.length === 0 && wakeableOff.length === 0
-          ? html`<div class="empty">No machines are on right now.</div>`
-          : html`
-              ${candidates.length > 0
-                ? html`
-                    <p class="label">Which machine?</p>
-                    <div class="list">
-                      ${candidates.map(
-                        (m) => html`
-                          <a
-                            key=${m.name}
-                            class="row"
-                            href=${routeHref({
-                              section: 'machines',
-                              machine: m.name,
-                              tab: action.machineTab,
-                            })}
-                          >
-                            <span class=${m.busy ? 'dot busy' : 'dot'} aria-hidden="true"></span>
-                            <span class="body">
-                              <span class="title mono">${m.name}</span>
-                              <span class="sub">${formatMachineStatusPhrase(m)}</span>
-                            </span>
-                            <span class="chev" aria-hidden="true">›</span>
-                          </a>
-                        `,
-                      )}
-                    </div>
-                  `
-                : null}
-              ${wakeableOff.length > 0
-                ? html`
-                    <p class="label">Off</p>
-                    <div class="list">
-                      ${wakeableOff.map((m) => {
-                        const destHref = routeHref({
-                          section: 'machines',
-                          machine: m.name,
-                          tab: action.machineTab,
-                        });
-                        return html`
-                          <button
-                            type="button"
-                            key=${m.name}
-                            class="row off"
-                            onClick=${() => {
-                              if (onEnsureAwake) {
-                                const continueLabel =
-                                  action.machineTab === 'files'
-                                    ? 'open its files'
-                                    : action.machineTab === 'command'
-                                      ? `open Command on ${m.name}`
-                                      : `open ${action.title.toLowerCase()} on ${m.name}`;
-                                onEnsureAwake(m, {
-                                  kind: wakeKind,
-                                  label: continueLabel,
-                                  onContinue: () => {
-                                    window.location.hash = destHref;
-                                  },
-                                });
-                              } else {
-                                window.location.hash = destHref;
-                              }
-                            }}
-                          >
-                            <span class="dot off" aria-hidden="true"></span>
-                            <span class="body">
-                              <span class="title mono">${m.name}</span>
-                              <span class="sub">${formatMachineStatusPhrase(m)}</span>
-                            </span>
-                            <span class="chev" aria-hidden="true">›</span>
-                          </button>
-                        `;
-                      })}
-                    </div>
-                  `
-                : null}
-            `}
-      </div>
+      <${MachinePicker}
+        machines=${on}
+        isAsking=${isAsking}
+        onPick=${(m) => {
+          // Which system to start is a choice of its own, made in the machine's power menu.
+          if (action.id === 'restart' && m.power?.targets?.length > 0) {
+            window.location.hash = routeHref({ section: 'machines', machine: m.name, power: true });
+          } else {
+            onPower(m, { tool: action.tool, args: {} });
+          }
+        }}
+        emptyText=${noneText}
+      />
     `;
   }
 
-  // Wake: pick an off wakeable machine and confirm through the shared wake sheet.
-  if (action.id === 'wake') {
-    const wakeable = machines.filter((m) => !m.reachable && m.canWake);
+  if (action.kind === 'tab') {
+    const hrefFor = (m) => routeHref({ section: 'machines', machine: m.name, tab: action.tab });
     return html`
-      <div>
-        ${error ? html`<${Notice} error=${error} />` : null}
-        ${resultMsg ? html`<div class="notice"><strong>${resultMsg}</strong></div>` : null}
-        ${wakeable.length === 0
-          ? html`<div class="empty">No off machines with Wake-on-LAN right now.</div>`
-          : html`
-              <p class="label">Which machine?</p>
-              <div class="list">
-                ${wakeable.map(
-                  (m) => html`
-                    <button
-                      type="button"
-                      key=${m.name}
-                      class="row"
-                      onClick=${() => {
-                        if (onEnsureAwake) {
-                          onEnsureAwake(m, {
-                            kind: 'wake',
-                            immediate: true,
-                            forgettable: true,
-                            onContinue: () => {
-                              setResultMsg(`${m.name} is on.`);
-                              if (onRefreshFleet) onRefreshFleet();
-                            },
-                          });
-                        }
-                      }}
-                    >
-                      <span class="dot off" aria-hidden="true"></span>
-                      <span class="body">
-                        <span class="title mono">${m.name}</span>
-                        <span class="sub">${formatMachineStatusPhrase(m)}</span>
-                      </span>
-                      <span class="btn small">Wake</span>
-                    </button>
-                  `,
-                )}
-              </div>
-            `}
-      </div>
+      <${MachinePicker}
+        machines=${[...on, ...wakeable]}
+        isAsking=${isAsking}
+        hrefFor=${hrefFor}
+        onPick=${(m) =>
+          onEnsureAwake(m, {
+            kind: 'screen',
+            label: `open ${TAB_LABELS[action.tab]} on ${m.name}`,
+            onContinue: () => {
+              window.location.hash = hrefFor(m);
+            },
+          })}
+        emptyText=${noneText}
+      />
     `;
   }
 
-  // On-machine power / tool actions (Sleep, Restart, Shut down, Update Legion).
-  if (action.targetFilter === 'on' && !pickedMachine) {
-    const candidates = machines.filter((m) => m.reachable);
-    const isPower = action.tool.startsWith('power.');
-    const wakeableOff = !isPower && canWake ? machines.filter((m) => !m.reachable && m.canWake) : [];
-    return html`
-      <div>
-        ${error ? html`<${Notice} error=${error} />` : null}
-        ${resultMsg ? html`<div class="notice"><strong>${resultMsg}</strong></div>` : null}
-        <p class="lede">${action.summary}.</p>
-        ${candidates.length === 0 && wakeableOff.length === 0
-          ? html`<div class="empty">No machines are on right now.</div>`
-          : html`
-              ${candidates.length > 0
-                ? html`
-                    <p class="label">Which machine?</p>
-                    <div class="list">
-                      ${candidates.map(
-                        (m) => html`
-                          <button
-                            type="button"
-                            key=${m.name}
-                            class="row"
-                            onClick=${() => {
-                              if (isPower && action.tool !== 'power.restart') {
-                                const on = m.name;
-                                const liveJobs = Array.isArray(m.jobs) ? m.jobs : [];
-                                const copy = describePowerConfirm(
-                                  action.tool,
-                                  m.name,
-                                  {},
-                                  liveJobs,
-                                  m.busyReasons || [],
-                                );
-                                onRequestConfirm({
-                                  title: copy.title,
-                                  summary: copy.summary,
-                                  jobs: liveJobs,
-                                  tool: action.tool,
-                                  targetName: m.name,
-                                  args: {},
-                                  effect: 'power',
-                                  confirmLabel: copy.confirmLabel,
-                                  canDryRun: true,
-                                  async onDryRun() {
-                                    return link.call(action.tool, { dry_run: true }, { on });
-                                  },
-                                  async onConfirm() {
-                                    setError(null);
-                                    try {
-                                      await link.call(action.tool, { dry_run: false }, { on });
-                                      setResultMsg(`${action.title} scheduled on ${m.name}.`);
-                                      if (onRefreshFleet) onRefreshFleet();
-                                    } catch (err) {
-                                      setError(err);
-                                    }
-                                  },
-                                });
-                              } else if (action.tool === 'power.restart') {
-                                window.location.hash = routeHref({
-                                  section: 'machines',
-                                  machine: m.name,
-                                  tab: 'power',
-                                });
-                              } else {
-                                setPickedMachine(m.name);
-                              }
-                            }}
-                          >
-                            <span class=${m.busy ? 'dot busy' : 'dot'} aria-hidden="true"></span>
-                            <span class="body">
-                              <span class="title mono">${m.name}</span>
-                              <span class="sub">${formatMachineStatusPhrase(m)}</span>
-                            </span>
-                            <span class="chev" aria-hidden="true">›</span>
-                          </button>
-                        `,
-                      )}
-                    </div>
-                  `
-                : null}
-              ${wakeableOff.length > 0
-                ? html`
-                    <p class="label">Off</p>
-                    <div class="list">
-                      ${wakeableOff.map(
-                        (m) => html`
-                          <button
-                            type="button"
-                            key=${m.name}
-                            class="row off"
-                            onClick=${() => {
-                              if (onEnsureAwake) {
-                                onEnsureAwake(m, {
-                                  kind: 'action',
-                                  label: `run ${action.title}`,
-                                  onContinue: () => setPickedMachine(m.name),
-                                });
-                              } else {
-                                setPickedMachine(m.name);
-                              }
-                            }}
-                          >
-                            <span class="dot off" aria-hidden="true"></span>
-                            <span class="body">
-                              <span class="title mono">${m.name}</span>
-                              <span class="sub">${formatMachineStatusPhrase(m)}</span>
-                            </span>
-                            <span class="chev" aria-hidden="true">›</span>
-                          </button>
-                        `,
-                      )}
-                    </div>
-                  `
-                : null}
-            `}
-      </div>
-    `;
-  }
-
-  // Tool runner (either no target needed, or target picked).
   if (!action.spec) {
-    return html`<div class="empty">This tool is not available on this node.</div>`;
+    return html`<${NoTools} machines=${machines} capsStore=${capsStore} onEnsureAwake=${onEnsureAwake}>That action is not available here.<//>`;
   }
 
   return html`
-    <div>
-      ${pickedMachine
-        ? html`
-            <div class="result-head">
-              <p class="label">On ${pickedMachine}</p>
-              <button
-                type="button"
-                class="btn small quiet"
-                onClick=${() => setPickedMachine(null)}
-              >
-                Choose another machine
-              </button>
-            </div>
-          `
-        : null}
+    <div class="action-form">
       <${ToolDetail}
-        key=${`${action.spec.name}:${pickedMachine || 'local'}`}
+        key=${action.spec.name}
         tool=${action.spec}
         allowed=${action.allowed}
-        initialTarget=${pickedMachine || 'local'}
+        initialTarget="local"
+        hideTargetPicker=${!technical}
         nodeInfo=${nodeInfo}
         machines=${machines}
-        runningJobs=${snapshot?.runningJobs || []}
         link=${link}
         folderChanges=${folderChanges}
         technical=${technical}
@@ -353,17 +147,19 @@ export function ActionsView({
   route,
   tools,
   allowedSet,
+  capsStore,
+  allowedOnMachine,
   nodeInfo,
   snapshot,
   link,
   folderChanges = null,
   settings,
   wide,
-  query,
+  jumpSource,
+  onJump,
+  onPower,
   onRequestConfirm,
   onEnsureAwake,
-  onWakeSent,
-  onRefreshFleet,
 }) {
   const technical = Boolean(settings?.technical);
 
@@ -373,6 +169,7 @@ export function ActionsView({
         route=${route}
         tools=${tools}
         allowedSet=${allowedSet}
+        capsStore=${capsStore}
         nodeInfo=${nodeInfo}
         snapshot=${snapshot}
         link=${link}
@@ -385,94 +182,23 @@ export function ActionsView({
     `;
   }
 
-  const groups = useMemo(
-    () =>
-      buildActionGroups({
-        tools,
-        allowedSet,
-        whoami: nodeInfo?.whoami,
-        query,
-        technical,
-      }),
-    [tools, allowedSet, nodeInfo?.whoami, query, technical],
-  );
-
-  if (route.action) {
-    const action = findActionById(route.action, tools, allowedSet, nodeInfo?.whoami);
-    return html`
-      <${ActionDetail}
-        key=${route.action}
-        action=${action}
-        snapshot=${snapshot}
-        nodeInfo=${nodeInfo}
-        link=${link}
-        folderChanges=${folderChanges}
-        allowedSet=${allowedSet}
-        technical=${technical}
-        onRequestConfirm=${onRequestConfirm}
-        onEnsureAwake=${onEnsureAwake}
-        onWakeSent=${onWakeSent}
-        onRefreshFleet=${onRefreshFleet}
-      />
-    `;
-  }
+  if (!route.action) return html`<${JumpPage} source=${jumpSource} wide=${wide} onChoose=${onJump} />`;
 
   return html`
-    <div class="action-library">
-      ${groups.length === 0
-        ? query && query.trim()
-          ? html`<div class="empty">Nothing matches "${query.trim()}".</div>`
-          : html`<div class="empty">This device is not allowed to run actions here.</div>`
-        : groups.map(
-            (group) => html`
-              <div key=${group.group}>
-                <p class="label">${group.group}</p>
-                <div class="tiles">
-                  ${group.items.map((item) => {
-                    if (!item.allowed) {
-                      return html`
-                        <div key=${item.id} class="tile na" aria-disabled="true">
-                          <strong><${Icon} name=${taskIcon[item.id]} />${item.title}</strong>
-                          <span>${item.reason}</span>
-                          ${technical ? html`<span class="tile-tool">${item.tool}</span>` : null}
-                        </div>
-                      `;
-                    }
-                    return html`
-                      <a
-                        key=${item.id}
-                        class="tile"
-                        href=${routeHref({ section: 'actions', action: item.id })}
-                      >
-                        <strong><${Icon} name=${taskIcon[item.id]} />${item.title}</strong>
-                        <span>${item.summary}</span>
-                        ${technical ? html`<span class="tile-tool">${item.tool}</span>` : null}
-                      </a>
-                    `;
-                  })}
-                </div>
-              </div>
-            `,
-          )}
-
-      ${technical
-        ? html`
-            <div>
-              <p class="label">Technical</p>
-              <div class="list">
-                <a class="row" href=${routeHref({ section: 'actions', allTools: true })}>
-                  <span class="body">
-                    <span class="title">All tools</span>
-                    <span class="sub">
-                      ${`${(tools || []).length} tools from ${nodeInfo?.node || 'this node'}`}
-                    </span>
-                  </span>
-                  <span class="chev" aria-hidden="true">›</span>
-                </a>
-              </div>
-            </div>
-          `
-        : null}
-    </div>
+    <${ActionDetail}
+      key=${route.action}
+      action=${findActionById(route.action, tools, allowedSet, nodeInfo?.whoami)}
+      snapshot=${snapshot}
+      nodeInfo=${nodeInfo}
+      link=${link}
+      folderChanges=${folderChanges}
+      allowedSet=${allowedSet}
+      capsStore=${capsStore}
+      allowedOnMachine=${allowedOnMachine}
+      technical=${technical}
+      onPower=${onPower}
+      onRequestConfirm=${onRequestConfirm}
+      onEnsureAwake=${onEnsureAwake}
+    />
   `;
 }

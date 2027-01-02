@@ -14,7 +14,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use legion_os::OsError;
@@ -31,20 +31,17 @@ use tokio_util::sync::CancellationToken;
 
 const HELPER_ENV: &str = "LEGION_OS_HELPER_MODE";
 
+/// How long a test waits for something a helper process does. Only a failing test waits this long:
+/// a busy Windows runner can take seconds to start one process.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 fn main() -> ExitCode {
     if let Ok(mode) = env::var(HELPER_ENV) {
         return run_helper(&mode);
     }
 
-    let filter = env::args().skip(1).find(|arg| !arg.starts_with('-'));
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("failed to build tokio test runtime");
-
     type TestFn = fn() -> Pin<Box<dyn Future<Output = ()>>>;
-    let tests: Vec<(&str, TestFn)> = vec![
+    let tests: &[(&str, TestFn)] = &[
         ("run_argv_echo_env_cwd_stdin_and_exit_code", || {
             Box::pin(test_run_argv_echo_env_cwd_stdin_and_exit_code())
         }),
@@ -59,6 +56,9 @@ fn main() -> ExitCode {
         }),
         ("run_live_streaming_and_head_tail_truncation", || {
             Box::pin(test_run_live_streaming_and_head_tail_truncation())
+        }),
+        ("run_keeps_the_output_of_a_program_that_has_ended", || {
+            Box::pin(test_run_keeps_the_output_of_a_program_that_has_ended())
         }),
         ("run_missing_program_returns_typed_error", || {
             Box::pin(test_run_missing_program_returns_typed_error())
@@ -145,35 +145,13 @@ fn main() -> ExitCode {
             || Box::pin(test_macos_is_alive_stays_true_until_killed_child_releases_flock()),
         ),
     ];
-
-    let selected: Vec<(&str, TestFn)> = tests
-        .into_iter()
-        .filter(|(name, _)| filter.as_deref().is_none_or(|f| name.contains(f)))
-        .collect();
-
-    println!("running {} integration tests", selected.len());
-    let mut failures = Vec::new();
-    for (name, test_fn) in selected {
-        let start = Instant::now();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime.block_on(test_fn());
-        }));
-        match outcome {
-            Ok(()) => println!("test {name} ... ok ({:?})", start.elapsed()),
-            Err(_) => {
-                println!("test {name} ... FAILED ({:?})", start.elapsed());
-                failures.push(name);
-            }
-        }
-    }
-
-    if failures.is_empty() {
-        println!("integration test result: ok");
-        ExitCode::SUCCESS
-    } else {
-        eprintln!("failed integration tests: {}", failures.join(", "));
-        ExitCode::FAILURE
-    }
+    legion_testkit::main(tests, |test| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build tokio test runtime");
+        runtime.block_on(test());
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -211,12 +189,12 @@ fn write_current_procid(path: &Path) {
     .expect("failed to write helper ProcessId");
 }
 
-fn wait_for_path_sync(path: &Path, timeout: Duration, what: &str) {
-    let deadline = Instant::now() + timeout;
+fn wait_for_path_sync(path: &Path, what: &str) {
+    let deadline = Instant::now() + PATIENCE;
     while !path.exists() {
         assert!(
             Instant::now() < deadline,
-            "timed out after {timeout:?} waiting for {what} ({})",
+            "timed out after {PATIENCE:?} waiting for {what} ({})",
             path.display()
         );
         std::thread::sleep(Duration::from_millis(15));
@@ -328,7 +306,7 @@ fn helper_spawn_tree(args: &[String]) -> ExitCode {
 
     let mut cmd = Command::new(current_exe());
     cmd.env(HELPER_ENV, "sleep")
-        .arg("30000")
+        .arg("300000")
         .arg(grandchild_id_file)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
@@ -340,7 +318,6 @@ fn helper_spawn_tree(args: &[String]) -> ExitCode {
     let mut child = cmd.spawn().expect("failed to spawn grandchild");
     wait_for_path_sync(
         Path::new(grandchild_id_file),
-        Duration::from_secs(20),
         "grandchild PID file in spawn_tree",
     );
 
@@ -359,7 +336,7 @@ fn helper_spawn_and_exit(args: &[String]) -> ExitCode {
     #[allow(clippy::zombie_processes)]
     let _bg = Command::new(current_exe())
         .env(HELPER_ENV, "sleep")
-        .args(["30000", grandchild_id_file])
+        .args(["300000", grandchild_id_file])
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -368,7 +345,6 @@ fn helper_spawn_and_exit(args: &[String]) -> ExitCode {
 
     wait_for_path_sync(
         Path::new(grandchild_id_file),
-        Duration::from_secs(20),
         "background grandchild PID file in spawn_and_exit",
     );
 
@@ -407,7 +383,6 @@ fn helper_escape_pipes(args: &[String]) -> ExitCode {
 
     wait_for_path_sync(
         Path::new(escaped_id_file),
-        Duration::from_secs(20),
         "escaped grandchild PID file in escape_pipes",
     );
 
@@ -465,13 +440,13 @@ fn helper_detach_worker(args: &[String]) -> ExitCode {
 
     // Wait for the parent process to actually exit so log writes deterministically happen after
     // parent exit without relying on a fixed sleep.
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + PATIENCE;
     while procid::is_alive(&parent_id) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(15));
     }
     assert!(
         !procid::is_alive(&parent_id),
-        "timed out after 20s waiting for detach_parent ({parent_id}) to exit"
+        "timed out after {PATIENCE:?} waiting for detach_parent ({parent_id}) to exit"
     );
 
     let mark = env::var("LEGION_DETACH_MARK").unwrap_or_default();
@@ -578,7 +553,6 @@ fn helper_orphan_root_exit(args: &[String]) -> ExitCode {
 
     wait_for_path_sync(
         Path::new(child_id_file),
-        Duration::from_secs(20),
         "surviving child PID file in orphan_root_exit",
     );
 
@@ -669,7 +643,7 @@ fn helper_env_remove_driver(args: &[String]) -> ExitCode {
             .env_remove("LEGION_DROP_ME")
             .env_removes(["LEGION_DROP_TOO", "LEGION_RESET_ME"])
             .env("LEGION_RESET_ME", "fresh-value")
-            .timeout(Duration::from_secs(10))))
+            .timeout(PATIENCE)))
         .expect("run with env_remove failed");
     assert!(run_out.success());
     let text = run_out.stdout.text;
@@ -703,7 +677,6 @@ fn helper_env_remove_driver(args: &[String]) -> ExitCode {
     let last_line = format!("{DETACH_MARKER_ENV}=");
     let detach_text = rt.block_on(wait_for_detached_file_until(
         &detach_out,
-        Duration::from_secs(20),
         &handle,
         &[&detach_out],
         |content| {
@@ -826,7 +799,6 @@ fn helper_setsid_reparent_mid(args: &[String]) -> ExitCode {
 
     wait_for_path_sync(
         Path::new(grandchild_id_file),
-        Duration::from_secs(20),
         "grandchild PID file in setsid_reparent_mid",
     );
     ExitCode::SUCCESS
@@ -836,8 +808,8 @@ fn helper_setsid_reparent_mid(args: &[String]) -> ExitCode {
 // Integration tests
 // ---------------------------------------------------------------------------
 
-async fn wait_for_file(path: &Path, timeout: Duration) -> String {
-    let deadline = Instant::now() + timeout;
+async fn wait_for_file(path: &Path) -> String {
+    let deadline = Instant::now() + PATIENCE;
     loop {
         if let Ok(content) = fs::read_to_string(path)
             && !content.trim().is_empty()
@@ -853,13 +825,17 @@ async fn wait_for_file(path: &Path, timeout: Duration) -> String {
     }
 }
 
-async fn wait_for_detached_file(
-    path: &Path,
-    timeout: Duration,
-    handle: &DetachHandle,
-    log_paths: &[&Path],
-) -> String {
-    wait_for_detached_file_until(path, timeout, handle, log_paths, |content| {
+/// Waits for a killed process to be gone. `run` sends the kill but does not wait long for its end.
+async fn wait_until_gone(id: &ProcessId) -> bool {
+    let deadline = Instant::now() + PATIENCE;
+    while procid::is_alive(id) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    !procid::is_alive(id)
+}
+
+async fn wait_for_detached_file(path: &Path, handle: &DetachHandle, log_paths: &[&Path]) -> String {
+    wait_for_detached_file_until(path, handle, log_paths, |content| {
         !content.trim().is_empty()
     })
     .await
@@ -871,12 +847,11 @@ async fn wait_for_detached_file(
 /// that needs all of it names what the end looks like.
 async fn wait_for_detached_file_until(
     path: &Path,
-    timeout: Duration,
     handle: &DetachHandle,
     log_paths: &[&Path],
     complete: impl Fn(&str) -> bool,
 ) -> String {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + PATIENCE;
     loop {
         if let Ok(content) = fs::read_to_string(path)
             && complete(&content)
@@ -919,7 +894,7 @@ async fn test_run_argv_echo_env_cwd_stdin_and_exit_code() {
         .env("LEGION_TEST_VAR", "from-test")
         .c_locale()
         .stdin(b"hello stdin".to_vec())
-        .timeout(Duration::from_secs(10)))
+        .timeout(PATIENCE))
     .await
     .unwrap();
 
@@ -948,7 +923,7 @@ async fn test_run_argv_echo_env_cwd_stdin_and_exit_code() {
     let (spec_fail, helper_env_fail) = helper_spec("echo", &["42"]);
     let fail = run(RunOptions::new(spec_fail)
         .envs(helper_env_fail)
-        .timeout(Duration::from_secs(10)))
+        .timeout(PATIENCE))
     .await
     .unwrap();
     assert!(!fail.success());
@@ -983,7 +958,7 @@ async fn test_env_remove_drops_inherited_vars_in_run_and_detach() {
 async fn test_run_shell_string_works_on_platform_shell() {
     let out = run(RunOptions::new(CommandSpec::shell("echo hello-from-shell"))
         .c_locale()
-        .timeout(Duration::from_secs(15)))
+        .timeout(PATIENCE))
     .await
     .unwrap();
     assert!(out.success(), "shell command failed: {out:?}");
@@ -1022,7 +997,7 @@ async fn test_run_live_streaming_and_head_tail_truncation() {
             OutputStream::Stdout => out_sink.lock().unwrap().extend_from_slice(&chunk.bytes),
             OutputStream::Stderr => err_sink.lock().unwrap().extend_from_slice(&chunk.bytes),
         }))
-        .timeout(Duration::from_secs(10)))
+        .timeout(PATIENCE))
     .await
     .unwrap();
 
@@ -1039,6 +1014,26 @@ async fn test_run_live_streaming_and_head_tail_truncation() {
 
     assert_eq!(streamed_out.lock().unwrap().len(), 4000);
     assert_eq!(streamed_err.lock().unwrap().len(), 2000);
+}
+
+/// Whoever takes the output may be slow, and so may a busy machine be with handing it on. What the
+/// program had written before it ended arrives all the same.
+async fn test_run_keeps_the_output_of_a_program_that_has_ended() {
+    let (spec, helper_env) = helper_spec("flood", &["40000", "20000"]);
+    let res = run(RunOptions::new(spec)
+        .envs(helper_env)
+        .on_output(Arc::new(|_| {
+            std::thread::sleep(Duration::from_millis(250));
+        }))
+        .timeout(PATIENCE))
+    .await
+    .unwrap();
+
+    assert!(res.success());
+    assert_eq!(res.stdout.total_bytes, 40_000);
+    assert!(res.stdout.text.ends_with(":TAIL_OUT"));
+    assert_eq!(res.stderr.total_bytes, 20_000);
+    assert!(res.stderr.text.ends_with(":TAIL_ERR"));
 }
 
 async fn test_run_missing_program_returns_typed_error() {
@@ -1060,27 +1055,30 @@ async fn test_run_timeout_kills_direct_child_and_grandchildren() {
     let grandchild_file = dir.path().join("grandchild.pid");
     let grandchild_str = grandchild_file.to_string_lossy().into_owned();
 
-    let timeout = if cfg!(windows) {
-        Duration::from_secs(4)
-    } else {
-        Duration::from_millis(1200)
+    // A busy machine may not have started the grandchild when the time is up, and then there is
+    // nothing to check: try again with more time.
+    let mut timeout = Duration::from_millis(1200);
+    let res = loop {
+        let (spec, helper_env) = helper_spec("spawn_tree", &[&grandchild_str]);
+        let res = run(RunOptions::new(spec)
+            .envs(helper_env)
+            .timeout(timeout)
+            .kill_grace(Duration::from_millis(200)))
+        .await
+        .unwrap();
+        if grandchild_file.exists() || timeout > Duration::from_secs(15) {
+            break res;
+        }
+        timeout *= 4;
     };
-    let (spec, helper_env) = helper_spec("spawn_tree", &[&grandchild_str]);
-    let res = run(RunOptions::new(spec)
-        .envs(helper_env)
-        .timeout(timeout)
-        .kill_grace(Duration::from_millis(200)))
-    .await
-    .unwrap();
 
     assert!(res.timed_out, "expected timeout, got {res:?}");
     assert!(!res.cancelled);
     assert!(!res.success());
 
-    let grandchild_id =
-        parse_procid(&wait_for_file(&grandchild_file, Duration::from_secs(10)).await);
+    let grandchild_id = parse_procid(&wait_for_file(&grandchild_file).await);
     assert!(
-        !procid::is_alive(&grandchild_id),
+        wait_until_gone(&grandchild_id).await,
         "grandchild {grandchild_id} survived timeout"
     );
 }
@@ -1092,6 +1090,8 @@ async fn test_run_cancellation_kills_direct_child_and_grandchildren() {
 
     let token = CancellationToken::new();
     let trigger = token.clone();
+    let cancelled_at = Arc::new(OnceLock::new());
+    let at_cancel = Arc::clone(&cancelled_at);
     let (spec, helper_env) = helper_spec("spawn_tree", &[&grandchild_str]);
     let res = run(RunOptions::new(spec)
         .envs(helper_env)
@@ -1100,25 +1100,26 @@ async fn test_run_cancellation_kills_direct_child_and_grandchildren() {
         .cancel(token)
         .on_output(Arc::new(move |chunk| {
             if String::from_utf8_lossy(&chunk.bytes).contains("READY") {
+                let _ = at_cancel.set(Instant::now());
                 trigger.cancel();
             }
         })))
     .await
     .unwrap();
+    let took = cancelled_at.get().unwrap().elapsed();
 
     assert!(res.cancelled, "expected cancellation, got {res:?}");
     assert!(!res.timed_out);
     assert!(!res.success());
     assert!(
-        res.duration < Duration::from_secs(15),
+        took < Duration::from_secs(15),
         "cancellation took unexpectedly long: {:?}",
-        res.duration
+        took
     );
 
-    let grandchild_id =
-        parse_procid(&wait_for_file(&grandchild_file, Duration::from_secs(10)).await);
+    let grandchild_id = parse_procid(&wait_for_file(&grandchild_file).await);
     assert!(
-        !procid::is_alive(&grandchild_id),
+        wait_until_gone(&grandchild_id).await,
         "grandchild {grandchild_id} survived cancellation"
     );
 }
@@ -1145,10 +1146,9 @@ async fn test_run_escalation_kills_term_ignoring_grandchild() {
     .unwrap();
 
     assert!(res.cancelled);
-    let grandchild_id =
-        parse_procid(&wait_for_file(&grandchild_file, Duration::from_secs(10)).await);
+    let grandchild_id = parse_procid(&wait_for_file(&grandchild_file).await);
     assert!(
-        !procid::is_alive(&grandchild_id),
+        wait_until_gone(&grandchild_id).await,
         "SIGTERM-ignoring grandchild {grandchild_id} survived SIGKILL escalation"
     );
 }
@@ -1161,8 +1161,8 @@ async fn test_run_delivers_single_sigterm_for_graceful_cleanup() {
         let (spec, helper_env) = helper_spec("count_sigterm", &[]);
         let res = run(RunOptions::new(spec)
             .envs(helper_env)
-            .timeout(Duration::from_secs(10))
-            .kill_grace(Duration::from_millis(500))
+            .timeout(PATIENCE)
+            .kill_grace(PATIENCE)
             .cancel(token)
             .on_output(Arc::new(move |chunk| {
                 if String::from_utf8_lossy(&chunk.bytes).contains("READY") {
@@ -1203,15 +1203,14 @@ async fn test_run_dropped_future_kills_grandchildren() {
         .await
         .expect("timed out waiting 20s for spawn_tree READY");
 
-    let grandchild_id =
-        parse_procid(&wait_for_file(&grandchild_file, Duration::from_secs(10)).await);
+    let grandchild_id = parse_procid(&wait_for_file(&grandchild_file).await);
     assert!(procid::is_alive(&grandchild_id));
 
     // Abort the task running `run(...)`, dropping its future mid-flight.
     handle.abort();
     let _ = handle.await;
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + PATIENCE;
     while procid::is_alive(&grandchild_id) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1244,10 +1243,9 @@ async fn test_run_normal_exit_kills_background_grandchild_without_timeout() {
     assert!(!res.cancelled);
     assert_eq!(res.stdout.text.trim(), "DONE");
 
-    let grandchild_id =
-        parse_procid(&wait_for_file(&grandchild_file, Duration::from_secs(10)).await);
+    let grandchild_id = parse_procid(&wait_for_file(&grandchild_file).await);
     assert!(
-        !procid::is_alive(&grandchild_id),
+        wait_until_gone(&grandchild_id).await,
         "background grandchild {grandchild_id} survived after direct child exited"
     );
 }
@@ -1259,6 +1257,8 @@ async fn test_run_does_not_hang_when_escaped_grandchild_keeps_pipes_open() {
 
     let token = CancellationToken::new();
     let trigger = token.clone();
+    let cancelled_at = Arc::new(OnceLock::new());
+    let at_cancel = Arc::clone(&cancelled_at);
     let (spec, helper_env) = helper_spec("escape_pipes", &[&escaped_str]);
     let res = run(RunOptions::new(spec)
         .envs(helper_env)
@@ -1267,20 +1267,22 @@ async fn test_run_does_not_hang_when_escaped_grandchild_keeps_pipes_open() {
         .cancel(token)
         .on_output(Arc::new(move |chunk| {
             if String::from_utf8_lossy(&chunk.bytes).contains("READY") {
+                let _ = at_cancel.set(Instant::now());
                 trigger.cancel();
             }
         })))
     .await
     .unwrap();
+    let took = cancelled_at.get().unwrap().elapsed();
 
     assert!(res.cancelled);
     assert!(
-        res.duration < Duration::from_secs(15),
+        took < Duration::from_secs(15),
         "run() hung waiting on an escaped grandchild's pipes: {:?}",
-        res.duration
+        took
     );
 
-    let escaped_id = parse_procid(&wait_for_file(&escaped_file, Duration::from_secs(10)).await);
+    let escaped_id = parse_procid(&wait_for_file(&escaped_file).await);
     // Clean up the escaped grandchild via kill_tree if it survived (expected on Unix).
     if procid::is_alive(&escaped_id) {
         let report = procid::kill_tree(&escaped_id, Duration::from_millis(200))
@@ -1338,9 +1340,13 @@ async fn test_detach_survives_parent_exit_appends_logs_and_kill_tree_stops_tree(
 
     // Parent has now completely exited; deserialize the persisted DetachHandle and verify the
     // detached worker is alive and finished writing to its logs.
-    let handle_json = wait_for_file(&handle_file, Duration::from_secs(10)).await;
+    let handle_json = wait_for_file(&handle_file).await;
     let handle: DetachHandle =
         serde_json::from_str(&handle_json).expect("failed to deserialize DetachHandle");
+    // `run` keeps the parent in a Job Object that forbids to leave it, as sshd does for a session,
+    // so on Windows this is the test of the route over WMI. The direct one names a Job Object.
+    #[cfg(windows)]
+    assert_eq!(handle.windows_job, None);
     assert!(
         procid::is_alive(&handle.process),
         "detached worker {} did not survive its parent exiting",
@@ -1348,26 +1354,14 @@ async fn test_detach_survives_parent_exit_appends_logs_and_kill_tree_stops_tree(
     );
 
     let subchild_id = parse_procid(
-        &wait_for_detached_file(
-            &subchild_id_file,
-            Duration::from_secs(20),
-            &handle,
-            &[&stdout_log, &stderr_log],
-        )
-        .await,
+        &wait_for_detached_file(&subchild_id_file, &handle, &[&stdout_log, &stderr_log]).await,
     );
     assert!(procid::is_alive(&handle.process));
     assert!(procid::is_alive(&subchild_id));
 
     #[cfg(unix)]
     let setsid_id = parse_procid(
-        &wait_for_detached_file(
-            &setsid_id_file,
-            Duration::from_secs(20),
-            &handle,
-            &[&stdout_log, &stderr_log],
-        )
-        .await,
+        &wait_for_detached_file(&setsid_id_file, &handle, &[&stdout_log, &stderr_log]).await,
     );
 
     let out_log = fs::read_to_string(&stdout_log).unwrap();
@@ -1423,10 +1417,8 @@ async fn test_detach_duplicate_names_get_distinct_scopes_and_isolate_stop() {
         .await
         .unwrap();
 
-    let p1 =
-        parse_procid(&wait_for_detached_file(&id1_file, Duration::from_secs(20), &h1, &[]).await);
-    let p2 =
-        parse_procid(&wait_for_detached_file(&id2_file, Duration::from_secs(20), &h2, &[]).await);
+    let p1 = parse_procid(&wait_for_detached_file(&id1_file, &h1, &[]).await);
+    let p2 = parse_procid(&wait_for_detached_file(&id2_file, &h2, &[]).await);
     assert_eq!(p1, h1.process);
     assert_eq!(p2, h2.process);
     assert!(procid::is_alive(&h1.process));
@@ -1468,10 +1460,8 @@ async fn test_detach_duplicate_names_get_distinct_scopes_and_isolate_stop() {
                 h_no_linger.warnings
             );
         }
-        let p_linger = parse_procid(
-            &wait_for_detached_file(&linger_id_file, Duration::from_secs(20), &h_no_linger, &[])
-                .await,
-        );
+        let p_linger =
+            parse_procid(&wait_for_detached_file(&linger_id_file, &h_no_linger, &[]).await);
         assert_eq!(p_linger, h_no_linger.process);
         let rl = stop_detached(&h_no_linger, Duration::from_millis(300))
             .await
@@ -1514,7 +1504,7 @@ async fn test_detach_preserves_dollar_signs_in_argv_and_shell() {
     .await
     .unwrap();
 
-    let got = wait_for_detached_file(&argv_out, Duration::from_secs(20), &handle, &[]).await;
+    let got = wait_for_detached_file(&argv_out, &handle, &[]).await;
     let lines: Vec<&str> = got.lines().collect();
     assert_eq!(
         lines,
@@ -1537,13 +1527,7 @@ async fn test_detach_preserves_dollar_signs_in_argv_and_shell() {
         .await
         .unwrap();
 
-        let shell_text = wait_for_detached_file(
-            &shell_out,
-            Duration::from_secs(5),
-            &shell_handle,
-            &[&shell_out],
-        )
-        .await;
+        let shell_text = wait_for_detached_file(&shell_out, &shell_handle, &[&shell_out]).await;
         assert_eq!(
             shell_text.trim(),
             "$$|$HOME|${X}|$",
@@ -1597,10 +1581,9 @@ async fn test_detach_does_not_inherit_extra_open_file_descriptors() {
                 .unwrap();
             assert!(status.success(), "detach_fd_parent ({label}) failed");
 
-            let handle_json = wait_for_file(&handle_file, Duration::from_secs(5)).await;
+            let handle_json = wait_for_file(&handle_file).await;
             let handle: DetachHandle = serde_json::from_str(&handle_json).unwrap();
-            let fd_report =
-                wait_for_detached_file(&report_file, Duration::from_secs(5), &handle, &[]).await;
+            let fd_report = wait_for_detached_file(&report_file, &handle, &[]).await;
 
             assert!(
                 !fd_report.contains("leaked-canary-fd3.txt"),
@@ -1646,12 +1629,10 @@ async fn test_detach_active_tracks_root_and_surviving_descendants() {
             assert!(handle.systemd_unit.is_none());
         }
 
-        let child_id = parse_procid(
-            &wait_for_detached_file(&child_id_file, Duration::from_secs(20), &handle, &[]).await,
-        );
+        let child_id = parse_procid(&wait_for_detached_file(&child_id_file, &handle, &[]).await);
 
         // Wait for the root process to finish exiting while its child keeps running.
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + PATIENCE;
         while procid::is_alive(&handle.process) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1704,17 +1685,15 @@ async fn test_detach_orphan_proof_ignores_unmarked_and_mismatched_processes() {
         "detached handle must carry a unique env marker"
     );
 
-    let child_id = parse_procid(
-        &wait_for_detached_file(&child_id_file, Duration::from_secs(20), &handle, &[]).await,
-    );
+    let child_id = parse_procid(&wait_for_detached_file(&child_id_file, &handle, &[]).await);
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + PATIENCE;
     while procid::is_alive(&handle.process) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
         !procid::is_alive(&handle.process),
-        "timed out after 15s waiting for root {} to exit",
+        "timed out after {PATIENCE:?} waiting for root {} to exit",
         handle.process
     );
     assert!(procid::is_alive(&child_id));
@@ -1808,12 +1787,10 @@ async fn test_detach_stop_without_scope_stops_reparented_setsid_grandchild() {
         assert!(handle.systemd_unit.is_none());
         assert!(handle.marker.is_some());
 
-        let grandchild_id = parse_procid(
-            &wait_for_detached_file(&grandchild_file, Duration::from_secs(20), &handle, &[]).await,
-        );
+        let grandchild_id =
+            parse_procid(&wait_for_detached_file(&grandchild_file, &handle, &[]).await);
         // Wait for the intermediate child to finish exiting so the grandchild is reparented.
-        let ready =
-            wait_for_detached_file(&ready_file, Duration::from_secs(20), &handle, &[]).await;
+        let ready = wait_for_detached_file(&ready_file, &handle, &[]).await;
         assert_eq!(
             ready.trim(),
             "ready",
@@ -1859,7 +1836,7 @@ async fn test_procid_kill_tree_leaves_process_untouched_on_mismatched_start_time
         .spawn()
         .unwrap();
 
-    let real_id = parse_procid(&wait_for_file(&id_file, Duration::from_secs(5)).await);
+    let real_id = parse_procid(&wait_for_file(&id_file).await);
     assert!(procid::is_alive(&real_id));
 
     let recycled = ProcessId::new(real_id.pid, real_id.start_time.wrapping_add(999));
@@ -1914,8 +1891,8 @@ async fn test_procid_kill_tree_reports_unverified_orphans_after_root_exits() {
         assert!(status.success());
     }
 
-    let root_id = parse_procid(&wait_for_file(&root_id_file, Duration::from_secs(5)).await);
-    let child_id = parse_procid(&wait_for_file(&child_id_file, Duration::from_secs(5)).await);
+    let root_id = parse_procid(&wait_for_file(&root_id_file).await);
+    let child_id = parse_procid(&wait_for_file(&child_id_file).await);
 
     // Confirm root is completely gone while its child is still running.
     assert!(
@@ -1976,8 +1953,7 @@ async fn test_procid_kill_process_stops_only_verified_target_and_respects_force(
     assert_eq!(ready_line.trim(), "READY");
 
     let parent_id = procid::of_pid(parent.id()).unwrap().unwrap();
-    let grandchild_id =
-        parse_procid(&wait_for_file(&grandchild_file, Duration::from_secs(5)).await);
+    let grandchild_id = parse_procid(&wait_for_file(&grandchild_file).await);
     assert!(procid::is_alive(&parent_id));
     assert!(procid::is_alive(&grandchild_id));
     assert!(
@@ -2033,9 +2009,9 @@ async fn test_procid_kill_process_stops_only_verified_target_and_respects_force(
         .spawn()
         .unwrap();
 
-    let stubborn_id = parse_procid(&wait_for_file(&stubborn_file, Duration::from_secs(5)).await);
+    let stubborn_id = parse_procid(&wait_for_file(&stubborn_file).await);
     let started = Instant::now();
-    let gone = procid::kill_process(&stubborn_id, true, Duration::from_secs(10))
+    let gone = procid::kill_process(&stubborn_id, true, PATIENCE)
         .await
         .unwrap();
     let elapsed = started.elapsed();
@@ -2043,7 +2019,7 @@ async fn test_procid_kill_process_stops_only_verified_target_and_respects_force(
     assert!(gone);
     assert!(!procid::is_alive(&stubborn_id));
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < PATIENCE / 4,
         "force = true waited for grace instead of killing immediately ({elapsed:?})"
     );
 }
@@ -2116,7 +2092,7 @@ async fn test_lock_contention_and_crash_release_across_processes() {
     holder.kill().unwrap();
     let _ = holder.wait();
 
-    let taken = FileLock::lock_exclusive_timeout(&lock_path, Duration::from_secs(10)).unwrap();
+    let taken = FileLock::lock_exclusive_timeout(&lock_path, PATIENCE).unwrap();
     drop(taken);
     assert!(lock_path.exists(), "lock file must never be deleted");
 
@@ -2145,7 +2121,7 @@ async fn test_lock_contention_and_crash_release_across_processes() {
     // Close stdin so shared_holder exits cleanly, then exclusive lock succeeds.
     drop(shared_holder.stdin.take());
     let _ = shared_holder.wait();
-    let exclusive = FileLock::lock_exclusive_timeout(&lock_path, Duration::from_secs(10)).unwrap();
+    let exclusive = FileLock::lock_exclusive_timeout(&lock_path, PATIENCE).unwrap();
     drop(exclusive);
     assert!(lock_path.exists());
 }
@@ -2183,7 +2159,7 @@ async fn test_macos_is_alive_stays_true_until_killed_child_releases_flock() {
         ));
 
         holder.kill().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while procid::is_alive(&holder_id) {
             assert!(
                 Instant::now() < deadline,
@@ -2216,6 +2192,8 @@ fn helper_alloc_hog(args: &[String]) -> ExitCode {
         chunks.push(buf);
         std::thread::sleep(Duration::from_millis(5));
     }
+    // Outlives the run's own timeout: only the memory limit may end this helper in time.
+    std::thread::sleep(Duration::from_secs(300));
     std::hint::black_box(&chunks);
     ExitCode::SUCCESS
 }
@@ -2237,7 +2215,7 @@ async fn test_run_memory_limit_kills_allocating_child() {
     let out = run(RunOptions::new(spec)
         .envs(envs)
         .memory_limit(limit)
-        .timeout(Duration::from_secs(10)))
+        .timeout(PATIENCE))
     .await
     .expect("run should complete when child is killed for memory");
     assert!(
@@ -2260,7 +2238,7 @@ async fn test_run_stdin_file_and_raw_stdout_round_trip_binary_bytes() {
         .envs(envs)
         .stdin_file(file)
         .raw_stdout(true)
-        .timeout(Duration::from_secs(5)))
+        .timeout(PATIENCE))
     .await
     .unwrap();
     assert!(out.success(), "cat_raw failed: {out:?}");

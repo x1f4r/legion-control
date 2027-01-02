@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use legion_core::{
-    BoxFuture, Ctx, EventSink, Paths, Registry, Tool, ToolError, input_schema, parse_args,
+    BoxFuture, Ctx, EventSink, LazySpec, Paths, Registry, Tool, ToolError, input_schema, parse_args,
 };
 use legion_os::OsError;
 use legion_os::lock::{FileLock, LockMode};
@@ -108,7 +108,7 @@ pub fn register_with_anchors(registry: &mut Registry, fleet: Fleet, anchors: Tru
 }
 
 struct UpdateTool<A, O, F> {
-    spec: ToolSpec,
+    spec: LazySpec,
     fleet: Fleet,
     anchors: TrustAnchors,
     handler: F,
@@ -133,12 +133,7 @@ where
         handler: F,
     ) -> Self {
         Self {
-            spec: ToolSpec {
-                name: name.to_owned(),
-                description: description.to_owned(),
-                effect,
-                input_schema: input_schema::<A>(),
-            },
+            spec: LazySpec::new(name, effect, description, input_schema::<A>),
             fleet,
             anchors,
             handler,
@@ -157,19 +152,27 @@ where
         + 'static,
 {
     fn spec(&self) -> &ToolSpec {
-        &self.spec
+        self.spec.get()
+    }
+
+    fn name(&self) -> &str {
+        self.spec.name()
+    }
+
+    fn effect(&self) -> Effect {
+        self.spec.effect()
     }
 
     fn call<'a>(&'a self, ctx: &'a Ctx, args: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
-            let parsed = parse_args::<A>(&self.spec.name, args)?;
+            let parsed = parse_args::<A>(self.spec.name(), args)?;
             let out = (self.handler)(&self.fleet, self.anchors, ctx, parsed).await?;
             serde_json::to_value(&out).map_err(|error| {
                 ErrorBody::new(
                     ErrorCode::Internal,
                     format!(
                         "{} returned a result that cannot be written as JSON: {error}.",
-                        self.spec.name
+                        self.spec.name()
                     ),
                 )
             })

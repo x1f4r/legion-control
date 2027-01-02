@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use toml_edit::{DocumentMut, Item, Table, value};
 
-use crate::device::registry::{FleetPushOutcome, fleet_peer_names};
+use crate::device::registry::{FleetPushOutcome, fleet_peer_names, push_timeout_s};
 
 /// Schema version of `favorites.toml`.
 pub const FAVORITES_VERSION: u32 = 1;
@@ -304,6 +304,56 @@ impl FavoritesFile {
             doc.insert("removed", Item::Table(removed_table));
         }
         doc.to_string()
+    }
+
+    /// The bytes the entries and tombstones take in [`Self::to_toml_string`]. Each is a table of
+    /// its own there, so the parts of a document add up to the whole.
+    fn tables_toml_len(&self) -> usize {
+        self.to_toml_string().len() - FavoritesFile::default().to_toml_string().len()
+    }
+
+    /// No less than the bytes [`Self::to_toml_string`] takes, without building them: every listing
+    /// asks whether a file of thousands of entries fits, and it nearly always does by far.
+    fn toml_len_at_most(&self) -> usize {
+        // A table's header and its keys, with what goes around their values, and the longest escape
+        // a byte can take (`\u0001`).
+        const LIVE: usize = 384;
+        const REMOVED: usize = 96;
+        const ESCAPED: usize = 6;
+        let live = self.entries.iter().map(|(id, rec)| {
+            let FavoriteRecord {
+                machine,
+                path,
+                kind: _,
+                label,
+                pinned: _,
+                added_at,
+                added_by,
+                updated_at,
+                updated_on,
+                label_updated_at,
+                label_updated_on,
+                pinned_updated_at,
+                pinned_updated_on,
+            } = rec;
+            let texts = id.len()
+                + machine.len()
+                + path.len()
+                + label.as_ref().map_or(0, String::len)
+                + added_at.len()
+                + added_by.len()
+                + updated_at.len()
+                + updated_on.len()
+                + label_updated_at.len()
+                + label_updated_on.len()
+                + pinned_updated_at.len()
+                + pinned_updated_on.len();
+            LIVE + texts * ESCAPED
+        });
+        let removed = self.removed.iter().map(|(id, tomb)| {
+            REMOVED + (id.len() + tomb.removed_at.len() + tomb.removed_on.len()) * ESCAPED
+        });
+        REMOVED + live.chain(removed).sum::<usize>()
     }
 }
 
@@ -651,55 +701,35 @@ pub fn compact_tombstones(file: &mut FavoritesFile) -> CompactReport {
 ///    oldest-added live entries (`(added_at, added_by, id)` ascending) until it fits.
 pub fn compact_favorites(file: &mut FavoritesFile) -> CompactReport {
     let mut report = compact_tombstones(file);
-    if file.to_toml_string().len() <= MAX_FAVORITES_BYTES {
+    if file.toml_len_at_most() <= MAX_FAVORITES_BYTES {
         return report;
     }
+    let mut len = file.to_toml_string().len();
 
-    if !file.entries.is_empty() {
+    if len > MAX_FAVORITES_BYTES {
         let mut order: Vec<(i128, String, String)> = file
             .entries
             .iter()
             .map(|(id, rec)| (stamp_nanos(&rec.added_at), rec.added_by.clone(), id.clone()))
             .collect();
         order.sort();
-
-        // Binary-search the smallest prefix `k` of oldest-added live entries whose removal brings
-        // the canonical TOML within `MAX_FAVORITES_BYTES`.
-        let total = order.len();
-        let fits_after_dropping = |k: usize| -> bool {
-            let mut probe = FavoritesFile {
-                version: file.version,
-                entries: BTreeMap::new(),
-                removed: file.removed.clone(),
-            };
-            for (_, _, id) in &order[k..] {
-                if let Some(rec) = file.entries.get(id) {
-                    probe.entries.insert(id.clone(), rec.clone());
+        for (_, _, id) in order {
+            if len <= MAX_FAVORITES_BYTES {
+                break;
+            }
+            if let Some(rec) = file.entries.remove(&id) {
+                len -= FavoritesFile {
+                    entries: BTreeMap::from([(id, rec)]),
+                    ..FavoritesFile::default()
                 }
-            }
-            probe.to_toml_string().len() <= MAX_FAVORITES_BYTES
-        };
-
-        let mut lo = 1usize;
-        let mut hi = total;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if fits_after_dropping(mid) {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        let drop_count = if fits_after_dropping(lo) { lo } else { total };
-        for (_, _, id) in order.into_iter().take(drop_count) {
-            if file.entries.remove(&id).is_some() {
+                .tables_toml_len();
                 report.dropped_live_for_size += 1;
             }
         }
     }
 
     // Defensive fallback if tombstones alone somehow exceeded the byte cap.
-    while file.to_toml_string().len() > MAX_FAVORITES_BYTES && !file.removed.is_empty() {
+    while len > MAX_FAVORITES_BYTES {
         let oldest_id = file
             .removed
             .iter()
@@ -716,14 +746,18 @@ pub fn compact_favorites(file: &mut FavoritesFile) -> CompactReport {
                     ))
             })
             .map(|(id, _)| id.clone());
-        if let Some(id) = oldest_id {
-            file.removed.remove(&id);
-            report.pruned_excess_tombstones += 1;
-        } else {
+        let Some((id, tomb)) = oldest_id.and_then(|id| file.removed.remove_entry(&id)) else {
             break;
+        };
+        len -= FavoritesFile {
+            removed: BTreeMap::from([(id, tomb)]),
+            ..FavoritesFile::default()
         }
+        .tables_toml_len();
+        report.pruned_excess_tombstones += 1;
     }
 
+    debug_assert_eq!(len, file.to_toml_string().len());
     report
 }
 
@@ -1405,6 +1439,7 @@ fn apply_path_change_blocking_with_timeout(
         )
     })?;
     let canonical = file.to_toml_string();
+    crate::fav_identity::announce_rewritten_ids_blocking(paths, &report.rewritten_ids, &file, node);
     #[cfg(test)]
     run_path_change_before_write_hook(&lock_path);
     write_backup_if_present(paths, Some(&bytes_before))?;
@@ -2713,7 +2748,7 @@ async fn execute_favorites_push(
     let args = json!({
         "direction": "push",
         "documents": [FavoritesFile::FILE],
-        "timeout_s": FAV_PUSH_TIMEOUT_S,
+        "timeout_s": push_timeout_s(FAV_PUSH_TIMEOUT_S),
     });
     let mut call = Call::new(door, "fleet.sync", args);
     call.pinned = Some(OWNER.to_owned());
@@ -3374,7 +3409,8 @@ fn validate_stored_path(path: &str) -> Result<(), String> {
     if !has_root {
         return Err("path must be absolute or start with ~".to_owned());
     }
-    if path.split(['/', '\\']).any(|seg| seg == "..") {
+    // Hardly a path has two dots at all, and this runs for every entry of every read.
+    if path.contains("..") && path.split(['/', '\\']).any(|seg| seg == "..") {
         return Err("path must not contain `..` segments".to_owned());
     }
     Ok(())
@@ -3952,6 +3988,50 @@ paths = [{:?}]
             label_updated_on: node.to_owned(),
             pinned_updated_at: ts.to_owned(),
             pinned_updated_on: node.to_owned(),
+        }
+    }
+
+    #[test]
+    fn sizes_add_up_and_their_bound_is_never_below_the_canonical_size() {
+        let texts = [
+            "",
+            "plain",
+            "two words",
+            "it's",
+            "say \"hi\"",
+            "'both\"",
+            "back\\slash",
+            "a\nb\n",
+            "\"\"\"\n'''",
+            "\t\r\u{1}\u{7f}",
+            "\u{1}\u{2}\u{3}\n\u{4}",
+            "\u{e9}\u{65e5}\u{1f600}",
+        ];
+        let holds = |file: &FavoritesFile| file.toml_len_at_most() >= file.to_toml_string().len();
+        assert!(holds(&FavoritesFile::default()));
+        let (mut both, mut sum) = (FavoritesFile::default(), 0);
+        for text in texts {
+            // Twenty of a kind, so that no spare room elsewhere hides one that takes more.
+            let mut rec = sample_record("id", text, text);
+            rec.path = text.to_owned();
+            rec.label = Some(text.to_owned());
+            rec.added_by = text.to_owned();
+            let tomb = FavoriteTombstone {
+                removed_at: text.to_owned(),
+                removed_on: text.to_owned(),
+            };
+            let mut live = FavoritesFile::default();
+            let mut removed = FavoritesFile::default();
+            for i in 0..20 {
+                live.entries.insert(format!("{text}-{i}"), rec.clone());
+                removed.removed.insert(format!("{text}+{i}"), tomb.clone());
+            }
+            assert!(holds(&live), "{text:?}");
+            assert!(holds(&removed), "{text:?}");
+            both.entries.extend(live.entries.clone());
+            both.removed.extend(removed.removed.clone());
+            sum += live.tables_toml_len() + removed.tables_toml_len();
+            assert_eq!(both.tables_toml_len(), sum, "{text:?}");
         }
     }
 
@@ -5582,6 +5662,16 @@ target = "unknown_peer"
                 "newer entry {id} must survive byte-cap compaction"
             );
         }
+        // No more were dropped than had to be: the newest of them does not fit any more.
+        let mut one_more = out1.favorites.clone();
+        let (id, rec) = doc_a
+            .entries
+            .iter()
+            .filter(|(id, _)| !one_more.entries.contains_key(*id))
+            .max_by_key(|(_, rec)| rec.added_at.clone())
+            .unwrap();
+        one_more.entries.insert(id.clone(), rec.clone());
+        assert!(one_more.to_toml_string().len() > MAX_FAVORITES_BYTES);
         let oldest_a = favorite_id("tower", &format!("/srv/a/item-0000/{seg}"));
         assert!(
             !out1.favorites.entries.contains_key(&oldest_a),
@@ -5607,6 +5697,7 @@ target = "unknown_peer"
 
     #[tokio::test]
     async fn property_hammer_add_set_remove_merge_at_limits_never_wedges_fav_list() {
+        let _skip = legion_core::config::testing::skip_disk_flushes();
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::under(tmp.path().join("home"));
         std::fs::create_dir_all(paths.config_dir()).unwrap();
@@ -6335,6 +6426,58 @@ target = "unknown_peer"
             let expected_id = favorite_id("tower", &canon_to_resolved.to_string_lossy());
             assert!(after.entries.contains_key(&expected_id));
         }
+    }
+
+    /// A command that ends between the two writes must not leave a favourite without an identity.
+    #[test]
+    fn a_moved_favourite_has_its_identity_before_its_new_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = Paths::under(dir.path().join("legion")).with_home(&home);
+        let (old, new) = (home.join("plan.md"), home.join("roadmap.md"));
+        std::fs::write(&old, "# Plan").unwrap();
+        let id_of = |path: &Path| favorite_id("tower", &path.to_string_lossy());
+        let mut record = sample_record("plan", "2026-01-10T10:00:00.000Z", "tower");
+        record.machine = "tower".to_owned();
+        record.path = old.to_string_lossy().into_owned();
+        let mut favorites = FavoritesFile::default();
+        favorites.entries.insert(id_of(&old), record.clone());
+        write_favorites_for_test(&paths, &favorites);
+        crate::fav_identity::record_entry_blocking(&paths, &id_of(&old), &record, &old);
+        std::fs::rename(&old, &new).unwrap();
+
+        let identities = {
+            let paths = paths.clone();
+            move || crate::fav_identity::load_sidecar(&paths).entries
+        };
+        let index = identities()[&id_of(&old)].index;
+        let ids = [id_of(&old), id_of(&new)];
+        let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        PATH_CHANGE_BEFORE_WRITE_HOOK.with(|slot| {
+            let (seen, identities, ids) = (seen.clone(), identities.clone(), ids.clone());
+            *slot.borrow_mut() = Some(Box::new(move |_| {
+                let now = identities();
+                assert_eq!(ids.each_ref().map(|id| now[id].index), [index, index]);
+                seen.set(true);
+            }));
+        });
+        let report = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: old.to_string_lossy().into_owned(),
+                to: new.to_string_lossy().into_owned(),
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        PATH_CHANGE_BEFORE_WRITE_HOOK.with(|slot| slot.borrow_mut().take());
+        assert!(seen.get());
+        assert_eq!(report.moved, 1);
+        let after = identities();
+        assert_eq!(after.keys().collect::<Vec<_>>(), [&ids[1]]);
+        assert_eq!(after[&ids[1]].index, index);
     }
 
     #[test]

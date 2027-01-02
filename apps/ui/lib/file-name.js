@@ -9,6 +9,7 @@ const SHARED_DIM_MIN = 10;
 const ENDING_STEM_KEEP = 8;
 const GOOD_BREAK_MIN_RATIO = 0.6;
 
+const RE_PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
 const RE_SPACE = /^\s$/;
 const RE_EMPHASIS_SEP = /^[\s_\-.]$/;
 const RE_DIGIT_JOINER = /^[.:\-,]$/;
@@ -29,6 +30,8 @@ const GRAPHEME_SEGMENTER =
 export function toGraphemes(text) {
   const s = String(text ?? '');
   if (!s) return [];
+  // No two printable ASCII characters ever join, and most names are nothing else.
+  if (RE_PRINTABLE_ASCII.test(s)) return s.split('');
   if (GRAPHEME_SEGMENTER) {
     const out = [];
     for (const seg of GRAPHEME_SEGMENTER.segment(s)) {
@@ -104,18 +107,6 @@ function isEmphasisBoundary(graphemes, index, digitRuns) {
 }
 
 /**
- * Returns `true` when a natural line break sits between `graphemes[index - 1]` and
- * `graphemes[index]`.
- *
- * Natural breaks occur after whitespace, `_`, `-`, `.`, between a letter and a digit (either
- * direction), and between a lower-case and an upper-case letter, never inside a digit run.
- */
-export function isNaturalBreak(graphemes, index) {
-  if (index <= 0 || index >= graphemes.length) return false;
-  return breakTierAt(graphemes, index, findDigitRuns(graphemes)) > 0;
-}
-
-/**
  * Finds the extension (if any) and the start index of the preserved ending (the extension plus up
  * to 8 graphemes before it, or the last 8 graphemes when there is no extension).
  *
@@ -125,7 +116,8 @@ export function isNaturalBreak(graphemes, index) {
 export function splitNameEnding(graphemes) {
   const n = graphemes.length;
   let dotIndex = -1;
-  for (let i = n - 1; i > 0; i -= 1) {
+  // What follows a space is words, or the rest of a command, and no ending.
+  for (let i = n - 1; i > 0 && !RE_SPACE.test(graphemes[i]); i -= 1) {
     if (graphemes[i] === '.') {
       if (i < n - 1) dotIndex = i;
       break;
@@ -171,7 +163,7 @@ function joinSlice(tokens, start, end) {
  * Wraps a token list into at most `maxLines` lines, each measuring `<= maxWidth`, preferring:
  *   1. Last space in the last 40% of the line
  *   2. Last `_` or `-` (outside a digit run) in the last 40% of the line
- *   3. Last `.` (outside a digit run) in the last 40% of the line
+ *   3. Last `.` (outside a digit run) in the last 40% of the line, unless only the ending follows it
  *   4. Last letter-digit or lower-to-upper case change (outside a digit run) in the last 40%
  *   5. Same tier order earlier on the line (never tearing a word that fits on the next line)
  *   6. Inside a word or digit run only when a single word or digit run alone exceeds `maxWidth`
@@ -186,6 +178,8 @@ function wrapTokens(tokens, measure, maxWidth, maxLines) {
   if (total === 0) return [{ start: 0, end: 0, text: '' }];
 
   const minGoodWidth = maxWidth * GOOD_BREAK_MIN_RATIO;
+  // Only when nothing else fits does a line begin with the ending, or within it.
+  const endingAt = splitNameEnding(tokens.map((token) => token.g)).dotIndex + 1;
 
   const wrapFrom = (pos, linesLeft) => {
     const restText = joinSlice(tokens, pos, total);
@@ -225,7 +219,7 @@ function wrapTokens(tokens, measure, maxWidth, maxLines) {
       const sliceWidth = measure(joinSlice(tokens, pos, i));
       if (sliceWidth > maxWidth) continue;
       if (lastAny[tier] === -1) lastAny[tier] = i;
-      if (sliceWidth >= minGoodWidth) {
+      if (sliceWidth >= minGoodWidth && (endingAt === 0 || i < endingAt)) {
         if (lastGood[tier] === -1) lastGood[tier] = i;
         if (tokens[i].isDimBoundary && dimGood[tier] === -1) dimGood[tier] = i;
       }
@@ -943,83 +937,6 @@ export function fitName(name, before, after, measure, width, lines = 2, opts = {
     truncated: true,
     dimChars: 0,
   };
-}
-
-/**
- * Fits an ordered listing of names, running `fitName` with each entry's displayed neighbours and
- * resolving any rare non-adjacent collisions so two different names in the listing never draw the
- * same visible text.
- *
- * @param {string[]} names
- * @param {(text: string) => number} measure
- * @param {number} width
- * @param {number} [lines=2]
- * @param {{ dim?: boolean }} [opts]
- */
-export function fitNameList(names, measure, width, lines = 2, opts = {}) {
-  const list = Array.isArray(names) ? names.map((n) => String(n ?? '')) : [];
-  const count = list.length;
-  if (count === 0) return [];
-
-  const results = new Array(count);
-  const extraPeers = new Array(count);
-
-  for (let i = 0; i < count; i += 1) {
-    results[i] = fitName(
-      list[i],
-      i > 0 ? list[i - 1] : null,
-      i + 1 < count ? list[i + 1] : null,
-      measure,
-      width,
-      lines,
-      opts,
-    );
-  }
-
-  // Resolve any non-adjacent collisions in up to 4 refinement passes.
-  for (let pass = 0; pass < 4; pass += 1) {
-    const buckets = new Map();
-    for (let i = 0; i < count; i += 1) {
-      const drawn = results[i].text;
-      let bucket = buckets.get(drawn);
-      if (!bucket) {
-        bucket = [];
-        buckets.set(drawn, bucket);
-      }
-      bucket.push(i);
-    }
-
-    let changed = false;
-    for (const indices of buckets.values()) {
-      if (indices.length < 2) continue;
-      const distinctNames = new Set(indices.map((idx) => list[idx]));
-      if (distinctNames.size < 2) continue;
-
-      for (const idx of indices) {
-        if (!extraPeers[idx]) extraPeers[idx] = new Set();
-        for (const otherName of distinctNames) {
-          if (otherName !== list[idx]) extraPeers[idx].add(otherName);
-        }
-        const next = fitName(
-          list[idx],
-          idx > 0 ? list[idx - 1] : null,
-          idx + 1 < count ? list[idx + 1] : null,
-          measure,
-          width,
-          lines,
-          { ...opts, peers: Array.from(extraPeers[idx]) },
-        );
-        if (next.text !== results[idx].text) {
-          results[idx] = next;
-          changed = true;
-        }
-      }
-    }
-
-    if (!changed) break;
-  }
-
-  return results;
 }
 
 /**

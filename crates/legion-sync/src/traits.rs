@@ -15,6 +15,7 @@ use legion_xfer::{EntryKind, Hash, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SyncError};
+use crate::flush::Flush;
 use crate::model::{
     BinEntry, DeferredItem, FetchOptions, FolderId, FolderMarker, FolderMeta, HandshakeHello,
     HeldBackRecord, IndexRecord, MemberId, PageLimit, PeerCursor, PeerHandshake, PendingOp,
@@ -170,6 +171,7 @@ pub trait InstanceTokenStore {
 #[derive(Debug, Clone)]
 pub struct FileInstanceTokenStore {
     state_dir: PathBuf,
+    flush: Flush,
 }
 
 impl FileInstanceTokenStore {
@@ -177,6 +179,7 @@ impl FileInstanceTokenStore {
     pub fn new(state_dir: impl AsRef<Path>) -> Self {
         Self {
             state_dir: state_dir.as_ref().to_path_buf(),
+            flush: Flush::here(),
         }
     }
 
@@ -212,7 +215,7 @@ impl InstanceTokenStore for FileInstanceTokenStore {
         let path = self.token_path(folder_id)?;
         std::fs::create_dir_all(&self.state_dir)
             .map_err(|err| SyncError::from_io(Some(self.state_dir.display().to_string()), err))?;
-        write_sync_state(&path, format!("{token}\n").as_bytes())
+        write_sync_state(&path, format!("{token}\n").as_bytes(), self.flush.waits())
             .map_err(|err| SyncError::from_os(Some(path.display().to_string()), err))?;
         Ok(())
     }
@@ -617,6 +620,13 @@ pub trait IndexStore {
 
     /// Loads the stored [`FolderMeta`], or `Ok(None)` if this store has not yet been initialized.
     fn load_meta(&self) -> Result<Option<FolderMeta>>;
+
+    /// Loads the stored [`FolderMeta`] for reading only. A store may hand out one decoded value
+    /// to every caller until the entry changes, because the entry can list tens of thousands of
+    /// recently created files and every served file reads it.
+    fn load_shared_meta(&self) -> Result<Option<Arc<FolderMeta>>> {
+        Ok(self.load_meta()?.map(Arc::new))
+    }
 
     /// Loads one [`IndexRecord`] by exact relative path.
     fn get_record(&self, path: &str) -> Result<Option<IndexRecord>>;

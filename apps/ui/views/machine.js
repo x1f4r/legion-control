@@ -1,364 +1,85 @@
-// One machine screen: Overview, Files, Power, More, Command, Services, Projects, and Activity.
+// One machine's screen: its sections, and the strip that switches between them.
 
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { Notice } from './common.js';
-import { ActivityDetail, ActivityGroups, useLiveTransferPolling } from './activity.js';
-import { MachineFilesBrowser } from './files.js';
+import { MachineAway, UnreadNotice } from './common.js';
+import { ActivityDetail, ActivityGroups, stopJob, stoppingJob, useAction, useLiveTransferPolling } from './activity.js';
+import { useLastSaid } from './kept.js';
+import { leaveOverlay } from './menu.js';
+import { commandAccess, CommandComposer, CommandStream, hasCommandLine } from './command.js';
 import { OverviewTab } from './machine-overview.js';
-import { plainDenyReason } from '../lib/actions.js';
-import {
-  formatCommandMeta,
-  formatMachineDetailSubtitle,
-  friendlyJobName,
-} from '../lib/activity.js';
-import { formatBusyReasonLines } from '../lib/format.js';
-import { routeHref, WIDE_MACHINE_TABS } from '../lib/route.js';
-import { describePowerConfirm, unavailableReason } from '../lib/schema.js';
+import { ProjectsTab } from './projects.js';
+import { ServicesTab } from './services.js';
+import { callWithTimeout, DETAIL_TIMEOUT_MS } from '../lib/fleet.js';
+import { shortName } from '../lib/format.js';
+import { MACHINE_TABS, routeHref } from '../lib/route.js';
 
-export const WIDE_TAB_LABELS = {
+export const TAB_LABELS = {
   overview: 'Overview',
   files: 'Files',
-  power: 'Power',
   command: 'Command',
   services: 'Services',
   projects: 'Projects',
   activity: 'Activity',
 };
 
-function targetFor(machineName, nodeName) {
-  return machineName || nodeName || undefined;
-}
+/** The sections of a machine, the same strip on every size. */
+export function MachineTabs({ machineName, tab }) {
+  const current = MACHINE_TABS.includes(tab) ? tab : 'overview';
 
-// ── Command composer (docked at bottom on phone; bottom of pane on wide) ─────────────────────
-
-export function CommandComposer({
-  machine,
-  nodeInfo,
-  link,
-  allowedSet,
-  state,
-  onStateChange,
-  onAppendRun,
-  onUpdateRun,
-  onOpenJob,
-  onEnsureAwake,
-}) {
-  const abortRef = useRef(null);
-  const canExec = allowedSet ? allowedSet.has('exec.run') : true;
-  const canJob = allowedSet ? allowedSet.has('job.start') : true;
-  const on = targetFor(machine.name, nodeInfo?.node);
-
-  useEffect(() => {
-    return () => {
-      if (abortRef.current) abortRef.current.abort();
-    };
-  }, [machine.name]);
-
-  if (!canExec && !canJob) return null;
-
-  const cmd = state.cmd || '';
-  const asJob = Boolean(state.asJob);
-  const jobName = state.jobName || '';
-  const running = Boolean(state.running);
-
-  async function executeSubmitted(trimmed, runAsJob, nameForJob) {
-    const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-
-    if (runAsJob && canJob) {
-      onStateChange({ running: true, error: null });
-      try {
-        const args = { cmd: trimmed };
-        if (nameForJob.trim()) args.name = nameForJob.trim();
-        const res = await link.call('job.start', args, { on });
-        onAppendRun(machine.name, {
-          id: runId,
-          cmd: trimmed,
-          jobId: res.id,
-          jobName: res.name || nameForJob.trim() || '',
-          status: 'started',
-          at: Date.now(),
-        });
-        onStateChange({ cmd: '', jobName: '', running: false, error: null });
-      } catch (err) {
-        onStateChange({ running: false, error: err });
-      }
-      return;
-    }
-
-    if (abortRef.current) abortRef.current.abort();
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-
-    onAppendRun(machine.name, {
-      id: runId,
-      cmd: trimmed,
-      status: 'running',
-      chunks: [],
-      exitCode: null,
-      durationMs: null,
-      at: Date.now(),
-    });
-    onStateChange({ cmd: '', running: true, error: null });
-
-    let streamed = false;
-    try {
-      const res = await link.call(
-        'exec.run',
-        { cmd: trimmed },
-        {
-          on,
-          signal: ctrl.signal,
-          onEvent(evt) {
-            if (!evt) return;
-            if (evt.kind === 'stdout' || evt.kind === 'stderr') {
-              streamed = true;
-              onUpdateRun(machine.name, runId, (prev) => ({
-                ...prev,
-                chunks: [...(prev.chunks || []), { kind: evt.kind, text: String(evt.data ?? '') }],
-              }));
-            }
-          },
-        },
-      );
-      onUpdateRun(machine.name, runId, (prev) => {
-        const chunks = streamed
-          ? prev.chunks || []
-          : [
-              ...(res.stdout ? [{ kind: 'stdout', text: res.stdout }] : []),
-              ...(res.stderr ? [{ kind: 'stderr', text: res.stderr }] : []),
-            ];
-        return {
-          ...prev,
-          chunks,
-          status: res.timed_out ? 'timed_out' : res.exit_code === 0 ? 'succeeded' : 'failed',
-          exitCode: res.exit_code ?? null,
-          durationMs: res.duration_ms ?? 0,
-        };
-      });
-    } catch (err) {
-      if (err?.code === 'cancelled') {
-        onUpdateRun(machine.name, runId, (prev) => ({ ...prev, status: 'cancelled' }));
-      } else {
-        onUpdateRun(machine.name, runId, (prev) => ({ ...prev, status: 'error', error: err }));
-      }
-    } finally {
-      abortRef.current = null;
-      onStateChange({ running: false });
-    }
-  }
-
-  async function submit(e) {
+  function keyDown(e) {
+    const tabs = Array.from(e.currentTarget.children);
+    const index = tabs.indexOf(e.target);
+    if (index < 0 || e.altKey || e.ctrlKey || e.metaKey) return;
+    const rtl = getComputedStyle(e.currentTarget).direction === 'rtl' ? -1 : 1;
+    const next = { ArrowRight: index + rtl, ArrowLeft: index - rtl, Home: 0, End: tabs.length - 1 }[e.key];
+    if (typeof next !== 'number') return;
     e.preventDefault();
-    if (running && abortRef.current) {
-      abortRef.current.abort();
-      return;
-    }
-    const trimmed = cmd.trim();
-    if (!trimmed) return;
-
-    if (!machine.reachable && onEnsureAwake) {
-      const shortCmd = trimmed.length > 48 ? `${trimmed.slice(0, 47)}…` : trimmed;
-      const res = await onEnsureAwake(machine, {
-        kind: 'command',
-        label: `run ${shortCmd}`,
-        onContinue: ({ inBackground }) =>
-          executeSubmitted(trimmed, inBackground && canJob ? true : asJob, jobName),
-      });
-      if (!res?.awake && res?.canWake === false) {
-        onStateChange({
-          error: {
-            code: 'unreachable',
-            message: `${machine.name} is off.`,
-            hint: machine.canWake
-              ? 'This device is not allowed to wake machines.'
-              : 'Wake-on-LAN is not set up for this machine.',
-          },
-        });
-      }
-      return;
-    }
-
-    await executeSubmitted(trimmed, asJob, jobName);
+    const target = tabs[(next + tabs.length) % tabs.length];
+    target.focus({ preventScroll: true });
+    target.click();
   }
 
   return html`
-    <div>
-      ${state.error ? html`<${Notice} error=${state.error} />` : null}
-      <form class="prompt" onSubmit=${submit}>
-        <input
-          type="text"
-          value=${cmd}
-          onInput=${(e) => onStateChange({ cmd: e.target.value })}
-          placeholder="df -h /"
-          aria-label="Command"
-          autocomplete="off"
-          spellcheck="false"
-        />
-        <button
-          type="submit"
-          class=${running ? 'btn danger' : 'btn primary'}
-          disabled=${!running && !cmd.trim()}
-        >
-          ${running ? 'Stop' : 'Run'}
-        </button>
-      </form>
-      ${canJob
-        ? html`
-            <label class="switch dock-switch">
-              <span>Keep running after I leave</span>
-              <input
-                type="checkbox"
-                checked=${asJob}
-                onChange=${(e) => onStateChange({ asJob: e.target.checked })}
-              />
-            </label>
-          `
-        : null}
-      ${canJob && asJob
-        ? html`
-            <div class="dock-name">
-              <input
-                class="input plain"
-                type="text"
-                value=${jobName}
-                onInput=${(e) => onStateChange({ jobName: e.target.value })}
-                placeholder="Name it (optional, e.g. Photo backup)"
-                aria-label="Name for background task"
-                autocomplete="off"
-              />
-            </div>
-          `
-        : null}
-    </div>
-  `;
-}
-
-function CommandStream({ machine, runs, technical, allowedSet, nodeInfo, onOpenJob }) {
-  const endRef = useRef(null);
-  const canExec = allowedSet ? allowedSet.has('exec.run') : true;
-  const canJob = allowedSet ? allowedSet.has('job.start') : true;
-
-  useEffect(() => {
-    if (endRef.current && typeof endRef.current.scrollIntoView === 'function') {
-      endRef.current.scrollIntoView({ block: 'end', behavior: 'auto' });
-    }
-  }, [runs?.length, runs?.[runs.length - 1]?.chunks?.length]);
-
-  if (!canExec && !canJob) {
-    return html`
-      <${Notice}
-        title="Running commands is not allowed."
-        hint=${technical
-          ? unavailableReason({ name: 'exec.run', effect: 'exec' }, nodeInfo?.whoami)
-          : plainDenyReason('exec.run', nodeInfo?.whoami)}
-      />
-    `;
-  }
-
-  if (!machine.reachable) {
-    return html`<div class="empty">${machine.name} is off.</div>`;
-  }
-
-  if (!runs || runs.length === 0) {
-    return html`
-      <div class="empty">
-        Run a command on ${machine.name}. Output appears here above the input.
-      </div>
-    `;
-  }
-
-  return html`
-    ${runs.map((entry) => {
-      if (entry.jobId) {
-        const displayTitle = technical
-          ? entry.jobName || entry.cmd || entry.jobId
-          : friendlyJobName({ name: entry.jobName, command: entry.cmd });
-        return html`
-          <div class="notice" key=${entry.id}>
-            <strong>Started ${displayTitle}</strong>
-            <span>Running in the background on ${machine.name}.</span>
-            <div class="row-actions">
-              <button
-                type="button"
-                class="btn small primary"
-                onClick=${() => onOpenJob(entry.jobId)}
-              >
-                Follow output
-              </button>
-            </div>
-          </div>
-        `;
-      }
-      if (entry.error) {
-        return html`<${Notice} key=${entry.id} error=${entry.error} />`;
-      }
-      const meta = formatCommandMeta(entry, technical);
-      const chunks = entry.chunks || [];
-      return html`
-        <pre class="out" key=${entry.id}>
-<span class="meta">$ ${entry.cmd}${meta ? ` · ${meta}` : ''}${'\n'}</span>${chunks.length > 0
-            ? chunks.map((c, i) =>
-                c.kind === 'stderr'
-                  ? html`<span key=${i} class="err">${c.text}</span>`
-                  : html`<span key=${i}>${c.text}</span>`,
-              )
-            : entry.status === 'running'
-              ? html`<span class="meta">Running…</span>`
-              : null}</pre>
-      `;
-    })}
-    <div ref=${endRef} aria-hidden="true"></div>
-  `;
-}
-
-// ── More tab (phone 4th bottom part) ─────────────────────────────────────────────────────────
-
-function MoreTab({ machine }) {
-  const items = [
-    {
-      tab: 'command',
-      title: 'Command',
-      sub: 'Run a command and see what it says',
-    },
-    {
-      tab: 'services',
-      title: 'Services',
-      sub: 'Check, start or restart background services',
-    },
-    {
-      tab: 'projects',
-      title: 'Projects',
-      sub: 'Pull code and run tasks',
-    },
-    {
-      tab: 'activity',
-      title: `Activity on ${machine.name}`,
-      sub: 'Running and recent work on this machine',
-    },
-  ];
-
-  return html`
-    <div class="list">
-      ${items.map(
-        (item) => html`
-          <a
-            key=${item.tab}
-            class="row"
-            href=${routeHref({ section: 'machines', machine: machine.name, tab: item.tab })}
+    <div class="tabs" role="tablist" aria-label=${`${machineName} sections`} onKeyDown=${keyDown}>
+      ${MACHINE_TABS.map(
+        (id) => html`
+          <button
+            type="button"
+            key=${id}
+            role="tab"
+            tabIndex=${current === id ? 0 : -1}
+            aria-selected=${current === id ? 'true' : 'false'}
+            onClick=${() => openTab(machineName, id)}
           >
-            <span class="body">
-              <span class="title">${item.title}</span>
-              <span class="sub">${item.sub}</span>
-            </span>
-            <span class="chev" aria-hidden="true">›</span>
-          </a>
+            ${TAB_LABELS[id]}
+          </button>
         `,
       )}
     </div>
   `;
 }
 
-// ── Machine Activity tab ─────────────────────────────────────────────────────────────────────
+let nextTab = null;
+
+/** Sections take each other's place in history: Back leaves the machine, not the last section. */
+export function openTab(machine, tab) {
+  const href = routeHref({ section: 'machines', machine, tab });
+  const leaving = nextTab !== null;
+  if (!leaving && href === window.location.hash) return;
+  nextTab = href;
+  if (leaving) return;
+  // Selecting files has an entry of its own on top of the section's.
+  leaveOverlay('legionFilesSelect', () => {
+    const to = nextTab;
+    nextTab = null;
+    window.location.replace(to);
+  });
+}
+
+// ── Activity on this machine ─────────────────────────────────────────────────────────────────
+
+const lastJobs = new Map();
+const NO_LIST = { jobs: null, truncated: false };
 
 function MachineActivityTab({
   machine,
@@ -372,58 +93,75 @@ function MachineActivityTab({
   onRegisterRefresh = null,
   onRefreshFleet,
 }) {
-  const [jobs, setJobs] = useState(null);
+  const [{ jobs, truncated }, setList] = useLastSaid(lastJobs, machine.name, NO_LIST);
   const [error, setError] = useState(null);
-  const on = targetFor(machine.name, nodeInfo?.node);
+  const [act, actionNotice] = useAction(technical);
+  const flightRef = useRef(null);
+  const on = machine.name;
   const canCancel = allowedSet ? allowedSet.has('job.cancel') : true;
 
+  // Each question takes the place of the one still out, so an older answer never comes last.
   async function load() {
-    if (!machine.reachable) {
-      setJobs([]);
-      return;
-    }
-    setError(null);
+    flightRef.current?.abort();
+    const ctrl = new AbortController();
+    flightRef.current = ctrl;
     try {
-      const res = await link.call('job.list', { limit: 50 }, { on });
+      const res = await callWithTimeout(
+        link,
+        'job.list',
+        { limit: 50 },
+        { on, signal: ctrl.signal },
+        DETAIL_TIMEOUT_MS,
+      );
+      if (ctrl.signal.aborted) return;
       const list = Array.isArray(res?.jobs)
         ? res.jobs.map((j) => ({ ...j, machine: machine.name }))
         : [];
-      setJobs(list);
+      setList({ jobs: list, truncated: Boolean(res?.truncated) });
+      setError(null);
       if (onObserveTransferJobs && list.length > 0) {
         onObserveTransferJobs(list);
       }
     } catch (err) {
-      setError(err);
+      if (!ctrl.signal.aborted) setError(err);
+    } finally {
+      if (flightRef.current === ctrl) flightRef.current = null;
     }
   }
+  useEffect(() => () => flightRef.current?.abort(), []);
 
   // `transferStartSeq` moves when this interface starts a transfer, so a job that registers after
   // this list loaded still shows up.
   useEffect(() => {
     load();
-  }, [machine.name, machine.reachable, jobId, transferStartSeq]);
+  }, [machine.name, jobId, transferStartSeq]);
 
-  useLiveTransferPolling(jobId ? null : jobs, link, load, machine.name);
+  // Nothing is asked again while the machine still owes an answer.
+  useLiveTransferPolling(jobId ? null : jobs, link, () => flightRef.current || load(), machine.name);
+
+  // What was started here from elsewhere: the fleet is asked all the time, this list is not.
+  const running = (Array.isArray(machine.jobs) ? machine.jobs : []).map((job) => job.id).sort().join();
+  useEffect(() => {
+    if (jobId || !jobs) return;
+    if (running.split(',').some((id) => id && !jobs.some((job) => job.id === id))) load();
+  }, [running]);
 
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function' || jobId) return undefined;
     return onRegisterRefresh(() => load());
-  }, [onRegisterRefresh, jobId, machine.name, machine.reachable]);
+  }, [onRegisterRefresh, jobId, machine.name]);
 
-  async function handleStop(job) {
-    setError(null);
-    try {
-      await link.call('job.cancel', { id: job.id }, { on });
+  const handleStop = (job) =>
+    act(async () => {
+      await stopJob(link, job.id, on);
       await load();
       if (onRefreshFleet) onRefreshFleet();
-    } catch (err) {
-      setError(err);
-    }
-  }
+    }, stoppingJob(job, on, technical));
 
   if (jobId) {
     return html`
       <${ActivityDetail}
+        key=${jobId}
         machineName=${machine.name}
         nodeName=${nodeInfo?.node}
         jobId=${jobId}
@@ -442,758 +180,64 @@ function MachineActivityTab({
 
   return html`
     <div>
-      ${error ? html`<${Notice} error=${error} />` : null}
-      <${ActivityGroups}
+      ${actionNotice}
+      ${error ? html`<${UnreadNotice} error=${error} onRetry=${load} />` : null}
+      ${error && !jobs ? null : html`<${ActivityGroups}
         jobs=${jobs}
         includeMachine=${false}
         technical=${technical}
-        canCancel=${canCancel}
+        canStop=${() => canCancel}
         hrefForJob=${(job) =>
           routeHref({ section: 'machines', machine: machine.name, tab: 'activity', jobId: job.id })}
         onStopJob=${handleStop}
-        emptyText=${`Nothing has run on ${machine.name} yet.`}
-      />
+        emptyText=${`Nothing has run on ${shortName(machine.name)} yet.`}
+        from=${machine.name}
+      />`}
+      ${truncated ? html`<p class="section-note">The latest ${jobs.length}. Older ones are under Activity.</p>` : null}
     </div>
   `;
 }
 
-// ── Services tab ─────────────────────────────────────────────────────────────────────────────
-
-function ServicesTab({ machine, nodeInfo, link, allowedSet, onRegisterRefresh = null }) {
-  const [services, setServices] = useState(null);
-  const [filter, setFilter] = useState('');
-  const [selected, setSelected] = useState(null);
-  const [logs, setLogs] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
-  const on = targetFor(machine.name, nodeInfo?.node);
-  const filterRef = useRef(filter);
-  filterRef.current = filter;
-  const selectedRef = useRef(selected);
-  selectedRef.current = selected;
-
-  async function load(q = filter) {
-    if (!machine.reachable) {
-      setServices([]);
-      return;
-    }
-    setError(null);
-    try {
-      const args = { limit: 100 };
-      if (q.trim()) args.filter = q.trim();
-      const res = await link.call('svc.list', args, { on });
-      setServices(Array.isArray(res?.services) ? res.services : []);
-    } catch (err) {
-      setError(err);
-    }
-  }
-
-  useEffect(() => {
-    setSelected(null);
-    setLogs(null);
-    load('');
-  }, [machine.name, machine.reachable]);
-
-  useEffect(() => {
-    if (typeof onRegisterRefresh !== 'function') return undefined;
-    return onRegisterRefresh(async () => {
-      if (selectedRef.current) {
-        await openService(selectedRef.current);
-      } else {
-        await load(filterRef.current);
-      }
-    });
-  }, [onRegisterRefresh, machine.name, machine.reachable]);
-
-  async function openService(svc) {
-    setSelected(svc);
-    setLogs(null);
-    setError(null);
-    try {
-      const res = await link.call('svc.logs', { name: svc.name, scope: svc.scope, lines: 50 }, { on });
-      setLogs(res);
-    } catch (err) {
-      setError(err);
-    }
-  }
-
-  async function act(tool, svc) {
-    setBusy(true);
-    setError(null);
-    try {
-      const updated = await link.call(tool, { name: svc.name, scope: svc.scope }, { on });
-      setSelected((prev) => (prev ? { ...prev, state: updated.state || prev.state } : prev));
-      await load();
-    } catch (err) {
-      setError(err);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  if (!machine.reachable) {
-    return html`<div class="empty">${machine.name} is off.</div>`;
-  }
-
-  return html`
-    <div>
-      <form
-        class="search-row"
-        onSubmit=${(e) => {
-          e.preventDefault();
-          load(filter);
-        }}
-      >
-        <input
-          class="input plain"
-          type="search"
-          value=${filter}
-          onInput=${(e) => {
-            setFilter(e.target.value);
-            load(e.target.value);
-          }}
-          placeholder="Filter services"
-          aria-label="Filter services"
-        />
-      </form>
-
-      ${error ? html`<${Notice} error=${error} />` : null}
-
-      ${selected
-        ? html`
-            <div class="result-head">
-              <p class="label">${selected.name} · ${selected.scope}</p>
-              <button type="button" class="btn small" onClick=${() => setSelected(null)}>
-                All services
-              </button>
-            </div>
-            <div class="actions">
-              ${allowedSet?.has('svc.start')
-                ? html`
-                    <button
-                      type="button"
-                      class="btn small"
-                      disabled=${busy}
-                      onClick=${() => act('svc.start', selected)}
-                    >
-                      Start
-                    </button>
-                  `
-                : null}
-              ${allowedSet?.has('svc.restart')
-                ? html`
-                    <button
-                      type="button"
-                      class="btn small"
-                      disabled=${busy}
-                      onClick=${() => act('svc.restart', selected)}
-                    >
-                      Restart
-                    </button>
-                  `
-                : null}
-              ${allowedSet?.has('svc.stop')
-                ? html`
-                    <button
-                      type="button"
-                      class="btn small"
-                      disabled=${busy}
-                      onClick=${() => act('svc.stop', selected)}
-                    >
-                      Stop
-                    </button>
-                  `
-                : null}
-            </div>
-            <p class="label">Recent logs</p>
-            <pre class="out wrap">
-${logs === null
-              ? 'Loading logs…'
-              : logs.lines?.length
-                ? logs.lines.join('\n')
-                : 'No recent log lines.'}</pre>
-          `
-        : services === null
-          ? html`<div class="empty">Loading services…</div>`
-          : services.length === 0
-            ? html`
-                <div class="empty">
-                  ${filter.trim() ? `No services match "${filter.trim()}".` : `No services found on ${machine.name}.`}
-                </div>
-              `
-            : html`
-                <div class="list spaced">
-                  ${services.map(
-                    (svc) => html`
-                      <button
-                        type="button"
-                        key=${`${svc.scope}:${svc.name}`}
-                        class="row"
-                        onClick=${() => openService(svc)}
-                      >
-                        <span
-                          class=${svc.state === 'running'
-                            ? 'dot'
-                            : svc.state === 'failed'
-                              ? 'dot busy'
-                              : 'dot off'}
-                          aria-hidden="true"
-                        ></span>
-                        <span class="body">
-                          <span class="title mono">${svc.name}</span>
-                          <span class="sub">
-                            ${svc.scope} · ${svc.state}
-                            ${svc.description ? ` · ${svc.description}` : ''}
-                          </span>
-                        </span>
-                      </button>
-                    `,
-                  )}
-                </div>
-              `}
-    </div>
-  `;
-}
-
-// ── Projects tab ─────────────────────────────────────────────────────────────────────────────
-
-function ProjectsTab({ machine, nodeInfo, link, allowedSet, onRegisterRefresh = null }) {
-  const [projects, setProjects] = useState(null);
-  const [output, setOutput] = useState('');
-  const [busyKey, setBusyKey] = useState('');
-  const [error, setError] = useState(null);
-  const on = targetFor(machine.name, nodeInfo?.node);
-
-  async function load() {
-    if (!machine.reachable) {
-      setProjects([]);
-      return;
-    }
-    setError(null);
-    try {
-      const [listed, statuses] = await Promise.all([
-        link.call('proj.list', {}, { on }),
-        link.call('proj.status', {}, { on }).catch(() => ({ projects: [] })),
-      ]);
-      const byName = new Map((statuses?.projects || []).map((p) => [p.name, p]));
-      const merged = (listed?.projects || []).map((p) => ({
-        ...p,
-        status: byName.get(p.name) || null,
-      }));
-      setProjects(merged);
-    } catch (err) {
-      setError(err);
-    }
-  }
-
-  useEffect(() => {
-    setOutput('');
-    load();
-  }, [machine.name, machine.reachable]);
-
-  useEffect(() => {
-    if (typeof onRegisterRefresh !== 'function') return undefined;
-    return onRegisterRefresh(() => load());
-  }, [onRegisterRefresh, machine.name, machine.reachable]);
-
-  async function pull(project) {
-    setBusyKey(`pull:${project.name}`);
-    setError(null);
-    setOutput('');
-    try {
-      const res = await link.call('proj.pull', { project: project.name }, { on });
-      setOutput(res.summary || `Updated ${project.name}.`);
-      await load();
-    } catch (err) {
-      setError(err);
-    } finally {
-      setBusyKey('');
-    }
-  }
-
-  async function clone(project) {
-    setBusyKey(`clone:${project.name}`);
-    setError(null);
-    setOutput('');
-    try {
-      const res = await link.call('proj.clone', { project: project.name }, { on });
-      setOutput(`Cloned ${project.name} at ${res.commit || 'HEAD'}.`);
-      await load();
-    } catch (err) {
-      setError(err);
-    } finally {
-      setBusyKey('');
-    }
-  }
-
-  async function runTask(project, task) {
-    setBusyKey(`run:${project.name}:${task}`);
-    setError(null);
-    setOutput('');
-    try {
-      const res = await link.call(
-        'proj.run',
-        { project: project.name, task },
-        {
-          on,
-          onEvent(evt) {
-            if (evt?.kind === 'stdout' || evt?.kind === 'stderr') {
-              setOutput((prev) => prev + String(evt.data ?? ''));
-            }
-          },
-        },
-      );
-      if (res?.stdout) setOutput(res.stdout + (res.stderr || ''));
-      else if (res?.id) setOutput(`Started background task ${res.id}`);
-    } catch (err) {
-      setError(err);
-    } finally {
-      setBusyKey('');
-    }
-  }
-
-  if (!machine.reachable) {
-    return html`<div class="empty">${machine.name} is off.</div>`;
-  }
-
-  return html`
-    <div>
-      ${error ? html`<${Notice} error=${error} />` : null}
-      ${projects === null
-        ? html`<div class="empty">Loading projects…</div>`
-        : projects.length === 0
-          ? html`<div class="empty">No projects recorded on ${machine.name}.</div>`
-          : html`
-              <div class="list">
-                ${projects.map((p) => {
-                  const git = p.status?.git;
-                  const subParts = [];
-                  if (p.path) subParts.push(p.path);
-                  if (git?.branch) subParts.push(git.branch);
-                  if (git && (git.changed > 0 || git.staged > 0)) {
-                    subParts.push(`${git.changed + git.staged} changed`);
-                  }
-                  if (!p.present) subParts.push('not cloned here');
-                  return html`
-                    <div class="row" key=${p.name}>
-                      <div class="body">
-                        <div class="title mono">${p.name}</div>
-                        <div class="sub wrap">${subParts.join(' · ') || p.description || ''}</div>
-                        <div class="row-actions">
-                          ${p.present && allowedSet?.has('proj.pull')
-                            ? html`
-                                <button
-                                  type="button"
-                                  class="btn small"
-                                  disabled=${Boolean(busyKey)}
-                                  onClick=${() => pull(p)}
-                                >
-                                  ${busyKey === `pull:${p.name}` ? 'Pulling…' : 'Pull'}
-                                </button>
-                              `
-                            : null}
-                          ${!p.present && p.repo && allowedSet?.has('proj.clone')
-                            ? html`
-                                <button
-                                  type="button"
-                                  class="btn small"
-                                  disabled=${Boolean(busyKey)}
-                                  onClick=${() => clone(p)}
-                                >
-                                  ${busyKey === `clone:${p.name}` ? 'Cloning…' : 'Clone'}
-                                </button>
-                              `
-                            : null}
-                          ${p.present && allowedSet?.has('proj.run')
-                            ? (p.tasks || []).map(
-                                (task) => html`
-                                  <button
-                                    type="button"
-                                    key=${task}
-                                    class="btn small"
-                                    disabled=${Boolean(busyKey)}
-                                    onClick=${() => runTask(p, task)}
-                                  >
-                                    ${busyKey === `run:${p.name}:${task}` ? `${task}…` : `Run ${task}`}
-                                  </button>
-                                `,
-                              )
-                            : null}
-                        </div>
-                      </div>
-                    </div>
-                  `;
-                })}
-              </div>
-            `}
-      ${output ? html`<pre class="out wrap">${output}</pre>` : null}
-    </div>
-  `;
-}
-
-// ── Power tab ────────────────────────────────────────────────────────────────────────────────
-
-function PowerTab({
-  machine,
-  nodeInfo,
-  link,
-  allowedSet,
-  technical,
-  wakePending,
-  onRegisterRefresh = null,
-  onEnsureAwake,
-  onWakeSent,
-  onRequestConfirm,
-  onRefreshFleet,
-}) {
-  const [status, setStatus] = useState(null);
-  const [result, setResult] = useState(null);
-  const [error, setError] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const on = targetFor(machine.name, nodeInfo?.node);
-
-  const pendingNotice = useRef(null);
-  const powerError = useRef(null);
-  const powerStatus = useRef(null);
-  useEffect(() => {
-    if (result?.cancelled && !status?.pending) powerStatus.current?.focus();
-  }, [result, status?.pending]);
-  useEffect(() => {
-    const notice = powerError.current || pendingNotice.current;
-    if (busy || !notice) return;
-    // Reveal the outcome after the sheet returns focus to the action button.
-    const frame = requestAnimationFrame(() => {
-      if (result?.scheduled || error) notice.focus({ preventScroll: true });
-      notice.scrollIntoView({ block: 'start' });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [machine.name, busy, error, result?.scheduled, status?.pending?.action]);
-
-  async function load() {
-    if (!machine.reachable) {
-      setStatus(null);
-      return;
-    }
-    setError(null);
-    try {
-      const res = await link.call('power.status', {}, { on });
-      setStatus(res);
-    } catch (err) {
-      setError(err);
-    }
-  }
-
-  useEffect(() => {
-    setResult(null);
-    load();
-  }, [machine.name, machine.reachable]);
-
-  useEffect(() => {
-    if (typeof onRegisterRefresh !== 'function') return undefined;
-    return onRegisterRefresh(async () => {
-      await Promise.all([load(), onRefreshFleet ? onRefreshFleet() : Promise.resolve()]);
-    });
-  }, [onRegisterRefresh, onRefreshFleet, machine.name, machine.reachable]);
-
-  async function runAction(tool, args, target, hasDry) {
-    setError(null);
-    setResult(null);
-    const liveJobs = Array.isArray(machine.jobs) ? machine.jobs : [];
-    const busyReasons =
-      status?.busy?.state === 'busy' ? status.busy.reasons || [] : machine.busyReasons || [];
-    const copy = describePowerConfirm(tool, machine.name, args, liveJobs, busyReasons);
-    onRequestConfirm({
-      title: copy.title,
-      summary: copy.summary,
-      jobs: tool === 'power.wake' ? [] : liveJobs,
-      target: target || nodeInfo?.node,
-      targetName: machine.name,
-      args,
-      tool,
-      effect: 'power',
-      confirmLabel: copy.confirmLabel,
-      canDryRun: hasDry,
-      async onDryRun() {
-        const dry = await link.call(tool, { ...args, dry_run: true }, { on: target });
-        setResult(dry);
-        return dry;
-      },
-      async onConfirm() {
-        setBusy(true);
-        try {
-          const out = await link.call(tool, { ...args, dry_run: false }, { on: target });
-          setResult(out);
-          if (tool === 'power.wake' && onWakeSent) {
-            onWakeSent(args?.machine || machine.name);
-          }
-          await load();
-          if (onRefreshFleet) onRefreshFleet();
-        } catch (err) {
-          setError(err);
-        } finally {
-          setBusy(false);
-        }
-      },
-    });
-  }
-
-  if (machine.status === 'asking' || machine.asking) {
-    return html`<div class="empty">Checking ${machine.name}…</div>`;
-  }
-
-  if (!machine.reachable) {
-    const canWake = allowedSet?.has('power.wake');
-    const sub = formatMachineDetailSubtitle(machine, Date.now(), { wakePending });
-    return html`
-      <div>
-        <div class="notice">
-          <strong>${wakePending ? `${machine.name} is waking up.` : `${machine.name} is off.`}</strong>
-          <span>
-            ${wakePending
-              ? sub
-              : `${sub !== 'Off' ? `${sub}. ` : ''}${
-                  machine.canWake
-                    ? canWake
-                      ? 'Send a wake signal to turn it on.'
-                      : technical
-                        ? unavailableReason({ name: 'power.wake', effect: 'power' }, nodeInfo?.whoami)
-                        : plainDenyReason('power.wake', nodeInfo?.whoami)
-                    : 'Wake-on-LAN is not configured for this machine.'
-                }`}
-          </span>
-        </div>
-        ${machine.canWake && !wakePending
-          ? html`
-              <div class="list">
-                <div class=${canWake ? 'row' : 'row off'}>
-                  <div class="body">
-                    <div class="title">Wake ${machine.name}</div>
-                    <div class="sub wrap">Switch it on over the network</div>
-                  </div>
-                  <button
-                    type="button"
-                    class="btn small primary"
-                    disabled=${!canWake || busy}
-                    onClick=${() => {
-                      if (onEnsureAwake) {
-                        onEnsureAwake(machine, { kind: 'wake', immediate: true, forgettable: true });
-                      } else {
-                        runAction('power.wake', { machine: machine.name }, undefined, true);
-                      }
-                    }}
-                  >
-                    Wake
-                  </button>
-                </div>
-              </div>
-            `
-          : null}
-        ${error ? html`<${Notice} error=${error} />` : null}
-        ${result && technical ? html`<pre class="out wrap">${JSON.stringify(result, null, 2)}</pre>` : null}
-      </div>
-    `;
-  }
-
-  const actions = [
-    {
-      tool: 'power.sleep',
-      label: `Sleep ${machine.name}`,
-      verb: 'Sleep',
-      desc: `Put ${machine.name} to sleep after a few seconds.`,
-      args: {},
-      dry: true,
-    },
-    {
-      tool: 'power.restart',
-      label: `Restart ${machine.name}`,
-      verb: 'Restart',
-      desc: `Restart ${machine.name} after a short delay.`,
-      args: {},
-      dry: true,
-    },
-    ...(status?.targets || []).map((t) => ({
-      tool: 'power.restart',
-      label: `Restart into ${t.name}`,
-      verb: `Restart into ${t.name}`,
-      desc: technical
-        ? `Boot into "${t.name}" (${t.how}) once and restart ${machine.name}.`
-        : `Start ${machine.name} into ${t.name} once.`,
-      args: { into: t.name },
-      dry: true,
-    })),
-    {
-      tool: 'power.shutdown',
-      label: `Shut down ${machine.name}`,
-      verb: 'Shut down',
-      desc: `Switch ${machine.name} off after a short delay.`,
-      args: {},
-      dry: true,
-    },
-  ];
-
-  return html`
-    <div>
-      ${error ? html`<div ref=${powerError} tabindex="-1"><${Notice} error=${error} /></div>` : null}
-
-      ${status?.pending
-        ? html`
-            <div class="notice" role="status" tabindex="-1" ref=${pendingNotice}>
-              <strong>Pending ${status.pending.action} on ${machine.name}</strong>
-              <span>Scheduled to run soon.</span>
-              ${allowedSet?.has('power.cancel')
-                ? html`
-                    <div class="row-actions">
-                      <button
-                        type="button"
-                        class="btn small danger"
-                        disabled=${busy}
-                        onClick=${async () => {
-                          setBusy(true);
-                          try {
-                            const out = await link.call('power.cancel', {}, { on });
-                            setResult(out);
-                            await load();
-                          } catch (err) {
-                            setError(err);
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                      >
-                        Cancel pending action
-                      </button>
-                    </div>
-                  `
-                : null}
-            </div>
-          `
-        : null}
-
-      ${status
-        ? (() => {
-            const powerReasons = formatBusyReasonLines(status.busy?.reasons);
-            const stateLabel =
-              status.busy?.state === 'unmonitored'
-                ? 'Not monitored'
-                : status.busy?.state === 'busy'
-                  ? 'Busy'
-                  : status.busy?.state === 'idle'
-                    ? 'Idle'
-                    : status.busy?.state || 'Unknown';
-            return html`
-              <div class="list" ref=${powerStatus} tabindex="-1">
-                <dl class=${technical ? 'kv' : 'kv plain'}>
-                  <dt>${technical ? 'state' : 'Status'}</dt>
-                  <dd>${stateLabel}</dd>
-                  ${powerReasons.length > 0
-                    ? html`
-                        <dt>${technical ? 'reasons' : 'Why'}</dt>
-                        <dd class="allows-lines">
-                          ${powerReasons.map((line, i) => html`<span key=${i}>${line}</span>`)}
-                        </dd>
-                      `
-                    : null}
-                  ${technical && status.system
-                    ? html`
-                        <dt>system</dt>
-                        <dd>${status.system}</dd>
-                      `
-                    : null}
-                  ${technical
-                    ? html`
-                        <dt>sudo</dt>
-                        <dd>${status.sudo ? 'yes' : 'no'}</dd>
-                      `
-                    : null}
-                </dl>
-              </div>
-            `;
-          })()
-        : !error
-          ? html`<div class="empty">Loading power state…</div>`
-          : null}
-
-      <div class="list power-actions" aria-label="Power actions">
-        ${actions.map((item) => {
-          const allowed = allowedSet ? allowedSet.has(item.tool) : true;
-          return html`
-            <div class=${allowed ? 'row' : 'row off'} key=${`${item.tool}:${item.label}`}>
-              <div class="body">
-                <div class="title">
-                  <span>${item.label}</span>
-                  ${technical ? html`<span class="chip fx power">power</span>` : null}
-                </div>
-                <div class="sub wrap">
-                  ${allowed
-                    ? item.desc
-                    : technical
-                      ? unavailableReason({ name: item.tool, effect: 'power' }, nodeInfo?.whoami)
-                      : plainDenyReason(item.tool, nodeInfo?.whoami)}
-                </div>
-              </div>
-              <button
-                type="button"
-                class="btn small"
-                disabled=${!allowed || busy}
-                onClick=${() => runAction(item.tool, item.args, on, item.dry)}
-              >
-                ${allowed ? item.verb : 'Unavailable'}
-              </button>
-            </div>
-          `;
-        })}
-      </div>
-
-      ${result && technical ? html`<pre class="out wrap">${JSON.stringify(result, null, 2)}</pre>` : null}
-    </div>
-  `;
-}
-
-// ── MachineDetail shell ──────────────────────────────────────────────────────────────────────
+// ── The screen ───────────────────────────────────────────────────────────────────────────────
 
 export function MachineDetail({
   machine,
   tab,
   jobId,
   wide,
-  hideWideChrome = false,
   link,
   capsStore = null,
-  folderChanges = null,
   onObserveTransferJobs = null,
   transferStartSeq = 0,
   onRegisterRefresh = null,
   nodeInfo,
-  tools,
   allowedSet,
+  allowedOnMachine,
   settings,
-  deviceNoun,
-  thumbCache,
-  filesState = null,
-  filesActions = null,
+  files,
+  projects = null,
   wakePending,
   onEnsureAwake,
-  onWakeSent,
-  onRequestConfirm,
   onRefreshFleet,
   onUpdateMachineSys,
   commandRuns,
   onCommandRunsChange,
 }) {
   const technical = Boolean(settings?.technical);
-  const effectiveTab = wide && tab === 'more' ? 'overview' : tab || 'overview';
-  const dotClass =
-    machine.status === 'asking' || machine.asking
-      ? 'dot asking'
-      : !machine.reachable
-        ? 'dot off'
-        : machine.busy
-          ? 'dot busy'
-          : 'dot';
-
-  function selectTab(nextTab) {
-    window.location.hash = routeHref({ section: 'machines', machine: machine.name, tab: nextTab });
-  }
+  const allowedHere = allowedOnMachine(machine.name);
+  const allowedToRun = commandAccess(allowedHere);
+  const current = MACHINE_TABS.includes(tab) ? tab : 'overview';
+  const away = machine.reachable
+    ? null
+    : html`
+        <${MachineAway}
+          machine=${machine}
+          allowedSet=${allowedSet}
+          wakePending=${wakePending}
+          technical=${technical}
+          onEnsureAwake=${onEnsureAwake}
+        />
+      `;
 
   function openJob(id) {
     window.location.hash = routeHref({
@@ -1205,180 +249,127 @@ export function MachineDetail({
   }
 
   async function handleStopJob(job) {
-    const on = targetFor(machine.name, nodeInfo?.node);
-    await link.call('job.cancel', { id: job.id }, { on });
+    await stopJob(link, job.id, machine.name);
     if (onRefreshFleet) onRefreshFleet();
   }
 
-  const runs = commandRuns?.byMachine?.[machine.name] || [];
-
-  // On phone, CommandTab renders directly into `.main.command-stream` while `app.js` renders the
-  // docked composer in `.dock`.
-  if (!wide && effectiveTab === 'command') {
+  if (current === 'overview') {
     return html`
-      <${CommandStream}
+      <${OverviewTab}
+        key=${machine.name}
         machine=${machine}
-        runs=${runs}
-        technical=${technical}
-        allowedSet=${allowedSet}
         nodeInfo=${nodeInfo}
-        onOpenJob=${openJob}
+        link=${link}
+        allowedSet=${allowedHere}
+        technical=${technical}
+        wide=${wide}
+        away=${away}
+        capsStore=${capsStore}
+        onRegisterRefresh=${onRegisterRefresh}
+        onStopJob=${handleStopJob}
+        onRefreshFleet=${onRefreshFleet}
+        onUpdateMachineSys=${onUpdateMachineSys}
       />
     `;
   }
 
-  return html`
-    <div>
-      ${wide && !hideWideChrome
-        ? html`
-            <h2 class="pane-title">
-              <span class=${dotClass} aria-hidden="true"></span>
-              ${machine.name}
-            </h2>
-            <div class="tabs" role="tablist" aria-label=${`${machine.name} sections`}>
-              ${WIDE_MACHINE_TABS.map(
-                (id) => html`
-                  <button
-                    type="button"
-                    key=${id}
-                    role="tab"
-                    aria-selected=${effectiveTab === id ? 'true' : 'false'}
-                    onClick=${() => selectTab(id)}
-                  >
-                    ${WIDE_TAB_LABELS[id]}
-                  </button>
-                `,
-              )}
-            </div>
-          `
-        : null}
+  if (current === 'files') return files;
 
-      ${effectiveTab === 'overview'
-        ? html`
-            <${OverviewTab}
-              key=${machine.name}
+  if (current === 'command') {
+    const runs = commandRuns?.byMachine?.[machine.name] || [];
+    const stream = html`
+      ${away && runs.length === 0
+        ? null
+        : html`
+            <${CommandStream}
               machine=${machine}
-              nodeInfo=${nodeInfo}
-              link=${link}
-              allowedSet=${allowedSet}
+              runs=${runs}
               technical=${technical}
-              wide=${wide}
-              hideWideChrome=${hideWideChrome}
-              wakePending=${wakePending}
-              capsStore=${capsStore}
-              onRegisterRefresh=${onRegisterRefresh}
-              onEnsureAwake=${onEnsureAwake}
-              onStopJob=${handleStopJob}
-              onRefreshFleet=${onRefreshFleet}
-              onUpdateMachineSys=${onUpdateMachineSys}
+              allowedSet=${allowedToRun}
+              nodeInfo=${nodeInfo}
+              onOpenJob=${openJob}
             />
-          `
-        : effectiveTab === 'more'
-          ? html`<${MoreTab} machine=${machine} />`
-          : effectiveTab === 'command'
-            ? html`
-                <div class="spaced">
-                  <div class="main command-stream">
-                    <${CommandStream}
-                      machine=${machine}
-                      runs=${runs}
-                      technical=${technical}
-                      allowedSet=${allowedSet}
-                      nodeInfo=${nodeInfo}
-                      onOpenJob=${openJob}
-                    />
-                  </div>
-                  ${(machine.reachable || (machine.canWake && allowedSet?.has('power.wake'))) && commandRuns
-                    ? html`
-                        <div class="spaced">
-                          <${CommandComposer}
-                            machine=${machine}
-                            nodeInfo=${nodeInfo}
-                            link=${link}
-                            allowedSet=${allowedSet}
-                            state=${commandRuns.draft}
-                            onStateChange=${onCommandRunsChange.setDraft}
-                            onAppendRun=${onCommandRunsChange.appendRun}
-                            onUpdateRun=${onCommandRunsChange.updateRun}
-                            onOpenJob=${openJob}
-                            onEnsureAwake=${onEnsureAwake}
-                          />
-                        </div>
-                      `
-                    : null}
-                </div>
-              `
-            : effectiveTab === 'files'
-              ? html`
-                  <${MachineFilesBrowser}
-                    machine=${machine}
-                    nodeInfo=${nodeInfo}
-                    tools=${tools}
-                    allowedSet=${allowedSet}
-                    link=${link}
-                    capsStore=${capsStore}
-                    folderChanges=${folderChanges}
-                    onRegisterRefresh=${onRegisterRefresh}
-                    onRefreshFleet=${onRefreshFleet}
-                    settings=${settings}
-                    deviceNoun=${deviceNoun}
-                    thumbCache=${thumbCache}
-                    wide=${wide}
-                    filesState=${filesState}
-                    filesActions=${filesActions}
-                    onEnsureAwake=${onEnsureAwake}
-                  />
-                `
-              : effectiveTab === 'activity'
-                ? html`
-                    <${MachineActivityTab}
-                      machine=${machine}
-                      nodeInfo=${nodeInfo}
-                      link=${link}
-                      allowedSet=${allowedSet}
-                      technical=${technical}
-                      jobId=${jobId}
-                      onObserveTransferJobs=${onObserveTransferJobs}
-                      transferStartSeq=${transferStartSeq}
-                      onRegisterRefresh=${onRegisterRefresh}
-                      onRefreshFleet=${onRefreshFleet}
-                    />
-                  `
-                : effectiveTab === 'services'
-                  ? html`
-                      <${ServicesTab}
-                        machine=${machine}
-                        nodeInfo=${nodeInfo}
-                        link=${link}
-                        allowedSet=${allowedSet}
-                        onRegisterRefresh=${onRegisterRefresh}
-                      />
-                    `
-                  : effectiveTab === 'projects'
-                    ? html`
-                        <${ProjectsTab}
-                          machine=${machine}
-                          nodeInfo=${nodeInfo}
-                          link=${link}
-                          allowedSet=${allowedSet}
-                          onRegisterRefresh=${onRegisterRefresh}
-                        />
-                      `
-                    : html`
-                        <${PowerTab}
-                          machine=${machine}
-                          nodeInfo=${nodeInfo}
-                          link=${link}
-                          allowedSet=${allowedSet}
-                          technical=${technical}
-                          wakePending=${wakePending}
-                          onRegisterRefresh=${onRegisterRefresh}
-                          onEnsureAwake=${onEnsureAwake}
-                          onWakeSent=${onWakeSent}
-                          onRequestConfirm=${onRequestConfirm}
-                          onRefreshFleet=${onRefreshFleet}
-                        />
-                      `}
-    </div>
+          `}
+      ${away}
+    `;
+    // On a phone the line is docked above the navigation (see `app.js`).
+    if (!wide) return stream;
+    return html`
+      <div
+        class="terminal"
+        key=${machine.name}
+        onClick=${(e) => {
+          // A click that selected nothing lands on the line, like in any terminal.
+          if (e.target.closest('a, button, input, label') || String(window.getSelection())) return;
+          e.currentTarget.querySelector('.prompt input')?.focus({ preventScroll: true });
+        }}
+      >
+        ${stream}
+        ${hasCommandLine(machine, allowedSet, commandRuns.drafts[machine.name])
+          ? html`
+              <${CommandComposer}
+                machine=${machine}
+                link=${link}
+                allowedSet=${allowedToRun}
+                runs=${runs}
+                state=${commandRuns.drafts[machine.name]}
+                onStateChange=${onCommandRunsChange.setDraft}
+                onAppendRun=${onCommandRunsChange.appendRun}
+                onUpdateRun=${onCommandRunsChange.updateRun}
+                onClearRuns=${onCommandRunsChange.clearRuns}
+                onEnsureAwake=${onEnsureAwake}
+                autoFocus=${true}
+              />
+            `
+          : null}
+      </div>
+    `;
+  }
+
+  if (current === 'services') {
+    return html`
+      <${ServicesTab}
+        key=${machine.name}
+        machine=${machine}
+        away=${away}
+        link=${link}
+        allowedSet=${allowedHere}
+        technical=${technical}
+        onRegisterRefresh=${onRegisterRefresh}
+      />
+    `;
+  }
+
+  if (current === 'projects') {
+    if (projects) return away || projects;
+    return html`
+      <${ProjectsTab}
+        key=${machine.name}
+        machine=${machine}
+        away=${away}
+        link=${link}
+        allowedSet=${allowedHere}
+        onOpenJob=${openJob}
+        onRegisterRefresh=${onRegisterRefresh}
+      />
+    `;
+  }
+
+  if (away && !jobId) return away;
+
+  return html`
+    <${MachineActivityTab}
+      key=${machine.name}
+      machine=${machine}
+      nodeInfo=${nodeInfo}
+      link=${link}
+      allowedSet=${allowedHere}
+      technical=${technical}
+      jobId=${jobId}
+      onObserveTransferJobs=${onObserveTransferJobs}
+      transferStartSeq=${transferStartSeq}
+      onRegisterRefresh=${onRegisterRefresh}
+      onRefreshFleet=${onRefreshFleet}
+    />
   `;
 }

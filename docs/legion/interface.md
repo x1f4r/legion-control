@@ -4,22 +4,78 @@ Legion's interface is one set of HTML, CSS, and inline SVG shared across the pho
 desktop app, and browser door. Everything visual follows a small set of rules that can be checked
 by measurement, not taste alone.
 
-## Finding things
+## The look
 
-Use **Jump to** in the sidebar, the magnifying glass on a phone’s main screens, or
-**Ctrl+K** (**Command+K** on Mac) from a screen or its search field. Type a machine name and “files”
-to go directly to its home folder. Use the arrow keys to choose a result, Enter to open
-it, and Escape or Back to dismiss. Results come from the current fleet and action list.
-Opening an action takes you to its setup screen. It never runs the action.
+Legion looks the same on every system, so it brings its own typeface and draws its own controls.
+It is quiet: a screen shows the thing it is about, and the chrome stays out of the way.
 
-At 820 px the bottom bar becomes a side rail. At 1320 px it expands to show text beside
-the icons. Machines and Activity have local filters in the left pane. Use Left, Right,
-Home and End to switch machine tabs. Selecting files replaces the folder tools in place.
-Folder confirmations and transfer progress links share the title row. Errors appear above
-the dock. Neither moves the file list.
+- **Colour means something.** The chrome is graphite and ink. Green (`--live`) is only for what is
+  on or running, amber (`--warn`) for what needs a look, red (`--bad`) for what failed or destroys.
+  A number, bar or dot in an ordinary state is ink. The accent is ink too, unless the person picks
+  another in Appearance, and it marks the one primary action, focus and progress.
+- **Space and tone separate things, not lines.** Lists lie on the page without a box or rules
+  between rows. `.group` gives rows a shared tone where they need telling apart from their
+  surroundings. Nothing sits in a box inside a box, and no side stripes mark a selection: a
+  selected row is filled with `--selection`.
+- **Say it once.** A control is named by its verb and not explained underneath. A sentence appears
+  only where leaving it out would cost the person something: data loss, access given away, or a
+  reason something cannot be done. A fact is shown in one place per screen. A chevron appears only
+  where a row could be mistaken for one that does nothing.
+- **One way to each action.** An action lives where its object is. Repeating it on another screen
+  is a shortcut only Jump to may offer.
+- **One primary button per screen or sheet**, and only where there is something to commit.
+- **Type:** Instrument Sans with four sizes: title 26, heading 18, base 15, sub 13. Weight 400 for
+  text, 500 for names, 600 for titles. Sentence case everywhere, never capitals. Figures that
+  change use tabular digits. Commit Mono is for what a terminal would print: commands, output and
+  code. Machine names, sizes and temperatures are not code.
+- **Separate facts with space or a comma,** not with middle dots. Prefer one fact to three.
+- **A control shows its edge.** The outline of a field, radio, checkbox or switch that is not chosen is
+  `--control`, 3:1 on every ground. Lines that only decorate stay quieter.
+- **A name that is cut keeps its end,** because that is where machines and files differ, and has its
+  full text as `title`. The name of a machine, token or project has at most 64 characters: in lists,
+  sentences and buttons it is never cut and takes the lines it needs. What a row is about comes
+  before where it is, and the second goes below when both do not fit.
+- **Radii step with size:** 8 for controls and rows, 12 for groups, 20 for sheets.
+- **Motion answers the person.** Presses answer at once, sheets and menus take 220 ms or less, and
+  nothing moves on its own except a live value. Under reduced motion nothing moves.
+- **Waiting never jumps.** What is already known stays on screen while it refreshes. A first load
+  holds the layout the content will take, and says so in words only after 400 ms. What changes
+  something never goes by an answer from an earlier visit: it reads again first, or waits.
+- **Nothing ends unsaid.** A sheet whose machine takes long can be closed. Until the answer is there
+  the edge of the window says what goes on, and then what did not work and why.
+- **Every state is drawn:** loading, empty, one item, thousands, a name of 200 characters, off,
+  waking, unreachable, stale, not allowed, an older Legion, failed and retrying. An empty screen
+  says what belongs there and offers the one action that fills it.
 
-The Legion mark connects three nodes into an L. The web and native icons use the same
-geometry with platform-specific masks.
+Styles live in `styles.css` (tokens, shell, shared controls) and one file per area in `css/`. Use
+the tokens; a colour, size or duration written by hand is a mistake.
+
+## Finding your way
+
+- **Three places:** Machines, Files and Activity, with Settings beside them. The bar (phone) and the
+  rail (wide window) show the same three everywhere, also inside a machine.
+- **A low window** (a phone on its side, also with its keyboard up) keeps the content and its button
+  in sight, and the chrome gives way: lines that stand below each other stand side by side, and the
+  bar is left out where a machine has something at the bottom, such as the command line. The rules
+  ask for the height of `shell`, because a keyboard does not change that of the window.
+- **A machine** has the same tabs on every size: Overview, Files, Command, Services, Projects and
+  Activity. All are in sight, on two lines where one is too narrow. Power is a button in its
+  header that opens a menu; `#/machines/<name>/power` opens it once the machine has answered. Its
+  Files tab is the Files screen itself (`FilesView` with `inMachine`), open at that machine's home,
+  so every menu, key and selection is the same in both.
+- **Jump to** (Ctrl+K, Command+K on a Mac) finds machines, places, settings and actions by name,
+  and single tools when Technical details is on. Entries come from `jumpIndex` in `lib/actions.js`.
+  Only what this device may do is listed. `#/actions` shows the same index as a page.
+- **Menus** come from `views/menu.js`: a popover beside its button, a sheet on a phone. Back closes
+  them, and what was chosen runs after the menu's own history entry has gone.
+- **A step inside a sheet** (`step` and `onBack` of `Sheet`) has a history entry of its own: Escape,
+  Back and the arrow return to the first page with everything as chosen. Who keeps the entry of such a
+  sheet itself makes it with `pushOver` and leaves it with `leaveEntry`, both from `lib/history.js`:
+  the step goes along, and the next song below the sheet stays.
+- **Scroll** is remembered per place (`scrollPlace` in `lib/route.js`).
+- **The title bar** of a window that draws its own (`data-titlebar="overlay"`) keeps the top
+  `--titlebar` clear at the left for the system's buttons. Headers and the rail carry
+  `data-tauri-drag-region`.
 
 ## Icons
 
@@ -60,14 +116,16 @@ screen.
 
 There is one stroke weight and two kinds of glyph:
 
-- **Outline icons:** `2 px` stroke with round caps and round joins everywhere (navigation bar,
-  toolbar icon buttons, list and grid thumbnails, action bars, and fallback cards).
-- **Solid transport glyphs:** filled (`fill: currentColor`, no outline) everywhere they appear —
+- **Outline icons:** `1.75 px` stroke with round caps and round joins everywhere (navigation bar,
+  toolbar icon buttons, list and grid thumbnails, action bars, and fallback cards). Each symbol
+  carries the width itself, so a stylesheet neither sets nor changes it.
+- **Solid glyphs:** filled (`fill: currentColor`, no outline) everywhere they appear —
   video player and music screen alike:
   - `play`: a filled triangle centred by ink;
   - `pause`: two filled bars, `4 px` wide and `14 px` tall, with a `4 px` gap;
   - `prev` and `next`: a filled triangle paired with a `2.5 px` bar;
-  - `fast-forward`: two filled triangles.
+  - `fast-forward`: two filled triangles;
+  - `stop`: one filled square with rounded corners, for ending what runs.
 
 ### Player centre row
 
@@ -89,7 +147,7 @@ Every tappable control answers **within one frame** of the finger or pointer lan
 - **Motion:** scales to **0.97** immediately on `:active` (0 ms press latency) and returns smoothly
   over **120 ms** on release.
 - **Surface step:** changes by a clear, theme-appropriate step while pressed:
-  - primary and danger buttons darken;
+  - primary buttons step toward the page, and danger buttons darken;
   - outline and quiet buttons fill with the raised surface step;
   - icon buttons show a **40 px round highlight** centred behind the icon;
   - chips, segmented controls, tabs, filter pills, action bar buttons, swipe actions, and player
@@ -104,12 +162,24 @@ Every tappable control answers **within one frame** of the finger or pointer lan
 Keyboard focus rings (`:focus-visible`) are **2 px** in the accent colour, follow each control's
 own border radius, and are never clipped by an ancestor scroll container:
 
-- Horizontally scrolling strips (`.tabs`, `.filters`) keep enough vertical and horizontal padding
-  so the full `2 px` ring and offset fit inside the strip's clipping box.
+- The strip of `.filters` on a phone scrolls sideways and keeps enough vertical and horizontal
+  padding so the full `2 px` ring and offset fit inside its clipping box.
 - Pill buttons (such as the resume chip's `"Start over"`) and circular icon buttons (including
   header icons and the update-note dismiss button) carry matching rounded or circular rings.
 - Adjacent swipe actions draw an inset focus ring with their own radius so the ring is never cut to
   a hairline.
+
+### Working
+
+A button that waits for an answer carries `aria-busy="true"`: it keeps its size and place, turns a
+small ring where its word was, and takes no second press. Under reduced motion the word stays.
+
+### Asking first
+
+Something that cannot be taken back asks once, in place. `ConfirmButton` is an icon button whose
+first press turns it into a red button with the word on it, and whose second press acts. Escape, a
+press anywhere else, or four seconds turn it back. A double tap never counts as both. On a page or
+sheet that is about that one thing, a worded button is clear enough by itself.
 
 ### Unavailable controls
 
@@ -118,30 +188,67 @@ identical to a working control:
 
 - **Always absent when unavailable (never rendered `disabled`):** all player controls, `.chip-btn`,
   `.seg button`, `.tabs button`, `.filters button`, `.swipe-action`, and `.update-note-dismiss`.
-  Tests fail if a view renders any of these with `disabled`.
+  Tests fail if a view renders any of these with `disabled`. The one exception is Next in the small
+  player: on the last song it stays, disabled, so that Pause does not move under the finger.
 - **Disabled when temporarily unavailable:** standard `.btn` variants and `.bar4 button` (including
   `.viewer-bar .bar4 button`, where `"Open in…"` disables while staging). Every disabled control
   shares the common unavailable look: **45 percent opacity**, `cursor: default`, and no press
   response.
 
+## Shared pieces
+
+Every screen draws these with the components in `views/common.js`, so they look and answer alike:
+
+- **`Menu`** holds the actions of an object that do not deserve a button of their own. It is a
+  popover beside its button in a wide window and a sheet from the bottom edge on a phone. Arrow
+  keys, Home, End and typing move through it. `MenuPopup` opens the same menu at a pointer.
+- **`Sheet`** hangs on its handle on a phone: pull it down and it goes. In a wide window it is a
+  dialog. Escape and a press beside it close it.
+  The `.actions` it ends with stay in view while the rest scrolls. A part that takes the place of
+  the first page is a `step`: the button that opens it has its name as `data-step` and gets the
+  focus back.
+- **`Choices`** is one of several, as rows, chips or a segmented control. Tab reaches the chosen one
+  and the arrow keys choose another. Where each needs a line of explanation, it is `ChoiceList`.
+- **`SwipeRow`** follows the finger and rests open or closed. A swipe is only ever a shortcut: what
+  it offers is also reachable without one.
+- **`Loading`** holds still bars where rows will be. They appear after a moment, and a screen reader
+  hears words only after 400 ms.
+- **`Empty`** says what belongs on the screen and offers the one action that fills it.
+- **`Notice`** says what went wrong in one sentence that names the machine, and offers "Try again"
+  where trying again can help. The code, the reason and the hint are for Technical details.
+- **`Output`** shows what a program printed, newest at the end. It follows new lines until the
+  person scrolls up to read, and keeps their place when earlier lines come in above.
+
+A list row says what happened in a word only when it did not simply finish.
+
 ## Traces and bars
 
-A row on a machine's Overview shows activity as a trace and capacity as a bar: processor and
-graphics load move, and the movement is the information; memory, graphics memory, storage and
-battery are how full something is.
+A machine shows activity as a trace and capacity as a bar: processor and graphics load move, and
+the movement is the information; memory, graphics memory, storage and battery are how full
+something is. On the Overview each activity is a large figure over its trace, side by side, and
+each capacity is one line of name, bar and value in three shared columns. In the machine list the
+processor's trace is the floor of the row, so a machine that is on is one with a line under it: the
+row needs no status dot, and a list no rules between rows.
 
-- **Trace:** inline SVG, 28 px tall, the row's full width, the vertical axis fixed at 0 to 100
-  percent, no axes or labels. The line is 1.5 px in the text colour at 70 percent opacity, with
-  the area under it at 8 percent once there are three samples. The newest sample sits at the right
-  edge with a 5 px dot; on a new sample the path is redrawn (it never slides) and only the dot
-  eases to its new height over 400 ms. A sample with no neighbour, such as the first one, is drawn
-  as a level stroke one refresh wide ending in the dot, and a hairline baseline at 20 percent runs
-  the full width under every trace, always, so a trace that has only just started is never a lone
-  dot. A pause longer than three refresh intervals is drawn as a gap, never bridged. The trace is
-  amber with its row and `aria-hidden`; the row carries `role="img"` and a label such as
-  "Processor, 34 percent, 64 degrees".
-- **Bar:** 5 px. Its width eases over 400 ms when a value changes, never on first paint.
-- **Values** are mono with tabular digits, so a changing number never moves its neighbours.
+- **Trace:** inline SVG, 44 px tall on the Overview, 22 px in the list (15 px when compact), the
+  full width, the vertical axis fixed at 0 to 100 percent, no axes or labels. The line is 1.25 px
+  in the text colour at 72 percent opacity, with the area under it at 7 percent once there are
+  three samples. The newest sample is a 5 px dot at the right edge, green in the list because the
+  machine is on; on a new sample the path is redrawn (it never slides) and only the dot eases to
+  its new height. A stretch shorter than one refresh starts with a level stroke, so a trace that
+  has only just started is never a lone dot.
+- **Time nobody saw** is a dotted line along the floor: before the first sample, between two that
+  are more than three refresh intervals apart, and after the last one once it is that old. A line
+  never bridges it, and an old dot turns grey and stays where it was.
+- **The same stretch of time** is shown by every trace on a screen: two minutes at first, growing
+  to ten as samples arrive. The list and the Overview share one history, so a trace is already
+  there when a machine opens. It lives in memory only.
+- A trace is amber with its reading and `aria-hidden`; the reading carries `role="img"` and a label
+  such as "Processor, 34 percent, 64 degrees".
+- **Bar:** 4 px. Its width eases when a value changes, never on first paint.
+- **Values** are the interface's sans with tabular digits, so a changing number never moves its
+  neighbours. In the list the three figures keep their columns from row to row, and one legend
+  above them says what they are; each figure still names itself to a screen reader.
 - Reduced motion turns the easing, the attention strip's fade and the row pulse off.
 
 ## Checks
@@ -152,5 +259,5 @@ battery are how full something is.
   and DPR-3 ink-centroid offsets and failing if any icon exceeds `0.35 px`.
 - Unit and browser tests verify that every icon name used in views exists in `apps/ui/icons.js`,
   that never-disabled controls are never given `disabled`, that every button kind changes computed
-  style within one frame of `pointerdown`, and that focus rings on `.tabs` and `.filters` stay
-  fully inside their scroll containers.
+  style within one frame of `pointerdown`, and that focus rings on `.tabs` and `.filters` are
+  never cut.

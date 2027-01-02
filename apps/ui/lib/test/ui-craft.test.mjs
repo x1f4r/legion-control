@@ -11,16 +11,15 @@ const NEVER_DISABLED_BUTTON_CLASSES = [
   'chip-btn',
   'update-note-dismiss',
   'player-center-btn',
-  'player-speed-btn',
+  'player-settings-btn',
   'player-resume-btn',
   'music-ctl-btn',
   'music-mode-btn',
   'music-play-btn',
-  'mini-player-btn',
 ];
 
 // Buttons rendered inside these containers (including .swipe-action inside .swipe-actions).
-const NEVER_DISABLED_CONTAINER_CLASSES = ['seg', 'tabs', 'filters', 'swipe-actions'];
+const NEVER_DISABLED_CONTAINER_CLASSES = ['tabs', 'filters', 'swipe-actions'];
 
 function walkJs(dir) {
   const out = [];
@@ -214,4 +213,23 @@ test('Never-disabled controls are never given a disabled attribute in any view',
     [],
     `Controls audited as never-disabled must not carry a disabled attribute (if a disabled state is added, style it with the shared unavailable look and update the audit): ${violations.join(', ')}`,
   );
+});
+
+test('The edge of a control that is not chosen reaches 3:1 on every ground in both themes', () => {
+  const css = fs.readFileSync(path.join(UI_ROOT, 'styles.css'), 'utf8');
+  const luminance = (hex) => {
+    const [r, g, b] = [1, 3, 5]
+      .map((at) => parseInt(hex.slice(at, at + 2), 16) / 255)
+      .map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const themes = [...css.matchAll(/--bg: #[^}]+/g)].map(([block]) => (name) => block.match(new RegExp(`--${name}: (#[0-9a-f]{6})`))[1]);
+  assert.equal(themes.length, 3, 'dark, light, and light as the system wants it');
+  for (const token of themes) {
+    for (const ground of ['bg', 'surface', 'raised', 'selection']) {
+      const [light, dark] = [token('control'), token(ground)].map(luminance).sort((a, b) => b - a);
+      const ratio = (light + 0.05) / (dark + 0.05);
+      assert.ok(ratio >= 3, `${token('control')} on --${ground} ${token(ground)}: ${ratio.toFixed(2)}`);
+    }
+  }
 });

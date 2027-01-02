@@ -143,7 +143,7 @@ fn cap_filename_bytes(name: &str, max_bytes: usize) -> String {
         return format!("file.{ext}");
     }
     truncate_utf8_bytes(name, max_bytes)
-        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
         .to_owned()
 }
 
@@ -207,6 +207,44 @@ pub fn sanitize_file_name(raw: &str) -> String {
     } else {
         bounded
     }
+}
+
+/// Longest name an upload takes, leaving room for the `.legion-part` the machine adds while the file
+/// arrives.
+const MAX_UPLOAD_FILENAME_BYTES: usize = 240;
+
+/// The name a file from this device keeps on a machine: its own, as one path component.
+pub fn upload_file_name(raw: &str) -> String {
+    let name = cap_filename_bytes(&raw.replace(['/', '\0'], "_"), MAX_UPLOAD_FILENAME_BYTES);
+    if name.trim().is_empty() || name == "." || name == ".." {
+        "file".to_owned()
+    } else {
+        name
+    }
+}
+
+/// The name Windows takes instead of `name`, which is `name` itself unless something in it is
+/// forbidden there.
+pub fn windows_file_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| match c {
+            '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'..='\u{1f}' => '_',
+            c => c,
+        })
+        .collect();
+    if out.ends_with(['.', ' ']) {
+        out.pop();
+        out.push('_');
+    }
+    let stem = out.split('.').next().unwrap_or("").trim_end();
+    if is_reserved_windows_device_name(&out)
+        || stem.eq_ignore_ascii_case("CONIN$")
+        || stem.eq_ignore_ascii_case("CONOUT$")
+    {
+        out.insert(0, '_');
+    }
+    out
 }
 
 /// Validates that `candidate_name` is a single normal path component and that joining it onto `dir`
@@ -869,14 +907,25 @@ pub async fn place_file_without_overwrite(
 }
 
 /// Evicts stale or excess files from an `open-externally` cache directory by age, total size, and
-/// file count (oldest files removed first).
+/// file count (oldest files removed first). Files in the folders directly inside it count
+/// together with its own, and a folder left empty goes too.
 pub fn prune_cache_dir(dir: &Path, max_files: usize, max_age: Duration, max_total_bytes: u64) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let mut files: Vec<fs::DirEntry> = Vec::new();
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            files.extend(fs::read_dir(entry.path()).into_iter().flatten().flatten());
+            folders.push(entry.path());
+        } else {
+            files.push(entry);
+        }
+    }
     let now = SystemTime::now();
     let mut live: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in files {
         let path = entry.path();
         let Ok(meta) = entry.metadata() else {
             continue;
@@ -904,6 +953,22 @@ pub fn prune_cache_dir(dir: &Path, max_files: usize, max_age: Duration, max_tota
             kept_bytes = kept_bytes.saturating_add(size);
         }
     }
+    for folder in folders {
+        // Only succeeds on an empty one.
+        let _ = fs::remove_dir(folder);
+    }
+}
+
+/// Clears `dir`, the `open-externally` cache, until the downloaded file `incoming` fits its limits
+/// too. One larger than the whole limit still has to open, so it gets the cache to itself.
+pub fn make_room_in_open_cache(dir: &Path, incoming: &Path) {
+    let size = fs::metadata(incoming).map_or(0, |meta| meta.len());
+    prune_cache_dir(
+        dir,
+        MAX_OPEN_EXTERNALLY_CACHE_FILES.saturating_sub(1),
+        MAX_OPEN_EXTERNALLY_CACHE_AGE,
+        MAX_OPEN_EXTERNALLY_CACHE_BYTES.saturating_sub(size),
+    );
 }
 
 #[cfg(test)]
@@ -1071,6 +1136,44 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_keeps_its_own_name_as_one_path_component() {
+        for own in [
+            ".env",
+            "Scan 10:20.pdf",
+            r"a\b.txt",
+            "what?.txt",
+            "ends with dot.",
+            " spaced ",
+            "zażółć 日本.txt",
+        ] {
+            assert_eq!(upload_file_name(own), own);
+        }
+        assert_eq!(upload_file_name("../../etc/passwd"), ".._.._etc_passwd");
+        for nothing in ["", "  ", ".", ".."] {
+            assert_eq!(upload_file_name(nothing), "file");
+        }
+        let long = upload_file_name(&format!("{}.pdf", "日".repeat(200)));
+        assert!(long.len() <= MAX_UPLOAD_FILENAME_BYTES && long.ends_with("日.pdf"));
+        assert!(upload_file_name(&format!(".{}", "a".repeat(300))).starts_with(".a"));
+    }
+
+    #[test]
+    fn a_name_windows_forbids_is_replaced_and_not_cut() {
+        for (own, there) in [
+            (".env", ".env"),
+            ("Scan 10:20.pdf", "Scan 10_20.pdf"),
+            (r"a\b.txt", "a_b.txt"),
+            ("what?.txt", "what_.txt"),
+            ("dot.", "dot_"),
+            ("con.txt", "_con.txt"),
+            ("CONIN$", "_CONIN$"),
+            ("console.txt", "console.txt"),
+        ] {
+            assert_eq!(windows_file_name(own), there);
+        }
+    }
+
+    #[test]
     fn validate_child_in_dir_rejects_escapes_and_reserved_names() {
         let dir = tempfile::tempdir().unwrap();
         assert!(validate_child_in_dir(dir.path(), "ok.jpg").is_ok());
@@ -1180,6 +1283,32 @@ mod tests {
     }
 
     #[test]
+    fn a_file_opened_in_another_app_counts_against_the_cache_limit() {
+        const MB: u64 = 1000 * 1000;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("open-externally");
+        // The sizes in the cache after one more file was opened, each in a folder of its own.
+        let open = |id: &str, size: u64| {
+            let part = dir.path().join(format!("{id}.part"));
+            fs::File::create(&part).unwrap().set_len(size).unwrap();
+            make_room_in_open_cache(&cache, &part);
+            place_file_without_overwrite_sync(&part, &cache.join(id), "a.mov", true).unwrap();
+            let mut sizes: Vec<u64> = fs::read_dir(&cache)
+                .unwrap()
+                .flatten()
+                .map(|e| fs::metadata(e.path().join("a.mov")).unwrap().len() / MB)
+                .collect();
+            sizes.sort_unstable();
+            sizes
+        };
+        assert_eq!(open("t1", 50 * MB), [50]);
+        assert_eq!(open("t2", 200 * MB), [50, 200]);
+        assert_eq!(open("t3", 200 * MB), [50, 200], "two of 200 MB do not fit");
+        assert_eq!(open("t4", 300 * MB), [300], "too large, so it is alone");
+        assert_eq!(open("t5", 10 * MB), [10], "and goes with the next one");
+    }
+
+    #[test]
     fn download_marks_payloads_and_cache_pruning_by_age_size_and_count() {
         assert_eq!(
             windows_zone_identifier_payload(),
@@ -1207,6 +1336,34 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         prune_cache_dir(dir.path(), 10, Duration::ZERO, 10_000);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cache_pruning_counts_a_folder_for_each_file_as_one_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let fill = || {
+            for i in 0..5 {
+                let folder = dir.path().join(format!("tr-{i}"));
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(folder.join("photo.jpg"), vec![b'x'; 1000]).unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let left = || {
+            let mut names: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        fill();
+        prune_cache_dir(dir.path(), 3, Duration::from_secs(3600), 1_000_000);
+        assert_eq!(left(), ["tr-2", "tr-3", "tr-4"], "by count");
+        assert!(dir.path().join("tr-4").join("photo.jpg").is_file());
+        fill();
+        prune_cache_dir(dir.path(), 10, Duration::from_secs(3600), 2500);
+        assert_eq!(left(), ["tr-3", "tr-4"], "by size");
     }
 
     #[test]

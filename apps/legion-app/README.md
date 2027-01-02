@@ -8,7 +8,7 @@ an internal `Backend` trait.
 ## What the app does
 
 - **Pairing and SSH transport:** On every platform, the app enrols with a node from a single-use
-  `legion pair` invite (via camera QR scan on Android or pasted invite text), generates an Ed25519
+  `legion pair` invite (by camera, as an image on a desktop, or as pasted text), generates an Ed25519
   device key on first use, and keeps its configuration (`LinkConfig`, active node, and node
   metadata) in `legion-app.json` inside the platform app data directory.
 - **Desktop local pipe:** On Linux, macOS and Windows, if a `legion` binary is present on an
@@ -86,14 +86,12 @@ fixed log line.
 - **Android:** `{ "mode": "scanned", "content": "<invite>" }`. The Rust command checks and
   requests camera permission, runs `tauri-plugin-barcode-scanner` natively, and returns the trimmed
   QR payload (or a structured `AppError` with `denied`, `cancelled`, `invalid_args`, or `failed`).
-- **iOS and iPadOS:** `{ "mode": "use_plugin", "plugin": "barcode-scanner", "formats": ["QR_CODE"], "camera_direction": "back", "windowed": false }`.
-  `tauri-plugin-barcode-scanner` `2.5.3` keeps its iOS `PluginHandle` private and registering a
-  second iOS plugin handle requires `unsafe` FFI (`tauri::ios_plugin_binding!`), which this crate
-  forbids. The plugin is registered and permitted in `src-tauri/capabilities/mobile.json`
-  (`barcode-scanner:allow-check-permissions`, `allow-request-permissions`, `allow-scan`,
-  `allow-cancel`), so when `scan_invite` returns `mode: "use_plugin"`, the interface invokes
-  `plugin:barcode-scanner|scan` directly.
-- **Desktop:** `scan_invite` opens a native PNG or JPEG file picker and returns
+- **iOS and iPadOS:** the same answer, from Legion's own scanner (`ScannerController.swift`), which
+  asks for the camera, has a Cancel button and keeps working beside another app on an iPad.
+  `tauri-plugin-barcode-scanner` is not used there: it has no button to leave with.
+- **Desktop:** With a camera, the interface shows its picture (`apps/ui/views/scan.js`) and hands
+  grey frames to `scan_invite_frame`, which finds the code with `rqrr`. Nothing leaves the process.
+  Without one, `scan_invite` opens a native PNG or JPEG file picker and returns
   `{ "mode": "scanned", "content": "<invite>" }`. Confirm the pairing target.
   You can also paste an invite or use the local `legion rpc` pipe.
 
@@ -107,15 +105,30 @@ fixed log line.
   `https://tauri.localhost`. Debug builds carry `.debug` as their `applicationIdSuffix` so they can
   coexist with a signed release install without sharing app data. System back walks the web view
   history before exiting.
+- **Android theme, start and bars:** The splash screen and the first window draw the mark on the
+  theme's own ground (`drawable/launch_background`, `values*/colors.xml`), and a cover with the same
+  picture stays over the web view until the page calls `__LEGION_ANDROID__.ready()` and has drawn.
+  The theme chosen in Appearance is kept by `AppTheme` and given to Android, so the next start is
+  already in it. The bridge reports what the page draws under the status and navigation bars, and
+  their icons follow that. A new text size or keyboard reaches the page where it is; a new display
+  size starts the activity again. The page of an ended activity is destroyed with it.
+- **Icons:** Android's icons are vector drawables in `gen/android/app/src/main/res`
+  (`ic_launcher_foreground`, `ic_launcher_monochrome`, `ic_notification`, `ic_splash`).
+  `node scripts/ios-icons.mjs` draws the iOS ones. Both follow `apps/ui/icons/legion.svg`.
 - **iOS and iPadOS safe areas, theme and back gesture:** The web view loads with `viewport-fit=cover`
   so CSS `env(safe-area-inset-*)` clears the Dynamic Island/notch and home indicator on iPhone and
-  status/home bars on iPad, and follows system light/dark appearance automatically. Both iPhone and
+  status/home bars on iPad. `ImmersiveBridge.swift` gives the window the theme chosen in Appearance,
+  so the keyboard, sheets and status bar follow it, and turns the status bar light over a picture on
+  black. The launch screen can only follow the system. Both iPhone and
   iPad are supported (`TARGETED_DEVICE_FAMILY = "1,2"`, deployment target iOS 15.0, all four
-  orientations on iPad). Note that while `wry` `0.57.3` supports
-  `WKWebView.allowsBackForwardNavigationGestures` (defaulting to `false`), `tauri` `2.12.7` does
-  not expose that flag on its window/webview builders or configuration, and `with_webview` on iOS
-  exposes only a raw pointer requiring `unsafe`; the edge-swipe back gesture therefore stays off
-  until Tauri exposes a safe option.
+  orientations on iPad). The page's text follows the text size in iOS's settings, from 80 % to
+  200 %. The interface's own edge swipe goes back, so `wry`'s back gesture stays off.
+- **Calls between Rust and Swift:** `src/ios_bridge.rs` sends JSON messages to
+  `gen/apple/Sources/legion-app/NativeBridge.swift` and gets answers and events back: picking,
+  sharing and showing files, files from other apps, notifications, background time, the network
+  and the scanner. The `unsafe` C functions live in `crates/legion-os/src/ios_bridge.rs`. The web
+  view has no access to this path. Run `xcodegen generate` in `gen/apple` after changing
+  `project.yml` or adding a Swift file (create the ignored folders `Externals` and `assets` first).
 - **Backup exclusion:** Android excludes all app data in `data_extraction_rules.xml` (`allowBackup=false`).
   On iOS and macOS, `AppStore` marks both the app data directory (on startup) and the state file
   (on every atomic save) with the `com.apple.metadata:com_apple_backup_excludeItem` extended
@@ -124,7 +137,12 @@ fixed log line.
   Machine backups.
 - **Desktop window and single instance:** Desktop builds default to `1080x740` (above the `820px`
   wide-layout breakpoint) with a `360x540` minimum and register `tauri-plugin-single-instance` so
-  a second launch focuses the existing main window.
+  a second launch focuses the existing main window. `window.rs` remembers place, size, zoom and the
+  theme for the frame in `window.json`, and keeps the window hidden until it has all of them, so it
+  opens without a flash. On macOS the title bar lies over the page, and `menu.rs` fills the menu bar.
+- **Files from the system:** files dropped on the window or the Dock icon, opened with Legion or
+  passed as arguments go to the share screen that Android's share sheet uses
+  (`transfers/desktop_share.rs`). `windows/send-to.nsh` adds the "Send to" entry on Windows.
 - **WebView isolation and Content Security Policy:** `tauri.conf.json` enforces `default-src 'none'`,
   restricts scripts, styles and images to `'self'` plus `tauri:` (needed for Apple `WKWebView`
   custom-scheme assets), opens `img-src` and `media-src` only to `http://127.0.0.1:*` across all
@@ -189,13 +207,17 @@ fixed log line.
   - **Desktop (Linux, macOS, Windows):** downloads land in the user's Downloads folder, uploads use
     the native file dialog (`rfd`), "Open in another app" uses `open`. Closing the window while the
     queue is active hides the window, sends a system notification, and exits automatically once no
-    active transfers remain; quitting outright asks for confirmation first.
-  - **iOS and iPadOS:** runs in foreground, pauses on `WindowEvent::Suspended`, resumes on
-    `WindowEvent::Resumed` (also probing/recovering the loopback content listener), exposes
-    `Documents/Downloads` in Apple Files (`UIFileSharingEnabled` and
-    `LSSupportsOpeningDocumentsInPlace`), and reports `background: false`,
-    `pauses_in_background: true`, `can_upload: false`, `can_open_externally: false`, and
-    `can_open_downloads: false` in `state().transfer_capabilities`.
+    active transfers remain. Ended transfers and jobs are announced while another window has
+    focus; quitting outright asks for confirmation first.
+  - **iOS and iPadOS:** keeps moving for as long as iOS lets an app run after it left the screen
+    (`beginBackgroundTask`, about half a minute), then pauses, and resumes on return (also
+    probing/recovering the loopback content listener). Notifications say what ended meanwhile.
+    Downloads go to `Documents/Downloads` in Apple Files (`UIFileSharingEnabled` and
+    `LSSupportsOpeningDocumentsInPlace`). Uploads come from the photo library or Files, and files
+    other apps share come through `CFBundleDocumentTypes`; both are copied below `transfers/` in
+    the app's data and deleted once sent, because iOS takes access to the original back. "Open in
+    another app" opens the share sheet. `state().transfer_capabilities` reports
+    `background: false`, `pauses_in_background: true` and every `can_*` as `true`.
 
 ## Building
 
@@ -226,7 +248,9 @@ cargo tauri build --bundles deb,appimage
 Bundles land in `apps/legion-app/src-tauri/target/release/bundle/`. The AppImage's static runtime
 mounts it with the `fusermount3` program from the `fuse3` package (an older `fusermount` also
 works), not with `libfuse2`; on systems without one (such as CI runners or server images), set
-`APPIMAGE_EXTRACT_AND_RUN=1` or pass `--appimage-extract-and-run`. It does not bundle the graphics
+`APPIMAGE_EXTRACT_AND_RUN=1` or pass `--appimage-extract-and-run`. It brings GStreamer with the
+plugins listed in `scripts/build-linux-app-bundles.sh`, because it cannot load those of the system:
+a format that Legion should play needs its plugin in that list. It does not bundle the graphics
 and font libraries (Mesa's EGL, GL and GBM, libdrm, X11 and xcb, Wayland, fontconfig, FreeType,
 HarfBuzz, FriBidi, Expat), so a server image needs those installed before it starts. Verify a built `.deb` and `.AppImage` across clean
 containers with `bash scripts/legion-app-distro-test.sh debian:12 <deb> <AppImage>`. On Arch Linux,
@@ -271,19 +295,17 @@ Legion from an iPhone or iPad.
 
 ### Known gaps on iOS
 
-- **QR scanner bridge:** `scan_invite` hands off to `tauri-plugin-barcode-scanner` from JavaScript
-  (`mode: "use_plugin"`) rather than a native Swift bridge from Rust, and the camera flow has not
-  been tested on a physical iPhone or iPad.
+- **No physical device:** the camera, the Taptic Engine, cellular networks and the exact time iOS
+  grants in the background have not been tested on a real iPhone or iPad.
+- **Share sheet:** Legion is offered as "Open in Legion" for files. A target in the sheet's top row
+  that also takes text and links needs a share extension, and that needs an App Group of an Apple
+  developer account, which the unsigned build does not have.
+- **Long transfers in the background:** iOS 26 can continue a task a person started
+  (`BGContinuedProcessingTask`), with progress on the lock screen. It is not used yet, as it cannot
+  run in a simulator.
 - **Backup exclusion:** The app sets the Apple backup-exclusion extended attribute via
   `rustix::fs::setxattr` (checked via Foundation's `NSURLIsExcludedFromBackupKey` on the
   simulator) rather than a native `NSURL` call verified against a real iCloud backup.
-- **Edge-swipe back gesture:** `WKWebView.allowsBackForwardNavigationGestures` remains off because
-  `tauri` `2.12.7` does not expose `wry`'s flag without `unsafe` pointer access.
-- **File uploads and open-in-another-app on iOS:** Native `UIDocumentPickerViewController` and
-  `UIDocumentInteractionController` Swift bridges are not wired yet, so `state().transfer_capabilities`
-  reports `can_upload: false`, `can_open_externally: false`, and `can_open_downloads: false`, the
-  app link omits those actions, and direct command calls return `unsupported`. Downloads still save
-  to `Documents/Downloads` visible in Apple Files.
 
 ### Android debug APK
 
@@ -306,19 +328,28 @@ signature with `apksigner`, and prints the path, size and certificate SHA-256. S
 
 ## What CI verifies (`.github/workflows/legion-app.yml`)
 
-- **Rust check (Linux):** `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
-  and `cargo test --locked`.
-- **Android:** builds the universal debug APK (`arm64-v8a` + `x86_64`), boots an x86_64 Android
+A push to `main` that touches the app, its interface or the node runs all of this, but for the parts
+of iOS named below. A pull request runs what its files can break: `scripts/ci-plan.mjs` says which
+jobs those are, and `node scripts/ci-plan.mjs app` prints them for a merge commit. Both pack without
+optimisation. Once a week, and when started by hand, everything runs and is packed as it ships.
+
+- **App tests (Linux):** `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
+  and `cargo test --locked`, then launches the debug app under `xvfb-run` against a local node,
+  waits for content-address PNG + WebM decoding and opens a file of this computer in place. Runs for
+  every change to the app, its interface or the node.
+- **Android:** builds the universal debug APK (`x86_64`, and `arm64-v8a` where a phone's build is at
+  stake), boots an x86_64 Android
   emulator under KVM, installs and launches the APK against a throwaway loopback SSH node, waits for
-  `legion-app: interface ready` and `legion-app: media check ok` (PNG + WebM decoded through the
-  `legion-content` custom scheme) in `adb logcat`, captures dark and light screenshots, and uploads
+  `legion-app: interface ready` and `legion-app: media check ok` (PNG + WebM decoded through
+  content addresses) in `adb logcat`, captures dark and light screenshots, and uploads
   the APK and screenshots.
-- **iOS and iPadOS:** builds the `aarch64-sim` `.app`, boots a current iPhone simulator and a
-  current iPad simulator, launches Legion against a throwaway loopback SSH node on each, waits for
+- **iOS and iPadOS:** builds the `aarch64-sim` `.app`, boots a current iPhone simulator (in pull
+  requests), a current iPad simulator (on `main`, unless the pull request tried no iPhone) or both
+  (weekly and for the Apple project), launches Legion against a throwaway loopback SSH node, waits for
   `legion-app: interface ready` and content-address PNG + WebM decoding, verifies Foundation reports
-  `NSURLIsExcludedFromBackupKey == true` on the app data directory, captures dark and light
-  screenshots on both devices, builds the unsigned device `.ipa` (`Legion-ios-unsigned.ipa`), and
-  uploads the screenshots and unsigned `.ipa`.
+  `NSURLIsExcludedFromBackupKey == true` on the app data directory, and captures and uploads
+  screenshots. The unsigned device `.ipa` (`Legion-ios-unsigned.ipa`) is built weekly and when the
+  Apple project, the bundler or the app's dependencies change.
 - **macOS desktop:** runs `cargo test --locked` (including the Apple backup-exclusion attribute
   test), builds the ad-hoc signed Apple Silicon `.app` and `.dmg`, launches the app against a local
   node, waits for `legion-app: interface ready` and content-address PNG + WebM decoding, confirms
@@ -330,9 +361,9 @@ signature with `apksigner`, and prints the path, size and certificate SHA-256. S
   `legion-app: interface ready` and content-address PNG + WebM decoding, captures a screenshot when
   permitted, uploads the installer, and verifies end-to-end silent NSIS self-update from a local
   node with a throwaway preview key (uploading full diagnostics on failure).
-- **Linux desktop:** builds `.deb` and `.AppImage` bundles, launches the built binary under
-  `dbus-run-session` and `xvfb-run` against a local node, waits for `legion-app: interface ready`
-  and content-address PNG + WebM decoding, uploads the bundles, and verifies end-to-end AppImage
+- **Linux desktop:** builds `.deb` and `.AppImage` bundles, installs them on the Debian and Ubuntu
+  releases they are for, launches the release app under `dbus-run-session` and `xvfb-run`, waits for
+  `legion-app: interface ready`, uploads the bundles, and verifies end-to-end AppImage
   self-update from a local node with a throwaway preview key (uploading full diagnostics on
   failure).
 

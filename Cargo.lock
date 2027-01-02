@@ -1126,7 +1126,9 @@ dependencies = [
  "legion-doors",
  "legion-net",
  "legion-os",
+ "legion-testkit",
  "legion-tools",
+ "legion-xfer",
  "qrcode",
  "serde",
  "serde_json",
@@ -1179,6 +1181,7 @@ name = "legion-doors"
 version = "0.2.2"
 dependencies = [
  "axum",
+ "flate2",
  "form_urlencoded",
  "http-body",
  "hyper",
@@ -1219,6 +1222,8 @@ name = "legion-net"
 version = "0.2.2"
 dependencies = [
  "base64",
+ "blake3",
+ "dunce",
  "ed25519-dalek",
  "getrandom 0.4.4",
  "jiff",
@@ -1226,6 +1231,7 @@ dependencies = [
  "legion-link",
  "legion-os",
  "legion-proto",
+ "legion-testkit",
  "legion-tools",
  "legion-update",
  "legion-xfer",
@@ -1243,6 +1249,7 @@ dependencies = [
 name = "legion-os"
 version = "0.2.2"
 dependencies = [
+ "legion-testkit",
  "libc",
  "nix 0.32.0",
  "process-wrap",
@@ -1255,6 +1262,15 @@ dependencies = [
  "tokio-util",
  "webview2-com",
  "windows 0.101.0",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "legion-pixels"
+version = "0.2.2"
+dependencies = [
+ "image",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1274,6 +1290,7 @@ dependencies = [
  "globset",
  "legion-os",
  "legion-proto",
+ "legion-sync",
  "legion-xfer",
  "proptest",
  "redb",
@@ -1282,6 +1299,15 @@ dependencies = [
  "tempfile",
  "thiserror",
  "unicode-normalization",
+]
+
+[[package]]
+name = "legion-testkit"
+version = "0.2.2"
+dependencies = [
+ "base64",
+ "image",
+ "serde_json",
 ]
 
 [[package]]
@@ -1301,7 +1327,9 @@ dependencies = [
  "jiff",
  "legion-core",
  "legion-os",
+ "legion-pixels",
  "legion-proto",
+ "legion-testkit",
  "legion-update",
  "legion-xfer",
  "nix 0.32.0",
@@ -1340,7 +1368,6 @@ dependencies = [
  "blake3",
  "globset",
  "legion-os",
- "same-file",
  "serde",
  "serde_json",
  "tar",
@@ -3355,15 +3382,15 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zune-core"
-version = "0.5.3"
+version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b"
+checksum = "7a0c9618cb48dd637f299644aee840956c4e0a4c758e53740bed4f0a780c595a"
 
 [[package]]
 name = "zune-jpeg"
-version = "0.5.15"
+version = "0.5.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
+checksum = "e39092388c778273591853da532df6a144145767ed5e4f7ab7c909e1bd59ca15"
 dependencies = [
  "zune-core",
 ]

@@ -2,14 +2,12 @@
 //! thread while the engine applies a remote version of it. No hooks: real timing only.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod safety_common;
-
 use std::fs;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+use crate::safety_common::*;
 use legion_sync::{IndexStore, ScanOptions};
-use safety_common::*;
 
 fn body(tag: &str, size: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(size);

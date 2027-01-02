@@ -2,22 +2,22 @@
 //! and forced-rotation rate limiting (Items 4 & 9).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod safety_common;
-
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::sync::atomic::AtomicBool;
 
+use crate::histories::{back_up, restore};
+use crate::safety_common::*;
 use legion_sync::{
-    FORCED_ROTATION_COOLDOWN_SECS, FetchOptions, HandshakeHello, IndexRecord, IndexStore,
+    Edit, FORCED_ROTATION_COOLDOWN_SECS, FetchOptions, HandshakeHello, IndexRecord, IndexStore,
     MAX_VERSION_COUNTER, MemberState, Peer, PeerAckView, PeerHandshake, PeerRollbackClaimDecision,
-    ProblemKind, RecordsPage, SYNC_PROTOCOL_VERSION, SyncError, VersionKey, VersionVector,
+    ProblemKind, RealFs, RecordsPage, RedbIndexStore, SYNC_PROTOCOL_VERSION, SyncEngine, SyncError,
+    VersionKey, VersionVector,
 };
 use legion_xfer::hash::hash_bytes;
 use legion_xfer::{EntryKind, Hash, Timestamp};
-use safety_common::*;
 
 struct LyingPeer {
     id: String,
@@ -116,6 +116,7 @@ fn file_record(
         modified_by: modified_by.to_string(),
         seq,
         recent_hashes: Vec::new(),
+        edits: Vec::new(),
         conflict_of: None,
         conflict_dismissed: false,
     }
@@ -132,77 +133,108 @@ fn forged_own_counter_and_huge_counter_are_refused_unacked_and_durable() {
     fs::write(t.join("tower/doc.txt"), b"tower original").unwrap();
     tower.scan(ts(1)).unwrap();
 
+    // It can look as if Tower was restored from a backup, once a day. Tower counts anew then, and
+    // loses nothing.
+    let meta = tower.meta().unwrap();
+    let (inc, clock) = (meta.incarnation, meta.local_clock);
+    let forged = |inc: u64, clock: u64, text: &[u8], seq: u64| {
+        let mut version = VersionVector::new();
+        version.set(VersionKey::new("tower", inc), clock);
+        version.set(VersionKey::new("evil", 7), seq);
+        file_record("doc.txt", text, version, "evil", seq, ts(5))
+    };
+    let page = |records: Vec<IndexRecord>, snapshot_seq: u64| RecordsPage {
+        incarnation: 7,
+        records,
+        snapshot_seq,
+        has_more: false,
+        caller_acked: None,
+        caller_acked_fingerprint: None,
+        head_fingerprint: None,
+        chain_fingerprints: BTreeMap::new(),
+    };
+    let peer = |pages: Vec<RecordsPage>, snapshot_seq: u64, files: &[(&str, &[u8])]| LyingPeer {
+        id: "evil".into(),
+        incarnation: 7,
+        snapshot_seq,
+        caller_pulled: None,
+        caller_acked: None,
+        pages: RefCell::new(pages),
+        payloads: files
+            .iter()
+            .map(|(path, bytes)| (path.to_string(), bytes.to_vec()))
+            .collect(),
+    };
+    let claim = page(vec![forged(inc, clock + 50, b"first claim", 1)], 1);
+    let claims = peer(
+        vec![claim.clone(), claim],
+        1,
+        &[("doc.txt", b"first claim")],
+    );
+    tower.pull_from_peer(&claims, ts(9)).unwrap();
+    let both_here = |t: &std::path::Path| {
+        for text in [&b"tower original"[..], b"first claim"] {
+            let places = where_is(&t.join("tower"), text);
+            let live = places.iter().any(|p| !p.starts_with(".legion-sync"));
+            assert!(live, "{places:?}");
+        }
+    };
+    both_here(t);
+
     let tower_meta = tower.meta().unwrap();
     let tower_inc = tower_meta.incarnation;
     let tower_clock = tower_meta.local_clock;
+    assert_ne!(tower_inc, inc);
     assert!(tower_clock >= 1);
+    let doc_before = fs::read(t.join("tower/doc.txt")).unwrap();
 
     // 1. Lying peer tries to raise tower's own `(tower, tower_inc)` counter above `tower_clock`
     //    (e.g. `tower_clock + 1` and `u64::MAX`).
     let mut forged_own_vv = VersionVector::new();
     forged_own_vv.set(VersionKey::new("tower", tower_inc), tower_clock + 50);
-    forged_own_vv.set(VersionKey::new("evil", 7), 1);
+    forged_own_vv.set(VersionKey::new("evil", 7), 2);
     let rec1 = file_record(
         "doc.txt",
         b"poisoned own clock",
         forged_own_vv,
         "evil",
-        1,
+        2,
         ts(5),
     );
 
     // 2. Lying peer sends a counter above `2^62` for its own key.
     let mut huge_vv = VersionVector::new();
     huge_vv.set(VersionKey::new("evil", 7), MAX_VERSION_COUNTER + 1);
-    let rec2 = file_record("huge.txt", b"huge counter", huge_vv, "evil", 2, ts(5));
+    let rec2 = file_record("huge.txt", b"huge counter", huge_vv, "evil", 3, ts(5));
 
     // 3. Honest file after the two forged records must still apply!
     let mut good_vv = VersionVector::new();
-    good_vv.set(VersionKey::new("evil", 7), 3);
-    let rec3 = file_record("good.txt", b"valid bytes", good_vv, "evil", 3, ts(5));
+    good_vv.set(VersionKey::new("evil", 7), 4);
+    let rec3 = file_record("good.txt", b"valid bytes", good_vv, "evil", 4, ts(5));
 
-    let mut payloads = BTreeMap::new();
-    payloads.insert("doc.txt".into(), b"poisoned own clock".to_vec());
-    payloads.insert("huge.txt".into(), b"huge counter".to_vec());
-    payloads.insert("good.txt".into(), b"valid bytes".to_vec());
-
-    let peer = LyingPeer {
-        id: "evil".into(),
-        incarnation: 7,
-        snapshot_seq: 3,
-        caller_pulled: None,
-        caller_acked: None,
-        pages: RefCell::new(vec![RecordsPage {
-            incarnation: 7,
-            records: vec![rec1, rec2, rec3],
-            snapshot_seq: 3,
-            has_more: false,
-            caller_acked: None,
-            caller_acked_fingerprint: None,
-            head_fingerprint: None,
-            chain_fingerprints: BTreeMap::new(),
-        }]),
-        payloads,
-    };
-
-    let rep = tower.pull_from_peer(&peer, ts(10)).unwrap();
+    let files: [(&str, &[u8]); 3] = [
+        ("doc.txt", b"poisoned own clock"),
+        ("huge.txt", b"huge counter"),
+        ("good.txt", b"valid bytes"),
+    ];
+    let forger = peer(vec![page(vec![rec1, rec2, rec3], 4)], 4, &files);
+    let rep = tower.pull_from_peer(&forger, ts(10)).unwrap();
+    assert_eq!(tower.meta().unwrap().incarnation, tower_inc, "once a day");
     assert_eq!(rep.invalid_skipped, 2);
-    assert_eq!(
-        fs::read(t.join("tower/doc.txt")).unwrap(),
-        b"tower original"
-    );
+    assert_eq!(fs::read(t.join("tower/doc.txt")).unwrap(), doc_before);
+    both_here(t);
     assert!(!t.join("tower/huge.txt").exists());
     assert_eq!(fs::read(t.join("tower/good.txt")).unwrap(), b"valid bytes");
 
-    // Pull position advanced to 3, but applied acknowledgement MUST remain 0 (before seq 1)!
+    // Pull position advanced to 4, but applied acknowledgement MUST remain 1 (before seq 2)!
     let cursor = tower
         .store()
         .load_peer_cursors()
         .unwrap()
         .remove("evil")
         .unwrap();
-    assert_eq!(cursor.seq, 3);
-    assert_eq!(cursor.applied_ack_seq, 0);
+    assert_eq!(cursor.seq, 4);
+    assert_eq!(cursor.applied_ack_seq, 1);
 
     // Problems persist across restart!
     drop(tower);
@@ -220,6 +252,183 @@ fn forged_own_counter_and_huge_counter_are_refused_unacked_and_durable() {
             );
         }
         other => panic!("expected durable InvalidPeerRecord problems after restart, got {other:?}"),
+    }
+}
+
+/// A member that claims later changes of Tower every day has it count anew three times, until a
+/// person says whether that is right. Every other file still arrives.
+#[test]
+fn forged_changes_of_ours_have_us_rotate_three_times_at_most() {
+    let root = scratch();
+    let t = root.path();
+    let all = ["tower", "evil"];
+    let mut tower = open_real(&t.join("tower"), &t.join("tower.redb"), "tower", &all);
+    fs::write(t.join("tower/doc.txt"), "original").unwrap();
+    tower.scan(ts(0)).unwrap();
+    let mut seen = vec![tower.meta().unwrap().incarnation];
+    for day in 1..=6u64 {
+        let meta = tower.meta().unwrap();
+        let mut version = VersionVector::new();
+        let counter = meta.local_clock + 5;
+        version.set(VersionKey::new("tower", meta.incarnation), counter);
+        let good = VersionVector::singleton(VersionKey::new("evil", 7), day);
+        let text = format!("claim {day}");
+        let (claimed, other) = (format!("claimed {day}"), format!("good {day}"));
+        let at = ts(day as i64);
+        let records = vec![
+            file_record(&claimed, text.as_bytes(), version, "evil", 2 * day - 1, at),
+            file_record(&other, text.as_bytes(), good, "evil", 2 * day, at),
+        ];
+        let page = RecordsPage {
+            incarnation: 7,
+            records,
+            snapshot_seq: 2 * day,
+            has_more: false,
+            caller_acked: None,
+            caller_acked_fingerprint: None,
+            head_fingerprint: None,
+            chain_fingerprints: BTreeMap::new(),
+        };
+        let peer = LyingPeer {
+            id: "evil".into(),
+            incarnation: 7,
+            snapshot_seq: 2 * day,
+            caller_pulled: None,
+            caller_acked: None,
+            pages: RefCell::new(vec![page.clone(), page]),
+            payloads: [(claimed, text.clone().into()), (other.clone(), text.into())].into(),
+        };
+        let now = ts(day as i64 * 2 * FORCED_ROTATION_COOLDOWN_SECS as i64);
+        tower.pull_from_peer(&peer, now).unwrap();
+        assert!(t.join("tower").join(other).exists(), "day {day}");
+        seen.push(tower.meta().unwrap().incarnation);
+    }
+    seen.dedup();
+    assert_eq!(seen.len(), 1 + 3);
+    assert_eq!(fs::read(t.join("tower/doc.txt")).unwrap(), b"original");
+}
+
+/// Pi passes on what Evil made up, and is not blamed for it when it reports a real restore.
+#[test]
+fn forged_changes_that_an_honest_member_passes_on_do_not_cost_it_its_report() {
+    let root = scratch();
+    let t = root.path();
+    let all = ["tower", "pi", "evil"];
+    let open = |member: &str| {
+        open_real(
+            &t.join(member),
+            &t.join(format!("{member}.redb")),
+            member,
+            &all,
+        )
+    };
+    let day = |n: u64| ts(n as i64 * 2 * FORCED_ROTATION_COOLDOWN_SECS as i64);
+    let pull = |to: &mut SyncEngine<RealFs, RedbIndexStore>, from: &_, at: Timestamp| {
+        let caller = to.meta().unwrap().local_member;
+        to.pull_from_peer(&EnginePeer::new(from, &caller), at)
+    };
+    let mut tower = open("tower");
+    let mut pi = open("pi");
+    fs::write(t.join("tower/doc.txt"), "original").unwrap();
+    tower.scan(day(0)).unwrap();
+    for n in 1..=4 {
+        let meta = tower.meta().unwrap();
+        let key = VersionKey::new("tower", meta.incarnation);
+        let version = VersionVector::singleton(key, meta.local_clock + 5);
+        let path = format!("forged {n}");
+        let record = file_record(&path, path.as_bytes(), version, "evil", n, day(n));
+        let page = RecordsPage {
+            incarnation: 7,
+            records: vec![record],
+            snapshot_seq: n,
+            has_more: false,
+            caller_acked: None,
+            caller_acked_fingerprint: None,
+            head_fingerprint: None,
+            chain_fingerprints: BTreeMap::new(),
+        };
+        let evil = LyingPeer {
+            id: "evil".into(),
+            incarnation: 7,
+            snapshot_seq: n,
+            caller_pulled: None,
+            caller_acked: None,
+            pages: RefCell::new(vec![page.clone(), page]),
+            payloads: [(path.clone(), path.into_bytes())].into(),
+        };
+        pi.pull_from_peer(&evil, day(n)).unwrap();
+        pull(&mut tower, &pi, day(n)).unwrap();
+        pull(&mut pi, &tower, day(n)).unwrap();
+        let rotated = tower.meta().unwrap().incarnation != meta.incarnation;
+        assert_eq!(rotated, n <= 3, "{n}");
+    }
+    drop(tower);
+    back_up(t, "tower");
+    let mut tower = open("tower");
+    fs::write(t.join("tower/doc.txt"), "lost week").unwrap();
+    tower.scan(day(6)).unwrap();
+    pull(&mut pi, &tower, day(6)).unwrap();
+    drop(tower);
+    restore(t, "tower");
+    let mut tower = open("tower");
+    pull(&mut tower, &pi, day(7)).unwrap();
+    let text = fs::read(t.join("tower/doc.txt")).unwrap();
+    assert_eq!(String::from_utf8(text).unwrap(), "lost week");
+}
+
+/// Nobody can have seen a change that we did not make yet, or names more than are ever kept.
+#[test]
+fn a_record_that_claims_our_next_changes_or_too_many_is_refused() {
+    for (ahead, names, refused) in [(0, 16, false), (1, 1, true), (0, 17, true)] {
+        let root = scratch();
+        let t = root.path();
+        let mut tower = open_real(
+            &t.join("tower"),
+            &t.join("tower.redb"),
+            "tower",
+            &["tower", "evil"],
+        );
+        fs::write(t.join("tower/doc.txt"), "original").unwrap();
+        tower.scan(ts(0)).unwrap();
+        let meta = tower.meta().unwrap();
+        let version = VersionVector::singleton(VersionKey::new("evil", 7), 1);
+        let mut record = file_record("new.txt", b"new", version, "evil", 1, ts(1));
+        record.edits = vec![
+            Edit {
+                session: 1,
+                counter: 1
+            };
+            names - 1
+        ];
+        for (n, edit) in record.edits.iter_mut().enumerate() {
+            edit.session += n as u64;
+        }
+        record.edits.push(Edit {
+            session: meta.session,
+            counter: meta.local_clock + ahead,
+        });
+        let page = RecordsPage {
+            incarnation: 7,
+            records: vec![record],
+            snapshot_seq: 1,
+            has_more: false,
+            caller_acked: None,
+            caller_acked_fingerprint: None,
+            head_fingerprint: None,
+            chain_fingerprints: BTreeMap::new(),
+        };
+        let evil = LyingPeer {
+            id: "evil".into(),
+            incarnation: 7,
+            snapshot_seq: 1,
+            caller_pulled: None,
+            caller_acked: None,
+            pages: RefCell::new(vec![page]),
+            payloads: [("new.txt".to_string(), b"new".to_vec())].into(),
+        };
+        let report = tower.pull_from_peer(&evil, ts(2)).unwrap();
+        assert_eq!(report.invalid_skipped, usize::from(refused));
+        assert_eq!(t.join("tower/new.txt").exists(), !refused);
     }
 }
 
@@ -426,6 +635,7 @@ fn inbound_escaping_and_absolute_symlinks_are_held_back_unacked() {
         modified_by: "evil".to_string(),
         seq,
         recent_hashes: Vec::new(),
+        edits: Vec::new(),
         conflict_of: None,
         conflict_dismissed: false,
     };

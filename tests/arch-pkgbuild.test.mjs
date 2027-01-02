@@ -5,12 +5,14 @@ import test from 'node:test';
 
 const repository = path.resolve(import.meta.dirname, '..');
 
-function optdepends(rel) {
+function list(rel, name) {
   const text = fs.readFileSync(path.join(repository, rel), 'utf8').replace(/\r\n/g, '\n');
-  const block = text.match(/^optdepends=\(\n([\s\S]*?)^\)/m);
-  assert.ok(block, `${rel} has an optdepends=( ... ) block`);
-  return [...block[1].matchAll(/'([^':]+):/g)].map((match) => match[1]);
+  const block = text.match(new RegExp(`^${name}=\\(\\n([\\s\\S]*?)^\\)`, 'm'));
+  assert.ok(block, `${rel} has a ${name}=( ... ) block`);
+  return [...block[1].matchAll(/^\s*'([^':]+)/gm)].map((match) => match[1]);
 }
+
+const optdepends = (rel) => list(rel, 'optdepends');
 
 test('both Arch node packages offer the same optional dependencies', () => {
   assert.deepEqual(
@@ -24,4 +26,17 @@ test('the Arch node packages offer polkit, which logind needs to answer the powe
   for (const rel of ['packaging/arch/PKGBUILD', 'packaging/arch/legion-bin/PKGBUILD']) {
     assert.ok(optdepends(rel).includes('polkit'), rel);
   }
+});
+
+test('the Arch app package brings the audio output that WebKitGTK stops without', () => {
+  const depends = list('packaging/arch/legion-app/PKGBUILD', 'depends');
+  assert.ok(depends.includes('gst-plugins-good'));
+  assert.ok(optdepends('packaging/arch/legion-app/PKGBUILD').includes('gst-libav'));
+});
+
+test('the Arch app launcher takes files, as the one of the Debian package does', () => {
+  const exec = (rel) =>
+    fs.readFileSync(path.join(repository, rel), 'utf8').match(/^Exec=\S+(.*?)\r?$/m)?.[1];
+  assert.equal(exec('apps/legion-app/src-tauri/linux/legion-app.desktop'), ' %F');
+  assert.equal(exec('packaging/arch/legion-app/PKGBUILD'), ' %F');
 });

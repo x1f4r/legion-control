@@ -1,6 +1,7 @@
 import { formatBusyReasonLines } from '../lib/format.js';
 import { createBrowserImmersive } from '../lib/immersive-browser.js';
 import { createMockFilesState, FILES_EXTRA_TOOLS, OLD_FS_FIND_TOOL } from './mock-files.js';
+import { createMockManage, withManageTools } from './mock-manage.js';
 import { mountMockShare } from './mock-share.js';
 import {
   OLD_FIXTURE_BUILD,
@@ -19,6 +20,7 @@ import {
 //   fleet     - native app mode with learned routes, unsynced peer, relay peer, identity change, and fleet device.invite schema
 //   enrol     - with fleet, auto-completes the next created invite so post-pairing delivery appears
 //   first     - adds a never-seen machine ("mini") that starts in asking state
+//   wifi      - a phone that can let large transfers wait for Wi-Fi
 //   tech      - starts with Technical details turned on
 //   old       - configures every mock machine as an older node (exact build 05ba1ef2e385 fixture, strict args)
 //   mixed     - mixed-version fleet: tower & pi run current Legion while studio runs build 05ba1ef2e385 (strict args)
@@ -30,11 +32,16 @@ import {
 //   mac       - studio answers as an Apple-silicon Mac: shared graphics memory, fans not reported
 //   perrole   - owner on pi, observer on tower (roles differ per machine)
 //   disks     - tower reports four disks, one of them almost full
+//   calm, slowly, spread - see mock-manage.js
 //   rejectparts - every node lists `parts` on sys.info but refuses it, as a node from before it did
 //
 // Tests can set window.__LEGION_MOCK_FAIL_TOOLS__ to a list of tool names that then fail ("sys.info",
-// or "pi:sys.info" for one machine, "pi:tools" for its tool list), and call
-// window.__LEGION_MOCK_RESPAWN__(machine, name) to replace a program's processes with new ones.
+// or "pi:sys.info" for one machine, "pi:tools" for its tool list, "lost:agent.add" for a call that is
+// carried out but whose answer never comes, "pi:policy.toml" for one document of a copy), and call
+// window.__LEGION_MOCK_RESPAWN__(machine, name) to replace a program's processes with new ones, or
+// window.__LEGION_MOCK_START_JOB__(machine, name) to start something there from elsewhere, or
+// window.__LEGION_MOCK_CHANGE__(machine, tool, args) to change something there from elsewhere, or
+// window.__LEGION_MOCK_ROLES__ to { tower: 'observer' } to change what this device may do there.
 
 const isoAgo = (sec) => new Date(Date.now() - sec * 1000).toISOString();
 
@@ -586,6 +593,7 @@ export function createMockLink(mode = '') {
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean),
   );
+  let isWifiOnly = false;
   const isLimited = flags.has('limited');
   const isNone = flags.has('none');
   const isEmpty = flags.has('empty');
@@ -710,7 +718,9 @@ export function createMockLink(mode = '') {
       ]
     : FILES_EXTRA_TOOLS.filter((t) => !(isNoSync && t.name.startsWith('sync.')));
 
-  const fullBaseTools = [...baseTools, ...extraFileTools];
+  const fullBaseTools = isOldNode
+    ? [...baseTools, ...extraFileTools]
+    : withManageTools([...baseTools, ...extraFileTools]);
 
   const mockToolsList = isFleet
     ? [
@@ -742,6 +752,28 @@ export function createMockLink(mode = '') {
           },
         },
         {
+          name: 'device.set',
+          effect: 'admin',
+          description: 'Change a paired device: its role, its name, or allow a quarantined one.',
+          input_schema: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              id: { type: 'string' },
+              role: { type: 'string' },
+              rename: { type: 'string' },
+              allow_owner: { type: 'boolean' },
+              confirm: { type: 'boolean' },
+            },
+          },
+        },
+        {
+          name: 'fleet.sync',
+          effect: 'admin',
+          description: 'Copy shared configuration between machines.',
+          input_schema: { type: 'object', properties: {} },
+        },
+        {
           name: 'device.endpoint',
           effect: 'read',
           description: 'Return this node SSH endpoint and host keys for direct pairing.',
@@ -760,16 +792,22 @@ export function createMockLink(mode = '') {
       ]
     : fullBaseTools;
 
+  let manage = null;
   const role = isNone ? 'guest' : isLimited ? 'observer' : 'owner';
-  const roleFor = (machineName) => (isPerRole && machineName === 'tower' ? 'observer' : role);
+  const roleFor = (machineName) => {
+    const changed = typeof window !== 'undefined' ? window.__LEGION_MOCK_ROLES__?.[machineName] : null;
+    return changed || (isPerRole && machineName === 'tower' ? 'observer' : role);
+  };
   const toolsForMachine = (machineName) =>
-    isMachineOld(machineName) ? OLD_FIXTURE_TOOLS : mockToolsList;
+    isMachineOld(machineName)
+      ? OLD_FIXTURE_TOOLS
+      : [...mockToolsList, ...(manage?.customTools(machineName) || [])];
   const allowedToolsForMachine = (machineName) => {
     const list = toolsForMachine(machineName);
     if (isNone) {
       return ['meta.whoami', 'meta.version', 'fleet.list', 'sys.info', 'power.status'];
     }
-    if (isLimited || roleFor(machineName) === 'observer') {
+    if (roleFor(machineName) === 'observer') {
       return list.filter((t) => t.effect === 'read').map((t) => t.name);
     }
     return list.map((t) => t.name);
@@ -797,6 +835,44 @@ export function createMockLink(mode = '') {
     },
   ];
   let pendingInvites = [];
+  /** What device.set and device.remove say about the other machines. */
+  const pushedToFleet = (from) =>
+    Object.fromEntries(
+      Object.entries(machines)
+        .filter(([m]) => m !== from)
+        .map(([m, { reachable }]) => [m, reachable ? { status: 'synced' } : { status: 'not_reached', reason: 'It did not answer.' }]),
+    );
+  // Every way a device on the list can need a look, and an invite nobody has used yet.
+  if (flags.has('requests')) {
+    const odd = (n, over) => ({
+      id: String(n).repeat(32),
+      principal: `device:${over.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+      role: 'operator',
+      fingerprint: `SHA256:${String(n).repeat(43)}`,
+      added: isoAgo(3600 * n),
+      foreign: false,
+      missing_home: false,
+      ...over,
+    });
+    incomingDevices = [
+      ...incomingDevices,
+      odd(1, { name: 'Kitchen tablet', role: 'nobody', quarantined: true, paired_on: 'pi', status: 'quarantined: let in by a device that was removed' }),
+      odd(2, { name: 'Old phone', unconfirmed: true }),
+      odd(3, { name: 'Test laptop', role: 'nobody', status: 'conflicting role updates' }),
+      odd(4, { name: 'Build box', foreign: true, home: '/home/me/.legion-test' }),
+      odd(5, { name: 'Travel phone', local_only: true, id: undefined }),
+    ];
+    pendingInvites = [
+      {
+        id: 'inv-mock-waiting',
+        name: 'tablet',
+        principal: 'device:tablet',
+        role: 'observer',
+        expires: new Date(Date.now() + 12 * 60_000).toISOString(),
+        created: new Date().toISOString(),
+      },
+    ];
+  }
 
   const machines = {
     tower: {
@@ -1307,6 +1383,8 @@ export function createMockLink(mode = '') {
       allowedToolsForMachine(machineName || activeNode).includes('fs.read') && !isDenyRead,
   });
 
+  manage = createMockManage({ machines, flags, activeNodeRef: () => activeNode });
+
   // A deterministic load series per machine, so traces move the same way on every run.
   const SYS_PART_KEYS = {
     os: ['os', 'hostname'],
@@ -1439,6 +1517,8 @@ export function createMockLink(mode = '') {
       const handled = filesState.handleTool(name, tool, args, onEvent);
       if (handled !== undefined) return handled;
     }
+    const managed = manage.answer(name, tool, args);
+    if (managed !== undefined) return managed;
 
     switch (tool) {
       case 'meta.version':
@@ -1512,7 +1592,7 @@ export function createMockLink(mode = '') {
             wake_via: [],
           });
         }
-        return { node: answering, answered_by: answering, machines: list };
+        return manage.patchFleetList({ node: answering, answered_by: answering, machines: list });
       }
       case 'fleet.ping': {
         const answering = isPrimaryOffline && activeNode === 'tower' ? 'pi' : activeNode;
@@ -1666,27 +1746,11 @@ export function createMockLink(mode = '') {
             machine: name,
           };
         }
-        if (args?.document === 'policy.toml') {
-          return {
-            exists: true,
-            document: 'policy.toml',
-            content: [
-              'default = "nobody"',
-              '',
-              '[principals.phone]',
-              'role = "operator"',
-              '',
-              '[roles.observer]',
-              'allow = ["effect:read"]',
-              '',
-              '[roles.editor]',
-              'allow = ["effect:read", "effect:write"]',
-              '',
-              '[roles.operator]',
-              'allow = ["effect:read", "effect:write", "effect:exec", "effect:power"]',
-              '',
-            ].join('\n'),
-          };
+        if (args?.document === 'devices.toml') {
+          const list = incomingDevices.filter((d) => d.id);
+          // Who waits for approval has no role to show, and the one on file is what an approval gives.
+          const role = (d) => (d.quarantined ? 'operator' : d.role);
+          return { exists: true, document: 'devices.toml', content: list.map((d) => `[devices.${d.id}]\nname = "${d.name}"\nrole = "${role(d)}"\n`).join('\n') };
         }
         return { exists: false, document: args?.document || '' };
       }
@@ -1753,7 +1817,22 @@ export function createMockLink(mode = '') {
           hosts: [`${name}.example.ts.net`],
           port: 22,
           user: 'me',
+          fleet_peers: Object.keys(machines).filter((m) => m !== name),
         };
+      }
+      case 'device.set': {
+        const device = incomingDevices.find((d) => (args?.id ? d.id === args.id : d.name === args?.name));
+        if (!device) throw { code: 'not_found', message: 'No such device.', hint: null, machine: name };
+        const next = {
+          ...device,
+          name: args.rename || device.name,
+          role: args.role || device.role,
+          ...(args.confirm ? { quarantined: false, status: undefined, role: 'operator' } : {}),
+          ...(args.role ? { status: undefined } : {}),
+        };
+        incomingDevices = incomingDevices.map((d) => (d === device ? next : d));
+        const fleet = args.role || args.rename ? { fleet: pushedToFleet(name) } : {};
+        return { id: next.id, name: next.name, principal: next.principal, role: next.role, confirmed: Boolean(args.confirm), ...fleet };
       }
       case 'device.remove': {
         if (args?.name) {
@@ -1761,6 +1840,7 @@ export function createMockLink(mode = '') {
           return { removed: true, name: args.name };
         }
         if (args?.id) {
+          incomingDevices = incomingDevices.filter((d) => d.id !== args.id);
           pendingInvites = pendingInvites.filter((inv) => inv.id !== args.id);
           return { removed: true, id: args.id };
         }
@@ -1998,7 +2078,8 @@ export function createMockLink(mode = '') {
           !args?.force && m.power.busy.state === 'busy'
             ? {
                 code: 'busy',
-                message: `Refused to ${action} ${name}: ${formatBusyReasonLines(m.power.busy.reasons).join('; ')}.`,
+                message: `Refused to ${action}: the machine is busy (${formatBusyReasonLines(m.power.busy.reasons).join('; ')}).`,
+                details: { state: 'busy', reasons: m.power.busy.reasons },
                 hint: 'Pass force: true to go ahead anyway.',
               }
             : undefined;
@@ -2057,7 +2138,7 @@ export function createMockLink(mode = '') {
   ]);
 
   async function call(tool, args = {}, options = {}) {
-    const { on, onEvent } = options || {};
+    const { on, onEvent, signal } = options || {};
     if (typeof window !== 'undefined') {
       window.__LEGION_MOCK_LAST_CALL__ = { tool, args, on: on ?? null };
       // Tests that must not depend on what the screen calls next read the recent calls instead.
@@ -2066,7 +2147,12 @@ export function createMockLink(mode = '') {
       if (recent.length > 200) recent.splice(0, recent.length - 200);
       // Tests that must see the screen before a machine answers hold the answer here.
       if (typeof window.__LEGION_MOCK_CALL_GATE__ === 'function') {
-        await window.__LEGION_MOCK_CALL_GATE__({ tool, args, on: on ?? null });
+        const givenUp = new Promise((_, reject) => {
+          const giveUp = () => reject({ code: 'cancelled', message: 'The call was cancelled.', hint: null, machine: null });
+          if (signal?.aborted) giveUp();
+          signal?.addEventListener('abort', giveUp, { once: true });
+        });
+        await Promise.race([window.__LEGION_MOCK_CALL_GATE__({ tool, args, on: on ?? null }), givenUp]);
       }
     }
     if (kind === 'app' && !on && !MOCK_ANY_NODE_TOOLS.has(tool)) {
@@ -2099,7 +2185,9 @@ export function createMockLink(mode = '') {
     }
     const target = on || (isPrimaryOffline && activeNode === 'tower' ? 'pi' : activeNode);
     try {
-      return resolveOne(target, tool, args, onEvent);
+      const answer = await resolveOne(target, tool, args, onEvent);
+      if (mockFails('lost', tool)) throw { code: 'unreachable', message: `${target} stopped answering.`, hint: null, machine: target };
+      return answer;
     } catch (err) {
       if (typeof window !== 'undefined') {
         const errs = window.__LEGION_MOCK_ERRORS__ || (window.__LEGION_MOCK_ERRORS__ = []);
@@ -2357,7 +2445,24 @@ export function createMockLink(mode = '') {
     authed = false;
   }
 
+  // What pairing can run into, one flag each, so every outcome can be looked at and tested.
+  const MOCK_PAIR_FAILURES = {
+    pairexpired: {
+      code: 'denied',
+      message: 'tower refused this device, so this invite has expired, was used already, or was cancelled.',
+    },
+    pairwrongkey: {
+      code: 'host_key_mismatch',
+      message: 'tower showed a host key that is not the one in the invite.',
+      details: { reason: 'host_key_mismatch' },
+    },
+    pairunreachable: { code: 'unreachable', message: 'No address in the invite answered.' },
+  };
+
   async function pair() {
+    if (flags.has('pairslow')) await new Promise((r) => setTimeout(r, 30_000));
+    const failure = Object.keys(MOCK_PAIR_FAILURES).find((f) => flags.has(f));
+    if (failure) throw { hint: null, machine: null, ...MOCK_PAIR_FAILURES[failure] };
     authed = true;
     if (!pairedNodes.includes('tower')) pairedNodes.push('tower');
     if (isFleet || isPair) {
@@ -2458,6 +2563,9 @@ export function createMockLink(mode = '') {
   }
 
   async function scanInvite() {
+    if (flags.has('nocamera')) {
+      throw { code: 'denied', message: 'Camera permission was not granted.', hint: null, machine: null };
+    }
     if (flags.has('desktop')) return 'legion-invite-1.' + btoa(JSON.stringify({ node: 'tower' }));
     return 'legion-invite-1.mock.scanned';
   }
@@ -2493,7 +2601,7 @@ export function createMockLink(mode = '') {
           auto_update: true,
           can_self_install: !isUpdateDeb && !isUpdateSeq0,
           unsupported_reason: isUpdateSeq0
-            ? 'This build has sequence 0, so self-updates are disabled.'
+            ? 'This build does not update itself.'
             : null,
           manual_command: isUpdateDeb
             ? 'sudo apt-get install /home/me/.local/share/com.x1f4r.legion/updates/verified/legion-app_0.2.0_amd64.deb'
@@ -2656,6 +2764,9 @@ export function createMockLink(mode = '') {
       group.members = (group.members || []).map((mem) => ({ pid: mem.pid + 1000, start_time: isoAgo(2) }));
       return true;
     };
+    window.__LEGION_MOCK_START_JOB__ = (machine, name) =>
+      machines[machine].jobs.unshift({ id: `j-${name}`, name, state: 'running', created: isoAgo(1), command: `make ${name}`, duration_s: 1, logs: '' });
+    window.__LEGION_MOCK_CHANGE__ = (machine, tool, args) => manage.answer(machine, tool, args);
     window.__LEGION_MOCK_TRIGGER_WINDOW_HIDDEN__ = () => {
       if (mockImmersiveActive) {
         mockImmersiveActive = false;
@@ -2741,6 +2852,9 @@ export function createMockLink(mode = '') {
   const baseApi = {
     kind,
     mockFlags: flags,
+    canWaitForWifi: flags.has('wifi'),
+    transferSettings: async () => ({ wifi_only_large: isWifiOnly, large_threshold_bytes: 50_000_000 }),
+    setTransferSettings: async (next) => ({ wifi_only_large: (isWifiOnly = Boolean(next.wifi_only_large)), large_threshold_bytes: 50_000_000 }),
     supportsContentFor: (machine) => !isMachineOld(machine || activeNode),
     state,
     tools,

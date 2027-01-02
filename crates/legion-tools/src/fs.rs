@@ -30,7 +30,7 @@ pub use thumb_worker::{
     largest_picture_heap_cap_for_test, measured_worker_baseline_bytes_for_test,
     peak_worker_rss_for_test, reset_peak_worker_rss_for_test,
     set_simulate_sandbox_unavailable_for_test, set_thumb_decode_timeout_for_test,
-    set_thumb_timeout_cpu_busy_for_test, try_thumb_worker_cli,
+    set_thumb_timeout_cpu_busy_for_test, try_thumb_worker_cli, worker_runs_for_test,
 };
 pub(crate) use thumb_worker::{probe_worker_sandbox, worker_enabled};
 
@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use legion_core::proto::{ErrorBody, ErrorCode, EventKind};
-use legion_core::{Access, CancellationToken, Ctx, Grant, Place, Registry, ToolError};
+use legion_core::{Access, CancellationToken, Ctx, Grant, Place, Registry, Seen, ToolError};
 use legion_os::OsError;
 use legion_os::lock::FileLock;
 use schemars::JsonSchema;
@@ -381,8 +381,12 @@ pub(crate) fn path_to_string(path: &Path) -> String {
 
 /// Formats a metadata modification time as RFC 3339 UTC to the millisecond.
 pub(crate) fn format_mtime(meta: &Metadata) -> Option<String> {
-    let modified = meta.modified().ok()?;
-    let timestamp = jiff::Timestamp::try_from(modified).ok()?;
+    format_time(meta.modified().ok()?)
+}
+
+/// Formats a file time the way [`format_mtime`] does.
+pub(crate) fn format_time(time: SystemTime) -> Option<String> {
+    let timestamp = jiff::Timestamp::try_from(time).ok()?;
     Some(timestamp.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 
@@ -585,14 +589,33 @@ impl OwnDirFilter {
     /// Builds a filter for `ctx`: empty for roles with `effect:admin`, and matching Legion's
     /// configuration/state directories plus secret locations not explicitly opted into via `paths`.
     pub(crate) fn for_ctx(ctx: &Ctx) -> OwnDirFilter {
+        OwnDirFilter::for_grant(ctx.grant())
+    }
+
+    /// Like [`OwnDirFilter::for_ctx`] for a grant on its own.
+    pub(crate) fn for_grant(grant: &legion_core::Grant) -> OwnDirFilter {
         OwnDirFilter {
-            inner: ctx.grant().protected_filter(),
+            inner: grant.protected_filter(),
         }
     }
 
     /// Whether `path` refers to Legion's own directories or a refused secret location.
     pub(crate) fn is_blocked(&self, path: &Path) -> bool {
         self.inner.is_blocked(path)
+    }
+
+    /// Like [`OwnDirFilter::is_blocked`] for an entry that was just read, or could not be.
+    pub(crate) fn is_blocked_seen(&self, path: &Path, seen: Option<Seen>) -> bool {
+        match seen {
+            Some(seen) => self.inner.blocked_seen(path, seen).is_some(),
+            None => self.inner.is_blocked(path),
+        }
+    }
+
+    /// Whether a protected location is directly in `dir` or around it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn guards_names_in(&self, dir: &Path) -> bool {
+        self.inner.guards_names_in(dir)
     }
 
     /// Whether this filter has no protected locations to skip and no fail-closed condition.

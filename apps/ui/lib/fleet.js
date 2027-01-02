@@ -1,5 +1,7 @@
 // Progressive fleet loading, independent per-machine timeouts, and non-secret local cache.
 
+import { lateError } from './call-limit.js';
+import { isPairingError } from './errors.js';
 import { firstSentence } from './format.js';
 import {
   isLocalConnectionName,
@@ -11,8 +13,15 @@ import {
 export const PING_TIMEOUT_S = 4;
 export const PING_CLIENT_TIMEOUT_MS = 6_000;
 export const DETAIL_TIMEOUT_MS = 5_000;
+/** How long a screen waits for what it reads, and for something it has a machine do. */
+export const READ_TIMEOUT_MS = 15_000;
+export const ACTION_TIMEOUT_MS = 30_000;
 export const MAX_CONCURRENT_PINGS = 8;
 export const OFFLINE_RECHECK_MS = 2 * 60 * 1000;
+/** One heard this lately may only have lost its network for a moment, and is asked every time. */
+export const LATELY_MS = 10 * 60 * 1000;
+/** How long fresher figures of machines already on screen wait for each other. */
+export const PAINT_TOGETHER_MS = 100;
 
 function makeTimeoutError(timeoutMs, machine) {
   const secs = Math.max(1, Math.round(timeoutMs / 1000));
@@ -24,14 +33,16 @@ function makeTimeoutError(timeoutMs, machine) {
   };
 }
 
-function isPairingError(err) {
-  const reason = err?.details?.reason;
-  return (
-    err?.code === 'denied' &&
-    (reason === 'device_removed_or_unknown' ||
-      reason === 'auth_failed' ||
-      reason === 'host_key_mismatch')
-  );
+/** Whether a call ended without any word from a machine. Any other error is an answer. */
+export const isSilence = (err) => !err?.code || ['unreachable', 'timeout', 'cancelled'].includes(err.code);
+
+/** Whether a machine is on as far as anyone heard: one that was on and is not heard any more is not. */
+export const isOn = (m) => Boolean(m?.reachable) && !m.unanswered;
+
+/** The class of the dot that stands for a machine. */
+export function machineDot(m) {
+  if (isOn(m)) return m.busy ? 'dot busy' : 'dot';
+  return (m?.asking || m?.status === 'asking') && !m.unanswered ? 'dot asking' : 'dot off';
 }
 
 /**
@@ -70,7 +81,7 @@ export async function callWithTimeout(link, tool, args, options = {}, timeoutMs 
     return await link.call(tool, args, { ...options, signal: ctrl.signal });
   } catch (err) {
     if (timedOut) {
-      throw makeTimeoutError(timeoutMs, typeof options?.on === 'string' ? options.on : null);
+      throw lateError(tool, args, makeTimeoutError(timeoutMs, typeof options?.on === 'string' ? options.on : null));
     }
     throw err;
   } finally {
@@ -93,6 +104,22 @@ export function sortMachines(machines) {
     if (ra !== rb) return ra - rb;
     return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
   });
+}
+
+/**
+ * The machine a wide window shows beside its list until one is opened, as `{ name, settled }`. `held`
+ * is the one it shows now: that one stays while it is listed, unless it turned out to be off before
+ * it ever answered.
+ */
+export function pickShown(machines, held = null) {
+  const isAsked = (m) => !m.reachable && (m.status === 'asking' || Boolean(m.asking));
+  const kept = held ? machines.find((m) => m.name === held.name) : null;
+  if (kept && (held.settled || kept.reachable || isAsked(kept))) {
+    return { name: kept.name, settled: held.settled || !isAsked(kept) };
+  }
+  const next =
+    machines.find((m) => m.thisNode && (m.reachable || isAsked(m))) || machines.find((m) => m.reachable) || machines[0];
+  return next ? { name: next.name, settled: !isAsked(next) } : null;
 }
 
 export function collectRunningJobs(machines) {
@@ -123,6 +150,7 @@ export function serializeFleetCache(node, machines, now = Date.now()) {
       version: m.version || null,
       build: m.build || null,
       canWake: Boolean(m.canWake),
+      byHand: m.byHand || '',
       reachable: Boolean(m.reachable),
       lastSeenAt: typeof m.lastSeenAt === 'number' ? m.lastSeenAt : null,
       lastCheckedAt: typeof m.lastCheckedAt === 'number' ? m.lastCheckedAt : now,
@@ -163,7 +191,7 @@ export function hydrateFleetCache(cached, expectedNode = null) {
         busyState: null,
         busyReasons: [],
         runningJobs: 0,
-        jobs: [],
+        jobs: null,
         os: m.os || null,
         arch: m.arch || null,
         version: m.version || null,
@@ -171,6 +199,7 @@ export function hydrateFleetCache(cached, expectedNode = null) {
         system: m.system || null,
         latencyMs: null,
         canWake: Boolean(m.canWake),
+        byHand: m.byHand || '',
         lastSeenAt: typeof m.lastSeenAt === 'number' ? m.lastSeenAt : null,
         lastCheckedAt:
           typeof m.lastCheckedAt === 'number'
@@ -191,7 +220,7 @@ export function hydrateFleetCache(cached, expectedNode = null) {
   };
 }
 
-function makeEntry(name, isLocal, listed, prev, { isLocalComputer = false, nodeNamePending = false } = {}) {
+function makeEntry(name, isLocal, prev, { isLocalComputer = false, nodeNamePending = false } = {}) {
   const keepLive = prev && !prev.fromCache && prev.status === 'answering';
   const keepOff = prev && prev.status === 'offline' && !isLocal;
   return {
@@ -202,6 +231,7 @@ function makeEntry(name, isLocal, listed, prev, { isLocalComputer = false, nodeN
     status: keepLive ? 'answering' : keepOff ? 'offline' : 'asking',
     reachable: keepLive ? true : false,
     asking: !keepLive && !keepOff,
+    unanswered: !keepOff && Boolean(prev?.unanswered),
     fromCache: Boolean(prev?.fromCache && !keepLive),
     reason: keepOff ? prev.reason || null : null,
     error: keepOff ? prev.error || null : null,
@@ -209,18 +239,17 @@ function makeEntry(name, isLocal, listed, prev, { isLocalComputer = false, nodeN
     busyState: keepLive ? prev.busyState || null : null,
     busyReasons: keepLive ? prev.busyReasons || [] : [],
     runningJobs: keepLive ? prev.runningJobs || 0 : 0,
-    jobs: keepLive ? prev.jobs || [] : [],
+    // Null until it said what runs there.
+    jobs: keepLive ? prev.jobs || null : null,
+    power: keepLive ? prev.power || null : null,
     os: prev?.os || null,
     arch: prev?.arch || null,
     version: prev?.version || null,
     build: prev?.build || null,
     system: prev?.system || null,
     latencyMs: keepLive ? prev.latencyMs ?? null : null,
-    canWake: Boolean(
-      listed
-        ? listed.mac || (Array.isArray(listed.wake_via) && listed.wake_via.length > 0)
-        : prev?.canWake,
-    ),
+    canWake: Boolean(prev?.canWake),
+    byHand: prev?.byHand || '',
     lastSeenAt: typeof prev?.lastSeenAt === 'number' ? prev.lastSeenAt : null,
     lastCheckedAt: typeof prev?.lastCheckedAt === 'number' ? prev.lastCheckedAt : null,
     sys: keepLive ? prev.sys || null : null,
@@ -250,6 +279,16 @@ async function runPool(items, concurrency, worker) {
  * 2. Paints this node as soon as it answers, and lists every configured remote as `asking`.
  * 3. Sends one `fleet.ping` per remote machine in parallel; only answering machines receive
  *    per-machine `sys.info`, `job.list`, and `power.status` calls, each with its own timeout.
+ *
+ * A machine that may be on and was not heard is `unanswered` until it answers. When no machine
+ * answers at all, it is this device that is cut off: every machine keeps its last known state, and
+ * the refresh fails. In the app,
+ * whose calls do not all go through one machine, the others are asked directly when the one that
+ * should ask them is silent.
+ *
+ * `onUpdate` draws the whole interface again, and a refresh has four answers per machine. What a
+ * person would see appear (a machine, whether it is on, its first figures) is passed on at once;
+ * newer figures in rows that already have some are passed on together.
  */
 export async function refreshFleetProgressive({
   link,
@@ -262,7 +301,6 @@ export async function refreshFleetProgressive({
   onUpdate,
   onSettled,
   onLocalNodeResolved = null,
-  onActiveNodeChanged,
   now = () => Date.now(),
   pingTimeoutS = PING_TIMEOUT_S,
   pingClientTimeoutMs = PING_CLIENT_TIMEOUT_MS,
@@ -271,6 +309,7 @@ export async function refreshFleetProgressive({
   forceOffline = false,
   checkOffline = true,
   offlineRecheckMs = OFFLINE_RECHECK_MS,
+  waking = null,
 }) {
   const map = new Map();
   for (const m of initialMachines || []) {
@@ -287,11 +326,17 @@ export async function refreshFleetProgressive({
   );
   let here = localPending ? PENDING_LOCAL_MACHINE_NAME : localNode;
   let activeCachedAt = cachedAt;
+  // What the caller already shows, so a refresh that finds nothing new to show draws once.
+  let shown = map.size > 0 ? outline() : null;
+  let paintTimer = null;
+  let answers = 0;
+  let hereAnswered = false;
+  const asksDirectly = link?.kind === 'app';
 
   if (here && !map.has(here)) {
     map.set(
       here,
-      makeEntry(here, true, null, null, {
+      makeEntry(here, true, null, {
         isLocalComputer: localIsDesktop,
         nodeNamePending: localPending,
       }),
@@ -311,14 +356,33 @@ export async function refreshFleetProgressive({
     return {
       machines,
       runningJobs: collectRunningJobs(machines),
+      heard: answers > 0,
       cachedAt: settled ? null : activeCachedAt,
       stale: settled ? false : Boolean(activeCachedAt),
     };
   }
 
-  function emit(settled = false) {
-    if (signal?.aborted) return;
-    if (typeof onUpdate === 'function') onUpdate(snapshot(settled));
+  function outline() {
+    let text = '';
+    for (const m of map.values()) {
+      text += `${m.name}\0${m.status}\0${m.reachable}\0${m.thisNode}\0${m.nodeNamePending}\0${Boolean(m.sys)}\n`;
+    }
+    return text;
+  }
+
+  function paint() {
+    if (paintTimer !== null) {
+      clearTimeout(paintTimer);
+      paintTimer = null;
+    }
+    if (signal?.aborted || typeof onUpdate !== 'function') return;
+    shown = outline();
+    onUpdate(snapshot());
+  }
+
+  function emit() {
+    if (shown !== outline()) paint();
+    else if (paintTimer === null) paintTimer = setTimeout(() => paint(), PAINT_TOGETHER_MS);
   }
 
   function settleLocalName(candidate) {
@@ -330,7 +394,7 @@ export async function refreshFleetProgressive({
     if (prevKey && prevKey !== realName) {
       map.delete(prevKey);
     }
-    const base = existingReal || pendingEntry || makeEntry(realName, true, null, null);
+    const base = existingReal || pendingEntry || makeEntry(realName, true, null);
     const reachable = Boolean(pendingEntry?.reachable || existingReal?.reachable);
     const status =
       pendingEntry?.status === 'answering' || existingReal?.status === 'answering'
@@ -352,7 +416,7 @@ export async function refreshFleetProgressive({
       build: pendingEntry?.build || existingReal?.build || null,
       system: pendingEntry?.system || existingReal?.system || null,
       sys: pendingEntry?.sys || existingReal?.sys || null,
-      jobs: pendingEntry?.jobs?.length ? pendingEntry.jobs : existingReal?.jobs || [],
+      jobs: pendingEntry?.jobs || existingReal?.jobs || null,
       runningJobs: Math.max(pendingEntry?.runningJobs || 0, existingReal?.runningJobs || 0),
       canWake: Boolean(pendingEntry?.canWake || existingReal?.canWake),
       lastSeenAt: Math.max(pendingEntry?.lastSeenAt || 0, existingReal?.lastSeenAt || 0) || null,
@@ -367,7 +431,7 @@ export async function refreshFleetProgressive({
     if (typeof onLocalNodeResolved === 'function') {
       onLocalNodeResolved(realName);
     }
-    emit(false);
+    emit();
     return true;
   }
 
@@ -376,28 +440,67 @@ export async function refreshFleetProgressive({
     const isSelected = key === here;
     const prev =
       map.get(key) ||
-      makeEntry(key, isSelected, null, null, {
+      makeEntry(key, isSelected, null, {
         isLocalComputer: isSelected && localIsDesktop,
         nodeNamePending: isSelected && localPending,
       });
     const next = updater(prev);
     map.set(key, next);
-    emit(false);
+    emit();
     return next;
   }
 
-  let fatalError = null;
-  const capturePairingError = (fallback) => (err) => {
-    if (isPairingError(err) && !fatalError) fatalError = err;
-    return fallback;
+  function switchOff(name, error) {
+    map.set(name, {
+      ...map.get(name),
+      status: 'offline',
+      reachable: false,
+      asking: false,
+      unanswered: false,
+      fromCache: false,
+      lastCheckedAt: now(),
+      error,
+      reason: firstSentence(error?.message) || 'Did not answer',
+      sys: null,
+      jobs: null,
+      runningJobs: 0,
+      busy: false,
+      busyState: null,
+      busyReasons: [],
+    });
+  }
+
+  async function ask(tool, args, { on, isHere = false, timeoutMs = detailTimeoutMs } = {}) {
+    const answered = () => {
+      answers += 1;
+      if (isHere || !asksDirectly) hereAnswered = true;
+    };
+    try {
+      const res = await callWithTimeout(link, tool, args, { on, signal }, timeoutMs);
+      answered();
+      return res;
+    } catch (err) {
+      if (!isSilence(err)) answered();
+      throw err;
+    }
+  }
+
+  // `here` refuses this device: the others can be asked all the same.
+  let refusal = null;
+  const noteRefusal = (err) => {
+    if (refusal || !isPairingError(err) || signal?.aborted) return;
+    refusal = err;
+    if (here) switchOff(here, err);
+    emit();
   };
 
   async function fetchMachineDetails(name, isLocal) {
     const on = name || undefined;
     const targetKey = () => (isLocal ? here : name);
-    const onErr = isLocal ? capturePairingError(undefined) : () => {};
+    const onErr = isLocal ? noteRefusal : () => {};
+    const from = { on, isHere: isLocal };
     const tasks = [
-      callWithTimeout(link, 'sys.info', {}, { on, signal }, detailTimeoutMs)
+      ask('sys.info', {}, from)
         .then((sys) => {
           if (signal?.aborted || !sys) return;
           if (isLocal && localPending && isRealMachineName(sys.node)) {
@@ -408,6 +511,7 @@ export async function refreshFleetProgressive({
             status: 'answering',
             reachable: true,
             asking: false,
+            unanswered: false,
             fromCache: false,
             error: null,
             reason: null,
@@ -418,7 +522,7 @@ export async function refreshFleetProgressive({
           }));
         })
         .catch(onErr),
-      callWithTimeout(link, 'job.list', { state: 'running', limit: 50 }, { on, signal }, detailTimeoutMs)
+      ask('job.list', { state: 'running', limit: 50 }, from)
         .then((res) => {
           if (signal?.aborted || !res) return;
           const jobs = Array.isArray(res.jobs) ? res.jobs : [];
@@ -430,7 +534,7 @@ export async function refreshFleetProgressive({
           }));
         })
         .catch(onErr),
-      callWithTimeout(link, 'power.status', {}, { on, signal }, detailTimeoutMs)
+      ask('power.status', {}, from)
         .then((power) => {
           if (signal?.aborted || !power) return;
           const busyState = typeof power?.busy?.state === 'string' ? power.busy.state : null;
@@ -439,6 +543,13 @@ export async function refreshFleetProgressive({
           updateMachine(targetKey(), (prev) => ({
             ...prev,
             system: power.system || prev.system,
+            // The power menu and Jump to offer the other systems and show what is about to happen.
+            power: {
+              targets: Array.isArray(power.targets) ? power.targets : [],
+              pending: power.pending || null,
+              sudo: Boolean(power.sudo),
+              at: now(),
+            },
             busyState,
             busyReasons,
             busy: (prev.runningJobs || 0) > 0 || busyState === 'busy',
@@ -449,7 +560,7 @@ export async function refreshFleetProgressive({
 
     if (isLocal) {
       tasks.push(
-        callWithTimeout(link, 'meta.version', {}, { on, signal }, detailTimeoutMs)
+        ask('meta.version', {}, from)
           .then((ver) => {
             if (signal?.aborted || !ver) return;
             if (localPending && isRealMachineName(ver.node)) {
@@ -460,6 +571,7 @@ export async function refreshFleetProgressive({
               status: 'answering',
               reachable: true,
               asking: false,
+              unanswered: false,
               fromCache: false,
               lastSeenAt: now(),
               os: prev.os || ver.os || null,
@@ -472,7 +584,7 @@ export async function refreshFleetProgressive({
       );
       if (localPending) {
         tasks.push(
-          callWithTimeout(link, 'meta.whoami', {}, { on, signal }, detailTimeoutMs)
+          ask('meta.whoami', {}, from)
             .then((whoami) => {
               if (signal?.aborted || !whoami) return;
               if (isRealMachineName(whoami.node)) {
@@ -489,13 +601,20 @@ export async function refreshFleetProgressive({
 
   // Kick off local node details and fleet.list concurrently without waiting for any remote machine.
   const localPromise = fetchMachineDetails(here, true);
-  const listPromise = callWithTimeout(link, 'fleet.list', {}, { signal }, detailTimeoutMs).catch(
-    capturePairingError({ node: here, machines: [] }),
-  );
-
-  const fleetList = await listPromise;
+  // Silent for the others: it does not say how they are, and would not ask them either.
+  let listSilent = false;
+  const listAnswer = await ask('fleet.list', {}).catch((err) => {
+    listSilent = isSilence(err) || isPairingError(err);
+    noteRefusal(err);
+    return null;
+  });
   if (signal?.aborted) return null;
-  if (fatalError) throw fatalError;
+  const answersByThen = answers;
+  // A list that did not come does not say that the machines are gone.
+  const fleetList = listAnswer || {
+    node: here,
+    machines: Array.from(map.values(), (m) => ({ name: m.name, this_node: m.name === here, mac: m.canWake, via: m.byHand })),
+  };
 
   // If the link learned the local node's real name during fleet.list (or a local-pipe fleet.list
   // returned it directly), settle "This computer" into that real name before reconciling rows.
@@ -528,6 +647,7 @@ export async function refreshFleetProgressive({
   const answeredByPeer = Boolean(
     answeringNode && here && answeringNode !== here && !isLocalConnectionName(answeringNode),
   );
+  if (listAnswer && !answeredByPeer) hereAnswered = true;
   const listedMap = new Map();
   for (const m of fleetList?.machines || []) {
     if (m && m.name && !isLocalConnectionName(m.name)) {
@@ -555,38 +675,42 @@ export async function refreshFleetProgressive({
     if (isSelected) {
       map.set(name, {
         ...(prev ||
-          makeEntry(name, true, listed, null, {
+          makeEntry(name, true, null, {
             isLocalComputer: localIsDesktop,
             nodeNamePending: localPending,
           })),
         thisNode: true,
         isLocalComputer: localIsDesktop,
         nodeNamePending: localPending,
-        canWake: Boolean(listed.mac || (listed.wake_via && listed.wake_via.length > 0)),
       });
-      if (answeredByPeer && !localPending) {
+      if (answeredByPeer && !localPending && !refusal) {
         // Selected node did not answer `fleet.list`; probe it like any peer so if it is off it
         // settles cleanly into `offline` rather than staying `asking`.
         remoteNames.push(name);
       }
     } else if (isAnsweringPeer) {
       map.set(name, {
-        ...makeEntry(name, false, listed, prev),
+        ...makeEntry(name, false, prev),
         thisNode: false,
         isLocalComputer: false,
         nodeNamePending: false,
-        canWake: Boolean(listed.mac || (listed.wake_via && listed.wake_via.length > 0)),
       });
     } else {
-      const nextEntry = makeEntry(name, false, listed, prev);
+      const nextEntry = makeEntry(name, false, prev);
       nextEntry.thisNode = false;
       nextEntry.isLocalComputer = false;
       nextEntry.nodeNamePending = false;
       map.set(name, nextEntry);
       remoteNames.push(name);
     }
+    const isSpecial = listed.via || listed.systems?.length > 1 || listed.systems?.[0]?.via === 'command';
+    Object.assign(map.get(name), {
+      canWake: Boolean(listed.mac || listed.wake_via?.length > 0),
+      // Whose fleet.toml says more about it than an address, so that no form here can change it.
+      byHand: isSpecial ? answeringNode : '',
+    });
   }
-  emit(false);
+  emit();
 
   // When a peer answered `fleet.list`, fetch live details for that answering peer directly too.
   const answeringPeerPromise = answeredByPeer
@@ -594,36 +718,56 @@ export async function refreshFleetProgressive({
     : Promise.resolve();
 
   // Probe each remote machine once; machines known to be off are checked quietly at most every
-  // `offlineRecheckMs` (or when `forceOffline` is set) without flipping back to `asking`.
+  // `offlineRecheckMs` (always when `forceOffline` is set, or when they are `waking` or were heard lately) without
+  // flipping back to `asking`.
+  const unsure = [];
   const remotesPromise = runPool(remoteNames, maxConcurrentPings, async (name) => {
     if (signal?.aborted) return;
     const current = map.get(name);
-    if (current?.status === 'offline' && !forceOffline) {
+    if (current?.status === 'offline' && !forceOffline && !waking?.has(name)) {
       if (!checkOffline) return;
-      if (current.lastCheckedAt && now() - current.lastCheckedAt < offlineRecheckMs) {
-        return;
-      }
+      const isLate = now() - (current.lastSeenAt || 0) > LATELY_MS;
+      if (isLate && current.lastCheckedAt && now() - current.lastCheckedAt < offlineRecheckMs) return;
     }
 
     let pingEntry = null;
     let pingErr = null;
-    try {
-      const res = await callWithTimeout(
-        link,
+    // Where the list got no answer, this question to the same machine would get none either.
+    let silent = asksDirectly && listSilent;
+    const ping = async () => {
+      const res = await ask(
         'fleet.ping',
         { machines: [name], timeout_s: pingTimeoutS },
-        { signal },
-        pingClientTimeoutMs,
+        { timeoutMs: pingClientTimeoutMs },
       );
       const list = Array.isArray(res?.results) ? res.results : [];
-      pingEntry = list.find((r) => r.machine === name) || list[0] || null;
-    } catch (err) {
-      pingErr = err;
+      return list.find((r) => r.machine === name) || list[0] || null;
+    };
+    if (!silent) {
+      try {
+        pingEntry = await ping();
+      } catch (err) {
+        pingErr = err;
+        silent = isSilence(err) || isPairingError(err);
+      }
+    }
+    if (signal?.aborted) return;
+    if (silent) {
+      const before = listSilent ? answersByThen : answers;
+      try {
+        // One answer can get lost. Where nothing is heard at all, asking twice only takes longer.
+        if (!asksDirectly && (answers === 0 || refusal)) throw pingErr;
+        pingEntry = asksDirectly ? { ...(await ask('meta.version', {}, { on: name })), reachable: true } : await ping();
+      } catch (err) {
+        if (isSilence(err) || (isPairingError(err) && !asksDirectly)) {
+          unsure.push({ name, before, error: err });
+          return;
+        }
+        pingErr = err;
+      }
+      if (signal?.aborted) return;
     }
 
-    if (signal?.aborted) return;
-
-    const checkedAt = now();
     if (!pingEntry || !pingEntry.reachable) {
       const error = pingEntry?.error || pingErr || {
         code: 'unreachable',
@@ -631,30 +775,19 @@ export async function refreshFleetProgressive({
         hint: null,
         machine: name,
       };
-      updateMachine(name, (prev) => ({
-        ...prev,
-        status: 'offline',
-        reachable: false,
-        asking: false,
-        fromCache: false,
-        lastCheckedAt: checkedAt,
-        error,
-        reason: firstSentence(error.message) || 'Did not answer',
-        sys: null,
-        jobs: [],
-        runningJobs: 0,
-        busy: false,
-        busyState: null,
-        busyReasons: [],
-      }));
+      switchOff(name, error);
+      emit();
       return;
     }
+    if (name === here) hereAnswered = true;
 
+    const checkedAt = now();
     updateMachine(name, (prev) => ({
       ...prev,
       status: 'answering',
       reachable: true,
       asking: false,
+      unanswered: false,
       fromCache: false,
       error: null,
       reason: null,
@@ -673,23 +806,38 @@ export async function refreshFleetProgressive({
 
   await Promise.all([localPromise, answeringPeerPromise, remotesPromise]);
   if (signal?.aborted) return null;
-  if (fatalError) throw fatalError;
 
-  if (here) {
-    const localEntry = map.get(here);
-    if (localEntry && !localEntry.reachable && (localEntry.status === 'asking' || localEntry.asking)) {
-      map.set(here, {
-        ...localEntry,
-        status: 'offline',
-        asking: false,
-        fromCache: false,
-        lastCheckedAt: now(),
-      });
-    }
+  const markSilent = (isSilent) => {
+    for (const [name, m] of map) if (isSilent(m)) map.set(name, { ...m, unanswered: true });
+  };
+  if (answers === 0) {
+    markSilent((m) => m.asking || m.reachable);
+    paint();
+    throw {
+      code: 'unreachable',
+      message: 'No machine can be reached right now.',
+      hint: null,
+      machine: null,
+      details: { reason: 'cut_off' },
+    };
   }
+  // Silence says that a machine is off only where it was asked itself and another one is heard.
+  const lost = new Set();
+  for (const { name, before, error } of unsure) {
+    if (asksDirectly && answers > before) switchOff(name, error);
+    else lost.add(name);
+  }
+  const hereEntry = here ? map.get(here) : null;
+  // This computer itself is never off.
+  const hereIsOff = hereEntry?.reachable
+    ? !hereAnswered && !hereEntry.isLocalComputer
+    : hereEntry?.status === 'asking' || hereEntry?.asking;
+  if (refusal || hereIsOff) switchOff(here, refusal);
+  markSilent((m) => m.asking || (m.reachable && lost.has(m.name)));
 
   activeCachedAt = null;
-  const finalSnap = snapshot(true);
+  if (paintTimer !== null) clearTimeout(paintTimer);
+  const finalSnap = { ...snapshot(true), error: refusal };
   if (typeof onUpdate === 'function') onUpdate(finalSnap);
   if (typeof onSettled === 'function') onSettled(finalSnap);
   return finalSnap;

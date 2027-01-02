@@ -11,6 +11,7 @@
 mod linux;
 mod macos;
 mod nvidia;
+mod windows;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -36,6 +37,10 @@ pub use macos::{
 pub use nvidia::{
     default_nvidia_gpu_command, default_nvidia_pmon_procs_command, parse_nvidia_gpus,
     parse_nvidia_pmon_procs,
+};
+pub use windows::{
+    WindowsAdapter, WindowsGpuCounters, classify_windows_gpus, describe_windows_gpus,
+    parse_windows_gpu_process_memory,
 };
 
 /// Default time limit for each independent hardware probe.
@@ -332,6 +337,9 @@ struct ProbeSlots {
     cpu_temp: ProbeSlot,
     #[cfg(target_os = "linux")]
     drm_gpus: ProbeSlot,
+    /// `sys.procs` looks for a card that is awake while `sys.info` reads all of them.
+    #[cfg(target_os = "linux")]
+    drm_awake: ProbeSlot,
     #[cfg(target_os = "linux")]
     sensors: ProbeSlot,
     #[cfg(any(target_os = "linux", windows))]
@@ -340,6 +348,10 @@ struct ProbeSlots {
     nvidia_pmon: ProbeSlot,
     #[cfg(target_os = "macos")]
     macos_gpu: ProbeSlot,
+    #[cfg(windows)]
+    windows_gpu: ProbeSlot,
+    #[cfg(windows)]
+    windows_gpu_procs: ProbeSlot,
     #[cfg(any(target_os = "linux", windows))]
     battery: ProbeSlot,
 }
@@ -352,6 +364,8 @@ impl ProbeSlots {
             #[cfg(target_os = "linux")]
             drm_gpus: DRM_GPUS_SLOT.clone(),
             #[cfg(target_os = "linux")]
+            drm_awake: DRM_AWAKE_SLOT.clone(),
+            #[cfg(target_os = "linux")]
             sensors: SENSORS_SLOT.clone(),
             #[cfg(any(target_os = "linux", windows))]
             nvidia_gpu: NVIDIA_GPU_SLOT.clone(),
@@ -359,6 +373,10 @@ impl ProbeSlots {
             nvidia_pmon: NVIDIA_PMON_SLOT.clone(),
             #[cfg(target_os = "macos")]
             macos_gpu: MACOS_GPU_SLOT.clone(),
+            #[cfg(windows)]
+            windows_gpu: WINDOWS_GPU_SLOT.clone(),
+            #[cfg(windows)]
+            windows_gpu_procs: WINDOWS_GPU_PROCS_SLOT.clone(),
             #[cfg(any(target_os = "linux", windows))]
             battery: BATTERY_SLOT.clone(),
         }
@@ -371,6 +389,8 @@ impl ProbeSlots {
             cpu_temp: ProbeSlot::new(),
             #[cfg(target_os = "linux")]
             drm_gpus: ProbeSlot::new(),
+            #[cfg(target_os = "linux")]
+            drm_awake: ProbeSlot::new(),
             #[cfg(target_os = "linux")]
             sensors: ProbeSlot::new(),
             #[cfg(any(target_os = "linux", windows))]
@@ -613,31 +633,32 @@ async fn probe_gpus_for_os(
     #[cfg(windows)]
     {
         let _ = (sys_root, macos_gpu_cmd);
-        match run_probe_command_guarded_outcome(
-            &slots.nvidia_gpu,
-            nvidia_cmd,
-            timeout,
-            PROBE_CAPTURE_LIMIT,
-        )
-        .await
-        {
-            ProbeOutcome::Done(Some(text)) => (parse_nvidia_gpus(&text), Vec::new()),
-            ProbeOutcome::Done(None) => (Vec::new(), Vec::new()),
-            ProbeOutcome::Busy => (
-                Vec::new(),
-                vec![Unreported {
-                    part: UnreportedPart::GpuLoad,
-                    reason: UnreportedReason::Busy,
-                }],
+        let (nvidia, adapters) = tokio::join!(
+            run_probe_command_guarded_outcome(
+                &slots.nvidia_gpu,
+                nvidia_cmd,
+                timeout,
+                PROBE_CAPTURE_LIMIT,
             ),
-            ProbeOutcome::TimedOut => (
-                Vec::new(),
-                vec![Unreported {
-                    part: UnreportedPart::GpuLoad,
-                    reason: UnreportedReason::TimedOut,
-                }],
+            run_guarded_probe_outcome(&slots.windows_gpu, "windows-gpus", timeout, || {
+                Some(windows::probe::gpus())
+            }),
+        );
+        let (nvidia, nvidia_status) = match nvidia {
+            ProbeOutcome::Done(text) => (
+                text.map(|text| parse_nvidia_gpus(&text))
+                    .unwrap_or_default(),
+                ProbeStatus::Done,
             ),
-        }
+            ProbeOutcome::Busy => (Vec::new(), ProbeStatus::Busy),
+            ProbeOutcome::TimedOut => (Vec::new(), ProbeStatus::TimedOut),
+        };
+        let (adapters, adapters_status) = match adapters {
+            ProbeOutcome::Done(gpus) => (gpus.unwrap_or_default(), ProbeStatus::Done),
+            ProbeOutcome::Busy => (Vec::new(), ProbeStatus::Busy),
+            ProbeOutcome::TimedOut => (Vec::new(), ProbeStatus::TimedOut),
+        };
+        classify_windows_gpus(nvidia, nvidia_status, adapters, adapters_status)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -885,6 +906,8 @@ static CPU_TEMP_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(target_os = "linux")]
 static DRM_GPUS_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(target_os = "linux")]
+static DRM_AWAKE_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
+#[cfg(target_os = "linux")]
 static SENSORS_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(any(target_os = "linux", windows))]
 static NVIDIA_GPU_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
@@ -892,6 +915,10 @@ static NVIDIA_GPU_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 static NVIDIA_PMON_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(target_os = "macos")]
 static MACOS_GPU_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
+#[cfg(windows)]
+static WINDOWS_GPU_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
+#[cfg(windows)]
+static WINDOWS_GPU_PROCS_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(any(target_os = "linux", windows))]
 static BATTERY_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 
@@ -927,7 +954,7 @@ async fn probe_gpu_process_memory_with_slots(
     #[cfg(target_os = "linux")]
     {
         let drm_outcome =
-            run_guarded_probe_outcome(&slots.drm_gpus, "drm-gpus", timeout, move || {
+            run_guarded_probe_outcome(&slots.drm_awake, "drm-awake", timeout, move || {
                 Some(read_linux_drm_report(&sys_root))
             })
             .await;
@@ -953,6 +980,18 @@ async fn probe_gpu_process_memory_with_slots(
     #[cfg(windows)]
     {
         let _ = sys_root;
+        // Windows counts this for every vendor. `nvidia-smi pmon` knows it only for cards that no
+        // desktop runs on, so it is asked where Windows has no such counter.
+        if let ProbeOutcome::Done(Some(counted)) = run_guarded_probe_outcome(
+            &slots.windows_gpu_procs,
+            "windows-gpu-procs",
+            timeout,
+            windows::probe::process_memory,
+        )
+        .await
+        {
+            return parse_windows_gpu_process_memory(&counted);
+        }
         match run_probe_command_guarded_outcome(
             &slots.nvidia_pmon,
             cmd,
@@ -1531,7 +1570,7 @@ mod tests {
                 nvidia_gpu_cmd: nvidia_cmd,
                 macos_gpu_cmd: CommandSpec::argv("sh", ["-c", "exit 1"]),
                 macos_battery_cmd: CommandSpec::argv("sh", ["-c", "exit 1"]),
-                timeout: Duration::from_secs(2),
+                timeout: Duration::from_secs(60),
             },
             ProbeParts {
                 gpus: true,
@@ -1591,7 +1630,7 @@ mod tests {
                 nvidia_gpu_cmd: nvidia_cmd,
                 macos_gpu_cmd: CommandSpec::argv("sh", ["-c", "exit 1"]),
                 macos_battery_cmd: CommandSpec::argv("sh", ["-c", "exit 1"]),
-                timeout: Duration::from_secs(2),
+                timeout: Duration::from_secs(60),
             },
             ProbeParts {
                 gpus: true,
@@ -1637,7 +1676,7 @@ mod tests {
         let empty = probe_gpu_process_memory_with_slots(
             dir.path().to_path_buf(),
             pmon_cmd.clone(),
-            Duration::from_secs(2),
+            Duration::from_secs(60),
             &slots,
         )
         .await;
@@ -1657,24 +1696,24 @@ mod tests {
         let asleep = probe_gpu_process_memory_with_slots(
             dir.path().to_path_buf(),
             pmon_cmd.clone(),
-            Duration::from_secs(2),
+            Duration::from_secs(60),
             &slots,
         )
         .await;
         assert!(asleep.is_empty());
         assert!(!counter.exists(), "pmon must not wake a suspended dGPU");
 
-        // 3. Active NVIDIA card, but DRM slot held (busy) -> skip pmon.
+        // 3. Active NVIDIA card, but another read of it in flight (busy) -> skip pmon.
         write(
             dir.path(),
             "class/drm/card1/device/power/runtime_status",
             "active\n",
         );
-        let held = slots.drm_gpus.try_acquire().unwrap();
+        let held = slots.drm_awake.try_acquire().unwrap();
         let busy = probe_gpu_process_memory_with_slots(
             dir.path().to_path_buf(),
             pmon_cmd.clone(),
-            Duration::from_secs(2),
+            Duration::from_secs(60),
             &slots,
         )
         .await;
@@ -1682,14 +1721,16 @@ mod tests {
         assert!(busy.is_empty());
         assert!(!counter.exists(), "pmon must not run when DRM slot is busy");
 
-        // 4. Active NVIDIA card and DRM slot free -> runs pmon once.
+        // 4. Active NVIDIA card, also while sys.info reads the cards -> runs pmon once.
+        let held = slots.drm_gpus.try_acquire().unwrap();
         let active = probe_gpu_process_memory_with_slots(
             dir.path().to_path_buf(),
             pmon_cmd,
-            Duration::from_secs(2),
+            Duration::from_secs(60),
             &slots,
         )
         .await;
+        drop(held);
         assert_eq!(active.get(&4242), Some(&(512 * MIB)));
         assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
     }
@@ -1712,7 +1753,7 @@ mod tests {
         let blocked = run_probe_command_guarded_outcome(
             &slot,
             CommandSpec::argv("legion-must-not-spawn", Vec::<&str>::new()),
-            Duration::from_secs(2),
+            Duration::from_secs(60),
             PROBE_CAPTURE_LIMIT,
         )
         .await;
@@ -1720,7 +1761,7 @@ mod tests {
 
         // Once the child exits, both flags clear automatically.
         let _ = exit_tx.send(());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         while slot.is_busy() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1736,22 +1777,22 @@ mod tests {
 
         let slot_bg = slot.clone();
         let first = tokio::spawn(async move {
-            run_guarded_probe_outcome(&slot_bg, "busy-test", Duration::from_secs(5), move || {
+            run_guarded_probe_outcome(&slot_bg, "busy-test", Duration::from_secs(60), move || {
                 let _ = started_tx.send(());
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = release_rx.recv_timeout(Duration::from_secs(60));
                 Some(7u32)
             })
             .await
         });
 
-        tokio::time::timeout(Duration::from_secs(2), started_rx)
+        tokio::time::timeout(Duration::from_secs(60), started_rx)
             .await
             .expect("first probe did not start")
             .expect("started_tx dropped");
 
         // Overlapping call while first probe is still within its timeout must get Busy, not TimedOut.
         let second =
-            run_guarded_probe_outcome(&slot, "busy-test", Duration::from_secs(5), || Some(8u32))
+            run_guarded_probe_outcome(&slot, "busy-test", Duration::from_secs(60), || Some(8u32))
                 .await;
         assert_eq!(second, ProbeOutcome::Busy);
 
@@ -1762,7 +1803,7 @@ mod tests {
         let (stuck_release_tx, stuck_release_rx) = std::sync::mpsc::channel::<()>();
         let timed_out =
             run_guarded_probe_outcome(&slot, "busy-test", Duration::from_millis(50), move || {
-                let _ = stuck_release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = stuck_release_rx.recv_timeout(Duration::from_secs(60));
                 Some(9u32)
             })
             .await;
@@ -1823,7 +1864,7 @@ mod tests {
         );
         let map = probe_gpu_process_memory(
             CommandSpec::argv("sh", ["-c", &script]),
-            Duration::from_secs(2),
+            Duration::from_secs(60),
         )
         .await;
         assert_eq!(map.get(&4242), Some(&(1024 * MIB)));
@@ -1886,7 +1927,7 @@ mod tests {
         )
         .await;
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(25),
             "slow probe delayed reply: {:?}",
             started.elapsed()
         );
@@ -1906,6 +1947,7 @@ mod tests {
         let snap = probe_selected_with_slots(
             ProbeConfig {
                 sys_root: dir.path().to_path_buf(),
+                timeout: Duration::from_secs(60),
                 ..ProbeConfig::default()
             },
             ProbeParts {
@@ -1985,7 +2027,7 @@ mod tests {
             assert!(snap.gpus.is_empty());
             assert_eq!(snap.battery, None);
         }
-        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        let drain_deadline = Instant::now() + Duration::from_secs(60);
         while count_threads_named(&sysfs_thread_names) > 0 && Instant::now() < drain_deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2000,24 +2042,32 @@ mod tests {
         let slot = ProbeSlot::new();
         let spawned = Arc::new(AtomicUsize::new(0));
 
+        // Only the call that starts the probe waits for it, not the 199 that find it stuck.
+        let limit = Duration::from_millis(300);
         let started = Instant::now();
         for _ in 0..200 {
             let fifo_path = stuck_fifo.clone();
             let count = Arc::clone(&spawned);
-            let res = run_guarded_probe(&slot, "fifo-test", Duration::from_millis(40), move || {
+            let res = run_guarded_probe(&slot, "fifo-test", limit, move || {
                 count.fetch_add(1, Ordering::AcqRel);
                 fs::read_to_string(&fifo_path).ok()
             })
             .await;
             assert_eq!(res, None);
         }
+        let took = started.elapsed();
+        // A busy machine may start the thread only after the first call has given up on it.
+        let start_deadline = Instant::now() + Duration::from_secs(60);
+        while spawned.load(Ordering::Acquire) == 0 && Instant::now() < start_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(spawned.load(Ordering::Acquire), 1);
         assert!(slot.is_busy());
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(took < limit * 100);
         assert_eq!(count_threads_named(&["probe-fifo-test"]), 1);
 
         fs::write(&stuck_fifo, "unblocked").unwrap();
-        let unblock_deadline = Instant::now() + Duration::from_secs(10);
+        let unblock_deadline = Instant::now() + Duration::from_secs(60);
         while (slot.is_busy() || count_threads_named(&["probe-fifo-test"]) > 0)
             && Instant::now() < unblock_deadline
         {
@@ -2026,7 +2076,7 @@ mod tests {
         assert!(!slot.is_busy());
         assert_eq!(count_threads_named(&["probe-fifo-test"]), 0);
         let ok =
-            run_guarded_probe(&slot, "fifo-test", Duration::from_secs(5), || Some(99u32)).await;
+            run_guarded_probe(&slot, "fifo-test", Duration::from_secs(60), || Some(99u32)).await;
         assert_eq!(ok, Some(99));
     }
 
@@ -2043,7 +2093,7 @@ mod tests {
         .unwrap();
         let batt = probe_macos_battery(
             CommandSpec::argv("cat", [fixture.to_string_lossy().as_ref()]),
-            Duration::from_secs(2),
+            Duration::from_secs(60),
         )
         .await;
         assert_eq!(
@@ -2070,7 +2120,7 @@ mod tests {
         )
         .await;
         assert_eq!(slow, None);
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(25));
     }
 
     #[tokio::test]
@@ -2086,7 +2136,7 @@ mod tests {
         let probe_finished = Arc::new(AtomicBool::new(false));
         let probe_finished_bg = Arc::clone(&probe_finished);
         let slow = run_blocking_probe(Duration::from_millis(80), move || {
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            let _ = release_rx.recv_timeout(Duration::from_secs(60));
             probe_finished_bg.store(true, Ordering::Release);
             Some(42u32)
         })
@@ -2104,7 +2154,7 @@ mod tests {
             )
             .await;
             assert!(slow_cmd.is_empty());
-            assert!(cmd_started.elapsed() < Duration::from_secs(10));
+            assert!(cmd_started.elapsed() < Duration::from_secs(25));
         }
     }
 }

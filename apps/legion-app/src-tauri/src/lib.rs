@@ -8,13 +8,23 @@ pub mod commands;
 pub mod content;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod invite_image;
+#[cfg(any(target_os = "ios", test))]
+mod ios_bridge;
 pub mod keep_screen_on;
 pub mod link_backend;
+#[cfg(target_os = "linux")]
+mod linux_desktop;
+#[cfg(target_os = "macos")]
+mod menu;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod notify;
 pub mod store;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod transfers;
 pub mod updater;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod window;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,8 +52,6 @@ use crate::commands::SharedBackend;
 use crate::content::{AppContentServer, SharedContentServer};
 use crate::link_backend::LinkBackend;
 use crate::store::AppStore;
-#[cfg(target_os = "ios")]
-use crate::transfers::PauseReason;
 use crate::transfers::{SharedTransfers, TransferManager, TransferPlatform};
 use crate::updater::{SharedUpdater, UpdateManager};
 
@@ -88,6 +96,9 @@ struct SharedAndroidTransferPlugin(Arc<transfers::android::AndroidTransferPlugin
 
 #[cfg(target_os = "android")]
 struct SharedAndroidAudioPlugin(Arc<audio::AndroidAudioPluginHandle>);
+
+#[cfg(target_os = "ios")]
+struct SharedIosTransferPlatform(Arc<transfers::ios::IosTransferPlatform>);
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct SharedDesktopTransferPlatform(Arc<transfers::desktop::DesktopTransferPlatform>);
@@ -216,8 +227,8 @@ fn should_defer_to_active_update(verify_only: bool) -> bool {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DesktopCloseOutcome {
-    /// Device transfers are active: keep the app alive hidden until the queue drains, and never
-    /// spawn an update supervisor while transfers run.
+    /// Device transfers are unfinished: keep the app alive hidden until nothing of the queue moves
+    /// any more and that is said, and never spawn an update supervisor while transfers run.
     HideForDrain,
     /// No active transfers remain and the detached close-time update supervisor was spawned.
     CloseWithUpdate,
@@ -237,8 +248,8 @@ pub(crate) fn desktop_close_active_ops(
 }
 
 /// Coordinates desktop window close between active transfers and close-time auto-updates:
-/// hides to drain if any transfer is active (`queued`, `running`, or `cancelling`, never spawning
-/// a supervisor), waits briefly for any mid-call passive background refresh to finish cleanly so
+/// hides to drain if any transfer is unfinished (`queued`, `running`, or `cancelling`, never
+/// spawning a supervisor), waits briefly for any mid-call passive background refresh to finish cleanly so
 /// installs run between poll ticks without cutting off an RPC, and only spawns the close-time
 /// update supervisor when both `!transfers.has_active_work()` and the native updater gate allow it.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -262,7 +273,7 @@ pub(crate) fn handle_desktop_close_request_with_timeout(
     transfers: &TransferManager,
     refresh_drain_timeout: Duration,
 ) -> DesktopCloseOutcome {
-    if transfers.has_active_work() {
+    if transfers.has_unfinished_work() {
         return DesktopCloseOutcome::HideForDrain;
     }
     let active_ops = desktop_close_active_ops(backend, transfers);
@@ -275,7 +286,7 @@ pub(crate) fn handle_desktop_close_request_with_timeout(
     if !backend.wait_for_background_refreshes_sync(refresh_drain_timeout) {
         return DesktopCloseOutcome::CloseNormally;
     }
-    if transfers.has_active_work() {
+    if transfers.has_unfinished_work() {
         return DesktopCloseOutcome::HideForDrain;
     }
     let active_ops_after = desktop_close_active_ops(backend, transfers);
@@ -349,8 +360,7 @@ fn android_files_transfer_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 }
 
 /// Registers the in-app `AudioPlugin` Kotlin plugin on Android to connect `AudioBridge` to Rust's
-/// private `LocalSocket` and handle the lazy notification-permission rationale dialog on first
-/// music playback.
+/// private `LocalSocket`.
 #[cfg(target_os = "android")]
 fn android_audio_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri::plugin::Builder::new("audio-player")
@@ -402,10 +412,25 @@ fn build_main_webview_window(app: &tauri::AppHandle) -> tauri::Result<tauri::Web
         .first()
         .cloned()
         .ok_or_else(|| tauri::Error::Io(std::io::Error::other("missing main window config")))?;
-    let window = WebviewWindowBuilder::from_config(app, &window_config)?
+    let builder = WebviewWindowBuilder::from_config(app, &window_config)?
         .on_navigation(is_allowed_navigation_url)
-        .on_new_window(|_, _| NewWindowResponse::Deny)
-        .build()?;
+        .on_new_window(|_, _| NewWindowResponse::Deny);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = {
+        let memory = app.state::<window::WindowMemory>();
+        window::prepare(builder, &memory).on_permission_request(|_, kind| {
+            use tauri::webview::{PermissionKind, PermissionResponse};
+            match kind {
+                // For the code of an invite. macOS and Windows ask the person themselves.
+                PermissionKind::Camera => PermissionResponse::Allow,
+                PermissionKind::Microphone | PermissionKind::DisplayCapture => {
+                    PermissionResponse::Deny
+                }
+                _ => PermissionResponse::Default,
+            }
+        })
+    };
+    let window = builder.build()?;
 
     #[cfg(target_os = "linux")]
     {
@@ -447,13 +472,25 @@ fn build_main_webview_window(app: &tauri::AppHandle) -> tauri::Result<tauri::Web
         let term_app = app.clone();
         let term_label = window.label().to_owned();
         let _ = window.with_webview(move |webview| {
-            use webkit2gtk::WebViewExt;
+            use webkit2gtk::{SettingsExt, WebViewExt};
             let wv = webview.inner();
+            if let Some(settings) = WebViewExt::settings(&wv) {
+                // Off in WebKitGTK unless asked for: without it a page cannot use the camera.
+                settings.set_enable_media_stream(true);
+                #[cfg(debug_assertions)]
+                if std::env::var_os("LEGION_APP_TEST_CAMERA").is_some() {
+                    settings.set_enable_mock_capture_devices(true);
+                }
+            }
             wv.connect_web_process_terminated(move |_, _| {
                 let win = term_app.get_webview_window(&term_label);
                 reset_desktop_player_state(&term_app, win.as_ref());
             });
         });
+        let _ = window.with_webview(|webview| {
+            linux_desktop::recover_from_crashes(&webview.inner());
+        });
+        linux_desktop::match_title_bar();
     }
 
     #[cfg(target_os = "windows")]
@@ -469,7 +506,33 @@ fn build_main_webview_window(app: &tauri::AppHandle) -> tauri::Result<tauri::Web
         });
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    window::finish(&window);
+
     Ok(window)
+}
+
+/// Brings the main window back from wherever it is: hidden while transfers finish, minimised, or
+/// behind other windows.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(desktop) = app.try_state::<SharedDesktopTransferPlatform>() {
+        desktop.0.clear_hidden_for_drain();
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = window.emit(commands::EVENT_WINDOW_SHOWN, ());
+        let _ = window.emit(commands::EVENT_WINDOW_VISIBILITY, true);
+    }
+}
+
+/// Hands files from outside to the share screen. False when there were none.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn offer_files(app: &tauri::AppHandle, paths: &[std::path::PathBuf]) -> bool {
+    app.try_state::<SharedDesktopTransferPlatform>()
+        .is_some_and(|desktop| desktop.0.offer_files(paths))
 }
 
 /// Builds the main Legion WebView window from `tauri.conf.json` with our strict bundled-origin
@@ -480,6 +543,38 @@ fn build_main_webview_window(app: &tauri::AppHandle) -> tauri::Result<tauri::Web
 pub fn create_main_webview_window(app: &tauri::AppHandle) -> tauri::Result<()> {
     let _ = build_main_webview_window(app)?;
     Ok(())
+}
+
+/// The person is back in the app on a phone or tablet: what the system may have cut off meanwhile
+/// is set up anew, and the transfers go on.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn came_back(app: &tauri::AppHandle) {
+    if let Some(backend) = app.try_state::<SharedBackend>() {
+        backend.0.note_resumed();
+    }
+    if let Some(content) = app.try_state::<SharedContentServer>() {
+        content.0.on_app_resumed();
+    }
+    #[cfg(target_os = "ios")]
+    if let Some(platform) = app.try_state::<SharedIosTransferPlatform>() {
+        platform.0.entered_foreground();
+    }
+    if let Some(transfers) = app.try_state::<SharedTransfers>() {
+        #[cfg(target_os = "android")]
+        transfers
+            .0
+            .resume_paused_for(transfers::PauseReason::FgsTimeout);
+        transfers.0.ask_silent_machines();
+    }
+}
+
+/// Connects to the active machine in the background, so that the interface's first question, once
+/// the web view has loaded it, finds the connection open or well on its way. Not on a phone: its
+/// first `Resumed` sets every session aside, and Android may still have to ask for the network.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn warm(backend: &Arc<dyn Backend>) {
+    let backend = Arc::clone(backend);
+    tauri::async_runtime::spawn(async move { backend.warm().await });
 }
 
 /// Starts the Tauri application.
@@ -511,6 +606,12 @@ pub fn run() {
         return;
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        linux_desktop::free_theme();
+        linux_desktop::set_name();
+    }
+
     let builder = tauri::Builder::default();
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -523,6 +624,11 @@ pub fn run() {
     });
 
     #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(menu::build)
+        .on_menu_event(|app, event| menu::chosen(app, event.id().as_ref()));
+
+    #[cfg(target_os = "macos")]
     let builder = builder.on_web_content_process_terminate(|webview| {
         let app = webview.app_handle();
         let win = app.get_webview_window(webview.label());
@@ -531,17 +637,11 @@ pub fn run() {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = if should_register_single_instance(verify_only) {
-        builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(desktop) = app.try_state::<SharedDesktopTransferPlatform>() {
-                desktop.0.clear_hidden_for_drain();
-            }
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-                let _ = window.emit(commands::EVENT_WINDOW_SHOWN, ());
-                let _ = window.emit(commands::EVENT_WINDOW_VISIBILITY, true);
-            }
+        builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            let args = args.into_iter().skip(1).map(std::ffi::OsString::from);
+            let files = transfers::desktop_share::files_in_args(args, std::path::Path::new(&cwd));
+            show_main_window(app);
+            offer_files(app, &files);
         }))
     } else {
         builder
@@ -581,6 +681,8 @@ pub fn run() {
         store.prepare_dir()?;
         let backend: Arc<dyn Backend> = Arc::new(LinkBackend::from_store(store.clone()));
         let content_server = Arc::new(AppContentServer::new(Arc::clone(&backend)));
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        warm(&backend);
 
         #[cfg(target_os = "android")]
         let platform: Arc<dyn TransferPlatform> = {
@@ -588,16 +690,15 @@ pub fn run() {
                 transfers::android::AndroidTransferPlatform::new(app.handle().clone(), &data_dir)
                     .map_err(|err| std::io::Error::other(err.message))?;
             app.manage(SharedAndroidTransferPlatform(Arc::clone(&android_platform)));
-            if let Some(plugin) = app.try_state::<SharedAndroidTransferPlugin>() {
-                android_platform.attach_plugin(Arc::clone(&plugin.0));
-            }
             android_platform
         };
 
         #[cfg(target_os = "ios")]
-        let platform: Arc<dyn TransferPlatform> = Arc::new(
-            transfers::ios::IosTransferPlatform::new(app.handle(), &data_dir),
-        );
+        let platform: Arc<dyn TransferPlatform> = {
+            let ios_platform = transfers::ios::IosTransferPlatform::new(app.handle(), &data_dir);
+            app.manage(SharedIosTransferPlatform(Arc::clone(&ios_platform)));
+            ios_platform
+        };
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let platform: Arc<dyn TransferPlatform> = {
@@ -616,6 +717,14 @@ pub fn run() {
         #[cfg(target_os = "android")]
         if let Some(android_platform) = app.try_state::<SharedAndroidTransferPlatform>() {
             android_platform.0.attach_manager(&transfers);
+            // Kotlin speaks as soon as it is connected, so the queue has to hear it by then.
+            if let Some(plugin) = app.try_state::<SharedAndroidTransferPlugin>() {
+                android_platform.0.attach_plugin(Arc::clone(&plugin.0));
+            }
+        }
+        #[cfg(target_os = "ios")]
+        if let Some(ios_platform) = app.try_state::<SharedIosTransferPlatform>() {
+            ios_platform.0.attach_manager(&transfers);
         }
         transfers.start();
 
@@ -653,6 +762,14 @@ pub fn run() {
         app.manage(commands::DesktopImmersiveState::default());
         app.manage(commands::DesktopKeepScreenOn::default());
 
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            app.manage(window::WindowMemory::load(&data_dir));
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let files = transfers::desktop_share::files_in_args(std::env::args_os().skip(1), &cwd);
+            offer_files(app.handle(), &files);
+        }
+
         let window = build_main_webview_window(app.handle())?;
 
         #[cfg(all(
@@ -662,7 +779,21 @@ pub fn run() {
         {
             let resize_app = app.handle().clone();
             let resize_label = window.label().to_owned();
+            #[cfg(target_os = "windows")]
+            let was_minimized = AtomicBool::new(false);
             window.on_window_event(move |event| {
+                // WebView2 goes on showing its page while the window is minimised, where the other
+                // systems hide it, so the page hears it from here and stops asking machines.
+                #[cfg(target_os = "windows")]
+                if let tauri::WindowEvent::Resized(_) = event
+                    && let Some(win) = resize_app.get_webview_window(&resize_label)
+                    && let Ok(minimized) = win.is_minimized()
+                    && was_minimized.swap(minimized, Ordering::AcqRel) != minimized
+                {
+                    #[cfg(debug_assertions)]
+                    println!("legion-app: window visible: {}", !minimized);
+                    let _ = win.emit(commands::EVENT_WINDOW_VISIBILITY, !minimized);
+                }
                 if let tauri::WindowEvent::Resized(_) = event
                     && let Some(immersive) =
                         resize_app.try_state::<commands::DesktopImmersiveState>()
@@ -708,7 +839,6 @@ pub fn run() {
                 commands::audio_set_modes,
                 commands::audio_dismiss,
                 commands::audio_state,
-                commands::audio_request_notification_permission,
                 commands::transfer_download,
                 commands::transfer_pick_uploads,
                 commands::transfer_upload,
@@ -745,9 +875,6 @@ pub fn run() {
         .plugin(android_app_updater_plugin())
         .plugin(android_files_transfer_plugin())
         .plugin(android_audio_plugin());
-
-    #[cfg(target_os = "ios")]
-    let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
 
     #[cfg(all(
         any(target_os = "android", target_os = "ios"),
@@ -791,6 +918,11 @@ pub fn run() {
         commands::audio_debug_trace,
         commands::transfer_upload_test_files,
         invite_image::scan_invite,
+        invite_image::scan_invite_frame,
+        notify::notify,
+        window::window_action,
+        window::window_set_theme,
+        window::window_zoom,
         commands::reveal_local_file,
     ));
 
@@ -805,6 +937,11 @@ pub fn run() {
         commands::debug_set_window_fullscreen,
         commands::audio_debug_trace,
         invite_image::scan_invite,
+        invite_image::scan_invite_frame,
+        notify::notify,
+        window::window_action,
+        window::window_set_theme,
+        window::window_zoom,
         commands::reveal_local_file,
     ));
 
@@ -814,6 +951,11 @@ pub fn run() {
     ))]
     let builder = builder.invoke_handler(legion_invoke_handler!(
         invite_image::scan_invite,
+        invite_image::scan_invite_frame,
+        notify::notify,
+        window::window_action,
+        window::window_set_theme,
+        window::window_zoom,
         commands::reveal_local_file
     ));
 
@@ -847,6 +989,7 @@ pub fn run() {
                 app_handle.try_state::<SharedBackend>(),
                 app_handle.try_state::<SharedTransfers>(),
             ) {
+                let before = transfers.0.notification_summary();
                 match handle_desktop_close_request(&updater.0, backend.0.as_ref(), &transfers.0) {
                     DesktopCloseOutcome::HideForDrain => {
                         api.prevent_close();
@@ -856,7 +999,7 @@ pub fn run() {
                         if let Some(desktop) =
                             app_handle.try_state::<SharedDesktopTransferPlatform>()
                         {
-                            desktop.0.mark_hidden_for_drain();
+                            desktop.0.mark_hidden_for_drain(&transfers.0, &before);
                         }
                     }
                     DesktopCloseOutcome::CloseWithUpdate => {
@@ -880,16 +1023,35 @@ pub fn run() {
         }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => {
-            if let Some(desktop) = app_handle.try_state::<SharedDesktopTransferPlatform>() {
-                desktop.0.clear_hidden_for_drain();
+            show_main_window(app_handle);
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Opened { urls } => {
+            let files: Vec<_> = urls
+                .iter()
+                .filter_map(|url| url.to_file_path().ok())
+                .collect();
+            if offer_files(app_handle, &files) {
+                show_main_window(app_handle);
             }
-            if let Some(window) = app_handle.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-                let _ = window.emit(commands::EVENT_WINDOW_SHOWN, ());
-                let _ = window.emit(commands::EVENT_WINDOW_VISIBILITY, true);
-            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::DragDrop(drag),
+            ..
+        } => {
+            use tauri::DragDropEvent;
+            let over = match &drag {
+                DragDropEvent::Enter { paths, .. } => !paths.is_empty(),
+                DragDropEvent::Over { .. } => return,
+                DragDropEvent::Drop { paths, .. } => {
+                    offer_files(app_handle, paths);
+                    false
+                }
+                _ => false,
+            };
+            let _ = app_handle.emit_to(label, commands::EVENT_FILES_OVER, over);
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         RunEvent::WindowEvent {
@@ -898,8 +1060,8 @@ pub fn run() {
         } => {
             mobile_suspended.store(true, Ordering::Release);
             #[cfg(target_os = "ios")]
-            if let Some(transfers) = app_handle.try_state::<SharedTransfers>() {
-                transfers.0.pause_all_active(PauseReason::Background);
+            if let Some(platform) = app_handle.try_state::<SharedIosTransferPlatform>() {
+                platform.0.entered_background();
             }
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -908,16 +1070,7 @@ pub fn run() {
             ..
         } => {
             mobile_suspended.store(false, Ordering::Release);
-            if let Some(backend) = app_handle.try_state::<SharedBackend>() {
-                backend.0.note_resumed();
-            }
-            if let Some(content) = app_handle.try_state::<SharedContentServer>() {
-                content.0.on_app_resumed();
-            }
-            #[cfg(target_os = "ios")]
-            if let Some(transfers) = app_handle.try_state::<SharedTransfers>() {
-                transfers.0.resume_paused_for(PauseReason::Background);
-            }
+            came_back(app_handle);
         }
         #[cfg(target_os = "ios")]
         RunEvent::WindowEvent {
@@ -928,15 +1081,16 @@ pub fn run() {
             // (`sceneDidBecomeActive`) without entering background, `WindowEvent::Resumed` does
             // not fire; still recover the listener and resume background-paused transfers.
             if mobile_suspended.swap(false, Ordering::AcqRel) {
-                if let Some(backend) = app_handle.try_state::<SharedBackend>() {
-                    backend.0.note_resumed();
-                }
-                if let Some(content) = app_handle.try_state::<SharedContentServer>() {
-                    content.0.on_app_resumed();
-                }
-                if let Some(transfers) = app_handle.try_state::<SharedTransfers>() {
-                    transfers.0.resume_paused_for(PauseReason::Background);
-                }
+                came_back(app_handle);
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        RunEvent::WindowEvent {
+            event: WindowEvent::Focused(true),
+            ..
+        } => {
+            if let Some(transfers) = app_handle.try_state::<SharedTransfers>() {
+                transfers.0.ask_silent_machines();
             }
         }
         RunEvent::ExitRequested { code, api, .. } => {
@@ -1096,6 +1250,12 @@ mod tests {
         assert!(
             desktop.lines().any(|line| line.trim() == "Name=Legion"),
             "desktop template should keep Name=Legion for application launchers"
+        );
+        assert!(
+            desktop
+                .lines()
+                .any(|line| line.trim() == "Exec={{exec}} %F"),
+            "desktop template should pass the files of \"Open with\" on"
         );
         Ok(())
     }

@@ -16,6 +16,7 @@ use legion_xfer::hash::hash_reader;
 use legion_xfer::{EntryKind, Hash, Timestamp};
 
 use crate::error::{FsErrorKind, Result, SyncError};
+use crate::flush::Flush;
 use crate::model::FolderMarker;
 use crate::path::{
     IgnoreMatcher, SYNC_BIN_DIR, SYNC_MARKER_FILE, SYNC_META_DIR, SYNC_TMP_DIR, ancestors,
@@ -121,6 +122,7 @@ pub struct RealFsDurabilityAudit {
 pub struct RealFs {
     root: PathBuf,
     caps: FsCapabilities,
+    flush: Flush,
     trace: Option<Arc<Mutex<Vec<RealFsDurabilityEvent>>>>,
 }
 
@@ -135,6 +137,7 @@ impl RealFs {
         Ok(Self {
             root,
             caps,
+            flush: Flush::here(),
             trace: None,
         })
     }
@@ -145,6 +148,7 @@ impl RealFs {
         Ok(Self {
             root: root.as_ref().to_path_buf(),
             caps,
+            flush: Flush::here(),
             trace: None,
         })
     }
@@ -172,11 +176,20 @@ impl RealFs {
     }
 
     fn sync_dir(&self, dir: &Path) -> Result<()> {
+        // Not recorded either: an audit of a folder that skips flushes must fail, not pass.
+        if !self.flush.waits() {
+            return Ok(());
+        }
         sync_dir_os(dir)?;
         self.record_trace(RealFsDurabilityEvent::SyncDir {
             dir: dir.to_path_buf(),
         });
         Ok(())
+    }
+
+    #[cfg(all(test, feature = "testing"))]
+    pub(crate) fn flush(&self) -> Flush {
+        self.flush
     }
 
     /// Returns the root directory path of this sync folder.
@@ -437,8 +450,8 @@ impl RealFs {
                     writer
                         .flush()
                         .map_err(|e| SyncError::from_io(Some(label.to_string()), e))?;
-                    writer
-                        .sync_all()
+                    self.flush
+                        .file(&writer)
                         .map_err(|e| SyncError::from_io(Some(label.to_string()), e))?;
                     Ok(())
                 })();
@@ -493,6 +506,7 @@ impl RealFs {
 struct RealSyncWriter {
     path: PathBuf,
     file: File,
+    flush: Flush,
 }
 
 impl Write for RealSyncWriter {
@@ -510,8 +524,8 @@ impl SyncWrite for RealSyncWriter {
         self.file
             .flush()
             .map_err(|e| SyncError::from_io(Some(self.path.display().to_string()), e))?;
-        self.file
-            .sync_all()
+        self.flush
+            .file(&self.file)
             .map_err(|e| SyncError::from_io(Some(self.path.display().to_string()), e))?;
         Ok(())
     }
@@ -541,8 +555,8 @@ impl SyncWrite for RealSyncWriter {
                 .set_times(times)
                 .map_err(|e| SyncError::from_io(Some(label.clone()), e))?;
         }
-        self.file
-            .sync_all()
+        self.flush
+            .file(&self.file)
             .map_err(|e| SyncError::from_io(Some(label), e))?;
         Ok(true)
     }
@@ -576,7 +590,7 @@ impl SyncFs for RealFs {
             detail: err.to_string(),
         })?;
         let marker_path = self.marker_path();
-        write_sync_state(&marker_path, &bytes)
+        write_sync_state(&marker_path, &bytes, self.flush.waits())
             .map_err(|err| SyncError::from_os(Some(SYNC_MARKER_FILE.to_string()), err))?;
         self.record_trace(RealFsDurabilityEvent::WriteFileSync {
             parent: self.meta_dir(),
@@ -891,7 +905,7 @@ impl SyncFs for RealFs {
             return Ok(());
         }
         if meta.file_type().is_file() {
-            set_file_metadata(&full, &clean, mtime, mode, false)?;
+            set_file_metadata(&full, &clean, mtime, mode, None)?;
         }
         Ok(())
     }
@@ -939,7 +953,11 @@ impl SyncFs for RealFs {
         let full = self.resolve_tmp(tmp_name, true)?;
         let file = create_private_file(&full)
             .map_err(|e| SyncError::from_io(Some(Self::tmp_label(tmp_name)), e))?;
-        Ok(Box::new(RealSyncWriter { path: full, file }))
+        Ok(Box::new(RealSyncWriter {
+            path: full,
+            file,
+            flush: self.flush,
+        }))
     }
 
     fn open_tmp_append(&self, tmp_name: &str) -> Result<Box<dyn SyncWrite>> {
@@ -949,7 +967,11 @@ impl SyncFs for RealFs {
             .create(true)
             .open(&full)
             .map_err(|e| SyncError::from_io(Some(Self::tmp_label(tmp_name)), e))?;
-        Ok(Box::new(RealSyncWriter { path: full, file }))
+        Ok(Box::new(RealSyncWriter {
+            path: full,
+            file,
+            flush: self.flush,
+        }))
     }
 
     fn stat_tmp(&self, tmp_name: &str) -> Result<Option<FsMeta>> {
@@ -963,7 +985,13 @@ impl SyncFs for RealFs {
         let meta =
             fs::symlink_metadata(&full).map_err(|e| SyncError::from_io(Some(label.clone()), e))?;
         if meta.file_type().is_file() {
-            set_file_metadata(&full, &label, mtime, Some(mode.unwrap_or(0o644)), true)?;
+            set_file_metadata(
+                &full,
+                &label,
+                mtime,
+                Some(mode.unwrap_or(0o644)),
+                Some(self.flush),
+            )?;
         }
         Ok(())
     }
@@ -1147,7 +1175,7 @@ impl SyncFs for RealFs {
 
     fn write_bin_meta(&self, meta_name: &str, bytes: &[u8]) -> Result<()> {
         let dst = self.resolve_bin(meta_name)?;
-        write_sync_state(&dst, bytes)
+        write_sync_state(&dst, bytes, self.flush.waits())
             .map_err(|err| SyncError::from_os(Some(format!("{SYNC_BIN_DIR}/{meta_name}")), err))?;
         self.record_trace(RealFsDurabilityEvent::WriteFileSync {
             parent: self.bin_dir(),
@@ -1190,7 +1218,8 @@ impl SyncFs for RealFs {
         io::copy(&mut src, &mut dst).map_err(|e| SyncError::from_io(Some(label.clone()), e))?;
         dst.flush()
             .map_err(|e| SyncError::from_io(Some(label.clone()), e))?;
-        dst.sync_all()
+        self.flush
+            .file(&dst)
             .map_err(|e| SyncError::from_io(Some(label), e))?;
         Ok(())
     }
@@ -1583,7 +1612,7 @@ fn set_file_metadata(
     label: &str,
     mtime: Timestamp,
     mode: Option<u32>,
-    sync: bool,
+    staged: Option<Flush>,
 ) -> Result<()> {
     let map_error = |err| SyncError::from_io(Some(label.to_string()), err);
     // Keep the handle across chmod. A read-only mode must not prevent timestamps or fsync.
@@ -1596,7 +1625,7 @@ fn set_file_metadata(
         // FILE_WRITE_ATTRIBUTES, which also works on read-only files.
         options.write(true);
         #[cfg(windows)]
-        if !sync {
+        if staged.is_none() {
             use std::os::windows::fs::OpenOptionsExt;
             const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
             options.access_mode(FILE_WRITE_ATTRIBUTES);
@@ -1615,8 +1644,8 @@ fn set_file_metadata(
         file.set_times(FileTimes::new().set_modified(st))
             .map_err(map_error)?;
     }
-    if sync {
-        file.sync_all().map_err(map_error)?;
+    if let Some(flush) = staged {
+        flush.file(&file).map_err(map_error)?;
     }
     Ok(())
 }

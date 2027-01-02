@@ -13,7 +13,7 @@ browserTest('Shell: Jump to, keyboard and Back, filters and stable folder contro
       await page.goto(server.url + '/?mock#/machines');
       await page.locator('a.machine').first().waitFor();
       const jump = page.getByRole('button', { name: 'Jump to', exact: true });
-      const field = page.getByRole('combobox', { name: 'Find a destination' });
+      const field = page.getByRole('combobox', { name: 'Jump to' });
       await jump.click();
       await field.fill('xyznoresult');
       await page.locator('.jump [role=status]').waitFor();
@@ -24,12 +24,15 @@ browserTest('Shell: Jump to, keyboard and Back, filters and stable folder contro
       await field.press('Escape');
       await page.waitForFunction(() => !document.querySelector('.jump') && !history.state?.legionJump);
       if (width >= 820) {
+        // A handful of machines is seen at a glance. Only a long list gets a filter.
         const filter = page.getByLabel('Filter machines');
+        assert.equal(await filter.count(), 0);
+        await page.goto(server.url + '/?mock=longlist#/machines');
         await filter.fill('studio');
         assert.equal(await page.locator('a.machine').count(), 1);
         await filter.press('Enter');
         await page.locator('.split-right .pane-title', { hasText: 'studio' }).waitFor();
-        await filter.fill('');
+        await page.goto(server.url + '/?mock#/machines/studio');
         await page.getByRole('tab', { name: 'Overview' }).press('End');
         await page.locator('[role=tab][aria-selected=true]', { hasText: 'Activity' }).waitFor();
         await page.keyboard.press('Control+k');
@@ -42,9 +45,12 @@ browserTest('Shell: Jump to, keyboard and Back, filters and stable folder contro
       await waitForLayoutSettled(page);
       assert.ok(await field.isVisible(), 'A pending route notification must not dismiss Jump to');
       await field.fill('tower reboot');
-      await page.getByRole('option', { name: /tower.*Power/i }).waitFor();
+      await page.getByRole('option', { name: 'Restart tower', exact: true }).waitFor();
       await field.fill('tower files');
-      assert.equal(await page.getByRole('option').count(), 1);
+      assert.deepEqual(await page.getByRole('option').allInnerTexts(), [
+        'Files on tower',
+        'Search files for “tower files”',
+      ]);
       await field.press('Enter');
       await page.locator('.folder-trail').waitFor();
       assert.match(new URL(page.url()).hash, /^#\/files\/tower\//);

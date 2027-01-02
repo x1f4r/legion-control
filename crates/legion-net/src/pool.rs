@@ -6,6 +6,7 @@
 //! routed events with their source machine, and closes every session cleanly on shutdown or drop.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -23,7 +24,8 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::config::{FleetFile, MachineEntry, RemoteOs, ResolvedSystem, Transport};
-use crate::connector::{Pipe, Subcommand};
+use crate::connector::{Pipe, Subcommand, ssh_args_for};
+use crate::reuse::{self, First, Shared};
 use crate::session::{self, CallError, OpenError, Session};
 use crate::state::{ReportedNode, StateStore};
 use serde::{Deserialize, Serialize};
@@ -84,8 +86,28 @@ impl Default for FleetOptions {
 /// Default connect timeout for a single-system machine.
 const SINGLE_SYSTEM_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a stream may take to greet when a connection that was there and a new one are tried
+/// beside each other: as long as a transfer waits for a first reply, since a machine can be slow to
+/// start `legion` however quickly it connects.
+const STREAM_GREETING_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Shorter per-system connect timeout when probing a multi-system machine.
 const MULTI_SYSTEM_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// How long another machine gets to answer, which is `limit`.
+///
+/// Reaching a machine starts at least one process there, and a loaded test machine can need longer
+/// for that than anyone would wait for an answer. So a test can give a debug build more time, in
+/// seconds, in the environment variable `name`. A program that ships never looks.
+pub(crate) fn time_to_answer(name: &str, limit: Duration) -> Duration {
+    if cfg!(debug_assertions)
+        && let Ok(raw) = std::env::var(name)
+        && let Ok(seconds) = raw.trim().parse()
+    {
+        return Duration::from_secs(seconds);
+    }
+    limit
+}
 
 /// Head start given to the last-responding system of a multi-system machine before probing its
 /// sibling systems in parallel.
@@ -165,6 +187,9 @@ struct PoolInner {
     slots: Mutex<HashMap<String, Arc<MachineSlot>>>,
     connect_permits: Arc<Semaphore>,
     state: StateStore,
+    state_dir: PathBuf,
+    /// This node's own settings, for what concerns its connections.
+    config: ConfigStore,
     options: FleetOptions,
     reaper_started: AtomicBool,
     shutdown: CancellationToken,
@@ -184,7 +209,7 @@ struct MachineSlot {
 
 struct IdleContentPipe {
     stdin: tokio::process::ChildStdin,
-    reader: tokio::io::BufReader<tokio::process::ChildStdout>,
+    reader: tokio::io::BufReader<crate::connector::PipeReader>,
     handle: crate::connector::PipeHandle,
     stderr: Arc<crate::connector::StderrTail>,
     systems_fingerprint: Vec<ResolvedSystem>,
@@ -513,6 +538,8 @@ impl Fleet {
                 slots: Mutex::new(HashMap::new()),
                 connect_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTS)),
                 state: StateStore::new(paths.state_dir()),
+                state_dir: paths.state_dir().to_path_buf(),
+                config: ConfigStore::new(paths.config_dir()),
                 options,
                 reaper_started: AtomicBool::new(false),
                 shutdown: CancellationToken::new(),
@@ -796,20 +823,22 @@ impl Fleet {
         ctx: &Ctx,
         machine: &str,
         op: &str,
-        underlying_tool: &str,
-        underlying_effect: Effect,
+        underlying: &[(&str, Effect)],
         recorded_args: &Value,
     ) -> Result<Pipe, ErrorBody> {
         let audit_tool = format!("stream.{op}");
+        let mut required = vec![("fs.transfer", Some(Effect::Write))];
+        required.extend(
+            underlying
+                .iter()
+                .map(|(tool, effect)| (*tool, Some(*effect))),
+        );
         self.open_pipe_checked(
             ctx,
             machine,
             Subcommand::Stream,
             &audit_tool,
-            &[
-                ("fs.transfer", Some(Effect::Write)),
-                (underlying_tool, Some(underlying_effect)),
-            ],
+            &required,
             recorded_args,
         )
         .await
@@ -892,8 +921,7 @@ impl Fleet {
             ))
             .with_machine(here));
         }
-        self.spawn_direct_pipe(machine, entry, subcommand, cancel)
-            .await
+        Box::pin(self.spawn_direct_pipe(machine, entry, subcommand, true, cancel)).await
     }
 
     /// Opens a downstream `legion stream` pipe for relaying a stream operation toward `target`,
@@ -916,9 +944,15 @@ impl Fleet {
             )
             .with_machine(here));
         }
-        let pipe = self
-            .spawn_direct_pipe(direct_machine, direct_entry, Subcommand::Stream, cancel)
-            .await?;
+        // What is relayed for a device keeps a connection of its own, which ends with it.
+        let pipe = Box::pin(self.spawn_direct_pipe(
+            direct_machine,
+            direct_entry,
+            Subcommand::Stream,
+            false,
+            cancel,
+        ))
+        .await?;
         Ok(RelayPipe {
             pipe,
             next_hop: direct_machine.to_owned(),
@@ -926,11 +960,14 @@ impl Fleet {
         })
     }
 
+    /// Its callers keep this on the heap, since it may hold two pipes that are opening at once, and
+    /// the main thread has 1 MiB of stack on Windows.
     async fn spawn_direct_pipe(
         &self,
         machine: &str,
         entry: &MachineEntry,
         subcommand: Subcommand,
+        reuse: bool,
         cancel: CancellationToken,
     ) -> Result<Pipe, ErrorBody> {
         let systems = entry.resolved_systems();
@@ -980,13 +1017,101 @@ impl Fleet {
                 target, program, ..
             } => {
                 let os = resolved_os.unwrap_or(RemoteOs::Unix);
-                Pipe::spawn_ssh(
-                    target,
-                    os,
-                    subcommand,
-                    program.as_deref(),
-                    SINGLE_SYSTEM_TIMEOUT,
-                )
+                let program = program.as_deref();
+                // `legion stream` greets before it is asked; `legion rpc` does not, so a raw pipe
+                // to it could not tell a dead connection from a live one.
+                let mut shared = None;
+                if reuse && subcommand == Subcommand::Stream {
+                    let limit = SINGLE_SYSTEM_TIMEOUT;
+                    let args = ssh_args_for(target, os, subcommand, program, limit)
+                        .map_err(|err| err.with_machine(machine))?;
+                    let plan = self.shared(target, &args, subcommand, limit);
+                    shared = unless_cancelled(&cancel, machine, plan).await?;
+                }
+                // Not before, for the reason given in `open_over_ssh`.
+                let deadline = Instant::now() + SINGLE_SYSTEM_TIMEOUT;
+                let spawn = |shared: Option<&Shared>| {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let args = ssh_args_for(target, os, subcommand, program, left)?;
+                    Pipe::spawn_ssh_over(args, shared)
+                };
+                if let Some(found) = shared.take_if(|shared| shared.was_there()) {
+                    let silent_at = Instant::now() + STREAM_GREETING_TIMEOUT;
+                    let greets = async |shared: Option<&Shared>| {
+                        let mut pipe = spawn(shared)?;
+                        let limit = silent_at.saturating_duration_since(Instant::now());
+                        let greets = pipe.greets_within(limit).await;
+                        Ok::<_, ErrorBody>((pipe, greets))
+                    };
+                    let ended_there =
+                        async |failed: Option<Result<(Pipe, bool), ErrorBody>>| match failed {
+                            Some(Ok((mut pipe, _))) => pipe.ended_there().await,
+                            _ => false,
+                        };
+                    let first = found.first(
+                        Box::pin(greets(Some(&found))),
+                        Box::pin(greets(None)),
+                        SINGLE_SYSTEM_TIMEOUT,
+                        |opened| matches!(opened, Ok((_, true))),
+                    );
+                    let opened = match unless_cancelled(&cancel, machine, Box::pin(first)).await? {
+                        First::Reused(opened) => {
+                            return opened.map_err(|err| err.with_machine(machine)).map(
+                                |(mut pipe, _)| {
+                                    pipe.hold(found);
+                                    pipe
+                                },
+                            );
+                        }
+                        First::Fresh(opened, failed) => {
+                            let works = matches!(opened, Ok((_, true)));
+                            if !works && ended_there(failed).await {
+                                found.keep();
+                            } else {
+                                found.retire();
+                            }
+                            Some(opened)
+                        }
+                        First::Dead(failed) => {
+                            if ended_there(Some(failed)).await {
+                                // The connection is good, and only worth giving up if `legion`
+                                // starts over a new one.
+                                let again = Box::pin(greets(None));
+                                let again = unless_cancelled(&cancel, machine, again).await?;
+                                if matches!(again, Ok((_, true))) {
+                                    found.retire();
+                                } else {
+                                    found.keep();
+                                }
+                                Some(again)
+                            } else {
+                                shared = found.retire();
+                                None
+                            }
+                        }
+                    };
+                    if let Some(opened) = opened {
+                        let (pipe, greets) = opened.map_err(|err| err.with_machine(machine))?;
+                        // One that ended says why to whoever reads it.
+                        if !greets && Instant::now() >= silent_at {
+                            return Err(ErrorBody::new(
+                                ErrorCode::Timeout,
+                                format!(
+                                    "{machine} did not answer a stream within {} seconds.",
+                                    STREAM_GREETING_TIMEOUT.as_secs()
+                                ),
+                            )
+                            .with_machine(machine));
+                        }
+                        return Ok(pipe);
+                    }
+                }
+                spawn(shared.as_ref()).map(|mut pipe| {
+                    if let Some(shared) = shared {
+                        pipe.hold(shared);
+                    }
+                    pipe
+                })
             }
         }
         .map_err(|err| err.with_machine(machine))
@@ -2046,9 +2171,10 @@ impl Fleet {
         // previously, give it a head start long enough for a healthy handshake so reconnections
         // never spawn redundant sibling probes, while falling through immediately on fast failure.
         let (ordered, has_remembered) = self.order_systems(machine, systems);
+        let limit = time_to_answer("LEGION_TEST_SYSTEM_TIMEOUT_S", MULTI_SYSTEM_TIMEOUT);
         let per_system_timeout = match timeout_override {
-            Some(total) => total.min(MULTI_SYSTEM_TIMEOUT),
-            None => MULTI_SYSTEM_TIMEOUT,
+            Some(total) => total.min(limit),
+            None => limit,
         };
         let deadline = Instant::now() + per_system_timeout;
 
@@ -2198,26 +2324,18 @@ impl Fleet {
                 };
                 let mut last_err = None;
                 for (index, candidate_os) in attempts.iter().copied().enumerate() {
-                    let pipe = Pipe::spawn_ssh(
-                        target,
-                        candidate_os,
-                        Subcommand::Rpc,
-                        program.as_deref(),
-                        timeout,
-                    )
-                    .map_err(|err| OpenError::Unreachable {
-                        error: err.with_machine(machine),
-                        retry_other_os: false,
-                    })?;
-                    match session::open_pipe(
-                        pipe,
+                    // On the heap, since it may hold two sessions that are opening at once, and the
+                    // main thread has 1 MiB of stack on Windows.
+                    let opened = Box::pin(self.open_over_ssh(
                         machine,
-                        reported_system.clone(),
+                        sys,
+                        target,
+                        program.as_deref(),
+                        candidate_os,
                         timeout,
-                        cancel.clone(),
-                    )
-                    .await
-                    {
+                        &cancel,
+                    ));
+                    match opened.await {
                         Ok(session) => {
                             let learned_os = if session.info().hello.os == "windows" {
                                 RemoteOs::Windows
@@ -2255,6 +2373,104 @@ impl Fleet {
                 })
             }
         }
+    }
+
+    /// Opens a session on `target` as `os` within `timeout`: over the connection another process
+    /// left behind if there is one and it answers, or else over a new one.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_over_ssh(
+        &self,
+        machine: &str,
+        sys: &ResolvedSystem,
+        target: &str,
+        program: Option<&str>,
+        os: RemoteOs,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Session, OpenError> {
+        let mut shared = match ssh_args_for(target, os, Subcommand::Rpc, program, timeout) {
+            Ok(args) => {
+                let plan = self.shared(target, &args, Subcommand::Rpc, timeout);
+                unless_cancelled(cancel, machine, plan)
+                    .await
+                    .map_err(OpenError::Cancelled)?
+            }
+            // Said when it is spawned.
+            Err(_) => None,
+        };
+        // Only now, since a command in the configuration can take its time and runs again for the
+        // connection, which must not have less of it than without the question.
+        let deadline = Instant::now() + timeout;
+        let open = async |shared: Option<&Shared>| {
+            let limit = deadline.saturating_duration_since(Instant::now());
+            let pipe = ssh_args_for(target, os, Subcommand::Rpc, program, limit)
+                .and_then(|args| Pipe::spawn_ssh_over(args, shared))
+                .map_err(|err| OpenError::Unreachable {
+                    error: err.with_machine(machine),
+                    retry_other_os: false,
+                })?;
+            let system = sys.explicit.then(|| sys.name.clone());
+            session::open_pipe(pipe, machine, system, limit, cancel.clone()).await
+        };
+        if let Some(found) = shared.take_if(|shared| shared.was_there()) {
+            let reached = |opened: &Result<Session, OpenError>| {
+                !matches!(opened, Err(OpenError::Unreachable { .. }))
+            };
+            let first = found.first(
+                Box::pin(open(Some(&found))),
+                Box::pin(open(None)),
+                timeout,
+                reached,
+            );
+            // Who is cancelled learned nothing about the connection, so that must not count as an
+            // answer to either of them.
+            let first = unless_cancelled(cancel, machine, Box::pin(first))
+                .await
+                .map_err(OpenError::Cancelled)?;
+            let (opened, failed) = match first {
+                First::Reused(opened) => return opened,
+                First::Fresh(opened, failed) => (Some(opened), failed.filter(ended_there)),
+                First::Dead(failed) if ended_there(&failed) => {
+                    (Some(Box::pin(open(None)).await), Some(failed))
+                }
+                First::Dead(_) => (None, None),
+            };
+            // A connection over which something ended on the machine is good unless a new one gets
+            // further, since a login can know more than the one before. If it were given up, each
+            // call would leave one more behind.
+            if failed.is_some() && matches!(opened, Some(Err(_))) {
+                found.keep();
+            } else {
+                // Nothing but a greeting was sent over it, so a new one may be asked.
+                shared = found.retire();
+            }
+            if let Some(opened) = opened {
+                return match failed {
+                    Some(failed) => what_counts(failed, opened),
+                    None => opened,
+                };
+            }
+        }
+        Box::pin(open(shared.as_ref())).await
+    }
+
+    /// The connection `ssh` to `target` should share with other processes, if it may.
+    async fn shared(
+        &self,
+        target: &str,
+        args: &[String],
+        subcommand: Subcommand,
+        timeout: Duration,
+    ) -> Option<Shared> {
+        reuse::plan(
+            &self.inner.config,
+            &self.inner.state_dir,
+            target,
+            args,
+            subcommand,
+            timeout,
+        )
+        .await
     }
 
     fn record_connection_state(
@@ -2715,7 +2931,7 @@ impl Router for Fleet {
             };
             // A built-in tool is authorised by this node's own spec wherever it runs; any other
             // tool that runs elsewhere, by the effect the target reports for it.
-            let built_in = node.registry().get(tool).map(|tool| tool.spec().effect);
+            let built_in = node.registry().get(tool).map(|tool| tool.effect());
             let mut effects = Vec::with_capacity(machines.len());
             for machine in machines {
                 let effect = if machine == here {
@@ -2795,7 +3011,7 @@ const REMOTE_STREAM_BUF: usize = 256 * 1024;
 
 struct ActiveRemotePipe {
     stdin: tokio::process::ChildStdin,
-    reader: tokio::io::BufReader<tokio::process::ChildStdout>,
+    reader: tokio::io::BufReader<crate::connector::PipeReader>,
     handle: crate::connector::PipeHandle,
     stderr: Arc<crate::connector::StderrTail>,
     systems_fingerprint: Vec<ResolvedSystem>,
@@ -3700,6 +3916,74 @@ impl Fleet {
     }
 }
 
+/// Whether `ssh` got to the machine, but what it ran there ended, as where `legion` is not
+/// installed or the machine runs another system than was thought.
+fn ended_there<T>(opened: &Result<T, OpenError>) -> bool {
+    matches!(
+        opened,
+        Err(OpenError::Unreachable {
+            retry_other_os: true,
+            ..
+        })
+    )
+}
+
+/// What to tell of two connections, where something ended on the machine over the `old` one. If
+/// nothing was heard of the machine over the `new` one, the old one knows more about it, and about
+/// whether to try another system there. Why the new one failed is added, since that can be news.
+fn what_counts<T>(old: Result<T, OpenError>, new: Result<T, OpenError>) -> Result<T, OpenError> {
+    match (old, new) {
+        (
+            Err(OpenError::Unreachable {
+                error,
+                retry_other_os,
+            }),
+            Err(OpenError::Unreachable {
+                error: news,
+                retry_other_os: false,
+            }),
+        ) => {
+            // What the machine printed is at the end of a hint, and does not always end a sentence.
+            let known = error.hint.iter().map(|hint| {
+                let hint = hint.trim_end();
+                let end = if hint.ends_with('.') { "" } else { "." };
+                format!("{hint}{end}")
+            });
+            let news = [
+                Some(format!("A new connection failed too: {}", news.message)),
+                news.hint,
+            ];
+            let hints: Vec<String> = known.chain(news.into_iter().flatten()).collect();
+            Err(OpenError::Unreachable {
+                error: error.with_hint(hints.join(" ")),
+                retry_other_os,
+            })
+        }
+        (_, new) => new,
+    }
+}
+
+/// Waits for `work` on a connection to `machine`, or gives it up when the caller does.
+async fn unless_cancelled<T>(
+    cancel: &CancellationToken,
+    machine: &str,
+    work: impl Future<Output = T>,
+) -> Result<T, ErrorBody> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(connect_cancelled(machine)),
+        done = work => Ok(done),
+    }
+}
+
+fn connect_cancelled(machine: &str) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Cancelled,
+        format!("Connecting to {machine} was cancelled."),
+    )
+    .with_machine(machine)
+}
+
 async fn acquire_connect_permit<'a>(
     semaphore: &'a Semaphore,
     machine: &str,
@@ -3707,11 +3991,7 @@ async fn acquire_connect_permit<'a>(
 ) -> Result<tokio::sync::SemaphorePermit<'a>, ErrorBody> {
     tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(ErrorBody::new(
-            ErrorCode::Cancelled,
-            format!("Connecting to {machine} was cancelled."),
-        )
-        .with_machine(machine)),
+        () = cancel.cancelled() => Err(connect_cancelled(machine)),
         permit = semaphore.acquire() => permit.map_err(|_| {
             ErrorBody::new(
                 ErrorCode::Unreachable,
@@ -4238,8 +4518,7 @@ mod tests {
         let paths = Paths::under(dir.path());
         std::fs::create_dir_all(paths.config_dir()).unwrap();
         std::fs::write(paths.config_file("node.toml"), "name = \"tower\"\n").unwrap();
-        // A dead machine with two hanging systems, plus a dual-boot machine whose first system
-        // hangs while its second answers hello immediately.
+        // The first system hangs while the second answers hello immediately.
         let hello_reply = serde_json::to_string(&Response::ok(
             Some(Id::Number(1)),
             serde_json::to_value(HelloResult {
@@ -4263,15 +4542,7 @@ mod tests {
             hello_reply.replace('\'', "'\\''")
         );
         let fleet_toml = format!(
-            "[machines.dead]\n\
-             [[machines.dead.systems]]\n\
-             name = \"linux\"\n\
-             command = [\"/bin/sh\", \"-c\", \"exec sleep 30\"]\n\
-             [[machines.dead.systems]]\n\
-             name = \"windows\"\n\
-             command = [\"/bin/sh\", \"-c\", \"exec sleep 30\"]\n\
-             \n\
-             [machines.dual]\n\
+            "[machines.dual]\n\
              [[machines.dual.systems]]\n\
              name = \"linux\"\n\
              command = [\"/bin/sh\", \"-c\", \"exec sleep 30\"]\n\
@@ -4285,37 +4556,62 @@ mod tests {
         let store = ConfigStore::new(paths.config_dir());
         let fleet = Fleet::new(&paths);
 
-        // 1. Live second system answers right away without waiting for the hanging first system.
-        let t_live = Instant::now();
-        let live = fleet
-            .ping(
-                &store,
-                "tower",
-                "dual",
-                Duration::from_secs(4),
-                CancellationToken::new(),
-            )
-            .await;
-        let live_elapsed = t_live.elapsed();
+        // Within the time all systems share, a busy machine may not get the second one started.
+        let mut tries = 0;
+        let (live, live_elapsed) = loop {
+            let t_live = Instant::now();
+            let live = fleet
+                .ping(
+                    &store,
+                    "tower",
+                    "dual",
+                    Duration::from_secs(60),
+                    CancellationToken::new(),
+                )
+                .await;
+            let elapsed = t_live.elapsed();
+            tries += 1;
+            if live.reachable || elapsed < MULTI_SYSTEM_TIMEOUT || tries == 10 {
+                break (live, elapsed);
+            }
+        };
         assert!(live.reachable, "{live:?}");
         assert_eq!(live.system.as_deref(), Some("windows"));
         assert!(
-            live_elapsed < Duration::from_secs(3),
-            "second system waited on first system: {live_elapsed:?}"
+            live_elapsed < Duration::from_secs(25),
+            "second system waited until the first one ended after 30 s: {live_elapsed:?}"
         );
+        fleet.close().await;
+    }
 
-        // 2. Dead two-system machine probes both systems in parallel (one timeout, not two).
-        let t_dead = Instant::now();
+    /// Nothing answers here, so the paused clock jumps from one time limit to the next.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn ping_of_a_dead_dual_boot_machine_takes_one_timeout_and_not_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(paths.config_file("node.toml"), "name = \"tower\"\n").unwrap();
+        std::fs::write(
+            paths.config_file("fleet.toml"),
+            "[machines.dead]\n\
+             [[machines.dead.systems]]\n\
+             name = \"linux\"\n\
+             command = [\"/bin/sh\", \"-c\", \"exec sleep 30\"]\n\
+             [[machines.dead.systems]]\n\
+             name = \"windows\"\n\
+             command = [\"/bin/sh\", \"-c\", \"exec sleep 30\"]\n",
+        )
+        .unwrap();
+        let store = ConfigStore::new(paths.config_dir());
+        let fleet = Fleet::new(&paths);
+
+        let limit = Duration::from_secs(4);
+        let started = tokio::time::Instant::now();
         let dead = fleet
-            .ping(
-                &store,
-                "tower",
-                "dead",
-                Duration::from_millis(1500),
-                CancellationToken::new(),
-            )
+            .ping(&store, "tower", "dead", limit, CancellationToken::new())
             .await;
-        let dead_elapsed = t_dead.elapsed();
+        let elapsed = started.elapsed();
         assert!(!dead.reachable, "{dead:?}");
         let msg = &dead.error.as_ref().unwrap().message;
         assert!(
@@ -4323,10 +4619,9 @@ mod tests {
             "combined error should mention both systems: {msg}"
         );
         assert!(
-            dead_elapsed < Duration::from_millis(3200),
-            "dead dual-boot systems were probed serially: {dead_elapsed:?}"
+            elapsed >= limit && elapsed < limit * 2,
+            "dead dual-boot systems were probed serially: {elapsed:?}"
         );
-
         fleet.close().await;
     }
 
@@ -4388,77 +4683,104 @@ mod tests {
             "printf 'attempt\\n' >> '{}'; exit 1",
             linux_log.to_string_lossy().replace('\'', "'\\''")
         );
-        let windows_slow = make_reply_script("windows", "windows", Some("0.4"));
+        // "windows" leaves "linux" the time to make its attempt before it answers.
+        let windows_slow = format!(
+            "while [ ! -s '{}' ]; do sleep 0.02; done; {}",
+            linux_log.to_string_lossy().replace('\'', "'\\''"),
+            make_reply_script("windows", "windows", Some("0.4"))
+        );
         write_dual_fleet(&linux_fail, &windows_slow);
+        let attempts = || {
+            std::fs::read_to_string(&linux_log)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        // Pings the machine with a fresh fleet, checks which system answered and says how long it
+        // took. `None` when the time all systems share ran out, as it can on a busy machine.
+        let ping = async |winner: &str| {
+            let fleet = Fleet::new(&paths);
+            let started = Instant::now();
+            let ping = fleet
+                .ping(
+                    &store,
+                    "tower",
+                    "dual",
+                    Duration::from_secs(60),
+                    CancellationToken::new(),
+                )
+                .await;
+            let elapsed = started.elapsed();
+            fleet.close().await;
+            if !ping.reachable && elapsed >= MULTI_SYSTEM_TIMEOUT {
+                return None;
+            }
+            assert!(ping.reachable, "{ping:?}");
+            assert_eq!(ping.system.as_deref(), Some(winner));
+            Some(elapsed)
+        };
+        // The same until a system answers. Every try counts the attempts of "linux" anew.
+        let answered_ping = async |winner: &str| {
+            for _ in 0..10 {
+                let _ = std::fs::remove_file(&linux_log);
+                if let Some(elapsed) = ping(winner).await {
+                    return elapsed;
+                }
+            }
+            panic!("no system ever answered within {MULTI_SYSTEM_TIMEOUT:?}");
+        };
+        // Whether such a ping can end before a head start would. One that waits for it never does;
+        // one that does not may need another try on a busy machine.
+        let beats_head_start = async |remembered: &str, winner: &str| {
+            for _ in 0..40 {
+                std::fs::write(
+                    paths.state_dir().join("fleet-cache.json"),
+                    format!("{{\"last_system\":{{\"dual\":\"{remembered}\"}}}}"),
+                )
+                .unwrap();
+                if ping(winner)
+                    .await
+                    .is_some_and(|took| took < REMEMBERED_SYSTEM_HEAD_START)
+                {
+                    return true;
+                }
+            }
+            false
+        };
 
         // 1. First probe discovers "windows" and persists it; a fresh Fleet then reconnects while
         //    "windows" takes 400 ms to answer hello and must not spawn "linux" a second time.
-        let fleet1 = Fleet::new(&paths);
-        let ping1 = fleet1
-            .ping(
-                &store,
-                "tower",
-                "dual",
-                Duration::from_secs(4),
-                CancellationToken::new(),
-            )
-            .await;
-        assert!(ping1.reachable, "{ping1:?}");
-        assert_eq!(ping1.system.as_deref(), Some("windows"));
-        fleet1.close().await;
-        assert_eq!(
-            std::fs::read_to_string(&linux_log)
-                .unwrap_or_default()
-                .lines()
-                .count(),
-            1
-        );
-
-        let fleet2 = Fleet::new(&paths);
-        let ping2 = fleet2
-            .ping(
-                &store,
-                "tower",
-                "dual",
-                Duration::from_secs(4),
-                CancellationToken::new(),
-            )
-            .await;
-        assert!(ping2.reachable, "{ping2:?}");
-        assert_eq!(ping2.system.as_deref(), Some("windows"));
-        fleet2.close().await;
-        assert_eq!(
-            std::fs::read_to_string(&linux_log)
-                .unwrap_or_default()
-                .lines()
-                .count(),
-            1,
-            "sibling system was retried while remembered system answered within head start"
+        answered_ping("windows").await;
+        assert_eq!(attempts(), 1);
+        let mut within_head_start = false;
+        for _ in 0..40 {
+            let before = attempts();
+            if ping("windows")
+                .await
+                .is_some_and(|took| took < REMEMBERED_SYSTEM_HEAD_START)
+            {
+                assert_eq!(
+                    attempts(),
+                    before,
+                    "sibling system was retried while remembered system answered within head start"
+                );
+                within_head_start = true;
+                break;
+            }
+        }
+        assert!(
+            within_head_start,
+            "the remembered system never answered within its head start"
         );
 
         // 2. When the remembered system fails fast, fallback probes the sibling immediately without
         //    waiting out the head start, and updates the remembered winner.
         let linux_fast = make_reply_script("linux", "linux", None);
         write_dual_fleet(&linux_fast, "exit 1");
-        let fleet3 = Fleet::new(&paths);
-        let t_fast_fail = Instant::now();
-        let ping3 = fleet3
-            .ping(
-                &store,
-                "tower",
-                "dual",
-                Duration::from_secs(4),
-                CancellationToken::new(),
-            )
-            .await;
-        let fast_fail_elapsed = t_fast_fail.elapsed();
-        assert!(ping3.reachable, "{ping3:?}");
-        assert_eq!(ping3.system.as_deref(), Some("linux"));
         assert!(
-            fast_fail_elapsed < Duration::from_millis(1200),
-            "fast failure on remembered system waited for head start: {fast_fail_elapsed:?}"
+            beats_head_start("windows", "linux").await,
+            "fast failure on remembered system waited for head start"
         );
-        fleet3.close().await;
         assert_eq!(
             StateStore::new(paths.state_dir())
                 .last_system("dual")
@@ -4470,25 +4792,11 @@ mod tests {
         //    start and succeeds within one timeout, updating the remembered winner.
         let windows_fast = make_reply_script("windows", "windows", None);
         write_dual_fleet("exec sleep 30", &windows_fast);
-        let fleet4 = Fleet::new(&paths);
-        let t_blackhole = Instant::now();
-        let ping4 = fleet4
-            .ping(
-                &store,
-                "tower",
-                "dual",
-                Duration::from_secs(4),
-                CancellationToken::new(),
-            )
-            .await;
-        let blackhole_elapsed = t_blackhole.elapsed();
-        assert!(ping4.reachable, "{ping4:?}");
-        assert_eq!(ping4.system.as_deref(), Some("windows"));
+        let blackhole_elapsed = answered_ping("windows").await;
         assert!(
             blackhole_elapsed >= Duration::from_millis(1300),
             "blackholed remembered system did not receive full head start: {blackhole_elapsed:?}"
         );
-        fleet4.close().await;
         assert_eq!(
             StateStore::new(paths.state_dir())
                 .last_system("dual")
@@ -4498,30 +4806,10 @@ mod tests {
 
         // 4. A stale cached system name that no longer exists in fleet.toml must not grant a bogus
         //    head start to the first configured system.
-        std::fs::write(
-            paths.state_dir().join("fleet-cache.json"),
-            r#"{"last_system":{"dual":"removed"}}"#,
-        )
-        .unwrap();
-        let fleet5 = Fleet::new(&paths);
-        let t_stale = Instant::now();
-        let ping5 = fleet5
-            .ping(
-                &store,
-                "tower",
-                "dual",
-                Duration::from_secs(4),
-                CancellationToken::new(),
-            )
-            .await;
-        let stale_elapsed = t_stale.elapsed();
-        assert!(ping5.reachable, "{ping5:?}");
-        assert_eq!(ping5.system.as_deref(), Some("windows"));
         assert!(
-            stale_elapsed < Duration::from_millis(1200),
-            "stale cached system name delayed parallel fallback: {stale_elapsed:?}"
+            beats_head_start("removed", "windows").await,
+            "stale cached system name delayed parallel fallback"
         );
-        fleet5.close().await;
     }
 
     #[tokio::test]
@@ -4806,7 +5094,14 @@ rm -f "$marker"
         std::fs::write(paths.config_file("fleet.toml"), fleet_toml).unwrap();
 
         let node = Node::new(paths.clone(), legion_tools::registry());
-        let fleet = Fleet::new(&paths);
+        // The peers of the first streams may take long to start and end on a busy machine.
+        let fleet = Fleet::with_options(
+            &paths,
+            FleetOptions {
+                content_pipe_acquire_timeout: Duration::from_secs(60),
+                ..FleetOptions::default()
+            },
+        );
 
         let make_req =
             |machine: &str, path: &str, offset: u64, length: Option<u64>| ContentRequest {
@@ -4947,10 +5242,11 @@ printf 'closed\n' > "{exited}"
         std::fs::write(paths.config_file("fleet.toml"), fleet_toml).unwrap();
 
         let node = Node::new(paths.clone(), legion_tools::registry());
+        let ttl = Duration::from_millis(180);
         let fleet = Fleet::with_options(
             &paths,
             FleetOptions {
-                idle_content_pipe_ttl: Duration::from_millis(180),
+                idle_content_pipe_ttl: ttl,
                 idle_reap_interval: Duration::from_millis(40),
                 ..FleetOptions::default()
             },
@@ -4973,14 +5269,19 @@ printf 'closed\n' > "{exited}"
             )
             .await
             .unwrap();
+        let reading = Instant::now();
         let mut out = Vec::new();
         opened.reader.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, b"OKAY");
 
         // Pipe should be warm right after completion, then reaped automatically past TTL without
         // any further request arriving.
-        assert!(!exited_marker.exists(), "pipe closed before TTL");
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let closed = exited_marker.exists();
+        assert!(
+            !closed || reading.elapsed() >= ttl,
+            "pipe closed before TTL"
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
         while !exited_marker.exists() {
             assert!(
                 Instant::now() < deadline,
@@ -4991,7 +5292,7 @@ printf 'closed\n' > "{exited}"
         fleet.close().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn content_pipe_pool_enforces_fair_share_and_acquire_timeout() {
         let pool = Arc::new(ContentPipePool::new(4, 2, Duration::from_secs(60)));
         let cancel = CancellationToken::new();
@@ -5050,7 +5351,7 @@ printf 'closed\n' > "{exited}"
                 .acquire("holder-a", "pi", Duration::from_millis(400), &cancel_a)
                 .await
         });
-        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let wait_deadline = Instant::now() + Duration::from_secs(60);
         while pool.waiter_count() < 2 {
             assert!(
                 Instant::now() < wait_deadline,

@@ -1,4 +1,5 @@
-//! Share to Legion: files another app hands over through Android's share sheet.
+//! Share to Legion: files another app hands over through the share sheet of Android or iOS, or that
+//! a person drops on the desktop app (`desktop_share.rs`).
 //!
 //! The native side opens every shared file at once and holds it, so the files stay readable after
 //! the person leaves and Android withdraws the temporary grant. This module keeps the matching
@@ -19,7 +20,7 @@ use serde_json::json;
 use super::{
     DeviceTransfer, PickedUploadFile, QueueState, TransferControlAction, TransferDirection,
     TransferError, TransferManager, TransferRecord, TransferState, new_upload_record,
-    now_rfc3339_utc, prune_terminal_locked, sanitize_file_name, split_remote_dir,
+    now_rfc3339_utc, prune_terminal_locked, remote_separators, split_remote_dir, upload_file_name,
 };
 use crate::backend::{AppError, ErrorCode};
 
@@ -32,8 +33,8 @@ pub const MAX_SHARE_ITEMS: usize = 500;
 /// Characters of shared text the share screen shows.
 const TEXT_PREVIEW_CHARS: usize = 280;
 
-/// Error reason for a shared file Android no longer lets Legion read (the process restarted, or
-/// the source went away).
+/// Error reason for a shared or picked file that Legion can no longer read (the process restarted,
+/// or the source went away).
 pub const SHARE_SOURCE_GONE: &str = "share_source_gone";
 
 /// Error reason for a shared file that could not be prepared because this device is out of space.
@@ -82,6 +83,9 @@ pub struct NativeShare {
     /// Items that could not be opened and will not be sent.
     #[serde(default)]
     pub skipped: u32,
+    /// Folders, which are not sent.
+    #[serde(default)]
+    pub folders: u32,
     /// True when the share carried more than [`MAX_SHARE_ITEMS`] items and only the first were kept.
     #[serde(default)]
     pub truncated: bool,
@@ -144,6 +148,8 @@ pub struct ShareSummary {
     pub save_name: Option<String>,
     /// Items that could not be read.
     pub skipped: u32,
+    /// Folders, which are not sent.
+    pub folders: u32,
     /// True when only the first [`MAX_SHARE_ITEMS`] items were kept.
     pub truncated: bool,
     /// Machine named by a direct-share shortcut.
@@ -165,11 +171,12 @@ pub struct ShareSendResult {
     pub notifications: bool,
 }
 
-/// The one notification a batch posts when its last member ends.
+/// The one notification a batch posts when its last member ends, or a failed transfer that belongs
+/// to no batch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchNotice {
-    /// Batch identifier (the Retry action carries it back).
+    /// Batch or transfer identifier (the Retry action carries it back).
     pub batch: String,
     /// Machine the batch went to.
     pub machine: String,
@@ -192,6 +199,8 @@ pub(super) struct ShareRegistry {
     open_batches: HashSet<String>,
     /// Shares let go of in this process, so ones still cancelling are not rebuilt as orphans.
     discarded: HashSet<String>,
+    /// Held while a share is taken over from the system, which hands it out only once.
+    taking: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct HeldShare {
@@ -199,6 +208,7 @@ struct HeldShare {
     kind: ShareKind,
     items: Vec<HeldItem>,
     skipped: u32,
+    folders: u32,
     truncated: bool,
     shortcut_machine: Option<String>,
     text: Option<String>,
@@ -231,11 +241,38 @@ pub fn share_item_path(share_id: &str, n: u32) -> String {
 }
 
 /// The share and item number of an upload whose source is a held shared file.
-fn share_of(t: &DeviceTransfer) -> Option<(&str, u32)> {
+pub(super) fn share_of(t: &DeviceTransfer) -> Option<(&str, u32)> {
     if t.direction != TransferDirection::Upload {
         return None;
     }
     t.local_path.as_deref().and_then(parse_share_path)
+}
+
+/// The last upload of each item of each share. An item that was sent again somewhere else has an
+/// earlier one too, which is history and says nothing about the share any more.
+fn latest_attempts(items: &[TransferRecord]) -> Vec<&DeviceTransfer> {
+    let mut seen = HashSet::new();
+    let mut latest: Vec<&DeviceTransfer> = items
+        .iter()
+        .rev()
+        .map(|rec| &rec.transfer)
+        .filter(|t| share_of(t).is_some_and(|item| seen.insert(item)))
+        .collect();
+    latest.reverse();
+    latest
+}
+
+/// Trying a failed upload again would only find that its shared file is gone, so that is why it did
+/// not arrive. Returns whether this changed the transfer.
+pub(super) fn fail_for_good(t: &mut DeviceTransfer) -> bool {
+    let gone = TransferError::from(&share_source_gone_error());
+    let fails = t.state == TransferState::Failed
+        && share_of(t).is_some()
+        && t.error.as_ref().is_none_or(|e| e.reason != gone.reason);
+    if fails {
+        t.error = Some(gone);
+    }
+    fails
 }
 
 /// Splits a held shared file's address into its share and item number.
@@ -256,9 +293,22 @@ fn valid_share_id(id: &str) -> bool {
 pub fn share_source_gone_error() -> AppError {
     AppError::new(
         ErrorCode::NotFound,
-        "Android withdrew access to this shared file.",
+        "Legion can no longer read this shared file.",
     )
     .with_hint("Share it again from the app it came from.")
+    .with_details(json!({ "reason": SHARE_SOURCE_GONE }))
+}
+
+/// The error a file to send reports once it can no longer be read.
+pub(super) fn source_gone_error(local_path: &str) -> AppError {
+    if is_share_path(local_path) {
+        return share_source_gone_error();
+    }
+    AppError::new(
+        ErrorCode::NotFound,
+        "This file can no longer be read. It was moved, changed or removed.",
+    )
+    .with_hint("Choose it again.")
     .with_details(json!({ "reason": SHARE_SOURCE_GONE }))
 }
 
@@ -291,7 +341,7 @@ impl HeldShare {
             }
             items.push(HeldItem {
                 n: item.n,
-                name: sanitize_file_name(&item.name),
+                name: upload_file_name(&item.name),
                 size: item.size,
                 mime: item.mime.filter(|m| !m.trim().is_empty() && m.len() <= 255),
                 transfer_id: None,
@@ -313,6 +363,7 @@ impl HeldShare {
                 Vec::new()
             },
             skipped: native.skipped,
+            folders: native.folders,
             truncated,
             shortcut_machine: native
                 .shortcut_machine
@@ -345,6 +396,7 @@ impl HeldShare {
                 .map(|t| t.chars().take(TEXT_PREVIEW_CHARS).collect()),
             save_name: None,
             skipped: self.skipped,
+            folders: self.folders,
             truncated: self.truncated,
             shortcut_machine: self.shortcut_machine.clone(),
             sent: self.sent.as_ref().map(|s| ShareSent {
@@ -388,6 +440,10 @@ impl TransferManager {
     /// older one that was never sent.
     pub async fn share_pending(self: &Arc<Self>) -> Result<Option<ShareSummary>, AppError> {
         self.recover_orphaned_shares();
+        // The page asks when a share arrives and again when it comes to the front, often at once.
+        // Without this the second answer would say there is none while the first still takes it.
+        let taking = lock(&self.shares).taking.clone();
+        let _turn = taking.lock().await;
         let native = self.platform.take_pending_share(true).await?;
         let mut replaced = Vec::new();
         if let Some(native) = native {
@@ -422,10 +478,13 @@ impl TransferManager {
         let guard = lock(&self.state);
         let mut reg = lock(&self.shares);
         let mut orphan_ids: Vec<String> = Vec::new();
-        for rec in &guard.items {
-            let t = &rec.transfer;
+        for t in latest_attempts(&guard.items) {
             let Some((id, _)) = share_of(t) else { continue };
-            let unfinished = !matches!(t.state, TransferState::Done | TransferState::Cancelled);
+            // One still cancelling was called off before the app ended.
+            let unfinished = !matches!(
+                t.state,
+                TransferState::Done | TransferState::Cancelled | TransferState::Cancelling
+            );
             if unfinished
                 && t.batch.is_some()
                 && !reg.discarded.contains(id)
@@ -436,12 +495,11 @@ impl TransferManager {
             }
         }
         for id in orphan_ids {
-            let mut members: Vec<(u32, &DeviceTransfer)> = guard
-                .items
-                .iter()
-                .filter_map(|rec| {
-                    let (sid, n) = share_of(&rec.transfer)?;
-                    (sid == id).then_some((n, &rec.transfer))
+            let mut members: Vec<(u32, &DeviceTransfer)> = latest_attempts(&guard.items)
+                .into_iter()
+                .filter_map(|t| {
+                    let (sid, n) = share_of(t)?;
+                    (sid == id).then_some((n, t))
                 })
                 .collect();
             members.sort_by_key(|(n, _)| *n);
@@ -468,12 +526,28 @@ impl TransferManager {
                 kind: ShareKind::Files,
                 items,
                 skipped: 0,
+                folders: 0,
                 truncated: false,
                 shortcut_machine: None,
                 text: None,
                 sent: Some(sent),
             });
         }
+    }
+
+    /// The shares whose files are still needed: one the person has not sent yet, and one with an
+    /// upload that is not done or cancelled, also from before a restart.
+    pub fn shares_in_use(&self) -> HashSet<String> {
+        let mut ids: HashSet<String> = {
+            let guard = lock(&self.state);
+            latest_attempts(&guard.items)
+                .into_iter()
+                .filter(|t| !matches!(t.state, TransferState::Done | TransferState::Cancelled))
+                .filter_map(|t| share_of(t).map(|(id, _)| id.to_owned()))
+                .collect()
+        };
+        ids.extend(lock(&self.shares).shares.iter().map(|s| s.id.clone()));
+        ids
     }
 
     /// Sends share `id` to `machine:dir`. Allowed while no item of the share is queued, running,
@@ -499,7 +573,7 @@ impl TransferManager {
                 ));
             }
         }
-        // Ask for notification permission (with its one-sentence rationale) the first time.
+        // Ask for notification permission the first time.
         let _ = self.platform.before_user_transfer().await;
 
         let created = now_rfc3339_utc();
@@ -556,6 +630,19 @@ impl TransferManager {
                 _ => next_batch_id_locked(&mut guard, salt),
             };
 
+            // What failed elsewhere is cancelled: another Retry of it would send the file to both
+            // places, and until then it would keep the copy this device holds of it.
+            for item in &share.items {
+                if let Some(tid) = item.transfer_id.as_deref()
+                    && let Some(rec) = guard.items.iter_mut().find(|r| r.transfer.id == tid)
+                    && rec.transfer.state == TransferState::Failed
+                    && !same_target
+                {
+                    rec.transfer.state = TransferState::Cancelling;
+                    rec.transfer.error = None;
+                }
+            }
+
             let mut count = 0;
             for (item, plan) in share.items.iter_mut().zip(plans) {
                 match plan {
@@ -566,6 +653,7 @@ impl TransferManager {
                         rec.transfer.paused_reason = None;
                         rec.transfer.error = None;
                         rec.transfer.finished = None;
+                        rec.transfer.unsure = false;
                         rec.transfer.batch = Some(batch.clone());
                         count += 1;
                     }
@@ -607,7 +695,7 @@ impl TransferManager {
                 reg.open_batches.insert(batch.clone());
             }
             drop(reg);
-            let pruned = prune_terminal_locked(&mut guard.items);
+            let pruned = self.prune_finished_locked(&mut guard.items);
             ((batch, ids, count), pruned)
         };
         self.cleanup_pruned_records(pruned).await;
@@ -656,15 +744,14 @@ impl TransferManager {
                     .collect(),
             }
         };
-        for tid in unfinished {
-            let _ = self.control(&tid, TransferControlAction::Cancel).await;
-        }
+        self.control_all(unfinished, TransferControlAction::Cancel)
+            .await;
         self.platform.release_share(id).await;
         Ok(())
     }
 
     /// Retries batch `batch` from its notification: a share's batch is sent again to the same
-    /// place; a pick of several files resumes its failed members.
+    /// place; a pick of several files resumes its failed members, and a single transfer itself.
     pub async fn retry_batch(self: &Arc<Self>, batch: &str) {
         let share_target = lock(&self.shares)
             .shares
@@ -683,7 +770,7 @@ impl TransferManager {
             .items
             .iter()
             .filter(|r| {
-                r.transfer.batch.as_deref() == Some(batch)
+                (r.transfer.batch.as_deref() == Some(batch) || r.transfer.id == batch)
                     && r.transfer.state == TransferState::Failed
             })
             .map(|r| r.transfer.id.clone())
@@ -693,15 +780,26 @@ impl TransferManager {
         }
     }
 
+    /// [`prune_terminal_locked`] for the batches open now. Called with the queue state locked.
+    pub(super) fn prune_finished_locked(
+        &self,
+        items: &mut Vec<TransferRecord>,
+    ) -> Vec<TransferRecord> {
+        let open = lock(&self.shares).open_batches.clone();
+        prune_terminal_locked(items, &open)
+    }
+
     /// Notes which batches are running and returns the notice of each batch whose last member
     /// just ended. Also forgets shares whose items are all done or cancelled. Called with the
     /// queue state locked.
     pub(super) fn settle_batches_locked(&self, items: &[TransferRecord]) -> Vec<BatchNotice> {
         let mut reg = lock(&self.shares);
         // A batch is open while any member is unfinished, including one resumed from Activity.
+        // Cancelling a member of a batch that has ended does not open it again.
         for rec in items {
             if let Some(batch) = &rec.transfer.batch
                 && !rec.transfer.state.is_terminal()
+                && rec.transfer.state != TransferState::Cancelling
                 && !reg.open_batches.contains(batch)
             {
                 reg.open_batches.insert(batch.clone());
@@ -733,12 +831,12 @@ fn share_not_held() -> AppError {
         .with_hint("Share the files again from the app they are in.")
 }
 
-/// Ongoing notification title while every active transfer belongs to one batch:
-/// "Sending 3 items to tower", or "Sending IMG_2041.jpg to tower" for a batch of one.
-pub(super) fn batch_sending_title(
-    items: &[TransferRecord],
+/// While every active transfer belongs to one batch: what of it is sent or still to be sent, and the
+/// notification title "Sending 3 items to tower", or "Sending IMG_2041.jpg to tower" for one.
+pub(super) fn sending_batch<'a>(
+    items: &'a [TransferRecord],
     active: &[&DeviceTransfer],
-) -> Option<String> {
+) -> Option<(Vec<&'a DeviceTransfer>, String)> {
     let first = active.first()?;
     let batch = first.batch.as_deref()?;
     if !active
@@ -752,17 +850,14 @@ pub(super) fn batch_sending_title(
         .map(|r| &r.transfer)
         .filter(|t| {
             t.batch.as_deref() == Some(batch)
-                && !matches!(
-                    t.state,
-                    TransferState::Cancelled | TransferState::Cancelling
-                )
+                && (t.state.is_active() || t.state == TransferState::Done)
         })
         .collect();
-    match members.as_slice() {
-        [] => None,
-        [one] => Some(format!("Sending {} to {}", one.name, first.machine)),
-        many => Some(format!("Sending {} items to {}", many.len(), first.machine)),
-    }
+    let what = match members.as_slice() {
+        [one] => one.name.clone(),
+        many => format!("{} items", many.len()),
+    };
+    Some((members, format!("Sending {what} to {}", first.machine)))
 }
 
 enum FailureKind {
@@ -788,16 +883,69 @@ fn failure_kind(error: Option<&TransferError>) -> FailureKind {
 
 /// Last name in a folder path, as people call the folder: "Downloads" for `~/Downloads`.
 pub(super) fn folder_display_name(dir: &str) -> String {
-    let trimmed = dir.trim_end_matches(['/', '\\']);
+    let separators = remote_separators(dir);
+    let trimmed = dir.trim_end_matches(separators);
     if trimmed.is_empty() {
         return dir.to_owned();
     }
     trimmed
-        .rsplit(['/', '\\'])
+        .rsplit(separators)
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(trimmed)
         .to_owned()
+}
+
+/// How a person gets a file back that Legion can no longer read.
+fn bring_again(t: &DeviceTransfer) -> &'static str {
+    match &t.local_path {
+        Some(path) if !is_share_path(path) => "Choose it again.",
+        _ => "Share it again.",
+    }
+}
+
+/// Why nothing of a failed transfer arrived, and whether trying again can help.
+fn why_failed(t: &DeviceTransfer, noun: &str) -> (String, bool) {
+    match failure_kind(t.error.as_ref()) {
+        FailureKind::Unreachable => (format!("{} couldn't be reached.", t.machine), true),
+        FailureKind::Denied => {
+            let what = match t.direction {
+                TransferDirection::Upload => "add",
+                TransferDirection::Download => "read",
+            };
+            (format!("This {noun} can't {what} files there."), false)
+        }
+        FailureKind::SourceGone if noun == "computer" => {
+            ("Moved or removed on this computer.".to_owned(), false)
+        }
+        FailureKind::SourceGone => (
+            format!("Legion can no longer read it. {}", bring_again(t)),
+            false,
+        ),
+        FailureKind::Other => ("Open Legion to see why.".to_owned(), true),
+    }
+}
+
+/// The notification for a failed transfer that belongs to no batch.
+pub(super) fn failed_notice(t: &DeviceTransfer, noun: &str) -> BatchNotice {
+    let (text, retry) = why_failed(t, noun);
+    let (name, machine) = (&t.name, &t.machine);
+    let title = match t.direction {
+        TransferDirection::Download => format!("Couldn't download {name}"),
+        TransferDirection::Upload if t.unsure => {
+            format!("{name} may not have arrived on {machine}")
+        }
+        TransferDirection::Upload => format!("{name} not sent to {machine}"),
+    };
+    BatchNotice {
+        batch: t.id.clone(),
+        machine: machine.clone(),
+        dir: split_remote_dir(&t.path).0,
+        title,
+        text,
+        retry,
+        open_folder: false,
+    }
 }
 
 /// The one notification for a batch whose members have all ended, or `None` when the person
@@ -816,32 +964,46 @@ fn batch_notice(batch: &str, members: &[&DeviceTransfer], noun: &str) -> Option<
         .filter(|t| t.state == TransferState::Failed)
         .collect();
     let cancelled = members.iter().any(|t| t.state == TransferState::Cancelled);
+    let unsure = failed.iter().any(|t| t.unsure);
+    // What can still be read can be sent again.
+    let readable = failed
+        .iter()
+        .find(|t| !matches!(failure_kind(t.error.as_ref()), FailureKind::SourceGone));
 
     let (title, text, retry, open_folder) = if failed.is_empty() {
         if cancelled || done.is_empty() {
             return None;
         }
         let text = match done.as_slice() {
-            [one] => format!("{} · in {folder}", one.name),
-            many => format!("{} items · in {folder}", many.len()),
+            [one] => format!("{} in {folder}", one.name),
+            many => format!("{} items in {folder}", many.len()),
         };
         (format!("Sent to {machine}"), text, false, true)
     } else if done.is_empty() {
-        let (text, retry) = match failure_kind(failed[0].error.as_ref()) {
-            FailureKind::Unreachable => (format!("{machine} couldn't be reached."), true),
-            FailureKind::Denied => (format!("This {noun} can't add files there."), false),
-            FailureKind::SourceGone => ("Android withdrew access. Share again.".to_owned(), false),
-            FailureKind::Other => ("Open Legion to see why.".to_owned(), true),
+        let (text, retry) = why_failed(readable.unwrap_or(&failed[0]), noun);
+        let title = if unsure {
+            format!("May not have arrived on {machine}")
+        } else {
+            format!("Not sent to {machine}")
         };
-        (format!("Not sent to {machine}"), text, retry, false)
+        (title, text, retry, false)
     } else {
+        let text = if readable.is_some() {
+            "Open Legion to retry the rest.".to_owned()
+        } else if noun == "computer" {
+            "The other files are no longer where they were.".to_owned()
+        } else {
+            let again = bring_again(failed[0]);
+            format!("Legion can no longer read the rest. {again}")
+        };
         (
             format!(
-                "{} of {} sent to {machine}",
+                "{}{} of {} sent to {machine}",
+                if unsure { "At least " } else { "" },
                 done.len(),
                 done.len() + failed.len()
             ),
-            "Open Legion to retry the rest.".to_owned(),
+            text,
             false,
             false,
         )
@@ -864,7 +1026,7 @@ mod tests {
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use tokio::sync::Notify;
@@ -886,6 +1048,7 @@ mod tests {
         completed: Mutex<Vec<String>>,
         largest_read: AtomicUsize,
         gate: Mutex<Option<Arc<ReadGate>>>,
+        forgets_shares: AtomicBool,
     }
 
     #[derive(Clone)]
@@ -964,6 +1127,10 @@ mod tests {
     struct PlatformHandle(Arc<SharePlatform>);
 
     impl TransferPlatform for PlatformHandle {
+        fn keeps_shares(&self) -> bool {
+            !self.0.forgets_shares.load(Ordering::SeqCst)
+        }
+
         fn pick_upload_files(&self) -> BoxFuture<'_, Result<Vec<PickedUploadFile>, AppError>> {
             Box::pin(async { Ok(Vec::new()) })
         }
@@ -1030,7 +1197,10 @@ mod tests {
             _wait: bool,
         ) -> BoxFuture<'_, Result<Option<NativeShare>, AppError>> {
             let taken = self.0.pending.lock().unwrap().take();
-            Box::pin(async move { Ok(taken) })
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                Ok(taken)
+            })
         }
 
         fn release_share<'a>(&'a self, share_id: &'a str) -> BoxFuture<'a, ()> {
@@ -1060,12 +1230,13 @@ mod tests {
         let remote = Arc::new(std::sync::Mutex::new(MockRemoteState::default()));
         remote.lock().unwrap().advertise_cap_if_exists = true;
         let platform = Arc::new(SharePlatform::default());
-        let mgr = TransferManager::with_options(
+        let mgr = TransferManager::with_timeouts(
             dir.path(),
             Arc::new(MockBackend::new(Arc::clone(&remote))),
             Arc::new(PlatformHandle(Arc::clone(&platform))),
             2,
             retry_window,
+            retry_window.max(Duration::from_secs(1)),
         );
         Harness {
             dir_path: dir.path().to_path_buf(),
@@ -1170,6 +1341,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn asking_twice_at_once_gives_the_new_share_to_both() {
+        let h = harness();
+        offer_share(&h, "s-a", &[("a.jpg", Some(data(10, 1)))]);
+        let (first, second) = tokio::join!(h.mgr.share_pending(), h.mgr.share_pending());
+        assert_eq!(first.unwrap().unwrap().id, "s-a");
+        assert_eq!(second.unwrap().unwrap().id, "s-a");
+    }
+
+    #[tokio::test]
     async fn the_native_side_cannot_name_paths_or_exceed_the_item_limit() {
         let h = harness();
         let items = (0..(MAX_SHARE_ITEMS as u32 + 3))
@@ -1260,7 +1440,7 @@ mod tests {
         let notices = h.platform.notices.lock().unwrap().clone();
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert_eq!(notices[0].title, "Sent to tower");
-        assert_eq!(notices[0].text, "2 items · in Downloads");
+        assert_eq!(notices[0].text, "2 items in Downloads");
         assert!(notices[0].open_folder);
         assert!(!notices[0].retry);
         assert_eq!(notices[0].dir, FOLDER);
@@ -1302,7 +1482,34 @@ mod tests {
         })
         .await;
         let notice = h.platform.notices.lock().unwrap()[0].clone();
-        assert_eq!(notice.text, "IMG_2041 (2).jpg · in Downloads");
+        assert_eq!(notice.text, "IMG_2041 (2).jpg in Downloads");
+    }
+
+    #[tokio::test]
+    async fn a_failed_share_says_after_a_restart_whether_its_files_can_still_be_read() {
+        let h = harness_with_window(Duration::from_millis(300));
+        h.remote.lock().unwrap().drop_mid_put_no_progress = true;
+        offer_share(&h, "s-k", &[("big.bin", Some(data(90_000, 5)))]);
+        h.mgr.share_pending().await.unwrap();
+        let sent = h
+            .mgr
+            .share_send("s-k", "tower".into(), FOLDER.into())
+            .await
+            .unwrap();
+        wait_all_terminal(&h.mgr, &sent.ids).await;
+        h.mgr.shutdown();
+
+        for (forgets, reason) in [(false, None), (true, Some(SHARE_SOURCE_GONE))] {
+            h.platform.forgets_shares.store(forgets, Ordering::SeqCst);
+            let restarted = TransferManager::load_or_new(
+                &h.dir_path,
+                Arc::new(MockBackend::new(Arc::clone(&h.remote))),
+                Arc::new(PlatformHandle(Arc::clone(&h.platform))),
+            );
+            let [t] = restarted.list().try_into().unwrap();
+            assert_eq!(t.state, TransferState::Failed);
+            assert_eq!(t.error.unwrap().reason.as_deref(), reason);
+        }
     }
 
     #[tokio::test]
@@ -1383,7 +1590,10 @@ mod tests {
         .await;
         let notice = h.platform.notices.lock().unwrap()[0].clone();
         assert_eq!(notice.title, "2 of 3 sent to tower");
-        assert_eq!(notice.text, "Open Legion to retry the rest.");
+        assert_eq!(
+            notice.text,
+            "Legion can no longer read the rest. Share it again."
+        );
         assert!(!notice.retry);
 
         // Sending somewhere else queues only the item not yet done, in a new batch.
@@ -1404,17 +1614,141 @@ mod tests {
         assert!(ended.iter().all(|t| t.state == TransferState::Done));
         assert_eq!(uploaded(&h, "/home/me/Inbox/b.txt"), Some(data(20, 3)));
         assert_eq!(uploaded(&h, "/home/me/Inbox/a.txt"), None);
-        let old = h
-            .mgr
-            .list()
-            .into_iter()
-            .find(|t| t.id == sent.ids[1])
-            .unwrap();
-        assert_eq!(
-            old.state,
-            TransferState::Failed,
-            "history is left as it was"
+        // Another Retry of the first attempt would send it to both places.
+        let old = wait_all_terminal(&h.mgr, &sent.ids[1..2]).await;
+        assert_eq!(old[0].state, TransferState::Cancelled);
+        let held = share_item_path("s-p", 1);
+        let released = h.platform.released_items.lock().unwrap().clone();
+        assert!(released.contains(&held), "nothing needs the copy any more");
+
+        // After a restart that history does not bring the share back: all of it was sent.
+        let restarted = TransferManager::load_or_new(
+            &h.dir_path,
+            Arc::new(MockBackend::new(Arc::clone(&h.remote))),
+            Arc::new(PlatformHandle(Arc::clone(&h.platform))),
         );
+        assert!(restarted.shares_in_use().is_empty());
+        restarted.recover_orphaned_shares();
+        assert!(lock(&restarted.shares).shares.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_what_had_ended_says_nothing_again_and_brings_no_share_back() {
+        let h = harness_with_window(Duration::from_millis(200));
+        offer_share(
+            &h,
+            "s-c",
+            &[("a.txt", Some(data(30, 1))), ("b.txt", Some(data(40, 2)))],
+        );
+        h.mgr.share_pending().await.unwrap();
+        // Both arrive, and the machine never says so.
+        h.remote.lock().unwrap().lose_every_answer();
+        let sent = h
+            .mgr
+            .share_send("s-c", "tower".into(), FOLDER.into())
+            .await
+            .unwrap();
+        let ended = wait_all_terminal(&h.mgr, &sent.ids).await;
+        assert!(ended.iter().all(|t| t.unsure), "{ended:?}");
+        let notices = || h.platform.notices.lock().unwrap().len();
+        wait_until("the notice", || notices() == 1).await;
+
+        let cancel = async |n: usize, app_ends: bool| {
+            let (mgr, id) = (Arc::clone(&h.mgr), sent.ids[n].clone());
+            let asking =
+                tokio::spawn(async move { mgr.control(&id, TransferControlAction::Cancel).await });
+            wait_until("the cancel", || {
+                let list = h.mgr.list();
+                let found = list.iter().find(|t| t.id == sent.ids[n]);
+                found.unwrap().state == TransferState::Cancelling
+            })
+            .await;
+            if app_ends {
+                h.mgr.shutdown();
+            }
+            asking.await.unwrap().unwrap().state
+        };
+        assert_eq!(cancel(0, false).await, TransferState::Cancelled);
+        assert_eq!(
+            notices(),
+            1,
+            "the other one failed before, and that was said"
+        );
+
+        // The app ends while the machine is asked about the other one.
+        assert_eq!(cancel(1, true).await, TransferState::Cancelling);
+        let restarted = TransferManager::load_or_new(
+            &h.dir_path,
+            Arc::new(MockBackend::new(Arc::clone(&h.remote))),
+            Arc::new(PlatformHandle(Arc::clone(&h.platform))),
+        );
+        assert_eq!(restarted.share_pending().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn what_failed_or_was_cancelled_stays_counted_without_its_history() {
+        let h = harness();
+        let files = [("a.txt", Some(data(30, 1))), ("b.txt", None)];
+        offer_share(&h, "s-n", &files);
+        h.mgr.share_pending().await.unwrap();
+        let sent = h
+            .mgr
+            .share_send("s-n", "tower".into(), FOLDER.into())
+            .await
+            .unwrap();
+        wait_all_terminal(&h.mgr, &sent.ids).await;
+        let counts = || {
+            let summary = lock(&h.mgr.state).notification_summary();
+            (summary.failed_since_start, summary.cancelled_since_start)
+        };
+        assert_eq!(counts(), (1, 0));
+        h.mgr
+            .control(&sent.ids[1], TransferControlAction::Cancel)
+            .await
+            .unwrap();
+        lock(&h.mgr.state).items.clear();
+        assert_eq!(counts(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_share_is_in_use_until_its_last_upload_ends() {
+        let h = harness();
+        let gate = Arc::new(ReadGate {
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        *h.platform.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        let in_use = HashSet::from(["s-u".to_owned()]);
+        offer_share(&h, "s-u", &[("clip.mp4", Some(data(200_000, 6)))]);
+        assert!(h.mgr.shares_in_use().is_empty());
+        h.mgr.share_pending().await.unwrap();
+        assert_eq!(h.mgr.shares_in_use(), in_use, "not sent yet");
+        let sent = h
+            .mgr
+            .share_send("s-u", "tower".into(), FOLDER.into())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+            .await
+            .unwrap();
+        h.mgr
+            .control(&sent.ids[0], TransferControlAction::Pause)
+            .await
+            .unwrap();
+        assert_eq!(h.mgr.shares_in_use(), in_use, "paused");
+
+        // After a restart only the queue knows about it.
+        let again = TransferManager::load_or_new(
+            &h.dir_path,
+            Arc::new(MockBackend::new(Arc::clone(&h.remote))),
+            Arc::new(PlatformHandle(Arc::clone(&h.platform))),
+        );
+        assert_eq!(again.shares_in_use(), in_use, "paused before a restart");
+        h.mgr
+            .control(&sent.ids[0], TransferControlAction::Cancel)
+            .await
+            .unwrap();
+        assert!(h.mgr.shares_in_use().is_empty());
     }
 
     #[tokio::test]
@@ -1461,7 +1795,7 @@ mod tests {
         assert_eq!(uploaded(&h, "/home/me/Downloads/clip.mp4"), None);
         wait_until("the notice", || !fresh.notices.lock().unwrap().is_empty()).await;
         let notice = fresh.notices.lock().unwrap()[0].clone();
-        assert_eq!(notice.text, "Android withdrew access. Share again.");
+        assert_eq!(notice.text, "Legion can no longer read it. Share it again.");
         assert!(!notice.retry);
 
         // Opening Legion again shows the share as sent, so the screen can say what happened.
@@ -1619,7 +1953,7 @@ mod tests {
         assert_eq!(*h.platform.completed.lock().unwrap(), vec![single.id]);
         let notices = h.platform.notices.lock().unwrap().clone();
         assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].text, "2 items · in Pair");
+        assert_eq!(notices[0].text, "2 items in Pair");
     }
 
     #[test]
@@ -1648,11 +1982,12 @@ mod tests {
             rec("t1", "IMG_2041.jpg", Some("b1"), TransferState::Running),
             rec("t2", "IMG_2042.jpg", Some("b1"), TransferState::Queued),
             rec("t3", "IMG_2043.jpg", Some("b1"), TransferState::Done),
+            // Not among what is being sent, in the title as in the size.
+            rec("t4", "IMG_2044.jpg", Some("b1"), TransferState::Paused),
         ];
-        assert_eq!(
-            build_notification_summary(&three).title,
-            "Sending 3 items to tower"
-        );
+        let summary = build_notification_summary(&three);
+        assert_eq!(summary.title, "Sending 3 items to tower");
+        assert_eq!(summary.bytes_total, 30);
         let one = vec![rec(
             "t1",
             "IMG_2041.jpg",
@@ -1675,6 +2010,127 @@ mod tests {
         assert_eq!(
             build_notification_summary(&lone).title,
             "Uploading a.jpg to tower"
+        );
+        let mut rest = vec![
+            rec("t1", "a.jpg", Some("b1"), TransferState::Done),
+            rec("t2", "b.jpg", Some("b1"), TransferState::Running),
+        ];
+        rest[1].transfer.waiting = true;
+        let summary = build_notification_summary(&rest);
+        assert_eq!(summary.title, "Waiting for tower: b.jpg");
+        assert_eq!(summary.bytes_total, 10);
+    }
+
+    /// Item `i` of share `s-<batch>` as the queue records it.
+    fn member(batch: &str, i: u32, state: TransferState) -> TransferRecord {
+        let mut r = new_upload_record(
+            format!("{batch}-{i}"),
+            "tower",
+            FOLDER,
+            PickedUploadFile {
+                local_path: share_item_path(&format!("s-{batch}"), i),
+                name: format!("{i}.jpg"),
+                size: 1,
+                mime: None,
+            },
+            "2026-12-04T00:00:00Z",
+            false,
+            Some(batch.into()),
+        );
+        r.transfer.state = state;
+        r
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_long_share_sends_only_what_failed() {
+        let h = harness();
+        {
+            let mut guard = lock(&h.mgr.state);
+            let states = (0..250).map(|i| match i {
+                249 => TransferState::Failed,
+                _ => TransferState::Done,
+            });
+            guard.items = (0..).zip(states).map(|(i, s)| member("a", i, s)).collect();
+        }
+        h.platform.sources.lock().unwrap().insert(
+            share_item_path("s-a", 249),
+            SourceSpec::Bytes(Arc::new(data(20, 3))),
+        );
+        // Another share goes out before the person comes back to the first.
+        offer_share(&h, "s-b", &[("b.txt", Some(data(30, 1)))]);
+        assert_eq!(h.mgr.share_pending().await.unwrap().unwrap().id, "s-b");
+        let other = h
+            .mgr
+            .share_send("s-b", "tower".into(), FOLDER.into())
+            .await
+            .unwrap();
+        wait_all_terminal(&h.mgr, &other.ids).await;
+
+        let again = h
+            .mgr
+            .share_send("s-a", "tower".into(), FOLDER.into())
+            .await
+            .unwrap();
+        assert_eq!(again.count, 1, "the others have arrived already");
+        assert_eq!(again.ids.len(), 250);
+        wait_all_terminal(&h.mgr, &again.ids).await;
+        wait_until("the notice of the retry", || {
+            let notices = h.platform.notices.lock().unwrap();
+            notices.iter().any(|n| n.text == "250 items in Downloads")
+        })
+        .await;
+    }
+
+    #[test]
+    fn a_share_with_something_to_retry_leaves_the_history_whole() {
+        let prune = |items: &mut Vec<TransferRecord>| {
+            prune_terminal_locked(items, &HashSet::new())
+                .iter()
+                .map(|r| r.transfer.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let done = |batch: &str, count: u32| {
+            (0..count)
+                .map(|i| member(batch, i, TransferState::Done))
+                .collect::<Vec<_>>()
+        };
+        let long = |last: TransferState| {
+            let mut items = done("old", 249);
+            items.push(member("old", 249, last));
+            items
+        };
+
+        let mut items = long(TransferState::Failed);
+        items.extend(done("new", 199));
+        assert!(prune(&mut items).is_empty());
+        // Once there are enough newer ones it goes, and with all it has.
+        items.extend(done("newer", 1));
+        assert_eq!(prune(&mut items).len(), 250);
+        assert_eq!(items.len(), 200);
+
+        // One that is being sent again stays however old it is.
+        let mut items = long(TransferState::Running);
+        items.extend(done("new", 300));
+        assert!(prune(&mut items).iter().all(|id| id.starts_with("new-")));
+
+        // With nothing left to retry, each counts for itself.
+        let mut items = long(TransferState::Cancelled);
+        assert_eq!(prune(&mut items).len(), 50);
+    }
+
+    #[test]
+    fn an_early_failure_in_a_long_share_is_still_counted() {
+        let mut items = vec![member("long", 0, TransferState::Failed)];
+        items.extend((1..500).map(|i| member("long", i, TransferState::Done)));
+        let open = HashSet::from(["long".to_owned()]);
+        assert!(prune_terminal_locked(&mut items, &open).is_empty());
+        let members: Vec<&DeviceTransfer> = items.iter().map(|r| &r.transfer).collect();
+        let notice = batch_notice("long", &members, "phone").unwrap();
+        assert_eq!(notice.title, "499 of 500 sent to tower");
+        items[0].transfer.state = TransferState::Cancelled;
+        assert_eq!(
+            prune_terminal_locked(&mut items, &HashSet::new()).len(),
+            300
         );
     }
 
@@ -1714,7 +2170,7 @@ mod tests {
         let n = batch_notice("b", &[&one], "phone").unwrap();
         assert_eq!(
             (n.title.as_str(), n.text.as_str()),
-            ("Sent to tower", "a.jpg · in Downloads")
+            ("Sent to tower", "a.jpg in Downloads")
         );
         assert_eq!(n.dir, "~/Downloads");
 
@@ -1726,6 +2182,86 @@ mod tests {
         let other = member("a.jpg", TransferState::Failed, err("failed", None));
         assert!(batch_notice("b", &[&other], "phone").unwrap().retry);
 
+        let gone = member(
+            "b.jpg",
+            TransferState::Failed,
+            err("not_found", Some(SHARE_SOURCE_GONE)),
+        );
+        let lost = member("c.jpg", TransferState::Failed, err("unreachable", None));
+        let words = |members: &[&DeviceTransfer], noun| {
+            let n = batch_notice("b", members, noun).unwrap();
+            (n.title, n.text, n.retry)
+        };
+        let said = |title: &str, text: &str, retry| (title.to_owned(), text.to_owned(), retry);
+        for (noun, text) in [
+            (
+                "phone",
+                "Legion can no longer read the rest. Share it again.",
+            ),
+            ("computer", "The other files are no longer where they were."),
+        ] {
+            assert_eq!(
+                words(&[&one, &gone], noun),
+                said("1 of 2 sent to tower", text, false)
+            );
+        }
+        assert_eq!(
+            words(&[&one, &gone, &lost], "phone").1,
+            "Open Legion to retry the rest."
+        );
+        // What can be sent again decides, whichever failed first.
+        for members in [[&gone, &lost], [&lost, &gone]] {
+            assert_eq!(
+                words(&members, "phone"),
+                said("Not sent to tower", "tower couldn't be reached.", true)
+            );
+        }
+        let maybe = DeviceTransfer {
+            unsure: true,
+            ..lost
+        };
+        assert_eq!(words(&[&maybe], "phone").0, "May not have arrived on tower");
+        assert_eq!(
+            words(&[&one, &maybe], "phone").0,
+            "At least 1 of 2 sent to tower"
+        );
+
+        // One that belongs to no batch.
+        let alone = |t: &DeviceTransfer| {
+            let n = failed_notice(t, "phone");
+            (n.title, n.text, n.retry)
+        };
+        let mut lone = member("b.jpg", TransferState::Failed, err("unreachable", None));
+        lone.batch = None;
+        assert_eq!(
+            alone(&lone),
+            said(
+                "b.jpg not sent to tower",
+                "tower couldn't be reached.",
+                true
+            )
+        );
+        lone.error = err("not_found", Some(SHARE_SOURCE_GONE));
+        lone.local_path = Some("content://media/1".into());
+        assert_eq!(
+            alone(&lone),
+            said(
+                "b.jpg not sent to tower",
+                "Legion can no longer read it. Choose it again.",
+                false
+            )
+        );
+        lone.direction = TransferDirection::Download;
+        lone.error = err("denied", None);
+        assert_eq!(
+            alone(&lone),
+            said(
+                "Couldn't download b.jpg",
+                "This phone can't read files there.",
+                false
+            )
+        );
+
         let cancelled = member("b.jpg", TransferState::Cancelled, None);
         assert_eq!(batch_notice("b", &[&one, &cancelled], "phone"), None);
 
@@ -1733,6 +2269,19 @@ mod tests {
         assert_eq!(folder_display_name("C:\\Users\\me\\Desktop"), "Desktop");
         assert_eq!(folder_display_name("/"), "/");
         assert_eq!(folder_display_name("~"), "~");
+    }
+
+    #[test]
+    fn a_folder_is_called_by_its_name() {
+        for (dir, name) in [
+            ("~/Downloads/", "Downloads"),
+            ("C:\\Users\\me\\", "me"),
+            ("/home/me/odd\\", "odd\\"),
+            ("/home/me/a\\b", "a\\b"),
+            ("/", "/"),
+        ] {
+            assert_eq!(folder_display_name(dir), name);
+        }
     }
 
     #[test]

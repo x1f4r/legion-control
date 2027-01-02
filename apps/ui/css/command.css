@@ -1,0 +1,516 @@
+/* ── Output ─────────────────────────────────────────────────────────────────────────────────── */
+
+.out {
+  margin: 12px 0 0;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  font: var(--text-sub)/1.55 var(--mono);
+  white-space: pre;
+  max-height: 60dvh;
+  overflow: auto;
+  tab-size: 4;
+}
+
+/* Prose-like output (a log line, a message) may wrap; tables from commands must not. */
+.out.wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.out .err {
+  color: var(--bad);
+}
+
+.out .meta {
+  color: var(--faint);
+}
+
+.code {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 4px 14px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-s);
+  font: 14px var(--mono);
+}
+
+.code code {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  padding: 10px 0;
+}
+
+/* A result shown as names and values; nested values indent. */
+.kv {
+  display: grid;
+  grid-template-columns: fit-content(60%) minmax(0, 1fr);
+  gap: 6px 16px;
+  margin: 0;
+  padding: 13px 14px;
+  font-size: var(--text-base);
+}
+
+.kv dt {
+  min-width: 96px;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: var(--text-sub);
+}
+
+.kv dd {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: var(--text-sub);
+  overflow-wrap: anywhere;
+}
+
+/* Values inside a value stand under its name: every level beside the last leaves no room. */
+.kv > dd:has(> .kv, > .kv-nested) {
+  grid-column: 1 / -1;
+  padding-inline-start: 12px;
+}
+
+.kv.plain dt,
+.kv.plain dd {
+  font-family: var(--sans);
+  font-size: var(--text-base);
+}
+
+/* ── Command ────────────────────────────────────────────────────────────────────────────────── */
+
+/* A terminal: no boxes, the newest at the end, and the line to type on right below it. */
+.terminal {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  cursor: text;
+}
+
+.run {
+  margin-bottom: 18px;
+}
+
+.run-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  font: 600 var(--text-sub)/1.55 var(--mono);
+}
+
+.run-cmd {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.run-cmd::before {
+  content: "$ ";
+  color: var(--faint);
+}
+
+.run-meta {
+  flex: none;
+  margin: 0;
+  color: var(--dim);
+  font: 400 var(--text-sub)/1.55 var(--sans);
+}
+
+.run-meta.failed {
+  color: var(--bad);
+}
+
+.run .out {
+  margin: 2px 0 0;
+  padding: 0;
+  max-height: none;
+  border-radius: 0;
+  background: none;
+  overflow: auto hidden;
+  scrollbar-width: thin;
+}
+
+.run-job {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-top: 4px;
+  color: var(--dim);
+}
+
+.composer .prompt {
+  gap: 8px;
+}
+
+.composer .prompt::before {
+  color: var(--faint);
+}
+
+.composer .prompt:focus-within::before {
+  color: var(--text);
+}
+
+.composer .prompt .btn {
+  min-height: 34px;
+}
+
+.composer .notice {
+  margin: 0 0 8px;
+}
+
+.composer-job {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 16px;
+}
+
+.composer-keep {
+  flex: 0 1 auto;
+  min-width: 0;
+  justify-content: flex-start;
+  gap: 8px;
+  margin: 0;
+  color: var(--dim);
+  font-size: var(--text-sub);
+  cursor: pointer;
+}
+
+.composer-waits {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  min-height: var(--tap);
+  color: var(--dim);
+  font-size: var(--text-sub);
+}
+
+.composer-job .input {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+/* Docked on a phone, the line looks like the field it is. */
+.dock .composer .prompt {
+  border-radius: 10px;
+}
+
+/* A command is typed at a size that does not make iOS zoom in. */
+.dock .composer .prompt input {
+  font-size: max(16px, var(--text-base));
+}
+
+@container shell (min-width: 820px) {
+  .terminal .composer {
+    position: sticky;
+    bottom: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 20px;
+    background: var(--bg);
+  }
+
+  .terminal .composer .notice {
+    flex: 1 0 100%;
+  }
+
+  .terminal .composer .prompt {
+    flex: 1 1 320px;
+  }
+
+  .terminal .composer .prompt input {
+    font-size: var(--text-sub);
+  }
+
+  .terminal .composer .prompt::before {
+    font-size: var(--text-sub);
+  }
+}
+
+/* ── Services and projects ──────────────────────────────────────────────────────────────────── */
+
+.dot.bad {
+  background: var(--bad);
+}
+
+.section-filter {
+  margin: 4px 0 8px;
+}
+
+.section-note {
+  margin: 12px var(--row-px);
+  color: var(--dim);
+  font-size: var(--text-sub);
+}
+
+/* A row whose name opens it and whose buttons act on it. The buttons go below the words where
+   large text leaves these no room. */
+.item-row {
+  flex-wrap: wrap;
+  padding: 0;
+  gap: 0 4px;
+}
+
+.item-row > :is(.body, .item-open) {
+  flex: 1000 1 8.5em;
+}
+
+.item-row > .body {
+  padding: var(--row-py) var(--row-px);
+}
+
+.item-wrap > .body {
+  flex-basis: 14em;
+}
+
+.item-open {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: var(--tap);
+  padding: var(--row-py) var(--row-px);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  text-align: start;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .item-open:hover {
+    background: var(--surface);
+  }
+}
+
+.item-open:active {
+  background: var(--press-surface);
+}
+
+.item-open:focus-visible {
+  outline-offset: -2px;
+}
+
+.item-actions {
+  flex: 1 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.more-button {
+  flex: none;
+  color: var(--dim);
+}
+
+.power-button {
+  color: var(--dim);
+}
+
+.item-more {
+  padding: 2px var(--row-px) 12px;
+}
+
+.item-more .out {
+  margin: 0;
+  max-height: 40dvh;
+}
+
+.item-more p {
+  margin: 0;
+  color: var(--dim);
+  font-size: var(--text-sub);
+}
+
+/* A phone, or a page beside its list in a narrow window. */
+@container shell ((max-width: 519px) or ((min-width: 820px) and (max-width: 999px))) {
+  .item-wrap {
+    padding-bottom: 6px;
+  }
+
+  .item-wrap > .body {
+    flex: 1 0 100%;
+    padding-bottom: 4px;
+  }
+
+  .item-wrap > .item-actions {
+    justify-content: flex-start;
+    padding-inline-start: var(--row-px);
+  }
+
+  .item-wrap .more-button {
+    margin-inline-start: auto;
+  }
+}
+
+/* ── One action ─────────────────────────────────────────────────────────────────────────────── */
+
+.action-form {
+  max-width: 640px;
+}
+
+/* ── Menu ───────────────────────────────────────────────────────────────────────────────────── */
+
+/* The dialog covers the window and catches the press that closes it. The box is the menu. */
+.menu {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  padding: 0 var(--safe-right) var(--ime-inset-bottom, 0px) var(--safe-left);
+  border: 0;
+  background: var(--scrim);
+  color: var(--text);
+  overflow: hidden;
+  animation: scrim-in var(--move) var(--ease);
+}
+
+.menu[open] {
+  display: grid;
+  align-items: end;
+}
+
+.menu::backdrop {
+  background: none;
+}
+
+.menu-box {
+  max-height: 86dvh;
+  overflow-y: auto;
+  padding: 10px 8px calc(var(--safe-bottom) + 12px);
+  border-radius: var(--radius-l) var(--radius-l) 0 0;
+  background: var(--surface);
+  box-shadow: var(--lift);
+  animation: sheet-in var(--move) var(--ease);
+}
+
+.menu-box::before {
+  content: "";
+  display: block;
+  width: 36px;
+  height: 4px;
+  margin: 0 auto 14px;
+  border-radius: 2px;
+  background: var(--line-strong);
+}
+
+.menu-title {
+  margin: 0;
+  padding: 0 12px 8px;
+  font: 600 var(--text-heading)/1.3 var(--sans);
+  letter-spacing: -0.015em;
+  overflow-wrap: anywhere;
+}
+
+.menu-state,
+.menu-note {
+  margin: 0;
+  padding: 0 12px 8px;
+  color: var(--dim);
+  font-size: var(--text-sub);
+}
+
+.menu-state.pending {
+  color: var(--warn-ink);
+}
+
+.menu-note {
+  padding-block: 8px 4px;
+}
+
+.menu-item {
+  display: block;
+  width: 100%;
+  min-height: var(--tap);
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.menu-item:disabled {
+  color: var(--faint);
+  cursor: default;
+}
+
+.menu-item:active:not(:disabled) {
+  background: var(--press-surface);
+}
+
+.menu-item:focus-visible {
+  outline-offset: -2px;
+}
+
+@media (hover: hover) {
+  .menu-item:not(:disabled, :active):hover {
+    background: var(--selection);
+  }
+}
+
+@container shell (min-width: 820px) {
+  .menu {
+    background: none;
+    animation: none;
+  }
+
+  .menu-box {
+    position: absolute;
+    left: var(--x, 0);
+    top: max(var(--y, 0px), var(--safe-top) + 8px);
+    max-height: calc(100% - var(--safe-top) - 16px);
+    width: max-content;
+    min-width: 200px;
+    max-width: 320px;
+    padding: 6px;
+    border-radius: var(--radius);
+    background: var(--raised);
+    animation: dialog-in var(--quick) var(--ease);
+  }
+
+  .menu-box::before {
+    display: none;
+  }
+
+  .menu-box .menu-item {
+    padding-block: 6px;
+  }
+
+  @media (hover: hover) {
+    .menu-box .menu-item {
+      min-height: 36px;
+    }
+
+    .menu-item:not(:disabled, :active):hover {
+      background: var(--press-surface);
+    }
+  }
+
+  /* The button it hangs from already says what it is for. */
+  .menu-title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    clip-path: inset(50%);
+  }
+
+  .menu-state {
+    padding-block: 8px 6px;
+  }
+}
+
+/* A power action on its way, seen from the header. */
+.power-button.pending {
+  color: var(--warn-ink);
+}

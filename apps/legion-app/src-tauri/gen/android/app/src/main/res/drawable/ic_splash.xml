@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The mark on the page's own background while the app starts. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="288dp"
+    android:height="288dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.85"
+        android:scaleY="0.85"
+        android:translateX="26.375"
+        android:translateY="26.8">
+        <path
+            android:fillColor="@color/legion_text"
+            android:pathData="M17,19h6v23h11.42a11,11 0 0,0 0,6h-17.42zM12.5,19a7.5,7.5 0 1,1 15,0a7.5,7.5 0 1,1 -15,0zM12.5,45a7.5,7.5 0 1,1 15,0a7.5,7.5 0 1,1 -15,0z" />
+        <path
+            android:fillColor="@color/legion_live"
+            android:pathData="M37.5,45a7.5,7.5 0 1,1 15,0a7.5,7.5 0 1,1 -15,0z" />
+    </group>
+</vector>

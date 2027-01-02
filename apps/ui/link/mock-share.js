@@ -34,10 +34,11 @@ function summaryFor(spec, id) {
     count: items.length,
     totalBytes: items.reduce((sum, it) => sum + (Number(it.size) || 0), 0),
     sizeKnown,
-    items: items.map((it) => ({ name: it.name, size: Number.isFinite(it.size) ? it.size : null, mime: it.mime || null })),
+    items: items.map((it) => ({ name: it.name, size: Number.isFinite(it.size) ? it.size : null, mime: it.mime || null, ...(it.folder && { folder: true }) })),
     textPreview: spec.text || null,
     saveName: null,
     skipped: spec.skipped || 0,
+    folders: spec.folders || 0,
     truncated: Boolean(spec.truncated),
     shortcutMachine: spec.shortcutMachine || null,
     sent: null,
@@ -93,18 +94,22 @@ export function mountMockShare(flags, base = {}) {
     outcome(machine, kind) {
       outcomes[machine] = kind;
     },
-    /** Names already on the machine, so a send saves them as "name (2).ext". */
-    exists(...names) {
-      for (const n of names) existing.add(n);
-    },
-    ids: () => (held?.sent ? [...held.sent.ids] : []),
-    items: () => queue.map((t) => ({ ...t })),
+    /**
+     * Changes what is sent as item `index`. `missing` is what a cancel leaves unsent of a folder:
+     * `{ names, count, total }`.
+     */
     patch(index, patch) {
       const id = held?.sent?.ids?.[index];
       const t = queue.find((q) => q.id === id);
       if (t) Object.assign(t, patch);
       emit();
     },
+    /** Names already on the machine, so a send saves them as "name (2).ext". */
+    exists(...names) {
+      for (const n of names) existing.add(n);
+    },
+    ids: () => (held?.sent ? [...held.sent.ids] : []),
+    items: () => queue.map((t) => ({ ...t })),
     patchAll(patch) {
       for (const id of held?.sent?.ids || []) {
         const t = queue.find((q) => q.id === id);
@@ -274,6 +279,7 @@ export function mountMockShare(flags, base = {}) {
         const t = queue.find((q) => q.id === mid);
         if (t && ['queued', 'running', 'paused'].includes(t.state)) {
           t.state = 'cancelled';
+          t.unsent = t.missing;
           t.rate = 0;
           t.finished = new Date().toISOString();
         }
@@ -302,9 +308,7 @@ export function mountMockShare(flags, base = {}) {
       if (tool !== 'meta.whoami' || !res || !Array.isArray(res.tools)) return res;
       const machine = options?.on || res.node;
       const viewOnly = flags.has('shareviewonly') && machine === 'pi';
-      const mayWrite = res.tools.includes('fs.mkdir') && !viewOnly;
-      const tools = viewOnly ? res.tools.filter((t) => t !== 'fs.mkdir' && t !== 'fs.write') : res.tools;
-      return { ...res, role: viewOnly ? 'observer' : res.role, tools: mayWrite && !tools.includes('fs.write') ? [...tools, 'fs.write'] : tools };
+      return viewOnly ? { ...res, role: 'observer', tools: res.tools.filter((t) => t !== 'fs.mkdir' && t !== 'fs.write') } : res;
     },
     async transfers() {
       lastBase = await baseList();

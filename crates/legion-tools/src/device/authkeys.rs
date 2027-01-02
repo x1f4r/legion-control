@@ -1252,16 +1252,17 @@ const MAX_CONCURRENT_EDIT_RETRIES: usize = 4;
 /// Sentinel detail carried through `OsError::Platform` to signal a pre-rename stamp mismatch.
 const CONCURRENT_EDIT_SENTINEL: &str = "legion-authkeys-concurrent-edit";
 
-/// File identity, size, and timestamps captured when reading `authorized_keys`, compared right
-/// before atomic rename so an out-of-band hand edit is never silently overwritten.
+/// File identity, timestamps, and content captured when reading `authorized_keys`, compared right
+/// before atomic rename so an out-of-band hand edit is never silently overwritten. The content
+/// counts because two edits within one tick of the system clock leave the same time behind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileStamp {
     /// The file did not exist when read.
     Missing,
-    /// The file existed with this identity and metadata.
+    /// The file existed with this identity, metadata and content.
     Present {
-        /// File byte length.
-        len: u64,
+        /// Hash of the file's bytes.
+        content: blake3::Hash,
         /// Last modification timestamp.
         modified: Option<SystemTime>,
         /// Unix device id.
@@ -1280,12 +1281,13 @@ pub enum FileStamp {
 }
 
 impl FileStamp {
-    fn from_metadata(meta: &std::fs::Metadata) -> FileStamp {
+    fn new(meta: &std::fs::Metadata, bytes: &[u8]) -> FileStamp {
+        let content = blake3::hash(bytes);
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             FileStamp::Present {
-                len: meta.len(),
+                content,
                 modified: meta.modified().ok(),
                 dev: meta.dev(),
                 ino: meta.ino(),
@@ -1296,7 +1298,7 @@ impl FileStamp {
         #[cfg(not(unix))]
         {
             FileStamp::Present {
-                len: meta.len(),
+                content,
                 modified: meta.modified().ok(),
             }
         }
@@ -1313,8 +1315,15 @@ pub enum WriteOutcome {
 }
 
 fn stamp_path_os(path: &Path) -> legion_os::Result<FileStamp> {
-    match std::fs::metadata(path) {
-        Ok(meta) => Ok(FileStamp::from_metadata(&meta)),
+    let read = || -> io::Result<FileStamp> {
+        let mut file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(FileStamp::new(&meta, &bytes))
+    };
+    match read() {
+        Ok(stamp) => Ok(stamp),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(FileStamp::Missing),
         Err(error) => Err(legion_os::OsError::Platform {
             detail: format!("cannot inspect {}: {error}", path.display()),
@@ -1333,7 +1342,6 @@ pub fn read_auth_keys_stamped(path: &Path) -> Result<(AuthKeysFile, FileStamp), 
                     format!("{} cannot be inspected: {error}.", path.display()),
                 )
             })?;
-            let stamp = FileStamp::from_metadata(&meta);
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes).map_err(|error| {
                 ErrorBody::new(
@@ -1341,7 +1349,7 @@ pub fn read_auth_keys_stamped(path: &Path) -> Result<(AuthKeysFile, FileStamp), 
                     format!("{} cannot be read: {error}.", path.display()),
                 )
             })?;
-            Ok((AuthKeysFile::parse(&bytes), stamp))
+            Ok((AuthKeysFile::parse(&bytes), FileStamp::new(&meta, &bytes)))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             Ok((AuthKeysFile::default(), FileStamp::Missing))
@@ -2700,6 +2708,20 @@ Match Group users
             std::fs::read_to_string(&auth_file).unwrap(),
             "# initial\n# concurrent hand edit\n"
         );
+
+        // An edit that leaves the size and the time as they were is one all the same.
+        let before = std::fs::metadata(&auth_file).unwrap().modified().unwrap();
+        let (file, stamp) = read_auth_keys_stamped(&auth_file).unwrap();
+        std::fs::write(&auth_file, "# initial\n# concurrent HAND edit\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&auth_file)
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
+        let outcome =
+            write_auth_keys_if_unchanged(&target, &auth_file, &file.to_bytes(), &stamp).unwrap();
+        assert_eq!(outcome, WriteOutcome::ConcurrentEdit);
 
         // 2. edit_auth_keys_with_hook retries on the first collision and preserves BOTH the
         //    concurrent hand edit and Legion's new line.

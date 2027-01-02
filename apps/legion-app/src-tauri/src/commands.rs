@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 #[cfg(not(target_os = "ios"))]
 use tauri::Manager;
 use tauri::State;
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, JavaScriptChannelId};
 
 use crate::audio::SharedAudio;
 use crate::backend::{
@@ -100,26 +100,10 @@ static READY_LOGGED: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ScanInviteResult {
-    /// A QR code was scanned directly by the native command (Android camera or desktop image).
+    /// A QR code was read by the native command (phone camera or desktop image).
     Scanned {
         /// Trimmed QR code payload.
         content: String,
-    },
-    /// The caller should invoke the registered `barcode-scanner` plugin directly (iOS).
-    ///
-    /// `tauri-plugin-barcode-scanner` 2.5.3 keeps its iOS `PluginHandle` private and registering
-    /// a second iOS plugin handle requires `unsafe` FFI (`tauri::ios_plugin_binding!`), which this
-    /// crate forbids. The plugin is registered and permitted in `capabilities/mobile.json` so the
-    /// web view can call `plugin:barcode-scanner|scan` directly.
-    UsePlugin {
-        /// Registered Tauri plugin name (`"barcode-scanner"`).
-        plugin: String,
-        /// Barcode formats to pass to `plugin:barcode-scanner|scan`.
-        formats: Vec<String>,
-        /// Preferred camera direction (`"back"`).
-        camera_direction: String,
-        /// Whether the scanner should use a transparent webview overlay (`false`).
-        windowed: bool,
     },
 }
 
@@ -142,6 +126,10 @@ pub const EVENT_WINDOW_SHOWN: &str = "legion://window-shown";
 /// Native desktop event carrying a boolean visibility flag (`true` = visible, `false` = minimized
 /// or withdrawn) so background polling stops when nobody is looking at the desktop window.
 pub const EVENT_WINDOW_VISIBILITY: &str = "legion://window-visibility";
+
+/// Event telling the page whether files are being dragged over the desktop window.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub const EVENT_FILES_OVER: &str = "legion://files-over";
 
 /// Tracks whether Legion entered desktop full screen so leaving only undoes what Legion did.
 ///
@@ -511,23 +499,29 @@ pub async fn tools(
     backend.0.tools(on).await
 }
 
-/// Invokes a Legion tool and streams live events to `on_event`.
+/// Invokes a Legion tool and streams live events to `on_event`, when the caller wants any.
+///
+/// Only a call that shows events brings a channel: a phone keeps every channel it was ever handed
+/// (Tauri registers them for its plugins), and a call with one does not count as a background
+/// refresh.
 #[tauri::command]
 pub async fn call(
+    webview: tauri::Webview,
     backend: State<'_, SharedBackend>,
     id: Option<CallId>,
     tool: String,
     args: Option<Value>,
     on: Option<Value>,
-    on_event: Channel<Value>,
+    on_event: Option<JavaScriptChannelId>,
 ) -> Result<Value, AppError> {
+    let on_event = on_event.map(|id| id.channel_on(webview));
     let request = CallRequest {
         id,
         tool,
         args: args.unwrap_or_else(|| Value::Object(Map::new())),
         on,
     };
-    backend.0.call(request, Some(on_event)).await
+    backend.0.call(request, on_event).await
 }
 
 /// Cancels an in-flight tool call by identifier.
@@ -604,8 +598,8 @@ pub async fn unpair(
     node: String,
 ) -> Result<UnpairResult, AppError> {
     validate_label_size("Node name", &node)?;
+    let result = backend.0.unpair(node.clone()).await?;
     audio.0.on_machine_unpaired(&node).await;
-    let result = backend.0.unpair(node).await?;
     content.0.revoke_stale_pairings();
     Ok(result)
 }
@@ -768,14 +762,6 @@ pub fn audio_state(audio: State<'_, SharedAudio>) -> Value {
     audio.0.state()
 }
 
-/// Requests Android 13+ notification permission once when music starts for the first time.
-#[tauri::command]
-pub async fn audio_request_notification_permission(
-    audio: State<'_, SharedAudio>,
-) -> Result<bool, AppError> {
-    Ok(audio.0.request_notification_permission().await)
-}
-
 /// Debug/test-only readout of the native Android music service's 1-second position and event log.
 #[cfg(debug_assertions)]
 #[tauri::command]
@@ -794,9 +780,6 @@ pub async fn transfer_download(
     mime: Option<String>,
 ) -> Result<TransferIdResult, AppError> {
     validate_label_size("Machine name", &machine)?;
-    if let Some(ref raw_name) = name {
-        validate_label_size("File name", raw_name)?;
-    }
     let id = transfers
         .0
         .enqueue_download(machine, path, name, size, mime, false)
@@ -839,7 +822,7 @@ pub async fn transfer_upload(
 }
 
 /// Returns the share another app handed to Legion (or the newest share still held), as names and
-/// sizes only. `None` when there is none, and always on desktop and iOS.
+/// sizes only. `None` when there is none.
 #[tauri::command]
 pub async fn share_pending(
     transfers: State<'_, SharedTransfers>,
@@ -901,9 +884,6 @@ pub async fn transfer_open_externally(
     mime: Option<String>,
 ) -> Result<OpenExternallyResult, AppError> {
     validate_label_size("Machine name", &machine)?;
-    if let Some(ref raw_name) = name {
-        validate_label_size("File name", raw_name)?;
-    }
     transfers
         .0
         .open_externally(machine, path, name, size, mime)
@@ -1736,20 +1716,25 @@ pub fn default_device_name() -> String {
 
     #[cfg(not(target_os = "android"))]
     {
-        let raw = gethostname::gethostname().to_string_lossy().into_owned();
-        let trimmed = raw.trim().trim_end_matches(".local").trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
-        #[cfg(target_os = "ios")]
-        {
-            "iOS".to_owned()
-        }
-        #[cfg(not(target_os = "ios"))]
-        {
-            "Legion".to_owned()
-        }
+        let fallback = if cfg!(target_os = "ios") {
+            "iOS"
+        } else {
+            "Legion"
+        };
+        device_name_of_host(&gethostname::gethostname().to_string_lossy())
+            .unwrap_or_else(|| fallback.to_owned())
     }
+}
+
+/// The name in a host name such as `computer.fritz.box`. An address has none, nor has `localhost`.
+#[cfg(not(target_os = "android"))]
+fn device_name_of_host(host: &str) -> Option<String> {
+    let host = host.trim();
+    if host.contains(':') || host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return None;
+    }
+    let name = host.split('.').next().unwrap_or_default().trim();
+    (!name.is_empty() && !name.eq_ignore_ascii_case("localhost")).then(|| name.to_owned())
 }
 
 /// Opens the device camera on Android to scan a pairing invite QR code.
@@ -1842,25 +1827,52 @@ pub async fn scan_invite(
     Ok(ScanInviteResult::Scanned { content })
 }
 
-/// Returns the barcode-scanner plugin instructions for scanning a pairing invite QR code on iOS.
+/// Opens the camera on iPhone and iPad to scan a pairing invite QR code.
 ///
-/// The `barcode-scanner` plugin is registered on iOS and permitted in `capabilities/mobile.json`
-/// (`plugin:barcode-scanner|check_permissions`, `request_permissions`, `scan`, and `cancel`), so
-/// the web interface invokes the plugin directly without requiring `unsafe` FFI in this crate.
+/// Camera permission is asked for only when this command is called.
 #[cfg(target_os = "ios")]
 #[tauri::command]
 pub async fn scan_invite() -> Result<ScanInviteResult, AppError> {
-    Ok(ScanInviteResult::UsePlugin {
-        plugin: "barcode-scanner".to_owned(),
-        formats: vec!["QR_CODE".to_owned()],
-        camera_direction: "back".to_owned(),
-        windowed: false,
-    })
+    let scanned = crate::ios_bridge::call("scanCode", serde_json::json!({}))
+        .await
+        .map_err(|err| match err.code {
+            ErrorCode::Denied => err.with_hint(
+                "Allow camera access for Legion in the Settings app, or paste the invite instead.",
+            ),
+            ErrorCode::Cancelled => err,
+            _ => err.with_hint("Paste the invite text instead."),
+        })?;
+    let content = scanned["content"].as_str().unwrap_or("").trim().to_owned();
+    if content.is_empty() {
+        return Err(
+            AppError::new(ErrorCode::InvalidArgs, "Scanned QR code was empty.")
+                .with_hint("Point the camera at the QR code shown by `legion pair`."),
+        );
+    }
+    Ok(ScanInviteResult::Scanned { content })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_is_called_by_its_host_name_without_the_domain() {
+        for (host, name) in [
+            ("computer", Some("computer")),
+            ("Anna's MacBook.local", Some("Anna's MacBook")),
+            ("computer.fritz.box", Some("computer")),
+            ("computer.", Some("computer")),
+            ("192.168.1.20", None),
+            ("fe80::1%en0", None),
+            ("localhost", None),
+            ("localhost.localdomain", None),
+            (".local", None),
+            (" ", None),
+        ] {
+            assert_eq!(device_name_of_host(host).as_deref(), name, "{host}");
+        }
+    }
 
     #[cfg(debug_assertions)]
     #[test]
@@ -1881,19 +1893,6 @@ mod tests {
         let scanned_json = serde_json::to_value(&scanned)?;
         assert_eq!(scanned_json["mode"], "scanned");
         assert_eq!(scanned_json["content"], "legion-invite:v1:example");
-
-        let use_plugin = ScanInviteResult::UsePlugin {
-            plugin: "barcode-scanner".to_owned(),
-            formats: vec!["QR_CODE".to_owned()],
-            camera_direction: "back".to_owned(),
-            windowed: false,
-        };
-        let plugin_json = serde_json::to_value(&use_plugin)?;
-        assert_eq!(plugin_json["mode"], "use_plugin");
-        assert_eq!(plugin_json["plugin"], "barcode-scanner");
-        assert_eq!(plugin_json["formats"], serde_json::json!(["QR_CODE"]));
-        assert_eq!(plugin_json["camera_direction"], "back");
-        assert_eq!(plugin_json["windowed"], false);
         Ok(())
     }
 

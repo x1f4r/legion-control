@@ -9,8 +9,10 @@ use std::time::{Duration, Instant};
 
 use legion_core::CancellationToken;
 use legion_core::proto::{ErrorCode, EventKind};
+use legion_os::procid::ProcessId;
+use legion_testkit::Options;
 use serde_json::{Value, json};
-use support::{Events, Fixture, HELPER, Options, Test, alive, read_pids, this_binary};
+use support::{Events, Fixture, HELPER, Test, alive, read_written, this_binary};
 
 fn main() -> ExitCode {
     let tests: &[Test] = &[
@@ -222,26 +224,34 @@ fn dunce_like(path: &std::path::Path) -> std::path::PathBuf {
 
 async fn a_timeout_ends_the_command_and_everything_it_started() {
     let fixture = Fixture::new();
-    let pids = fixture.dir.path().join("pids");
-    let started = Instant::now();
-    let ran = fixture
-        .call(
-            "exec.run",
-            with(
-                helper("family", &[&pids.to_string_lossy(), "stubborn"]),
-                json!({"timeout_s": 8}),
-            ),
-        )
-        .await
-        .unwrap();
-    assert_eq!(ran["timed_out"], json!(true), "{ran:#}");
-    assert!(ran.get("exit_code").is_none() || ran["exit_code"] != json!(0));
-    // Generous: a cold Windows runner can take seconds to start a process.
-    assert!(started.elapsed() < Duration::from_secs(60));
-    assert_eq!(ran["stdout"].as_str().unwrap().trim(), "started");
-    for pid in read_pids(&pids).await {
-        assert!(!alive(pid), "process {pid} outlived the timeout");
+    let mut ended_a_family = false;
+    // A cold Windows runner can take seconds to start a process, and only a family that was there
+    // says that the timeout ends one. So a command it ended too early is given more time.
+    for timeout_s in [1, 2, 4, 8, 16] {
+        let pids = fixture.dir.path().join(format!("pids-{timeout_s}"));
+        let started = Instant::now();
+        let ran = fixture
+            .call(
+                "exec.run",
+                with(
+                    helper("family", &[&pids.to_string_lossy(), "stubborn"]),
+                    json!({"timeout_s": timeout_s}),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ran["timed_out"], json!(true), "{ran:#}");
+        assert!(ran.get("exit_code").is_none() || ran["exit_code"] != json!(0));
+        assert!(started.elapsed() < Duration::from_secs(60));
+        if ran["stdout"].as_str().unwrap().trim() == "started" {
+            for process in read_written::<Vec<ProcessId>>(&pids).await {
+                assert!(!alive(&process), "process {process} outlived the timeout");
+            }
+            ended_a_family = true;
+            break;
+        }
     }
+    assert!(ended_a_family, "the family never started within 16 s");
 }
 
 async fn long_output_is_truncated_and_says_so() {
@@ -331,29 +341,9 @@ async fn output_is_streamed_as_events() {
 async fn cancelling_the_call_stops_the_whole_tree() {
     let fixture = Fixture::new();
     let pids = fixture.dir.path().join("pids");
-    let cancel = CancellationToken::new();
-    let events = Events::default();
     // Both ignore the polite request, so only a tree that is really stopped is gone.
-    let call = fixture.call_with(
-        "exec.run",
-        helper("family", &[&pids.to_string_lossy(), "stubborn"]),
-        &events,
-        cancel.clone(),
-    );
-    let cancelling = async {
-        let family = read_pids(&pids).await;
-        cancel.cancel();
-        family
-    };
-    let (result, family) = tokio::join!(call, cancelling);
-    let error = result.unwrap_err();
-    assert_eq!(error.code, ErrorCode::Cancelled);
-    assert!(error.message.contains("stopped"), "{}", error.message);
-    assert_eq!(family.len(), 2);
-    // Not after a while: the moment the call has returned.
-    for pid in family {
-        assert!(!alive(pid), "process {pid} outlived the cancelled call");
-    }
+    let family = helper("family", &[&pids.to_string_lossy(), "stubborn"]);
+    fixture.cancel_family("exec.run", family, &pids).await;
 }
 
 async fn the_command_gets_the_environment_but_not_legions_own() {

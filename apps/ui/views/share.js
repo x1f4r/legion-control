@@ -1,10 +1,11 @@
-// Share to Legion: the screen that opens over the whole app when another app shares files with
-// Legion on Android. It takes the held share from `link.share`, lets the person pick a machine,
+// Share to Legion: the screen that opens over the whole app when files are handed to it, by another
+// app on Android or by dropping them on the window on a computer. It takes the held share from `link.share`, lets the person pick a machine,
 // and follows the send in the device's transfer queue until it is done or needs them.
 
 import { Icon } from '../icons.js';
 import { recordRecentDestination } from '../lib/files-store.js';
-import { folderDisplayName, formatPathForDisplay } from '../lib/files.js';
+import { formatPathForDisplay } from '../lib/files.js';
+import { leaveEntry, openDialog } from '../lib/history.js';
 import { routeHref } from '../lib/route.js';
 import {
   defaultShareFolder,
@@ -22,8 +23,11 @@ import {
   shareSummaryNotes,
   shareView,
 } from '../lib/share.js';
+import { followTransfers } from '../lib/transfers.js';
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { Choices } from './common.js';
 import { FileNameSingle } from './file-name.js';
+import { say, sayLate } from './kept.js';
 
 function storage() {
   try {
@@ -33,7 +37,9 @@ function storage() {
   }
 }
 
-const RETRYABLE = new Set(['unreachable', 'failed', 'partial', 'no_space']);
+/** How long after a press on Send the next one still belongs to it. */
+const DOUBLE_TAP_MS = 600;
+const ROLES_TIMEOUT_MS = 6_000;
 
 /** True when a share hidden while sending has since stopped on a problem the person must see. */
 async function needsPerson(link, summary) {
@@ -47,7 +53,7 @@ async function needsPerson(link, summary) {
 }
 
 /**
- * Mounts the share screen when this link can receive shares (the Android app). Renders nothing
+ * Mounts the share screen when this link can receive shares (the apps for Android and computers). Renders nothing
  * until a share arrives. `wakeController` is accepted for "Wake and send".
  */
 export function ShareFlow(props) {
@@ -88,8 +94,10 @@ function ShareIntake({ link, machines = null, capsStore = null, technical = fals
         }
         hiddenRef.current.delete(next.id);
         show(next);
-      })().catch(() => {
-        if (pendingRef.current === flight) setReading(false);
+      })().catch((err) => {
+        if (pendingRef.current !== flight) return;
+        setReading(false);
+        if (fromEvent) say('Legion could not open what you shared.', err);
       });
       pendingRef.current = flight;
     },
@@ -147,22 +155,7 @@ function ShareIntake({ link, machines = null, capsStore = null, technical = fals
 
 function useTransfers(link, active) {
   const [list, setList] = useState([]);
-  useEffect(() => {
-    if (!active) return undefined;
-    let live = true;
-    if (typeof link.transfers === 'function') {
-      Promise.resolve(link.transfers())
-        .then((items) => {
-          if (live && Array.isArray(items)) setList(items);
-        })
-        .catch(() => {});
-    }
-    const off = typeof link.onTransferEvent === 'function' ? link.onTransferEvent((items) => live && setList(items)) : () => {};
-    return () => {
-      live = false;
-      off();
-    };
-  }, [link, active]);
+  useEffect(() => (active ? followTransfers(link, setList).stop : undefined), [link, active]);
   return list;
 }
 
@@ -183,14 +176,22 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
   const closingRef = useRef(false);
   const backRef = useRef(null);
   const [memory] = useState(() => readShareMemory(storage()));
+  // Null while nothing is chosen, and '' once the chosen machine turned out not to take these files.
   const [picked, setPicked] = useState(null);
   const [frozenOrder, setFrozenOrder] = useState(null);
   const [send, setSend] = useState(() => (summary?.sent ? { ...summary.sent, notifications: true } : null));
   const [choosing, setChoosing] = useState(false);
+  const [cancelled, setCancelled] = useState(false);
   const [sendError, setSendError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [whoami, setWhoami] = useState({});
   const [announce, setAnnounce] = useState({ text: '', assertive: false });
+  // A machine that does not say what this device may do there holds up the others for a moment only.
+  const [waited, setWaited] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(setWaited, ROLES_TIMEOUT_MS, true);
+    return () => clearTimeout(timer);
+  }, []);
   const recordedRef = useRef(null);
   const capsRev = useCapsRevision(capsStore);
   const transfers = useTransfers(link, Boolean(send));
@@ -204,12 +205,15 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     [machineList, capsFor, frozenOrder, capsRev],
   );
 
-  // Fix the order once the first status pass ends, so nothing moves under the finger.
+  // Fix the order once the first status pass ends, or as soon as a row is touched or has the focus,
+  // so nothing moves under the finger.
+  const settled = shareOrderSettled(machineList, waited ? () => ({ status: 'unreachable' }) : capsFor);
+  const keepOrder = () => {
+    if (!frozenOrder) setFrozenOrder(rows.map((r) => r.name));
+  };
   useEffect(() => {
-    if (!frozenOrder && machineList && shareOrderSettled(machineList, capsFor)) {
-      setFrozenOrder(rows.map((r) => r.name));
-    }
-  }, [frozenOrder, machineList, rows, capsFor]);
+    if (settled) keepOrder();
+  }, [settled]);
 
   // Learn each machine's role (fs.write or not) for the rows.
   useEffect(() => {
@@ -219,8 +223,16 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     }
   }, [capsStore, machineList]);
 
-  const fallback = defaultShareMachine({ rows, memory, shortcutMachine: summary?.shortcutMachine || null });
-  const selected = picked && rows.some((r) => r.name === picked && r.available) ? picked : fallback;
+  const wanted =
+    picked ?? defaultShareMachine({ rows, memory, shortcutMachine: summary?.shortcutMachine || null, settled });
+  const wantedRow = rows.find((r) => r.name === wanted) || null;
+  const selected = wantedRow?.available ? wanted : null;
+  // From here on Send names this machine, so only the person may put another one in its place.
+  useLayoutEffect(() => {
+    if (!wantedRow || selected === picked) return;
+    setPicked(selected || '');
+    if (!selected) setAnnounce({ text: `${wanted}: ${machineSubLine('unable', { deviceNoun })}`, assertive: true });
+  }, [wanted, wantedRow, selected, picked, deviceNoun]);
   const target = send && !choosing ? send.machine : selected;
 
   // Role and allowed roots of the selected machine, for the default folder and refusal wording.
@@ -233,24 +245,38 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
       .catch(() => setWhoami((prev) => ({ ...prev, [target]: false })));
   }, [link, target, whoami]);
 
+  // A machine that could not say is asked again once it is back.
+  const targetStatus = rows.find((r) => r.name === target)?.status;
+  useEffect(() => {
+    if (targetStatus === 'on') setWhoami((prev) => (prev[target] === false ? { ...prev, [target]: undefined } : prev));
+  }, [targetStatus]);
+
   const targetWhoami = whoami[target] || null;
-  const dir = send && !choosing ? send.dir : defaultShareFolder({ machine: selected, memory, whoami: targetWhoami });
+  const openDir = selected && selected === summary?.shortcutMachine ? summary.shortcutDir : null;
+  const dir = send && !choosing ? send.dir : openDir || defaultShareFolder({ machine: selected, memory, whoami: targetWhoami });
   const targetRow = rows.find((r) => r.name === target) || null;
+
+  // What could not go on is still paused, so Retry resumes it instead of sending anew. Once it goes
+  // on in another way, as from a notification, the refusal no longer counts.
+  const resumable = Boolean(send) && transfers.some((t) => t.state === 'paused' && send.ids.includes(t.id));
+  useEffect(() => {
+    if (sendError && send?.ids.length > 0 && !resumable) setSendError(null);
+  }, [sendError, send, resumable]);
 
   // Which screen state applies.
   let screen;
   if (!summary) {
     screen = { kind: 'reading' };
   } else if (summary.kind !== 'files' || !(summary.count > 0)) {
-    screen = { kind: 'empty' };
+    screen = { kind: 'empty', words: summary.kind !== 'files' };
   } else if (send && !choosing) {
-    if (sendError) {
+    if (sendError && !cancelled) {
       const code = String(sendError.code || '').toLowerCase();
-      screen = code === 'not_found' ? { kind: 'gone' } : { kind: 'failed', error: sendError, n: summary.count, k: 0 };
+      screen = code === 'not_found' ? { kind: 'gone' } : { kind: 'failed', error: sendError, n: summary.count, k: 0, resumable };
     } else {
       const caps = capsFor(send.machine);
       const canWrite = caps?.known && caps.allowedSet ? caps.allowedSet.has(SHARE_WRITE_TOOL) : targetWhoami?.tools ? targetWhoami.tools.includes(SHARE_WRITE_TOOL) : null;
-      screen = deriveSendState({ summary, send, transfers, targetStatus: targetRow?.status || 'on', canWrite });
+      screen = deriveSendState({ summary, send, transfers, targetStatus: targetRow?.status || 'on', canWrite, cancelled });
     }
   } else if (machineList && rows.length === 0) {
     screen = { kind: 'no_machines' };
@@ -261,14 +287,21 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
   }
 
   const firstName = summary?.items?.[0]?.name || '';
+  const targetTools = target ? capsFor(target) : null;
   const view = shareView(screen, {
     machine: target || '',
     dir,
     deviceNoun,
+    ownFiles: Boolean(share.ownFiles),
+    mustStayOpen: Boolean(share.mustStayOpen),
     technical,
     role: targetWhoami?.role || '',
     firstName,
+    unread: summary?.unread,
+    folders: summary?.folders,
     notifications: send?.notifications,
+    canList: !targetTools?.known || !targetTools.allowedSet || targetTools.allowedSet.has('fs.list'),
+    onlyMachine: !rows.some((r) => r.available && r.name !== target),
   });
   const inStatus = Boolean(send && !choosing) || screen.kind === 'empty' || screen.kind === 'no_machines' || screen.kind === 'no_writable';
 
@@ -305,7 +338,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
         closingRef.current = true;
         // Navigate only once the share's history entry is gone, or Back would undo it.
         if (then) window.addEventListener('popstate', then, { once: true });
-        window.history.back();
+        leaveEntry();
       } else if (then) {
         then();
       }
@@ -322,9 +355,12 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     [share, onClosed, summary],
   );
 
-  const discard = useCallback(() => {
-    if (summary?.id) Promise.resolve(share.discard(summary.id)).catch(() => {});
-  }, [share, summary]);
+  const discard = useCallback(
+    (onError = () => {}) => {
+      if (summary?.id) Promise.resolve(share.discard(summary.id)).catch(onError);
+    },
+    [share, summary],
+  );
 
   const doSend = useCallback(
     async (machine, folder) => {
@@ -353,9 +389,10 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
 
   const resumePaused = useCallback(() => {
     if (!send || typeof link.transferControl !== 'function') return;
+    setSendError(null);
     const byId = new Map(transfers.map((t) => [t.id, t]));
     for (const id of send.ids) {
-      if (byId.get(id)?.state === 'paused') Promise.resolve(link.transferControl(id, 'resume')).catch(() => {});
+      if (byId.get(id)?.state === 'paused') Promise.resolve(link.transferControl(id, 'resume')).catch(setSendError);
     }
   }, [link, send, transfers]);
 
@@ -366,9 +403,21 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
           doSend(selected, dir);
           return;
         case 'cancel': {
-          const k = screen.k || 0;
-          discard();
-          if (send && !choosing && isSendingKind(screen.kind) && k > 0) return;
+          // What has arrived stays there, and is said. How much of a folder that is, shows at its end.
+          const begun = screen.k > 0 || (screen.sentBytes > 0 && summary.items.some((item) => item.folder));
+          const unfinished = isSendingKind(screen.kind) || screen.resumable;
+          const stays = unfinished && begun;
+          // Otherwise files still go to the machine while the person believes they do not.
+          discard((err) => {
+            if (!busy && !unfinished) return;
+            // The message would lie behind this screen, if it is still there.
+            if (stays && rootRef.current) finish({ hiddenAs: 'sending' });
+            sayLate(`Cancelling what goes to ${target}`, err);
+          });
+          if (stays) {
+            setCancelled(true);
+            return;
+          }
           finish({ leaveApp: true });
           return;
         }
@@ -399,8 +448,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
           return;
         case 'choose_machine':
           setChoosing(true);
-          setSendError(null);
-          setPicked(null);
+          setPicked('');
           return;
         case 'pair':
           discard();
@@ -409,10 +457,16 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
         default:
       }
     },
-    [doSend, selected, dir, screen, discard, send, choosing, finish, resumePaused],
+    [doSend, selected, target, dir, screen, summary, discard, send, busy, finish, resumePaused],
   );
 
-  backRef.current = () => runAction(view.back);
+  // Choosing another machine is a step: back from it is what went wrong with the first one.
+  const again = choosing && Boolean(send);
+  useLayoutEffect(() => (again ? openDialog(() => backRef.current(), { step: true }) : undefined), [again]);
+  backRef.current = () => {
+    if (!again) runAction(view.back);
+    else if (!busy) setChoosing(false);
+  };
 
   // One history entry, so Android Back answers: Cancel before sending, Hide while sending, Done.
   useEffect(() => {
@@ -432,21 +486,34 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
+  const sending = isSendingKind(screen.kind);
+  const sendingSince = useRef(0);
   useLayoutEffect(() => {
-    headingRef.current?.focus({ preventScroll: true });
-  }, []);
+    // Cancel comes where Send was. A held Enter or a double tap on Send is not meant for it.
+    if (sending) sendingSince.current = performance.now();
+    if (sending) headingRef.current?.focus({ preventScroll: true });
+  }, [sending]);
 
-  // Focus stays inside; Escape is Back; Enter sends from the machine list.
-  const onKeyDown = useCallback(
-    (e) => {
+  useLayoutEffect(() => {
+    // Also when the button that was pressed goes with its screen.
+    if (!rootRef.current?.contains(document.activeElement)) headingRef.current?.focus({ preventScroll: true });
+  }, [screen.kind]);
+
+  // Focus stays inside; Escape is Back; Enter sends from the machine list. The window listens,
+  // because a press on plain text leaves the focus with the page.
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.defaultPrevented || document.querySelector('.sheet[aria-modal="true"], dialog[open]')) return;
+      const inside = Boolean(rootRef.current?.contains(e.target));
       if (e.key === 'Escape') {
         e.preventDefault();
         backRef.current?.();
         return;
       }
-      if (e.key === 'Enter' && screen.kind === 'choose' && !(e.target instanceof HTMLButtonElement && !e.target.closest('[role="radiogroup"]'))) {
+      if (e.key === 'Enter' && inside && screen.kind === 'choose' && !(e.target instanceof HTMLButtonElement && !e.target.closest('[role="radiogroup"]'))) {
         e.preventDefault();
-        runAction('send');
+        // A press on a machine that cannot take files focuses it, but another one is chosen.
+        if (e.target.getAttribute('role') !== 'radio' || e.target.getAttribute('aria-checked') === 'true') runAction('send');
         return;
       }
       if (e.key !== 'Tab' || !rootRef.current) return;
@@ -456,22 +523,23 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
       if (focusables.length === 0) return;
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
-      if (e.shiftKey && (document.activeElement === first || !rootRef.current.contains(document.activeElement))) {
+      if (e.shiftKey && (document.activeElement === first || !inside)) {
         e.preventDefault();
         last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
+      } else if (!e.shiftKey && (document.activeElement === last || !inside)) {
         e.preventDefault();
         first.focus();
       }
-    },
-    [screen.kind, runAction],
-  );
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [screen.kind, runAction]);
 
   const lines = shareSummaryLines(summary);
   const notes = screen.kind === 'empty' ? [] : shareSummaryNotes(summary);
 
   return html`
-    <div class="share-layer" onKeyDown=${onKeyDown}>
+    <div class="share-layer">
       <div
         ref=${rootRef}
         class="share"
@@ -481,7 +549,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
         data-state=${screen.kind}
       >
         <header class="share-head">
-          <button type="button" class="btn icon" aria-label=${view.closeLabel} onClick=${() => backRef.current?.()}>
+          <button type="button" class="btn icon" aria-label=${again ? 'Back' : view.closeLabel} onClick=${() => backRef.current?.()}>
             <${Icon} name="back" />
           </button>
           <h1 id="share-title" class="share-title" tabindex="-1" ref=${headingRef}>Send to a machine</h1>
@@ -500,28 +568,34 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
                   selected=${selected}
                   loading=${!machineList}
                   deviceNoun=${deviceNoun}
-                  onPick=${(name) => {
-                    setPicked(name);
-                    if (!frozenOrder) setFrozenOrder(rows.map((r) => r.name));
-                  }}
+                  onPick=${setPicked}
+                  onTouch=${keepOrder}
                 />
                 <${FolderRow} dir=${dir} technical=${technical} />
               `}
         </div>
-        <footer class="share-bar">
-          ${view.bar.map(
-            (b) => html`
-              <button
-                type="button"
-                class=${['btn', b.primary ? 'primary' : ''].filter(Boolean).join(' ')}
-                disabled=${Boolean(b.disabled || (busy && (b.action === 'send' || b.action === 'retry')))}
-                onClick=${() => runAction(b.action)}
-              >
-                ${b.label}
-              </button>
-            `,
-          )}
-        </footer>
+        ${view.bar.length > 0
+          ? html`
+              <footer class="share-bar">
+                ${view.bar.map(
+                  (b) => html`
+                    <button
+                      type="button"
+                      key=${b.action}
+                      class=${['btn', b.primary ? 'primary' : ''].filter(Boolean).join(' ')}
+                      disabled=${Boolean(b.disabled || (busy && (b.action === 'send' || b.action === 'retry')))}
+                      onClick=${() => {
+                        if (b.action === 'cancel' && sending && performance.now() - sendingSince.current < DOUBLE_TAP_MS) return;
+                        runAction(b.action);
+                      }}
+                    >
+                      <span>${b.label}</span>
+                    </button>
+                  `,
+                )}
+              </footer>
+            `
+          : null}
         <div class="share-live" role=${announce.assertive ? 'alert' : 'status'} aria-live=${announce.assertive ? 'assertive' : 'polite'}>
           ${announce.text}
         </div>
@@ -576,81 +650,57 @@ function ShareSummary({ lines }) {
   `;
 }
 
-function MachinePicker({ rows, selected, settled, loading, deviceNoun, onPick }) {
-  const groupRef = useRef(null);
-  const onKeyDown = (e) => {
-    const keys = ['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft', ' '];
-    if (!keys.includes(e.key)) return;
-    e.preventDefault();
-    const usable = rows.filter((r) => r.available);
-    if (usable.length === 0) return;
-    const current = e.target?.dataset?.machine || selected;
-    if (e.key === ' ') {
-      const row = rows.find((r) => r.name === current);
-      if (row?.available) onPick(row.name);
-      return;
-    }
-    const at = Math.max(0, usable.findIndex((r) => r.name === current));
-    const step = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : -1;
-    const next = usable[(at + step + usable.length) % usable.length];
-    onPick(next.name);
-    const el = groupRef.current?.querySelector(`[data-machine="${CSS.escape(next.name)}"]`);
-    el?.focus();
-  };
+function MachinePicker({ rows, selected, settled, loading, deviceNoun, onPick, onTouch }) {
   return html`
     <h2 class="label share-label" id="share-to">To</h2>
-    <div
-      ref=${groupRef}
-      class="list share-machines"
-      role="radiogroup"
-      aria-labelledby="share-to"
-      data-settled=${settled ? '1' : undefined}
-      onKeyDown=${onKeyDown}
-    >
-      ${loading && rows.length === 0
-        ? html`<div class="share-machine placeholder" aria-hidden="true"><span class="share-machine-text"><span class="share-machine-sub">Checking…</span></span></div>`
-        : null}
-      ${rows.map((row) => {
-        const checked = row.name === selected;
-        const sub = machineSubLine(row.status, { deviceNoun });
-        const dot = row.dot === 'on' ? 'dot' : row.dot === 'checking' ? 'dot asking' : 'dot off';
-        return html`
-          <button
-            type="button"
-            role="radio"
-            class=${['share-machine', checked ? 'checked' : '', row.available ? '' : 'unavailable'].filter(Boolean).join(' ')}
-            aria-checked=${checked ? 'true' : 'false'}
-            aria-disabled=${row.available ? undefined : 'true'}
-            aria-label=${row.available ? undefined : `${row.name}, ${sub.toLowerCase()}`}
-            tabindex=${checked ? '0' : '-1'}
-            data-machine=${row.name}
-            onClick=${() => row.available && onPick(row.name)}
-          >
-            <span class="share-machine-lead" aria-hidden="true"><span class=${`share-machine-dot ${dot}`}></span></span>
-            <span class="share-machine-text">
-              <span class="share-machine-name">${row.name}</span>
-              <span class="share-machine-sub">${sub}</span>
-            </span>
-            ${row.available ? html`<span class="share-radio" aria-hidden="true"></span>` : null}
-          </button>
-        `;
-      })}
-    </div>
+    ${loading && rows.length === 0
+      ? html`
+          <div class="list share-machines">
+            <div class="share-machine placeholder" aria-hidden="true"><span class="share-machine-text"><span class="share-machine-sub">Checking…</span></span></div>
+          </div>
+        `
+      : html`
+          <${Choices}
+            className="list share-machines"
+            aria-labelledby="share-to"
+            data-settled=${settled ? '1' : undefined}
+            value=${selected}
+            onChange=${onPick}
+            onPointerDown=${onTouch}
+            onFocusCapture=${onTouch}
+            options=${rows.map((row) => {
+              const sub = machineSubLine(row.status, { deviceNoun });
+              const dot = row.dot === 'on' ? 'dot' : row.dot === 'asking' ? 'dot asking' : 'dot off';
+              return {
+                value: row.name,
+                disabled: !row.available,
+                class: ['share-machine', row.name === selected ? 'checked' : '', row.available ? '' : 'unavailable'].filter(Boolean).join(' '),
+                'aria-label': `${row.name}, ${sub.toLowerCase()}`,
+                'data-machine': row.name,
+                label: html`
+                  <span class="share-machine-lead" aria-hidden="true"><span class=${`share-machine-dot ${dot}`}></span></span>
+                  <span class="share-machine-text">
+                    <${FileNameSingle} className="share-machine-name" name=${row.name} lines=${2} />
+                    ${/* The dot says on and off. */ row.status === 'on' || row.status === 'off'
+                      ? null
+                      : html`<span class="share-machine-sub">${sub}</span>`}
+                  </span>
+                  ${row.available ? html`<span class="share-radio" aria-hidden="true"></span>` : null}
+                `,
+              };
+            })}
+          />
+        `}
   `;
 }
 
 function FolderRow({ dir, technical }) {
-  const name = folderDisplayName(dir, { technical: false });
-  const path = formatPathForDisplay(dir, { technical });
   return html`
     <h2 class="label share-label">Folder</h2>
     <div class="list">
       <div class="share-folder">
         <span class="share-folder-icon" aria-hidden="true"><${Icon} name="files" /></span>
-        <span class="share-machine-text">
-          <span class="share-machine-name">${name}</span>
-          <span class=${technical ? 'share-machine-sub mono' : 'share-machine-sub'}>${path}</span>
-        </span>
+        <span class=${technical ? 'share-machine-name mono' : 'share-machine-name'}>${formatPathForDisplay(dir, { technical })}</span>
       </div>
     </div>
   `;
@@ -667,6 +717,7 @@ function ShareProgress({ progress }) {
       ref=${ref}
       class=${progress.quiet ? 'share-progress quiet' : 'share-progress'}
       role="progressbar"
+      aria-label="Progress"
       aria-valuemin="0"
       aria-valuemax="100"
       aria-valuenow=${Math.round(pct)}
@@ -676,9 +727,8 @@ function ShareProgress({ progress }) {
 }
 
 function StatusCard({ kind, view, technical }) {
-  const retryable = RETRYABLE.has(kind);
   return html`
-    <div class=${`share-card tone-${view.tone}`} data-kind=${kind} data-retryable=${retryable ? '1' : undefined}>
+    <div class=${`share-card tone-${view.tone}`} data-kind=${kind}>
       <div class=${kind === 'done' ? 'share-card-inner with-icon' : 'share-card-inner'} key=${kind}>
         ${kind === 'done'
           ? html`<span class="share-check" aria-hidden="true"><${Icon} name="check" /></span>`

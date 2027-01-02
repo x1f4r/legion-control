@@ -1,0 +1,541 @@
+/* Share to Legion: the screen that opens over the whole app when another app shares with Legion.
+   Three fixed regions (header, scrolling body, bottom bar); the header, the summary, and the bar
+   keep their boxes in every state, and the status card never changes height. Existing tokens only. */
+
+.share-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: grid;
+  background: var(--bg);
+}
+
+.share {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  outline: none;
+}
+
+/* ── Header (56) ─────────────────────────────────────────────────────────────────────────────── */
+
+.share-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 56px;
+  padding: var(--safe-top) var(--pad) 0 calc(4px + var(--safe-left));
+  box-sizing: content-box;
+}
+
+.share-head .btn.icon {
+  flex: none;
+  width: 48px;
+  height: 48px;
+  color: var(--dim);
+}
+
+.share-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font: 600 var(--text-heading)/1.25 var(--sans);
+  letter-spacing: -0.015em;
+  outline: none;
+}
+
+/* ── Body ────────────────────────────────────────────────────────────────────────────────────── */
+
+.share-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px calc(var(--pad) + var(--safe-right)) 16px calc(var(--pad) + var(--safe-left));
+}
+
+/* Without a bar the body ends at the edge of the screen. */
+.share:not(:has(.share-bar)) .share-body {
+  padding-bottom: calc(16px + var(--safe-bottom));
+}
+
+/* The summary is the same 72 px block in every state; an empty one keeps its place. */
+.share-summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 72px;
+  padding: 0 var(--row-px);
+  box-sizing: border-box;
+}
+
+.share-kind {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-s);
+  background: var(--raised);
+  color: var(--dim);
+}
+
+.share-kind svg,
+.share-folder-icon svg {
+  width: 22px;
+  height: 22px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.share-summary-text,
+.share-machine-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.share-summary-name {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  position: relative;
+  /* The unseen copy that measures the name must not widen the page. */
+  overflow-x: clip;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.share-summary-name[data-wrap] {
+  flex-wrap: wrap;
+}
+
+.share-summary-name .fn-slot {
+  flex: 0 1 var(--name-w, 100%);
+  width: auto;
+  min-width: 0;
+}
+
+.share-measure {
+  position: absolute;
+  visibility: hidden;
+  white-space: pre;
+  pointer-events: none;
+}
+
+.share-plain {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  min-width: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+/* A real space after the name, so it scales with Android's text zoom (em margins do not); the
+   -2px takes back the name slot's measuring slack. Wrapped onto its own line, no space. */
+.share-more {
+  flex: none;
+  margin-left: -2px;
+  white-space: nowrap;
+}
+
+.share-summary-name:not([data-wrap]) .share-more::before {
+  content: "\00a0";
+}
+
+.share-summary-name[data-wrap] .share-more {
+  margin-left: 0;
+}
+
+.share-summary-sub,
+.share-machine-sub {
+  color: var(--dim);
+  font-size: var(--text-sub);
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+
+.share-note {
+  overflow-wrap: anywhere;
+  margin: 0 0 8px;
+  padding: 0 var(--row-px);
+  color: var(--dim);
+  font-size: var(--text-sub);
+}
+
+.share-body .share-label {
+  margin: 18px 0 6px;
+}
+
+/* ── Machines (radio rows, 56 minimum) ───────────────────────────────────────────────────────── */
+
+.share-machine,
+.share-folder {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) 20px;
+  align-items: start;
+  column-gap: 12px;
+  width: 100%;
+  min-height: 56px;
+  box-sizing: border-box;
+  padding: 9px var(--row-px);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  text-align: left;
+  color: inherit;
+}
+
+.share-machine {
+  align-content: center;
+  min-height: 48px;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: transform var(--quick) ease, background-color var(--quick) ease;
+}
+
+.share-machine.placeholder {
+  cursor: default;
+}
+
+@media (hover: hover) {
+  .share-machine:hover:not(.checked, .unavailable, .placeholder) {
+    background: var(--surface);
+  }
+}
+
+.share-machine.checked {
+  background: var(--selection);
+}
+
+.share-machine:active:not(.unavailable):not(.placeholder) {
+  transform: scale(0.97);
+  background-color: var(--press-surface);
+  transition-duration: 0ms;
+}
+
+.share-machine.unavailable {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.share-machine:focus-visible {
+  outline-offset: -2px;
+}
+
+.share-machine-name {
+  font-weight: 500;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+/* The status dot sits centred on the name's first line. The lead box is one text line tall (a
+   no-break space clipped to no width gives it the line box), so this holds under Android's text
+   zoom too, which scales font sizes but not em lengths. */
+.share-machine-lead {
+  display: flex;
+  align-items: center;
+  line-height: 1.3;
+}
+
+.share-machine-lead::before {
+  content: "\00a0";
+  width: 0;
+  overflow: hidden;
+}
+
+.share-machine-dot.dot {
+  margin: 0;
+}
+
+.share-machine .share-radio,
+.share-folder .share-folder-icon {
+  align-self: center;
+}
+
+.share-radio {
+  width: 20px;
+  height: 20px;
+  box-sizing: border-box;
+  border: 1.5px solid var(--control);
+  border-radius: 50%;
+  transition: border-width var(--quick) ease, border-color var(--quick) ease;
+}
+
+.share-machine.checked .share-radio {
+  border: 6px solid var(--accent);
+}
+
+.share-folder {
+  grid-template-columns: 22px minmax(0, 1fr);
+  align-items: center;
+}
+
+/* The end of a path says which folder it is. */
+.share-folder .share-machine-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.share-folder-icon {
+  display: grid;
+  place-items: center;
+  color: var(--dim);
+}
+
+/* ── Status card (132 minimum in every state) ────────────────────────────────────────────────── */
+
+.share-card {
+  display: grid;
+  min-height: 132px;
+  box-sizing: border-box;
+  margin-top: 18px;
+  padding: 18px;
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.share-card-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  animation: share-fade var(--quick) ease;
+}
+
+/* Done: the check sits beside the words, so the card keeps the height of every other state. */
+.share-card-inner.with-icon {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  column-gap: 14px;
+  row-gap: 4px;
+  align-content: start;
+}
+
+.share-card-inner.with-icon > :not(.share-check) {
+  grid-column: 2;
+}
+
+.share-card-inner.with-icon .share-check {
+  grid-row: 1 / span 3;
+}
+
+.share-card-inner.with-icon .share-card-title {
+  padding-top: 1px;
+}
+
+@keyframes share-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+.share-card-title {
+  margin: 0;
+  font-weight: 600;
+  font-size: var(--text-heading);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.share-card.tone-bad .share-card-title {
+  color: var(--bad);
+}
+
+.share-card.tone-warn .share-card-title {
+  color: var(--warn-ink);
+}
+
+.share-card-line,
+.share-card-detail {
+  margin: 0;
+  color: var(--dim);
+  font-size: var(--text-sub);
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.share-progress {
+  display: block;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--raised);
+  overflow: hidden;
+}
+
+.share-progress i {
+  display: block;
+  height: 100%;
+  width: calc(var(--v, 0) * 1%);
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width var(--move) linear;
+}
+
+.share-progress.quiet i {
+  background: var(--dim);
+}
+
+.share-check {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.share-check svg {
+  width: 24px;
+  height: 24px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 22;
+  stroke-dashoffset: 0;
+  animation: share-check-draw var(--move) ease-out;
+}
+
+@keyframes share-check-draw {
+  from {
+    stroke-dashoffset: 22;
+  }
+}
+
+/* ── Bottom bar (52 + 12 + inset); only its labels change between states ─────────────────────── */
+
+.share-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px calc(var(--pad) + var(--safe-right)) calc(12px + var(--safe-bottom)) calc(var(--pad) + var(--safe-left));
+  background: var(--bg);
+}
+
+/* Equal halves when both labels fit; otherwise they stack, and a label too long even alone wraps. */
+.share-bar .btn {
+  flex: 1 1 0;
+  min-width: fit-content;
+  min-height: 52px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  text-align: center;
+}
+
+.share-bar .btn > span {
+  overflow-wrap: anywhere;
+}
+
+.share-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ── Large phone, tablet, unfolded: a centred 480 column on the dimmed app ──────────────────── */
+
+@media (min-width: 600px) and (min-height: 560px) {
+  .share-layer {
+    place-items: center;
+    padding: calc(var(--safe-top) + 24px) 24px calc(var(--safe-bottom) + 24px);
+    background: var(--scrim);
+  }
+
+  .share {
+    width: min(480px, 100%);
+    height: min(720px, 100%);
+    border-radius: var(--radius-l);
+    box-shadow: var(--lift);
+    overflow: hidden;
+  }
+
+  .share-head {
+    padding-top: 0;
+    padding-left: 4px;
+  }
+
+  .share-body {
+    padding-left: var(--pad);
+    padding-right: var(--pad);
+  }
+
+  .share-bar {
+    padding: 12px var(--pad);
+  }
+}
+
+/* A short screen (a phone on its side, a split screen) tightens the vertical rhythm so the summary
+   and the whole status card still fit between the header and the bar, system bars included. Every
+   state uses the same sizes, so nothing moves between states. */
+@media (max-height: 559.98px) {
+  .share-head {
+    min-height: 48px;
+  }
+
+  .share-body {
+    padding-bottom: 8px;
+  }
+
+  .share-summary {
+    min-height: 56px;
+  }
+
+  .share-card {
+    margin-top: 10px;
+  }
+
+  .share-bar {
+    padding-top: 8px;
+    padding-bottom: calc(8px + var(--safe-bottom));
+  }
+}
+
+/* A phone on its side is wide but short: a floating sheet would hide the status card under the
+   bar, so the 480 column keeps the full height instead. Side insets stay at the screen's edges. */
+@media (min-width: 600px) and (max-height: 559.98px) {
+  .share {
+    justify-self: center;
+    width: min(480px, 100%);
+  }
+
+  .share-head {
+    padding-left: 4px;
+  }
+
+  .share-body {
+    padding-left: var(--pad);
+    padding-right: var(--pad);
+  }
+
+  .share-bar {
+    padding-left: var(--pad);
+    padding-right: var(--pad);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .share-machine:active:not(.unavailable) {
+    transform: none;
+  }
+
+  .share-card-inner,
+  .share-check svg {
+    animation: none;
+  }
+}

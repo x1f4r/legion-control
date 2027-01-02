@@ -3,6 +3,8 @@
 // CLI commands, backticks, config file paths, and dotted tool names only appear when
 // Technical details is on.
 
+import { busyReasonLabel, joinNames, shortName } from './format.js';
+
 const TOOL_NAME_RE =
   /\b(?:agent|audit|config|device|env|exec|ext|fav|fleet|fs|job|meta|net|power|proj|svc|sync|sys|token|update)\.[a-z_]+\b/;
 
@@ -55,34 +57,35 @@ export function containsTechnicalText(text) {
  */
 export function plainMessageForCode(code, { machine = null, deviceNoun = 'device' } = {}) {
   const target = machine || 'This machine';
+  const named = machine || 'this machine';
   switch (String(code || '').toLowerCase()) {
     case 'needs_newer_legion':
-      return `${target} needs a newer Legion for this.`;
-    case 'invalid_args':
-      return 'This machine did not understand the request. It may be running an older Legion.';
     case 'unknown_tool':
       return `${target} needs a newer Legion for this.`;
+    case 'invalid_args':
+      return `${target} did not understand that. Updating its Legion may help.`;
     case 'unsupported':
-      return `${target} does not support this yet. It may be running an older Legion.`;
+      return `${target} can't do this.`;
     case 'denied':
-      return `This ${deviceNoun} is not allowed to do that here.`;
+      return `${target} doesn't let this ${deviceNoun} do that.`;
     case 'not_found':
-      return 'That could not be found.';
+      return 'Not found. It may have been moved or deleted.';
     case 'exists':
       return 'Something with that name already exists.';
     case 'conflict':
-      return 'That changed while you were working. Try again.';
+      return 'It changed in the meantime. Try again.';
     case 'unreachable':
+      return `Can't reach ${named} right now.`;
     case 'timeout':
-      return machine ? `Can't reach ${machine} right now.` : "Can't reach this machine right now.";
+      return `${target} took too long.`;
     case 'cancelled':
-      return 'That was stopped.';
+      return 'Stopped.';
     case 'busy':
-      return machine ? `${machine} is busy right now.` : 'This machine is busy right now.';
+      return `${target} is busy. Try again in a moment.`;
     case 'failed':
     case 'internal':
     default:
-      return 'Something went wrong on this machine.';
+      return `Something went wrong on ${named}.`;
   }
 }
 
@@ -149,6 +152,55 @@ export function isRouteError(error) {
   );
 }
 
+/** Whether a machine refused this device itself, whatever it asked for: only pairing again helps. */
+export function isPairingError(error) {
+  return error?.code === 'denied' && ['device_removed_or_unknown', 'auth_failed', 'host_key_mismatch'].includes(error.details?.reason);
+}
+
+/** Whether a refresh of the machines ended because none of them could be reached (see lib/fleet.js). */
+export function isCutOff(error) {
+  return error?.code === 'unreachable' && error.details?.reason === 'cut_off';
+}
+
+/**
+ * Whether the call that ended with `error` may have been carried out all the same: it was sent, and
+ * its answer never came, or the machine stopped in the middle. A machine that was never reached is
+ * named by whoever tried.
+ */
+export function isAnswerLost(error) {
+  const { code, machine, message, details } = error || {};
+  // With git's own words the machine did answer: what it could not reach was the repository.
+  if (details?.sent === false || details?.git) return false;
+  return ['timeout', 'cancelled'].includes(code) || (code === 'unreachable' && (!machine || /outcome of the call is unknown/.test(message)));
+}
+
+/** How long a screen waits for what it reads. */
+export const READ_MS = 45_000;
+
+/** Said of a change whose answer never came. */
+export const outcomeUnknown = (machine) => `${machine || 'The machine'} stopped answering, so it is not known whether that worked.`;
+
+/** Ends the wait for `machine` after `ms`. The error is `silent`: the machine itself said nothing about time. */
+export async function within(ms, machine, work, signal = null) {
+  const abort = new AbortController();
+  const stop = () => abort.abort();
+  if (signal?.aborted) stop();
+  signal?.addEventListener('abort', stop, { once: true });
+  let timer = null;
+  const end = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject({ code: 'timeout', message: `${machine || 'The machine'} did not answer in time.`, hint: null, machine: machine || null, silent: true });
+      stop();
+    }, ms);
+  });
+  try {
+    return await Promise.race([work(abort.signal), end]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
+  }
+}
+
 /**
  * Whether a failed content request says the machine itself cannot serve content, so the UI may
  * stop offering previews from it. A file too large to show inline says something about one file,
@@ -184,7 +236,7 @@ export function sealRefusalFileCard(
 ) {
   if (!isSealRefusal(error)) return null;
   const target = error.details?.target || machine || sealRefusalTarget(error);
-  const body = plainErrorMessage(error, `Can't reach ${target} over a sealed connection right now.`, {
+  const body = plainErrorMessage(error, `Can't reach ${target} right now.`, {
     technical,
     deviceNoun,
   });
@@ -193,23 +245,41 @@ export function sealRefusalFileCard(
 
 /** The machine a sealed-session refusal is about: always its target, never the relay. */
 function sealRefusalTarget(error) {
-  return error?.details?.target || error?.machine || 'that machine';
+  return joinNames([error?.details?.target || error?.machine].flat()) || 'that machine';
 }
 
 /** A plain sentence for a sealed-session refusal. */
 function sealRefusalHeading(error) {
   const target = sealRefusalTarget(error);
-  const relay = error?.details?.relay;
+  const relay = shortName(error?.details?.relay);
   switch (error?.details?.cause) {
     case 'relay_too_old':
       return relay
-        ? `${relay} needs an update before it can pass a sealed connection along to ${target}.`
-        : `The machine in between needs an update before it can pass a sealed connection along to ${target}.`;
+        ? `${relay} needs a newer Legion to reach ${target} for you.`
+        : `The machine on the way to ${target} needs a newer Legion.`;
     case 'target_too_old':
-      return `${target} needs an update before it can be reached through another machine.`;
+      return `${target} needs a newer Legion to be reached through another machine.`;
     default:
-      return `${target} only takes sealed connections now, and no machine that could pass this along can open one yet.`;
+      return `${target} only takes sealed connections, and no machine on the way can pass one along yet.`;
   }
+}
+
+/** What a message in a machine's own terms is about, where its code alone would say something untrue. */
+function refusedValue(code, message, machine) {
+  if (code === 'invalid_args') {
+    if (/is not a repository proj\.clone fetches from/.test(message)) {
+      return 'That is not the address of a repository. It starts with https://, ssh:// or git@.';
+    }
+    if (!/unknown field|missing field|missing required|invalid type|expected one of|does not take|JSON object/.test(message)) {
+      return `${machine || 'This machine'} can't do that with these details.`;
+    }
+  }
+  const [, program] = /`([^`\s]+)` is not installed/.exec(message) || [];
+  if (program) return `${program} is not installed on ${machine || 'this machine'}.`;
+  if (code === 'conflict' && !/\bchang|\bmatch\b/.test(message)) {
+    return `Something on ${machine || 'this machine'} is in the way of that.`;
+  }
+  return null;
 }
 
 /**
@@ -224,22 +294,19 @@ export function formatErrorForDisplay({
   technical = false,
   deviceNoun = 'device',
 } = {}) {
+  // When nobody knows whether it was done, nothing says that it was not. A machine that did answer
+  // (an upload's second try is `unsure` too) keeps the words for its code.
+  if (error?.unsure && error.code === 'timeout') return { heading: error.message, detail: null, machinePrefix: '', canRepair: false };
   const reason = error?.details?.reason;
   const code = String(error?.code || '').toLowerCase();
-  const canRepair =
-    code === 'denied' &&
-    (reason === 'device_removed_or_unknown' ||
-      reason === 'auth_failed' ||
-      reason === 'host_key_mismatch');
+  const canRepair = isPairingError(error);
 
   const rawHeading = title || (error ? error.message : message) || '';
   const rawDetail = hint !== undefined ? hint : (error ? error.hint : null);
   // A sealed-session refusal is about its target, whichever machine the error names.
-  const rawMachine = isSealRefusal(error)
-    ? String(sealRefusalTarget(error))
-    : error?.machine
-      ? String(error.machine)
-      : '';
+  // Where several failed alike, `error.machine` is the list of them.
+  const machines = [isSealRefusal(error) ? sealRefusalTarget(error) : error?.machine].flat().filter(Boolean).map(String);
+  const who = joinNames(machines);
 
   if (technical) {
     const techParts = [];
@@ -253,7 +320,7 @@ export function formatErrorForDisplay({
     return {
       heading: rawHeading,
       detail: techParts.length > 0 ? techParts.join(' ') : null,
-      machinePrefix: rawMachine && !title ? `${rawMachine}: ` : '',
+      machinePrefix: who && !title ? `${who}: ` : '',
       canRepair,
     };
   }
@@ -263,8 +330,27 @@ export function formatErrorForDisplay({
   if (!title && error) {
     if (code === 'denied' && reason === 'device_removed_or_unknown') {
       return {
-        heading: `${rawMachine || 'This machine'} no longer lets this ${deviceNoun} in. It may have been removed there.`,
+        heading: `${who || 'This machine'} no longer lets this ${deviceNoun} in.`,
         detail: null,
+        machinePrefix: '',
+        canRepair,
+      };
+    }
+
+    if (code === 'denied' && reason === 'auth_failed') {
+      return {
+        heading: `${who || 'This machine'} did not accept this ${deviceNoun}.`,
+        detail: null,
+        machinePrefix: '',
+        canRepair,
+      };
+    }
+
+    // The one error where pressing on can be the wrong thing to do, so it says when it is right.
+    if (code === 'denied' && reason === 'host_key_mismatch') {
+      return {
+        heading: `This may not be ${who || 'the machine you paired with'}.`,
+        detail: 'Its identity changed since you paired. Pair again only if it was set up anew.',
         machinePrefix: '',
         canRepair,
       };
@@ -279,20 +365,42 @@ export function formatErrorForDisplay({
       };
     }
 
-    if (reason === 'unknown_machine') {
-      const target = error.details?.target || rawMachine || 'that machine';
+    // Names only: what each of them is doing is for Technical details.
+    if (code === 'busy' && (error.details?.state || error.details?.reasons)) {
+      const names = (error.details.reasons || []).map(busyReasonLabel).filter(Boolean);
+      const named = who || 'This machine';
       return {
-        heading: `This device doesn't know a machine called ${target}.`,
+        heading: names.length > 0 ? `${named} is busy: ${names.join(', ')}.` : `Nothing says whether ${named} is busy.`,
         detail: null,
         machinePrefix: '',
         canRepair: false,
       };
     }
 
-    if (code === 'unreachable' || code === 'timeout') {
-      const target = error.details?.target || rawMachine || null;
+    const unlisted = /no machine called (\S+) in fleet\.toml/.exec(error.message || '');
+    if (unlisted) {
+      return { heading: `There is no machine called ${unlisted[1]}.`, detail: null, machinePrefix: '', canRepair: false };
+    }
+
+    if (/no space left on device|not enough space on the disk/i.test(error.message || '')) {
+      // Of a download it is this device's disk, which the error does not say.
+      return { heading: 'There is no space left on the disk.', detail: null, machinePrefix: '', canRepair: false };
+    }
+
+    if (reason === 'unknown_machine') {
+      const target = shortName(error.details?.target) || who || 'that machine';
       return {
-        heading: target ? `Can't reach ${target} right now.` : "Can't reach this machine right now.",
+        heading: `This ${deviceNoun} doesn't know a machine called ${target}.`,
+        detail: null,
+        machinePrefix: '',
+        canRepair: false,
+      };
+    }
+
+    if ((code === 'unreachable' || code === 'timeout') && !error.details?.git) {
+      const target = shortName(error.details?.target) || who;
+      return {
+        heading: plainMessageForCode(code, { machine: target }),
         detail: null,
         machinePrefix: '',
         canRepair: false,
@@ -305,28 +413,23 @@ export function formatErrorForDisplay({
     error &&
     (code === 'needs_newer_legion' ||
       code === 'unknown_tool' ||
-      code === 'invalid_args' ||
       code === 'exists');
 
-  let heading = rawHeading;
+  // "proj.add: that is no name" says enough without the name of the tool.
+  let heading = code === 'invalid_args' && !title ? rawHeading.replace(/^[a-z]+\.[a-z_]+: /, '') : rawHeading;
   let machinePrefix = '';
   let suppressHint = false;
 
   if (forcePlainByCode) {
-    heading = plainMessageForCode(code, { machine: rawMachine || null, deviceNoun });
+    heading = plainMessageForCode(code, { machine: who, deviceNoun });
     suppressHint = true;
-  } else if (containsTechnicalText(rawHeading)) {
+  } else if (containsTechnicalText(heading)) {
     heading = error?.code
-      ? plainMessageForCode(code, { machine: rawMachine || null, deviceNoun })
-      : 'Something went wrong on this machine.';
+      ? refusedValue(code, rawHeading, who) ?? plainMessageForCode(code, { machine: who, deviceNoun })
+      : 'Something went wrong.';
     suppressHint = true;
-  } else if (
-    rawMachine &&
-    !title &&
-    heading &&
-    !heading.toLowerCase().includes(rawMachine.toLowerCase())
-  ) {
-    machinePrefix = `${rawMachine}: `;
+  } else if (who && !title && heading && !machines.some((name) => heading.toLowerCase().includes(name.toLowerCase()))) {
+    machinePrefix = `${who}: `;
   }
 
   let detail = suppressHint ? null : rawDetail || null;

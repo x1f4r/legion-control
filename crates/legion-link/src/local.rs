@@ -15,6 +15,7 @@ use tokio::process::{Child, ChildStderr, Command};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::command::Subcommand;
 use crate::content::{RawStream, StreamOpenError, StreamOpener};
 use crate::session::{Session, TransportHandle};
 use crate::stderr::StderrTail;
@@ -91,6 +92,25 @@ impl Drop for LocalPipeHandle {
     }
 }
 
+/// Builds `<program> <subcommand>` with every stream piped, for a child nobody looks at.
+///
+/// `legion` is a console program and the desktop app is not, so Windows would give each child a
+/// console window of its own beside the app. `CREATE_NO_WINDOW` keeps that window away.
+fn piped_command(program: &str, subcommand: Subcommand) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.arg(subcommand.as_str())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Spawns `<program> rpc` as a child process and opens a [`Session`] over its stdin and stdout.
 pub async fn open_local_session(
     program: &str,
@@ -105,20 +125,16 @@ pub async fn open_local_session(
         )
         .with_hint("Set `local_program` to the path of the `legion` binary."));
     }
-    let mut cmd = Command::new(program);
-    cmd.arg("rpc")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|err| {
-        ErrorBody::new(
-            ErrorCode::Unreachable,
-            format!("Could not start `{program} rpc`: {err}."),
-        )
-        .with_machine(machine)
-        .with_hint("Check that `legion` is installed and executable at that path.")
-    })?;
+    let mut child = piped_command(program, Subcommand::Rpc)
+        .spawn()
+        .map_err(|err| {
+            ErrorBody::new(
+                ErrorCode::Unreachable,
+                format!("Could not start `{program} rpc`: {err}."),
+            )
+            .with_machine(machine)
+            .with_hint("Check that `legion` is installed and executable at that path.")
+        })?;
 
     let stdin = child.stdin.take().ok_or_else(|| {
         ErrorBody::new(
@@ -187,21 +203,17 @@ impl StreamOpener for LocalStreamOpener {
                     "Opening local content stream was cancelled.",
                 )));
             }
-            let mut cmd = Command::new(&self.program);
-            cmd.arg("stream")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            let mut child = cmd.spawn().map_err(|err| {
-                StreamOpenError::Failed(
-                    ErrorBody::new(
-                        ErrorCode::Unreachable,
-                        format!("Could not start `{} stream`: {err}.", self.program),
+            let mut child = piped_command(&self.program, Subcommand::Stream)
+                .spawn()
+                .map_err(|err| {
+                    StreamOpenError::Failed(
+                        ErrorBody::new(
+                            ErrorCode::Unreachable,
+                            format!("Could not start `{} stream`: {err}.", self.program),
+                        )
+                        .with_hint("Check that `legion` is installed and executable at that path."),
                     )
-                    .with_hint("Check that `legion` is installed and executable at that path."),
-                )
-            })?;
+                })?;
             let stdin = child.stdin.take().ok_or_else(|| {
                 StreamOpenError::Failed(ErrorBody::new(
                     ErrorCode::Internal,

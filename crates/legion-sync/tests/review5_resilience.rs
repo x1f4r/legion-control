@@ -4,13 +4,12 @@
 //! `RealFs` durability tracing.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod safety_common;
-
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+use crate::safety_common::*;
 use legion_sync::{
     FetchOptions, FolderConfig, FolderMeta, HandshakeHello, IndexRecord, IndexStore,
     MAX_PAGE_BYTES, MIN_MIGRATABLE_SCHEMA_VERSION, MemberState, MemoryIndexStore,
@@ -21,7 +20,6 @@ use legion_sync::{
 };
 use legion_xfer::hash::hash_bytes;
 use legion_xfer::{EntryKind, Hash};
-use safety_common::*;
 
 type E = SyncEngine<RealFs, RedbIndexStore>;
 
@@ -661,6 +659,7 @@ fn review5_s_and_s7_honest_status_never_falsely_up_to_date() {
             modified_by: "pi".to_string(),
             seq,
             recent_hashes: Vec::new(),
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         };
@@ -690,6 +689,7 @@ fn review5_s_and_s7_honest_status_never_falsely_up_to_date() {
         modified_by: "laptop".to_string(),
         seq: relay_seq,
         recent_hashes: Vec::new(),
+        edits: Vec::new(),
         conflict_of: None,
         conflict_dismissed: false,
     };
@@ -1019,7 +1019,8 @@ fn review5_byte_bounded_pages_split_and_never_deadlock() {
 /// operation, and verify on Unix that `sync_dir` propagates errors instead of swallowing them.
 #[test]
 fn review5_real_fs_durability_trace_audit_and_sync_dir_error_propagation() {
-    let tmp = scratch();
+    // Not `scratch()`, whose folders skip the very flushes this is about.
+    let tmp = tempfile::tempdir().unwrap();
     let audit_dir = tmp.path().join("audit_root");
     let audit = audit_real_fs_durability(&audit_dir).unwrap();
     assert!(

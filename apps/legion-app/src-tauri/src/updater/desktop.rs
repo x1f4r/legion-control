@@ -2184,14 +2184,17 @@ defer_and_exit() {
   if [ -n "${LEGION_DEFERRED_FILE:-}" ] && [ -n "${LEGION_DEFERRED_JSON:-}" ]; then
     printf '%s\n' "$LEGION_DEFERRED_JSON" > "$LEGION_DEFERRED_FILE" || true
   fi
+  # A person who pressed the update button waits for the app to come back.
   reopen_needed=0
-  if [ "${LEGION_VERIFY_ONLY:-0}" = "1" ] && [ -n "${LEGION_REOPEN_FILE:-}" ] && [ -f "$LEGION_REOPEN_FILE" ]; then
+  if [ "${LEGION_VERIFY_ONLY:-0}" != "1" ]; then
+    reopen_needed=1
+  elif [ -n "${LEGION_REOPEN_FILE:-}" ] && [ -f "$LEGION_REOPEN_FILE" ]; then
     "$RM" -f -- "$LEGION_REOPEN_FILE"
     reopen_needed=1
   fi
   release_update_lock
   if [ "$reopen_needed" -eq 1 ] && [ -x "$LEGION_EXEC" ]; then
-    printf 'supervisor: user reopened app during deferred close update; launching existing copy interactively\n'
+    printf 'supervisor: opening the existing copy after the deferral\n'
     launch_target 0 "" "" || true
   fi
   exit 0
@@ -2990,6 +2993,12 @@ pub const WINDOWS_NSIS_SUPERVISOR_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 $script:supLockStream = $null
 
+# The only module this needs beyond the core, by its path. Left to find it, PowerShell goes through
+# every module on the machine at the first New-Object, which took 20 to 30 seconds on a CI runner.
+try {
+  Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1"
+} catch {}
+
 function Write-Log([string]$msg) {
   try {
     $ts = [System.DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)
@@ -3302,7 +3311,8 @@ function Complete-Deferral([string]$why) {
   if ($env:LEGION_DEFERRED_FILE -and $env:LEGION_DEFERRED_JSON) {
     try { Write-Utf8NoBom $env:LEGION_DEFERRED_FILE $env:LEGION_DEFERRED_JSON } catch {}
   }
-  $reopenNeeded = $false
+  # A person who pressed the update button waits for the app to come back.
+  $reopenNeeded = -not $verifyOnly
   if ($verifyOnly -and $env:LEGION_REOPEN_FILE -and [System.IO.File]::Exists($env:LEGION_REOPEN_FILE)) {
     Remove-FileQuiet $env:LEGION_REOPEN_FILE
     $reopenNeeded = $true
@@ -3313,7 +3323,7 @@ function Complete-Deferral([string]$why) {
       Clear-EnvVar 'LEGION_UPDATE_VERIFY_ONLY'
       Clear-EnvVar 'LEGION_UPDATE_SUPERVISED_LAUNCH'
       if ($env:LEGION_RELAUNCH_PATH) { $env:PATH = $env:LEGION_RELAUNCH_PATH }
-      Write-Log "user reopened app during deferred close update; launching existing copy interactively"
+      Write-Log "opening the existing copy after the deferral"
       $rp = Start-Direct $env:LEGION_EXE '' $false
       if ($rp) { try { $rp.Dispose() } catch {} }
     } catch {
@@ -5533,12 +5543,14 @@ mod tests {
         let deferred = dir.path().join("deferred-13.json");
         let lock_file = dir.path().join(UPDATE_LOCK_FILENAME);
         let busy_ready = dir.path().join("busy-ready.txt");
+        let reopened = dir.path().join("reopened.txt");
 
         fs::write(
             &target,
             format!(
-                "#!/bin/sh\nprintf 'busy\\n' > '{}'\nsleep 60\n",
-                busy_ready.display()
+                "#!/bin/sh\n[ -e '{ready}' ] && exec touch '{reopened}'\nprintf 'busy\\n' > '{ready}'\nsleep 60\n",
+                ready = busy_ready.display(),
+                reopened = reopened.display(),
             ),
         )
         .unwrap();
@@ -5595,8 +5607,8 @@ mod tests {
 
         wait_until(
             Duration::from_secs(30),
-            "deferred marker and update.lock release",
-            || deferred.exists() && !lock_file.exists(),
+            "deferred marker, update.lock release, and the existing copy opening again",
+            || deferred.exists() && !lock_file.exists() && reopened.exists(),
         );
 
         let _ = busy_child.kill();

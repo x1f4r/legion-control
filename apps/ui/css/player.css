@@ -1,0 +1,1353 @@
+/* ── Video ───────────────────────────────────────────────────────────────────────────────────────
+ * The picture fills the window. Everything else is one layer over it that comes and goes together.
+ * Colours are the viewer's own tokens (css/viewer.css): always dark, whatever the app's theme.
+ */
+
+.player-video-wrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.player-video-wrap.cursor-hidden,
+.player-video-wrap.cursor-hidden * {
+  cursor: none;
+}
+
+.viewer-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  object-fit: contain;
+  transform-origin: center center;
+  will-change: transform;
+}
+
+.viewer-video.zoom-settling {
+  transition: transform var(--move) var(--ease);
+}
+
+.player-stage-hit {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  touch-action: none;
+  -webkit-touch-callout: none;
+}
+
+.player-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: grid;
+  grid-template: auto 1fr auto / minmax(0, 1fr);
+  background: linear-gradient(
+    color-mix(in srgb, var(--bg) 72%, transparent),
+    color-mix(in srgb, var(--bg) 24%, transparent) 30%,
+    color-mix(in srgb, var(--bg) 24%, transparent) 62%,
+    color-mix(in srgb, var(--bg) 82%, transparent)
+  );
+  pointer-events: none;
+  transition: opacity var(--move) var(--ease);
+}
+
+.player-overlay.hidden,
+.player-overlay[inert] {
+  opacity: 0;
+}
+
+.player-top {
+  pointer-events: auto;
+}
+
+/* Three controls in the middle, where either thumb reaches them. */
+.player-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(20px, 8vw, 72px);
+  pointer-events: none;
+  transition: opacity var(--quick) ease;
+}
+
+.player-center.scrubbing-hidden {
+  visibility: hidden;
+  opacity: 0;
+}
+
+.player-center.scrubbing-hidden * {
+  pointer-events: none;
+}
+
+.viewer .btn.icon.player-center-btn {
+  width: 56px;
+  height: 56px;
+  background-color: color-mix(in srgb, var(--bg) 48%, transparent);
+  pointer-events: auto;
+}
+
+.viewer .btn.icon.player-center-btn:active {
+  background-color: color-mix(in srgb, var(--bg) 64%, transparent);
+}
+
+.viewer .btn.icon.player-center-btn svg {
+  width: 28px;
+  height: 28px;
+}
+
+.viewer .btn.icon.player-center-btn.primary-transport {
+  width: 72px;
+  height: 72px;
+}
+
+.viewer .btn.icon.player-center-btn.primary-transport svg {
+  width: 32px;
+  height: 32px;
+}
+
+.viewer .btn.icon.player-center-btn::before {
+  width: calc(100% + 2px);
+  height: calc(100% + 2px);
+}
+
+/* Time runs from left to right in every language. */
+.player-center,
+.player-bottom,
+.music-scrub-block,
+.music-transport,
+.music-vol-row {
+  direction: ltr;
+}
+
+.player-bottom {
+  display: grid;
+  grid-row: 3;
+  min-width: 0;
+  padding: 0 calc(var(--safe-right) + 16px) calc(var(--safe-bottom) + 6px) calc(var(--safe-left) + 16px);
+  pointer-events: auto;
+}
+
+.player-controls,
+.player-controls-group {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.player-controls {
+  gap: 8px;
+}
+
+.player-controls-group:last-child {
+  flex: none;
+  margin-inline-start: auto;
+  margin-inline-end: -10px;
+}
+
+.player-times {
+  display: flex;
+  justify-content: space-between;
+  color: var(--dim);
+  font: 500 var(--text-sub)/1.2 var(--sans);
+  font-variant-numeric: tabular-nums;
+}
+
+.player-controls .player-times {
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+/* Each clock is as wide as its longest value, so nothing beside it moves. */
+.player-controls .player-times span {
+  display: inline-grid;
+}
+
+.player-controls .player-times span::after {
+  height: 0;
+  overflow: hidden;
+  content: attr(data-width);
+  visibility: hidden;
+}
+
+.player-controls .player-times span:first-child {
+  color: var(--text);
+}
+
+.player-next-label {
+  display: none;
+}
+
+.viewer .btn.icon.player-settings-btn {
+  width: auto;
+  border: 0;
+  border-radius: 22px;
+  padding: 0 11px;
+}
+
+.player-settings-btn:has(.player-rate)::before {
+  width: 100%;
+  border-radius: 20px;
+}
+
+.player-rate {
+  font-size: var(--text-sub);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (min-width: 740px) {
+  .viewer .btn.icon.player-next {
+    width: auto;
+    max-width: min(28vw, 320px);
+    border-radius: 22px;
+    padding: 0 14px 0 11px;
+  }
+
+  .player-next::before {
+    width: 100%;
+    border-radius: 20px;
+  }
+
+  .player-next svg {
+    flex: none;
+  }
+
+  .player-next-label {
+    display: flex;
+    gap: 6px;
+    min-width: 0;
+    font-size: var(--text-sub);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .player-next-label small {
+    color: var(--dim);
+    font-size: inherit;
+    font-weight: 400;
+  }
+
+  .player-next-label span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+@media (max-width: 590px) {
+  .player-controls {
+    flex-wrap: wrap;
+    gap: 0;
+  }
+
+  /* The time gets its own line, so a long film and large text never push a button out. */
+  .player-controls .player-times {
+    flex: 1 0 100%;
+    align-items: flex-start;
+    justify-content: space-between;
+    margin-bottom: -4px;
+  }
+
+  .player-controls-group:first-of-type {
+    margin-inline-start: -10px;
+  }
+
+  .player-controls .player-vol-slider {
+    display: none;
+  }
+}
+
+@media (max-height: 355px) {
+  .viewer .btn.icon.player-center-btn,
+  .viewer .btn.icon.player-center-btn.primary-transport {
+    width: 48px;
+    height: 48px;
+  }
+
+  .player-top {
+    padding-block: var(--safe-top) 0;
+  }
+}
+
+/* ── Position ───────────────────────────────────────────────────────────────────────────────── */
+
+.player-scrub {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 44px;
+  cursor: pointer;
+  outline-offset: 2px;
+  touch-action: none;
+}
+
+.player-scrub-track,
+.player-vol-track {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--raised);
+}
+
+.player-scrub-track {
+  transition: height var(--quick) ease;
+}
+
+.player-scrub.dragging .player-scrub-track {
+  height: 8px;
+}
+
+.player-scrub-buf,
+.player-scrub-fill,
+.player-vol-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+}
+
+.player-scrub-buf {
+  background: var(--press-surface);
+}
+
+.player-scrub-fill {
+  background: var(--accent);
+}
+
+.player-scrub-thumb,
+.player-vol-thumb {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: translate(-50%, -50%);
+}
+
+.player-scrub.dragging .player-scrub-thumb {
+  width: 20px;
+  height: 20px;
+}
+
+@media (hover: hover) {
+  .player-scrub:hover .player-scrub-track {
+    height: 6px;
+  }
+
+  .player-scrub.dragging:hover .player-scrub-track {
+    height: 8px;
+  }
+}
+
+.player-scrub-tip {
+  position: absolute;
+  bottom: calc(100% - 6px);
+  left: clamp(32px, var(--position), 100% - 32px);
+  padding: 5px 10px;
+  border-radius: var(--radius-s);
+  background: var(--surface);
+  color: var(--text);
+  font: 600 var(--text-sub)/1.2 var(--sans);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+/* ── Volume: computers only, phones have buttons for it ─────────────────────────────────────── */
+
+.player-vol {
+  display: inline-flex;
+  align-items: center;
+}
+
+.player-vol-slider {
+  display: flex;
+  align-items: center;
+  width: 84px;
+  min-height: 44px;
+  margin-inline-end: 8px;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.player-vol-fill,
+.player-vol-thumb {
+  background: var(--text);
+}
+
+/* ── What happens over the picture ──────────────────────────────────────────────────────────── */
+
+/* Runs around the play button, and stands alone when the controls are hidden. */
+.player-spinner {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.player-spinner > *,
+.player-pip-card > svg {
+  grid-area: 1 / 1;
+}
+
+.player-spinner span {
+  width: 84px;
+  height: 84px;
+  border: 3px solid transparent;
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: legion-spin 0.9s linear infinite;
+}
+
+.player-spinner p {
+  max-width: calc(100% - 32px);
+  margin: 156px 0 0;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg) 64%, transparent);
+  font-size: var(--text-sub);
+  overflow-wrap: anywhere;
+}
+
+.player-seek-flash,
+.player-hold-pill,
+.player-zoom-chip,
+.player-resume-chip,
+.player-scrub-hud {
+  position: absolute;
+  z-index: 5;
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  color: var(--text);
+  font: 600 var(--text-sub)/1.2 var(--sans);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.player-seek-flash {
+  top: 50%;
+  padding: 10px 16px;
+  border-radius: 999px;
+  font-size: var(--text-base);
+  transform: translateY(-50%);
+}
+
+.player-seek-flash.left {
+  left: 12%;
+}
+
+.player-seek-flash.right {
+  right: 12%;
+}
+
+.player-hold-pill,
+.player-zoom-chip,
+.player-resume-chip {
+  top: calc(var(--safe-top) + 12px);
+  left: 50%;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+.player-hold-pill {
+  transition: opacity var(--quick) ease;
+}
+
+.player-hold-pill.fading {
+  opacity: 0;
+}
+
+.player-hold-pill svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+  fill: currentColor;
+  stroke: none;
+}
+
+.player-video-wrap.overlay-visible > :is(.player-hold-pill, .player-zoom-chip),
+.player-resume-chip {
+  top: calc(var(--safe-top) + 64px);
+}
+
+.player-resume-chip {
+  max-width: calc(100% - 32px);
+  min-height: 44px;
+  padding: 0 4px 0 16px;
+  font-weight: 400;
+  pointer-events: auto;
+}
+
+.player-resume-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--accent);
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: transform var(--quick) ease, background-color var(--quick) ease;
+}
+
+.player-resume-btn:active:not([disabled]) {
+  background-color: var(--press-surface);
+  transform: scale(0.97);
+  transition-duration: 0ms;
+}
+
+.player-scrub-hud {
+  top: 50%;
+  left: 50%;
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding: 14px 22px;
+  border-radius: var(--radius);
+  transform: translate(-50%, -50%);
+}
+
+.player-scrub-hud-time {
+  font-size: 32px;
+  letter-spacing: -0.02em;
+}
+
+.player-scrub-hud-delta {
+  font-size: var(--text-base);
+}
+
+.player-scrub-hud-rate {
+  color: var(--dim);
+  font-weight: 400;
+}
+
+/* ── Picture in picture ─────────────────────────────────────────────────────────────────────── */
+
+.player-video-wrap.pip-active {
+  position: fixed;
+  inset: 0;
+}
+
+.player-video-wrap.pip-active .viewer-video {
+  transform: none !important;
+}
+
+.player-video-wrap.pip-active > :not(.viewer-video, .player-pip-card),
+.viewer.pip-active > :is(.viewer-open-banner, .scrim) {
+  display: none !important;
+}
+
+/* The picture is in a window of its own. The page says so and can take it back. */
+.player-pip-card {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  background: var(--bg);
+  color: var(--dim);
+}
+
+.player-pip-card > svg {
+  grid-area: auto;
+  width: 40px;
+  height: 40px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.player-pip-card > p {
+  margin: 12px 0 20px;
+}
+
+.player-pip-card > .btn.icon {
+  position: absolute;
+  top: calc(var(--safe-top) + 8px);
+  left: calc(var(--safe-left) + 8px);
+}
+
+/* ── Playback settings ──────────────────────────────────────────────────────────────────────── */
+
+.player-video-wrap .scrim:has(.video-settings) {
+  background: color-mix(in srgb, var(--bg) 24%, transparent);
+  touch-action: pan-y;
+}
+
+.sheet.video-settings {
+  position: relative;
+  max-height: calc(100% - var(--safe-top) - 12px);
+  padding-bottom: calc(var(--safe-bottom) + 12px);
+  overscroll-behavior: contain;
+}
+
+.video-settings h2 {
+  margin: 0 0 8px;
+  padding-inline-end: 44px;
+}
+
+.video-settings.subpage h2 {
+  padding-inline-start: 40px;
+}
+
+.video-settings .btn.icon.video-settings-close {
+  position: absolute;
+  top: 17px;
+  inset-inline-end: 10px;
+  color: var(--dim);
+}
+
+.video-settings .btn.icon.video-settings-close.back {
+  inset-inline: 10px auto;
+}
+
+.video-setting {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: calc(100% + 2 * var(--row-px));
+  min-height: max(44px, var(--tap));
+  margin: 0 calc(-1 * var(--row-px));
+  padding: 8px var(--row-px);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  font-weight: 500;
+  text-align: start;
+  touch-action: manipulation;
+}
+
+button.video-setting {
+  cursor: pointer;
+}
+
+.video-setting-value {
+  color: var(--dim);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.video-setting > :is(.video-setting-value, .video-switch) {
+  max-width: 70%;
+  margin-inline-start: auto;
+  overflow-wrap: break-word;
+  text-align: end;
+}
+
+.video-setting > svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-inline: -4px -3px;
+  fill: none;
+  stroke: var(--faint);
+  stroke-width: 2.25;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transform: scaleX(-1);
+}
+
+.video-setting > span:first-child + svg {
+  margin-inline-start: auto;
+}
+
+/* The same switch as everywhere, drawn inside a row that is the control. */
+.video-switch {
+  flex: none;
+  width: 44px;
+  height: 26px;
+  padding: 3px;
+  border-radius: 13px;
+  background: var(--control);
+  transition: background-color var(--quick) ease;
+}
+
+.video-switch::after {
+  display: block;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--text);
+  content: "";
+  transition: transform var(--quick) ease;
+}
+
+[aria-checked="true"] > .video-switch {
+  background: var(--accent);
+}
+
+[aria-checked="true"] > .video-switch::after {
+  background: var(--accent-ink);
+  transform: translateX(18px);
+}
+
+[aria-checked="true"] > .video-switch:dir(rtl)::after {
+  transform: translateX(-18px);
+}
+
+.player-speed-menu,
+.video-choices {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.video-choices {
+  grid-template-columns: repeat(auto-fill, minmax(min(130px, 100%), 1fr));
+}
+
+:is(.player-speed-menu, .video-choices) button {
+  min-height: 48px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: var(--raised);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  touch-action: manipulation;
+}
+
+:is(.player-speed-menu, .video-choices) button[aria-checked="true"] {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+@media (hover: hover) {
+  button.video-setting:hover {
+    background: var(--raised);
+  }
+
+  :is(.player-speed-menu, .video-choices) button:not([aria-checked="true"]):hover {
+    background: var(--press-surface);
+  }
+}
+
+button.video-setting:active,
+:is(.player-speed-menu, .video-choices) button:not([aria-checked="true"]):active {
+  background: var(--press-surface);
+}
+
+.video-rate {
+  display: grid;
+  padding: 4px 0 8px;
+  text-align: center;
+}
+
+.video-rate output {
+  font: 600 32px/1.25 var(--sans);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+.sheet .video-note {
+  margin: 0 0 8px;
+}
+
+.video-guide {
+  margin: 0;
+}
+
+.video-guide > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+  gap: 12px;
+  padding: 7px 0;
+}
+
+.video-guide dt {
+  font-weight: 500;
+}
+
+.video-guide dd {
+  margin: 0;
+  color: var(--dim);
+}
+
+/* Beside the picture when there is room, above the button that opened it. */
+@media (orientation: landscape), (min-width: 700px) {
+  .player-video-wrap .scrim:has(.video-settings) {
+    align-items: end;
+    justify-items: end;
+    padding: calc(8px + var(--safe-top)) calc(12px + var(--safe-right)) calc(68px + var(--safe-bottom)) 12px;
+    background: none;
+  }
+
+  .sheet.video-settings {
+    width: min(360px, 100%);
+    max-height: 100%;
+    padding: 18px var(--pad) 12px;
+    border-radius: var(--radius-l);
+    animation-name: viewer-menu-in;
+    transform-origin: bottom right;
+  }
+
+  .sheet.video-settings::before {
+    display: none;
+  }
+
+  .video-settings .btn.icon.video-settings-close {
+    top: 8px;
+  }
+}
+
+@media (orientation: landscape) and (max-height: 510px) {
+  .player-video-wrap .scrim:has(.video-settings) {
+    padding-bottom: calc(8px + var(--safe-bottom));
+  }
+}
+
+/* A note from the viewer stays clear of whichever controls are showing. */
+.player-video-wrap.overlay-visible ~ .viewer-open-banner {
+  bottom: calc(var(--safe-bottom) + 108px);
+}
+
+@media (max-height: 500px) {
+  .player-video-wrap.overlay-visible ~ .viewer-open-banner {
+    top: calc(var(--safe-top) + 60px);
+    bottom: auto;
+  }
+}
+
+.music-screen ~ .viewer-open-banner {
+  top: calc(var(--safe-top) + 64px);
+  bottom: auto;
+}
+
+/* ── Music ───────────────────────────────────────────────────────────────────────────────────────
+ * The cover is the screen: it lights the room behind it. That light is held down far enough that
+ * white text reads on any cover, a white one included.
+ */
+
+.music-screen {
+  --dim: color-mix(in srgb, var(--text) 80%, transparent);
+  position: relative;
+  display: grid;
+  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: linear-gradient(var(--surface), var(--bg));
+}
+
+.music-backdrop {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* Blurred at a quarter of the size and then enlarged, which costs a sixteenth of the work. */
+.music-backdrop img {
+  position: absolute;
+  top: -10%;
+  left: -10%;
+  width: 30%;
+  height: 30%;
+  filter: blur(14px) saturate(1.5) brightness(0.5);
+  object-fit: cover;
+  transform: scale(4);
+  transform-origin: 0 0;
+}
+
+.music-backdrop::after {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(color-mix(in srgb, var(--bg) 25%, transparent), color-mix(in srgb, var(--bg) 55%, transparent));
+  content: "";
+}
+
+.music-top {
+  position: relative;
+}
+
+.music-top .name {
+  color: var(--dim);
+  font-size: var(--text-sub);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.music-body {
+  position: relative;
+  display: grid;
+  grid-area: 2 / 1;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: safe center;
+  justify-items: center;
+  gap: clamp(20px, 5dvh, 44px);
+  min-height: 0;
+  padding: 4px calc(var(--safe-right) + 28px) calc(var(--safe-bottom) + 20px) calc(var(--safe-left) + 28px);
+  overflow-y: auto;
+}
+
+/* Paused, the cover steps back a little. */
+.music-cover-wrap {
+  width: min(400px, 100%, max(140px, 100dvh - 400px - var(--safe-top) - var(--safe-bottom)));
+  transition: transform var(--move) var(--ease);
+}
+
+.music-screen.paused .music-cover-wrap {
+  transform: scale(0.94);
+}
+
+.music-cover-box {
+  position: relative;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: var(--radius);
+  background: var(--raised);
+}
+
+/* An edge for dark covers on a dark screen. */
+.music-cover-box::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--line);
+  pointer-events: none;
+}
+
+.has-cover .music-cover-box {
+  box-shadow: var(--lift);
+}
+
+.music-cover {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.music-cover-tile {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  color: var(--dim);
+}
+
+.music-cover-tile svg {
+  width: 28%;
+  height: 28%;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.25;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.music-meta-panel {
+  display: grid;
+  gap: 12px;
+  width: min(400px, 100%);
+}
+
+.music-headings {
+  min-width: 0;
+}
+
+.music-title {
+  margin: 0;
+  font: 600 var(--text-title)/1.2 var(--sans);
+  letter-spacing: -0.025em;
+}
+
+.music-subtitle {
+  display: -webkit-box;
+  margin: 4px 0 0;
+  overflow: hidden;
+  color: var(--dim);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+
+.player-resume-chip.inline {
+  position: static;
+  justify-self: start;
+  background: var(--raised);
+  transform: none;
+}
+
+.music-scrub-block .player-times {
+  margin-top: -10px;
+}
+
+.music-transport {
+  display: grid;
+  grid-template-columns: 44px 56px 72px 56px 44px;
+  align-items: center;
+  justify-content: space-between;
+  margin: 4px -10px 0;
+}
+
+.music-transport-slot {
+  display: grid;
+  place-items: center;
+}
+
+.viewer .btn.icon.music-mode-btn {
+  width: 44px;
+  height: 44px;
+  color: var(--dim);
+}
+
+.viewer .btn.icon.music-mode-btn.active {
+  color: var(--accent);
+}
+
+/* A dot as well, for an accent that is ink. */
+.music-mode-btn.active::after {
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 50%;
+  background: currentColor;
+  content: "";
+}
+
+.viewer .btn.icon.music-ctl-btn {
+  width: 56px;
+  height: 56px;
+}
+
+.music-ctl-btn::before {
+  width: 52px;
+  height: 52px;
+}
+
+.viewer .btn.icon.music-ctl-btn svg {
+  width: 30px;
+  height: 30px;
+}
+
+.viewer .btn.icon.music-play-btn {
+  width: 72px;
+  height: 72px;
+  background-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.music-play-btn::before {
+  display: none;
+}
+
+@media (hover: hover) {
+  .viewer .btn.icon.music-play-btn:hover {
+    background-color: color-mix(in srgb, var(--accent) 88%, var(--bg));
+  }
+}
+
+.viewer .btn.icon.music-play-btn:active {
+  background-color: color-mix(in srgb, var(--accent) 78%, var(--bg));
+}
+
+.viewer .btn.icon.music-play-btn svg {
+  width: 32px;
+  height: 32px;
+}
+
+.music-spinner,
+.mini-player-spinner {
+  width: 26px;
+  height: 26px;
+  border: 3px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: legion-spin 0.8s linear infinite;
+}
+
+.music-vol-row .player-vol {
+  display: flex;
+  margin-inline-start: -10px;
+}
+
+.music-vol-row .player-vol-slider {
+  flex: 1;
+}
+
+@media (max-width: 359px) {
+  .music-body {
+    padding-inline: calc(var(--safe-left) + 20px) calc(var(--safe-right) + 20px);
+  }
+
+  .music-transport {
+    margin-inline: -6px;
+  }
+}
+
+@media (orientation: portrait) and (min-width: 600px) {
+  .music-cover-wrap {
+    width: min(480px, 100%, max(140px, 100dvh - 400px - var(--safe-top) - var(--safe-bottom)));
+  }
+
+  .music-meta-panel {
+    width: min(480px, 100%);
+  }
+}
+
+/* Cover and controls side by side: a computer, or a tablet or phone on its side. */
+@media (orientation: landscape) and (min-width: 540px) {
+  .music-body {
+    grid-template-columns: auto minmax(260px, 400px);
+    align-items: center;
+    justify-content: center;
+    gap: clamp(28px, 6vw, 88px);
+  }
+
+  .music-cover-wrap {
+    width: min(520px, 42vw, 64dvh, 100vw - 360px);
+  }
+}
+
+@media (orientation: landscape) and (max-height: 500px) {
+  .music-top {
+    padding-block: var(--safe-top) 0;
+  }
+
+  .music-body {
+    padding-top: 0;
+    padding-bottom: calc(var(--safe-bottom) + 12px);
+  }
+
+  .music-cover-wrap {
+    width: min(42vw, 100vw - 360px, 100dvh - 72px - var(--safe-bottom));
+  }
+
+  .music-meta-panel {
+    gap: 2px;
+  }
+
+  .music-title {
+    font-size: var(--text-heading);
+  }
+
+  .music-subtitle {
+    -webkit-line-clamp: 1;
+  }
+}
+
+/* ── Small player ───────────────────────────────────────────────────────────────────────────── */
+
+.app-audio-host {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.mini-player {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  grid-area: mini;
+  align-items: center;
+  gap: 4px;
+  min-height: 56px;
+  padding: 0 6px 0 8px;
+  background: var(--surface);
+  touch-action: pan-x;
+  transition: transform var(--quick) ease, opacity var(--quick) ease;
+}
+
+.mini-player.dragging {
+  transition: none;
+}
+
+.app.standalone .mini-player {
+  min-height: calc(56px + max(0px, var(--safe-bottom) - var(--ime-inset-bottom, 0px)));
+  padding-bottom: max(0px, var(--safe-bottom) - var(--ime-inset-bottom, 0px));
+}
+
+.mini-player-progress {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  overflow: hidden;
+  background: var(--line);
+  pointer-events: none;
+}
+
+.mini-player-progress i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transform: scaleX(0);
+  transform-origin: left center;
+}
+
+.mini-player-open {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  min-height: 48px;
+  padding: 0 8px 0 4px;
+  border: 0;
+  border-radius: var(--radius);
+  background: none;
+  text-align: start;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--quick) ease;
+}
+
+@media (hover: hover) {
+  .mini-player-open:hover {
+    background-color: var(--raised);
+  }
+}
+
+.mini-player-open:active {
+  background-color: var(--press-surface);
+  transition-duration: 0ms;
+}
+
+.mini-player-open:focus-visible {
+  outline-offset: -2px;
+}
+
+.mini-player-cover {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  overflow: hidden;
+  border-radius: var(--radius-s);
+  background: var(--raised);
+}
+
+.mini-player-cover img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.mini-player-cover-tile {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  color: var(--dim);
+}
+
+.mini-player-cover-tile svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.mini-player-meta {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  line-height: 1.3;
+}
+
+.mini-player-title {
+  display: block;
+  overflow: hidden;
+  font-weight: 500;
+}
+
+.mini-player-artist {
+  display: block;
+  overflow: hidden;
+  color: var(--dim);
+  font-size: var(--text-sub);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mini-player-actions {
+  display: flex;
+  flex: none;
+}
+
+.btn.icon.mini-player-btn {
+  width: 44px;
+  height: 44px;
+}
+
+/* The title needs the room more than a button that does nothing. */
+@media (max-width: 300px) {
+  .mini-player-btn:disabled {
+    display: none;
+  }
+}
+
+.mini-player-spinner {
+  width: 20px;
+  height: 20px;
+  border-width: 2px;
+}
+
+/* A finger swipes the bar away. A mouse and a keyboard get a button. */
+.btn.icon.mini-player-close {
+  color: var(--dim);
+}
+
+@media (hover: none) {
+  .mini-player-close {
+    display: none;
+  }
+}
+
+@container shell (min-width: 820px) {
+  .mini-player {
+    padding-inline: 20px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .player-resume-btn:active,
+  .row.missing:active,
+  .tile.missing:active,
+  .sheet button.row:active {
+    transform: none;
+  }
+}

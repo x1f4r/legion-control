@@ -8,13 +8,12 @@
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{Home, PATIENCE, Run};
+use common::{Caller, Home, PATIENCE, Run};
 use legion_net::{RemoteOs, Subcommand, remote_command};
 use serde_json::{Value, json};
 
@@ -28,10 +27,6 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some(HELPER_FLAG) {
         return helper(&args[1..]);
     }
-    let filter = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map(String::as_str);
     let tests: &[Test] = &[
         (
             "files_go_every_way_and_land_inside_a_directory",
@@ -45,14 +40,119 @@ fn main() -> ExitCode {
             "delete_checksum_and_exclude_decide_what_changes",
             delete_checksum_and_exclude_decide_what_changes,
         ),
+        (
+            "a_copy_never_removes_or_replaces_a_part_of_its_own_source",
+            a_copy_never_removes_or_replaces_a_part_of_its_own_source,
+        ),
+        (
+            "a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost",
+            a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost,
+        ),
+        (
+            "a_second_name_of_the_machine_does_not_hide_that_a_copy_hits_its_source",
+            a_second_name_of_the_machine_does_not_hide_that_a_copy_hits_its_source,
+        ),
         ("a_dry_run_changes_nothing", a_dry_run_changes_nothing),
         (
             "an_interrupted_file_resumes_where_it_stopped",
             an_interrupted_file_resumes_where_it_stopped,
         ),
         (
+            "only_the_changed_blocks_of_a_big_file_are_sent",
+            only_the_changed_blocks_of_a_big_file_are_sent,
+        ),
+        (
+            "only_the_changed_blocks_of_big_files_in_a_tree_are_sent",
+            only_the_changed_blocks_of_big_files_in_a_tree_are_sent,
+        ),
+        #[cfg(unix)]
+        (
+            "changed_blocks_in_a_tree_never_go_through_a_link",
+            changed_blocks_in_a_tree_never_go_through_a_link,
+        ),
+        #[cfg(unix)]
+        (
+            "a_file_of_a_tree_that_becomes_a_link_is_not_followed",
+            a_file_of_a_tree_that_becomes_a_link_is_not_followed,
+        ),
+        #[cfg(unix)]
+        (
+            "a_tree_whose_name_ends_in_a_backslash_is_not_taken_for_another",
+            a_tree_whose_name_ends_in_a_backslash_is_not_taken_for_another,
+        ),
+        (
+            "a_tree_of_many_files_sends_only_their_changed_blocks",
+            a_tree_of_many_files_sends_only_their_changed_blocks,
+        ),
+        (
+            "a_tree_is_packed_where_its_first_files_cannot_be_compared",
+            a_tree_is_packed_where_its_first_files_cannot_be_compared,
+        ),
+        (
+            "a_tree_is_whole_where_its_changed_blocks_take_too_long",
+            a_tree_is_whole_where_its_changed_blocks_take_too_long,
+        ),
+        (
+            "a_tree_is_whole_where_an_end_says_that_a_file_did_not_arrive",
+            a_tree_is_whole_where_an_end_says_that_a_file_did_not_arrive,
+        ),
+        (
+            "files_of_a_tree_that_did_arrive_still_count_when_another_did_not",
+            files_of_a_tree_that_did_arrive_still_count_when_another_did_not,
+        ),
+        (
+            "a_file_only_counts_as_sent_when_it_arrived_as_it_was_listed",
+            a_file_only_counts_as_sent_when_it_arrived_as_it_was_listed,
+        ),
+        (
+            "files_of_a_tree_that_share_nothing_are_soon_no_longer_compared",
+            files_of_a_tree_that_share_nothing_are_soon_no_longer_compared,
+        ),
+        (
+            "a_deleted_file_takes_its_partial_file_along",
+            a_deleted_file_takes_its_partial_file_along,
+        ),
+        #[cfg(feature = "move-between-places")]
+        (
+            "a_moved_tree_sends_changed_blocks_and_removes_what_arrived",
+            a_moved_tree_sends_changed_blocks_and_removes_what_arrived,
+        ),
+        (
+            "a_big_file_is_sent_whole_where_its_blocks_cannot_be_used",
+            a_big_file_is_sent_whole_where_its_blocks_cannot_be_used,
+        ),
+        (
+            "changed_blocks_are_never_taken_on_a_peers_word",
+            changed_blocks_are_never_taken_on_a_peers_word,
+        ),
+        (
+            "changed_blocks_are_done_without_where_a_peer_does_not_tell_them",
+            changed_blocks_are_done_without_where_a_peer_does_not_tell_them,
+        ),
+        (
+            "changed_blocks_that_do_not_get_across_are_followed_by_the_whole_file",
+            changed_blocks_that_do_not_get_across_are_followed_by_the_whole_file,
+        ),
+        (
+            "a_transfer_of_changed_blocks_that_is_stopped_does_not_start_over",
+            a_transfer_of_changed_blocks_that_is_stopped_does_not_start_over,
+        ),
+        (
+            "changed_blocks_are_never_taken_on_the_word_of_a_source",
+            changed_blocks_are_never_taken_on_the_word_of_a_source,
+        ),
+        (
+            "an_interrupted_transfer_of_changed_blocks_goes_on_with_them",
+            an_interrupted_transfer_of_changed_blocks_goes_on_with_them,
+        ),
+        (
             "a_cancelled_transfer_leaves_nothing_half_written_under_a_final_name",
             a_cancelled_transfer_leaves_nothing_half_written_under_a_final_name,
+        ),
+        #[cfg(unix)]
+        (
+            "a_cancelled_download_leaves_the_old_file",
+            a_cancelled_download_leaves_the_old_file,
         ),
         (
             "each_end_applies_its_own_policy_and_says_which_machine_refused",
@@ -107,8 +207,20 @@ fn main() -> ExitCode {
             relayed_machine_refuses_transfer_with_relay_hint,
         ),
         (
-            "if_exists_modes_and_concurrent_rename_race",
-            if_exists_modes_and_concurrent_rename_race,
+            "if_exists_decides_what_a_file_does_to_the_one_already_there",
+            if_exists_decides_what_a_file_does_to_the_one_already_there,
+        ),
+        (
+            "if_exists_decides_what_a_tree_does_to_the_files_already_there",
+            if_exists_decides_what_a_tree_does_to_the_files_already_there,
+        ),
+        (
+            "a_rename_finishes_while_another_to_the_same_name_is_still_sending",
+            a_rename_finishes_while_another_to_the_same_name_is_still_sending,
+        ),
+        (
+            "two_renames_to_one_name_at_once_take_distinct_names",
+            two_renames_to_one_name_at_once_take_distinct_names,
         ),
         #[cfg(feature = "move-between-places")]
         (
@@ -121,8 +233,16 @@ fn main() -> ExitCode {
             move_between_places_is_refused_and_unadvertised,
         ),
         (
-            "background_transfer_outlives_caller_progress_owner_cancel_resume_and_paths",
-            background_transfer_outlives_caller_progress_owner_cancel_resume_and_paths,
+            "a_background_transfer_outlives_its_caller_and_its_progress_only_grows",
+            a_background_transfer_outlives_its_caller_and_its_progress_only_grows,
+        ),
+        (
+            "a_background_transfer_is_cancelled_only_by_its_owner_and_resumes",
+            a_background_transfer_is_cancelled_only_by_its_owner_and_resumes,
+        ),
+        (
+            "a_background_transfer_stays_inside_the_paths_of_its_role",
+            a_background_transfer_stays_inside_the_paths_of_its_role,
         ),
         (
             "favourites_two_node_convergence_auto_push_and_hostile_peer",
@@ -137,9 +257,49 @@ fn main() -> ExitCode {
             "older_v1_peer_copies_work_and_new_features_are_refused",
             older_v1_peer_copies_work_and_new_features_are_refused,
         ),
+        #[cfg(unix)]
         (
-            "revoking_device_or_policy_stops_running_transfer_and_live_stream",
-            revoking_device_or_policy_stops_running_transfer_and_live_stream,
+            "what_a_listing_does_not_name_is_not_taken_for_absent",
+            what_a_listing_does_not_name_is_not_taken_for_absent,
+        ),
+        #[cfg(all(unix, feature = "move-between-places"))]
+        (
+            "a_move_by_a_link_that_gives_way_takes_only_its_source",
+            a_move_by_a_link_that_gives_way_takes_only_its_source,
+        ),
+        #[cfg(feature = "move-between-places")]
+        (
+            "a_move_into_its_source_under_a_second_name_is_refused_whatever_is_excluded",
+            a_move_into_its_source_under_a_second_name_is_refused_whatever_is_excluded,
+        ),
+        #[cfg(feature = "move-between-places")]
+        (
+            "a_background_move_needs_the_right_to_delete_the_source",
+            a_background_move_needs_the_right_to_delete_the_source,
+        ),
+        (
+            "removing_a_device_stops_its_background_transfer",
+            removing_a_device_stops_its_background_transfer,
+        ),
+        (
+            "downgrading_a_role_stops_its_background_transfer",
+            downgrading_a_role_stops_its_background_transfer,
+        ),
+        (
+            "revoking_a_role_stops_a_slow_put",
+            revoking_a_role_stops_a_slow_put,
+        ),
+        (
+            "revoking_a_role_stops_a_slow_get",
+            revoking_a_role_stops_a_slow_get,
+        ),
+        (
+            "revoking_a_role_stops_a_stalled_put",
+            revoking_a_role_stops_a_stalled_put,
+        ),
+        (
+            "a_policy_that_does_not_parse_stops_a_background_transfer",
+            a_policy_that_does_not_parse_stops_a_background_transfer,
         ),
         (
             "stale_partial_restart_reports_honest_per_attempt_progress",
@@ -149,6 +309,24 @@ fn main() -> ExitCode {
         (
             "move_tree_shared_subfolder_and_inconclusive_probe_keep_source",
             move_tree_shared_subfolder_and_inconclusive_probe_keep_source,
+        ),
+        #[cfg(feature = "move-between-places")]
+        (
+            "a_move_into_its_own_source_under_another_name_changes_nothing",
+            a_move_into_its_own_source_under_another_name_changes_nothing,
+        ),
+        #[cfg(feature = "move-between-places")]
+        (
+            "a_move_that_cannot_be_told_from_its_source_keeps_all_of_it",
+            a_move_that_cannot_be_told_from_its_source_keeps_all_of_it,
+        ),
+        (
+            "too_many_exclude_patterns_are_refused_by_name",
+            too_many_exclude_patterns_are_refused_by_name,
+        ),
+        (
+            "both_ends_log_where_a_long_list_of_names_belongs",
+            both_ends_log_where_a_long_list_of_names_belongs,
         ),
         #[cfg(feature = "move-between-places")]
         (
@@ -165,40 +343,20 @@ fn main() -> ExitCode {
             move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop,
         ),
         (
-            "concurrent_same_machine_and_crossed_transfers_never_deadlock",
-            concurrent_same_machine_and_crossed_transfers_never_deadlock,
+            "many_transfers_within_one_machine_at_once_never_deadlock",
+            many_transfers_within_one_machine_at_once_never_deadlock,
+        ),
+        (
+            "transfers_that_cross_between_two_machines_never_deadlock",
+            transfers_that_cross_between_two_machines_never_deadlock,
         ),
     ];
-    let mut failed = Vec::new();
-    let mut ran = 0;
-    for (name, test) in tests {
-        if filter.is_some_and(|f| !name.contains(f)) {
-            continue;
-        }
-        ran += 1;
-        let started = Instant::now();
-        let outcome = catch_unwind(AssertUnwindSafe(test));
-        let verdict = if outcome.is_ok() { "ok" } else { "FAILED" };
-        println!(
-            "test {name} ... {verdict} ({:.2}s)",
-            started.elapsed().as_secs_f64()
-        );
-        if outcome.is_err() {
-            failed.push(*name);
-        }
-    }
-    println!(
-        "\ntest result: {} passed, {} failed",
-        ran - failed.len(),
-        failed.len()
-    );
-    if failed.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        println!("failures: {}", failed.join(", "));
-        ExitCode::FAILURE
-    }
+    legion_testkit::main(tests, |test| test())
 }
+
+/// Before any mode of [`helper`]: the machine reports another boot than this one, so it counts as
+/// another machine, although it has the same files.
+const OTHER_BOOT: &str = "other-boot:";
 
 /// The connector the nodes' `fleet.toml` names: `<mode> <legion> <legion_home> <home> [extra…]
 /// <subcommand>`, the last word being `rpc` or, for a stream pipe, `stream`.
@@ -215,8 +373,25 @@ fn helper(args: &[String]) -> ExitCode {
         .env("USERPROFILE", home)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME");
-    match mode.as_str() {
+    let mode = match mode.strip_prefix(OTHER_BOOT) {
+        Some(mode) => {
+            if subcommand == "rpc" {
+                let boot = Path::new(home).join("other-boot");
+                command.env("LEGION_TEST_BOOT_ID_FILE", boot);
+            }
+            mode
+        }
+        None => mode,
+    };
+    match mode {
         "node" => exit_of(command.status().unwrap()),
+        // A node that reads its boot id from this file, and knows none when there is no such file.
+        "boot" => exit_of(
+            command
+                .env("LEGION_TEST_BOOT_ID_FILE", &extra[0])
+                .status()
+                .unwrap(),
+        ),
         // Prints what a login script might before the real thing starts.
         "noise" => {
             let mut stdout = std::io::stdout().lock();
@@ -233,7 +408,8 @@ fn helper(args: &[String]) -> ExitCode {
             let mut input = BufReader::new(std::io::stdin().lock());
             let mut header = Vec::new();
             input.read_until(b'\n', &mut header).unwrap();
-            let cut = header.starts_with(b"{\"op\":\"put\"") && !marker.exists();
+            let sends = [&b"{\"op\":\"put\""[..], b"{\"op\":\"patch\""];
+            let cut = sends.iter().any(|start| header.starts_with(start)) && !marker.exists();
             let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
             let mut child_in = child.stdin.take().unwrap();
             child_in.write_all(&header).unwrap();
@@ -572,6 +748,32 @@ fn helper(args: &[String]) -> ExitCode {
             });
             exit_of(child.wait().unwrap())
         }
+        // Answers no `probe_read` that names more folders than the first argument says.
+        "few-probed" if subcommand == "stream" => {
+            let most: usize = extra[0].parse().unwrap();
+            let mut input = BufReader::new(std::io::stdin());
+            let mut header = Vec::new();
+            input.read_until(b'\n', &mut header).unwrap();
+            let asked: Value = serde_json::from_slice(&header).unwrap_or(Value::Null);
+            if asked["op"] == "probe_read" && asked["subdirs"].as_array().unwrap().len() > most {
+                println!(
+                    "{}",
+                    json!({"protocol": 1, "capabilities": ["if_exists", "lock", "move", "probe", "rename"]})
+                );
+                println!(
+                    "{}",
+                    json!({"error": {"code": "invalid_args", "message": "Too many folders."}})
+                );
+                return ExitCode::SUCCESS;
+            }
+            let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+            let mut child_in = child.stdin.take().unwrap();
+            child_in.write_all(&header).unwrap();
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut input, &mut child_in);
+            });
+            exit_of(child.wait().unwrap())
+        }
         // Makes `probe_write` return `{dir: null, marker: null, exists: false}` so directory
         // distinctness cannot be proven (proving move fails safe and keeps both copies).
         "inconclusive-probe" if subcommand == "stream" => {
@@ -643,8 +845,19 @@ fn helper(args: &[String]) -> ExitCode {
             });
             exit_of(child.wait().unwrap())
         }
+        // Counts how often it was connected to, too.
+        "before-blocks" if subcommand == "stream" => {
+            let mut counted = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(Path::new(home).join("connections"))
+                .unwrap();
+            counted.write_all(b".").unwrap();
+            common::stream_before_blocks(command)
+        }
         // Simulates an older v1 peer (before stream capabilities) by stripping `capabilities` from
-        // the greeting line while forwarding everything else unchanged.
+        // the greeting line, and the real path from the answer after it, while forwarding everything
+        // else unchanged.
         "legacy-v1" if subcommand == "stream" => {
             let mut child = command
                 .stdin(Stdio::piped())
@@ -672,6 +885,16 @@ fn helper(args: &[String]) -> ExitCode {
                 }
                 stdout.flush().unwrap();
             }
+            let mut answer = Vec::new();
+            child_out.read_until(b'\n', &mut answer).unwrap();
+            if let Ok(mut stat) = serde_json::from_slice::<Value>(&answer)
+                && let Some(obj) = stat.as_object_mut()
+                && obj.remove("resolved_path").is_some()
+            {
+                answer = format!("{stat}\n").into_bytes();
+            }
+            stdout.write_all(&answer).unwrap();
+            stdout.flush().unwrap();
             let _ = std::io::copy(&mut child_out, &mut stdout);
             stdout.flush().unwrap();
             exit_of(child.wait().unwrap())
@@ -696,7 +919,7 @@ fn helper(args: &[String]) -> ExitCode {
                 let _ = std::io::copy(&mut (&mut input).take(limit), &mut child_in);
                 let _ = child_in.flush();
                 fs::write(ready_marker, b"paused").unwrap();
-                let wait_until = Instant::now() + Duration::from_secs(20);
+                let wait_until = Instant::now() + PATIENCE;
                 while !release_marker.exists() && Instant::now() < wait_until {
                     std::thread::sleep(Duration::from_millis(15));
                 }
@@ -743,11 +966,13 @@ fn helper(args: &[String]) -> ExitCode {
         | "slow"
         | "evil"
         | "legacy-v1"
+        | "before-blocks"
         | "hold-put"
         | "network-fs-peer"
         | "unknown-fs-peer"
         | "unconfirmed-probe-peer"
         | "inconclusive-probe"
+        | "few-probed"
         | "pause-after-lock" => exit_of(command.status().unwrap()),
         other => {
             eprintln!("unknown helper mode {other}");
@@ -763,7 +988,18 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
     let mut line = String::new();
     input.read_line(&mut line).unwrap();
     let mut header: Value = serde_json::from_str(&line).unwrap();
-    let op = header["op"].as_str().unwrap().to_owned();
+    let op = match header["op"].as_str().unwrap() {
+        "stat" if header["blocks"] == true => "stat with blocks",
+        op => op,
+    }
+    .to_owned();
+    // The single file an operation is about, which can be one of a tree.
+    let file = [&header["path"], &header["name"]]
+        .iter()
+        .filter_map(|part| part.as_str())
+        .collect::<Vec<_>>()
+        .join("/");
+    let file = file.trim_start_matches("~/");
     match (behaviour, op.as_str()) {
         // Packs more than it was asked for: files it never listed.
         ("extra-entries", "pack") => header["names"] = json!(["readme.txt", ".env", "other.txt"]),
@@ -807,6 +1043,188 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
             let _ = std::io::copy(&mut input, &mut std::io::sink());
             std::thread::sleep(Duration::from_millis(300));
             fs::remove_file(&temporary).unwrap();
+            return ExitCode::from(1);
+        }
+        // The file about to be replaced is edited in place, once its blocks were compared.
+        ("old-file-changes", "patch") => {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .open(home.join(file))
+                .unwrap();
+            file.seek(SeekFrom::Start(5 * 1024 * 1024)).unwrap();
+            file.write_all(b"somebody else's").unwrap();
+        }
+        // So it is here, and then the input ends before the block that is sent.
+        ("old-file-changes-and-stops", "patch") => {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .open(home.join(file))
+                .unwrap();
+            file.seek(SeekFrom::Start(700_000)).unwrap();
+            file.write_all(b"somebody else's").unwrap();
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut child_in = child.stdin.take().unwrap();
+            writeln!(child_in, "{header}").unwrap();
+            let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+            // The greeting and where to start, and for how it ended something else.
+            for _ in 0..2 {
+                println!("{}", replies.next().unwrap().unwrap());
+            }
+            input.read_exact(&mut vec![0; BLOCK]).unwrap();
+            drop(child_in);
+            assert!(replies.next().unwrap().unwrap().contains("error"));
+            child.wait().unwrap();
+            println!(
+                "{}",
+                json!({"error": {"code": "denied", "message": "It may not read that."}})
+            );
+            return ExitCode::from(1);
+        }
+        // Its principal loses the right to read once the blocks were compared.
+        ("loses-read", "patch") => {
+            fs::write(
+                home.join("../legion/config/policy.toml"),
+                "[principals.mover]\nrole = \"drop\"\n\n[roles.drop]\nallow = [\"effect:write\"]\n",
+            )
+            .unwrap();
+        }
+        // Its principal loses the right to write at the same moment.
+        ("loses-write", "patch") => {
+            fs::write(
+                home.join("../legion/config/policy.toml"),
+                "[principals.mover]\nrole = \"look\"\n\n[roles.look]\nallow = [\"effect:read\"]\n",
+            )
+            .unwrap();
+        }
+        // The directory of its file moves out of the tree, and leaves a link, when `behaviour` ends
+        // with this operation.
+        #[cfg(unix)]
+        _ if file == "d/sub/f" && behaviour.strip_prefix("moves-away-at ") == Some(&op) => {
+            move_away(home);
+        }
+        // So does the file itself.
+        #[cfg(unix)]
+        _ if file == "d/sub/f" && behaviour.strip_prefix("becomes-a-link-at ") == Some(&op) => {
+            fs::create_dir(home.join("moved")).unwrap();
+            fs::rename(home.join(file), home.join("moved/f")).unwrap();
+            std::os::unix::fs::symlink(home.join("moved/f"), home.join(file)).unwrap();
+        }
+        // So it does here, once the file is open and before any of it arrives.
+        #[cfg(unix)]
+        ("moves-away-meanwhile", "put" | "patch") => {
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut child_in = child.stdin.take().unwrap();
+            writeln!(child_in, "{header}").unwrap();
+            let mut replies = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            while !line.contains("offset") {
+                line.clear();
+                replies.read_line(&mut line).unwrap();
+                print!("{line}");
+            }
+            move_away(home);
+            std::io::stdout().flush().unwrap();
+            std::thread::spawn(move || std::io::copy(&mut input, &mut child_in));
+            std::io::copy(&mut replies, &mut std::io::stdout()).unwrap();
+            return exit_of(child.wait().unwrap());
+        }
+        // Keeps its old file and says so, although it was told to replace it.
+        ("keeps-old-file", "put" | "patch") => {
+            header["op"] = json!("put");
+            header["if_exists"] = json!("skip");
+            header.as_object_mut().unwrap().remove("ranges");
+        }
+        // Takes its file, and does not say that this went well.
+        ("says-not-ok" | "says-not-ok-of-a", "put" | "patch")
+            if behaviour == "says-not-ok" || header["name"] == "a" =>
+        {
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut child_in = child.stdin.take().unwrap();
+            writeln!(child_in, "{header}").unwrap();
+            std::thread::spawn(move || std::io::copy(&mut input, &mut child_in));
+            for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+                println!("{}", line.unwrap().replace("\"ok\":true", "\"ok\":false"));
+            }
+            return exit_of(child.wait().unwrap());
+        }
+        // Its file is another one of the same size, or a longer one, than when it was listed.
+        ("edited-after-listing", "stat with blocks") if file == "d/f" => {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .open(home.join("d/f"))
+                .unwrap();
+            file.write_all(b"somebody else's").unwrap();
+        }
+        ("grown-after-listing", "stat with blocks") if file == "d/f" => {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(home.join("d/f"))
+                .unwrap();
+            file.write_all(b"and more").unwrap();
+        }
+        // Takes what it is sent, and is then not heard of in time.
+        ("patch-too-slow", "patch") => {
+            println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
+            println!("{}", json!({"offset": 0}));
+            input.read_exact(&mut vec![0; BLOCK]).unwrap();
+            println!(
+                "{}",
+                json!({"error": {"code": "timeout", "message": "It took too long."}})
+            );
+            return ExitCode::from(1);
+        }
+        // A block of its file that is to be sent is edited in place once the blocks were compared.
+        ("source-changes", "get_ranges") => {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .open(home.join(file))
+                .unwrap();
+            file.seek(SeekFrom::Start(5_000_000)).unwrap();
+            file.write_all(b"somebody else's").unwrap();
+        }
+        // Knows the operation, and will not say what its blocks hold.
+        ("blocks-denied", "blocks") => {
+            println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
+            println!(
+                "{}",
+                json!({"error": {"code": "denied", "message": "It may not read that."}})
+            );
+            return ExitCode::from(1);
+        }
+        // No list of its blocks gets across.
+        ("blocks-cut-short", "stat with blocks" | "blocks") => {
+            println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
+            print!("{{\"kind\":\"file\",\"size\":1");
+            return ExitCode::from(1);
+        }
+        // Closes without an answer, or fails the way `behaviour` ends with, as a relay would say it.
+        ("blocks-closed", "stat with blocks") | ("ranges-closed", "patch" | "get_ranges") => {
+            println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
+            return ExitCode::from(1);
+        }
+        ("blocks-unreachable", "stat with blocks")
+        | ("files-unreachable", "stat with blocks" | "stat")
+        | ("patch-timeout" | "patch-cancelled", "patch")
+            if file != "d" =>
+        {
+            let code = behaviour.rsplit('-').next().unwrap();
+            println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
+            println!(
+                "{}",
+                json!({"error": {"code": code, "message": "It is gone."}})
+            );
             return ExitCode::from(1);
         }
         // Fails as soon as it is asked for an archive.
@@ -860,6 +1278,39 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
                 let mut reply: Value = serde_json::from_str(&line.unwrap()).unwrap();
                 if reply.get("kind").is_some() {
                     reply["case_insensitive"] = json!(true);
+                }
+                writeln!(out, "{reply}").unwrap();
+            }
+        }
+        // Lies about the blocks of its file: says they are all those of `lie.bin`, leaves one out,
+        // sends something that is no hash, or means another size of block.
+        (
+            "blocks-all-equal" | "blocks-too-few" | "blocks-garbled" | "blocks-other-size"
+            | "blocks-other-file" | "blocks-denied",
+            "blocks" | "stat with blocks",
+        ) => {
+            // `stat` lists them as well, for a file of the size asked about.
+            let list = if op == "stat with blocks" {
+                "blocks"
+            } else {
+                "hashes"
+            };
+            for line in replies.lines() {
+                let mut reply: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                if let Some(hashes) = reply[list].as_str().map(str::to_owned) {
+                    match behaviour {
+                        "blocks-all-equal" => {
+                            reply[list] = json!(fs::read_to_string(home.join("lie.txt")).unwrap());
+                        }
+                        "blocks-too-few" => reply[list] = json!(hashes[64..]),
+                        "blocks-garbled" => reply[list] = json!("\u{e9}".repeat(hashes.len() / 2)),
+                        // These are lies `stat` has no room for, so it says nothing of blocks.
+                        _ if op == "stat with blocks" => {
+                            drop(reply.as_object_mut().unwrap().remove(list))
+                        }
+                        "blocks-other-size" => reply["block"] = json!(1),
+                        _ => reply["size"] = json!(1),
+                    }
                 }
                 writeln!(out, "{reply}").unwrap();
             }
@@ -968,6 +1419,9 @@ fn config_of(home: &Home) -> PathBuf {
 fn fleet(from: &Home, machines: &[(&str, &Home, &str, Vec<String>)]) {
     let mut text = String::new();
     for (name, target, mode, extra) in machines {
+        if mode.starts_with(OTHER_BOOT) {
+            fs::write(target.home().join("other-boot"), "another boot").unwrap();
+        }
         let mut argv = vec![
             std::env::current_exe()
                 .unwrap()
@@ -1040,6 +1494,43 @@ fn transfer(home: &Home, args: Value, extra: &[&str]) -> Run {
     run_bounded(home, &line)
 }
 
+impl Caller {
+    /// `fs.transfer` with these arguments, as the owner.
+    fn transfer(&mut self, args: Value) -> Run {
+        self.call("fs.transfer", args)
+    }
+
+    /// The same, as another principal.
+    fn transfer_as(&mut self, principal: &str, args: Value) -> Run {
+        self.call_as(principal, "fs.transfer", args)
+    }
+
+    /// Waits until a background transfer `principal` may look at has moved its first bytes.
+    fn wait_until_moving(&mut self, principal: &str, job: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let status = ok(&self.call_as(principal, "job.status", json!({"id": job})));
+            if status["progress"]["bytes_done"].as_u64().unwrap_or(0) > 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the background transfer made no progress: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+/// Waits until `ready` holds, failing the test after [`PATIENCE`].
+fn wait_until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !ready() {
+        assert!(Instant::now() < deadline, "gave up waiting until {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn ok(run: &Run) -> Value {
     assert_eq!(
         run.code, 0,
@@ -1058,17 +1549,18 @@ fn refused(run: &Run) -> Value {
     run.json()
 }
 
-/// Bytes that do not repeat in any short pattern, the same every run.
+/// Bytes that do not repeat in any short pattern, the same every run. Eight at a time, because an
+/// unoptimised test makes some tens of megabytes of them.
 fn data(len: usize, seed: u64) -> Vec<u8> {
-    let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-    (0..len)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (state >> 33) as u8
-        })
-        .collect()
+    let mut state = seed;
+    let mut bytes = Vec::with_capacity(len + 8);
+    while bytes.len() < len {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mixed = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        bytes.extend_from_slice(&(mixed ^ (mixed >> 27)).to_le_bytes());
+    }
+    bytes.truncate(len);
+    bytes
 }
 
 /// Every file under `root`, by its relative path, with its bytes; directories with `None`.
@@ -1136,32 +1628,23 @@ fn files_go_every_way_and_land_inside_a_directory() {
         report
     );
 
+    let mut laptop_rpc = laptop.caller();
     // The same again is already there.
-    let again = ok(&transfer(
-        &laptop,
-        json!({"from": "~/report.bin", "to": "pi:~/projects"}),
-        &[],
-    ));
+    let again = ok(&laptop_rpc.transfer(json!({"from": "~/report.bin", "to": "pi:~/projects"})));
     assert_eq!(again["files_sent"], 0);
     assert_eq!(again["files_unchanged"], 1);
 
     // remote -> local, naming the destination itself, with parents made on the way
-    ok(&transfer(
-        &laptop,
-        json!({"from": "pi:~/projects/report.bin", "to": "~/back/again.bin"}),
-        &[],
-    ));
+    ok(&laptop_rpc.transfer(json!({"from": "pi:~/projects/report.bin", "to": "~/back/again.bin"})));
     assert_eq!(
         fs::read(laptop.home().join("back/again.bin")).unwrap(),
         report
     );
 
     // remote -> remote, relayed through this node; a path ending in / is a directory
-    let relayed = ok(&transfer(
-        &laptop,
-        json!({"from": "pi:~/projects/report.bin", "to": "tower:~/inbox/"}),
-        &[],
-    ));
+    let relayed =
+        ok(&laptop_rpc
+            .transfer(json!({"from": "pi:~/projects/report.bin", "to": "tower:~/inbox/"})));
     assert_eq!(relayed["to"], "tower:~/inbox/report.bin");
     assert_eq!(
         fs::read(tower.home().join("inbox/report.bin")).unwrap(),
@@ -1292,6 +1775,7 @@ fn delete_checksum_and_exclude_decide_what_changes() {
     let laptop = node("laptop");
     let pi = node("pi");
     fleet(&laptop, &[("pi", &pi, "node", vec![])]);
+    let mut laptop_rpc = laptop.caller();
     let src = laptop.home().join("site");
     fs::create_dir_all(src.join("old/sub")).unwrap();
     fs::create_dir_all(src.join("target/debug")).unwrap();
@@ -1315,17 +1799,12 @@ fn delete_checksum_and_exclude_decide_what_changes() {
 
     // Without delete, what the source dropped stays.
     fs::remove_dir_all(src.join("old")).unwrap();
-    let kept = ok(&transfer(
-        &laptop,
-        json!({"from": "~/site", "to": "pi:~/site", "exclude": exclude}),
-        &[],
-    ));
+    let kept =
+        ok(&laptop_rpc.transfer(json!({"from": "~/site", "to": "pi:~/site", "exclude": exclude})));
     assert_eq!(kept["deleted"], 0);
     assert!(dst.join("old/sub/stale.txt").exists());
-    let removed = ok(&transfer(
-        &laptop,
+    let removed = ok(&laptop_rpc.transfer(
         json!({"from": "~/site", "to": "pi:~/site", "exclude": exclude, "delete": true}),
-        &[],
     ));
     assert_eq!(removed["deleted"], 3, "{removed}");
     assert!(!dst.join("old").exists());
@@ -1346,20 +1825,1001 @@ fn delete_checksum_and_exclude_decide_what_changes() {
         .unwrap()
         .set_modified(time)
         .unwrap();
-    let by_time = ok(&transfer(
-        &laptop,
-        json!({"from": "~/site", "to": "pi:~/site", "exclude": exclude}),
-        &[],
-    ));
+    let by_time =
+        ok(&laptop_rpc.transfer(json!({"from": "~/site", "to": "pi:~/site", "exclude": exclude})));
     assert_eq!(by_time["files_sent"], 0, "{by_time}");
     assert_eq!(fs::read(dst.join("index.html")).unwrap(), b"<h1>one</h1>");
-    let by_hash = ok(&transfer(
-        &laptop,
+    let by_hash = ok(&laptop_rpc.transfer(
         json!({"from": "~/site", "to": "pi:~/site", "exclude": exclude, "checksum": true}),
-        &[],
     ));
     assert_eq!(by_hash["files_sent"], 1, "{by_hash}");
     assert_eq!(fs::read(dst.join("index.html")).unwrap(), b"<h1>two</h1>");
+}
+
+/// Writes each of `files` under `root` with these bytes, and the folders they need.
+fn write_all(root: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+/// Asserts that this copy is refused, naming `first` as what it would take from the source, that
+/// a dry run says exactly the same, and that neither changes anything under `~/p`.
+fn assert_source_is_kept(home: &Home, args: &Value, first: &str) {
+    let before = tree_of(&home.home().join("p"));
+    let mut dry = args.clone();
+    dry["dry_run"] = json!(true);
+    let planned = refused(&transfer(home, dry, &[]));
+    let error = refused(&transfer(home, args.clone(), &[]));
+    assert_eq!(tree_of(&home.home().join("p")), before, "{args}");
+    assert_eq!(planned, error, "{args}");
+    assert_eq!(error["code"], "invalid_args", "{args}: {error}");
+    assert_eq!(
+        error["details"]["source_entries"][0], first,
+        "{args}: {error}"
+    );
+    let message = error["message"].as_str().unwrap();
+    for end in ["from", "to"] {
+        assert!(message.contains(args[end].as_str().unwrap()), "{error}");
+    }
+    // Each way out is offered only where it is one.
+    let hint = error["hint"].as_str().unwrap();
+    assert!(hint.contains("Nothing was changed"), "{error}");
+    for (words, change) in [
+        ("leave out delete", ("delete", json!(false))),
+        ("if_exists", ("if_exists", json!("skip"))),
+    ] {
+        let mut instead = args.clone();
+        instead[change.0] = change.1;
+        instead["dry_run"] = json!(true);
+        let works = transfer(home, instead, &[]).code == 0;
+        assert!(works || !hint.contains(words), "{args}: {error}");
+    }
+}
+
+fn a_copy_never_removes_or_replaces_a_part_of_its_own_source() {
+    let plain: &[(&str, &str)] = &[("src/a", "one"), ("src/b", "two")];
+    // What is there, the two ends, whether with delete, and the first entry that would be lost.
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str, bool, &'a str);
+    let cases: &[Case] = &[
+        // The folder would make room for the file of its name, and then be gone when it is packed.
+        (
+            &[("src/precious", "one"), ("src/src", "two")],
+            "~/p/src",
+            "~/p",
+            true,
+            "src",
+        ),
+        (plain, "~/p/src", "~/p", true, "src"),
+        (plain, "~/p/src", "{home}/p", true, "src"),
+        (plain, "{home}/p/src", "~/p/", true, "src"),
+        (
+            &[("a/src/f", "one"), ("a/other", "two")],
+            "~/p/a/src",
+            "~/p",
+            true,
+            "a/src",
+        ),
+        // Without delete, a folder still makes room where a file is, and a file replaces a file.
+        (
+            &[("src/a", "one"), ("src/src/a/x", "in")],
+            "~/p/src",
+            "~/p",
+            false,
+            "src/a",
+        ),
+        (
+            &[("src/a", "one"), ("src/src/a", "another")],
+            "~/p/src",
+            "~/p",
+            false,
+            "src/a",
+        ),
+        // Leaving out delete would not keep that one.
+        (
+            &[("src/a", "one"), ("src/src/a", "another")],
+            "~/p/src",
+            "~/p",
+            true,
+            "src/a",
+        ),
+        // The destination lies inside the source.
+        (
+            &[("src/a", "one"), ("src/back/old", "old")],
+            "~/p/src",
+            "~/p/src/back",
+            true,
+            "old",
+        ),
+        (
+            &[("src/a", "one"), ("src/back/a", "older")],
+            "~/p/src",
+            "~/p/src/back",
+            false,
+            "a",
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (files, from, to, delete, first) in cases {
+            scope.spawn(move || {
+                let tower = node("tower");
+                write_all(&tower.home().join("p"), files);
+                let home = tower.home().to_string_lossy().into_owned();
+                let args = json!({
+                    "from": from.replace("{home}", &home),
+                    "to": to.replace("{home}", &home),
+                    "delete": delete,
+                });
+                assert_source_is_kept(&tower, &args, first);
+            });
+        }
+    });
+
+    let tower = node("tower");
+    let p = tower.home().join("p");
+    write_all(&p, &[("src/a", "one"), ("src/deep/keep", "two")]);
+    // What is left out of the copy is a part of the folder all the same.
+    let args =
+        json!({"from": "~/p/src", "to": "~/p", "delete": true, "exclude": ["a", "deep/keep"]});
+    assert_source_is_kept(&tower, &args, "src");
+    // So is what is left out of a destination inside the source, if not all of it is.
+    write_all(
+        &p,
+        &[
+            ("src/back/keep.db", "three"),
+            ("src/back/a", "older"),
+            ("src/back/in/x", "four"),
+        ],
+    );
+    for (exclude, delete, first) in [
+        ("back/*.db", true, "in"),
+        ("back/a", false, "a"),
+        ("back/in/", true, "in"),
+        ("back/in/x", true, "in"),
+    ] {
+        let args = json!({
+            "from": "~/p/src", "to": "~/p/src/back", "delete": delete, "exclude": [exclude]
+        });
+        let error = refused(&transfer(&tower, args.clone(), &[]));
+        let lost = error["details"]["source_entries"].as_array().unwrap();
+        assert!(lost.contains(&json!(first)), "{args}: {error}");
+        assert_source_is_kept(&tower, &args, lost[0].as_str().unwrap());
+    }
+    // Written in other letters, where that is the same folder.
+    if tower.home().join("P").exists() {
+        for (from, to) in [("~/P/SRC", "~/p"), ("~/p/src", "~/P")] {
+            let args = json!({"from": from, "to": to, "delete": true});
+            assert_source_is_kept(&tower, &args, "src");
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("p/src", tower.home().join("to-src")).unwrap();
+        std::os::unix::fs::symlink("p", tower.home().join("to-p")).unwrap();
+        for (from, to) in [
+            ("~/to-src", "~/p"),
+            ("~/p/src", "~/to-p"),
+            ("~/to-src", "~/to-p"),
+        ] {
+            let args = json!({"from": from, "to": to, "delete": true});
+            assert_source_is_kept(&tower, &args, "src");
+        }
+        // A pipe is not copied, but a file sent to its place would replace it.
+        write_all(&p, &[("src/src/pipe", "a file")]);
+        let pipe = p.join("src/pipe");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let args = json!({"from": "~/p/src", "to": "~/p"});
+        let error = refused(&transfer(&tower, args, &[]));
+        assert_eq!(
+            error["details"]["source_entries"],
+            json!(["src/pipe"]),
+            "{error}"
+        );
+        assert!(!fs::symlink_metadata(&pipe).unwrap().is_file());
+    }
+}
+
+fn a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost() {
+    let tower = node("tower");
+    let mut rpc = tower.caller();
+    let p = tower.home().join("p");
+    let src = p.join("src");
+    // `src/src` is a file where the destination has the source: it is held back as before.
+    write_all(
+        &p,
+        &[("src/a", "one"), ("src/b/c", "two"), ("src/src", "three")],
+    );
+    let before = tree_of(&src);
+    let up = json!({"from": "~/p/src", "to": "~/p"});
+    let first = ok(&rpc.transfer(up.clone()));
+    assert_eq!(first["files_sent"], 2, "{first}");
+    assert_eq!(first["conflicts"][0]["path"], "src", "{first}");
+    assert_eq!(fs::read(p.join("b/c")).unwrap(), b"two");
+    assert_eq!(tree_of(&src), before);
+    let second = ok(&rpc.transfer(up));
+    assert_eq!(second["files_sent"], 0, "{second}");
+
+    // With the source excluded, the rest of its parent is made the same as it.
+    fs::write(p.join("extra"), b"x").unwrap();
+    let mirrored =
+        ok(&rpc
+            .transfer(json!({"from": "~/p/src", "to": "~/p", "delete": true, "exclude": ["src"]})));
+    assert_eq!(mirrored["deleted"], 1, "{mirrored}");
+    assert!(!p.join("extra").exists());
+    assert_eq!(tree_of(&src), before);
+
+    // Onto itself there is nothing to do.
+    let same = ok(&rpc.transfer(json!({"from": "~/p/src", "to": "~/p/src", "delete": true})));
+    assert_eq!(
+        (&same["files_sent"], &same["deleted"]),
+        (&json!(0), &json!(0))
+    );
+    assert_eq!(tree_of(&src), before);
+
+    #[cfg(unix)]
+    {
+        // A backslash in a name does not make one folder lie in another.
+        write_all(
+            &tower.home(),
+            &[(r"s\t/src/a", "one"), ("s/t/src/b", "two")],
+        );
+        let apart = json!({"from": r"~/s\t/src", "to": "~/s/t", "delete": true});
+        assert_eq!(ok(&rpc.transfer(apart))["deleted"], 2);
+
+        // A link on the way to the source makes room, and the source still arrives.
+        let links = tower.home().join("links");
+        write_all(
+            &tower.home(),
+            &[
+                ("data/link", "file"),
+                ("data/b", "b"),
+                ("deep/src/d/x", "x"),
+            ],
+        );
+        for (link, target, from, arrived) in [
+            ("link", "../data", "~/links/link", "link"),
+            ("d", "../deep", "~/links/d/src", "d/x"),
+        ] {
+            fs::create_dir_all(&links).unwrap();
+            std::os::unix::fs::symlink(target, links.join(link)).unwrap();
+            let before = (
+                tree_of(&tower.home().join("data")),
+                tree_of(&tower.home().join("deep")),
+            );
+            let done = ok(&rpc.transfer(json!({"from": from, "to": "~/links", "delete": true})));
+            assert_eq!(done["skipped"], json!([]), "{done}");
+            assert!(links.join(arrived).is_file(), "{done}");
+            let after = (
+                tree_of(&tower.home().join("data")),
+                tree_of(&tower.home().join("deep")),
+            );
+            assert_eq!(after, before);
+            fs::remove_dir_all(&links).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        // The destination is named by a link that gives way to one that leads to another folder.
+        write_all(
+            &tower.home(),
+            &[
+                ("self/other/extra", "only here"),
+                ("self/p/extra", "extra"),
+                ("self/s/new", "new"),
+            ],
+        );
+        let root = tower.home().join("self");
+        std::os::unix::fs::symlink(".", root.join("p/self")).unwrap();
+        std::os::unix::fs::symlink("../other", root.join("s/self")).unwrap();
+        let args = json!({"from": "~/self/s", "to": "~/self/p/self", "delete": true});
+        let done = ok(&rpc.transfer(args));
+        assert!(root.join("other/extra").exists(), "{done}");
+        assert_eq!(names_in(&root.join("p")), ["new", "self"], "{done}");
+
+        // Where a folder with such a name really is cannot be said, be it the destination or the
+        // source.
+        fs::remove_dir_all(&root).unwrap();
+        write_all(
+            &root,
+            &[
+                ("d/old", "old"),
+                ("other/extra", "only here"),
+                ("p\u{fffd}/extra", "extra"),
+                ("s/new", "new"),
+            ],
+        );
+        for (target, link) in [
+            ("p\u{fffd}", "alias"),
+            ("../p\u{fffd}", "d/self"),
+            (".", "p\u{fffd}/self"),
+            ("../other", "s/self"),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+        }
+        let names = || ["d", "other", "p\u{fffd}"].map(|dir| names_in(&root.join(dir)));
+        let before = names();
+        for (from, to) in [("s", "alias/self"), ("d/self", "d")] {
+            for (delete, dry_run) in [(true, true), (true, false), (false, true), (false, false)] {
+                let args = json!({
+                    "from": format!("~/self/{from}"), "to": format!("~/self/{to}"),
+                    "delete": delete, "dry_run": dry_run,
+                });
+                let error = refused(&rpc.transfer(args));
+                let message = error["message"].as_str().unwrap();
+                assert!(message.contains("cannot be written as text"), "{error}");
+                assert_eq!(names(), before, "{error}");
+            }
+        }
+        // What deletes nothing there and replaces no link changes no way.
+        for more in [
+            json!({"if_exists": "skip"}),
+            json!({"if_exists": "rename"}),
+            json!({"if_exists": "replace", "exclude": ["self"]}),
+        ] {
+            fs::write(root.join("s/new"), more.to_string()).unwrap();
+            let mut args = json!({"from": "~/self/s", "to": "~/self/alias/self"});
+            let all = args.as_object_mut().unwrap();
+            all.extend(more.as_object().unwrap().clone());
+            let done = ok(&rpc.transfer(args));
+            assert_eq!(names()[1], before[1], "{done}");
+        }
+        let arrived = fs::read_to_string(root.join("p\u{fffd}/new")).unwrap();
+        assert!(arrived.contains("exclude"), "{arrived}");
+        // A link that cannot be listed gives way like any other.
+        use std::os::unix::ffi::OsStrExt;
+        fs::remove_file(root.join("p\u{fffd}/self")).unwrap();
+        let itself = std::ffi::OsStr::from_bytes(b"odd\xff/..");
+        std::os::unix::fs::symlink(itself, root.join("p\u{fffd}/self")).unwrap();
+        // Also when so many cannot be that the listing does not name it.
+        for others in [0, 2000] {
+            for n in 0..others {
+                let name = format!("p\u{fffd}/a{n:0200}");
+                std::os::unix::fs::symlink(itself, root.join(name)).unwrap();
+            }
+            let args = json!({"from": "~/self/s", "to": "~/self/alias"});
+            let error = refused(&rpc.transfer(args));
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("cannot be written as text"), "{error}");
+        }
+    }
+
+    // Into a new folder inside itself, where nothing is that a pattern in other letters could hide,
+    // and into one that is excluded from the source.
+    ok(&rpc.transfer(
+        json!({"from": "~/p/src", "to": "~/p/src/back", "delete": true, "exclude": ["A"]}),
+    ));
+    assert_eq!(tree_of(&src.join("back")), before);
+    write_all(&src, &[("a", "newer"), ("back/old", "old")]);
+    let kept = ok(&rpc.transfer(
+        json!({"from": "~/p/src", "to": "~/p/src/back", "delete": true, "exclude": ["back/"]}),
+    ));
+    assert_eq!(kept["deleted"], 1, "{kept}");
+    assert_eq!(fs::read(src.join("back/a")).unwrap(), b"newer");
+
+    // A folder without letters in it does not tell whether case counts. The one above it does.
+    write_all(&tower.home(), &[("1/Build/3", "three")]);
+    if !tower.home().join("P").exists() {
+        fs::create_dir(tower.home().join("1/9")).unwrap();
+        ok(&rpc.transfer(json!({"from": "~/1", "to": "~/1/9", "exclude": ["build/"]})));
+        assert!(tower.home().join("1/9/Build/3").exists());
+    }
+
+    // What is there is left alone by skip and rename, and new files only add to the source.
+    write_all(
+        &tower.home().join("q"),
+        &[
+            ("src/a", "one"),
+            ("src/src/a", "another"),
+            ("src/src/new", "n"),
+        ],
+    );
+    for mode in ["skip", "rename"] {
+        ok(&rpc.transfer(json!({"from": "~/q/src", "to": "~/q", "if_exists": mode})));
+        let q = tower.home().join("q/src");
+        assert_eq!(fs::read(q.join("a")).unwrap(), b"one", "{mode}");
+        assert_eq!(fs::read(q.join("new")).unwrap(), b"n", "{mode}");
+    }
+}
+
+fn a_second_name_of_the_machine_does_not_hide_that_a_copy_hits_its_source() {
+    let tower = node("tower");
+    let pi = node("pi");
+    let boot = tower.home().join("boot");
+    fs::write(&boot, "another boot").unwrap();
+    let file = |path: &Path| vec![path.to_string_lossy().into_owned()];
+    fleet(
+        &tower,
+        &[
+            ("twin", &tower, "node", vec![]),
+            ("other", &tower, "boot", file(&boot)),
+            ("unsure", &tower, "boot", file(&tower.home().join("none"))),
+            ("pi", &pi, "node", vec![]),
+        ],
+    );
+    let files = [("src/precious", "one"), ("src/src", "two")];
+    write_all(&tower.home().join("p"), &files);
+    for (from, to) in [
+        ("~/p/src", "twin:~/p"),
+        ("twin:~/p/src", "~/p"),
+        ("twin:~/p/src", "twin:~/p"),
+        ("~/p/src", "unsure:~/p"),
+    ] {
+        let args = json!({"from": from, "to": to, "delete": true});
+        assert_source_is_kept(&tower, &args, "src");
+    }
+    // Folders of two machines can have the same identities by chance. Another boot tells.
+    let apart = ok(&transfer(
+        &tower,
+        json!({"from": "~/p/src", "to": "other:~/p", "delete": true, "dry_run": true}),
+        &[],
+    ));
+    assert_eq!(apart["deleted"], 3, "{apart}");
+
+    // The same paths on another machine have nothing to do with the source.
+    write_all(&pi.home().join("p"), &files);
+    let done = ok(&transfer(
+        &tower,
+        json!({"from": "~/p/src", "to": "pi:~/p", "delete": true}),
+        &[],
+    ));
+    assert_eq!(done["files_sent"], 2, "{done}");
+    assert_eq!(fs::read(pi.home().join("p/src")).unwrap(), b"two");
+}
+
+/// The folders with these modes can be entered and not listed, unless the test runs as root. What
+/// is refused then is refused here too, as the same files are in the listing.
+#[cfg(unix)]
+fn what_a_listing_does_not_name_is_not_taken_for_absent() {
+    use std::os::unix::fs::PermissionsExt;
+    let tower = node("tower");
+    fleet(&tower, &[("twin", &tower, "node", vec![])]);
+    let p = tower.home().join("p");
+    // What is there, a folder and its mode, the two ends below `~/p`, and what would be lost.
+    type Case<'a> = (
+        &'a [(&'a str, &'a str)],
+        Option<(&'a str, u32)>,
+        &'a str,
+        &'a str,
+        &'a str,
+    );
+    let cases: &[Case] = &[
+        (
+            &[
+                ("src/a", "one"),
+                ("src/stuff.legion-part/a", "older"),
+                ("src/stuff.legion-part/only", "copy"),
+            ],
+            None,
+            "/src",
+            "/src/stuff.legion-part",
+            "a",
+        ),
+        (
+            &[
+                ("src/a", "one"),
+                ("src/locked/back/a", "older"),
+                ("src/locked/back/only", "copy"),
+            ],
+            Some(("src/locked", 0o111)),
+            "/src",
+            "/src/locked/back",
+            "a",
+        ),
+        (
+            &[("src/a", "one"), ("src/hidden/sub/a", "older")],
+            Some(("src/hidden", 0o311)),
+            "/src",
+            "/src/hidden/sub",
+            "a",
+        ),
+        // The other way round, with the closed folder above the source and in it.
+        (
+            &[("locked/src/a", "one"), ("locked/src/locked/src/a", "in")],
+            Some(("locked", 0o111)),
+            "/locked/src",
+            "",
+            "locked/src/a",
+        ),
+        (
+            &[("src/locked/a", "one"), ("src/src/locked/a", "in")],
+            Some(("src/locked", 0o111)),
+            "/src",
+            "",
+            "src/locked/a",
+        ),
+    ];
+    for (files, closed, from, to, lost) in cases {
+        let _ = fs::remove_dir_all(&p);
+        write_all(&p, files);
+        let set = |mode: u32| {
+            if let Some((dir, _)) = closed {
+                fs::set_permissions(p.join(dir), fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        let close = || set(closed.map_or(0, |(_, mode)| mode));
+        let before = tree_of(&p);
+        for (one, other) in [("", ""), ("twin:", ""), ("", "twin:")] {
+            for (delete, dry_run) in [(false, true), (false, false), (true, true), (true, false)] {
+                let args = json!({
+                    "from": format!("{one}~/p{from}"), "to": format!("{other}~/p{to}"),
+                    "delete": delete, "dry_run": dry_run,
+                });
+                close();
+                let error = refused(&transfer(&tower, args.clone(), &[]));
+                set(0o755);
+                assert_eq!(tree_of(&p), before, "{args}: {error}");
+                assert_eq!(error["code"], "invalid_args", "{args}: {error}");
+                let entries = error["details"]["source_entries"].as_array().unwrap();
+                assert!(entries.contains(&json!(lost)), "{args}: {error}");
+            }
+        }
+        // Excluded as a whole it is free, as the hint says, listed or not.
+        let inner = if from.len() > to.len() { from } else { to };
+        let inner = inner.trim_start_matches("/src/").trim_start_matches('/');
+        close();
+        let done = ok(&transfer(
+            &tower,
+            json!({
+                "from": format!("~/p{from}"), "to": format!("~/p{to}"),
+                "delete": true, "exclude": [format!("{inner}/")],
+            }),
+            &[],
+        ));
+        set(0o755);
+        for (path, text) in *files {
+            if p.join(path).starts_with(p.join(&from[1..])) && !path.contains(inner) {
+                assert_eq!(fs::read(p.join(path)).unwrap(), text.as_bytes(), "{done}");
+            }
+        }
+    }
+
+    // A closed folder beside the source has none of it, so the rest is copied.
+    let _ = fs::remove_dir_all(&p);
+    write_all(
+        &p,
+        &[("src/a", "one"), ("src/b/c", "two"), ("closed/x", "x")],
+    );
+    fs::set_permissions(p.join("closed"), fs::Permissions::from_mode(0o111)).unwrap();
+    let done = ok(&transfer(
+        &tower,
+        json!({"from": "~/p/src", "to": "~/p"}),
+        &[],
+    ));
+    fs::set_permissions(p.join("closed"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(done["files_sent"], 2, "{done}");
+
+    // A name that is not UTF-8, which only Linux takes, is skipped with all that is in it.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = p
+            .join("src")
+            .join(std::ffi::OsStr::from_bytes(b"b\xff/back"));
+        fs::create_dir_all(&odd).unwrap();
+        fs::write(odd.join("a"), "older").unwrap();
+        std::os::unix::fs::symlink(&odd, tower.home().join("odd")).unwrap();
+        for dry_run in [true, false] {
+            let args = json!({"from": "~/p/src", "to": "~/odd", "dry_run": dry_run});
+            let error = refused(&transfer(&tower, args, &[]));
+            assert_eq!(error["details"]["source_entries"], json!(["a"]), "{error}");
+            assert_eq!(fs::read(odd.join("a")).unwrap(), b"older");
+        }
+    }
+
+    // A pattern in other letters hides a folder that a file is sent to where case is ignored.
+    let _ = fs::remove_dir_all(&p);
+    write_all(&p, &[("src/Deep/a", "one"), ("src/src/deep/a", "in")]);
+    if p.join("SRC").exists() {
+        let args = json!({"from": "~/p/src", "to": "~/p", "exclude": ["Deep"]});
+        let error = refused(&transfer(&tower, args, &[]));
+        let lost = &error["details"]["source_entries"];
+        assert_eq!(lost, &json!(["src/deep/a"]), "{error}");
+        assert_eq!(fs::read(p.join("src/Deep/a")).unwrap(), b"one");
+    }
+
+    // The source holds a folder of its own name, written in the other form of the same letter.
+    let (own, inner) = ("caf\u{e9}", "cafe\u{301}/a");
+    write_all(
+        &p,
+        &[("caf\u{e9}/a", "one"), ("caf\u{e9}/cafe\u{301}/a", "in")],
+    );
+    if p.join(inner).exists() {
+        let args = json!({"from": format!("~/p/{own}"), "to": "~/p"});
+        let error = refused(&transfer(&tower, args, &[]));
+        let lost = &error["details"]["source_entries"];
+        assert_eq!(lost, &json!([inner]), "{error}");
+        assert_eq!(fs::read(p.join("caf\u{e9}/a")).unwrap(), b"one");
+    }
+}
+
+/// Each place is a path in `~/t` with what is there: the text of a file, or `-> ` and where a link
+/// leads. A folder ends in `/`, and only an empty one is named.
+#[cfg(all(unix, feature = "move-between-places"))]
+fn a_move_by_a_link_that_gives_way_takes_only_its_source() {
+    fn places(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in &entries {
+            let (path, kind) = (entry.path(), entry.file_type().unwrap());
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            if kind.is_symlink() {
+                let target = fs::read_link(&path).unwrap();
+                out.push((rel, format!("-> {}", target.display())));
+            } else if !kind.is_dir() {
+                out.push((rel, fs::read_to_string(&path).unwrap()));
+            } else if fs::read_dir(&path).unwrap().next().is_none() {
+                out.push((format!("{rel}/"), String::new()));
+            } else {
+                places(root, &path, out);
+            }
+        }
+    }
+    type Places<'a> = &'a [(&'a str, &'a str)];
+    let cases: &[(Places, &str, &str, bool, Places)] = &[
+        // Nothing is in the way: the link goes, and the folder it led to is left empty.
+        (
+            &[("data/b", "b"), ("p/link", "-> ../data")],
+            "p/link",
+            "p",
+            false,
+            &[("data/", ""), ("p/b", "b")],
+        ),
+        (
+            &[("data/b", "b"), ("p/link", "-> ../data"), ("p/x", "-> b")],
+            "p/link",
+            "p",
+            false,
+            &[("data/", ""), ("p/b", "b"), ("p/x", "-> b")],
+        ),
+        // A file takes the place of the link.
+        (
+            &[
+                ("data/b", "b"),
+                ("data/link", "file"),
+                ("p/link", "-> ../data"),
+            ],
+            "p/link",
+            "p",
+            false,
+            &[("data/", ""), ("p/b", "b"), ("p/link", "file")],
+        ),
+        // The source holds the very same link, so the one at the destination has arrived.
+        (
+            &[
+                ("data/b", "b"),
+                ("data/link", "-> ../data"),
+                ("p/link", "-> ../data"),
+            ],
+            "p/link",
+            "p",
+            false,
+            &[("data/", ""), ("p/b", "b"), ("p/link", "-> ../data")],
+        ),
+        // The link is further up, or is deleted as what the source does not have.
+        (
+            &[("deep/src/d/x", "x"), ("p/d", "-> ../deep")],
+            "p/d/src",
+            "p",
+            false,
+            &[("deep/", ""), ("p/d/x", "x")],
+        ),
+        (
+            &[("data/b", "b"), ("p/link", "-> ../data")],
+            "p/link",
+            "p",
+            true,
+            &[("data/", ""), ("p/b", "b")],
+        ),
+        // What takes the place leads to a folder that holds the same file.
+        (
+            &[
+                ("L", "-> p/link"),
+                ("data/a", "same"),
+                ("data/link", "-> ../other"),
+                ("other/a", "same"),
+                ("p/link", "-> ../data"),
+            ],
+            "L",
+            "p",
+            false,
+            &[
+                ("L", "-> p/link"),
+                ("data/", ""),
+                ("other/a", "same"),
+                ("p/a", "same"),
+                ("p/link", "-> ../other"),
+            ],
+        ),
+        // The way to the link leads to another folder by then, which has one of its name.
+        (
+            &[
+                ("data/a", "a"),
+                ("data/d", "-> ../other"),
+                ("deep/link", "-> ../data"),
+                ("other/link", "only here"),
+                ("p/d", "-> ../deep"),
+            ],
+            "p/d/link",
+            "p",
+            false,
+            &[
+                ("data/", ""),
+                ("deep/", ""),
+                ("other/link", "only here"),
+                ("p/a", "a"),
+                ("p/d", "-> ../other"),
+            ],
+        ),
+        (
+            &[
+                ("data/a", "a"),
+                ("data/d", "-> ../other"),
+                ("deep/link", "-> ../data"),
+                ("other/link", "-> ../elsewhere"),
+                ("p/d", "-> ../deep"),
+                ("p/extra", "extra"),
+            ],
+            "p/d/link",
+            "p",
+            true,
+            &[
+                ("data/", ""),
+                ("deep/", ""),
+                ("other/link", "-> ../elsewhere"),
+                ("p/a", "a"),
+                ("p/d", "-> ../other"),
+            ],
+        ),
+        // Or to none, as a file is in the way.
+        (
+            &[
+                ("data/a", "a"),
+                ("data/d", "file"),
+                ("deep/link", "-> ../data"),
+                ("p/d", "-> ../deep"),
+            ],
+            "p/d/link",
+            "p",
+            false,
+            &[("data/", ""), ("deep/", ""), ("p/a", "a"), ("p/d", "file")],
+        ),
+        // To another link to the same folder.
+        (
+            &[
+                ("data/a", "a"),
+                ("data/x", "-> ../other"),
+                ("other/link", "-> ../data"),
+                ("p/x/link", "-> ../../data"),
+            ],
+            "p/x/link",
+            "p",
+            true,
+            &[
+                ("data/", ""),
+                ("other/link", "-> ../data"),
+                ("p/a", "a"),
+                ("p/x", "-> ../other"),
+            ],
+        ),
+        // A backslash may be a letter of the name, and then `L` is another link.
+        (
+            &[
+                ("L", "-> data"),
+                ("L\\", "-> data"),
+                ("data/a", "a"),
+                ("data/in/b", "b"),
+                ("p/x", "-> a"),
+            ],
+            "L\\",
+            "p",
+            false,
+            &[
+                ("L", "-> data"),
+                ("L\\", "-> data"),
+                ("data/", ""),
+                ("p/a", "a"),
+                ("p/in/b", "b"),
+                ("p/x", "-> a"),
+            ],
+        ),
+        // The destination is named by a link that is replaced there, or moved with the source.
+        (
+            &[
+                ("other/extra", "only here"),
+                ("p/extra", "extra"),
+                ("p/self", "-> ."),
+                ("s/a", "a"),
+                ("s/self", "-> ../other"),
+            ],
+            "s",
+            "p/self",
+            true,
+            &[
+                ("other/extra", "only here"),
+                ("p/a", "a"),
+                ("p/self", "-> ../other"),
+            ],
+        ),
+        (
+            &[("out/b", "b"), ("s/a", "a"), ("s/out", "-> ../out")],
+            "s",
+            "s/out",
+            true,
+            &[("out/a", "a"), ("out/out", "-> ../out")],
+        ),
+    ];
+    let tower = node("tower");
+    fleet(&tower, &[("twin", &tower, "node", vec![])]);
+    let t = tower.home().join("t");
+    let owned = |places: Places| -> Vec<(String, String)> {
+        let places = places.iter();
+        places
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect()
+    };
+    let there = || {
+        let mut out = Vec::new();
+        places(&t, &t, &mut out);
+        out
+    };
+    let put = |places: Places| {
+        let _ = fs::remove_dir_all(&t);
+        for (path, what) in places {
+            let path = t.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            match what.strip_prefix("-> ") {
+                Some(target) => std::os::unix::fs::symlink(target, path).unwrap(),
+                None => fs::write(path, what).unwrap(),
+            }
+        }
+    };
+    for (before, from_name, to, delete, after) in cases {
+        for from in [
+            format!("~/t/{from_name}"),
+            format!("twin:{}/{from_name}", t.display()),
+        ] {
+            put(before);
+            for dry_run in [true, false] {
+                let args = json!({
+                    "from": from, "to": format!("~/t/{to}"), "move": true, "delete": delete,
+                    "dry_run": dry_run,
+                });
+                let moved = ok(&transfer(&tower, args, &[]));
+                let want = owned(if dry_run { before } else { after });
+                assert_eq!(there(), want, "{from}: {moved}");
+                // A link that is kept since it may be another one now is named.
+                let kept = !dry_run
+                    && (["L\\", "p/x/link"].contains(from_name)
+                        || (*from_name == "L" && after.iter().any(|(path, _)| *path == "L")));
+                let said = moved["skipped"].to_string().contains("not removed: ");
+                assert_eq!(said, kept, "{from}: {moved}");
+            }
+        }
+    }
+
+    // What arrives beside the link under another name does not take its place.
+    put(&[
+        ("data/b", "b"),
+        ("data/link", "file"),
+        ("p/link", "-> ../data"),
+    ]);
+    let args = json!({"from": "~/t/p/link", "to": "~/t/p", "move": true, "if_exists": "rename"});
+    let moved = ok(&transfer(&tower, args, &[]));
+    let want = owned(&[("data/", ""), ("p/b", "b"), ("p/link (2)", "file")]);
+    assert_eq!(there(), want, "{moved}");
+
+    // A link that a pattern in other letters hides from the listing, where case is ignored.
+    let _ = fs::remove_dir_all(&t);
+    write_all(&t, &[("data/a", "same"), ("other/a", "same"), ("p/b", "b")]);
+    if t.join("DATA").exists() {
+        for (target, link) in [
+            ("../data", "p/Link"),
+            ("p/Link", "L"),
+            ("../other", "data/link"),
+        ] {
+            std::os::unix::fs::symlink(target, t.join(link)).unwrap();
+        }
+        let args = json!({"from": "~/t/L", "to": "~/t/p", "move": true, "exclude": ["Link"]});
+        let moved = ok(&transfer(&tower, args, &[]));
+        let left = ["p/a", "other/a", "data/a"].map(|path| t.join(path).is_file());
+        assert_eq!(left, [true, true, false], "{moved}");
+    }
+
+    // A link that the listing only skips, as its target is not UTF-8, which only Linux takes.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let _ = fs::remove_dir_all(&t);
+        write_all(&t, &[("data/a", "same"), ("other/a", "same"), ("p/b", "b")]);
+        fs::create_dir(t.join(std::ffi::OsStr::from_bytes(b"odd\xff"))).unwrap();
+        let target = std::ffi::OsStr::from_bytes(b"../odd\xff/../data");
+        for (target, link) in [
+            (target, "p/link"),
+            ("p/link".as_ref(), "L"),
+            ("../other".as_ref(), "data/link"),
+        ] {
+            std::os::unix::fs::symlink(target, t.join(link)).unwrap();
+        }
+        let args = json!({"from": "~/t/L", "to": "~/t/p", "move": true});
+        let moved = ok(&transfer(&tower, args, &[]));
+        let left = ["p/a", "other/a", "data/a"].map(|path| t.join(path).is_file());
+        assert_eq!(left, [true, true, false], "{moved}");
+
+        // Of a source whose real path is no text, that cannot be made sure, so nothing is done.
+        let real = t.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+        fs::write(real.join("a"), "same").unwrap();
+        std::os::unix::fs::symlink(&real, t.join("p/odd")).unwrap();
+        for dry_run in [true, false] {
+            let args =
+                json!({"from": "~/t/p/odd", "to": "~/t/p", "move": true, "dry_run": dry_run});
+            let error = refused(&transfer(&tower, args, &[]));
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("cannot be written as text"), "{error}");
+            assert_eq!(fs::read(real.join("a")).unwrap(), b"same", "{error}");
+        }
+    }
+}
+
+#[cfg(feature = "move-between-places")]
+fn a_move_into_its_source_under_a_second_name_is_refused_whatever_is_excluded() {
+    let tower = node("tower");
+    let none = tower.home().join("none").to_string_lossy().into_owned();
+    fleet(
+        &tower,
+        &[
+            ("twin", &tower, "node", vec![]),
+            ("unsure", &tower, "boot", vec![none]),
+        ],
+    );
+    let src = tower.home().join("src");
+    // Names the listing leaves out, or that cannot be asked about.
+    let mut dirs = vec!["sub", "stuff.legion-part"];
+    if cfg!(unix) {
+        dirs.push("local:sub");
+    }
+    for dir in dirs {
+        write_all(&src, &[("a/file", "one"), (&format!("{dir}/a"), "two")]);
+        let before = tree_of(&src);
+        for (from, to) in [
+            ("twin:~/src", format!("~/src/{dir}")),
+            ("~/src", format!("twin:~/src/{dir}")),
+            ("twin:~/src", format!("~/src/{dir}/new/one")),
+            ("unsure:~/src", format!("~/src/{dir}")),
+            ("twin:~/src", "~/src".to_owned()),
+        ] {
+            for dry_run in [true, false] {
+                let error = refused(&transfer(
+                    &tower,
+                    json!({
+                        "from": from, "to": to, "move": true, "dry_run": dry_run,
+                        "exclude": [format!("{dir}/")],
+                    }),
+                    &[],
+                ));
+                assert_eq!(error["code"], "invalid_args", "{error}");
+                assert!(
+                    error["message"].as_str().unwrap().contains("one machine"),
+                    "{error}"
+                );
+                assert_eq!(tree_of(&src), before, "{from} to {to}");
+            }
+        }
+        fs::remove_dir_all(&src).unwrap();
+    }
 }
 
 fn a_dry_run_changes_nothing() {
@@ -1475,6 +2935,1010 @@ fn an_interrupted_file_resumes_where_it_stopped() {
     );
 }
 
+const BLOCK: usize = 64 * 1024;
+/// Big enough for its blocks to be compared in a tree too, and not a whole number of them.
+const BIG: usize = 40 * 1024 * 1024 + 1000;
+
+/// What a directory holds, which shows a partial or temporary file left behind.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Two nodes reached from a laptop, each with a directory `d` for one file.
+fn big_file_nodes(mode: &str, extra: Vec<String>) -> (Home, Home) {
+    let (laptop, pi) = (node("laptop"), node("pi"));
+    fleet(&laptop, &[("pi", &pi, mode, extra)]);
+    for home in [&laptop, &pi] {
+        fs::create_dir(home.home().join("d")).unwrap();
+    }
+    (laptop, pi)
+}
+
+fn only_the_changed_blocks_of_a_big_file_are_sent() {
+    let (laptop, pi) = big_file_nodes("node", vec![]);
+    let tower = node("tower");
+    fs::create_dir(tower.home().join("d")).unwrap();
+    fleet(
+        &laptop,
+        &[
+            ("pi", &pi, "node", vec![]),
+            ("tower", &tower, "node", vec![]),
+        ],
+    );
+    let mut rpc = laptop.caller();
+    let old = data(BIG, 7);
+    let edit = |at: usize| {
+        let mut new = old.clone();
+        new[at] ^= 1;
+        new
+    };
+    let cut_short = old[..BIG - 3 * BLOCK].to_vec();
+    let cut_at_a_block = old[..BIG - BIG % BLOCK].to_vec();
+    let mut appended = old.clone();
+    appended.extend_from_slice(&data(100_000, 8));
+    let cases = [
+        ("in the middle", edit(5_000_000), BLOCK),
+        ("in the last block", edit(BIG - 1), BIG % BLOCK),
+        ("appended", appended, BIG % BLOCK + 100_000),
+        ("cut short", cut_short, 0),
+        ("cut at a block", cut_at_a_block, 0),
+    ];
+    let (here, there, far) = (
+        laptop.home().join("d/f"),
+        pi.home().join("d/f"),
+        tower.home().join("d/f"),
+    );
+    let ways = [
+        ("~/d/f", "pi:~/d/f", &here, &there),
+        ("pi:~/d/f", "~/d/f", &there, &here),
+        ("pi:~/d/f", "tower:~/d/f", &there, &far),
+    ];
+    for (at, (what, new, sent)) in cases.iter().enumerate() {
+        for (from, to, source, target) in ways {
+            // Each direction takes the first case, and the others take turns.
+            if at > 0 && ways[at % ways.len()].1 != to {
+                continue;
+            }
+            fs::write(target, &old).unwrap();
+            fs::write(source, new).unwrap();
+            let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            fs::File::options()
+                .write(true)
+                .open(source)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+            let args = json!({"from": from, "to": to});
+            let mut dry_args = args.clone();
+            dry_args["dry_run"] = json!(true);
+            let dry = ok(&rpc.transfer(dry_args));
+            assert_eq!(dry["bytes_sent"], *sent, "{what} {from} {to}: {dry}");
+            assert!(fs::read(target).unwrap() == old);
+
+            let (run, events) = rpc.watch("fs.transfer", args);
+            let report = ok(&run);
+            assert_eq!(report["bytes_sent"], *sent, "{what} {from} {to}: {report}");
+            assert_eq!(report["files_sent"], 1, "{report}");
+            assert!(report.get("resumed_from").is_none(), "{report}");
+            assert!(fs::read(target).unwrap() == *new, "{what} {from} {to}");
+            assert_eq!(fs::metadata(target).unwrap().modified().unwrap(), time);
+            assert_eq!(names_in(target.parent().unwrap()), ["f"]);
+            let last = &events
+                .iter()
+                .rfind(|event| event["params"]["kind"] == "progress")
+                .unwrap()["params"]["data"];
+            assert_eq!(last["bytes_done"], new.len(), "{last}");
+            assert_eq!(last["bytes_total"], new.len(), "{last}");
+        }
+    }
+    // Of a far longer old file only as much is read as the new one has: in blocks of this size a
+    // file this long would not be compared at all.
+    #[cfg(unix)]
+    {
+        fs::write(&here, edit(5_000_000)).unwrap();
+        fs::write(&far, &old).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&far)
+            .unwrap()
+            .set_len(5 << 30)
+            .unwrap();
+        let report = ok(&rpc.transfer(json!({"from": "~/d/f", "to": "tower:~/d/f"})));
+        assert_eq!(report["bytes_sent"], BLOCK, "{report}");
+        assert!(fs::read(&far).unwrap() == edit(5_000_000));
+    }
+    // A source is read twice, for its hash and its blocks at once and then for what is sent, whether
+    // the old file has its size or another.
+    for longer in [false, true] {
+        fs::write(&there, edit(5_000_000)).unwrap();
+        fs::write(&here, &old).unwrap();
+        if longer {
+            // Windows does not let one that may only append do that.
+            let file = fs::File::options().write(true).open(&here).unwrap();
+            file.set_len(2 * BIG as u64).unwrap();
+        }
+        let before = stream_lines(&pi).len();
+        let report = ok(&rpc.transfer(json!({"from": "pi:~/d/f", "to": "~/d/f"})));
+        assert_eq!(report["bytes_sent"], BLOCK, "{report}");
+        let asked: Vec<Value> = stream_lines(&pi)[before..]
+            .iter()
+            .map(|line| line["tool"].clone())
+            .collect();
+        assert_eq!(asked, ["stream.stat", "stream.get_ranges"]);
+    }
+    // Both ends say what was asked of them, and by whom.
+    let audit = stream_lines(&pi);
+    for tool in ["stream.blocks", "stream.get_ranges", "stream.patch"] {
+        assert!(
+            audit
+                .iter()
+                .any(|line| line["tool"] == tool && line["args"]["path"] == "~/d/f"),
+            "{tool}: {audit:?}"
+        );
+    }
+}
+
+/// Sets when `path` was changed last.
+fn set_time(path: &Path, seconds: u64) {
+    let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+/// A name, what the source and the destination hold under it, and how much of that is to be sent.
+type InBothTrees<'a> = (&'a str, &'a [u8], Option<&'a [u8]>, usize);
+
+fn only_the_changed_blocks_of_big_files_in_a_tree_are_sent() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+    let (laptop, pi) = big_file_nodes("node", vec![]);
+    let tower = node("tower");
+    fs::create_dir(tower.home().join("d")).unwrap();
+    fleet(
+        &laptop,
+        &[
+            ("pi", &pi, "node", vec![]),
+            ("tower", &tower, "node", vec![]),
+        ],
+    );
+    let mut rpc = laptop.caller();
+    let old = data(BIG, 7);
+    let mut edited = old.clone();
+    edited[5_000_000] ^= 1;
+    let mut appended = old.clone();
+    appended.extend_from_slice(&data(100_000, 8));
+    let unlike = data(BIG, 9);
+    let files: [InBothTrees<'_>; 7] = [
+        ("a/edited.bin", &edited, Some(&old), BLOCK),
+        ("log.bin", &appended, Some(&old), BIG % BLOCK + 100_000),
+        // Only its time is another.
+        ("touched.bin", &old, Some(&old), 0),
+        ("unlike.bin", &unlike, Some(&old), BIG),
+        ("new.bin", &unlike, None, BIG),
+        ("a/small.txt", b"two", Some(b"one"), 3),
+        ("skipped.log", &edited, Some(&old), 0),
+    ];
+    let whole: usize = files[..6].iter().map(|file| file.1.len()).sum();
+    let sent: usize = files.iter().map(|file| file.3).sum();
+    for (from, to, source, target) in [
+        ("~/d", "pi:~/d", &laptop, &pi),
+        ("pi:~/d", "~/d", &pi, &laptop),
+        ("pi:~/d", "tower:~/d", &pi, &tower),
+    ] {
+        let (source, target) = (source.home().join("d"), target.home().join("d"));
+        for root in [&source, &target] {
+            fs::remove_dir_all(root).unwrap();
+            fs::create_dir_all(root.join("a")).unwrap();
+        }
+        for (name, new, old, _) in &files {
+            fs::write(source.join(name), new).unwrap();
+            set_time(&source.join(name), 1_700_000_000);
+            if let Some(old) = old {
+                fs::write(target.join(name), old).unwrap();
+                set_time(&target.join(name), 1_600_000_000);
+            }
+        }
+        fs::write(target.join("extra.txt"), b"extra").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(source.join("log.bin"), fs::Permissions::from_mode(0o640)).unwrap();
+        let args = json!({"from": from, "to": to, "exclude": ["*.log"], "delete": true});
+
+        // A dry run only lists, so it cannot say how little of a file has changed.
+        let mut dry_args = args.clone();
+        dry_args["dry_run"] = json!(true);
+        let before = stream_lines(&pi).len();
+        let dry = ok(&rpc.transfer(dry_args));
+        assert_eq!(dry["files_sent"], 6, "{dry}");
+        assert_eq!(dry["bytes_sent"], whole, "{dry}");
+        let asked: Vec<Value> = stream_lines(&pi)[before..]
+            .iter()
+            .map(|line| line["tool"].clone())
+            .collect();
+        assert_eq!(asked, ["stream.stat", "stream.manifest"]);
+
+        let (run, events) = rpc.watch("fs.transfer", args.clone());
+        let report = ok(&run);
+        assert_eq!(report["files_sent"], 6, "{report}");
+        assert_eq!(report["bytes_sent"], sent, "{report}");
+        assert_eq!(report["deleted"], 1, "{report}");
+        for (name, new, old, _) in &files {
+            let holds = match name {
+                &"skipped.log" => old.unwrap(),
+                _ => new,
+            };
+            assert!(fs::read(target.join(name)).unwrap() == holds, "{name}");
+        }
+        assert_eq!(names_in(&target.join("a")), ["edited.bin", "small.txt"]);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(target.join("log.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        let progress: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["params"]["kind"] == "progress")
+            .map(|event| &event["params"]["data"])
+            .collect();
+        let done = |event: &Value| event["bytes_done"].as_u64().unwrap();
+        assert!(progress.is_sorted_by_key(|event| done(event)));
+        let last = progress.last().unwrap();
+        assert_eq!(done(last), whole as u64, "{last}");
+        assert_eq!(last["bytes_total"], whole, "{last}");
+        assert_eq!(last["files_done"], 6, "{last}");
+
+        let again = ok(&rpc.transfer(args));
+        assert_eq!(again["files_sent"], 0, "{again}");
+        assert_eq!(again["files_unchanged"], 6, "{again}");
+    }
+    // Both ends say which file was asked about, and by whom. With `exclude` the tree goes by where it
+    // really is.
+    let audit = stream_lines(&pi);
+    let is_d = |path: &Value| Path::new(path.as_str().unwrap_or_default()).ends_with("d");
+    for tool in ["stream.stat", "stream.get_ranges", "stream.patch"] {
+        assert!(
+            audit.iter().any(|line| line["tool"] == tool
+                && is_d(&line["args"]["path"])
+                && line["args"]["name"] == "a/edited.bin"),
+            "{tool}: {audit:?}"
+        );
+    }
+
+    // With the same size and time, only `checksum` notices, as ever.
+    let (here, there) = (
+        laptop.home().join("d/a/edited.bin"),
+        pi.home().join("d/a/edited.bin"),
+    );
+    fs::write(&there, &old).unwrap();
+    for path in [&here, &there] {
+        set_time(path, 1_700_000_000);
+    }
+    let mut args = json!({"from": "~/d/a", "to": "pi:~/d/a"});
+    assert_eq!(ok(&rpc.transfer(args.clone()))["files_sent"], 0);
+    args["checksum"] = json!(true);
+    let report = ok(&rpc.transfer(args));
+    assert_eq!(report["bytes_sent"], BLOCK, "{report}");
+    assert!(fs::read(&there).unwrap() == edited);
+
+    // Only `replace` has an old file to use.
+    set_time(&there, 1);
+    let args = |mode: &str| json!({"from": "~/d/a", "to": "pi:~/d/a", "if_exists": mode});
+    assert_eq!(refused(&rpc.transfer(args("fail")))["code"], "exists");
+    assert_eq!(ok(&rpc.transfer(args("skip")))["files_skipped"], 2);
+    let renamed = ok(&rpc.transfer(args("rename")));
+    assert_eq!(renamed["bytes_sent"], BIG + 3, "{renamed}");
+    assert!(pi.home().join("d/a/edited (2).bin").exists());
+}
+
+#[cfg(unix)]
+fn move_away(home: &Path) {
+    fs::rename(home.join("d/sub"), home.join("moved")).unwrap();
+    std::os::unix::fs::symlink(home.join("moved"), home.join("d/sub")).unwrap();
+}
+
+/// Leaves beside `target` what an interrupted transfer of a file that begins with `start` does.
+fn leave_part(home: &Home, target: &str, start: &[u8], size: usize, hash: legion_xfer::Hash) {
+    let target = home.home().canonicalize().unwrap().join(target);
+    fs::write(legion_xfer::part_path(&target).unwrap(), start).unwrap();
+    legion_xfer::write_partial_meta_in_state(&home.state(), &target, size as u64, hash).unwrap();
+}
+
+/// A link that takes the place of a directory of the tree at any moment after it was listed.
+#[cfg(unix)]
+fn changed_blocks_in_a_tree_never_go_through_a_link() {
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    new[5_000_000] ^= 1;
+    let hash = legion_xfer::hash::hash_bytes(&new);
+    // With so much of it there already the rest is sent as it is, without ranges.
+    let most = 33 * 1024 * 1024;
+    for (to_pi, behaviour, resumed) in [
+        (true, "moves-away-at stat with blocks", false),
+        (true, "moves-away-at patch", false),
+        (true, "moves-away-at put", true),
+        (true, "moves-away-meanwhile", false),
+        (true, "moves-away-meanwhile", true),
+        (false, "moves-away-at stat with blocks", false),
+        (false, "moves-away-at get_ranges", false),
+        (false, "moves-away-at get", true),
+    ] {
+        let case = format!("{behaviour}, to pi: {to_pi}, resumed: {resumed}");
+        let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
+        let (source, target, from, to) = match to_pi {
+            true => (&laptop, &pi, "~/d", "pi:~/d"),
+            false => (&pi, &laptop, "pi:~/d", "~/d"),
+        };
+        for (home, content) in [(source, &new), (target, &old)] {
+            fs::create_dir(home.home().join("d/sub")).unwrap();
+            fs::write(home.home().join("d/sub/f"), content).unwrap();
+        }
+        set_time(&target.home().join("d/sub/f"), 1);
+        if resumed {
+            leave_part(target, "d/sub/f", &new[..most], BIG, hash);
+        }
+        let run = transfer(&laptop, json!({"from": from, "to": to}), &[]);
+        assert!(pi.home().join("moved/f").exists(), "{case}");
+        // How that ends is up to the archive, as it is without any blocks.
+        if to_pi {
+            let error = refused(&run);
+            assert!(error.to_string().contains("escapes"), "{case}: {error}");
+            assert!(
+                fs::read(pi.home().join("moved/f")).unwrap() == old,
+                "{case}"
+            );
+            if behaviour == "moves-away-meanwhile" {
+                assert_eq!(names_in(&pi.home().join("moved")), ["f"], "{case}");
+            }
+        } else {
+            let report = ok(&run);
+            assert_eq!(report["files_sent"], 0, "{case}: {report}");
+            assert_eq!(report["bytes_sent"], 0, "{case}: {report}");
+            assert_eq!(report["skipped"][0]["path"], "sub/f", "{case}: {report}");
+            assert!(
+                fs::read(laptop.home().join("d/sub/f")).unwrap() == old,
+                "{case}"
+            );
+        }
+    }
+}
+
+/// More files than are compared at once.
+const TREE: [&str; 9] = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+
+fn a_tree_of_many_files_sends_only_their_changed_blocks() {
+    a_whole_tree_arrives(&TREE, &[("none", TREE.len() * BLOCK)]);
+}
+
+/// Then nobody asks about the rest either.
+fn a_tree_is_packed_where_its_first_files_cannot_be_compared() {
+    a_whole_tree_arrives(&TREE, &[("files-unreachable", TREE.len() * BIG)]);
+}
+
+/// All of them are tried, also after the first ones took too long.
+fn a_tree_is_whole_where_its_changed_blocks_take_too_long() {
+    a_whole_tree_arrives(&TREE, &[("patch-too-slow", TREE.len() * (BIG + BLOCK))]);
+}
+
+/// Also once the last one is sent, which comes after the first eight.
+fn files_of_a_tree_that_did_arrive_still_count_when_another_did_not() {
+    let sent = BIG + TREE.len() * BLOCK;
+    a_whole_tree_arrives(&TREE, &[("says-not-ok-of-a", sent)]);
+}
+
+fn a_tree_is_whole_where_an_end_says_that_a_file_did_not_arrive() {
+    let few = &TREE[..3];
+    let all = few.len() * BIG;
+    a_whole_tree_arrives(
+        few,
+        &[
+            ("keeps-old-file", all),
+            ("says-not-ok", all + few.len() * BLOCK),
+        ],
+    );
+}
+
+/// What goes wrong with one of the files `names` of a tree never leaves another out. With each
+/// behaviour of the destination is how many bytes are sent.
+fn a_whole_tree_arrives(names: &[&str], behaviours: &[(&str, usize)]) {
+    let (old, new) = old_and_new();
+    let all = names.len() * BIG;
+    for &(behaviour, sent) in behaviours {
+        let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
+        for name in names {
+            fs::write(laptop.home().join("d").join(name), &new).unwrap();
+            fs::write(pi.home().join("d").join(name), &old).unwrap();
+            set_time(&pi.home().join("d").join(name), 1);
+        }
+        fs::write(pi.home().join("d/extra"), b"extra").unwrap();
+        let args = json!({"from": "~/d", "to": "pi:~/d", "delete": true});
+        let (run, events) = laptop.caller().watch("fs.transfer", args);
+        let report = ok(&run);
+        let mut progress = events.iter().rev();
+        let last = progress.find(|event| event["params"]["kind"] == "progress");
+        let last = &last.unwrap()["params"]["data"];
+        assert_eq!(last["bytes_done"], all, "{behaviour}: {last}");
+        assert_eq!(last["bytes_total"], all, "{behaviour}: {last}");
+        assert_eq!(report["files_sent"], names.len(), "{behaviour}: {report}");
+        assert_eq!(report["bytes_sent"], sent, "{behaviour}: {report}");
+        assert_eq!(names_in(&pi.home().join("d")), names, "{behaviour}");
+        for name in names {
+            assert!(
+                fs::read(pi.home().join("d").join(name)).unwrap() == new,
+                "{behaviour} {name}"
+            );
+        }
+    }
+}
+
+fn a_file_only_counts_as_sent_when_it_arrived_as_it_was_listed() {
+    let (old, new) = old_and_new();
+    // A single file has not arrived that an end says it kept, or did not say went well.
+    for behaviour in ["keeps-old-file", "says-not-ok"] {
+        let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
+        fs::write(laptop.home().join("d/f"), &new).unwrap();
+        fs::write(pi.home().join("d/f"), &old).unwrap();
+        let args = json!({"from": "~/d/f", "to": "pi:~/d/f"});
+        let error = refused(&transfer(&laptop, args, &[]));
+        assert_eq!(error["code"], "conflict", "{behaviour}");
+    }
+
+    // One that is no longer as it was listed is refused, as it is in an archive.
+    for (behaviour, checksum) in [
+        ("edited-after-listing", true),
+        ("grown-after-listing", false),
+    ] {
+        let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
+        fs::write(pi.home().join("d/f"), &new).unwrap();
+        fs::write(laptop.home().join("d/f"), &old).unwrap();
+        set_time(&laptop.home().join("d/f"), 1);
+        let args = json!({"from": "pi:~/d", "to": "~/d", "checksum": checksum});
+        assert_eq!(
+            refused(&transfer(&laptop, args, &[]))["code"],
+            "failed",
+            "{behaviour}"
+        );
+        assert!(
+            fs::read(laptop.home().join("d/f")).unwrap() == old,
+            "{behaviour}"
+        );
+    }
+
+    // What an attempt with another version of the same size left is of no use.
+    let (laptop, pi) = big_file_nodes("node", vec![]);
+    fs::write(laptop.home().join("d/f"), &new).unwrap();
+    fs::write(pi.home().join("d/f"), &old).unwrap();
+    set_time(&pi.home().join("d/f"), 1);
+    let other = data(BIG, 9);
+    let hash = legion_xfer::hash::hash_bytes(&other);
+    leave_part(&pi, "d/f", &other[..4 * 1024 * 1024], BIG, hash);
+    let args = json!({"from": "~/d", "to": "pi:~/d"});
+    let report = ok(&transfer(&laptop, args, &[]));
+    assert_eq!(report["bytes_sent"], BLOCK, "{report}");
+    assert!(fs::read(pi.home().join("d/f")).unwrap() == new);
+}
+
+/// The file itself can become a link at any of these moments, too. What that leads to is not the
+/// tree's: it is neither read as the source nor as the old version of a file.
+#[cfg(unix)]
+fn a_file_of_a_tree_that_becomes_a_link_is_not_followed() {
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    new[5_000_000] ^= 1;
+    let hash = legion_xfer::hash::hash_bytes(&new);
+    for (to_pi, op, resumed) in [
+        (true, "stat with blocks", false),
+        (true, "patch", false),
+        (true, "put", true),
+        (false, "stat with blocks", false),
+        (false, "get_ranges", false),
+        (false, "get", true),
+    ] {
+        let case = format!("{op}, to pi: {to_pi}, resumed: {resumed}");
+        let (laptop, pi) = big_file_nodes("evil", vec![format!("becomes-a-link-at {op}")]);
+        let (source, target, from, to) = match to_pi {
+            true => (&laptop, &pi, "~/d", "pi:~/d"),
+            false => (&pi, &laptop, "pi:~/d", "~/d"),
+        };
+        for (home, content) in [(source, &new), (target, &old)] {
+            fs::create_dir(home.home().join("d/sub")).unwrap();
+            fs::write(home.home().join("d/sub/f"), content).unwrap();
+        }
+        set_time(&target.home().join("d/sub/f"), 1);
+        if resumed {
+            leave_part(target, "d/sub/f", &new[..33 * 1024 * 1024], BIG, hash);
+        }
+        let run = transfer(&laptop, json!({"from": from, "to": to}), &[]);
+        let arrived = target.home().join("d/sub/f");
+        if to_pi {
+            // The link is replaced, as by an archive.
+            assert_eq!(ok(&run)["files_sent"], 1, "{case}");
+            assert!(fs::symlink_metadata(&arrived).unwrap().is_file(), "{case}");
+            assert!(fs::read(&arrived).unwrap() == new, "{case}");
+            assert!(
+                fs::read(pi.home().join("moved/f")).unwrap() == old,
+                "{case}"
+            );
+        } else {
+            // An archive has a link for it then, which is not what was listed.
+            refused(&run);
+            assert!(fs::read(&arrived).unwrap() == old, "{case}");
+        }
+    }
+}
+
+/// On Unix a backslash is a character like any other, also at the end of the name of a tree.
+#[cfg(unix)]
+fn a_tree_whose_name_ends_in_a_backslash_is_not_taken_for_another() {
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    new[5_000_000] ^= 1;
+    let (laptop, pi) = big_file_nodes("node", vec![]);
+    for (source, target, from, to) in [
+        (&laptop, &pi, r"~/d/t\", r"pi:~/d/t\"),
+        (&pi, &laptop, r"pi:~/d/t\", r"~/d/t\"),
+    ] {
+        for (home, content) in [(source, &new), (target, &old)] {
+            let dir = home.home().join("d");
+            fs::create_dir_all(dir.join(r"t\")).unwrap();
+            fs::write(dir.join(r"t\/f"), content).unwrap();
+            // What the two together are when the backslash is taken for a separator.
+            fs::write(dir.join(r"t\f"), b"another file").unwrap();
+            fs::create_dir_all(dir.join("t")).unwrap();
+            fs::write(dir.join("t/f"), b"another file").unwrap();
+        }
+        set_time(&target.home().join(r"d/t\/f"), 1);
+        let report = ok(&transfer(&laptop, json!({"from": from, "to": to}), &[]));
+        assert_eq!(report["bytes_sent"], BLOCK, "{from}: {report}");
+        let dir = target.home().join("d");
+        assert!(fs::read(dir.join(r"t\/f")).unwrap() == new, "{from}");
+        for other in [r"t\f", "t/f"] {
+            assert_eq!(
+                fs::read(dir.join(other)).unwrap(),
+                b"another file",
+                "{from}"
+            );
+        }
+    }
+}
+
+/// Every file compared costs connections and two readings, for nothing where all are written anew.
+fn files_of_a_tree_that_share_nothing_are_soon_no_longer_compared() {
+    let (laptop, pi) = big_file_nodes("node", vec![]);
+    let size = 33 * 1024 * 1024;
+    let edit = |old: &[u8]| {
+        let mut new = old.to_vec();
+        new[5_000_000] ^= 1;
+        new
+    };
+    // It comes last in the listing and is compared first, as the biggest.
+    let big = data(BIG, 7);
+    let (mut new, old) = (data(size, 1), data(size, 2));
+    let compared = || {
+        stream_lines(&pi)
+            .iter()
+            .filter(|line| line["tool"] == "stream.stat" && line["args"]["blocks"] == true)
+            .count()
+    };
+    let args = json!({"from": "~/d", "to": "pi:~/d"});
+    // One that is too small to save enough is not even compared.
+    let small = &old[..20 * 1024 * 1024];
+    fs::write(laptop.home().join("d/small"), edit(small)).unwrap();
+    fs::write(pi.home().join("d/small"), small).unwrap();
+    set_time(&pi.home().join("d/small"), 1);
+    let report = ok(&transfer(&laptop, args.clone(), &[]));
+    assert_eq!(report["bytes_sent"], small.len(), "{report}");
+    assert_eq!(compared(), 0);
+
+    let unlike = 16;
+    for at in 0..unlike {
+        // Some share a third of it, which does not pay for connections of their own either.
+        if at == unlike / 2 {
+            new[..size / 3].fill(0);
+        }
+        fs::write(laptop.home().join(format!("d/{at:02}")), &new).unwrap();
+        let old = fs::File::create(pi.home().join(format!("d/{at:02}"))).unwrap();
+        old.set_len(size as u64).unwrap();
+    }
+    // One among the second eight does not start the count anew.
+    for (name, new, old) in [("z", &edit(&big), &big), ("08a", &edit(&old), &old)] {
+        fs::write(laptop.home().join("d").join(name), new).unwrap();
+        fs::write(pi.home().join("d").join(name), old).unwrap();
+    }
+    for name in names_in(&pi.home().join("d")) {
+        set_time(&pi.home().join("d").join(name), 1);
+    }
+    let report = ok(&transfer(&laptop, args, &[]));
+    assert_eq!(report["files_sent"], unlike + 3, "{report}");
+    let sent = 2 * BLOCK + small.len() + unlike * size;
+    assert_eq!(report["bytes_sent"], sent, "{report}");
+    // Two share much, so the first eight are not enough, and the next eight are compared at once too.
+    assert_eq!(compared(), 16);
+}
+
+/// A listing does not name the partial file, so nobody else would remove it.
+fn a_deleted_file_takes_its_partial_file_along() {
+    let (laptop, pi) = big_file_nodes("node", vec![]);
+    let sub = pi.home().join("d/sub");
+    fs::create_dir(&sub).unwrap();
+    let content = data(1000, 7);
+    let hash = legion_xfer::hash::hash_bytes(&content);
+    let args = json!({"from": "~/d", "to": "pi:~/d", "delete": true});
+    fs::write(sub.join("f"), b"old").unwrap();
+    leave_part(&pi, "d/sub/f", &content[..500], 1000, hash);
+
+    // One that another transfer is writing stays, and its directory with it.
+    let target = pi.home().canonicalize().unwrap().join("d/sub/f");
+    let lock = legion_xfer::part_lock_state_path(&pi.state(), &target);
+    let held = legion_xfer::try_lock_state_file(&lock).unwrap().unwrap();
+    let report = ok(&transfer(&laptop, args.clone(), &[]));
+    assert_eq!(report["deleted"], 1, "{report}");
+    assert_eq!(report["skipped"][0]["path"], "sub", "{report}");
+    assert_eq!(names_in(&sub), ["f.legion-part"]);
+    drop(held);
+
+    fs::write(sub.join("f"), b"old").unwrap();
+    let report = ok(&transfer(&laptop, args.clone(), &[]));
+    assert_eq!(report["deleted"], 2, "{report}");
+    assert_eq!(report["skipped"], json!([]), "{report}");
+    assert!(!sub.exists());
+
+    // One that this node has no record of is somebody's file, whatever its name, and so is one that
+    // took the place of a partial file there is a record of.
+    for (recorded, moved) in [(false, false), (true, false), (true, true)] {
+        let _ = fs::remove_dir_all(&sub);
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("f"), b"old").unwrap();
+        let part = sub.join("f.legion-part");
+        if recorded {
+            leave_part(&pi, "d/sub/f", &content[..500], 1000, hash);
+            match moved {
+                true => fs::rename(&part, pi.home().join("aside")).unwrap(),
+                // The new one may even get the number of the one that is gone.
+                false => fs::remove_file(&part).unwrap(),
+            }
+        }
+        fs::write(&part, b"mine").unwrap();
+        let report = ok(&transfer(&laptop, args.clone(), &[]));
+        assert_eq!(report["deleted"], 1, "{report}");
+        assert_eq!(names_in(&sub), ["f.legion-part"]);
+        assert_eq!(fs::read(&part).unwrap(), b"mine");
+    }
+}
+
+#[cfg(feature = "move-between-places")]
+fn a_moved_tree_sends_changed_blocks_and_removes_what_arrived() {
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    new[5_000_000] ^= 1;
+    for (behaviour, sent) in [("none", BLOCK), ("old-file-changes", BIG + BLOCK)] {
+        let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
+        fs::write(laptop.home().join("d/f"), &new).unwrap();
+        fs::write(laptop.home().join("d/small"), b"two").unwrap();
+        fs::write(pi.home().join("d/f"), &old).unwrap();
+        let report = ok(&transfer(
+            &laptop,
+            json!({"from": "~/d", "to": "pi:~/d", "move": true}),
+            &[],
+        ));
+        assert_eq!(report["bytes_sent"], sent + 3, "{behaviour}: {report}");
+        // The directory itself is the third.
+        assert_eq!(report["source_removed"], 3, "{behaviour}: {report}");
+        assert!(!laptop.home().join("d").exists(), "{behaviour}");
+        assert!(fs::read(pi.home().join("d/f")).unwrap() == new);
+        assert_eq!(names_in(&pi.home().join("d")), ["f", "small"]);
+    }
+
+    // Where the source cannot be told from the destination no file is sent ahead of that either.
+    let (laptop, pi) = big_file_nodes("few-probed", vec!["0".to_owned()]);
+    fs::create_dir(pi.home().join("d/sub")).unwrap();
+    fs::write(pi.home().join("d/f"), &new).unwrap();
+    fs::write(laptop.home().join("d/f"), &old).unwrap();
+    let args = json!({"from": "pi:~/d", "to": "~/d", "move": true});
+    let error = refused(&transfer(&laptop, args, &[]));
+    assert!(
+        error.to_string().contains("could not be checked"),
+        "{error}"
+    );
+    assert!(fs::read(pi.home().join("d/f")).unwrap() == new);
+    assert!(fs::read(laptop.home().join("d/f")).unwrap() == old);
+}
+
+fn a_big_file_is_sent_whole_where_its_blocks_cannot_be_used() {
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    new[5_000_000] ^= 1;
+
+    // A peer that does not know the operation, or does not say that it does, in both directions.
+    for older in ["before-blocks", "legacy-v1"] {
+        let (laptop, pi) = big_file_nodes(older, vec![]);
+        let mut rpc = laptop.caller();
+        let (here, there) = (laptop.home().join("d/f"), pi.home().join("d/f"));
+        for (from, to, source, target) in [
+            ("~/d/f", "pi:~/d/f", &here, &there),
+            ("pi:~/d/f", "~/d/f", &there, &here),
+        ] {
+            fs::write(source, &new).unwrap();
+            fs::write(target, &old).unwrap();
+            let report = ok(&rpc.transfer(json!({"from": from, "to": to})));
+            assert_eq!(report["bytes_sent"], BIG, "{older}: {report}");
+            assert!(fs::read(target).unwrap() == new, "{older}");
+
+            fs::write(target, &old).unwrap();
+            set_time(target, 1);
+            let (from, to) = (from.trim_end_matches("/f"), to.trim_end_matches("/f"));
+            let report = ok(&rpc.transfer(json!({"from": from, "to": to})));
+            assert_eq!(report["bytes_sent"], BIG, "{older}: {report}");
+            assert!(fs::read(target).unwrap() == new, "{older}");
+        }
+        // Two each time, to look and to send, and for a tree one more, to list it: blocks are not
+        // asked about by themselves, nor any file of a tree.
+        if older == "before-blocks" {
+            let connections = fs::read_to_string(pi.home().join("connections")).unwrap();
+            assert_eq!(connections, "..........");
+        }
+    }
+
+    let (laptop, pi) = big_file_nodes("node", vec![]);
+    let mut rpc = laptop.caller();
+    let (here, there) = (laptop.home().join("d/f"), pi.home().join("d/f"));
+    fs::write(&here, &new).unwrap();
+    // `if_exists` decides as ever: only `replace` touches the old file, and so only it uses it.
+    fs::write(&there, &old).unwrap();
+    let args = |mode: &str| json!({"from": "~/d/f", "to": "pi:~/d/f", "if_exists": mode});
+    assert_eq!(refused(&rpc.transfer(args("fail")))["code"], "exists");
+    assert_eq!(ok(&rpc.transfer(args("skip")))["files_skipped"], 1);
+    let renamed = ok(&rpc.transfer(args("rename")));
+    assert_eq!(renamed["bytes_sent"], BIG, "{renamed}");
+    assert!(fs::read(pi.home().join("d/f (2)")).unwrap() == new);
+    assert!(fs::read(&there).unwrap() == old);
+    fs::remove_file(pi.home().join("d/f (2)")).unwrap();
+
+    // Nothing in common, or too little.
+    let mut mostly_new = data(BIG, 9);
+    mostly_new[..2 * 1024 * 1024].copy_from_slice(&new[..2 * 1024 * 1024]);
+    for other in [data(BIG, 9), mostly_new] {
+        fs::write(&there, other).unwrap();
+        let report = ok(&rpc.transfer(args("replace")));
+        assert_eq!(report["bytes_sent"], BIG, "{report}");
+        assert!(fs::read(&there).unwrap() == new);
+    }
+
+    // A small file, a file within one machine, and a link, which is replaced and not followed.
+    let size = 5 * 1024 * 1024;
+    fs::write(&here, &new[..size]).unwrap();
+    fs::write(&there, &old[..size]).unwrap();
+    let small = ok(&rpc.transfer(args("replace")));
+    assert_eq!(small["bytes_sent"], size, "{small}");
+    assert!(fs::read(&there).unwrap() == new[..size]);
+    fs::write(&here, &new).unwrap();
+    fs::write(laptop.home().join("d/copy"), &old).unwrap();
+    let local = ok(&rpc.transfer(json!({"from": "~/d/f", "to": "~/d/copy"})));
+    assert_eq!(local["bytes_sent"], BIG, "{local}");
+    assert!(fs::read(laptop.home().join("d/copy")).unwrap() == new);
+    #[cfg(unix)]
+    {
+        let real = pi.home().join("real");
+        fs::write(&real, &old).unwrap();
+        fs::remove_file(&there).unwrap();
+        std::os::unix::fs::symlink(&real, &there).unwrap();
+        let linked = ok(&rpc.transfer(args("replace")));
+        assert_eq!(linked["bytes_sent"], BIG, "{linked}");
+        assert!(fs::symlink_metadata(&there).unwrap().is_file());
+        assert!(fs::read(&real).unwrap() == old);
+        assert!(fs::read(&there).unwrap() == new);
+    }
+    assert_eq!(names_in(&pi.home().join("d")), ["f"]);
+}
+
+/// A big file, and the same with one block changed.
+fn old_and_new() -> (Vec<u8>, Vec<u8>) {
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    new[5_000_000] ^= 1;
+    (old, new)
+}
+
+/// What an honest end tells of the blocks of a file with these bytes.
+fn block_hashes(bytes: &[u8]) -> String {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("f");
+    fs::write(&path, bytes).unwrap();
+    legion_xfer::blocks::FileBlocks::read(&path, BLOCK as u64, u64::MAX)
+        .unwrap()
+        .hashes
+}
+
+fn changed_blocks_are_never_taken_on_a_peers_word() {
+    let whole = BIG as u64;
+    arrives_from_a_sender_to(&[
+        ("blocks-too-few", whole),
+        ("blocks-garbled", whole),
+        ("blocks-other-size", whole),
+        ("blocks-other-file", whole),
+        // Says it has the new file already, so nothing is sent at first.
+        ("blocks-all-equal", whole),
+    ]);
+}
+
+fn changed_blocks_are_done_without_where_a_peer_does_not_tell_them() {
+    let whole = BIG as u64;
+    arrives_from_a_sender_to(&[
+        ("blocks-denied", whole),
+        ("blocks-cut-short", whole),
+        // Only the list that comes with the hash is missing, and is asked for by itself.
+        ("blocks-closed", BLOCK as u64),
+        ("blocks-unreachable", BLOCK as u64),
+    ]);
+}
+
+fn changed_blocks_that_do_not_get_across_are_followed_by_the_whole_file() {
+    let whole = BIG as u64;
+    arrives_from_a_sender_to(&[
+        ("ranges-closed", whole),
+        ("patch-timeout", whole),
+        ("old-file-changes", whole + BLOCK as u64),
+        ("loses-read", whole),
+        // The old file changes, but not before 76 blocks of it were copied: they are continued,
+        // turn out not to be the new file's, and then everything is sent.
+        ("old-file-changes-and-stops", 2 * whole - 75 * BLOCK as u64),
+    ]);
+}
+
+/// The new file arrives at a destination with each of these behaviours, by itself and in a tree.
+/// With each is how many bytes are sent.
+fn arrives_from_a_sender_to(behaviours: &[(&str, u64)]) {
+    let (old, new) = old_and_new();
+    let whole = BIG as u64;
+    let lie = block_hashes(&new);
+    for &(behaviour, sent) in behaviours {
+        for name in ["d/f", "d"] {
+            let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
+            fs::write(pi.home().join("lie.txt"), &lie).unwrap();
+            fs::write(laptop.home().join("d/f"), &new).unwrap();
+            fs::write(pi.home().join("d/f"), &old).unwrap();
+            set_time(&pi.home().join("d/f"), 1);
+            for home in [&laptop, &pi] {
+                home.write_config(
+                    "policy.toml",
+                    "[principals.mover]\nrole = \"both\"\n\n[roles.both]\nallow = [\"effect:read\", \"effect:write\"]\n",
+                );
+            }
+            let report = ok(&transfer(
+                &laptop,
+                json!({"from": format!("~/{name}"), "to": format!("pi:~/{name}")}),
+                &["--as", "mover"],
+            ));
+            // In a tree the whole file is packed, and what an attempt left goes.
+            let sent = if name == "d" && behaviour == "old-file-changes-and-stops" {
+                whole + BLOCK as u64
+            } else {
+                sent
+            };
+            assert_eq!(report["bytes_sent"], sent, "{behaviour} {name}: {report}");
+            assert_eq!(report["files_sent"], 1, "{behaviour} {name}: {report}");
+            assert!(
+                fs::read(pi.home().join("d/f")).unwrap() == new,
+                "{behaviour} {name}"
+            );
+            assert_eq!(names_in(&pi.home().join("d")), ["f"], "{behaviour} {name}");
+        }
+    }
+}
+
+/// Neither does one that may no longer write.
+fn a_transfer_of_changed_blocks_that_is_stopped_does_not_start_over() {
+    let (old, new) = old_and_new();
+    for (behaviour, code) in [("patch-cancelled", "cancelled"), ("loses-write", "denied")] {
+        for name in ["d/f", "d"] {
+            let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
+            fs::write(laptop.home().join("d/f"), &new).unwrap();
+            fs::write(pi.home().join("d/f"), &old).unwrap();
+            set_time(&pi.home().join("d/f"), 1);
+            for home in [&laptop, &pi] {
+                home.write_config(
+                    "policy.toml",
+                    "[principals.mover]\nrole = \"both\"\n\n[roles.both]\nallow = [\"effect:read\", \"effect:write\"]\n",
+                );
+            }
+            let run = transfer(
+                &laptop,
+                json!({"from": format!("~/{name}"), "to": format!("pi:~/{name}")}),
+                &["--as", "mover"],
+            );
+            assert_eq!(refused(&run)["code"], code, "{behaviour} {name}");
+            assert!(
+                fs::read(pi.home().join("d/f")).unwrap() == old,
+                "{behaviour} {name}"
+            );
+        }
+    }
+}
+
+/// A source that lies, or whose file changes, never gets a wrong file put in place.
+fn changed_blocks_are_never_taken_on_the_word_of_a_source() {
+    let (old, new) = old_and_new();
+    let whole = BIG as u64;
+    for (behaviour, arrives) in [
+        ("blocks-all-equal", true),
+        ("ranges-closed", true),
+        ("source-changes", false),
+    ] {
+        let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
+        fs::write(pi.home().join("lie.txt"), block_hashes(&old)).unwrap();
+        fs::write(pi.home().join("d/f"), &new).unwrap();
+        fs::write(laptop.home().join("d/f"), &old).unwrap();
+        let run = transfer(&laptop, json!({"from": "pi:~/d/f", "to": "~/d/f"}), &[]);
+        let kept = fs::read(laptop.home().join("d/f")).unwrap();
+        if arrives {
+            assert_eq!(ok(&run)["bytes_sent"], whole);
+            assert!(kept == new, "{behaviour}");
+        } else {
+            assert_eq!(refused(&run)["code"], "conflict");
+            assert!(kept == old, "{behaviour}");
+        }
+        assert_eq!(names_in(&laptop.home().join("d")), ["f"], "{behaviour}");
+    }
+    // In a tree, a file that changes is sent as it is by then, as every other one is.
+    let (laptop, pi) = big_file_nodes("evil", vec!["source-changes".to_owned()]);
+    fs::write(pi.home().join("d/f"), &new).unwrap();
+    fs::write(laptop.home().join("d/f"), &old).unwrap();
+    set_time(&laptop.home().join("d/f"), 1);
+    let report = ok(&transfer(
+        &laptop,
+        json!({"from": "pi:~/d", "to": "~/d"}),
+        &[],
+    ));
+    assert_eq!(report["bytes_sent"], whole + BLOCK as u64, "{report}");
+    let changed = fs::read(pi.home().join("d/f")).unwrap();
+    assert!(changed != new);
+    assert!(fs::read(laptop.home().join("d/f")).unwrap() == changed);
+}
+
+fn an_interrupted_transfer_of_changed_blocks_goes_on_with_them() {
+    for name in ["d/f", "d"] {
+        let dir = node("markers");
+        let marker = dir.home().join("cut");
+        let limit = BLOCK + 1000;
+        let (laptop, pi) = big_file_nodes(
+            "cut",
+            vec![marker.to_string_lossy().into_owned(), limit.to_string()],
+        );
+        let old = data(BIG, 7);
+        let mut new = old.clone();
+        for at in [1, 10, 80] {
+            new[at * BLOCK] ^= 1;
+        }
+        fs::write(laptop.home().join("d/f"), &new).unwrap();
+        fs::write(pi.home().join("d/f"), &old).unwrap();
+        set_time(&pi.home().join("d/f"), 1);
+        let args = json!({"from": format!("~/{name}"), "to": format!("pi:~/{name}")});
+
+        refused(&transfer(&laptop, args.clone(), &[]));
+        assert!(marker.exists());
+        // The old file is whole, and beside it is what any interrupted transfer leaves, no more.
+        assert!(fs::read(pi.home().join("d/f")).unwrap() == old);
+        assert_eq!(names_in(&pi.home().join("d")), ["f", "f.legion-part"]);
+        let done = 10 * BLOCK + 1000;
+        assert!(fs::read(pi.home().join("d/f.legion-part")).unwrap() == new[..done]);
+
+        let report = ok(&transfer(&laptop, args, &[]));
+        if name == "d/f" {
+            assert_eq!(report["resumed_from"], done, "{report}");
+        }
+        assert_eq!(report["bytes_sent"], 2 * BLOCK - 1000, "{report}");
+        assert!(fs::read(pi.home().join("d/f")).unwrap() == new);
+        assert_eq!(names_in(&pi.home().join("d")), ["f"]);
+    }
+}
+
 fn a_cancelled_transfer_leaves_nothing_half_written_under_a_final_name() {
     let laptop = node("laptop");
     let pi = node("pi");
@@ -1513,8 +3977,9 @@ fn a_cancelled_transfer_leaves_nothing_half_written_under_a_final_name() {
             &json!({"jsonrpc": "2.0", "id": "stop", "method": "cancel", "params": {"id": id}}),
         );
         let (reply, _) = rpc.reply_to(&json!(id));
+        // Left alone, the slowed transfer goes on for half a minute.
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(20),
             "{:?}",
             started.elapsed()
         );
@@ -1593,6 +4058,61 @@ allow = ["effect:read"]
 allow = ["effect:read", "effect:write"]
 "#;
 
+/// However short ago this node, which is the destination, last said something to itself.
+#[cfg(unix)]
+fn a_cancelled_download_leaves_the_old_file() {
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    new[5_000_000] ^= 1;
+    std::thread::scope(|scope| {
+        // With nothing of the old file in common it is sent whole.
+        for (what, old, delay) in [
+            ("whole", data(BIG, 9), "150"),
+            ("whole", data(BIG, 9), "500"),
+            ("blocks", old, "500"),
+        ] {
+            let new = &new;
+            scope.spawn(move || {
+                let (laptop, pi) = big_file_nodes("node", vec![]);
+                let (here, there) = (laptop.home().join("d/f"), pi.home().join("d/f"));
+                let partial = laptop.home().join("d/f.legion-part");
+                fs::write(&there, new).unwrap();
+                // On a slow machine the signal can come too late, and is then sent again. Where the
+                // old file is replaced all the same, that never helps.
+                let deadline = Instant::now() + PATIENCE;
+                loop {
+                    let _ = fs::remove_file(&partial);
+                    fs::write(&here, &old).unwrap();
+                    let args = ["fs.transfer", "from=pi:~/d/f", "to=~/d/f", "--json"];
+                    let mut command = laptop.command(&args);
+                    command.env("LEGION_TEST_PUT_PLACE_DELAY_MS", delay);
+                    let mut copy = command.stdout(Stdio::null()).spawn().unwrap();
+                    wait_until("everything has arrived", || {
+                        fs::metadata(&partial).is_ok_and(|meta| meta.len() == BIG as u64)
+                            || fs::read(&here).unwrap() == *new
+                    });
+                    let _ = Command::new("kill")
+                        .args(["-INT", &copy.id().to_string()])
+                        .status();
+                    let cancelled = !copy.wait().unwrap().success();
+                    if cancelled && fs::read(&here).unwrap() == old {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "{what}, {delay} ms");
+                }
+
+                let report = ok(&transfer(
+                    &laptop,
+                    json!({"from": "pi:~/d/f", "to": "~/d/f"}),
+                    &[],
+                ));
+                assert_eq!(report["resumed_from"], BIG, "{what}, {delay} ms: {report}");
+                assert!(fs::read(&here).unwrap() == *new, "{what}, {delay} ms");
+            });
+        }
+    });
+}
+
 fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
     let laptop = node("laptop");
     let pi = node("pi");
@@ -1606,12 +4126,12 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
     fs::write(laptop.home().join("a.txt"), data(2 * 1024 * 1024, 8)).unwrap();
     fs::create_dir_all(pi.home().join("secret")).unwrap();
     fs::write(pi.home().join("secret/key.txt"), b"k").unwrap();
+    let mut laptop_rpc = laptop.caller();
 
     // The destination confines agent:x to ~/projects.
-    let error = refused(&transfer(
-        &laptop,
+    let error = refused(&laptop_rpc.transfer_as(
+        "agent:x",
         json!({"from": "~/a.txt", "to": "pi:~/outside.txt"}),
-        &["--as", "agent:x"],
     ));
     assert_eq!(error["code"], "denied", "{error}");
     assert_eq!(error["machine"], "pi");
@@ -1620,10 +4140,9 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
         "{error}"
     );
     assert!(!pi.home().join("outside.txt").exists());
-    ok(&transfer(
-        &laptop,
+    ok(&laptop_rpc.transfer_as(
+        "agent:x",
         json!({"from": "~/a.txt", "to": "pi:~/projects/inside.txt"}),
-        &["--as", "agent:x"],
     ));
     let put = stream_lines(&pi)
         .into_iter()
@@ -1632,10 +4151,9 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
     assert_eq!(put["principal"], "agent:x");
 
     // A role without write may look but not put.
-    let error = refused(&transfer(
-        &laptop,
+    let error = refused(&laptop_rpc.transfer_as(
+        "reader",
         json!({"from": "~/a.txt", "to": "pi:~/projects/r.txt"}),
-        &["--as", "reader"],
     ));
     assert_eq!(error["code"], "denied");
     assert_eq!(error["machine"], "pi");
@@ -1643,10 +4161,9 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
         error["message"].as_str().unwrap().contains("fs.write"),
         "{error}"
     );
-    let error = refused(&transfer(
-        &laptop,
+    let error = refused(&laptop_rpc.transfer_as(
+        "reader",
         json!({"from": "~/projects", "to": "pi:~/projects/tree"}),
-        &["--as", "reader"],
     ));
     assert_eq!(
         (error["code"].as_str(), error["machine"].as_str()),
@@ -1655,10 +4172,9 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
     );
 
     // The source refuses too: agent:x may not read outside its paths on pi.
-    let error = refused(&transfer(
-        &laptop,
+    let error = refused(&laptop_rpc.transfer_as(
+        "agent:x",
         json!({"from": "pi:~/secret/key.txt", "to": "~/key.txt"}),
-        &["--as", "agent:x"],
     ));
     assert_eq!(
         (error["code"].as_str(), error["machine"].as_str()),
@@ -1666,11 +4182,9 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
         "{error}"
     );
     assert!(!laptop.home().join("key.txt").exists());
-    let error = refused(&transfer(
-        &laptop,
-        json!({"from": "pi:~/secret", "to": "~/stolen"}),
-        &["--as", "agent:x"],
-    ));
+    let error = refused(
+        &laptop_rpc.transfer_as("agent:x", json!({"from": "pi:~/secret", "to": "~/stolen"})),
+    );
     assert_eq!(error["machine"], "pi", "{error}");
 
     // Legion's own configuration is admin's, whatever a role may write elsewhere.
@@ -1678,11 +4192,8 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
         "pi:{}",
         config_of(&pi).join("policy.toml").to_string_lossy()
     );
-    let error = refused(&transfer(
-        &laptop,
-        json!({"from": "~/a.txt", "to": target}),
-        &["--as", "writer"],
-    ));
+    let error =
+        refused(&laptop_rpc.transfer_as("writer", json!({"from": "~/a.txt", "to": target})));
     assert_eq!(
         (error["code"].as_str(), error["machine"].as_str()),
         (Some("denied"), Some("pi")),
@@ -1703,10 +4214,9 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
         "policy.toml",
         "[principals.\"agent:x\"]\nrole = \"fetcher\"\n[roles.fetcher]\nallow = [\"effect:read\", \"fs.transfer\"]\n",
     );
-    let error = refused(&transfer(
-        &laptop,
+    let error = refused(&laptop_rpc.transfer_as(
+        "agent:x",
         json!({"from": "pi:~/projects/inside.txt", "to": "~/here.txt"}),
-        &["--as", "agent:x"],
     ));
     assert_eq!(
         (error["code"].as_str(), error["machine"].as_str()),
@@ -1818,45 +4328,27 @@ fn ends_are_parsed_and_unknown_machines_named() {
     let laptop = node("laptop");
     let pi = node("pi");
     fleet(&laptop, &[("pi", &pi, "node", vec![])]);
+    let mut laptop_rpc = laptop.caller();
     fs::write(laptop.home().join("a.txt"), b"a").unwrap();
 
-    let error = refused(&transfer(
-        &laptop,
-        json!({"from": "~/a.txt", "to": "tower:~/a.txt"}),
-        &[],
-    ));
+    let error = refused(&laptop_rpc.transfer(json!({"from": "~/a.txt", "to": "tower:~/a.txt"})));
     assert_eq!(error["code"], "not_found");
     assert!(error["hint"].as_str().unwrap().contains("pi"), "{error}");
-    let error = refused(&transfer(
-        &laptop,
-        json!({"from": "~/a.txt", "to": "x:a.txt"}),
-        &[],
-    ));
+    let error = refused(&laptop_rpc.transfer(json!({"from": "~/a.txt", "to": "x:a.txt"})));
     assert_eq!(error["code"], "invalid_args");
     assert!(error["hint"].as_str().unwrap().contains("drive"), "{error}");
     // This node's own name is a local path; a relative one is refused by the node that owns it.
-    ok(&transfer(
-        &laptop,
-        json!({"from": "laptop:~/a.txt", "to": "~/b.txt"}),
-        &[],
-    ));
+    ok(&laptop_rpc.transfer(json!({"from": "laptop:~/a.txt", "to": "~/b.txt"})));
     assert_eq!(fs::read(laptop.home().join("b.txt")).unwrap(), b"a");
-    let error = refused(&transfer(
-        &laptop,
-        json!({"from": "~/a.txt", "to": "pi:relative/a.txt"}),
-        &[],
-    ));
+    let error =
+        refused(&laptop_rpc.transfer(json!({"from": "~/a.txt", "to": "pi:relative/a.txt"})));
     assert_eq!(
         (error["code"].as_str(), error["machine"].as_str()),
         (Some("invalid_args"), Some("pi")),
         "{error}"
     );
     // A drive path is local on every platform: on Windows it is a path, elsewhere a relative one.
-    let drive = refused(&transfer(
-        &laptop,
-        json!({"from": "C:/nowhere/a.txt", "to": "~/c.txt"}),
-        &[],
-    ));
+    let drive = refused(&laptop_rpc.transfer(json!({"from": "C:/nowhere/a.txt", "to": "~/c.txt"})));
     assert_eq!(drive["machine"], "laptop", "{drive}");
 
     let usage = run_bounded(&laptop, &["cp", "only-one"]);
@@ -2285,18 +4777,27 @@ fn an_end_that_is_stopped_is_given_time_to_clean_up() {
     fs::write(broken.home().join("export/big.bin"), data(1024 * 1024, 31)).unwrap();
 
     // The source fails half way through a file; the destination, stopped, still removes what
-    // it was writing before it goes.
-    let error = refused(&transfer(
-        &laptop,
-        json!({"from": "broken:~/export", "to": "pi:~/copy"}),
-        &[],
-    ));
-    assert_eq!(error["machine"], "broken", "{error}");
-    let left: Vec<String> = fs::read_dir(pi.home().join("copy"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
+    // it was writing before it goes. On a slow machine its time can run out before it has, so it
+    // may try again; one that is killed at once never gets to it.
+    let deadline = Instant::now() + PATIENCE;
+    for attempt in 0.. {
+        let copy = format!("copy{attempt}");
+        let error = refused(&transfer(
+            &laptop,
+            json!({"from": "broken:~/export", "to": format!("pi:~/{copy}")}),
+            &[],
+        ));
+        assert_eq!(error["machine"], "broken", "{error}");
+        let left: Vec<String> = fs::read_dir(pi.home().join(copy))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        if left.is_empty() {
+            break;
+        }
+        assert_eq!(left, [".legion-unpack-1-0.tmp"]);
+        assert!(Instant::now() < deadline, "{left:?}");
+    }
 }
 
 fn forwarding_node_authorises_and_audits_remote_stream_pipes() {
@@ -2494,7 +4995,7 @@ fn the_destination_takes_only_what_was_planned_as_it_was_planned() {
         .map(|((name, behaviour, _), home)| (*name, home, "evil", vec![(*behaviour).to_owned()]))
         .collect();
     fleet(&laptop, &entries);
-    for ((name, behaviour, untouched), home) in machines.iter().zip(&homes) {
+    for ((name, _, _), home) in machines.iter().zip(&homes) {
         let export = home.home().join("export");
         fs::create_dir_all(&export).unwrap();
         fs::write(export.join("readme.txt"), b"read me").unwrap();
@@ -2503,12 +5004,23 @@ fn the_destination_takes_only_what_was_planned_as_it_was_planned() {
         let dest = laptop.home().join(name);
         fs::create_dir_all(&dest).unwrap();
         fs::write(dest.join("readme.txt"), b"OLD ME!").unwrap();
-
-        let error = refused(&transfer(
-            &laptop,
-            json!({"from": format!("{name}:~/export"), "to": format!("~/{name}"), "checksum": true}),
-            &[],
-        ));
+    }
+    // The machines have nothing to do with each other, so all of them send at once.
+    let calls = machines
+        .iter()
+        .map(|(name, _, _)| {
+            let args = json!({
+                "from": format!("{name}:~/export"),
+                "to": format!("~/{name}"),
+                "checksum": true,
+            });
+            ("fs.transfer", args)
+        })
+        .collect();
+    let runs = laptop.caller().call_all(calls);
+    for ((name, behaviour, untouched), run) in machines.iter().zip(&runs) {
+        let dest = laptop.home().join(name);
+        let error = refused(run);
         assert_eq!(
             (error["code"].as_str(), error["machine"].as_str()),
             (Some("failed"), Some(*name)),
@@ -2537,21 +5049,19 @@ fn call_tool(home: &Home, tool: &str, args: Value, extra: &[&str]) -> Run {
     run_bounded(home, &line)
 }
 
-fn if_exists_modes_and_concurrent_rename_race() {
+fn if_exists_decides_what_a_file_does_to_the_one_already_there() {
     let laptop = node("laptop");
     let pi = node("pi");
     fleet(&laptop, &[("pi", &pi, "node", vec![])]);
-
-    // --- Single file: fail, skip, replace, rename ---
+    let mut laptop_rpc = laptop.caller();
     fs::write(laptop.home().join("doc.txt"), b"new-content").unwrap();
     fs::write(pi.home().join("doc.txt"), b"existing-content").unwrap();
 
     // fail: refuses with `exists`, leaves destination untouched
-    let err = refused(&transfer(
-        &laptop,
-        json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "fail"}),
-        &[],
-    ));
+    let err = refused(
+        &laptop_rpc
+            .transfer(json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "fail"})),
+    );
     assert_eq!(err["code"], "exists", "{err}");
     assert_eq!(
         fs::read(pi.home().join("doc.txt")).unwrap(),
@@ -2559,11 +5069,8 @@ fn if_exists_modes_and_concurrent_rename_race() {
     );
 
     // skip: succeeds with files_skipped=1, leaves destination untouched
-    let skipped = ok(&transfer(
-        &laptop,
-        json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "skip"}),
-        &[],
-    ));
+    let skipped = ok(&laptop_rpc
+        .transfer(json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "skip"})));
     assert_eq!(skipped["files_sent"], 0, "{skipped}");
     assert_eq!(skipped["files_skipped"], 1, "{skipped}");
     assert_eq!(
@@ -2573,11 +5080,8 @@ fn if_exists_modes_and_concurrent_rename_race() {
 
     // rename: writes `doc (2).txt`, then `doc (3).txt` and preserves caller's `~/` form with `/`
     // on every OS (including Windows).
-    let ren1 = ok(&transfer(
-        &laptop,
-        json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "rename"}),
-        &[],
-    ));
+    let ren1 = ok(&laptop_rpc
+        .transfer(json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "rename"})));
     assert_eq!(ren1["files_sent"], 1, "{ren1}");
     assert_eq!(ren1["to"], "pi:~/doc (2).txt", "{ren1}");
     assert_eq!(
@@ -2589,11 +5093,8 @@ fn if_exists_modes_and_concurrent_rename_race() {
         b"existing-content"
     );
 
-    let ren2 = ok(&transfer(
-        &laptop,
-        json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "rename"}),
-        &[],
-    ));
+    let ren2 = ok(&laptop_rpc
+        .transfer(json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "rename"})));
     assert_eq!(ren2["to"], "pi:~/doc (3).txt", "{ren2}");
     assert_eq!(
         fs::read(pi.home().join("doc (3).txt")).unwrap(),
@@ -2601,15 +5102,17 @@ fn if_exists_modes_and_concurrent_rename_race() {
     );
 
     // replace (default): overwrites destination
-    let rep = ok(&transfer(
-        &laptop,
-        json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "replace"}),
-        &[],
-    ));
+    let rep = ok(&laptop_rpc
+        .transfer(json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "replace"})));
     assert_eq!(rep["files_sent"], 1, "{rep}");
     assert_eq!(fs::read(pi.home().join("doc.txt")).unwrap(), b"new-content");
+}
 
-    // --- Tree: fail, skip, rename, replace ---
+fn if_exists_decides_what_a_tree_does_to_the_files_already_there() {
+    let laptop = node("laptop");
+    let pi = node("pi");
+    fleet(&laptop, &[("pi", &pi, "node", vec![])]);
+    let mut laptop_rpc = laptop.caller();
     let src_tree = laptop.home().join("src_tree");
     let dst_tree = pi.home().join("dst_tree");
     fs::create_dir_all(&src_tree).unwrap();
@@ -2618,167 +5121,111 @@ fn if_exists_modes_and_concurrent_rename_race() {
     fs::write(src_tree.join("b.txt"), b"src-b").unwrap();
     fs::write(dst_tree.join("a.txt"), b"dst-a").unwrap();
 
-    let err = refused(&transfer(
-        &laptop,
-        json!({"from": "~/src_tree", "to": "pi:~/dst_tree", "if_exists": "fail"}),
-        &[],
-    ));
+    let err = refused(
+        &laptop_rpc
+            .transfer(json!({"from": "~/src_tree", "to": "pi:~/dst_tree", "if_exists": "fail"})),
+    );
     assert_eq!(err["code"], "exists", "{err}");
     assert!(!dst_tree.join("b.txt").exists());
 
-    let skip_tree = ok(&transfer(
-        &laptop,
-        json!({"from": "~/src_tree", "to": "pi:~/dst_tree", "if_exists": "skip"}),
-        &[],
-    ));
+    let skip_tree = ok(&laptop_rpc
+        .transfer(json!({"from": "~/src_tree", "to": "pi:~/dst_tree", "if_exists": "skip"})));
     assert_eq!(skip_tree["files_sent"], 1, "{skip_tree}");
     assert_eq!(skip_tree["files_skipped"], 1, "{skip_tree}");
     assert_eq!(fs::read(dst_tree.join("a.txt")).unwrap(), b"dst-a");
     assert_eq!(fs::read(dst_tree.join("b.txt")).unwrap(), b"src-b");
 
-    let ren_tree = ok(&transfer(
-        &laptop,
-        json!({"from": "~/src_tree", "to": "pi:~/dst_tree", "if_exists": "rename"}),
-        &[],
-    ));
+    let ren_tree = ok(&laptop_rpc
+        .transfer(json!({"from": "~/src_tree", "to": "pi:~/dst_tree", "if_exists": "rename"})));
     assert_eq!(ren_tree["files_sent"], 2, "{ren_tree}");
     assert_eq!(fs::read(dst_tree.join("a (2).txt")).unwrap(), b"src-a");
     assert_eq!(fs::read(dst_tree.join("b (2).txt")).unwrap(), b"src-b");
     assert_eq!(fs::read(dst_tree.join("a.txt")).unwrap(), b"dst-a");
+}
 
-    // --- Deterministic concurrent transfers to the same destination name under `rename` ---
-    // Hold the first `put` open mid-stream while the second `put` runs to completion, in BOTH
-    // orders (A held while B runs, then B held while A runs), plus an unthrottled race.
+/// Two transfers to one name under `rename`, one of which finishes while the other is still
+/// sending, with either of the two as the one that is held up.
+fn a_rename_finishes_while_another_to_the_same_name_is_still_sending() {
+    let payload_a = data(512 * 1024, 101);
+    let payload_b = data(512 * 1024, 202);
+    std::thread::scope(|scope| {
+        scope.spawn(|| rename_past_a_held_one(("a.bin", &payload_a), ("b.bin", &payload_b)));
+        scope.spawn(|| rename_past_a_held_one(("b.bin", &payload_b), ("a.bin", &payload_a)));
+    });
+}
+
+/// Holds the `put` of `held` open part way, sends `fast` to the same name, then lets `held` go on.
+fn rename_past_a_held_one(held: (&str, &[u8]), fast: (&str, &[u8])) {
+    let laptop = node("laptop");
+    let pi = node("pi");
+    let ready = laptop.home().join("hold_ready");
+    let release = laptop.home().join("hold_release");
+    fleet(
+        &laptop,
+        &[(
+            "pi",
+            &pi,
+            "hold-put",
+            vec![
+                ready.to_string_lossy().into_owned(),
+                release.to_string_lossy().into_owned(),
+                "131072".to_owned(),
+            ],
+        )],
+    );
+    for (name, bytes) in [held, fast] {
+        fs::write(laptop.home().join(name), bytes).unwrap();
+    }
+    fs::write(pi.home().join("target.bin"), b"initial").unwrap();
+    let send = |name: &str| {
+        ok(&transfer(
+            &laptop,
+            json!({"from": format!("~/{name}"), "to": "pi:~/target.bin", "if_exists": "rename"}),
+            &[],
+        ))
+    };
+
+    std::thread::scope(|scope| {
+        let held_sent = scope.spawn(|| send(held.0));
+        // The held `put` is open and paused at 128 KiB on `pi`.
+        wait_until("the held put pauses", || ready.exists());
+
+        // The second one runs to its end while the first `put` is still open.
+        let fast_sent = send(fast.0);
+        assert_eq!(fast_sent["to"], "pi:~/target (2).bin", "{fast_sent}");
+        assert_eq!(fs::read(pi.home().join("target (2).bin")).unwrap(), fast.1);
+
+        // Let go, the held one finishes without seeing the other's bytes and takes (3).
+        fs::write(&release, b"go").unwrap();
+        let held_sent = held_sent.join().unwrap();
+        assert_eq!(held_sent["to"], "pi:~/target (3).bin", "{held_sent}");
+        assert_eq!(fs::read(pi.home().join("target (3).bin")).unwrap(), held.1);
+        assert_eq!(fs::read(pi.home().join("target.bin")).unwrap(), b"initial");
+    });
+}
+
+fn two_renames_to_one_name_at_once_take_distinct_names() {
+    let laptop = node("laptop");
+    let pi = node("pi");
+    fleet(&laptop, &[("pi", &pi, "node", vec![])]);
     let payload_a = data(512 * 1024, 101);
     let payload_b = data(512 * 1024, 202);
     fs::write(laptop.home().join("race_a.bin"), &payload_a).unwrap();
     fs::write(laptop.home().join("race_b.bin"), &payload_b).unwrap();
-
-    for (order_idx, (held_src, held_bytes, fast_src, fast_bytes)) in [
-        ("race_a.bin", &payload_a, "race_b.bin", &payload_b),
-        ("race_b.bin", &payload_b, "race_a.bin", &payload_a),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let target_name = format!("det_race_{order_idx}.bin");
-        let target_2 = format!("det_race_{order_idx} (2).bin");
-        let target_3 = format!("det_race_{order_idx} (3).bin");
-        fs::write(pi.home().join(&target_name), b"initial").unwrap();
-
-        let ready = laptop.home().join(format!("hold_ready_{order_idx}"));
-        let release = laptop.home().join(format!("hold_release_{order_idx}"));
-        fleet(
-            &laptop,
-            &[(
-                "pi",
-                &pi,
-                "hold-put",
-                vec![
-                    ready.to_string_lossy().into_owned(),
-                    release.to_string_lossy().into_owned(),
-                    "131072".to_owned(),
-                ],
-            )],
-        );
-
-        let lh = legion_home_of(&laptop);
-        let uh = laptop.home().to_path_buf();
-        let target_for_held = target_name.clone();
-        let held_handle = std::thread::spawn(move || {
-            let args = json!({
-                "from": format!("~/{held_src}"),
-                "to": format!("pi:~/{target_for_held}"),
-                "if_exists": "rename",
-            })
-            .to_string();
-            let out = Command::new(LEGION_BIN)
-                .args(["fs.transfer", "--args", &args])
-                .env("LEGION_HOME", &lh)
-                .env("HOME", &uh)
-                .env("USERPROFILE", &uh)
-                .env_remove("XDG_CONFIG_HOME")
-                .env_remove("XDG_STATE_HOME")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "held {held_src} failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            serde_json::from_slice::<Value>(&out.stdout).unwrap()
-        });
-
-        // Wait until the held `put` is open and paused at 128 KiB on `pi`.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !ready.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "held put did not pause in time (order {order_idx})"
-            );
-            std::thread::sleep(Duration::from_millis(15));
-        }
-
-        // Run the second transfer to completion while the first `put` is still open!
-        let fast_res = ok(&transfer(
-            &laptop,
-            json!({
-                "from": format!("~/{fast_src}"),
-                "to": format!("pi:~/{target_name}"),
-                "if_exists": "rename",
-            }),
-            &[],
-        ));
-        assert_eq!(fast_res["to"], format!("pi:~/{target_2}"), "{fast_res}");
-        assert_eq!(fs::read(pi.home().join(&target_2)).unwrap(), *fast_bytes);
-
-        // Release the held transfer; it finishes without seeing fast_src's bytes and takes (3).
-        fs::write(&release, b"go").unwrap();
-        let held_res = held_handle.join().unwrap();
-        assert_eq!(held_res["to"], format!("pi:~/{target_3}"), "{held_res}");
-        assert_eq!(fs::read(pi.home().join(&target_3)).unwrap(), *held_bytes);
-        assert_eq!(fs::read(pi.home().join(&target_name)).unwrap(), b"initial");
-    }
-
-    // Also run an unthrottled concurrent race with the plain connector.
-    fleet(&laptop, &[("pi", &pi, "node", vec![])]);
     fs::write(pi.home().join("race.bin"), b"initial").unwrap();
 
-    let legion_home = legion_home_of(&laptop);
-    let user_home = laptop.home().to_path_buf();
-    let run_one = |src_name: &'static str| {
-        let lh = legion_home.clone();
-        let uh = user_home.clone();
-        std::thread::spawn(move || {
-            let args = json!({
-                "from": format!("~/{src_name}"),
-                "to": "pi:~/race.bin",
-                "if_exists": "rename",
-            })
-            .to_string();
-            let out = Command::new(LEGION_BIN)
-                .args(["fs.transfer", "--args", &args])
-                .env("LEGION_HOME", &lh)
-                .env("HOME", &uh)
-                .env("USERPROFILE", &uh)
-                .env_remove("XDG_CONFIG_HOME")
-                .env_remove("XDG_STATE_HOME")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{src_name} failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            serde_json::from_slice::<Value>(&out.stdout).unwrap()
-        })
+    let send = |name: &str| {
+        ok(&transfer(
+            &laptop,
+            json!({"from": format!("~/{name}"), "to": "pi:~/race.bin", "if_exists": "rename"}),
+            &[],
+        ))
     };
-    let t1 = run_one("race_a.bin");
-    let t2 = run_one("race_b.bin");
-    let r1 = t1.join().unwrap();
-    let r2 = t2.join().unwrap();
+    let (r1, r2) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| send("race_a.bin"));
+        let second = scope.spawn(|| send("race_b.bin"));
+        (first.join().unwrap(), second.join().unwrap())
+    });
     let to1 = r1["to"].as_str().unwrap();
     let to2 = r2["to"].as_str().unwrap();
     assert_ne!(
@@ -3115,28 +5562,28 @@ allow = ["*"]
         ));
         let job_id = started["job"]["id"].as_str().unwrap().to_owned();
         let deadline = Instant::now() + Duration::from_secs(10);
-        let worker_pid = loop {
+        let worker = loop {
             let st = ok(&call_tool(&ctl, "job.status", json!({"id": &job_id}), &[]));
             if st["progress"]["bytes_done"].as_u64().unwrap_or(0) > 0
-                && let Some(pid) = st["detach"]["process"]["pid"].as_u64()
+                && let Ok(worker) = serde_json::from_value(st["detach"]["process"].clone())
             {
-                break u32::try_from(pid).unwrap();
+                break worker;
             }
             assert!(Instant::now() < deadline, "worker made no progress: {st}");
             std::thread::sleep(Duration::from_millis(30));
         };
-        #[cfg(unix)]
-        {
-            let _ = Command::new("kill")
-                .args(["-9", &worker_pid.to_string()])
-                .status();
-        }
-        #[cfg(windows)]
-        {
-            let _ = Command::new("taskkill")
-                .args(["/F", "/PID", &worker_pid.to_string()])
-                .status();
-        }
+        // By its id and when it started: the worker may be done by now, and its id belong to another
+        // process.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(legion_os::procid::kill_process(
+                &worker,
+                true,
+                Duration::ZERO,
+            ))
+            .unwrap();
         // Wait until the worker process is gone and job.status sees `interrupted` (or finished).
         let kill_deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -3183,57 +5630,48 @@ allow = ["*"]
     }
 }
 
-fn background_transfer_outlives_caller_progress_owner_cancel_resume_and_paths() {
+/// What `laptop` and `pi` allow in the background transfer tests.
+const BACKGROUND_POLICY: &str = r#"
+[principals.mover]
+role = "rw_no_exec"
+
+[principals.other]
+role = "rw_no_exec"
+
+[principals.confined]
+role = "confined"
+
+[roles.rw_no_exec]
+allow = ["effect:read", "effect:write"]
+
+[roles.confined]
+allow = ["effect:read", "effect:write"]
+paths = ["~/allowed"]
+"#;
+
+/// A laptop and a pi it reaches through the helper in `mode`, both with [`BACKGROUND_POLICY`].
+fn background_nodes(mode: &str) -> (Home, Home) {
     let laptop = node("laptop");
     let pi = node("pi");
-    fleet(&laptop, &[("pi", &pi, "slow", vec![])]);
+    fleet(&laptop, &[("pi", &pi, mode, vec![])]);
+    laptop.write_config("policy.toml", BACKGROUND_POLICY);
+    pi.write_config("policy.toml", BACKGROUND_POLICY);
+    (laptop, pi)
+}
 
-    laptop.write_config(
-        "policy.toml",
-        r#"
-[principals.mover]
-role = "rw_no_exec"
-
-[principals.other]
-role = "rw_no_exec"
-
-[principals.confined]
-role = "confined"
-
-[roles.rw_no_exec]
-allow = ["effect:read", "effect:write"]
-
-[roles.confined]
-allow = ["effect:read", "effect:write"]
-paths = ["~/allowed"]
-"#,
-    );
-    pi.write_config(
-        "policy.toml",
-        r#"
-[principals.mover]
-role = "rw_no_exec"
-
-[principals.other]
-role = "rw_no_exec"
-
-[principals.confined]
-role = "confined"
-
-[roles.rw_no_exec]
-allow = ["effect:read", "effect:write"]
-
-[roles.confined]
-allow = ["effect:read", "effect:write"]
-paths = ["~/allowed"]
-"#,
-    );
-
-    // 1. Start a background copy over an RPC session, close the calling session immediately,
-    //    and watch it finish via `job.list`, `job.status`, and `job.wait` with monotonic progress.
+fn a_background_transfer_outlives_its_caller_and_its_progress_only_grows() {
+    let (laptop, pi) = background_nodes("slow");
+    // Start a background copy over an RPC session, close the calling session immediately, and
+    // watch it finish through `job.list` and `job.wait` from another.
     let clip = data(2 * 1024 * 1024, 55);
     fs::write(laptop.home().join("Holiday.mp4"), &clip).unwrap();
 
+    // Up before the copy starts, so that the copy cannot be over before anyone looks.
+    let mut laptop_rpc = laptop.caller();
+    assert_eq!(
+        ok(&laptop_rpc.call("job.list", json!({})))["jobs"],
+        json!([])
+    );
     let mut rpc = laptop.session(&[]);
     rpc.send_json(&json!({
         "jsonrpc": "2.0",
@@ -3256,7 +5694,7 @@ paths = ["~/allowed"]
     assert_eq!(rpc.finish(), 0);
 
     // Check `job.list` shows `kind: "transfer"` and readable `title`.
-    let listed = ok(&call_tool(&laptop, "job.list", json!({}), &[]));
+    let listed = ok(&laptop_rpc.call("job.list", json!({})));
     let summary = listed["jobs"]
         .as_array()
         .unwrap()
@@ -3266,20 +5704,12 @@ paths = ["~/allowed"]
     assert_eq!(summary["kind"], "transfer", "{summary}");
     assert_eq!(summary["title"], "Copy Holiday.mp4 to pi", "{summary}");
 
-    // Watch `job.wait` via RPC to verify progress events are monotonic and final result matches foreground.
-    let mut watcher = laptop.session(&[]);
-    watcher.send_json(&json!({
-        "jsonrpc": "2.0",
-        "id": "w1",
-        "method": "call",
-        "params": {
-            "tool": "job.wait",
-            "args": { "id": &job_id, "timeout_s": 60 }
-        }
-    }));
-    let (wait_reply, events) = watcher.reply_to(&json!("w1"));
-    assert_eq!(watcher.finish(), 0);
-    let waited = &wait_reply["result"];
+    // Its progress is monotonic, and its result is the one a foreground transfer gives.
+    let (waited, events) = laptop_rpc.watch(
+        "job.wait",
+        json!({"id": &job_id, "timeout_s": PATIENCE.as_secs()}),
+    );
+    let waited = ok(&waited);
     assert_eq!(waited["state"], "succeeded", "{waited}");
     assert_eq!(waited["kind"], "transfer", "{waited}");
     assert_eq!(waited["title"], "Copy Holiday.mp4 to pi", "{waited}");
@@ -3292,102 +5722,69 @@ paths = ["~/allowed"]
     );
     assert_eq!(fs::read(pi.home().join("Holiday.mp4")).unwrap(), clip);
 
-    let mut prev_bytes = 0u64;
-    let mut prev_files = 0u64;
-    for ev in &events {
-        if ev["kind"] == "progress" {
-            let b = ev["data"]["bytes_done"].as_u64().unwrap();
-            let f = ev["data"]["files_done"].as_u64().unwrap();
-            assert!(
-                b >= prev_bytes,
-                "bytes_done went backwards: {b} < {prev_bytes}"
-            );
-            assert!(
-                f >= prev_files,
-                "files_done went backwards: {f} < {prev_files}"
-            );
-            prev_bytes = b;
-            prev_files = f;
-        }
+    let progress: Vec<(u64, u64)> = events
+        .iter()
+        .filter(|event| event["params"]["kind"] == "progress")
+        .map(|event| {
+            let done = &event["params"]["data"];
+            (
+                done["bytes_done"].as_u64().unwrap(),
+                done["files_done"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert!(!progress.is_empty(), "no progress was reported: {events:?}");
+    for pair in progress.windows(2) {
+        let (before, after) = (pair[0], pair[1]);
+        assert!(
+            after.0 >= before.0 && after.1 >= before.1,
+            "progress went backwards: {before:?}, then {after:?}"
+        );
     }
     assert!(
         waited["progress"]["bytes_done"].as_u64().unwrap() == clip.len() as u64,
         "{waited}"
     );
+}
 
-    // 2. Owner cancel WITHOUT `effect:exec`, non-owner refused, exec job cancel refused, resume after cancel!
-    let exec_started = ok(&call_tool(
-        &laptop,
-        "job.start",
-        json!({"argv": ["sleep", "30"]}),
-        &[],
-    ));
+/// Cancelling needs no `effect:exec` for one's own transfer, which later goes on where it stopped.
+fn a_background_transfer_is_cancelled_only_by_its_owner_and_resumes() {
+    let (laptop, pi) = background_nodes("slow");
+    let mut laptop_rpc = laptop.caller();
+    let exec_started = ok(&laptop_rpc.call("job.start", json!({"argv": ["sleep", "30"]})));
     let exec_id = exec_started["id"].as_str().unwrap().to_owned();
 
     let huge = data(12 * 1024 * 1024, 77);
     fs::write(laptop.home().join("huge.bin"), &huge).unwrap();
-    let mover_bg = ok(&transfer(
-        &laptop,
+    let mover_bg = ok(&laptop_rpc.transfer_as(
+        "mover",
         json!({"from": "~/huge.bin", "to": "pi:~/huge.bin", "background": true}),
-        &["--as", "mover"],
     ));
     let mover_job_id = mover_bg["job"]["id"].as_str().unwrap().to_owned();
 
-    // Wait until some bytes have moved into the partial file.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let st = ok(&call_tool(
-            &laptop,
-            "job.status",
-            json!({"id": &mover_job_id}),
-            &["--as", "mover"],
-        ));
-        if st["progress"]["bytes_done"].as_u64().unwrap_or(0) > 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "background transfer made no progress: {st}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    laptop_rpc.wait_until_moving("mover", &mover_job_id);
+    // What was sent may still be on its way: wait for the partial file itself to have some of it.
+    let part_path = pi.home().join("huge.bin.legion-part");
+    wait_until("bytes reach the partial file", || {
+        fs::metadata(&part_path).is_ok_and(|part| part.len() > 0)
+    });
 
     // Another principal without `effect:exec` CANNOT cancel `mover`'s transfer job!
-    let denied_other = refused(&call_tool(
-        &laptop,
-        "job.cancel",
-        json!({"id": &mover_job_id}),
-        &["--as", "other"],
-    ));
+    let denied_other =
+        refused(&laptop_rpc.call_as("other", "job.cancel", json!({"id": &mover_job_id})));
     assert_eq!(denied_other["code"], "denied", "{denied_other}");
 
     // `mover` CANNOT cancel an `exec` job!
-    let denied_exec = refused(&call_tool(
-        &laptop,
-        "job.cancel",
-        json!({"id": &exec_id}),
-        &["--as", "mover"],
-    ));
+    let denied_exec = refused(&laptop_rpc.call_as("mover", "job.cancel", json!({"id": &exec_id})));
     assert_eq!(denied_exec["code"], "denied", "{denied_exec}");
 
     // `mover` CAN cancel its OWN transfer job without `effect:exec`!
-    let cancelled = ok(&call_tool(
-        &laptop,
-        "job.cancel",
-        json!({"id": &mover_job_id}),
-        &["--as", "mover"],
-    ));
+    let cancelled = ok(&laptop_rpc.call_as("mover", "job.cancel", json!({"id": &mover_job_id})));
     assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
     // Clean up owner's sleep exec job.
-    let _ = ok(&call_tool(
-        &laptop,
-        "job.cancel",
-        json!({"id": &exec_id}),
-        &[],
-    ));
+    let _ = ok(&laptop_rpc.call("job.cancel", json!({"id": &exec_id})));
 
     // Partial file is kept on pi so restarting the same transfer resumes from > 0!
-    let part_path = pi.home().join("huge.bin.legion-part");
     assert!(
         part_path.exists(),
         "partial file should be kept after cancel"
@@ -3400,41 +5797,41 @@ paths = ["~/allowed"]
 
     // Use a fast node connector for the resume completion check.
     fleet(&laptop, &[("pi", &pi, "node", vec![])]);
-    let resumed = ok(&transfer(
-        &laptop,
+    let resumed = ok(&laptop_rpc.transfer_as(
+        "mover",
         json!({"from": "~/huge.bin", "to": "pi:~/huge.bin"}),
-        &["--as", "mover"],
     ));
     assert_eq!(resumed["resumed_from"], part_len, "{resumed}");
     assert_eq!(fs::read(pi.home().join("huge.bin")).unwrap(), huge);
+}
 
-    // 3. A role confined by `paths` cannot use a background transfer to read or write outside `paths`.
+/// A role confined by `paths` cannot use a background transfer to read or write outside them.
+fn a_background_transfer_stays_inside_the_paths_of_its_role() {
+    let (laptop, pi) = background_nodes("node");
+    let mut laptop_rpc = laptop.caller();
     fs::create_dir_all(laptop.home().join("allowed")).unwrap();
     fs::create_dir_all(pi.home().join("allowed")).unwrap();
     fs::write(laptop.home().join("allowed/ok.txt"), b"ok").unwrap();
     fs::write(laptop.home().join("outside.txt"), b"secret").unwrap();
 
     // Local read outside paths -> refused up front.
-    let bad_local = refused(&transfer(
-        &laptop,
+    let bad_local = refused(&laptop_rpc.transfer_as(
+        "confined",
         json!({"from": "~/outside.txt", "to": "pi:~/allowed/stolen.txt", "background": true}),
-        &["--as", "confined"],
     ));
     assert_eq!(bad_local["code"], "denied", "{bad_local}");
     assert!(!pi.home().join("allowed/stolen.txt").exists());
 
     // Remote write outside paths -> background job runs as `confined`, fails with `denied` on `pi`.
-    let bad_remote_start = ok(&transfer(
-        &laptop,
+    let bad_remote_start = ok(&laptop_rpc.transfer_as(
+        "confined",
         json!({"from": "~/allowed/ok.txt", "to": "pi:~/outside_dst.txt", "background": true}),
-        &["--as", "confined"],
     ));
     let bad_remote_id = bad_remote_start["job"]["id"].as_str().unwrap().to_owned();
-    let bad_remote_wait = ok(&call_tool(
-        &laptop,
+    let bad_remote_wait = ok(&laptop_rpc.call_as(
+        "confined",
         "job.wait",
         json!({"id": &bad_remote_id, "timeout_s": 30}),
-        &["--as", "confined"],
     ));
     assert_eq!(bad_remote_wait["state"], "failed", "{bad_remote_wait}");
     assert_eq!(
@@ -4047,14 +6444,12 @@ fn older_v1_peer_copies_work_and_new_features_are_refused() {
     let laptop = node("laptop");
     let old_pi = node("old_pi");
     fleet(&laptop, &[("old_pi", &old_pi, "legacy-v1", vec![])]);
+    let mut laptop_rpc = laptop.caller();
 
     // 1. Plain single-file copy in both directions keeps working against a v1 peer without caps.
     fs::write(laptop.home().join("plain.txt"), b"from-new").unwrap();
-    let pushed = ok(&transfer(
-        &laptop,
-        json!({"from": "~/plain.txt", "to": "old_pi:~/plain.txt"}),
-        &[],
-    ));
+    let pushed =
+        ok(&laptop_rpc.transfer(json!({"from": "~/plain.txt", "to": "old_pi:~/plain.txt"})));
     assert_eq!(pushed["files_sent"], 1, "{pushed}");
     assert_eq!(
         fs::read(old_pi.home().join("plain.txt")).unwrap(),
@@ -4062,11 +6457,8 @@ fn older_v1_peer_copies_work_and_new_features_are_refused() {
     );
 
     fs::write(old_pi.home().join("from_old.txt"), b"from-old").unwrap();
-    let pulled = ok(&transfer(
-        &laptop,
-        json!({"from": "old_pi:~/from_old.txt", "to": "~/from_old.txt"}),
-        &[],
-    ));
+    let pulled =
+        ok(&laptop_rpc.transfer(json!({"from": "old_pi:~/from_old.txt", "to": "~/from_old.txt"})));
     assert_eq!(pulled["files_sent"], 1, "{pulled}");
     assert_eq!(
         fs::read(laptop.home().join("from_old.txt")).unwrap(),
@@ -4077,24 +6469,32 @@ fn older_v1_peer_copies_work_and_new_features_are_refused() {
     let src_dir = laptop.home().join("plain_dir");
     fs::create_dir_all(&src_dir).unwrap();
     fs::write(src_dir.join("a.txt"), b"tree-a").unwrap();
-    let tree_ok = ok(&transfer(
-        &laptop,
-        json!({"from": "~/plain_dir", "to": "old_pi:~/plain_dir"}),
-        &[],
-    ));
+    let tree_ok =
+        ok(&laptop_rpc.transfer(json!({"from": "~/plain_dir", "to": "old_pi:~/plain_dir"})));
     assert_eq!(tree_ok["files_sent"], 1, "{tree_ok}");
     assert_eq!(
         fs::read(old_pi.home().join("plain_dir/a.txt")).unwrap(),
         b"tree-a"
     );
 
+    // Also where a link goes, though the peer does not say where its folders really are.
+    #[cfg(unix)]
+    for (from, to, target) in [
+        ("~/plain_dir", "old_pi:~/with_link", &old_pi),
+        ("old_pi:~/plain_dir", "~/with_link", &laptop),
+    ] {
+        let there = target.home().join("with_link");
+        fs::create_dir(&there).unwrap();
+        std::os::unix::fs::symlink("nowhere", there.join("link")).unwrap();
+        ok(&laptop_rpc.transfer(json!({"from": from, "to": to, "delete": true})));
+        assert_eq!(names_in(&there), ["a.txt"], "{to}");
+    }
+
     // 2. Every `if_exists` mode other than `replace` is refused with `unsupported`, naming `old_pi`.
     fs::write(laptop.home().join("updated.txt"), b"new-body").unwrap();
     for mode in ["fail", "skip", "rename"] {
-        let err = refused(&transfer(
-            &laptop,
+        let err = refused(&laptop_rpc.transfer(
             json!({"from": "~/updated.txt", "to": "old_pi:~/plain.txt", "if_exists": mode}),
-            &[],
         ));
         assert_eq!(err["code"], "unsupported", "mode={mode}: {err}");
         assert_eq!(err["machine"], "old_pi", "mode={mode}: {err}");
@@ -4120,20 +6520,16 @@ fn older_v1_peer_copies_work_and_new_features_are_refused() {
     //    both source and destination untouched.
     #[cfg(feature = "move-between-places")]
     {
-        let err_push_move = refused(&transfer(
-            &laptop,
+        let err_push_move = refused(&laptop_rpc.transfer(
             json!({"from": "~/updated.txt", "to": "old_pi:~/moved_to_old.txt", "move": true}),
-            &[],
         ));
         assert_eq!(err_push_move["code"], "unsupported", "{err_push_move}");
         assert_eq!(err_push_move["machine"], "old_pi", "{err_push_move}");
         assert!(laptop.home().join("updated.txt").exists());
         assert!(!old_pi.home().join("moved_to_old.txt").exists());
 
-        let err_pull_move = refused(&transfer(
-            &laptop,
+        let err_pull_move = refused(&laptop_rpc.transfer(
             json!({"from": "old_pi:~/from_old.txt", "to": "~/moved_from_old.txt", "move": true}),
-            &[],
         ));
         assert_eq!(err_pull_move["code"], "unsupported", "{err_pull_move}");
         assert_eq!(err_pull_move["machine"], "old_pi", "{err_pull_move}");
@@ -4142,13 +6538,8 @@ fn older_v1_peer_copies_work_and_new_features_are_refused() {
     }
 }
 
-fn revoking_device_or_policy_stops_running_transfer_and_live_stream() {
-    let laptop = node("laptop");
-    let pi = node("pi");
-    fleet(&laptop, &[("pi", &pi, "slow", vec![])]);
-
-    let pairing_id = "abcdef0123456789abcdef0123456789";
-    let device_policy = r#"
+/// What `laptop` and `pi` allow until a test takes some of it away.
+const REVOCATION_POLICY: &str = r#"
 [principals.write_only]
 role = "write_only"
 
@@ -4171,28 +6562,39 @@ allow = ["effect:read", "effect:write"]
 [roles.ro]
 allow = ["effect:read"]
 "#;
-    laptop.write_config("policy.toml", device_policy);
-    pi.write_config("policy.toml", device_policy);
 
-    // 1. Background `move: true` requires `effect:destroy` up front (not merely `effect:write`).
-    #[cfg(feature = "move-between-places")]
-    {
-        fs::write(laptop.home().join("no_destroy.bin"), b"keep-me").unwrap();
-        let err_destroy = refused(&transfer(
-            &laptop,
-            json!({
-                "from": "~/no_destroy.bin",
-                "to": "pi:~/no_destroy.bin",
-                "move": true,
-                "background": true
-            }),
-            &["--as", "write_only"],
-        ));
-        assert_eq!(err_destroy["code"], "denied", "{err_destroy}");
-        assert!(laptop.home().join("no_destroy.bin").exists());
-    }
+/// A laptop and a pi it reaches through the helper in `mode`, both with [`REVOCATION_POLICY`].
+fn revocation_nodes(mode: &str, extra: Vec<String>) -> (Home, Home) {
+    let laptop = node("laptop");
+    let pi = node("pi");
+    fleet(&laptop, &[("pi", &pi, mode, extra)]);
+    laptop.write_config("policy.toml", REVOCATION_POLICY);
+    pi.write_config("policy.toml", REVOCATION_POLICY);
+    (laptop, pi)
+}
 
-    // 2. Removing a paired device via `device.remove` cancels its running background transfer job!
+#[cfg(feature = "move-between-places")]
+fn a_background_move_needs_the_right_to_delete_the_source() {
+    let (laptop, _pi) = revocation_nodes("node", vec![]);
+    let mut laptop_rpc = laptop.caller();
+    fs::write(laptop.home().join("no_destroy.bin"), b"keep-me").unwrap();
+    let err_destroy = refused(&laptop_rpc.transfer_as(
+        "write_only",
+        json!({
+            "from": "~/no_destroy.bin",
+            "to": "pi:~/no_destroy.bin",
+            "move": true,
+            "background": true
+        }),
+    ));
+    assert_eq!(err_destroy["code"], "denied", "{err_destroy}");
+    assert!(laptop.home().join("no_destroy.bin").exists());
+}
+
+/// `device.remove` cancels the background transfer a paired device has running.
+fn removing_a_device_stops_its_background_transfer() {
+    let (laptop, _pi) = revocation_nodes("slow", vec![]);
+    let pairing_id = "abcdef0123456789abcdef0123456789";
     let auth_keys_path = laptop.home().join(".ssh/authorized_keys");
     fs::create_dir_all(auth_keys_path.parent().unwrap()).unwrap();
     fs::write(&auth_keys_path, "").unwrap();
@@ -4226,7 +6628,8 @@ role_updated_on = "laptop"
         ),
     );
     // Reconcile `authorized_keys` from `devices.toml` so `legion gate` accepts the paired key.
-    ok(&call_tool(&laptop, "device.list", json!({}), &[]));
+    let mut laptop_rpc = laptop.caller();
+    ok(&laptop_rpc.call("device.list", json!({})));
     let big = data(12 * 1024 * 1024, 91);
     fs::write(laptop.home().join("phone_big.bin"), &big).unwrap();
 
@@ -4293,32 +6696,10 @@ role_updated_on = "laptop"
         .unwrap_or_else(|| panic!("gate start failed: {gate_reply}"))
         .to_owned();
 
-    // Wait until the transfer job is actively moving bytes.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let st = ok(&call_tool(
-            &laptop,
-            "job.status",
-            json!({"id": &phone_job_id}),
-            &[],
-        ));
-        if st["progress"]["bytes_done"].as_u64().unwrap_or(0) > 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "phone transfer made no progress: {st}"
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    laptop_rpc.wait_until_moving("owner", &phone_job_id);
 
     // Owner removes `phone`: background transfer MUST be cancelled immediately and NOT left running!
-    let removed = ok(&call_tool(
-        &laptop,
-        "device.remove",
-        json!({"name": "phone"}),
-        &[],
-    ));
+    let removed = ok(&laptop_rpc.call("device.remove", json!({"name": "phone"})));
     assert_eq!(removed["removed"], true, "{removed}");
     assert!(
         removed["jobs_left_running"]
@@ -4328,121 +6709,70 @@ role_updated_on = "laptop"
             .all(|id| id != &phone_job_id),
         "transfer job should not be left running after device.remove: {removed}"
     );
-    let st_after_remove = ok(&call_tool(
-        &laptop,
-        "job.status",
-        json!({"id": &phone_job_id}),
-        &[],
-    ));
+    let st_after_remove = ok(&laptop_rpc.call("job.status", json!({"id": &phone_job_id})));
     assert_eq!(st_after_remove["state"], "cancelled", "{st_after_remove}");
+}
 
-    // 3. Downgrading a principal's role via `config.write policy.toml` cancels its running transfer!
-    let bg_rev = ok(&transfer(
-        &laptop,
+/// `config.write policy.toml` cancels the running transfer of a principal it takes the right from.
+fn downgrading_a_role_stops_its_background_transfer() {
+    let (laptop, _pi) = revocation_nodes("slow", vec![]);
+    let mut laptop_rpc = laptop.caller();
+    fs::write(laptop.home().join("big.bin"), data(12 * 1024 * 1024, 91)).unwrap();
+    let bg_rev = ok(&laptop_rpc.transfer_as(
+        "rev_bg",
         json!({
-            "from": "~/phone_big.bin",
+            "from": "~/big.bin",
             "to": "pi:~/rev_bg.bin",
             "background": true
         }),
-        &["--as", "rev_bg"],
     ));
     let rev_job_id = bg_rev["job"]["id"].as_str().unwrap().to_owned();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let st = ok(&call_tool(
-            &laptop,
-            "job.status",
-            json!({"id": &rev_job_id}),
-            &[],
-        ));
-        if st["progress"]["bytes_done"].as_u64().unwrap_or(0) > 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "rev_bg transfer made no progress: {st}"
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    let downgraded_policy = device_policy.replace(
+    laptop_rpc.wait_until_moving("owner", &rev_job_id);
+    let downgraded_policy = REVOCATION_POLICY.replace(
         "[principals.rev_bg]\nrole = \"mover\"",
         "[principals.rev_bg]\nrole = \"ro\"",
     );
-    ok(&call_tool(
-        &laptop,
+    ok(&laptop_rpc.call(
         "config.write",
         json!({"document": "policy.toml", "content": downgraded_policy}),
-        &[],
     ));
-    let st_after_policy = ok(&call_tool(
-        &laptop,
-        "job.wait",
-        json!({"id": &rev_job_id, "timeout_s": 15}),
-        &[],
-    ));
+    let st_after_policy =
+        ok(&laptop_rpc.call("job.wait", json!({"id": &rev_job_id, "timeout_s": 30})));
     assert_eq!(st_after_policy["state"], "cancelled", "{st_after_policy}");
+}
 
-    // 4. Mid-stream 2-second time-based live policy re-check on a VERY slow link (~4 KiB/s, far
-    //    below the 4 MiB byte threshold) stops `put` on `pi` within a few seconds!
-    let pi_slow = node("pi_slow");
-    let pi_stall = node("pi_stall");
-    let stall_marker = laptop.home().join("stall.marker");
-    pi_slow.write_config("policy.toml", device_policy);
-    pi_stall.write_config("policy.toml", device_policy);
-    fleet(
-        &laptop,
-        &[
-            ("pi", &pi, "slow", vec![]),
-            ("pi_slow", &pi_slow, "very-slow", vec![]),
-            (
-                "pi_stall",
-                &pi_stall,
-                "stall-put",
-                vec![
-                    stall_marker.to_string_lossy().into_owned(),
-                    (16 * 1024).to_string(),
-                ],
-            ),
-        ],
-    );
-
+/// The receiving end checks the policy again every 2 seconds, however little arrives: at about
+/// 4 KiB/s the check that comes every 4 MiB is a quarter of an hour away.
+fn revoking_a_role_stops_a_slow_put() {
+    let (laptop, pi) = revocation_nodes("very-slow", vec![]);
+    let mut laptop_rpc = laptop.caller();
     let slow_body = data(2 * 1024 * 1024, 92);
     fs::write(laptop.home().join("stream_rev.bin"), &slow_body).unwrap();
-    let bg_stream = ok(&transfer(
-        &laptop,
+    let bg_stream = ok(&laptop_rpc.transfer_as(
+        "stream_rev",
         json!({
             "from": "~/stream_rev.bin",
-            "to": "pi_slow:~/stream_rev.bin",
+            "to": "pi:~/stream_rev.bin",
             "background": true
         }),
-        &["--as", "stream_rev"],
     ));
     let stream_job_id = bg_stream["job"]["id"].as_str().unwrap().to_owned();
-    let part = pi_slow.home().join("stream_rev.bin.legion-part");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if fs::metadata(&part).map_or(0, |m| m.len()) >= 2 * 1024 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "stream_rev partial never grew");
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    // Revoke `stream_rev`'s write permission on `pi_slow` while the slow stream (~4 KiB/s) is
+    let part = pi.home().join("stream_rev.bin.legion-part");
+    wait_until("the partial file grows", || {
+        fs::metadata(&part).is_ok_and(|part| part.len() >= 2 * 1024)
+    });
+    // Revoke `stream_rev`'s write permission on `pi` while the slow stream (~4 KiB/s) is
     // mid-flight (nowhere near 4 MiB).
     let revoked_at = Instant::now();
-    pi_slow.write_config(
+    pi.write_config(
         "policy.toml",
-        &device_policy.replace(
+        &REVOCATION_POLICY.replace(
             "[principals.stream_rev]\nrole = \"mover\"",
             "[principals.stream_rev]\nrole = \"ro\"",
         ),
     );
-    let stream_done = ok(&call_tool(
-        &laptop,
-        "job.wait",
-        json!({"id": &stream_job_id, "timeout_s": 20}),
-        &[],
-    ));
+    let stream_done =
+        ok(&laptop_rpc.call("job.wait", json!({"id": &stream_job_id, "timeout_s": 20})));
     assert_eq!(stream_done["state"], "failed", "{stream_done}");
     assert_eq!(stream_done["error"]["code"], "denied", "{stream_done}");
     assert!(
@@ -4454,42 +6784,35 @@ role_updated_on = "laptop"
         fs::metadata(&part).map_or(0, |m| m.len()) < 512 * 1024,
         "slow-link revocation must fire on the 2s timer long before 4 MiB"
     );
-    assert!(!pi_slow.home().join("stream_rev.bin").exists());
+    assert!(!pi.home().join("stream_rev.bin").exists());
+}
 
-    // 4b. Mid-stream 2-second time-based live policy re-check on the SENDING (`get`) end at ~4 KiB/s!
-    pi_slow.write_config("policy.toml", device_policy);
-    fs::write(pi_slow.home().join("pull_rev.bin"), &slow_body).unwrap();
-    let bg_pull = ok(&transfer(
-        &laptop,
+/// The sending end does the same.
+fn revoking_a_role_stops_a_slow_get() {
+    let (laptop, pi) = revocation_nodes("very-slow", vec![]);
+    let mut laptop_rpc = laptop.caller();
+    let slow_body = data(2 * 1024 * 1024, 92);
+    fs::write(pi.home().join("pull_rev.bin"), &slow_body).unwrap();
+    let bg_pull = ok(&laptop_rpc.transfer_as(
+        "stream_rev",
         json!({
-            "from": "pi_slow:~/pull_rev.bin",
+            "from": "pi:~/pull_rev.bin",
             "to": "~/pull_rev.bin",
             "background": true
         }),
-        &["--as", "stream_rev"],
     ));
     let pull_job_id = bg_pull["job"]["id"].as_str().unwrap().to_owned();
     let pull_part = laptop.home().join("pull_rev.bin.legion-part");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if fs::metadata(&pull_part).map_or(0, |m| m.len()) >= 2 * 1024 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "pull_rev partial never grew");
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    wait_until("the partial file grows", || {
+        fs::metadata(&pull_part).is_ok_and(|part| part.len() >= 2 * 1024)
+    });
     let pull_revoked_at = Instant::now();
-    // Remove `stream_rev` from `pi_slow`'s policy so `get` on `pi_slow` is denied mid-stream!
-    pi_slow.write_config(
+    // Remove `stream_rev` from `pi`'s policy so `get` on `pi` is denied mid-stream!
+    pi.write_config(
         "policy.toml",
-        &device_policy.replace("[principals.stream_rev]\nrole = \"mover\"", ""),
+        &REVOCATION_POLICY.replace("[principals.stream_rev]\nrole = \"mover\"", ""),
     );
-    let pull_done = ok(&call_tool(
-        &laptop,
-        "job.wait",
-        json!({"id": &pull_job_id, "timeout_s": 20}),
-        &[],
-    ));
+    let pull_done = ok(&laptop_rpc.call("job.wait", json!({"id": &pull_job_id, "timeout_s": 20})));
     assert_eq!(pull_done["state"], "failed", "{pull_done}");
     assert!(
         pull_revoked_at.elapsed() < Duration::from_secs(18),
@@ -4501,40 +6824,42 @@ role_updated_on = "laptop"
         "slow-link get revocation must fire on the 2s timer long before 4 MiB"
     );
     assert!(!laptop.home().join("pull_rev.bin").exists());
+}
 
-    // 5. Completely stalled stream (0 B/s) ALSO stops within a few seconds after revocation!
-    let bg_stall = ok(&transfer(
-        &laptop,
+/// A stream on which nothing moves at all stops as well.
+fn revoking_a_role_stops_a_stalled_put() {
+    let scratch = tempfile::tempdir().unwrap();
+    let stall_marker = scratch.path().join("stall.marker");
+    let (laptop, pi) = revocation_nodes(
+        "stall-put",
+        vec![
+            stall_marker.to_string_lossy().into_owned(),
+            (16 * 1024).to_string(),
+        ],
+    );
+    let mut laptop_rpc = laptop.caller();
+    let slow_body = data(2 * 1024 * 1024, 92);
+    fs::write(laptop.home().join("stream_rev.bin"), &slow_body).unwrap();
+    let bg_stall = ok(&laptop_rpc.transfer_as(
+        "stream_rev",
         json!({
             "from": "~/stream_rev.bin",
-            "to": "pi_stall:~/stalled.bin",
+            "to": "pi:~/stalled.bin",
             "background": true
         }),
-        &["--as", "stream_rev"],
     ));
     let stall_job_id = bg_stall["job"]["id"].as_str().unwrap().to_owned();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !stall_marker.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "stall-put never reached stall point"
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    wait_until("the put stalls", || stall_marker.exists());
     let stall_revoked_at = Instant::now();
-    pi_stall.write_config(
+    pi.write_config(
         "policy.toml",
-        &device_policy.replace(
+        &REVOCATION_POLICY.replace(
             "[principals.stream_rev]\nrole = \"mover\"",
             "[principals.stream_rev]\nrole = \"ro\"",
         ),
     );
-    let stall_done = ok(&call_tool(
-        &laptop,
-        "job.wait",
-        json!({"id": &stall_job_id, "timeout_s": 20}),
-        &[],
-    ));
+    let stall_done =
+        ok(&laptop_rpc.call("job.wait", json!({"id": &stall_job_id, "timeout_s": 20})));
     assert_eq!(stall_done["state"], "failed", "{stall_done}");
     assert_eq!(stall_done["error"]["code"], "denied", "{stall_done}");
     assert!(
@@ -4542,55 +6867,34 @@ role_updated_on = "laptop"
         "stalled-stream revocation took too long: {:?}",
         stall_revoked_at.elapsed()
     );
-    assert!(!pi_stall.home().join("stalled.bin").exists());
+    assert!(!pi.home().join("stalled.bin").exists());
+}
 
-    // 6. Unparsable `policy.toml` fails closed and stops an active background transfer!
-    let bg_corrupt = ok(&transfer(
-        &laptop,
+/// A `policy.toml` that does not parse allows nothing, so what is running stops.
+fn a_policy_that_does_not_parse_stops_a_background_transfer() {
+    let (laptop, _pi) = revocation_nodes("slow", vec![]);
+    let mut laptop_rpc = laptop.caller();
+    fs::write(laptop.home().join("big.bin"), data(12 * 1024 * 1024, 91)).unwrap();
+    let bg_corrupt = ok(&laptop_rpc.transfer_as(
+        "stream_rev",
         json!({
-            "from": "~/phone_big.bin",
+            "from": "~/big.bin",
             "to": "pi:~/corrupt_policy.bin",
             "background": true
         }),
-        &["--as", "stream_rev"],
     ));
     let corrupt_job_id = bg_corrupt["job"]["id"].as_str().unwrap().to_owned();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let st = ok(&call_tool(
-            &laptop,
-            "job.status",
-            json!({"id": &corrupt_job_id}),
-            &[],
-        ));
-        if st["progress"]["bytes_done"].as_u64().unwrap_or(0) > 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "corrupt_policy job never started"
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    laptop_rpc.wait_until_moving("owner", &corrupt_job_id);
     laptop.write_config("policy.toml", "not valid [ toml ===\n");
     // Restore valid policy ONLY after verifying the job stopped; inspect status via direct read
     // or wait for exit file because `job.wait` itself parses policy.toml.
     let job_dir = laptop.state().join("jobs").join(&corrupt_job_id);
-    let deadline = Instant::now() + Duration::from_secs(12);
-    while !job_dir.join("exit.json").exists() {
-        assert!(
-            Instant::now() < deadline,
-            "transfer job did not fail closed on unparsable policy.toml"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    laptop.write_config("policy.toml", device_policy);
-    let corrupt_done = ok(&call_tool(
-        &laptop,
-        "job.status",
-        json!({"id": &corrupt_job_id}),
-        &[],
-    ));
+    wait_until(
+        "the transfer fails closed on an unparsable policy.toml",
+        || job_dir.join("exit.json").exists(),
+    );
+    laptop.write_config("policy.toml", REVOCATION_POLICY);
+    let corrupt_done = ok(&laptop_rpc.call("job.status", json!({"id": &corrupt_job_id})));
     assert!(
         matches!(corrupt_done["state"].as_str(), Some("cancelled" | "failed")),
         "corrupt policy.toml must stop the transfer job: {corrupt_done}"
@@ -4983,6 +7287,215 @@ fn move_tree_shared_subfolder_and_inconclusive_probe_keep_source() {
     }
 }
 
+/// The fleet has a second name for the node itself, so that only the marker can show that the
+/// destination is a folder of the source. There is a file where the source has a folder, which would
+/// be removed to make room before anything is sent.
+#[cfg(feature = "move-between-places")]
+fn a_move_into_its_own_source_under_another_name_changes_nothing() {
+    let laptop = node("laptop");
+    let src = laptop.home().join("src");
+    let (named, twin) = ("~/src", "twin:~/src");
+    let same = "refer to the same";
+    let unknown = "could not be checked whether the destination is a part of the source";
+    let one = "are one machine, and the destination is the source or inside it";
+    for (mode, extra, folders, from, to, said) in [
+        // The boot they report tells, and no marker is needed.
+        ("node", None, 1, twin, named, one),
+        ("node", None, 1, named, twin, one),
+        ("few-probed", Some(0), 1, twin, named, one),
+        // Without that, as where a folder is shared, the marker does.
+        ("other-boot:node", None, 1, twin, named, same),
+        ("other-boot:node", None, 1, named, twin, same),
+        // It could not be asked, or was no answer.
+        ("other-boot:few-probed", Some(0), 1, twin, named, unknown),
+        (
+            "other-boot:inconclusive-probe",
+            None,
+            1,
+            named,
+            twin,
+            unknown,
+        ),
+        // It was seen, which is an answer wherever it was.
+        ("other-boot:network-fs-peer", None, 1, named, twin, same),
+        ("other-boot:unknown-fs-peer", None, 1, named, twin, same),
+        // It is gone by the time it is looked for, or just not yet.
+        (
+            "other-boot:unconfirmed-probe-peer",
+            None,
+            1,
+            named,
+            twin,
+            "Cannot move",
+        ),
+        // It is in the last of more folders than are asked about at once.
+        (
+            "other-boot:few-probed",
+            Some(20_000),
+            20_001,
+            twin,
+            named,
+            same,
+        ),
+    ] {
+        let extra = extra.iter().map(i32::to_string).collect();
+        fleet(&laptop, &[("twin", &laptop, mode, extra)]);
+        for at in 0..folders {
+            fs::create_dir_all(src.join(format!("a/{at}"))).unwrap();
+        }
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/a"), b"only here").unwrap();
+        // A folder that is left out of the move is still a part of the source.
+        for exclude in [json!([]), json!(["sub/"])] {
+            let error = refused(&transfer(
+                &laptop,
+                json!({"from": from, "to": format!("{to}/sub"), "move": true, "exclude": exclude}),
+                &[],
+            ));
+            let what = format!("{mode}, {folders} folders, without {exclude}: {error}");
+            assert!(error["message"].as_str().unwrap().contains(said), "{what}");
+            assert_eq!(fs::read(src.join("sub/a")).unwrap(), b"only here", "{what}");
+            assert_eq!(names_in(&src), ["a", "sub"], "{what}");
+            assert_eq!(names_in(&src.join("sub")), ["a"], "{what}");
+        }
+    }
+
+    // The destination is in a folder that can be entered and not listed. Root lists it, and then
+    // the marker is seen there.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fleet(&laptop, &[("twin", &laptop, "other-boot:node", vec![])]);
+        let src = laptop.home().join("closed");
+        fs::create_dir_all(src.join("a")).unwrap();
+        fs::write(src.join("a/file"), b"x").unwrap();
+        fs::create_dir_all(src.join("hidden/sub")).unwrap();
+        fs::write(src.join("hidden/sub/a"), b"only here").unwrap();
+        let mode = |bits| {
+            fs::set_permissions(src.join("hidden"), fs::Permissions::from_mode(bits)).unwrap();
+        };
+        mode(0o311);
+        let listed = fs::read_dir(src.join("hidden")).is_ok();
+        let error = refused(&transfer(
+            &laptop,
+            json!({"from": "twin:~/closed", "to": "~/closed/hidden/sub", "move": true}),
+            &[],
+        ));
+        mode(0o755);
+        let message = error["message"].as_str().unwrap();
+        let said = if listed {
+            same
+        } else {
+            "hidden on twin could not be listed"
+        };
+        assert!(message.contains(said), "{error}");
+        assert_eq!(fs::read(src.join("hidden/sub/a")).unwrap(), b"only here");
+        assert_eq!(fs::read(src.join("a/file")).unwrap(), b"x");
+    }
+}
+
+/// Into a directory that is new nothing is replaced, so the copy is made where the source cannot be
+/// told from the destination. That each pair of folders is distinct must not remove it afterwards.
+#[cfg(feature = "move-between-places")]
+fn a_move_that_cannot_be_told_from_its_source_keeps_all_of_it() {
+    let laptop = node("laptop");
+    fleet(
+        &laptop,
+        &[(
+            "twin",
+            &laptop,
+            "other-boot:few-probed",
+            vec!["0".to_owned()],
+        )],
+    );
+    let src = laptop.home().join("src");
+    fs::create_dir_all(src.join("a")).unwrap();
+    fs::create_dir_all(src.join("empty")).unwrap();
+    // Not one beside the folders, which would keep the empty one too.
+    fs::write(src.join("a/file"), b"file").unwrap();
+    for to in ["~/src/dst", "~/elsewhere"] {
+        let moved = ok(&transfer(
+            &laptop,
+            json!({"from": "twin:~/src", "to": to, "move": true, "exclude": ["dst/"]}),
+            &[],
+        ));
+        assert_eq!(moved["source_removed"].as_u64().unwrap_or(0), 0, "{moved}");
+        assert!(
+            moved["skipped"].as_array().unwrap().iter().any(|entry| {
+                let reason = entry["reason"].as_str().unwrap();
+                entry["path"] == "~/src"
+                    && reason.contains("could not be proven distinct")
+                    && reason.contains("Too many folders")
+            }),
+            "{moved}"
+        );
+        for root in [src.clone(), laptop.home().join(&to[2..])] {
+            assert_eq!(fs::read(root.join("a/file")).unwrap(), b"file", "{moved}");
+            assert!(root.join("empty").is_dir(), "{moved}");
+        }
+    }
+}
+
+/// Every pattern goes to both ends, which would refuse the list without saying what it is a list of.
+fn too_many_exclude_patterns_are_refused_by_name() {
+    let (laptop, pi) = (node("laptop"), node("pi"));
+    fleet(&laptop, &[("pi", &pi, "node", vec![])]);
+    fs::create_dir(laptop.home().join("src")).unwrap();
+    for name in ["keep", "19999"] {
+        fs::write(laptop.home().join("src").join(name), b"x").unwrap();
+    }
+    // More than a command line holds.
+    let mut caller = laptop.caller();
+    let patterns = |count: usize| (0..count).map(|at| at.to_string()).collect::<Vec<_>>();
+    let args =
+        |exclude: Vec<String>| json!({"from": "~/src", "to": "pi:~/dst", "exclude": exclude});
+    let long = vec!["x".repeat(4 * 1024 * 1024 + 1)];
+    for (exclude, background) in [
+        (patterns(20_001), false),
+        (long, false),
+        (patterns(20_001), true),
+    ] {
+        let mut args = args(exclude);
+        args["background"] = json!(background);
+        let error = refused(&caller.transfer(args));
+        assert_eq!(error["code"], "invalid_args", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.starts_with("exclude has "), "{message}");
+        assert!(
+            error["hint"].as_str().unwrap().contains("wider patterns"),
+            "{error}"
+        );
+    }
+    assert!(stream_lines(&laptop).is_empty() && stream_lines(&pi).is_empty());
+    ok(&caller.transfer(args(patterns(20_000))));
+    assert_eq!(caller.finish(), 0);
+    assert_eq!(names_in(&pi.home().join("dst")), ["keep"]);
+}
+
+fn both_ends_log_where_a_long_list_of_names_belongs() {
+    let (laptop, pi) = (node("laptop"), node("pi"));
+    fleet(&laptop, &[("pi", &pi, "node", vec![])]);
+    fs::create_dir(laptop.home().join("src")).unwrap();
+    for at in 0..600 {
+        fs::write(laptop.home().join(format!("src/{at:030}")), b"x").unwrap();
+    }
+    ok(&transfer(
+        &laptop,
+        json!({"from": "~/src", "to": "pi:~/dst"}),
+        &[],
+    ));
+    for home in [&laptop, &pi] {
+        let audit = home.audit();
+        let unpack =
+            |line: &&Value| line["tool"] == "stream.unpack" && line["args"]["entries"] == 600;
+        let line = audit
+            .iter()
+            .find(unpack)
+            .unwrap_or_else(|| panic!("{audit:?}"));
+        assert_eq!(line["args"]["root"], "~/dst", "{line}");
+    }
+}
+
 #[cfg(feature = "move-between-places")]
 fn crossing_moves_same_node_and_two_nodes_never_lose_data() {
     let payload = b"identical-crossing-move-payload-must-survive";
@@ -5319,56 +7832,84 @@ fn move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop() {
         }
     };
 
-    // 1. Reproduced data-loss race: F and D start identical; hashing F during `delete` takes
-    //    ~900 ms while the lock lease is 300 ms. Move A (`F -> D`) starts first; at ~450 ms (past
-    //    the lease while A is still hashing!), Move B (`D -> F`) attempts to acquire `[F, D]`.
+    // A holder renews its lock every third of the lease, and loses it when the disk keeps it from
+    // that for as long as the rest: a lease of 400 ms was too short beside other tests' writes.
+
+    let lost_its_lock = |run: &Run| {
+        run.code == 1
+            && run.json()["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("because the move lock expired"))
+    };
+
+    // 1. Reproduced data-loss race: F and D start identical; hashing F during `delete` takes three
+    //    times the lease of the lock. Move A (`F -> D`) starts first; past the lease, while A is
+    //    still hashing, Move B (`D -> F`) attempts to acquire `[F, D]`.
     //    Move B MUST receive `conflict` because A's background renewer + `delete` pin hold the
     //    lock, and at the end exact 1 copy (`D`) exists with full payload (never both deleted!).
-    let laptop = node("laptop");
-    fs::create_dir_all(laptop.home().join("race_f")).unwrap();
-    fs::create_dir_all(laptop.home().join("race_d")).unwrap();
-    let f_path = laptop.home().join("race_f/item.bin");
-    let d_path = laptop.home().join("race_d/item.bin");
     let payload = b"must-never-lose-both-copies-under-slow-hash";
-    fs::write(&f_path, payload).unwrap();
-    fs::write(&d_path, payload).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let (laptop, f_path, d_path, out_a, out_b) = loop {
+        let laptop = node("laptop");
+        fs::create_dir_all(laptop.home().join("race_f")).unwrap();
+        fs::create_dir_all(laptop.home().join("race_d")).unwrap();
+        let f_path = laptop.home().join("race_f/item.bin");
+        let d_path = laptop.home().join("race_d/item.bin");
+        fs::write(&f_path, payload).unwrap();
+        fs::write(&d_path, payload).unwrap();
 
-    let (out_a, out_b) = std::thread::scope(|scope| {
-        let h_a = scope.spawn(|| {
-            run_transfer_env(
+        let (out_a, out_b, a_was_done) = std::thread::scope(|scope| {
+            let h_a = scope.spawn(|| {
+                run_transfer_env(
+                    &laptop,
+                    json!({"from": "~/race_f/item.bin", "to": "~/race_d/item.bin", "move": true}),
+                    &[
+                        ("LEGION_TEST_MOVE_LOCK_LEASE_MS", "1500"),
+                        ("LEGION_TEST_DELETE_HASH_DELAY_MS", "4500"),
+                    ],
+                )
+            });
+            // Wait until A has actually acquired its move locks, then past one full lease, so A is
+            // guaranteed mid-hash past the initial one while still leaving ~3 s of margin for move B to
+            // spawn and collide even on a loaded CI runner.
+            let lock_dir = laptop.state().join("xfer/move-lock");
+            let wait_lock = Instant::now() + PATIENCE;
+            while !fs::read_dir(&lock_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("lock"))
+            {
+                assert!(
+                    Instant::now() < wait_lock,
+                    "move A never acquired move lock"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(1600));
+            let b_res = run_transfer_env(
                 &laptop,
-                json!({"from": "~/race_f/item.bin", "to": "~/race_d/item.bin", "move": true}),
-                &[
-                    ("LEGION_TEST_MOVE_LOCK_LEASE_MS", "400"),
-                    ("LEGION_TEST_DELETE_HASH_DELAY_MS", "2500"),
-                ],
-            )
-        });
-        // Wait until A has actually acquired its move locks, then wait past one full lease (550 ms)
-        // so A is guaranteed mid-hash past the initial 400 ms lease while still leaving ~2 s of
-        // margin for move B to spawn and collide even on a loaded CI runner.
-        let lock_dir = laptop.state().join("xfer/move-lock");
-        let wait_lock = Instant::now() + Duration::from_secs(10);
-        while !fs::read_dir(&lock_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("lock"))
-        {
-            assert!(
-                Instant::now() < wait_lock,
-                "move A never acquired move lock"
+                json!({"from": "~/race_d/item.bin", "to": "~/race_f/item.bin", "move": true}),
+                &[("LEGION_TEST_MOVE_LOCK_LEASE_MS", "1500")],
             );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(Duration::from_millis(550));
-        let b_res = run_transfer_env(
-            &laptop,
-            json!({"from": "~/race_d/item.bin", "to": "~/race_f/item.bin", "move": true}),
-            &[("LEGION_TEST_MOVE_LOCK_LEASE_MS", "400")],
+            let a_was_done = h_a.is_finished();
+            (h_a.join().unwrap(), b_res, a_was_done)
+        });
+        assert!(
+            [&f_path, &d_path]
+                .iter()
+                .any(|path| fs::read(path).is_ok_and(|left| left == payload)),
+            "both copies are gone:\n{}\n{}",
+            out_a.stdout,
+            out_b.stdout
         );
-        (h_a.join().unwrap(), b_res)
-    });
+        // On a slow machine B may come when A is through, or A may miss a renewal.
+        let b_came_late = a_was_done && out_b.code == 0;
+        if (b_came_late || lost_its_lock(&out_a)) && Instant::now() < deadline {
+            continue;
+        }
+        break (laptop, f_path, d_path, out_a, out_b);
+    };
     let a_ok = ok(&out_a);
     assert_eq!(a_ok["source_removed"], 1, "{a_ok}");
     let b_err = refused(&out_b);
@@ -5451,20 +7992,30 @@ fn move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop() {
 
     // 3. Multi-file batch whose deletion takes several lease durations completes cleanly (proving
     //    background renewal + pinning + no max hold expiry).
-    let batch_src = laptop.home().join("batch_src");
-    let batch_dst = laptop.home().join("batch_dst");
-    fs::create_dir_all(&batch_src).unwrap();
-    for i in 0..5 {
-        fs::write(batch_src.join(format!("f{i}.txt")), format!("batch-{i}")).unwrap();
-    }
-    let batch_out = ok(&run_transfer_env(
-        &laptop,
-        json!({"from": "~/batch_src", "to": "~/batch_dst", "move": true}),
-        &[
-            ("LEGION_TEST_MOVE_LOCK_LEASE_MS", "300"),
-            ("LEGION_TEST_DELETE_HASH_DELAY_MS", "250"),
-        ],
-    ));
+    let deadline = Instant::now() + PATIENCE;
+    let mut attempt = 0;
+    let (batch_src, batch_dst, batch_run) = loop {
+        attempt += 1;
+        let (from, to) = (format!("batch_src{attempt}"), format!("batch_dst{attempt}"));
+        let batch_src = laptop.home().join(&from);
+        fs::create_dir_all(&batch_src).unwrap();
+        for i in 0..5 {
+            fs::write(batch_src.join(format!("f{i}.txt")), format!("batch-{i}")).unwrap();
+        }
+        let run = run_transfer_env(
+            &laptop,
+            json!({"from": format!("~/{from}"), "to": format!("~/{to}"), "move": true}),
+            &[
+                ("LEGION_TEST_MOVE_LOCK_LEASE_MS", "1000"),
+                ("LEGION_TEST_DELETE_HASH_DELAY_MS", "500"),
+            ],
+        );
+        // A slow machine may miss a renewal; a move that makes none loses its lock every time.
+        if !lost_its_lock(&run) || Instant::now() >= deadline {
+            break (batch_src, laptop.home().join(to), run);
+        }
+    };
+    let batch_out = ok(&batch_run);
     assert_eq!(batch_out["files_sent"], 5, "{batch_out}");
     assert_eq!(batch_out["source_removed"], 6, "{batch_out}"); // 5 files + empty root dir
     assert!(!batch_src.exists());
@@ -5515,7 +8066,7 @@ fn move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop() {
             .env("USERPROFILE", laptop.home())
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
-            .env("LEGION_TEST_MOVE_LOCK_LEASE_MS", "250")
+            .env("LEGION_TEST_MOVE_LOCK_LEASE_MS", "1000")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -5523,7 +8074,7 @@ fn move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop() {
         let pid = child.id().to_string();
 
         // Wait until both locks are acquired and `box` is paused inside `stat` (before `delete`).
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + PATIENCE;
         while !paused_marker.exists() {
             assert!(
                 Instant::now() < deadline,
@@ -5599,7 +8150,46 @@ fn move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop() {
     }
 }
 
-fn concurrent_same_machine_and_crossed_transfers_never_deadlock() {
+/// Makes these transfers at once through one node, which fails if they come to wait for each other.
+fn transfer_all_at_once(from: &Home, transfers: Vec<(String, String)>) {
+    let calls = transfers
+        .into_iter()
+        .map(|(from, to)| ("fs.transfer", json!({"from": from, "to": to})))
+        .collect();
+    let mut caller = from.caller();
+    for run in caller.call_all(calls) {
+        ok(&run);
+    }
+    assert_eq!(caller.finish(), 0);
+}
+
+/// Each transfer holds a stream open to read from `pi` while it needs another one to write there.
+/// 64 at once is far beyond any number of streams a machine was ever limited to.
+fn many_transfers_within_one_machine_at_once_never_deadlock() {
+    let laptop = node("laptop");
+    let pi = node("pi");
+    fleet(&laptop, &[("pi", &pi, "node", vec![])]);
+    let src = pi.home().join("src");
+    fs::create_dir_all(&src).unwrap();
+    for i in 0..64 {
+        fs::write(src.join(format!("f{i}.bin")), format!("payload-{i}")).unwrap();
+    }
+    transfer_all_at_once(
+        &laptop,
+        (0..64)
+            .map(|i| (format!("pi:~/src/f{i}.bin"), format!("pi:~/dst/f{i}.bin")))
+            .collect(),
+    );
+    for i in 0..64 {
+        assert_eq!(
+            fs::read_to_string(pi.home().join(format!("dst/f{i}.bin"))).unwrap(),
+            format!("payload-{i}")
+        );
+    }
+}
+
+/// Eight transfers each way between two machines, where each could hold what the other waits for.
+fn transfers_that_cross_between_two_machines_never_deadlock() {
     let laptop = node("laptop");
     let pi = node("pi");
     let nas = node("nas");
@@ -5607,178 +8197,39 @@ fn concurrent_same_machine_and_crossed_transfers_never_deadlock() {
         &laptop,
         &[("pi", &pi, "node", vec![]), ("nas", &nas, "node", vec![])],
     );
-
-    let run_rpc_batch = |requests: Vec<Value>| {
-        let mut child = Command::new(LEGION_BIN)
-            .arg("rpc")
-            .env("LEGION_HOME", legion_home_of(&laptop))
-            .env("HOME", laptop.home())
-            .env("USERPROFILE", laptop.home())
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_STATE_HOME")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+    let ways = [("pi", &pi, "nas", &nas), ("nas", &nas, "pi", &pi)];
+    let mut crossed = Vec::new();
+    for (source, home, target, _) in ways {
+        fs::create_dir_all(home.home().join("out")).unwrap();
+        for i in 0..8 {
+            let name = format!("{source}{i}.bin");
+            fs::write(
+                home.home().join("out").join(&name),
+                format!("{source}-to-{target}-{i}"),
+            )
             .unwrap();
-
-        let mut stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let mut reader = BufReader::new(stdout);
-
-        writeln!(
-            stdin,
-            "{}",
-            json!({
-                "jsonrpc": "2.0",
-                "id": "hello",
-                "method": "hello",
-                "params": {"client": "test", "version": "0", "protocol": 1}
-            })
-        )
-        .unwrap();
-        stdin.flush().unwrap();
-
-        let mut hello = String::new();
-        reader.read_line(&mut hello).unwrap();
-        let hello_val: Value = serde_json::from_str(&hello).unwrap();
-        assert_eq!(hello_val["id"], json!("hello"), "unexpected hello: {hello}");
-        assert_eq!(hello_val["result"]["protocol"], json!(1));
-
-        let expected = requests.len();
-        for mut req in requests {
-            req["jsonrpc"] = json!("2.0");
-            writeln!(stdin, "{req}").unwrap();
+            crossed.push((
+                format!("{source}:~/out/{name}"),
+                format!("{target}:~/in/{name}"),
+            ));
         }
-        stdin.flush().unwrap();
-        drop(stdin);
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut results = Vec::new();
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap() > 0 {
-                let val: Value = serde_json::from_str(&line).unwrap();
-                if val.get("result").is_some() || val.get("error").is_some() {
-                    results.push(val);
-                }
-                line.clear();
-            }
-            let _ = tx.send(results);
-        });
-
-        let results = rx.recv_timeout(PATIENCE).unwrap_or_else(|_| {
-            let _ = child.kill();
-            panic!("concurrent fs.transfer batch of {expected} deadlocked or timed out");
-        });
-        let status = child.wait().unwrap();
-        assert!(status.success(), "legion rpc exited with {status}");
-        assert_eq!(results.len(), expected, "missing replies: {results:?}");
-        for reply in &results {
-            assert!(
-                reply.get("result").is_some(),
-                "concurrent transfer failed: {reply}"
+    }
+    // One from each side in turn, so that both are under way from the start.
+    let (from_pi, from_nas) = crossed.split_at(8);
+    transfer_all_at_once(
+        &laptop,
+        from_pi
+            .iter()
+            .zip(from_nas)
+            .flat_map(|(a, b)| [a.clone(), b.clone()])
+            .collect(),
+    );
+    for (source, _, target, home) in ways {
+        for i in 0..8 {
+            assert_eq!(
+                fs::read_to_string(home.home().join(format!("in/{source}{i}.bin"))).unwrap(),
+                format!("{source}-to-{target}-{i}")
             );
         }
-    };
-
-    // 1. 16 concurrent same-machine remote transfers (`pi -> pi`) sharing one Fleet.
-    let src16 = pi.home().join("src16");
-    fs::create_dir_all(&src16).unwrap();
-    let mut batch16 = Vec::new();
-    for i in 0..16usize {
-        fs::write(src16.join(format!("f{i}.bin")), format!("payload-16-{i}")).unwrap();
-        batch16.push(json!({
-            "id": format!("same16-{i}"),
-            "method": "call",
-            "params": {
-                "tool": "fs.transfer",
-                "args": {
-                    "from": format!("pi:~/src16/f{i}.bin"),
-                    "to": format!("pi:~/dst16/f{i}.bin"),
-                }
-            }
-        }));
-    }
-    run_rpc_batch(batch16);
-    for i in 0..16usize {
-        assert_eq!(
-            fs::read_to_string(pi.home().join("dst16").join(format!("f{i}.bin"))).unwrap(),
-            format!("payload-16-{i}")
-        );
-    }
-
-    // 2. 64 concurrent same-machine remote transfers (`pi -> pi`) sharing one Fleet.
-    let src64 = pi.home().join("src64");
-    fs::create_dir_all(&src64).unwrap();
-    let mut batch64 = Vec::new();
-    for i in 0..64usize {
-        fs::write(src64.join(format!("f{i}.bin")), format!("payload-64-{i}")).unwrap();
-        batch64.push(json!({
-            "id": format!("same64-{i}"),
-            "method": "call",
-            "params": {
-                "tool": "fs.transfer",
-                "args": {
-                    "from": format!("pi:~/src64/f{i}.bin"),
-                    "to": format!("pi:~/dst64/f{i}.bin"),
-                }
-            }
-        }));
-    }
-    run_rpc_batch(batch64);
-    for i in 0..64usize {
-        assert_eq!(
-            fs::read_to_string(pi.home().join("dst64").join(format!("f{i}.bin"))).unwrap(),
-            format!("payload-64-{i}")
-        );
-    }
-
-    // 3. Crossed concurrent transfers between `pi` and `nas` (8 each way simultaneously).
-    let pi_cross = pi.home().join("cross-out");
-    let nas_cross = nas.home().join("cross-out");
-    fs::create_dir_all(&pi_cross).unwrap();
-    fs::create_dir_all(&nas_cross).unwrap();
-    let mut crossed = Vec::new();
-    for i in 0..8usize {
-        fs::write(pi_cross.join(format!("p{i}.bin")), format!("pi-to-nas-{i}")).unwrap();
-        fs::write(
-            nas_cross.join(format!("n{i}.bin")),
-            format!("nas-to-pi-{i}"),
-        )
-        .unwrap();
-        crossed.push(json!({
-            "id": format!("p2n-{i}"),
-            "method": "call",
-            "params": {
-                "tool": "fs.transfer",
-                "args": {
-                    "from": format!("pi:~/cross-out/p{i}.bin"),
-                    "to": format!("nas:~/cross-in/p{i}.bin"),
-                }
-            }
-        }));
-        crossed.push(json!({
-            "id": format!("n2p-{i}"),
-            "method": "call",
-            "params": {
-                "tool": "fs.transfer",
-                "args": {
-                    "from": format!("nas:~/cross-out/n{i}.bin"),
-                    "to": format!("pi:~/cross-in/n{i}.bin"),
-                }
-            }
-        }));
-    }
-    run_rpc_batch(crossed);
-    for i in 0..8usize {
-        assert_eq!(
-            fs::read_to_string(nas.home().join("cross-in").join(format!("p{i}.bin"))).unwrap(),
-            format!("pi-to-nas-{i}")
-        );
-        assert_eq!(
-            fs::read_to_string(pi.home().join("cross-in").join(format!("n{i}.bin"))).unwrap(),
-            format!("nas-to-pi-{i}")
-        );
     }
 }

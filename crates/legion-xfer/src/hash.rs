@@ -2,12 +2,12 @@
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::thread;
 
 use blake3::hazmat::{
@@ -180,20 +180,24 @@ pub fn hash_reader(reader: &mut impl Read) -> Result<(Hash, u64)> {
 }
 
 /// Computes the BLAKE3 digest of a regular file on disk using constant memory without blocking on
-/// FIFOs or special files.
+/// FIFOs or special files. `path` must name the file itself, not a link to it.
 pub fn hash_file(path: &Path) -> Result<Hash> {
-    let (mut file, meta) =
-        legion_os::open_regular::open_regular_read(path).map_err(|err| match err {
-            legion_os::open_regular::OpenRegularError::IsDirectory
-            | legion_os::open_regular::OpenRegularError::NotRegularFile => Error::Conflict {
-                path: path.to_path_buf(),
-                reason: "source path is not a regular file".to_string(),
-            },
-            legion_os::open_regular::OpenRegularError::Io(io_err) => classify_io(path, io_err),
-        })?;
+    let (mut file, meta) = open_to_hash(path)?;
     hash_open_file(&mut file, meta.len(), |_| Ok(()))
         .map(|(digest, _)| digest)
         .map_err(|error| classify_io(path, error))
+}
+
+/// Opens what [`hash_file`] hashes, for a caller that goes on with the same file afterwards.
+pub(crate) fn open_to_hash(path: &Path) -> Result<(File, Metadata)> {
+    legion_os::open_regular::open_regular_read_nofollow(path).map_err(|err| match err {
+        legion_os::open_regular::OpenRegularError::IsDirectory
+        | legion_os::open_regular::OpenRegularError::NotRegularFile => Error::Conflict {
+            path: path.to_path_buf(),
+            reason: "source path is not a regular file".to_string(),
+        },
+        legion_os::open_regular::OpenRegularError::Io(io_err) => classify_io(path, io_err),
+    })
 }
 
 /// Hashes a freshly opened regular file, returning the digest and actual byte count.
@@ -231,6 +235,107 @@ pub fn hash_open_file(
         progress(n)?;
     }
     Ok((Hash(hasher.finalize()), bytes))
+}
+
+/// The chaining value of each `block` bytes of the first `len` bytes of `file`, in order, hashed on
+/// several threads. `None` when the file turns out to be shorter.
+///
+/// `block` is a power of two and at least one BLAKE3 chunk, so each block is a subtree of the whole
+/// file's tree: [`hash_of_blocks`] makes the file's digest of them without reading it again.
+pub(crate) fn hash_blocks(
+    file: &File,
+    len: u64,
+    block: u64,
+) -> io::Result<Option<Vec<ChainingValue>>> {
+    // Each thread takes a run of blocks at a time, so a disk is still read mostly in order.
+    let run = block.max(PARALLEL_PIECE_LEN);
+    let runs = len.div_ceil(run);
+    let next = AtomicU64::new(0);
+    let work = || -> io::Result<Option<Vec<(u64, ChainingValue)>>> {
+        let mut buf = vec![0u8; PARALLEL_BUFFER_SIZE];
+        let mut hashed = Vec::new();
+        loop {
+            let index = next.fetch_add(1, AtomicOrdering::Relaxed);
+            if index >= runs {
+                return Ok(Some(hashed));
+            }
+            let (mut at, end) = (index * run, len.min((index + 1) * run));
+            let mut hasher = blake3::Hasher::new();
+            while at < end {
+                let want = usize::try_from(end - at).map_or(buf.len(), |left| left.min(buf.len()));
+                let read = read_at_retrying(file, &mut buf[..want], at);
+                if !matches!(read, Ok(read) if read > 0) {
+                    // The other threads find nothing left to take.
+                    next.store(runs, AtomicOrdering::Relaxed);
+                    return read.map(|_| None);
+                }
+                let mut bytes = &buf[..read?];
+                while !bytes.is_empty() {
+                    let number = at / block;
+                    let block_end = len.min((number + 1) * block);
+                    if at == number * block {
+                        hasher = blake3::Hasher::new();
+                        hasher.set_input_offset(at);
+                    }
+                    let take = usize::try_from(block_end - at)
+                        .map_or(bytes.len(), |left| left.min(bytes.len()));
+                    hasher.update(&bytes[..take]);
+                    bytes = &bytes[take..];
+                    at += take as u64;
+                    if at == block_end {
+                        hashed.push((number, hasher.finalize_non_root()));
+                    }
+                }
+            }
+        }
+    };
+    let cores = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let helpers = if len < PARALLEL_MIN_LEN {
+        0
+    } else {
+        helper_budget(cores)
+    };
+    let helpers = Helpers::take(&HASH_HELPERS, helpers);
+    let parts = thread::scope(|scope| {
+        let started: Vec<_> = (0..helpers.0)
+            .filter_map(|_| {
+                thread::Builder::new()
+                    .name("legion-hash".to_owned())
+                    .spawn_scoped(scope, work)
+                    .ok()
+            })
+            .collect();
+        // This thread takes blocks too, so the work is done even if no helper could start.
+        let mut parts = vec![work()];
+        parts.extend(started.into_iter().map(|helper| {
+            helper
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("a hashing thread stopped")))
+        }));
+        parts
+    });
+    let mut hashed = Vec::new();
+    for part in parts {
+        match part? {
+            Some(part) => hashed.extend(part),
+            None => return Ok(None),
+        }
+    }
+    hashed.sort_unstable_by_key(|(index, _)| *index);
+    Ok(Some(hashed.into_iter().map(|(_, value)| value).collect()))
+}
+
+/// The digest of a file of `len` bytes, given the chaining values [`hash_blocks`] found for all of
+/// it. `None` for a file of one block, which is no subtree of anything.
+pub(crate) fn hash_of_blocks(values: &[ChainingValue], len: u64, block: u64) -> Option<Hash> {
+    if len <= block {
+        return None;
+    }
+    let mut values = values.iter().copied();
+    let left = left_subtree_len(len);
+    let left_cv = merge_pieces(left, block, &mut values)?;
+    let right_cv = merge_pieces(len - left, block, &mut values)?;
+    Some(Hash(merge_subtrees_root(&left_cv, &right_cv, Mode::Hash)))
 }
 
 /// How many threads may help hash big files at once, across the process, on a machine with
@@ -324,18 +429,8 @@ fn hash_in_pieces(
     }
 
     hashed.sort_unstable_by_key(|(index, _)| *index);
-    let mut values = hashed.into_iter().map(|(_, cv)| cv);
-    let left = left_subtree_len(len);
-    let left_cv = merge_pieces(left, piece_len, &mut values);
-    let right_cv = merge_pieces(len - left, piece_len, &mut values);
-    match (left_cv, right_cv) {
-        (Some(left_cv), Some(right_cv)) => Ok(Some(Hash(merge_subtrees_root(
-            &left_cv,
-            &right_cv,
-            Mode::Hash,
-        )))),
-        _ => Ok(None),
-    }
+    let values: Vec<ChainingValue> = hashed.into_iter().map(|(_, cv)| cv).collect();
+    Ok(hash_of_blocks(&values, len, piece_len))
 }
 
 /// Adds one thread's pieces to `hashed`; `false` when that thread found the file shorter.

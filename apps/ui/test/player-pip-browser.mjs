@@ -9,6 +9,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import {
   browserTest,
+  followNodeCalls,
   launchBrowser,
   LEGION_BIN,
   startLegionServer,
@@ -16,6 +17,13 @@ import {
   waitForLayoutSettled,
   waitForMediaReady,
 } from './browser-helpers.mjs';
+
+// A past row that went well carries no bar and no word; one that did not says so in `.state`.
+async function simplyFinished(row) {
+  const text = await row.innerText();
+  const marks = await row.locator('[role="progressbar"], .state').count();
+  return marks === 0 && /\d+:\d\d/.test(text);
+}
 
 const PIP_SHOTS_DIR = process.env.LEGION_PIP_SHOTS_DIR || '';
 
@@ -75,8 +83,8 @@ function setupTwoNodeAuditFleet(root) {
     fs.mkdirSync(dir, { recursive: true });
   }
 
-  // 6 MiB payload transferred over a throttled stdio pipe so the transfer stays visibly in-flight
-  // for ~2.5 s, long enough to hide the page mid-transfer and watch progress finish while hidden.
+  // 6 MiB payload over a stdio pipe that stops after 1 MiB until the test lets the rest through, so
+  // the transfer is in-flight for exactly as long as the test needs it to be.
   const payload = Buffer.alloc(6 * 1024 * 1024, 0x41);
   fs.writeFileSync(path.join(docsDir, 'transfer-sample.bin'), payload);
 
@@ -104,13 +112,15 @@ function setupTwoNodeAuditFleet(root) {
   );
   fs.writeFileSync(path.join(piHome, 'config', 'policy.toml'), policy);
 
-  // Throttled stdio bridge for pi: supports both `rpc` (full speed) and `stream` (throttled ~20 ms
-  // per chunk) so fs.transfer stays visibly in-flight while the browser hides the tab mid-transfer.
-  const throttledHelperPath = path.join(root, 'throttled-pi-helper.mjs');
+  // Stdio bridge for pi: `rpc` passes everything, `stream` holds an fs.transfer back mid-way until
+  // the gate file exists.
+  const transferGate = path.join(root, 'transfer-gate');
+  const gatedHelperPath = path.join(root, 'gated-pi-helper.mjs');
   fs.writeFileSync(
-    throttledHelperPath,
+    gatedHelperPath,
     [
       "import { spawn } from 'node:child_process';",
+      "import { existsSync } from 'node:fs';",
       "import { Transform } from 'node:stream';",
       "const [, , bin, legionHome, userHome, subcommand = 'rpc'] = process.argv;",
       'const env = { ...process.env, LEGION_HOME: legionHome, HOME: userHome, USERPROFILE: userHome };',
@@ -121,16 +131,18 @@ function setupTwoNodeAuditFleet(root) {
       "  child.on('exit', (code, signal) => { if (signal) process.kill(process.pid, signal); process.exit(code ?? 1); });",
       '} else {',
       "  const child = spawn(bin, ['stream'], { env, stdio: ['pipe', 'pipe', 'inherit'] });",
-      '  const throttle = new Transform({',
+      '  let passed = 0;',
+      '  const gate = new Transform({',
       '    transform(chunk, _enc, cb) {',
-      '      if (chunk.length >= 16384) {',
-      '        setTimeout(() => cb(null, chunk), 25);',
-      '      } else {',
-      '        cb(null, chunk);',
-      '      }',
+      '      passed += chunk.length;',
+      '      const pass = () => {',
+      `        if (passed < 1048576 || existsSync(${JSON.stringify(transferGate)})) cb(null, chunk);`,
+      '        else setTimeout(pass, 10);',
+      '      };',
+      '      pass();',
       '    },',
       '  });',
-      '  process.stdin.pipe(throttle).pipe(child.stdin);',
+      '  process.stdin.pipe(gate).pipe(child.stdin);',
       '  child.stdout.pipe(process.stdout);',
       "  child.on('exit', (code, signal) => { if (signal) process.kill(process.pid, signal); process.exit(code ?? 1); });",
       '}',
@@ -138,7 +150,7 @@ function setupTwoNodeAuditFleet(root) {
     ].join('\n'),
   );
 
-  const helperCmd = [process.execPath, throttledHelperPath, LEGION_BIN, piHome, piUser, 'rpc'];
+  const helperCmd = [process.execPath, gatedHelperPath, LEGION_BIN, piHome, piUser, 'rpc'];
   fs.writeFileSync(
     path.join(towerHome, 'config', 'fleet.toml'),
     `[machines.tower]\nssh = "tower.example"\n\n[machines.pi]\ncommand = ${JSON.stringify(helperCmd)}\n`,
@@ -162,6 +174,7 @@ function setupTwoNodeAuditFleet(root) {
     piUser,
     auditPath: path.join(towerHome, 'state', 'audit.jsonl'),
     token: tokenOut.token,
+    letTransferFinish: () => fs.writeFileSync(transferGate, ''),
   };
 }
 
@@ -201,18 +214,22 @@ browserTest(
           minReadyState: 1,
         });
 
+        await page.locator('.player-settings-btn').click();
+        await page.locator('.video-settings .video-setting', { hasText: 'Sleep timer' }).waitFor();
         assert.equal(
-          await page.locator('.viewer-top.player-top .player-pip-btn').count(),
+          await page.locator('.player-pip-btn').count(),
           0,
           'PiP button must be absent (never disabled) when document.pictureInPictureEnabled is false',
         );
+        await page.keyboard.press('Escape');
+        await page.locator('.video-settings').waitFor({ state: 'detached' });
         await page.locator('.viewer-top.player-top button[aria-label="Close"]').click();
         await tracker.waitForLocator(page.locator('.viewer'), 'video viewer closed', { state: 'detached' });
 
         await ctx.close();
       }
 
-      // 2. Supported browser: PiP button sits right next to More, enters/leaves preserving position
+      // 2. Supported browser: PiP sits in the playback settings, enters/leaves preserving position
       //    and play state, updates MediaSession, closes PiP on viewer close, and is absent on Music.
       {
         tracker.setStep('supported browser PiP lifecycle');
@@ -267,43 +284,26 @@ browserTest(
           minReadyState: 1,
         });
 
-        const pipBtn = page.locator('.viewer-top.player-top .player-pip-btn');
-        await tracker.waitForLocator(pipBtn, 'video top-bar PiP button');
+        const openSettings = async () => {
+          await page.locator('.player-settings-btn').click();
+          await tracker.waitForLocator(page.locator('.video-settings .player-pip-btn'), 'PiP row in playback settings');
+        };
+        const pipBtn = page.locator('.video-settings').getByRole('button', { name: 'Picture in picture', exact: true });
+        await openSettings();
         await waitForLayoutSettled(page, 2);
 
-        // Verify PiP button sits directly next to More with zero overlap and never disabled.
-        const topBarCheck = await page.evaluate(() => {
-          const top = document.querySelector('.viewer-top.player-top');
-          const pip = top?.querySelector('.player-pip-btn');
-          const more = top?.querySelector('button[aria-label="More options"]');
-          if (!pip || !more) return null;
-          const pipRect = pip.getBoundingClientRect();
-          const moreRect = more.getBoundingClientRect();
-          return {
-            disabled: pip.disabled,
-            ariaLabel: pip.getAttribute('aria-label'),
-            ariaPressed: pip.getAttribute('aria-pressed'),
-            directlyBeforeMore: pip.nextElementSibling === more,
-            pipRight: pipRect.right,
-            moreLeft: moreRect.left,
-            pipWidth: pipRect.width,
-            pipHeight: pipRect.height,
-          };
-        });
-        assert.ok(topBarCheck, 'expected both PiP and More buttons in video top bar');
-        assert.equal(topBarCheck.disabled, false);
-        assert.equal(topBarCheck.ariaLabel, 'Picture in picture');
-        assert.equal(topBarCheck.ariaPressed, 'false');
-        assert.equal(topBarCheck.directlyBeforeMore, true, 'PiP button must sit directly next to More');
-        assert.ok(
-          topBarCheck.pipRight <= topBarCheck.moreLeft + 1,
-          `PiP button overlapped More: ${topBarCheck.pipRight} > ${topBarCheck.moreLeft}`,
-        );
+        // The row is never disabled, big enough to hit, and there is only one of it.
+        assert.equal(await page.locator('.player-pip-btn').count(), 1);
+        const pipRow = await pipBtn.evaluate((el) => ({ disabled: el.disabled, height: el.offsetHeight }));
+        assert.equal(pipRow.disabled, false);
+        assert.ok(pipRow.height >= 44, `PiP row too low: ${pipRow.height}`);
 
         if (PIP_SHOTS_DIR) {
           fs.mkdirSync(PIP_SHOTS_DIR, { recursive: true });
           await page.screenshot({ path: path.join(PIP_SHOTS_DIR, 'browser-video-pip-button.png') });
         }
+        await page.keyboard.press('Escape');
+        await page.locator('.video-settings').waitFor({ state: 'detached' });
 
         // Start playback and seek to a known position before entering PiP.
         await page.evaluate(async () => {
@@ -339,8 +339,10 @@ browserTest(
         assert.equal(beforePip.paused, false);
         assert.equal(beforePip.msTitle, 'Arrival.mp4');
 
-        // Enter PiP via the top-bar button -> preserves position and play state.
+        // Enter PiP from the settings -> preserves position and play state, and the settings close.
+        await openSettings();
         await pipBtn.click();
+        await page.locator('.video-settings').waitFor({ state: 'detached' });
         await tracker.waitForLocator(page.locator('.viewer.pip-active .player-video-wrap.pip-active'), 'entered web PiP');
         const duringPip = await page.evaluate(() => {
           const v = document.querySelector('.player-video-wrap video');
@@ -390,6 +392,7 @@ browserTest(
         assert.equal(afterLeave.hasWrapClass, false);
 
         // Re-enter PiP and close viewer -> closing exits PiP cleanly.
+        await openSettings();
         await pipBtn.click();
         await tracker.waitForFn(
           page,
@@ -477,34 +480,40 @@ browserTest(
         collectConsole: consoleErrors,
         collectPage: pageErrors,
       });
+      const calls = followNodeCalls(page);
+      await page.clock.install();
 
       // 1. Connect to real legion serve and open Machine Overview (5 s live sys.info poller).
       tracker.setStep('connect and open Machine Overview');
       await page.goto(`${server.url}/#token=${encodeURIComponent(fleet.token)}`, {
         waitUntil: 'domcontentloaded',
       });
-      await tracker.waitForLocator(page.locator('.split-left .split-label-fact', { hasText: /^2$/ }), 'fleet loaded');
+      await tracker.waitForLocator(page.locator('.split-left .split-label-text', { hasText: /^2 on$/ }), 'fleet loaded');
       await page.goto(`${server.url}/#/machines/tower`, { waitUntil: 'domcontentloaded' });
       await tracker.waitForLocator(page.locator('.ov-rows'), 'tower Overview visible');
 
       // Wait for at least one periodic 5 s Overview poll while visible to prove polling is active.
+      await calls.settled();
       const countAfterMount = readAuditEntries(fleet.auditPath).length;
+      await page.clock.runFor(5_000);
       await tracker.waitForCondition(
         'live Overview sys.info poll while visible',
         () => {
           const added = readAuditEntries(fleet.auditPath).slice(countAfterMount);
           return added.some((e) => e.tool === 'sys.info');
         },
-        { timeoutMs: 10_000, intervalMs: 200, page },
+        { timeoutMs: 10_000, intervalMs: 20, page },
       );
 
       // 2. Hide the page and confirm ZERO calls hit state/audit.jsonl for longer than the 5 s poll.
       tracker.setStep('hide tab and verify zero node calls in state/audit.jsonl');
+      // Hiding drops the calls under way, but the node still finishes them and writes their lines.
+      await calls.settled();
       await page.evaluate(() => window.__setTestVisibility('hidden'));
-      // Allow any already-dispatched in-flight request to finish writing its audit line.
-      await sleep(500);
+      await calls.settled();
       const countWhileHiddenStart = readAuditEntries(fleet.auditPath).length;
-      await sleep(6_500);
+      await page.clock.runFor(6_500);
+      await calls.settled();
       const addedWhileHidden = readAuditEntries(fleet.auditPath).slice(countWhileHiddenStart);
       assert.equal(
         addedWhileHidden.length,
@@ -522,10 +531,11 @@ browserTest(
           const added = readAuditEntries(fleet.auditPath).slice(countWhileHiddenStart);
           return added.some((e) => e.tool === 'sys.info');
         },
-        { timeoutMs: 10_000, intervalMs: 100, page },
+        { timeoutMs: 10_000, intervalMs: 20, page },
       );
-      // Wait past any focus-duplication window (1.5 s) but well under the next 5 s overview tick.
-      await sleep(1_500);
+      // Go past any focus-duplication window (1.5 s) but well under the next 5 s overview tick.
+      await page.clock.runFor(1_500);
+      await calls.settled();
       const addedOnReturn = readAuditEntries(fleet.auditPath).slice(countWhileHiddenStart);
       const returnedFleetList = addedOnReturn.filter((e) => e.tool === 'fleet.list');
       const returnedFleetPing = addedOnReturn.filter((e) => e.tool === 'fleet.ping');
@@ -559,7 +569,8 @@ browserTest(
       });
       await page.locator('.list a.row', { hasText: 'transfer-sample.bin' }).click();
       await tracker.waitForLocator(page.locator('.viewer'), 'transfer-sample.bin viewer');
-      await page.locator('.viewer-bar button', { hasText: 'Send to' }).click();
+      await page.locator('.viewer-top button[aria-label="More options"]').click();
+      await page.locator('.viewer-menu button', { hasText: 'Send to' }).click();
       const sendSheet = page.locator('.sheet');
       await tracker.waitForLocator(sendSheet, 'Send to sheet');
       await sendSheet.getByRole('button', { name: 'Copy to pi' }).click();
@@ -580,23 +591,38 @@ browserTest(
         `Transfer failed immediately before hiding tab: ${JSON.stringify(initialRowText)}`,
       );
 
-      // Hide the page immediately while the throttled transfer is running.
+      // Hide the page while the transfer is held mid-way.
+      await calls.settled();
       await page.evaluate(() => window.__setTestVisibility('hidden'));
+      await calls.settled();
       const countTransferHiddenStart = readAuditEntries(fleet.auditPath).length;
 
-      // While hidden, Activity must continue polling until the transfer reports Finished.
+      // While hidden, Activity must continue polling until the transfer is finished.
       let lastRowText = initialRowText;
       try {
         await tracker.waitForCondition(
+          'Activity polls the running transfer while tab is hidden',
+          async () => {
+            await page.clock.runFor(1_000);
+            await calls.settled();
+            return readAuditEntries(fleet.auditPath)
+              .slice(countTransferHiddenStart)
+              .some((e) => e.tool === 'job.list' || e.tool === 'job.status');
+          },
+          { intervalMs: 20, page },
+        );
+        fleet.letTransferFinish();
+        await tracker.waitForCondition(
           'active transfer completes and updates UI while tab is hidden',
           async () => {
+            await page.clock.runFor(1_000);
             lastRowText = await transferRow.innerText();
             if (/\b(?:Stopped|Failed)\b/.test(lastRowText)) {
               throw new Error(`Transfer job failed while hidden: ${JSON.stringify(lastRowText)}`);
             }
-            return /\bFinished\b/.test(lastRowText);
+            return simplyFinished(transferRow);
           },
-          { timeoutMs: 20_000, intervalMs: 200, page },
+          { timeoutMs: 20_000, intervalMs: 20, page },
         );
       } catch (err) {
         const recentAudit = readAuditEntries(fleet.auditPath).slice(countTransferHiddenStart);
@@ -619,10 +645,15 @@ browserTest(
         `Active transfer should keep polling while tab is hidden; audit saw: ${JSON.stringify(addedDuringHiddenTransfer.map((e) => e.tool))}`,
       );
 
-      // Once the transfer has finished while hidden, polling must stop completely (0 new calls).
-      await sleep(500);
+      // Once the transfer has finished while hidden, polling must stop completely (0 new calls). The
+      // row has the news from the list; the app follows the transfer by itself as well, and asks once
+      // more, a second and a half later at most, before it knows.
+      await calls.settled();
+      await page.clock.runFor(2_000);
+      await calls.settled();
       const countAfterTransferDone = readAuditEntries(fleet.auditPath).length;
-      await sleep(2_200);
+      await page.clock.runFor(10_000);
+      await calls.settled();
       const addedAfterDoneWhileHidden = readAuditEntries(fleet.auditPath).slice(countAfterTransferDone);
       assert.equal(
         addedAfterDoneWhileHidden.length,
@@ -666,7 +697,7 @@ browserTest(
       await page.goto(`${server.url}/#token=${encodeURIComponent(fleet.token)}`, {
         waitUntil: 'domcontentloaded',
       });
-      await tracker.waitForLocator(page.locator('.split-left .split-label-fact', { hasText: /^2$/ }), 'fleet loaded');
+      await tracker.waitForLocator(page.locator('.split-left .split-label-text', { hasText: /^2 on$/ }), 'fleet loaded');
 
       // Hold the fs.transfer reply in the browser until Activity has finished its own load, so the
       // job registers only after the list was read: the order a slow node or link produces.
@@ -693,7 +724,8 @@ browserTest(
       });
       await page.locator('.list a.row', { hasText: 'transfer-sample.bin' }).click();
       await tracker.waitForLocator(page.locator('.viewer'), 'transfer-sample.bin viewer');
-      await page.locator('.viewer-bar button', { hasText: 'Send to' }).click();
+      await page.locator('.viewer-top button[aria-label="More options"]').click();
+      await page.locator('.viewer-menu button', { hasText: 'Send to' }).click();
       const sendSheet = page.locator('.sheet');
       await tracker.waitForLocator(sendSheet, 'Send to sheet');
       await sendSheet.getByRole('button', { name: 'Copy to pi' }).click();
@@ -739,9 +771,10 @@ browserTest(
       await tracker.waitForLocator(transferRow, 'transfer row in Activity after the job registered');
       // The title may be fitted with an ellipsis; log what is shown so CI runs keep the evidence.
       console.log(`Activity transfer row shows: ${JSON.stringify(await transferRow.innerText())}`);
+      fleet.letTransferFinish();
       await tracker.waitForCondition(
-        'transfer row reports Finished',
-        async () => /\bFinished\b/.test(await transferRow.innerText()),
+        'transfer row is finished',
+        () => simplyFinished(transferRow),
         { timeoutMs: 20_000, intervalMs: 200, page },
       );
 
@@ -781,7 +814,7 @@ browserTest(
       await page.goto(`${server.url}/#token=${encodeURIComponent(fleet.token)}`, {
         waitUntil: 'domcontentloaded',
       });
-      await tracker.waitForLocator(page.locator('.split-left .split-label-fact', { hasText: /^2$/ }), 'fleet loaded');
+      await tracker.waitForLocator(page.locator('.split-left .split-label-text', { hasText: /^2 on$/ }), 'fleet loaded');
 
       // Hold the fs.transfer reply in the browser until Activity has finished its own load, so the
       // job registers only after the list was read: the order a slow node or link produces.
@@ -808,7 +841,8 @@ browserTest(
       });
       await page.locator('.list a.row', { hasText: 'transfer-sample.bin' }).click();
       await tracker.waitForLocator(page.locator('.viewer'), 'transfer-sample.bin viewer');
-      await page.locator('.viewer-bar button', { hasText: 'Send to' }).click();
+      await page.locator('.viewer-top button[aria-label="More options"]').click();
+      await page.locator('.viewer-menu button', { hasText: 'Send to' }).click();
       const sendSheet = page.locator('.sheet');
       await tracker.waitForLocator(sendSheet, 'Send to sheet');
       await sendSheet.getByRole('button', { name: 'Copy to pi' }).click();
@@ -854,9 +888,10 @@ browserTest(
         .locator('main.main .list a.row[href^="#/machines/tower/activity/"][aria-label*="transfer-sample.bin"]')
         .first();
       await tracker.waitForLocator(transferRow, "transfer row in tower's Activity tab after the job registered");
+      fleet.letTransferFinish();
       await tracker.waitForCondition(
-        'transfer row reports Finished',
-        async () => /\bFinished\b/.test(await transferRow.innerText()),
+        'transfer row is finished',
+        () => simplyFinished(transferRow),
         { timeoutMs: 20_000, intervalMs: 200, page },
       );
 
@@ -1193,6 +1228,8 @@ browserTest(
             }
             return targetPaths.every((p) => {
               const item = document.querySelector(`.list.vlist .vlist-item[data-vlist-key="${CSS.escape(p)}"]`);
+              // Names that took two lines pushed it out of view: then it waits until it is scrolled to.
+              if (item && item.getBoundingClientRect().top > sr.bottom) return true;
               return Boolean(item?.querySelector('.thumb img[src^="data:"]'));
             });
           },
@@ -1247,7 +1284,15 @@ browserTest(
         .slice(rpcCountBeforeReturn1)
         .filter((c) => c.tool === 'fs.thumb')
         .flatMap((c) => c.args?.paths || []);
-      for (const p of hiddenWindowInfo.visiblePngs) {
+      const stillInView1 = await page.evaluate((paths) => {
+        const bottom = document.querySelector('main.main').getBoundingClientRect().bottom;
+        return paths.filter((p) => {
+          const item = document.querySelector(`.list.vlist .vlist-item[data-vlist-key="${CSS.escape(p)}"]`);
+          return item && item.getBoundingClientRect().top < bottom;
+        });
+      }, hiddenWindowInfo.visiblePngs);
+      assert.ok(stillInView1.length > 0, 'some of the pictures mounted while hidden are in view');
+      for (const p of stillInView1) {
         assert.ok(
           thumbPathsOnReturn1.includes(p),
           `Row mounted while hidden must load thumbnail on return: missing ${p}`,
@@ -1264,7 +1309,9 @@ browserTest(
       //    list after a hidden/visible cycle.
       tracker.setStep('bullet (c): loadNextPage gated while hidden and fires on return');
       // First advance incremental renderLimit from 120 -> 200 while visible (still only page 1).
+      // The rows scrolled to above may have been near enough to the end to do that already.
       await page.evaluate(() => {
+        if (/200 of 500/.test(document.querySelector('.folder-pager')?.textContent || '')) return;
         const scroller = document.querySelector('main.main');
         scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight - 40);
       });
@@ -1420,11 +1467,14 @@ browserTest(
       );
       await tracker.waitForFn(
         page,
-        (targetPaths) =>
-          targetPaths.every((p) => {
-            const item = document.querySelector(`.list.vlist .vlist-item[data-vlist-key="${CSS.escape(p)}"]`);
-            return Boolean(item?.querySelector('.thumb img[src^="data:"]'));
-          }),
+        (targetPaths) => {
+          const bottom = document.querySelector('main.main').getBoundingClientRect().bottom;
+          const items = targetPaths
+            .map((p) => document.querySelector(`.list.vlist .vlist-item[data-vlist-key="${CSS.escape(p)}"]`))
+            // Names that took two lines pushed it out of view: then it waits until it is scrolled to.
+            .filter((item) => item && item.getBoundingClientRect().top <= bottom);
+          return items.length > 0 && items.every((item) => item.querySelector('.thumb img[src^="data:"]'));
+        },
         farDownBeforeReturn.visiblePngs,
         'far-down in-view thumbnails loaded after stale return',
       );
@@ -1440,7 +1490,15 @@ browserTest(
       const staleThumbPaths = callsAfterStaleReturn
         .filter((c) => c.tool === 'fs.thumb')
         .flatMap((c) => c.args?.paths || []);
-      for (const p of farDownBeforeReturn.visiblePngs) {
+      const stillInView2 = await page.evaluate((paths) => {
+        const bottom = document.querySelector('main.main').getBoundingClientRect().bottom;
+        return paths.filter((p) => {
+          const item = document.querySelector(`.list.vlist .vlist-item[data-vlist-key="${CSS.escape(p)}"]`);
+          return item && item.getBoundingClientRect().top < bottom;
+        });
+      }, farDownBeforeReturn.visiblePngs);
+      assert.ok(stillInView2.length > 0, 'some of the pictures far down are in view');
+      for (const p of stillInView2) {
         assert.ok(
           staleThumbPaths.includes(p),
           `In-view row at ~88% scroll must load thumbnail on return: missing ${p}`,
@@ -1569,17 +1627,16 @@ browserTest(
         'desktop virtualized gallery first row',
       );
       // Scroll to load all 500 entries and reach the final song row.
-      for (let i = 0; i < 6; i += 1) {
-        const done = await desk.evaluate(() => {
+      await tracker.waitForCondition(
+        'desktop list scrolled past its last page',
+        () => desk.evaluate(() => {
           const scroller = document.querySelector('.split-right .split-body');
           if (scroller) scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
           return !document.querySelector('.folder-pager') &&
             Boolean(document.querySelector('.split-right .list.vlist a.row[aria-label="z_500_final_album_song.wav"]'));
-        });
-        if (done) break;
-        await waitForLayoutSettled(desk, 2);
-        await sleep(150);
-      }
+        }),
+        { intervalMs: 50, page: desk },
+      );
       await tracker.waitForLocator(
         desk.locator('.split-right .list.vlist a.row[aria-label="z_500_final_album_song.wav"]'),
         'desktop last row z_500_final_album_song.wav',

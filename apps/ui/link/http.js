@@ -1,61 +1,24 @@
 // HTTP link: talks to /v1/* on the origin that served the page, with a bearer token.
 
+import { QUESTIONS } from '../lib/call-limit.js';
 import { marksContentUnsupported } from '../lib/errors.js';
+import { watchFiles } from '../lib/file-drop.js';
 import { createBrowserImmersive } from '../lib/immersive-browser.js';
 import { isFanOut } from '../lib/result.js';
 import { createSseParser } from '../lib/sse.js';
+import { askToNotify, forgetInterface, guardUnload, keepInterface, notifyUploadsEnded } from './browser-door.js';
+import { createIncoming } from './incoming.js';
+import { createUploads, pickFiles } from './uploads.js';
 
 const TOKEN_KEY = 'legion.token';
+const DOOR_KEY = 'legion.door';
 const DEFAULT_NETWORK_RETRY_DELAY_MS = 150;
-
-// Built-in read-only tools that are safe to retry once if the browser aborts an in-flight
-// localhost fetch during a host network-interface change (e.g. VPN connect, Wi-Fi switch, or
-// Docker bridge teardown -> Chromium `net::ERR_NETWORK_CHANGED`). Mutating tools (`write`,
-// `exec`, `destroy`, `power`, mutating `admin`) are intentionally excluded because a dropped
-// fetch does not prove the local door did not already receive and start the call.
-const SAFE_RETRY_TOOLS = new Set([
-  'agent.list',
-  'audit.tail',
-  'config.list',
-  'config.read',
-  'device.endpoint',
-  'device.list',
-  'device.roles',
-  'ext.list',
-  'ext.show',
-  'fav.list',
-  'fleet.discover',
-  'fleet.list',
-  'fleet.ping',
-  'fs.find',
-  'fs.grep',
-  'fs.hash',
-  'fs.list',
-  'fs.manifest',
-  'fs.read',
-  'fs.stat',
-  'fs.tags',
-  'fs.thumb',
-  'job.list',
-  'job.logs',
-  'job.status',
-  'job.wait',
-  'meta.doctor',
-  'meta.version',
-  'meta.whoami',
-  'power.status',
-  'proj.discover',
-  'proj.list',
-  'proj.status',
-  'svc.list',
-  'svc.logs',
-  'svc.status',
-  'sys.info',
-  'sys.procs',
-  'token.list',
-  'update.list',
-  'update.read',
-]);
+// How long the door may take to say who is signed in: where something is known to show without it,
+// and where nothing is. A machine that is switched off refuses nothing, and the browser waits minutes.
+const KNOWN_TIMEOUT_MS = 6_000;
+const START_TIMEOUT_MS = 20_000;
+// What a proxy such as Tailscale Serve answers while `legion serve` is not running.
+const DOOR_IS_DOWN = new Set([502, 503, 504]);
 
 function makeAbortError() {
   const err = new Error('The request was aborted.');
@@ -69,6 +32,9 @@ function isTransientFetchError(err, signal) {
   const msg = typeof err.message === 'string' ? err.message : '';
   return /err_network_changed|network.?changed|failed to fetch|load failed|networkerror/i.test(msg);
 }
+
+/** Whether the caller gave a call up. Some browsers say so too when its time limit ran out. */
+const isGivenUp = (err, signal) => err?.name === 'AbortError' && signal?.reason?.name !== 'TimeoutError';
 
 function waitAbortable(ms, signal) {
   if (signal?.aborted) return Promise.reject(makeAbortError());
@@ -116,6 +82,15 @@ function fanOutFromServer(value) {
   return { results };
 }
 
+// A browser copies a long text piece by piece to its network process, and hands a Blob over whole:
+// a 3.7 MB call took Chromium 93 ms as text and 13 ms as a Blob.
+const LONG_TEXT = 256 * 1024;
+
+function requestBody(value) {
+  const text = JSON.stringify(value);
+  return text.length > LONG_TEXT ? new Blob([text]) : text;
+}
+
 function toError(body, status) {
   if (body && typeof body === 'object' && typeof body.message === 'string') {
     return {
@@ -137,6 +112,22 @@ function toError(body, status) {
   };
 }
 
+/**
+ * The JSON of an answer, or null for an error that carries none. A success that broke off says as
+ * little about what happened as an answer that never came.
+ */
+async function readAnswer(res, signal) {
+  try {
+    return await res.json();
+  } catch (err) {
+    if (isGivenUp(err, signal)) {
+      throw { code: 'cancelled', message: 'The call was cancelled.', hint: null, machine: null };
+    }
+    if (!res.ok) return null;
+    throw { code: 'unreachable', message: 'The answer did not arrive whole.', hint: 'Try again.', machine: null };
+  }
+}
+
 function readToken() {
   try {
     return localStorage.getItem(TOKEN_KEY) || '';
@@ -154,10 +145,31 @@ function writeToken(token) {
   }
 }
 
+/** Who this browser was last connected as, without the token, for starting while the machine is away. */
+function readLastNode() {
+  try {
+    const node = JSON.parse(localStorage.getItem(DOOR_KEY));
+    return typeof node?.node === 'string' && node.node ? node : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastNode(node) {
+  try {
+    if (node) localStorage.setItem(DOOR_KEY, JSON.stringify(node));
+    else localStorage.removeItem(DOOR_KEY);
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
 const CAPABILITY_TOOLS = new Set(['meta.version', 'meta.whoami', 'meta.tools']);
 
 export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS } = {}) {
   let token = readToken();
+  // Counts sign-ins and sign-outs, so that an earlier sign-in answered late is not taken.
+  let signIns = 0;
   let doorSupportsContent = false;
   let localNodeName = '';
   let localNodeBuild = '';
@@ -165,9 +177,13 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
   const unsupportedContentMachines = new Set();
   const contentSupportListeners = new Set();
 
+  // Whether `tool` is safe to retry once if the browser aborts an in-flight localhost fetch during a
+  // host network-interface change (e.g. VPN connect, Wi-Fi switch, or Docker bridge teardown ->
+  // Chromium `net::ERR_NETWORK_CHANGED`). One that changes something is not: a dropped fetch does not
+  // prove that the local door did not already receive and start the call.
   function isSafeToRetryTool(tool) {
     if (typeof tool !== 'string' || !tool) return false;
-    if (SAFE_RETRY_TOOLS.has(tool)) return true;
+    if (QUESTIONS.has(tool)) return true;
     return Array.isArray(cachedLocalTools) && cachedLocalTools.some((t) => t?.name === tool && t?.effect === 'read');
   }
 
@@ -281,10 +297,11 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
     };
   }
 
-  async function fetchHealth() {
+  async function fetchHealth(signal) {
     try {
       const res = await fetchOnceOrRetry('/v1/health', {
         headers: { Accept: 'application/json' },
+        signal,
       });
       if (!res.ok) return null;
       const health = await res.json();
@@ -309,10 +326,11 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
     }
   }
 
-  async function call(tool, args = {}, options = {}) {
+  const call = (tool, args, options) => callAs(token || readToken(), tool, args, options);
+
+  async function callAs(bearer, tool, args = {}, options = {}) {
     const { on, onEvent, signal } = options || {};
-    const current = token || readToken();
-    if (!current) {
+    if (!bearer) {
       throw {
         code: 'denied',
         message: 'This browser does not have a token yet.',
@@ -335,17 +353,17 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         {
           method: 'POST',
           headers: {
-            Authorization: `Bearer ${current}`,
+            Authorization: `Bearer ${bearer}`,
             'Content-Type': 'application/json',
             Accept: wantStream ? 'text/event-stream' : 'application/json',
           },
-          body: JSON.stringify(body),
+          body: requestBody(body),
           signal,
         },
         { retry: isSafeToRetryTool(tool) },
       );
     } catch (err) {
-      if (err && err.name === 'AbortError') {
+      if (isGivenUp(err, signal)) {
         throw {
           code: 'cancelled',
           message: 'The call was cancelled.',
@@ -432,17 +450,20 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
       };
     }
 
-    let parsed = null;
-    try {
-      parsed = await res.json();
-    } catch {
-      parsed = null;
-    }
+    const parsed = await readAnswer(res, signal);
 
     if (res.ok || isFanOut(parsed)) {
       const answer = fanOutFromServer(parsed);
       noteCapabilityContact(tool, on, answer);
       return answer;
+    }
+    if (!parsed && DOOR_IS_DOWN.has(res.status)) {
+      throw {
+        code: 'unreachable',
+        message: 'Could not reach the server.',
+        hint: 'Check that legion serve is running.',
+        machine: null,
+      };
     }
     throw toError(parsed, res.status);
   }
@@ -458,6 +479,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         status: 401,
       };
     }
+    const signal = AbortSignal.timeout(START_TIMEOUT_MS);
     let res;
     try {
       res = await fetchOnceOrRetry('/v1/tools?all=1', {
@@ -465,6 +487,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
           Authorization: `Bearer ${current}`,
           Accept: 'application/json',
         },
+        signal,
       });
     } catch {
       throw {
@@ -474,16 +497,11 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         machine: null,
       };
     }
-    let parsed = null;
-    try {
-      parsed = await res.json();
-    } catch {
-      parsed = null;
-    }
+    const parsed = await readAnswer(res, signal);
     if (!res.ok) throw toError(parsed, res.status);
     if (localNodeName) clearContentUnsupported([localNodeName]);
     const list = Array.isArray(parsed?.tools) ? parsed.tools : [];
-    cachedLocalTools = list;
+    if (current === (token || readToken())) cachedLocalTools = list;
     return list;
   }
 
@@ -535,43 +553,61 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
   }
 
   async function state() {
-    const health = await fetchHealth();
-    const current = token || readToken();
-    if (!current) {
-      return { ready: false, nodes: [], needs: 'token', health };
+    const bearer = token || readToken();
+    const answer = await connect(bearer);
+    // Who was signed in when this was asked may not be any more.
+    return bearer === (token || readToken()) ? answer : state();
+  }
+
+  /** Who `bearer` is here. Only the token this browser holds may stand on what was known of it. */
+  async function connect(bearer) {
+    const isHeld = () => bearer === (token || readToken());
+    const signal = AbortSignal.timeout(isHeld() && readLastNode() ? KNOWN_TIMEOUT_MS : START_TIMEOUT_MS);
+    const asked = fetchHealth(signal);
+    if (!bearer) {
+      return { ready: false, nodes: [], needs: 'token', health: await asked };
     }
+    const calls = Promise.all([
+      callAs(bearer, 'meta.whoami', {}, { signal }),
+      callAs(bearer, 'meta.version', {}, { signal }).catch(() => null),
+    ]);
+    calls.catch(() => {});
+    const health = await asked;
     try {
-      const [whoami, version] = await Promise.all([
-        call('meta.whoami', {}),
-        call('meta.version', {}).catch(() => null),
-      ]);
+      const [whoami, version] = await calls;
       const resolvedNode = whoami.node || health?.node || 'node';
       localNodeName = resolvedNode;
       localNodeBuild = version?.build ? String(version.build) : '';
-      return {
-        ready: true,
-        needs: null,
-        health,
-        nodes: [
-          {
-            node: resolvedNode,
-            principal: whoami.principal,
-            role: whoami.role,
-            via: 'http',
-            origin: window.location.origin,
-            version: version?.version || health?.version || '',
-            build: version?.build || null,
-            protocol: version?.protocol ?? 1,
-            whoami,
-          },
-        ],
+      const node = {
+        node: resolvedNode,
+        principal: whoami.principal,
+        role: whoami.role,
+        via: 'http',
+        origin: window.location.origin,
+        version: version?.version || health?.version || '',
+        build: version?.build || null,
+        protocol: version?.protocol ?? 1,
+        whoami,
+        reachable: true,
       };
+      // Not when the person forgot this browser while the machine was answering.
+      if (isHeld()) keep(node);
+      return { ready: true, needs: null, health, nodes: [node] };
     } catch (err) {
-      if (err && err.status === 401) {
-        return { ready: false, nodes: [], needs: 'token', health, error: err };
+      const last = err?.code === 'unreachable' && isHeld() ? readLastNode() : null;
+      if (last) {
+        localNodeName = last.node;
+        localNodeBuild = last.build ? String(last.build) : '';
+        return { ready: true, needs: null, health, nodes: [{ ...last, reachable: false }] };
       }
+      if (err?.status === 401 && isHeld()) writeLastNode(null);
       return { ready: false, nodes: [], needs: 'token', health, error: err };
     }
+  }
+
+  function keep(node) {
+    writeLastNode(node);
+    keepInterface();
   }
 
   async function setToken(nextToken) {
@@ -584,13 +620,9 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         machine: null,
       };
     }
-    const previous = token;
-    token = trimmed;
-    writeToken(trimmed);
-    const nextState = await state();
+    const mine = (signIns += 1);
+    const nextState = await connect(trimmed);
     if (!nextState.ready) {
-      token = previous;
-      writeToken(previous);
       throw (
         nextState.error || {
           code: 'denied',
@@ -600,13 +632,33 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         }
       );
     }
+    if (mine !== signIns) {
+      throw { code: 'cancelled', message: 'This sign-in was stopped.', hint: 'Enter the token again.', machine: null };
+    }
+    const previous = token || readToken();
+    if (trimmed !== previous) {
+      if (previous) dropWork();
+      token = trimmed;
+      writeToken(trimmed);
+      keep(nextState.nodes[0]);
+    }
     return nextState;
   }
 
-  async function forget() {
-    token = '';
+  /** Files someone chose are never sent in the name of whoever signs in next. */
+  function dropWork() {
+    uploads.clear();
+    incoming.clear();
     cachedLocalTools = null;
+  }
+
+  async function forget() {
+    signIns += 1;
+    dropWork();
+    token = '';
     writeToken('');
+    writeLastNode(null);
+    await forgetInterface();
     if (unsupportedContentMachines.size > 0) {
       unsupportedContentMachines.clear();
       notifyContentSupport();
@@ -668,12 +720,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
       };
     }
 
-    let parsed = null;
-    try {
-      parsed = await res.json();
-    } catch {
-      parsed = null;
-    }
+    const parsed = await readAnswer(res);
     if (!res.ok) {
       const err = toError(parsed, res.status);
       if (marksContentUnsupported(err)) {
@@ -736,8 +783,45 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
 
   const browserImmersive = createBrowserImmersive();
 
+  const uploads = createUploads({
+    connection() {
+      const bearer = token || readToken();
+      return (...args) => callAs(bearer, ...args);
+    },
+    async pick(options) {
+      const files = await pickFiles(options);
+      if (files.length > 0) askToNotify();
+      return files;
+    },
+    isHeld: (batch) => incoming.holds(batch),
+    onSettled: notifyUploadsEnded,
+  });
+
+  const incoming = createIncoming({ uploads });
+
+  /** Another tab signed in or forgot this browser. What this one shows belongs to who was there before. */
+  function followOtherTab({ key }) {
+    if (key !== TOKEN_KEY && key !== null) return;
+    const previous = token;
+    token = readToken();
+    if (!previous || token === previous) return;
+    signIns += 1;
+    dropWork();
+    if (!token) writeLastNode(null);
+    window.location.reload();
+  }
+
+  /** Ties the link to the page that shows it. */
+  function attachToPage() {
+    guardUnload(uploads);
+    watchFiles(incoming.expect);
+    window.addEventListener('online', uploads.retryNow);
+    window.addEventListener('storage', followOtherTab);
+  }
+
   return {
     kind: 'http',
+    attachToPage,
     get supportsContent() {
       return doorSupportsContent;
     },
@@ -750,6 +834,11 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
     forget,
     contentUrl,
     download,
+    upload: uploads.upload,
+    transfers: uploads.transfers,
+    transferControl: uploads.transferControl,
+    onTransferEvent: uploads.onTransferEvent,
+    share: incoming.share,
     immersive: browserImmersive.immersive,
     canImmersive: browserImmersive.canImmersive,
     onImmersiveChange: browserImmersive.onImmersiveChange,

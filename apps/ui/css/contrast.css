@@ -1,0 +1,175 @@
+/* Contrast themes of Windows, where the system picks a few colours and drops every other background
+   and shadow. What the interface says with one of those alone is said again here: which one is
+   chosen, what is on, how full something is. It has the last word over every other sheet, whatever
+   their order and however exact their selectors, hence `!important` throughout. */
+
+@media (forced-colors: active) {
+  /* Chosen, pressed or open, whatever it looks like otherwise. Left to itself the system would lay
+     a plate in the colour of the page behind the text, so here every colour is named. */
+  :root :is(button, a, [role="option"], [role="tab"], [role="menuitemradio"]):is([aria-pressed="true"], [role="radio"][aria-checked="true"]:not(.row, .share-machine), [aria-selected="true"], [aria-current="page"]):not(.swatch),
+  :root .video-setting[aria-checked="true"],
+  :root .bar4 button.active,
+  :root .music-mode-btn.active {
+    background: Highlight !important;
+    color: HighlightText !important;
+    forced-color-adjust: none !important;
+  }
+
+  :root :is(button, a, [role="option"], [role="tab"], [role="menuitemradio"]):is([aria-pressed="true"], [role="radio"][aria-checked="true"]:not(.row, .share-machine), [aria-selected="true"], [aria-current="page"]):not(.swatch) *,
+  :root .video-setting[aria-checked="true"] *,
+  :root .bar4 button.active svg {
+    color: inherit !important;
+    stroke: currentColor !important;
+  }
+
+  /* A whole row keeps its colours and gets a frame, since it holds links and buttons of its own. */
+  :root :is(.machine, .row, .cell):is(.selected, .picked) {
+    outline: 2px solid Highlight !important;
+    outline-offset: -2px !important;
+  }
+
+  :root :focus-visible {
+    outline-color: CanvasText !important;
+  }
+
+  /* What lies above the page, and what can be pressed, ends at a line. */
+  :root :is(.sheet, .menu-box, .toast-banner, .notice) {
+    border: 1px solid CanvasText !important;
+  }
+
+  @container shell (min-width: 820px) {
+    :root .jump .jump-content {
+      border: 1px solid CanvasText !important;
+    }
+  }
+
+  :root :is(.btn, .swipe-action) {
+    border: 1px solid ButtonText !important;
+  }
+
+  /* The word makes room for the ring, of which one quarter is seen to turn. */
+  :root .btn[aria-busy="true"] {
+    color: ButtonFace !important;
+  }
+
+  :root .btn[aria-busy="true"]::after,
+  :root .pull-spinner {
+    border-color: GrayText !important;
+    border-top-color: CanvasText !important;
+  }
+
+  :root .nav a[aria-current="page"] .nav-icon {
+    background: none !important;
+  }
+
+  :root .nav a[aria-current="page"]:focus-visible .nav-icon {
+    outline-color: HighlightText !important;
+  }
+
+  /* Drawn with gradients otherwise, which the system drops. */
+  :root select {
+    appearance: auto !important;
+  }
+
+  /* It writes the chosen name itself then. */
+  :root .select > span {
+    display: none !important;
+  }
+
+  :root input[type="search"]::-webkit-search-cancel-button {
+    appearance: auto !important;
+  }
+
+  /* Scanners need dark on white. */
+  :root .qr-box {
+    forced-color-adjust: none !important;
+  }
+
+  :root :is(.loading-row, .manage-wait) i {
+    border: 1px solid GrayText !important;
+  }
+
+  :root mark {
+    background: Highlight !important;
+    color: HighlightText !important;
+    forced-color-adjust: none !important;
+  }
+
+  :root .sheet-grip::before,
+  :root .manage-mark {
+    background: CanvasText !important;
+  }
+
+  :root .manage-mark:not(.bad) {
+    border: 1px solid CanvasText !important;
+    background: none !important;
+  }
+
+  /* On, off and being asked. */
+  :root .dot {
+    background: CanvasText !important;
+  }
+
+  :root :is(.dot.off, .dot.asking) {
+    border: 1px solid CanvasText !important;
+    background: none !important;
+  }
+
+  /* How full. */
+  :root :is(.meter, .progress, .share-progress, .mini-player-progress) {
+    outline: 1px solid CanvasText !important;
+    background: Canvas !important;
+  }
+
+  :root :is(.meter, .progress, .share-progress, .mini-player-progress) i {
+    background: Highlight !important;
+  }
+
+  :root :is(.switch input, .video-switch) {
+    outline: 1px solid ButtonText !important;
+    outline-offset: -1px !important;
+    background: ButtonFace !important;
+  }
+
+  :root :is(.switch input, .video-switch)::after {
+    background: ButtonText !important;
+  }
+
+  :root .switch input:checked {
+    background: Highlight !important;
+  }
+
+  :root .switch input:checked::after {
+    background: HighlightText !important;
+  }
+
+  /* Its row is filled already. */
+  :root .video-setting[aria-checked="true"] .video-switch {
+    outline-color: HighlightText !important;
+    background: Highlight !important;
+  }
+
+  :root .video-setting[aria-checked="true"] .video-switch::after {
+    background: HighlightText !important;
+  }
+
+  :root .switch input:focus-visible {
+    outline: 2px solid CanvasText !important;
+    outline-offset: 2px !important;
+  }
+
+  /* The colour is what a swatch offers. */
+  :root .swatch {
+    border: 2px solid Canvas !important;
+    background: var(--c) !important;
+    forced-color-adjust: none !important;
+  }
+
+  :root .swatch[aria-checked="true"] {
+    outline: 3px solid Highlight !important;
+  }
+
+  :root .swatch:focus-visible {
+    outline-color: CanvasText !important;
+  }
+}

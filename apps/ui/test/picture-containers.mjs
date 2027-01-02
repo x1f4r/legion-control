@@ -1,6 +1,6 @@
 // Small TIFF, camera raw and HEIC files for the browser tests. Raw containers wrap the JPEG
 // fixture as their embedded preview, laid out the way each camera family stores it; the node's
-// own tests (`crates/legion-tools/tests/support/picture_fixtures.rs`) cover orientation and
+// own tests (`crates/legion-tools/tests/thumb_worker.rs`) cover orientation and
 // hostile variants, so these only need to be real enough for `fs.thumb` to find a picture.
 
 import fs from 'node:fs';

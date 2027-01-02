@@ -180,15 +180,32 @@ dry_run          false
   Extra files are deleted only **after** the new content has arrived (except entries that must be
   removed up front to make room for a kind change, such as replacing a file with a directory).
   Anything matched by `--exclude` is ignored at both ends and never deleted.
+- A folder can be copied into the folder it is in, or into one inside itself, as long as that takes
+  nothing from the source. A copy that would delete or overwrite a part of its own source is refused
+  before anything is changed, with and without `--delete`, and `--dry-run` says the same. So
+  `legion cp ~/photos/new ~/photos --delete` is refused, since `new` itself is not in `new`. With
+  `--exclude new/` it makes the rest of `~/photos` the same as `new` and leaves `new` alone. A
+  pattern that is only a name matches at every depth, though: that one leaves out a
+  `new/summer/new` as well. One with a path, such as `--exclude a/new/`, matches only there.
+- A copy into a folder inside the source, such as `legion cp ~/work ~/work/backup`, can be made once.
+  Repeated, it is refused as soon as a file has changed, since the older copy in `backup` is a part
+  of `~/work` by then. Exclude that folder from the start: `--exclude backup/`.
+- Where a part of the source cannot be listed, for example because you may not read a folder in it,
+  a copy that may overwrite something there is refused as well. Excluding that folder helps here, too.
 - `--checksum` compares files by BLAKE3 hash instead of size and modification time (reads every
   file at both ends) and verifies each unpacked file against its planned hash before replacing the
   destination.
 - `--exclude <glob>` is repeatable; a trailing `/` matches directories only (for example
-  `--exclude target/ --exclude '*.tmp'`).
+  `--exclude target/ --exclude '*.tmp'`). A transfer takes at most 20,000 patterns, and 4 MiB of
+  them; a wider pattern does the work of many.
 - **Single-file resume**: when a large single-file transfer is interrupted, the destination keeps
   its partial file beside the target. Re-running `legion cp` asks the destination where it stopped,
   streams only the remaining bytes, verifies the whole-file BLAKE3 digest, and atomically renames
   the file into place.
+- **Changed blocks only**: when the destination already holds an older version of a big file (8 MiB
+  or more), `legion cp` sends only the blocks that changed, so a disk image, a database or a log
+  costs what was edited or added and not its whole size. It happens by itself between machines that
+  both support it; `bytes_sent` says what was sent, and `--dry-run` what would be.
 
 ```sh
 legion cp ~/src pi:~/dst --delete --checksum
@@ -210,7 +227,7 @@ dry_run          false
 
 Progress is rendered on one line of `stderr` when `stderr` is a terminal. Bytes move over a
 dedicated `legion stream` pipe (never inside JSON), relayed through the calling node. Both ends
-exchange a `{"protocol": 1, "capabilities": ["stream.relay"]}` greeting first (older nodes emit
+exchange a `{"protocol": 1, "capabilities": ["blocks", "stream.relay"]}` greeting first (older nodes emit
 `{"protocol": 1}`; 60 s handshake/first-reply timeout, 120 s idle timeout, with `{"busy": true}`
 heartbeats every 10 s during long work); directory `unpack` receives the planned `entries` (`path`,
 `kind`, `size`, `hash`, `target`) and refuses anything else in the tar stream. Every operation is
@@ -229,7 +246,8 @@ node when it advertises `stream.relay`.
   anything while moving between places is reworked around OS file-handle locks). Copy the file or
   folder first, check the copy, and then remove the original.
 - **`background=true`** starts the transfer as a detached job on the node running `fs.transfer` and
-  returns `{job: {id, machine}}` immediately. The job runs strictly under the caller's own
+  returns `{job: {id, machine}, warnings}` immediately, or an error that says whether the transfer
+  can still run, as `job.start` does. The job runs strictly under the caller's own
   principal and grant, survives the caller disconnecting, appears in `job.list` with
   `kind: "transfer"` and a readable `title` (such as `"Copy Holiday.mp4 to pi"`), reports
   `progress` (`bytes_done`, `bytes_total`, `files_done`, `files_total`, `current`, `rate`) in
@@ -384,8 +402,12 @@ service is stopped, stalled, or the machine is heavily loaded. Legion refuses to
 the SSH session's job by default because the job would be killed as soon as SSH disconnects. To
 recover:
 
-1. Check `job.status` (or `job.list`) first: if the launch timed out after Windows already started
-   the request, confirm whether the job is running or marked failed before retrying.
+1. Look at the answer first. If Windows did start the job although the launch reported an error,
+   `job.start` returns it as started, with the error as a warning. An error whose details say
+   `started: false` means that the job never ran and never will, even if Windows gets to it after
+   all. With `started: null` that could not be found out: the job stays `starting` until it runs
+   or a later `job.start` makes sure that it never does. Check `job.status` with the `id` in the
+   details before you start the job again, or end it with `job.cancel`, after which it never runs.
 2. On the Windows machine, check the WMI service from an elevated PowerShell prompt and start it if
    stopped:
 

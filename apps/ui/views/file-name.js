@@ -227,11 +227,11 @@ export function FileNameList({
   ...rest
 }) {
   const containerRef = useRef(null);
-  const lastWidthRef = useRef(null);
   const itemsRef = useRef(new Map()); // id -> entry
   const elToIdRef = useRef(new WeakMap()); // DOM Element -> id
   const visibleIdsRef = useRef(new Set());
   const ioRef = useRef(null);
+  const roRef = useRef(null);
   const rafRef = useRef(0);
   const dirtyHiddenRef = useRef(false);
   const nextIdRef = useRef(1);
@@ -273,6 +273,7 @@ export function FileNameList({
       if (!item || !item.el || !item.el.isConnected) continue;
       const rawWidth = item.el.getBoundingClientRect().width;
       if (!(rawWidth > 1)) continue;
+      item.width = rawWidth;
       // Leave a 1px safety cushion so subpixel rounding between canvas and DOM never triggers an
       // extra wrap.
       const width = Math.max(1, Math.floor(rawWidth) - 1);
@@ -385,20 +386,22 @@ export function FileNameList({
     if (!container) return undefined;
 
     let ro = null;
-    lastWidthRef.current = null;
     if (typeof ResizeObserver === 'function') {
+      // Each name by its own width, which also changes with what stands beside it. Its height is its
+      // lines, so scrolling or fitting rows never fits them again.
       ro = new ResizeObserver((entries) => {
-        const latest = entries[entries.length - 1];
-        const width = latest?.contentRect?.width ?? container.clientWidth;
-        // Ignore height-only changes (virtual spacers, row wrap transitions, page appends) so
-        // scrolling or measuring rows never re-triggers a full list name-fit pass.
-        if (lastWidthRef.current !== null && Math.abs(width - lastWidthRef.current) <= 0.5) {
-          return;
+        for (const { target, contentRect } of entries) {
+          const item = itemsRef.current.get(elToIdRef.current.get(target));
+          if (!item || Math.abs(contentRect.width - (item.width ?? -1)) <= 0.5) continue;
+          // A name that is new is fitted once it comes into view.
+          if (item.width !== undefined) scheduleMeasure();
+          item.width = contentRect.width;
         }
-        lastWidthRef.current = width;
-        scheduleMeasure();
       });
-      ro.observe(container);
+      roRef.current = ro;
+      for (const item of itemsRef.current.values()) {
+        if (item.el) ro.observe(item.el);
+      }
       adjustObserverCount(1);
     }
 
@@ -457,6 +460,7 @@ export function FileNameList({
       rafRef.current = 0;
       if (ro) {
         ro.disconnect();
+        roRef.current = null;
         adjustObserverCount(-1);
       }
       if (io) {
@@ -468,6 +472,15 @@ export function FileNameList({
     };
   }, [scheduleMeasure]);
 
+  // What a list opens with is fitted before it is painted, so that no row grows a moment later.
+  useLayoutEffect(() => {
+    for (const [id, { el }] of itemsRef.current) {
+      if (!el || el.getBoundingClientRect().top > window.innerHeight) break;
+      visibleIdsRef.current.add(id);
+    }
+    flushMeasure();
+  }, []);
+
   const api = useMemo(
     () => ({
       register(entry) {
@@ -475,6 +488,7 @@ export function FileNameList({
         itemsRef.current.set(id, entry);
         if (entry.el) {
           elToIdRef.current.set(entry.el, id);
+          roRef.current?.observe(entry.el);
           if (ioRef.current) {
             ioRef.current.observe(entry.el);
           } else if (typeof IntersectionObserver !== 'function') {
@@ -492,7 +506,9 @@ export function FileNameList({
         Object.assign(existing, patch);
         if (patch.el && patch.el !== prevEl) {
           if (prevEl && ioRef.current) ioRef.current.unobserve(prevEl);
+          if (prevEl) roRef.current?.unobserve(prevEl);
           elToIdRef.current.set(patch.el, id);
+          roRef.current?.observe(patch.el);
           if (ioRef.current) ioRef.current.observe(patch.el);
         }
         if (visibleIdsRef.current.has(id)) {
@@ -503,6 +519,7 @@ export function FileNameList({
         const existing = itemsRef.current.get(id);
         if (existing?.el) {
           if (ioRef.current) ioRef.current.unobserve(existing.el);
+          roRef.current?.unobserve(existing.el);
           elToIdRef.current.delete(existing.el);
         }
         itemsRef.current.delete(id);
@@ -523,16 +540,19 @@ export function FileNameList({
 
 // ── FileName (list item name) & FileNameSingle (standalone header/viewer title) ──────────────
 
+/** `peers`: outside a list, the names this one must not be taken for. */
 export function FileName({
   name,
   before = null,
   after = null,
+  peers = null,
   lines = undefined,
   dim = undefined,
   highlight = '',
   className = '',
   as = 'span',
   titleOnHover = true,
+  spoken = false,
   ...rest
 }) {
   const listApi = useContext(FileNameListContext);
@@ -576,8 +596,9 @@ export function FileName({
     });
   }, [listApi, fullName, before, after, lines, dim, className]);
 
-  // Fallback when rendered outside a `<FileNameList>` (e.g. standalone slot).
-  useEffect(() => {
+  // Fallback when rendered outside a `<FileNameList>` (e.g. standalone slot). Before the screen is
+  // painted, so that the name from before is never seen.
+  useLayoutEffect(() => {
     if (listApi) return undefined;
     const el = elRef.current;
     if (!el) return undefined;
@@ -596,6 +617,7 @@ export function FileName({
       const measure = createFontMeasurer(spec.font, spec.letterSpacing);
       const { result: next } = cachedFitName(fullName, before, after, measure, width, lines ?? 2, {
         dim: dim ?? true,
+        peers,
         fontKey: `${spec.font}|${spec.letterSpacing}`,
       });
       setResult(next);
@@ -623,7 +645,7 @@ export function FileName({
       if (ro) ro.disconnect();
       unsubFont();
     };
-  }, [listApi, fullName, before, after, lines, dim, className]);
+  }, [listApi, fullName, before, after, peers?.join('\n'), lines, dim, className]);
 
   const cls = ['fn-slot', className].filter(Boolean).join(' ');
   return html`
@@ -635,7 +657,9 @@ export function FileName({
       ...${rest}
     >
       ${result
-        ? renderFittedLines(result, highlight)
+        ? spoken && result.truncated
+          ? html`<span class="sr-only">${fullName}</span><span aria-hidden="true">${renderFittedLines(result)}</span>`
+          : renderFittedLines(result, highlight)
         : html`<span class="fn-pending" dir="auto">${fullName}</span>`}
     <//>
   `;
@@ -663,7 +687,15 @@ export function FileNameSingle({
       dim=${false}
       className=${className}
       titleOnHover=${titleOnHover}
+      spoken=${titleOnHover}
       ...${rest}
     />
+  `;
+}
+
+/** The name at the head of a pane. It is as wide as the whole name, so what belongs to it stands beside it. */
+export function PaneName({ name, lines = 2 }) {
+  return html`
+    <span class="pane-title-text" data-tauri-drag-region><${FileNameSingle} name=${name} lines=${lines} data-tauri-drag-region /></span>
   `;
 }

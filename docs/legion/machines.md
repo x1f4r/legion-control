@@ -20,11 +20,12 @@ guessed and never zero as a stand-in.
   nothing: no CPU sampling sleep without `cpu`, no GPU probes without `gpus`, no disk listing
   without `disks`.
 - `cpu.temperature_c`: the processor's package temperature.
-- `gpus[]` carries `id` (`nvidia:0`, `drm:card1`, `apple:0`), `vendor`, `temperature_c`, `power_w`,
-  `memory_shared` (`true` when the card shares system memory, with `memory_total` absent and
-  `memory_used` holding current in-use bytes), `fan_pct`, and `fan_rpm`. Graphics cards that are
-  not NVIDIA are listed where the system exposes them (Linux `/sys/class/drm`, macOS `ioreg`), with
-  whichever metrics the driver gives.
+- `gpus[]` carries `id` (`nvidia:0`, `drm:card1`, `apple:0`, `gpu:0` on Windows), `vendor`,
+  `temperature_c`, `power_w`, `memory_shared` (`true` when the card shares system memory, with
+  `memory_total` absent and `memory_used` holding current in-use bytes), `fan_pct`, and `fan_rpm`.
+  Graphics cards that are not NVIDIA are listed where the system exposes them (Linux
+  `/sys/class/drm`, macOS `ioreg`, Windows performance counters), with whichever metrics the driver
+  gives.
 - `sensors`: `{temperatures, fans}`, omitted when both lists are empty. `temperatures` holds up to
   16 non-CPU, non-GPU readings (`{chip, label?, kind, temperature_c}` with `kind` one of `disk`,
   `board`, `other`); NVMe drives are named by controller (`nvme0`, `nvme1`, …) with their drive
@@ -47,9 +48,12 @@ and shows at least one active, non-suspended NVIDIA card), and asks `nvidia-smi`
 through `/usr/sbin/ioreg -r -d 1 -w 0 -c IOAccelerator` (512 KiB capture limit; `memory_shared` is
 set only for Apple silicon and Intel integrated GPUs) and the battery through `pmset -g batt`;
 temperatures and fans there stay absent and are reported under `unreported` (`not_exposed`) rather
-than read through private interfaces. Windows reads the battery through `GetSystemPowerStatus` and
-NVIDIA cards through `nvidia-smi`; CPU temperature and chassis fans are reported under `unreported`
-(`not_exposed`).
+than read through private interfaces. Windows reads the battery through `GetSystemPowerStatus`, and
+graphics cards of any vendor from what Task Manager reads: the graphics kernel for name, memory,
+temperature and fan, and the `GPU Engine` and `GPU Adapter Memory` performance counters for load
+(the busiest engine over two samples 250 ms apart) and memory in use. Cards `nvidia-smi` knows are
+taken from there, since it also gives power. `GPU Process Memory` counts memory per process. CPU
+temperature and chassis fans are reported under `unreported` (`not_exposed`).
 
 Each source is a separate probe with its own one-second limit and single-flight guard (`ProbeSlot`),
 including disk listing (which falls back to local-only mounts on Linux if a FUSE or network mount
@@ -97,33 +101,36 @@ The effect stays `destroy`, so who may stop programs is what the role already sa
 ## The screen
 
 Overview, top to bottom. Nothing is drawn for a value the machine does not report: no empty
-meters, no dashes. The one exception is the wide program table, where "--" keeps a column aligned.
+meters, no dashes. In the wide program table a figure that is not known is an empty cell.
 
-1. **State.** The header reads "Busy · on for 3 days" (Busy when the processor or a graphics card
-   is above 60 percent, otherwise Idle). Stale values add "Not answering · last update 20 s ago",
-   and a paused screen adds "Paused. Tap to update." ("Click" with a mouse); on a phone that line
-   sits above the rows, in the split view beside "Now". The lines for off, asleep and waking stay.
-2. **Attention strip.** Only while a row is amber: "Storage almost full on Photos", or "… and
-   1 more". Tapping it scrolls to the row and pulses it once.
-3. **Now.** Traces for what moves, bars for how full:
-   - Processor: "34% · 64 °C" and a two-minute trace.
+1. **State.** "Busy, on for 3 days" (Busy when the processor or a graphics card is above
+   60 percent or the machine says it is busy, otherwise Idle): under the title on a phone, above
+   the readings in the split view. Stale values say "Not answering, updated 20 s ago", and a
+   paused screen "Paused. Tap to update." ("Click" with a mouse). On a phone that line has its own
+   place above the readings; in the split view it takes the place of the state. A machine that is
+   off says so once in the middle of the screen, with Wake, or with why it cannot be woken.
+2. **Attention strip.** Only while a row is amber: "Storage almost full on Photos",
+   "Processor and graphics running hot", or "… and 1 more". Tapping it scrolls to the row and pulses it once.
+3. **Readings.** First what moves, as large figures with traces, then how full things are:
+   - Processor: "34%" with "64 °C" beside it, and its trace.
    - Memory: "10 of 64 GB" and a bar; "0.5 GB left" when under 5 percent is available.
    - Graphics: one block per card that reports any figure, labelled "Graphics", or by the card's
      name when there are two or more. A card that shares system memory and that the node can name
      only by maker ("AMD GPU") is called "Built-in graphics"; a real model name ("Radeon 780M") is
-     kept. "12% · 41 °C" with a trace, then "Graphics memory" with "0.5 of 16 GB" and a bar, or
-     "0.8 GB · shared" without a bar for a card that uses system memory.
+     kept, without its maker ("RTX 4070"). "12%" and "41 °C" with a trace, then "Graphics memory"
+     with "0.5 of 16 GB" and a bar, or "0.8 GB, shared" without a bar for a card that uses system memory.
    - Storage: the system disk first ("Storage"), then the fullest; other disks are named by the
      last part of the mount ("Photos", "D:"). Three at most; "2 more disks" opens all of them.
-   - Fans: "1,150 rpm", "3 fans · up to 1,150 rpm", or "stopped".
-   - Battery: "82% · 3 h 10 min left".
+   - Fans: "1,150 rpm", "3 fans, up to 1,150 rpm", or "stopped".
+   - Battery: "82%" and a bar, with "3 h 10 min left" under its name.
 
    A row turns amber when it needs attention: storage under 5 percent free (or under 2 GB on a
    disk that is also under 20 percent free), 85 °C or more on the processor or a card, battery at
-   15 percent or less while not charging, memory under 5 percent available. Technical details adds
-   the raw names (cpu, ram, gpu, vram), load and cores, watts, the card's fan and name, and mounts.
-4. **Not reported.** One dim line under the rows, from `unreported`: "Not reported by tower:
-   processor temperature, fan speed", three at most, then "and 2 more". It opens a sheet with one
+   15 percent or less while not charging, memory under 5 percent available. A disk that is 90 percent
+   used has an amber value before it is almost full, without a line in the strip. Technical details
+   adds the raw names (cpu, ram, gpu, vram), load, watts, the card's fan, and mounts.
+4. **Not reported.** One row in About, from `unreported`: "Processor temperature, fan speed",
+   three at most, then "and 2 more". It opens a sheet with one
    sentence per item that says why ("macOS does not share this with apps like Legion.", "Install
    the graphics driver's tools on tower to see this."). A part that timed out, or whose probe was
    busy answering another call, keeps its last value and is listed only after three ticks in a row.
@@ -149,12 +156,13 @@ meters, no dashes. The one exception is the wide program table, where "--" keeps
      on tower." What a device may do is read per machine, since a role can differ between machines.
 6. **Running now.** Jobs started through Legion, from `job.list {state: "running"}` on the
    screen's own schedule.
-7. **About.** System, Legion version, On for, and what keeps the machine busy. A machine that is
+7. **About.** The processor's model and cores, the graphics card, system, Legion version, and what
+   keeps the machine busy when no running job says it already. A machine that is
    off still shows System and Legion from the last answer it gave, never old meters.
 
-From 680 px wide the Overview has two columns: Now on the left; programs, jobs and About on the
-right. The programs become a table with Processor, Memory and Graphics mem columns, and the column
-headers sort it.
+From 680 px wide the Overview has two columns: the readings and About on the left; programs and
+jobs on the right. The programs become a table with Processor, Memory and Graphics columns, and the
+column headers sort it.
 
 Refreshing: a tick runs only while the Overview (or its All programs sheet) is on screen, the app
 is in front, the machine answers, and no earlier tick is outstanding.
@@ -176,12 +184,25 @@ is in front, the machine answers, and no earlier tick is outstanding.
 - Older nodes: `parts` and `sort` are left out for a machine whose tool list lacks them, and when a
   node refuses one with `invalid_args` the call is repeated without it and that is remembered for
   that machine.
-- Traces keep two minutes (24 points) in memory for the three machines viewed last; nothing is
-  stored.
+- Traces keep up to ten minutes (180 points) per machine in memory, fed by these ticks and by every
+  fleet refresh; nothing is stored.
 
-On the Machines list a machine gets one amber word when a row above is amber ("Storage almost
-full", "Running hot", "Battery low", "Memory almost full"), from the `sys.info` the list already
-has. No extra calls.
+## The machine list
+
+Each machine is one row: its name, one plain state ("2 things running", "Busy with agents",
+"Idle"), and with "Show processor, memory and storage" on, those three in percent
+and its recent load as a line along the bottom of the row. Without them a row is the name and the
+state.
+
+- A row gets amber words when a reading above is amber ("Storage almost full", "Running hot",
+  "Battery low", "Memory almost full"), from the `sys.info` the list already has. No extra calls. A
+  disk that is 90 percent used is an amber figure, or "Storage 93%" when figures are not shown.
+- A machine being asked says "Checking…" in the place its answer will take, so an answer moves no
+  row. Figures with no fresh answer say how old they are, "Updated 3 min ago", in the row and beside
+  the name of the open machine alike.
+- Machines that are off come last, under Off: the name, when it was last on ("14 days ago"), and
+  Wake where this device can wake it. After Wake it says "Waking…". A machine that refused this
+  device says "No access".
 
 ## Wake it and continue
 
@@ -197,8 +218,17 @@ thing the person started happens, exactly once.
 
 - What counts as started: opening the machine's screen or its files, sending or moving a file to
   or from it, running an action or a command on it.
-- If the person leaves the screen while waiting, opening a screen is forgotten. A transfer, an
-  action or a command they started still runs when the machine answers, and reports in Activity.
+- The sheet says what follows, in the words of what really happens: "Then: run git pull", "Then: open
+  Films". Where waking only makes a machine available for a choice, it says "Then: choose tower".
+- While it waits, a command or a tool form says "Runs when tower is on, even if you leave this
+  screen" with Cancel, in the place of Run, also after leaving and coming back. The same command
+  line or form never waits twice. A command whose screen was left runs as a background task.
+- "Stop waiting" calls off everything that waits for that machine: nothing runs when it answers.
+  Escape, Back and the grip only close the sheet.
+- If the person closes the sheet or leaves the screen while waiting, opening a screen is
+  forgotten. A transfer, an action or a command they started still runs when the machine answers,
+  and reports in Activity. If it fails and its screen is closed, one sentence says so and why.
+- If the wake itself fails, the sheet comes back with the reason and Try again.
 - If it does not answer in time: "tower did not answer after 3 minutes. It may need longer to
   start, or waking it may not be working." with Try again.
 - Two things waiting for the same machine share one wake and one sheet.

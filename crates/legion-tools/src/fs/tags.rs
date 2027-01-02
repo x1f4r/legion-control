@@ -41,8 +41,8 @@ use super::thumb_cache::{ThumbCache, tags_bad_cache_key, tags_cache_key};
 use super::thumb_limit::AcquireError;
 use super::thumb_worker::{
     AudioTagsWorkerOutcome, MIN_IMAGE_HEAP_CAP_BYTES, backstop_margin_bytes, compute_worker_limits,
-    dev_unsandboxed_reply_details, effective_decode_timeout, run_audio_tags_worker,
-    worker_baseline_rss_bytes, worker_enabled,
+    dev_unsandboxed_reply_details, effective_decode_timeout, effective_wait_timeout,
+    run_audio_tags_worker, worker_baseline_rss_bytes, worker_enabled,
 };
 use super::{
     cancelled_error, check_fs_path, check_regular_file, map_io_error, open_regular_file,
@@ -669,7 +669,12 @@ async fn tags_one(
     }
 
     let permit = match image_pool()
-        .acquire(principal, reserve_bytes, IMAGE_WAIT_TIMEOUT, &cancel)
+        .acquire(
+            principal,
+            reserve_bytes,
+            effective_wait_timeout(IMAGE_WAIT_TIMEOUT),
+            &cancel,
+        )
         .await
     {
         Ok(permit) => permit,

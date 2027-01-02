@@ -37,8 +37,11 @@ export function MiniPlayer({ musicState, musicController, onOpenScreen }) {
         ? musicState.currentTime
         : 0;
   const progress = duration > 0 ? Math.max(0, Math.min(1, currentTime / duration)) : 0;
-  const hasNext = Boolean(musicState.queue?.next);
+  // It stays on the last song, so that the button beside it does not take its place.
+  const hasQueue = Boolean(musicState.queue?.next || musicState.queue?.prev);
   const busy = Boolean(musicState.stalled || musicState.mediaLoading);
+  // Why, and what to do about it, is on the song's own screen.
+  const under = musicState.mediaError ? 'Could not be played' : display.artist;
 
   function resetDragVisual() {
     const el = barRef.current;
@@ -143,6 +146,7 @@ export function MiniPlayer({ musicState, musicController, onOpenScreen }) {
       onPointerUp=${(e) => finishDrag(e, false)}
       onPointerCancel=${(e) => finishDrag(e, true)}
     >
+      <p class="sr-only" role="status">${musicState.mediaError ? `${display.title} could not be played.` : ''}</p>
       <div class="mini-player-progress" aria-hidden="true">
         <i style=${`transform:scaleX(${progress})`}></i>
       </div>
@@ -161,7 +165,7 @@ export function MiniPlayer({ musicState, musicController, onOpenScreen }) {
           <span class="mini-player-title" aria-label=${display.title} title=${display.title}>
             <${FileNameSingle} name=${display.title} lines=${1} titleOnHover=${false} />
           </span>
-          ${display.artist ? html`<span class="mini-player-artist">${display.artist}</span>` : null}
+          ${under ? html`<span class="mini-player-artist">${under}</span>` : null}
         </span>
       </button>
       <div class="mini-player-actions">
@@ -178,12 +182,13 @@ export function MiniPlayer({ musicState, musicController, onOpenScreen }) {
             ? html`<span class="mini-player-spinner" aria-hidden="true"></span>`
             : html`<${Icon} name=${musicState.playing ? 'pause' : 'play'} />`}
         </button>
-        ${hasNext
+        ${hasQueue
           ? html`
               <button
                 type="button"
                 class="btn icon mini-player-btn"
                 aria-label="Next track"
+                disabled=${!musicState.queue.next}
                 onClick=${(e) => {
                   e.stopPropagation();
                   musicController.next();
@@ -193,6 +198,18 @@ export function MiniPlayer({ musicState, musicController, onOpenScreen }) {
               </button>
             `
           : null}
+        <button
+          type="button"
+          class="btn icon mini-player-btn mini-player-close"
+          aria-label="Close player"
+          title="Close player"
+          onClick=${(e) => {
+            e.stopPropagation();
+            musicController.dismiss();
+          }}
+        >
+          <${Icon} name="close" />
+        </button>
       </div>
     </section>
   `;

@@ -1,7 +1,7 @@
 // Unified device-local path-change and path-removal updates across Files stores, resume positions,
 // live audio playback, and active routes.
 
-import { baseFileName, parentFilePath } from './files.js';
+import { baseFileName, isUnixPath, parentFilePath } from './files.js';
 import {
   renamePathInRecents,
   removePathFromRecents,
@@ -10,6 +10,7 @@ import {
   renamePathInViewModes,
   removePathFromViewModes,
 } from './files-store.js';
+import { callWithTimeout } from './fleet.js';
 import { LOCAL_PIPE_CONNECTION, PENDING_LOCAL_MACHINE_NAME, isRealMachineName } from './local-machine.js';
 import { createResumeStore } from './player.js';
 import { routeHref } from './route.js';
@@ -25,7 +26,7 @@ function isWindowsUncPath(p) {
 function trimTrailingSeps(p) {
   if (!p || p === '/' || p === '~') return p;
   if (isWindowsDrivePath(p) && p.length === 3) return p;
-  const trimmed = p.replace(/[\\/]+$/, '');
+  const trimmed = p.replace(isUnixPath(p) ? /\/+$/ : /[\\/]+$/, '');
   if (!trimmed) return '/';
   if (isWindowsDrivePath(p) && trimmed.length === 2) return p.slice(0, 3);
   return trimmed;
@@ -143,7 +144,7 @@ export function rewriteMatchedPath(candidate, from, to, isDir = false) {
     (isWindowsDrivePath(cleanTo) || isWindowsUncPath(cleanTo) || cleanTo.startsWith('~\\')) &&
     (cleanTo.includes('\\') || String(candidate).includes('\\'));
   const sep = useBackslash ? '\\' : '/';
-  const base = cleanTo.endsWith('/') || cleanTo.endsWith('\\') ? cleanTo : `${cleanTo}${sep}`;
+  const base = (isUnixPath(cleanTo) ? /\/$/ : /[\\/]$/).test(cleanTo) ? cleanTo : `${cleanTo}${sep}`;
   return `${base}${remaining.join(sep)}`;
 }
 
@@ -176,6 +177,24 @@ export function createMachineMatcher(machine, { localNode = null, isLocalMachine
     }
     return false;
   };
+}
+
+/** The closest folder above `path` that is still there, or `~`. */
+export async function findNearestExistingParent(link, machine, path) {
+  let cur = parentFilePath(path);
+  for (let step = 0; step < 6 && cur; step += 1) {
+    try {
+      await callWithTimeout(link, 'fs.stat', { path: cur }, { on: machine }, 5000);
+      return cur;
+    } catch (err) {
+      // A missing or closed folder leads further up. A machine that does not answer leads nowhere.
+      if (err?.code === 'unreachable' || err?.code === 'timeout') break;
+    }
+    const up = parentFilePath(cur);
+    if (!up || up === cur) break;
+    cur = up;
+  }
+  return '~';
 }
 
 /**

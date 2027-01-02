@@ -16,6 +16,8 @@ move-between-places = []
 
 [dependencies]
 base64.workspace = true
+blake3.workspace = true
+dunce.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
 legion-core.workspace = true
@@ -37,6 +39,7 @@ toml_edit.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+legion-testkit.workspace = true
 legion-tools = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }

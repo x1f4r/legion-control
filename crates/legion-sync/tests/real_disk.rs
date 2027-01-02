@@ -632,6 +632,9 @@ fn real_disk_sync_bin_restore_expiry_and_conflict_resolution() {
 
 #[test]
 fn real_disk_crash_injection_at_every_apply_step_converges_without_loss() {
+    // Twenty members are opened, crashed and recovered here. An injected crash leaves the page
+    // cache alone, so no flush could change the outcome; the other tests in this file keep theirs.
+    let _skip = legion_sync::testing::skip_disk_flushes();
     let t0 = Timestamp::new(1_795_608_000, 0);
     let t1 = Timestamp::new(t0.secs + 60, 0);
 
@@ -859,6 +862,7 @@ impl SyntheticLinuxPeer {
             modified_by: self.member_id.clone(),
             seq: self.seq,
             recent_hashes: Vec::new(),
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         });
@@ -886,6 +890,7 @@ impl SyntheticLinuxPeer {
             modified_by: self.member_id.clone(),
             seq: self.seq,
             recent_hashes: Vec::new(),
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         });
@@ -913,6 +918,7 @@ impl SyntheticLinuxPeer {
             modified_by: self.member_id.clone(),
             seq: self.seq,
             recent_hashes: Vec::new(),
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         });
@@ -951,6 +957,7 @@ impl SyntheticLinuxPeer {
             modified_by: self.member_id.clone(),
             seq: self.seq,
             recent_hashes: recent,
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         });

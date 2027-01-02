@@ -1,6 +1,7 @@
 import { html, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { readTextWrapPreference, writeTextWrapPreference } from '../lib/files-store.js';
 import { plainErrorMessage } from '../lib/errors.js';
+import { isSilence } from '../lib/fleet.js';
 import { formatBytes } from '../lib/format.js';
 import {
   TEXT_CHUNK_BYTES,
@@ -8,8 +9,9 @@ import {
   readTextRange,
   saveReaderSettings,
 } from '../lib/text-reader.js';
+import { useAskAgain } from './common.js';
 
-export function TextReader({ first, positionKey, read, storage, prose }) {
+export function TextReader({ first, positionKey, read, storage, prose, toolsOpen = false }) {
   const [settings] = useState(() => readReaderSettings(storage));
   const [size, setSize] = useState(settings.fontSize);
   const latestSize = useRef(size);
@@ -17,7 +19,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
   const [wrap, setWrap] = useState(() => readTextWrapPreference(storage, prose));
   const [pages, setPages] = useState([first]);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(null);
   const [seeking, setSeeking] = useState(null);
   const [percent, setPercent] = useState(0);
   // Clear on release too. Native ranges omit change when dragged back to the start.
@@ -28,6 +30,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
   const restoring = useRef(null);
   const pending = useRef(null);
   const request = useRef(null);
+  const wanted = useRef([]);
   const scrolling = useRef(false);
   const [scrollable, setScrollable] = useState(false);
   const start = pages[0].offset;
@@ -50,7 +53,11 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     const el = scroller.current;
     const prev = position.current;
     updatePosition();
-    if (error && prev !== position.current) restoring.current = null;
+    if (error && prev !== position.current) {
+      restoring.current = null;
+      // Who reads on here is not taken elsewhere later.
+      if (wanted.current[0] === 'seek') setError(null);
+    }
     if (scrolling.current && hasMore && !error && !request.current && position.current > prev &&
         el.scrollHeight > 2 * el.clientHeight && el.scrollTop + 1.75 * el.clientHeight >= el.scrollHeight) {
       load('after');
@@ -82,7 +89,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     const ctrl = new AbortController();
     request.current = ctrl;
     setBusy(true);
-    setError('');
+    wanted.current = [direction, target];
     try {
       const readRange = (at, length) => read(at, length, ctrl.signal);
       // A replacement log can have the same size and identical lines at the seam.
@@ -104,6 +111,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
         page = await readTextRange(readRange, tail, page.size, page.size, true);
       }
       if (ctrl.signal.aborted) return;
+      setError(null);
       const el = scroller.current;
       scrolling.current = false;
       if (before || after) {
@@ -119,10 +127,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
         setPages([page]);
       }
     } catch (err) {
-      if (!ctrl.signal.aborted) {
-        setError(err?.code === 'not_found' ? 'This file is no longer available.'
-          : plainErrorMessage(err, 'Could not load more text. Try again.'));
-      }
+      if (!ctrl.signal.aborted) setError(err);
     } finally {
       if (request.current === ctrl) {
         request.current = null;
@@ -131,6 +136,8 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
       }
     }
   }
+
+  useAskAgain(error?.code && isSilence(error) ? error : null, () => load(...wanted.current));
 
   function seek(value, refreshEnd = false) {
     restoring.current = null;
@@ -143,14 +150,12 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     }
     if (!error && !refreshEnd && value * total >= start && value * total <= end) {
       setSeeking(null);
-      setError('');
       scrollToPosition(value);
     } else load('seek', value);
   }
 
   useLayoutEffect(() => {
-    // A folder refresh can change mtime. Match saved positions to the opened
-    // revision, but keep the same mounted reader and its pages until navigation.
+    // Only once: what is read again beneath it never moves an open reader.
     const saved = settings.positions.find((item) => item?.key === positionKey)?.progress;
     if (Number.isFinite(saved) && saved > 0 && saved <= 1) {
       seek(saved);
@@ -267,35 +272,22 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
   }
 
   const shown = drag ?? seeking ?? percent;
-  const label = start
-    ? `Showing ${formatBytes(start)}–${formatBytes(end)} of ${formatBytes(total)}`
-    : `Showing ${formatBytes(end)} of ${formatBytes(total)}`;
   return html`
-    <div class="viewer-text-bar">
-      ${scrollable ? html`<span class="reader-percent">${shown}%</span>
-      <input
-        type="range" min="0" max="100" step="1" value=${shown}
-        aria-label="Reading position" aria-valuetext=${`${shown}%`}
-        tabindex="0"
-        onPointerDown=${(e) => { dragStart.current = e.currentTarget.value; }}
-        onInput=${(e) => setDrag(e.currentTarget.valueAsNumber)}
-        onPointerUp=${(e) => {
-          if (e.currentTarget.value === dragStart.current) setDrag(null);
-        }}
-        onChange=${(e) => seek(Number(e.target.value) / 100)}
-        onPointerCancel=${() => setDrag(null)}
-      />` : null}
-      <button type="button" class="btn small reader-size" aria-label="Decrease text size"
-        disabled=${size <= 12} onClick=${() => changeSize(size - 2)}>A−</button>
-      <button type="button" class="btn small reader-size" aria-label="Increase text size"
-        disabled=${size >= 28} onClick=${() => changeSize(size + 2)}>A+</button>
-      <button type="button" class="btn small" aria-pressed=${String(wrap)} onClick=${() => {
-        rememberLine();
-        writeTextWrapPreference(storage, !wrap, prose);
-        setWrap(!wrap);
-      }}>Wrap lines</button>
-      ${start || hasMore ? html`<span class="reader-size-label" role="status">${seeking != null ? `Loading ${seeking}%…` : label}</span>` : null}
-    </div>
+    ${toolsOpen
+      ? html`
+          <div class="viewer-text-tools" role="group" aria-label="Text settings">
+            <button type="button" class="btn reader-size smaller" aria-label="Decrease text size"
+              disabled=${size <= 12} onClick=${() => changeSize(size - 2)}>A</button>
+            <button type="button" class="btn reader-size larger" aria-label="Increase text size"
+              disabled=${size >= 28} onClick=${() => changeSize(size + 2)}>A</button>
+            <button type="button" class="btn reader-wrap" aria-pressed=${String(wrap)} onClick=${() => {
+              rememberLine();
+              writeTextWrapPreference(storage, !wrap, prose);
+              setWrap(!wrap);
+            }}>Wrap lines</button>
+          </div>
+        `
+      : null}
     <div class="reader-scroll" ref=${scroller} tabindex="0" role="region" aria-label="File contents"
       onWheel=${(e) => { scrolling.current = e.deltaY > 0; }}
       onPointerDown=${(e) => { scrolling.current = e.pointerType === 'touch' || e.target === scroller.current; }}
@@ -303,15 +295,40 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
       ${start ? html`<div class="viewer-text-foot">
         <button type="button" class="btn" disabled=${busy} onClick=${() => load('before')}>Load previous</button>
       </div>` : null}
-      <pre class=${'viewer-text' + (wrap ? '' : ' nowrap') + (prose ? ' prose' : '')}
+      <pre class=${'viewer-text' + (wrap ? '' : ' nowrap') + (prose ? ' prose' : '') + (total ? '' : ' empty')}
         style=${{ fontSize: size + 'px' }}>${total ? pages.map((page) => html`<span
-          key=${page.offset} data-offset=${page.offset}>${page.content}</span>`) : '(Empty file)'}</pre>
+          key=${page.offset} data-offset=${page.offset}>${page.content}</span>`) : 'Empty file'}</pre>
       ${hasMore ? html`<div class="viewer-text-foot">
-        <button type="button" class="btn" disabled=${busy} onClick=${() => load('after')}>
-          ${busy ? 'Loading…' : 'Load more'}
+        <button type="button" class="btn" disabled=${busy} aria-busy=${busy ? 'true' : undefined} onClick=${() => load('after')}>
+          Load more
         </button>
       </div>` : null}
     </div>
-    ${error ? html`<div class="reader-error" role="alert" tabindex="0">${error}</div>` : null}
+    ${error ? html`<div class="reader-error" role="alert" tabindex="0">${error.code === 'not_found' ? 'This file is no longer available.'
+      : plainErrorMessage(error, 'Could not load more text. Try again.')}</div>` : null}
+    ${scrollable
+      ? html`
+          <div class="viewer-text-bar">
+            <input
+              type="range" min="0" max="100" step="1" value=${shown}
+              aria-label="Reading position" aria-valuetext=${`${shown}%`}
+              tabindex="0"
+              ref=${(el) => el?.style.setProperty('--v', `${shown}%`)}
+              onPointerDown=${(e) => { dragStart.current = e.currentTarget.value; }}
+              onInput=${(e) => setDrag(e.currentTarget.valueAsNumber)}
+              onPointerUp=${(e) => {
+                if (e.currentTarget.value === dragStart.current) setDrag(null);
+              }}
+              onChange=${(e) => seek(Number(e.target.value) / 100)}
+              onPointerCancel=${() => setDrag(null)}
+            />
+            <span class=${start || hasMore ? 'reader-percent partial' : 'reader-percent'}>
+              ${seeking != null
+                ? html`<span role="status">Loading ${seeking}%…</span>`
+                : html`<span>${shown}%</span>${start || hasMore ? ` of ${formatBytes(total)}` : ''}`}
+            </span>
+          </div>
+        `
+      : null}
   `;
 }

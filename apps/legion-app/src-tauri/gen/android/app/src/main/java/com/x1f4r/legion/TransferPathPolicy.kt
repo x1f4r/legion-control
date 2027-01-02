@@ -477,21 +477,21 @@ object TransferPathPolicy {
     fileName: String,
     localUri: String,
   ): NotificationTapDecision {
-    val safeName = sanitizeFileName(fileName)
     if (direction == "upload") {
       return NotificationTapDecision(
         target = NotificationTapTarget.OPEN_APP,
         mime = null,
-        title = "Uploaded $safeName",
+        title = "Uploaded $fileName",
         body = "Finished uploading",
       )
     }
+    val safeName = sanitizeFileName(fileName)
     if (!canOpenFileName(safeName)) {
       return NotificationTapDecision(
         target = NotificationTapTarget.OPEN_DOWNLOADS,
         mime = null,
         title = "Downloaded $safeName",
-        body = "Saved in Downloads/Legion · Open from Files",
+        body = "Saved in Downloads/Legion",
       )
     }
     if (localUri.startsWith("content://")) {
@@ -512,7 +512,8 @@ object TransferPathPolicy {
 
   /**
    * Prunes cached files in `dir` by age (`maxAgeMs`), count (`maxCount`), and total size
-   * (`maxTotalBytes`), deleting expired and oldest files first.
+   * (`maxTotalBytes`), deleting expired and oldest files first. `incomingBytes` is the size of a
+   * file about to join them, which counts as well.
    */
   fun pruneCacheDirectory(
     dir: File,
@@ -520,6 +521,7 @@ object TransferPathPolicy {
     maxCount: Int = MAX_OPEN_EXTERNALLY_CACHE_FILES,
     maxAgeMs: Long = MAX_OPEN_EXTERNALLY_CACHE_AGE_MS,
     maxTotalBytes: Long = MAX_OPEN_EXTERNALLY_CACHE_BYTES,
+    incomingBytes: Long = 0L,
   ): Int {
     val entries = dir.listFiles()?.filter { it.isFile } ?: return 0
     var removed = 0
@@ -533,8 +535,8 @@ object TransferPathPolicy {
       }
     }
     live.sortByDescending { it.lastModified() }
-    var keptCount = 0
-    var keptBytes = 0L
+    var keptCount = if (incomingBytes > 0L) 1 else 0
+    var keptBytes = incomingBytes
     for (file in live) {
       val len = file.length().coerceAtLeast(0L)
       val overCount = keptCount >= maxCount

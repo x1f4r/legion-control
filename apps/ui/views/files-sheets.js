@@ -9,21 +9,28 @@ import {
   folderDisplayName,
   formatPathForDisplay,
   joinFilePath,
-  localSendResultToast,
   parentFilePath,
   plainCategoryLabel,
   revealLabel,
+  sortDescription,
 } from '../lib/files.js';
+import { machineStanding, STANDING_WORDS } from '../lib/activity.js';
 import {
   readRecentDestinations,
   recordRecentDestination,
   removePathFromRecentDestinations,
 } from '../lib/files-store.js';
+import { isAnswerLost } from '../lib/errors.js';
 import { isFileNotFoundError } from '../lib/path-change.js';
-import { formatBytes, formatRelativeTime, primaryDisk } from '../lib/format.js';
+import { isOn } from '../lib/fleet.js';
+import { formatBytes, formatRelativeTime, primaryDisk, shortName } from '../lib/format.js';
+import { shareMachineStatus } from '../lib/share.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
-import { CopyButton, Notice, Sheet } from './common.js';
+import { mayWake } from '../lib/wake.js';
+import { useMenu } from './files-menu.js';
+import { Choices, Notice, Select, Sheet, UnreadNotice, writeClipboard } from './common.js';
 import { FileName, FileNameList, FileNameSingle } from './file-name.js';
+import { say, useSending } from './kept.js';
 
 function safeStorage() {
   try {
@@ -31,6 +38,75 @@ function safeStorage() {
   } catch {
     return null;
   }
+}
+
+/** `useSending` for these sheets: how they are closed while a machine takes its time. */
+function useCommit(onClose) {
+  const { busy, slow, error, setError, isOpen, send } = useSending();
+  return {
+    busy,
+    error,
+    setError,
+    close: busy && !slow ? () => {} : onClose,
+    cancel: html`
+      <button type="button" class="btn" disabled=${busy && !slow} onClick=${onClose}>${slow ? 'Close' : 'Cancel'}</button>
+    `,
+    closeIfShown: () => isOpen() && onClose(),
+    /** Whether `work` succeeded. `doing` names it for when the sheet is gone. */
+    commit: async (doing, work) => Boolean(await send(doing, work)),
+  };
+}
+
+/** One action in a menu: what it does in words, with a mark to find it by. */
+function SheetAction({ icon, label, fact = null, danger = false, onClick, shortcuts }) {
+  return html`
+    <button type="button" class=${danger ? 'row sheet-action danger' : 'row sheet-action'}
+      aria-keyshortcuts=${shortcuts} onClick=${onClick}>
+      <span class="place-icon" aria-hidden="true"><${Icon} name=${icon} /></span>
+      <span class="body"><span class="title">${label}</span></span>
+      ${fact ? html`<span class="row-fact">${fact}</span>` : null}
+    </button>
+  `;
+}
+
+/** Copies, and says so in place: the sheet stays, so the name can still be read. */
+function CopyAction({ text, label }) {
+  const [said, setSaid] = useState('');
+  useEffect(() => {
+    if (!said) return undefined;
+    const timer = window.setTimeout(() => setSaid(''), 1400);
+    return () => window.clearTimeout(timer);
+  }, [said]);
+  const copy = async () => setSaid((await writeClipboard(text)) ? 'Copied' : 'Could not copy');
+  return html`
+    <${SheetAction} icon=${said === 'Copied' ? 'check' : 'copy'} label=${said || label} onClick=${copy} />
+  `;
+}
+
+/** Whether a machine refused a transfer because the other one is not in its list of machines. */
+const isStranger = (error) => error?.code === 'not_found' && /no machine called/i.test(error.message || '');
+
+/** What a machine says before it makes a job. */
+const REFUSED = new Set(['busy', 'denied', 'invalid_args', 'unsupported', 'unknown_tool', 'needs_newer_legion']);
+
+/** Whether the transfer that ended with `error` never began and never will. */
+function neverBegan(error) {
+  const { code, details } = error || {};
+  if (details && 'started' in details) return details.started === false;
+  // An older machine says so of a job that it stopped before it ran.
+  if (details?.id && details.state === 'failed') return true;
+  if (code === 'unreachable' || details?.sent === false) return !isAnswerLost(error);
+  return REFUSED.has(code) || details?.reason === 'unknown_machine' || isStranger(error);
+}
+
+/** Starts a transfer as a job of `machine`, where that can. */
+async function startTransfer(capsStore, machine, args) {
+  await capsStore.ensure(machine).catch((err) => {
+    throw { ...err, details: { ...err?.details, sent: false } };
+  });
+  const optional = ['background', 'if_exists'];
+  const { value } = await capsStore.call('fs.transfer', { ...args, background: true, if_exists: 'rename' }, { on: machine, optional });
+  return value;
 }
 
 function freeDiskPhrase(machine) {
@@ -56,50 +132,58 @@ export function SendToSheet({
   link,
   onEnsureAwake,
   onRefreshFleet,
-  onLocalDone,
+  onSendHere,
   onStarted,
   onClose,
+  initialDest = null,
+  initialDir = null,
 }) {
   const [mode, setMode] = useState('copy'); // 'copy' | 'move'
   const [, setCapsRev] = useState(0);
-  const canWake = allowedSet ? allowedSet.has('power.wake') : false;
 
   useEffect(() => {
     if (!capsStore) return undefined;
     const unsub = capsStore.subscribe(() => setCapsRev((n) => n + 1));
-    if (sourceMachine) capsStore.ensure(sourceMachine).catch(() => {});
     return unsub;
-  }, [capsStore, sourceMachine]);
+  }, [capsStore]);
+  // Each machine says for itself whether this device may send there.
+  const askedFor = machines.filter((m) => m.reachable || m.name === sourceMachine).map((m) => m.name).join('\0');
+  useEffect(() => {
+    for (const name of askedFor.split('\0')) if (name) capsStore?.ensure(name).catch(() => {});
+  }, [capsStore, askedFor]);
 
   const sourceCaps = useMemo(
     () => (capsStore && sourceMachine ? capsStore.fileCapabilities(sourceMachine, { fallbackAllowedSet: allowedSet }) : caps),
     [capsStore, sourceMachine, allowedSet, caps, capsStore ? capsStore.getRevision() : 0],
   );
 
-  // Order machines: online other machines first, then off machines, then source machine last.
-  const orderedMachines = useMemo(() => {
-    const onlineOthers = machines.filter((m) => m.reachable && m.name !== sourceMachine);
-    const offline = machines.filter((m) => !m.reachable);
-    const sourceOnline = machines.filter((m) => m.reachable && m.name === sourceMachine);
-    return [...onlineOthers, ...offline, ...sourceOnline];
-  }, [machines, sourceMachine]);
+  // What can be chosen now, the machine it comes from last. The ones to wake first are listed below.
+  const takesFiles = (m) => shareMachineStatus(m, capsStore?.get(m.name)) !== 'unable';
+  const ready = machines
+    .filter((m) => m.reachable)
+    .sort((a, b) => Number(a.name === sourceMachine) - Number(b.name === sourceMachine));
+  const off = machines.filter((m) => !m.reachable);
 
-  const defaultDest = useMemo(() => {
-    const firstOnlineOther = orderedMachines.find((m) => m.reachable && m.name !== sourceMachine);
-    if (firstOnlineOther) return firstOnlineOther.name;
-    const firstOnline = orderedMachines.find((m) => m.reachable);
-    if (firstOnline) return firstOnline.name;
-    if (caps?.hasDownload) return '__device__';
-    return '';
-  }, [orderedMachines, sourceMachine, caps?.hasDownload]);
+  // Only files can be downloaded.
+  const files = items.filter((item) => item.kind !== 'dir');
 
-  const [dest, setDest] = useState(defaultDest);
-  const [destDirByMachine, setDestDirByMachine] = useState({});
+  const defaultDest = ready.find(takesFiles)?.name || (caps?.hasDownload && files.length > 0 ? '__device__' : '');
+  const [dest, setDest] = useState(initialDest || defaultDest);
+  const isRefused = ready.some((m) => m.name === dest && !takesFiles(m));
+  useEffect(() => {
+    if (isRefused) setDest(defaultDest);
+  }, [isRefused]);
+  const [destDirByMachine, setDestDirByMachine] = useState(() => (initialDest && initialDir ? { [initialDest]: initialDir } : {}));
   const [pickingFolder, setPickingFolder] = useState(false);
   const [browsePath, setBrowsePath] = useState('~');
   const [browseDirs, setBrowseDirs] = useState([]);
+  const [browsePartial, setBrowsePartial] = useState(false);
   const [browseLoading, setBrowseLoading] = useState(false);
   const [browseError, setBrowseError] = useState(null);
+  const [browseReads, setBrowseReads] = useState(0);
+
+  const callOn = (on, tool, args) =>
+    capsStore ? capsStore.call(tool, args, { on }).then((r) => r.value) : link.call(tool, args, { on });
 
   const isSameMachine = dest === sourceMachine;
   const canMove = isSameMachine
@@ -167,10 +251,9 @@ export function SendToSheet({
   }, [dest, recentDirsRev]);
 
   // Drop recent Send-to destinations that no longer exist on a reachable destination machine.
+  const isDestOff = machines.some((m) => m.name === dest && !m.reachable);
   useEffect(() => {
-    if (!dest || dest === '__device__' || recentDirsForDest.length === 0) return undefined;
-    const destMachineObj = machines.find((m) => m.name === dest);
-    if (destMachineObj && !destMachineObj.reachable) return undefined;
+    if (!dest || dest === '__device__' || isDestOff || recentDirsForDest.length === 0) return undefined;
     let alive = true;
     const toCheck = recentDirsForDest.slice(0, 8);
     (async () => {
@@ -178,11 +261,7 @@ export function SendToSheet({
       for (const dirPath of toCheck) {
         if (!alive) return;
         try {
-          if (capsStore) {
-            await capsStore.call('fs.stat', { path: dirPath }, { on: dest });
-          } else {
-            await link.call('fs.stat', { path: dirPath }, { on: dest });
-          }
+          await callOn(dest, 'fs.stat', { path: dirPath });
         } catch (err) {
           if (!alive) return;
           if (isFileNotFoundError(err)) {
@@ -199,61 +278,68 @@ export function SendToSheet({
     return () => {
       alive = false;
     };
-  }, [dest, machines, capsStore, link, recentDirsForDest.join('\0')]);
+  }, [dest, isDestOff, capsStore, link, recentDirsForDest.join('\0')]);
 
+  const [homes, setHomes] = useState({});
+  const home = homes[dest] || folderChanges?.getHome(dest) || null;
   const chosenDir = useMemo(() => {
     if (!dest || dest === '__device__') return '';
     if (destDirByMachine[dest]) return destDirByMachine[dest];
     if (pinnedDirsForDest.length > 0) return pinnedDirsForDest[0].path;
     if (recentDirsForDest.length > 0) return recentDirsForDest[0];
-    return '/home/me';
-  }, [dest, destDirByMachine, pinnedDirsForDest, recentDirsForDest]);
+    return home || '~';
+  }, [dest, destDirByMachine, pinnedDirsForDest, recentDirsForDest, home]);
+
+  // Every machine keeps its home folder somewhere else, and only it knows where. `~` means the same
+  // to it, so sending does not wait for this.
+  useEffect(() => {
+    if (chosenDir !== '~') return undefined;
+    let alive = true;
+    callOn(dest, 'fs.stat', { path: '~' }).then(
+      (res) => {
+        if (alive && res?.path) setHomes((prev) => ({ ...prev, [dest]: res.path }));
+      },
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [chosenDir, dest]);
 
   const chosenDirMeta = useMemo(() => {
-    const pinned = pinnedDirsForDest.find((p) => p.path === chosenDir);
-    if (pinned) {
-      return {
-        label: pinned.label || folderDisplayName(chosenDir, { technical }),
-        sub: `Pinned · ${formatPathForDisplay(chosenDir, { technical })}`,
-      };
-    }
-    if (recentDirsForDest.includes(chosenDir)) {
-      return {
-        label: folderDisplayName(chosenDir, { technical }),
-        sub: `Recent · ${formatPathForDisplay(chosenDir, { technical })}`,
-      };
-    }
-    return {
-      label: folderDisplayName(chosenDir, { technical }),
-      sub: formatPathForDisplay(chosenDir, { technical }),
-    };
-  }, [chosenDir, pinnedDirsForDest, recentDirsForDest, technical]);
+    const show = { technical, homePath: home };
+    const label = pinnedDirsForDest.find((p) => p.path === chosenDir)?.label || folderDisplayName(chosenDir, show);
+    const where = formatPathForDisplay((!technical && parentFilePath(chosenDir)) || chosenDir, show);
+    return { label, sub: label === 'Home' || where === label ? '' : where };
+  }, [chosenDir, pinnedDirsForDest, technical, home]);
 
   useEffect(() => {
     if (!pickingFolder || !dest || dest === '__device__') return;
     let alive = true;
     setBrowseLoading(true);
     setBrowseError(null);
-    const listCall = capsStore
-      ? capsStore.call('fs.list', { path: browsePath, depth: 1, hidden: false }, { on: dest }).then((r) => r.value)
-      : link.call('fs.list', { path: browsePath, depth: 1, hidden: false }, { on: dest });
-    listCall
+    callOn(dest, 'fs.list', { path: browsePath, depth: 1, hidden: false, limit: 5000 })
       .then((res) => {
         if (!alive) return;
         const resolved = res?.path || browsePath;
         if (resolved !== browsePath) setBrowsePath(resolved);
-        setBrowseDirs((res?.entries || []).filter((e) => e.kind === 'dir'));
+        const entries = res?.entries || [];
+        setBrowseDirs(entries.filter((e) => e.kind === 'dir'));
+        // Folders come first, so after a file there are no more of them.
+        setBrowsePartial(Boolean(res?.truncated) && entries[entries.length - 1]?.kind === 'dir');
         setBrowseLoading(false);
       })
       .catch((err) => {
         if (!alive) return;
+        setBrowseDirs([]);
+        setBrowsePartial(false);
         setBrowseError(err);
         setBrowseLoading(false);
       });
     return () => {
       alive = false;
     };
-  }, [pickingFolder, dest, browsePath, capsStore]);
+  }, [pickingFolder, dest, browsePath, browseReads, capsStore]);
 
   const allSizesKnown =
     items.length > 0 && items.every((it) => it && it.kind !== 'dir' && Number.isFinite(it.size));
@@ -263,10 +349,18 @@ export function SendToSheet({
       ? items[0].name || baseFileName(items[0].path)
       : `${items.length} items`;
   const title = `Send ${what}`;
-  const subParts = [
-    allSizesKnown ? formatBytes(totalBytes) : null,
-    `from ${sourceMachine}`,
-  ].filter(Boolean);
+
+  // The sheet is closed by the time a machine refuses, so the edge of the window says it.
+  function sayNotSent({ failed, unsure = 0 }, asked, happened, error) {
+    if (!error) return;
+    const which = (count) => (asked.length === 1 ? asked[0].name || baseFileName(asked[0].path) : `${count} of ${asked.length} items`);
+    const said = [
+      unsure > 0 && `${which(unsure)} may still be ${happened}. Look in Activity before you try again.`,
+      failed > 0 && `${which(failed)} ${failed === 1 ? 'was' : 'were'} not ${happened}.`,
+    ];
+    // A machine that stopped in the middle says only that it did.
+    say(said.filter(Boolean).join(' '), error.code === 'cancelled' || error.unsure ? null : error);
+  }
 
   const isDeviceDest = dest === '__device__';
   const effectiveMode = !isDeviceDest && canMove ? mode : 'copy';
@@ -274,7 +368,7 @@ export function SendToSheet({
     ? `Download to this ${deviceNoun}`
     : dest === sourceMachine
       ? `${effectiveMode === 'move' ? 'Move' : 'Copy'} here`
-      : `${effectiveMode === 'move' ? 'Move' : 'Copy'} to ${dest}`;
+      : `${effectiveMode === 'move' ? 'Move' : 'Copy'} to ${shortName(dest)}`;
 
   function handleConfirm() {
     if (!dest || items.length === 0) return;
@@ -285,170 +379,88 @@ export function SendToSheet({
     if (!onStarted) onClose();
 
     if (destMachine === '__device__') {
-      const downloadable = items.filter((item) => item.kind !== 'dir');
-      const startedNames = downloadable.map((item) => item.name || baseFileName(item.path));
-      const transferIdsPromise =
-        typeof link?.download === 'function'
-          ? Promise.all(
-              downloadable.map((item) =>
-                link
-                  .download({
-                    machine: sourceMachine,
-                    path: item.path,
-                    name: item.name || baseFileName(item.path),
-                    size: item.size,
-                    mime: item.mime,
-                  })
-                  .catch(() => null),
-              ),
-            ).then((results) => results.map((r) => r?.id).filter(Boolean))
-          : Promise.resolve([]);
+      let error = null;
+      const transferIdsPromise = Promise.all(
+        files.map((item) =>
+          link
+            .download({
+              machine: sourceMachine,
+              path: item.path,
+              name: item.name || baseFileName(item.path),
+              size: item.size,
+              mime: item.mime,
+            })
+            .catch((err) => {
+              error ||= err;
+              return null;
+            }),
+        ),
+      ).then((results) => {
+        // Whoever closed the question where to save it knows.
+        if (error?.code !== 'cancelled') sayNotSent({ failed: results.filter((r) => !r).length }, files, 'downloaded', error);
+        return results.map((r) => r?.id).filter(Boolean);
+      });
       if (onStarted) {
         onStarted({
           kind: 'download',
+          // The browser keeps its own list of downloads; they are not in Activity.
+          local: link.kind === 'http',
           summary: 'Downloading',
           transferIdsPromise,
           message:
-            startedNames.length === 1
-              ? `Downloading ${startedNames[0]}. Watch progress in Activity.`
-              : `Downloading ${startedNames.length} items. Watch progress in Activity.`,
+            files.length === 1
+              ? `Downloading ${files[0].name || baseFileName(files[0].path)}.`
+              : `Downloading ${files.length} items.`,
         });
       }
       return;
     }
 
-    recordRecentDestination(safeStorage(), destMachine, targetDir);
+    // `~` is offered anyway, and remembered it would stand beside the same folder's real path.
+    if (targetDir !== '~') recordRecentDestination(safeStorage(), destMachine, targetDir);
 
     // Same-machine Move uses `fs.move` and same-machine Copy uses `fs.copy` — instant, no job.
     if (destMachine === sourceMachine && ((isMove && sourceCaps?.hasMove) || (!isMove && sourceCaps?.hasCopy))) {
-      const toolName = isMove ? 'fs.move' : 'fs.copy';
-      const folderName = folderDisplayName(targetDir, { technical });
-      const runLocal = async () => {
-        const touchedSources = new Set();
-        const attempted = [];
-        const skipped = [];
-        let done = 0;
-        let firstError = null;
-        const movedEntries = [];
-        for (let idx = 0; idx < items.length; idx += 1) {
-          const item = items[idx];
-          const itemName = item.name || baseFileName(item.path);
-          const destPath = buildTransferDestination(targetDir, item.path);
-          if (destPath === item.path) {
-            skipped.push(itemName);
-            continue;
-          }
-          attempted.push(itemName);
-          const callPromise = capsStore
-            ? capsStore.call(toolName, { from: item.path, to: destPath }, { on: sourceMachine })
-            : link.call(toolName, { from: item.path, to: destPath }, { on: sourceMachine });
-          const ok = await callPromise.then(
-            () => true,
-            (err) => {
-              if (!firstError) firstError = err;
-              return false;
-            },
-          );
-          if (ok) {
-            done += 1;
-            if (isMove) {
-              movedEntries.push({
-                from: item.path,
-                to: destPath,
-                kind: item.kind || 'file',
-              });
-            }
-            const srcParent = parentFilePath(item.path) || '~';
-            if (isMove) touchedSources.add(srcParent);
-            if (idx < items.length - 1 && folderChanges) {
-              folderChanges.changed(sourceMachine, targetDir, {
-                throttle: true,
-                reason: isMove ? 'move' : 'copy',
-              });
-              if (isMove) {
-                folderChanges.changed(sourceMachine, srcParent, {
-                  throttle: true,
-                  reason: 'move',
-                });
-              }
-            }
-          }
-        }
-        if (done > 0 && folderChanges) {
-          folderChanges.changed(sourceMachine, targetDir, {
-            throttle: false,
-            reason: isMove ? 'move' : 'copy',
-          });
-          for (const srcParent of touchedSources) {
-            folderChanges.changed(sourceMachine, srcParent, {
-              throttle: false,
-              reason: 'move',
-            });
-          }
-        }
-        // Only now, with the machine's answer in, does the toast say what happened.
-        if (onLocalDone) {
-          onLocalDone({
-            isMove,
-            moved: movedEntries,
-            ...localSendResultToast({
-              isMove,
-              folderName,
-              attempted,
-              skipped,
-              done,
-              error: firstError,
-              technical,
-              deviceNoun,
-            }),
-          });
-        }
-      };
-      runLocal();
+      onSendHere({ items, targetDir, isMove });
       if (onStarted) onStarted({ kind: isMove ? 'move' : 'copy', local: true });
       return;
     }
 
     const runTransfers = async () => {
       const startedJobs = [];
+      const missed = { failed: 0, unsure: 0 };
+      let firstError = null;
       for (const item of items) {
         const destPath = buildTransferDestination(targetDir, item.path);
         const srcDir = parentFilePath(item.path) || '~';
-        const baseArgs = {
-          from: item.path,
-          to: `${destMachine}:${destPath}`,
-          background: true,
-          if_exists: 'rename',
-        };
-        if (isMove) baseArgs.move = true;
-
-        const callTransfer = (targetMachine, transferArgs) => {
-          if (capsStore) {
-            return capsStore
-              .call('fs.transfer', transferArgs, {
-                on: targetMachine,
-                optional: isMove ? ['background', 'if_exists'] : ['background', 'if_exists', 'move'],
-              })
-              .then((r) => r.value);
-          }
-          const pruned = { from: transferArgs.from, to: transferArgs.to };
-          if (sourceCaps?.hasTransferBg) pruned.background = true;
-          if (sourceCaps?.hasTransferIfExists) pruned.if_exists = 'rename';
-          if (isMove && sourceCaps?.hasTransferMove) pruned.move = true;
-          return link.call('fs.transfer', pruned, { on: targetMachine });
-        };
-
+        // The machine that has the item sends it, and only if it never began the other one fetches it.
+        const sides = [
+          [sourceMachine, { from: item.path, to: `${destMachine}:${destPath}` }],
+          [destMachine, { from: `${sourceMachine}:${item.path}`, to: destPath }],
+        ];
+        if (destMachine === sourceMachine) sides.pop();
+        const errors = [];
         let res = null;
-        try {
-          res = await callTransfer(sourceMachine, baseArgs);
-        } catch {
-          // Fall back to starting the transfer on the destination when the source cannot reach it.
-          const fallbackArgs = {
-            ...baseArgs,
-            from: `${sourceMachine}:${item.path}`,
-            to: destPath,
-          };
-          res = await callTransfer(destMachine, fallbackArgs).catch(() => null);
+        let unsure = false;
+        for (const [machine, ends] of sides) {
+          try {
+            res = await startTransfer(capsStore, machine, isMove ? { ...ends, move: true } : ends);
+          } catch (error) {
+            errors.push({ ...error, machine: error?.machine || machine });
+            if (neverBegan(error)) continue;
+            const id = error?.details?.id;
+            if (id) res = { job: { id, machine } };
+            // An older machine makes no job, and is done with it when it answers.
+            else unsure = isAnswerLost(error) || !capsStore.isKnown(machine) || capsStore.acceptsArg(machine, 'fs.transfer', 'background');
+          }
+          break;
+        }
+        if (!res) {
+          missed[unsure ? 'unsure' : 'failed'] += 1;
+          if (unsure) firstError ||= errors.at(-1);
+          else if (errors.length > 1 && errors.every(isStranger)) {
+            firstError ||= { code: 'failed', message: `${sourceMachine} and ${destMachine} do not know each other.` };
+          } else firstError ||= errors.find((error) => !isStranger(error)) || errors[0];
         }
         if (res?.job?.id) {
           startedJobs.push({
@@ -475,6 +487,7 @@ export function SendToSheet({
           }
         }
       }
+      sayNotSent(missed, items, `${isMove ? 'moved' : 'copied'} to ${destMachine}`, firstError);
       return startedJobs;
     };
     const transferJobsPromise = runTransfers();
@@ -485,112 +498,98 @@ export function SendToSheet({
         kind: 'transfer',
         transferJobsPromise,
         summary: `${verb} to ${destMachine}`,
-        message: `${verb} ${what} to ${destMachine}. Watch progress in Activity.`,
+        message: `${verb} ${what} to ${destMachine}.`,
       });
     }
   }
 
+  const picking = pickingFolder && dest && !isDeviceDest;
+  const chooseFolder = (path) => {
+    setDestDirByMachine((prev) => ({ ...prev, [dest]: path }));
+    setPickingFolder(false);
+  };
+  const folderRows = (folders) =>
+    folders.length > 0
+      ? html`
+          <${FileNameList} className="list" lines=${2}>
+            ${folders.map(
+              ({ path, name }, idx) => html`
+                <button
+                  key=${path}
+                  type="button"
+                  class=${chosenDir === path ? 'row picked' : 'row'}
+                  aria-label=${name}
+                  aria-current=${chosenDir === path ? 'true' : undefined}
+                  title=${name}
+                  onClick=${() => chooseFolder(path)}
+                >
+                  <span class="thumb folder"><${Icon} name="files" /></span>
+                  <span class="body">
+                    <${FileName} className="title fn-title" name=${name} before=${folders[idx - 1]?.name || null} after=${folders[idx + 1]?.name || null} lines=${2} />
+                    <span class="sub">${formatPathForDisplay(technical ? path : parentFilePath(path) || path, { technical })}</span>
+                  </span>
+                  <span class="check" aria-hidden="true"></span>
+                </button>
+              `,
+            )}
+          <//>
+        `
+      : null;
+  const destination = (value, { lead, title: name, sub = '', fact = null, disabled = false }) => ({
+    value,
+    disabled,
+    class: disabled ? 'row off' : dest === value ? 'row picked' : 'row',
+    label: html`
+      ${lead}
+      <span class="row-pair name-pair">
+        <span class="body">
+          <${FileNameSingle} className="title fn-title" name=${name} lines=${2} />
+          ${sub ? html`<span class="sub">${sub}</span>` : null}
+        </span>
+        ${fact ? html`<span class="row-fact">${fact}</span>` : null}
+      </span>
+      ${disabled ? null : html`<span class="check" aria-hidden="true"></span>`}
+    `,
+  });
+  const destinations = ready.map((m) =>
+    destination(m.name, {
+      lead: html`<span class=${isOn(m) ? 'dot' : 'dot off'} aria-hidden="true"></span>`,
+      title: m.name,
+      sub:
+        m.name === sourceMachine
+          ? 'Another folder on this machine'
+          : m.isLocalComputer && m.name !== 'This computer'
+            ? 'This computer'
+            : '',
+      fact: !takesFiles(m) ? 'Look only' : isOn(m) ? freeDiskPhrase(m) : STANDING_WORDS.silent,
+      disabled: !takesFiles(m),
+    }),
+  );
+  if (caps?.hasDownload && files.length > 0 && effectiveMode !== 'move') {
+    destinations.push(
+      destination('__device__', {
+        lead: html`<span class="place-icon" aria-hidden="true"><${Icon} name="download" /></span>`,
+        title: `This ${deviceNoun}`,
+        sub: files.length < items.length ? 'Files only, not folders' : '',
+      }),
+    );
+  }
+
   return html`
-    <${Sheet} title=${title} onClose=${onClose}>
-      <p class="sheet-sub">${subParts.join(' · ')}</p>
-
-      ${!isDeviceDest && canMove
+    <${Sheet} entry=${false} className="files-sheet" title=${picking ? `Folder on ${shortName(dest)}` : title} step=${picking ? 'folder' : ''}
+      onBack=${() => setPickingFolder(false)} onClose=${onClose}>
+      ${picking
         ? html`
-            <div class="seg" role="group" aria-label="Copy or move">
-              <button
-                type="button"
-                aria-pressed=${effectiveMode === 'copy' ? 'true' : 'false'}
-                onClick=${() => setMode('copy')}
-              >
-                Copy
-              </button>
-              <button
-                type="button"
-                aria-pressed=${effectiveMode === 'move' ? 'true' : 'false'}
-                onClick=${() => setMode('move')}
-              >
-                Move
-              </button>
-            </div>
-          `
-        : null}
-
-      ${pickingFolder && dest && !isDeviceDest
-        ? html`
-            <p class="label">Choose folder on ${dest}</p>
-            ${pinnedDirsForDest.length > 0
-              ? html`
-                  <${FileNameList} className="list" lines=${2}>
-                    ${pinnedDirsForDest.map((p, idx) => {
-                      const label = p.label || baseFileName(p.path);
-                      const prev = idx > 0 ? pinnedDirsForDest[idx - 1].label || baseFileName(pinnedDirsForDest[idx - 1].path) : null;
-                      const next =
-                        idx + 1 < pinnedDirsForDest.length
-                          ? pinnedDirsForDest[idx + 1].label || baseFileName(pinnedDirsForDest[idx + 1].path)
-                          : null;
-                      return html`
-                        <button
-                          key=${p.id}
-                          type="button"
-                          class=${chosenDir === p.path ? 'row picked' : 'row'}
-                          aria-label=${label}
-                          title=${label}
-                          onClick=${() => {
-                            setDestDirByMachine((prevMap) => ({ ...prevMap, [dest]: p.path }));
-                            setPickingFolder(false);
-                          }}
-                        >
-                          <span class="thumb folder"><${Icon} name="files" /></span>
-                          <span class="body">
-                            <${FileName} className="title fn-title" name=${label} before=${prev} after=${next} lines=${2} />
-                            <span class="sub">Pinned · ${formatPathForDisplay(p.path, { technical })}</span>
-                          </span>
-                          <span class="check" aria-hidden="true"></span>
-                        </button>
-                      `;
-                    })}
-                  <//>
-                `
-              : null}
-
+            ${folderRows(pinnedDirsForDest.map((p) => ({ path: p.path, name: p.label || baseFileName(p.path) })))}
             ${recentDirsForDest.length > 0
               ? html`
-                  <p class="label">Last used on ${dest}</p>
-                  <${FileNameList} className="list" lines=${2}>
-                    ${recentDirsForDest.map((dir, idx) => {
-                      const label = folderDisplayName(dir, { technical });
-                      const prev = idx > 0 ? folderDisplayName(recentDirsForDest[idx - 1], { technical }) : null;
-                      const next =
-                        idx + 1 < recentDirsForDest.length
-                          ? folderDisplayName(recentDirsForDest[idx + 1], { technical })
-                          : null;
-                      return html`
-                        <button
-                          key=${dir}
-                          type="button"
-                          class=${chosenDir === dir ? 'row picked' : 'row'}
-                          aria-label=${label}
-                          title=${label}
-                          onClick=${() => {
-                            setDestDirByMachine((prevMap) => ({ ...prevMap, [dest]: dir }));
-                            setPickingFolder(false);
-                          }}
-                        >
-                          <span class="thumb folder"><${Icon} name="files" /></span>
-                          <span class="body">
-                            <${FileName} className="title fn-title" name=${label} before=${prev} after=${next} lines=${2} />
-                            <span class="sub">${formatPathForDisplay(dir, { technical })}</span>
-                          </span>
-                          <span class="check" aria-hidden="true"></span>
-                        </button>
-                      `;
-                    })}
-                  <//>
+                  <p class="label">Last used on ${shortName(dest)}</p>
+                  ${folderRows(recentDirsForDest.map((path) => ({ path, name: folderDisplayName(path, { technical }) })))}
                 `
               : null}
 
             <p class="label">Browse ${formatPathForDisplay(browsePath, { technical })}</p>
-            ${browseError ? html`<${Notice} error=${browseError} />` : null}
+            ${browseError ? html`<${UnreadNotice} error=${browseError} onRetry=${() => setBrowseReads((n) => n + 1)} />` : null}
             <${FileNameList} className="list" lines=${2}>
               ${parentFilePath(browsePath)
                 ? html`
@@ -599,15 +598,15 @@ export function SendToSheet({
                       class="row"
                       onClick=${() => setBrowsePath(parentFilePath(browsePath))}
                     >
-                      <span class="thumb folder"><${Icon} name="back" /></span>
+                      <span class="place-icon" aria-hidden="true"><${Icon} name="up" /></span>
                       <span class="body"><span class="title">Up a folder</span></span>
                     </button>
                   `
                 : null}
               ${browseLoading
-                ? html`<div class="row"><span class="body"><span class="sub">Loading folders…</span></span></div>`
+                ? html`<p class="sheet-note late">Loading folders…</p>`
                 : browseDirs.length === 0
-                  ? html`<div class="row"><span class="body"><span class="sub">No subfolders here.</span></span></div>`
+                  ? !browseError && html`<p class="sheet-note">No folders in here.</p>`
                   : browseDirs.map(
                       (d, idx) => html`
                         <button
@@ -633,110 +632,87 @@ export function SendToSheet({
                       `,
                     )}
             <//>
+            ${browsePartial && !browseLoading
+              ? html`<p class="sheet-note">Only the first ${browseDirs.length.toLocaleString()} folders are shown.</p>`
+              : null}
             <div class="actions">
               <button type="button" class="btn" onClick=${() => setPickingFolder(false)}>Back</button>
               <button
                 type="button"
                 class="btn primary"
-                onClick=${() => {
-                  setDestDirByMachine((prev) => ({ ...prev, [dest]: browsePath }));
-                  setPickingFolder(false);
-                }}
+                disabled=${Boolean(browseError)}
+                onClick=${() => chooseFolder(browsePath)}
               >
                 Use ${folderDisplayName(browsePath, { technical })}
               </button>
             </div>
           `
         : html`
+            <p class="sheet-sub">${allSizesKnown ? `${formatBytes(totalBytes)} from ${shortName(sourceMachine)}` : `From ${shortName(sourceMachine)}`}</p>
+            ${!isDeviceDest && canMove
+              ? html`
+                  <${Choices}
+                    className="seg"
+                    aria-label="Copy or move"
+                    value=${effectiveMode}
+                    onChange=${setMode}
+                    options=${[
+                      { value: 'copy', label: 'Copy' },
+                      { value: 'move', label: 'Move' },
+                    ]}
+                  />
+                `
+              : null}
             <p class="label">To</p>
-            <div class="list" role="radiogroup" aria-label="Destination">
-              ${orderedMachines.map((m) => {
-                if (!m.reachable) {
-                  const waking = Boolean(wakePendingSet?.has(m.name));
-                  return html`
-                    <div key=${m.name} class="row off">
-                      <span class="dot off" aria-hidden="true"></span>
-                      <span class="body">
-                        <span class="title">${m.name}</span>
-                        <span class="sub">${waking ? 'Waking…' : 'Off · turn it on to send here'}</span>
-                      </span>
-                      ${m.canWake && canWake && onEnsureAwake
-                        ? html`
-                            <button
-                              type="button"
-                              class="btn small"
-                              disabled=${waking}
-                              onClick=${() =>
-                                onEnsureAwake(m, {
-                                  kind: 'transfer',
-                                  label: `send ${what} to ${m.name}`,
-                                  forgettable: true,
-                                  onContinue: () => {
-                                    setDest(m.name);
-                                  },
-                                })}
-                            >
-                              ${waking ? 'Waking…' : 'Wake'}
-                            </button>
-                          `
-                        : null}
-                    </div>
-                  `;
-                }
-                const picked = dest === m.name;
-                const isSelf = m.name === sourceMachine;
-                const diskFree = freeDiskPhrase(m);
-                const sub = isSelf
-                  ? 'Another folder on this machine'
-                  : m.isLocalComputer && m.name !== 'This computer'
-                    ? diskFree
-                      ? `This computer · ${diskFree}`
-                      : 'This computer'
-                    : diskFree || 'On';
-                return html`
-                  <button
-                    key=${m.name}
-                    type="button"
-                    role="radio"
-                    aria-checked=${picked ? 'true' : 'false'}
-                    class=${picked ? 'row picked' : 'row'}
-                    onClick=${() => setDest(m.name)}
-                  >
-                    <span class="dot" aria-hidden="true"></span>
-                    <span class="body">
-                      <span class="title">${m.name}</span>
-                      <span class="sub">${sub}</span>
-                    </span>
-                    <span class="check" aria-hidden="true"></span>
-                  </button>
-                `;
-              })}
-              ${caps?.hasDownload && effectiveMode !== 'move'
-                ? html`
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked=${isDeviceDest ? 'true' : 'false'}
-                      class=${isDeviceDest ? 'row picked' : 'row'}
-                      onClick=${() => setDest('__device__')}
-                    >
-                      <span class="body">
-                        <span class="title">This ${deviceNoun}</span>
-                        <span class="sub">Downloads</span>
-                      </span>
-                      <span class="check" aria-hidden="true"></span>
-                    </button>
-                  `
-                : null}
-            </div>
+            ${destinations.length > 0
+              ? html`<${Choices} className="list" aria-label="Destination" value=${dest} onChange=${setDest} options=${destinations} />`
+              : null}
+            ${off.length > 0
+              ? html`
+                  <div class="list">
+                    ${off.map((m) => {
+                      const waking = Boolean(wakePendingSet?.has(m.name));
+                      return html`
+                        <div key=${m.name} class="row off">
+                          <span class="dot off" aria-hidden="true"></span>
+                          <span class="body">
+                            <${FileNameSingle} className="title fn-title" name=${m.name} lines=${2} />
+                            <span class="sub" role="status">${waking ? 'Waking…' : STANDING_WORDS[machineStanding(m)]}</span>
+                          </span>
+                          ${onEnsureAwake && machineStanding(m) === 'off' && mayWake(m, allowedSet) && !waking
+                            ? html`
+                                <button
+                                  type="button"
+                                  class="btn small"
+                                  aria-label=${`Wake ${m.name}`}
+                                  onClick=${() =>
+                                    onEnsureAwake(m, {
+                                      kind: 'transfer',
+                                      label: `choose ${m.name}`,
+                                      forgettable: true,
+                                      // Waking takes minutes. Another machine picked meanwhile stays picked.
+                                      onContinue: () => setDest((now) => (now === dest ? m.name : now)),
+                                    })}
+                                >
+                                  Wake
+                                </button>
+                              `
+                            : null}
+                        </div>
+                      `;
+                    })}
+                  </div>
+                `
+              : null}
 
             ${dest && !isDeviceDest
               ? html`
-                  <p class="label">Folder on ${dest}</p>
+                  <p class="label">Folder on ${shortName(dest)}</p>
                   <div class="list">
                     <button
                       type="button"
                       class="row"
+                      data-step="folder"
                       onClick=${() => {
                         setBrowsePath(chosenDir || '~');
                         setPickingFolder(true);
@@ -745,7 +721,7 @@ export function SendToSheet({
                       <span class="thumb folder"><${Icon} name="files" /></span>
                       <span class="body">
                         <${FileNameSingle} className="title fn-title" name=${chosenDirMeta.label} lines=${2} />
-                        <span class="sub">${chosenDirMeta.sub}</span>
+                        ${chosenDirMeta.sub ? html`<span class="sub">${chosenDirMeta.sub}</span>` : null}
                       </span>
                       <span class="chev word">Change</span>
                     </button>
@@ -753,14 +729,14 @@ export function SendToSheet({
                 `
               : null}
 
-            <div class="sheet-cta">
+            <div class="actions">
               <button
                 type="button"
                 class="btn primary"
-                disabled=${!dest}
+                disabled=${!dest || isDestOff}
                 onClick=${handleConfirm}
               >
-                ${confirmLabel}
+                <span>${confirmLabel}</span>
               </button>
             </div>
           `}
@@ -771,75 +747,74 @@ export function SendToSheet({
 // ── Sort sheet ───────────────────────────────────────────────────────────────────────────────
 
 export function SortSheet({ sortPref, kindFilter = '', onChange, onChangeKind = null, onClose }) {
-  const options = [
-    { sort: 'name', order: 'asc', label: 'Name (A–Z)' },
-    { sort: 'name', order: 'desc', label: 'Name (Z–A)' },
-    { sort: 'modified', order: 'desc', label: 'Newest first' },
-    { sort: 'modified', order: 'asc', label: 'Oldest first' },
-    { sort: 'size', order: 'desc', label: 'Largest first' },
-    { sort: 'size', order: 'asc', label: 'Smallest first' },
+  const orders = [
+    ['name asc', 'Name, A to Z'],
+    ['name desc', 'Name, Z to A'],
+    ['modified desc', 'Newest first'],
+    ['modified asc', 'Oldest first'],
+    ['size desc', 'Largest first'],
+    ['size asc', 'Smallest first'],
   ];
-  const kindOptions = [
-    { id: '', label: 'All' },
-    { id: 'image', label: 'Pictures' },
-    { id: 'video', label: 'Videos' },
-    { id: 'audio', label: 'Music' },
-    { id: 'document', label: 'Documents' },
-    { id: 'text', label: 'Text' },
-    { id: 'archive', label: 'Archives' },
+  const kinds = [
+    ['', 'Everything'],
+    ['image', 'Pictures'],
+    ['video', 'Videos'],
+    ['audio', 'Music'],
+    ['document', 'Documents'],
+    ['text', 'Text'],
+    ['archive', 'Archives'],
   ];
+  const picked = `${sortPref.sort} ${sortPref.order}`;
+  const sortBy = (value) => {
+    const [sort, order] = value.split(' ');
+    onChange({ sort, order });
+  };
+  // A press also closes the sheet. The arrow keys do not, so they can go on.
+  const last = (choose) => (value) => {
+    choose(value);
+    onClose();
+  };
 
   return html`
-    <${Sheet} title=${onChangeKind ? 'Sort and filter' : 'Sort'} onClose=${onClose}>
-      <div class="list" role="radiogroup" aria-label="Sort order">
-        ${options.map((opt) => {
-          const picked = sortPref.sort === opt.sort && sortPref.order === opt.order;
-          return html`
-            <button
-              key=${`${opt.sort}-${opt.order}`}
-              type="button"
-              role="radio"
-              aria-checked=${picked ? 'true' : 'false'}
-              class=${picked ? 'row picked' : 'row'}
-              onClick=${() => {
-                onChange({ sort: opt.sort, order: opt.order });
-                onClose();
-              }}
-            >
-              <span class="body"><span class="title">${opt.label}</span></span>
-              <span class="check" aria-hidden="true"></span>
-            </button>
-          `;
-        })}
-      </div>
+    <${Sheet} entry=${false} className="files-sheet" title=${onChangeKind ? 'Sort and filter' : 'Sort'} onClose=${onClose}>
+      <${Choices}
+        className="list"
+        aria-label="Sort order"
+        value=${picked}
+        onChange=${sortBy}
+        onPick=${last(sortBy)}
+        options=${orders.map(([value, label]) => ({
+          value,
+          class: value === picked ? 'row picked' : 'row',
+          label: html`
+            <span class="body"><span class="title">${label}</span></span>
+            <span class="check" aria-hidden="true"></span>
+          `,
+        }))}
+      />
       ${onChangeKind
         ? html`
-            <p class="label">Kind</p>
-            <div class="chips" role="group" aria-label="Filter by kind">
-              ${kindOptions.map(
-                (opt) => html`
-                  <button
-                    key=${opt.id || 'all'}
-                    type="button"
-                    class="chip-btn"
-                    aria-pressed=${(kindFilter || '') === opt.id ? 'true' : 'false'}
-                    onClick=${() => {
-                      onChangeKind(opt.id);
-                      onClose();
-                    }}
-                  >
-                    ${opt.label}
-                  </button>
-                `,
-              )}
-            </div>
+            <p class="label">Show</p>
+            <${ChipChoices} label="Filter by kind" value=${kindFilter || ''} onChange=${onChangeKind} onPick=${last(onChangeKind)} options=${kinds} />
           `
         : null}
     <//>
   `;
 }
 
-// ── Item sheet (long-press / context menu for any file or folder) ───────────────────────────
+/** One of a few short words. `options` are `[value, word]`. */
+function ChipChoices({ label, options, ...rest }) {
+  return html`
+    <${Choices}
+      className="chips file-chips"
+      aria-label=${label}
+      options=${options.map(([value, word]) => ({ value, label: word, class: 'chip-btn' }))}
+      ...${rest}
+    />
+  `;
+}
+
+// ── Item sheet: the one menu of a file or folder, from "more", right click and a long press ────
 
 export function ItemSheet({
   machine,
@@ -849,6 +824,7 @@ export function ItemSheet({
   technical = false,
   isStarred = false,
   isPinned = false,
+  showWhere = false,
   onStartSelect = null,
   onSendTo = null,
   onDownload = null,
@@ -859,180 +835,75 @@ export function ItemSheet({
   onDelete = null,
   onClose,
 }) {
+  useMenu(onClose);
   if (!entry) return null;
   const fullName = entry.name || baseFileName(entry.path || '');
   const isDir = entry.kind === 'dir';
+  const facts = [
+    plainCategoryLabel(entry),
+    !isDir && entry.size != null ? formatBytes(entry.size) : null,
+    entry.mtime ? formatRelativeTime(entry.mtime) : null,
+  ]
+    .filter(Boolean)
+    .join(', ');
+  const where = parentFilePath(entry.path);
+  // Closes first, so what the action opens next is not put under this sheet.
+  const then = (action, ...args) => () => {
+    onClose();
+    action(...args);
+  };
 
   return html`
-    <${Sheet} title=${fullName} onClose=${onClose}>
-      <div class="sheet-name-actions">
-        <${CopyButton} text=${fullName} label="Copy name" />
-        ${technical && entry.path
-          ? html`<${CopyButton} text=${machine ? `${machine}:${entry.path}` : entry.path} label="Copy path" />`
+    <${Sheet} entry=${false} className="files-sheet files-menu" title=${fullName} onClose=${onClose}>
+      <p class="sheet-sub">
+        ${facts}
+        ${showWhere && !technical && machine && where
+          ? html`<span class="sheet-where">${shortName(machine)}, ${formatPathForDisplay(where)}</span>`
           : null}
-      </div>
+      </p>
+      ${technical
+        ? html`
+            <dl class="kv sheet-tech">
+              ${!isDir && entry.size != null ? html`<dt>size</dt><dd>${entry.size} bytes</dd>` : null}
+              ${entry.mtime ? html`<dt>mtime</dt><dd>${entry.mtime}</dd>` : null}
+              ${entry.mode ? html`<dt>mode</dt><dd>${entry.mode}</dd>` : null}
+              ${entry.path ? html`<dt>path</dt><dd>${machine ? `${machine}:${entry.path}` : entry.path}</dd>` : null}
+            </dl>
+          `
+        : null}
 
       <div class="list">
-        <dl class=${technical ? 'kv' : 'kv plain'}>
-          <dt>${technical ? 'kind' : 'Kind'}</dt>
-          <dd>${plainCategoryLabel(entry)}</dd>
-          ${!isDir && entry.size != null
-            ? html`
-                <dt>${technical ? 'size' : 'Size'}</dt>
-                <dd>
-                  ${technical ? `${formatBytes(entry.size)} (${entry.size} bytes)` : formatBytes(entry.size)}
-                </dd>
-              `
-            : null}
-          ${entry.mtime
-            ? html`
-                <dt>${technical ? 'mtime' : 'Changed'}</dt>
-                <dd>${technical ? entry.mtime : formatRelativeTime(entry.mtime)}</dd>
-              `
-            : null}
-          ${machine
-            ? html`
-                <dt>${technical ? 'machine' : 'Machine'}</dt>
-                <dd>${machine}</dd>
-              `
-            : null}
-          ${technical && entry.path
-            ? html`
-                <dt>path</dt>
-                <dd>${entry.path}</dd>
-              `
-            : null}
-        </dl>
-      </div>
-
-      <div class="list spaced">
-        ${onStartSelect
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  onStartSelect(entry.path);
-                }}
-              >
-                <span class="body">
-                  <span class="title">Select</span>
-                  <span class="sub">Pick files to send, download, or delete</span>
-                </span>
-              </button>
-            `
-          : null}
-
-        ${!isDir && caps?.hasDownload && onDownload
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  onDownload(entry);
-                }}
-              >
-                <span class="body"><span class="title">Download to this ${deviceNoun}</span></span>
-              </button>
-            `
-          : null}
-
-        ${onReveal
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  onReveal(entry);
-                }}
-              >
-                <span class="body"><span class="title">${revealLabel()}</span></span>
-              </button>
-            `
-          : null}
-
         ${(caps?.hasTransfer || caps?.hasDownload) && onSendTo
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onSendTo([entry]);
-                }}
-              >
-                <span class="body"><span class="title">Send to</span></span>
-              </button>
-            `
+          ? html`<${SheetAction} icon="send" label="Send to" onClick=${() => onSendTo([entry])} />`
           : null}
-
+        ${!isDir && caps?.hasDownload && onDownload
+          ? html`<${SheetAction} icon="download" label=${`Download to this ${deviceNoun}`} onClick=${then(onDownload, entry)} />`
+          : null}
+        ${onReveal ? html`<${SheetAction} icon="files" label=${revealLabel()} onClick=${then(onReveal, entry)} />` : null}
+        ${onStartSelect ? html`<${SheetAction} icon="check" label="Select" onClick=${() => onStartSelect(entry.path)} />` : null}
+      </div>
+      <div class="list">
         ${caps?.hasFavWrite && onToggleStar
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  onToggleStar(entry);
-                }}
-              >
-                <span class="body">
-                  <span class="title">${isStarred ? 'Remove from Favourites' : 'Star'}</span>
-                </span>
-              </button>
-            `
+          ? html`<${SheetAction} icon="star" label=${isStarred ? 'Remove star' : 'Star'} onClick=${then(onToggleStar, entry)} />`
           : null}
-
         ${caps?.hasFavWrite && onTogglePin
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  onTogglePin(entry);
-                }}
-              >
-                <span class="body">
-                  <span class="title">${isPinned ? 'Unpin from Files' : 'Pin to Files'}</span>
-                  <span class="sub">
-                    ${isPinned ? 'Remove from the tiles at the top of Files' : 'Show as a tile at the top of Files'}
-                  </span>
-                </span>
-              </button>
-            `
+          ? html`<${SheetAction} icon="pin" label=${isPinned ? 'Unpin from Files' : 'Pin to Files'} onClick=${then(onTogglePin, entry)} />`
           : null}
-
         ${caps?.hasMove && onRename
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onRename(entry);
-                }}
-              >
-                <span class="body"><span class="title">Rename</span></span>
-              </button>
-            `
+          ? html`<${SheetAction} icon="pencil" label="Rename" shortcuts="F2" onClick=${() => onRename(entry)} />`
           : null}
-
-        ${caps?.hasRemove && onDelete
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onDelete([entry]);
-                }}
-              >
-                <span class="body"><span class="title" style="color:var(--bad)">Delete</span></span>
-              </button>
-            `
+        <${CopyAction} text=${fullName} label="Copy name" />
+        ${entry.path
+          ? html`<${CopyAction} text=${technical && machine ? `${machine}:${entry.path}` : entry.path} label="Copy path" />`
           : null}
       </div>
+      ${caps?.hasRemove && onDelete
+        ? html`
+            <div class="list">
+              <${SheetAction} icon="bin" label="Delete" danger=${true} shortcuts="Delete" onClick=${() => onDelete([entry])} />
+            </div>
+          `
+        : null}
     <//>
   `;
 }
@@ -1044,10 +915,12 @@ export function FolderMoreSheet({
   path,
   caps,
   deviceNoun = 'phone',
+  sortPref,
+  kindFilter = '',
   showHidden,
   isStarred,
   isPinned,
-  onStartSelect,
+  onOpenSort,
   onGoTo,
   onNewFolder,
   onUpload,
@@ -1056,131 +929,54 @@ export function FolderMoreSheet({
   onToggleHidden,
   onClose,
 }) {
+  useMenu(onClose);
   const folderName = folderDisplayName(path);
+  const order = sortDescription(sortPref);
+  const then = (action) => () => {
+    onClose();
+    action?.();
+  };
   return html`
-    <${Sheet} title=${folderName} onClose=${onClose}>
-      <div class="sheet-name-actions">
-        <${CopyButton} text=${folderName} label="Copy name" />
+    <${Sheet} entry=${false} className="files-sheet files-menu of-folder" title=${folderName} onClose=${onClose}>
+      <div class="list">
+        ${caps?.hasMkdir
+          ? html`<${SheetAction} icon="folder-add" label="New folder" shortcuts="Control+Shift+N Meta+Shift+N" onClick=${onNewFolder || onClose} />`
+          : null}
+        ${caps?.hasUpload && onUpload
+          ? html`<${SheetAction} icon="upload" label=${`Add from this ${deviceNoun}`} onClick=${then(onUpload)} />`
+          : null}
+        ${onGoTo
+          ? html`<${SheetAction} icon="link" label="Go to folder" shortcuts="Control+Shift+G Meta+Shift+G" onClick=${onGoTo} />`
+          : null}
       </div>
       <div class="list">
-        ${onStartSelect && html`
-          <button type="button" class="row" onClick=${onStartSelect}>
-            <span class="body">
-              <span class="title">Select</span>
-              <span class="sub">Pick files to send, download, or delete</span>
-            </span>
-          </button>
-        `}
-        ${onGoTo && html`
-          <button type="button" class="row" onClick=${onGoTo} aria-keyshortcuts="Control+Shift+G Meta+Shift+G">
-            <span class="body">
-              <span class="title">Go to folder</span>
-              <span class="sub">Enter a path on ${machine}</span>
-            </span>
-          </button>
-        `}
-
-        ${caps?.hasMkdir
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  if (onNewFolder) onNewFolder();
-                  else onClose();
-                }}
-              >
-                <span class="body">
-                  <span class="title">New folder</span>
-                  <span class="sub">Create a subfolder here</span>
-                </span>
-              </button>
-            `
+        ${onOpenSort
+          ? html`<${SheetAction}
+              icon="sort"
+              label="Sort and filter"
+              fact=${kindFilter ? 'Filtered' : order[0].toUpperCase() + order.slice(1)}
+              onClick=${onOpenSort}
+            />`
           : null}
-
-        ${caps?.hasUpload
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  if (onUpload) onUpload();
-                }}
-              >
-                <span class="body">
-                  <span class="title">Add from this ${deviceNoun}</span>
-                  <span class="sub">Upload files into this folder</span>
-                </span>
-              </button>
-            `
-          : null}
-
-        ${caps?.hasFavWrite
-          ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  if (onToggleStarFolder) onToggleStarFolder();
-                }}
-              >
-                <span class="body">
-                  <span class="title">${isStarred ? 'Remove star' : 'Star this folder'}</span>
-                  <span class="sub">Keep it in Favourites across your fleet</span>
-                </span>
-              </button>
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onClose();
-                  if (onTogglePinFolder) onTogglePinFolder();
-                }}
-              >
-                <span class="body">
-                  <span class="title">${isPinned ? 'Unpin from Files' : 'Pin to Files'}</span>
-                  <span class="sub">Show as a tile at the top of Files</span>
-                </span>
-              </button>
-            `
-          : null}
-
-        <label class="row">
-          <span class="body">
-            <span class="title">Show hidden files</span>
-            <span class="sub">Files starting with a dot</span>
-          </span>
-          <span class="switch row-switch">
-            <input
-              type="checkbox"
-              checked=${showHidden}
-              onChange=${(e) => onToggleHidden && onToggleHidden(e.target.checked)}
-            />
-          </span>
+        <label class="row switch row-switch sheet-action">
+          <span class="place-icon" aria-hidden="true"><${Icon} name="eye" /></span>
+          <span class="body"><span class="title">Show hidden files</span></span>
+          <input
+            type="checkbox"
+            checked=${showHidden}
+            onChange=${(e) => onToggleHidden && onToggleHidden(e.target.checked)}
+          />
         </label>
-
-        <div class="row">
-          <span class="body">
-            <span class="title">Copy path</span>
-            <span class="sub mono">${machine}:${path}</span>
-          </span>
-          <button
-            type="button"
-            class="btn small"
-            onClick=${async () => {
-              try {
-                await navigator.clipboard.writeText(path);
-              } catch {
-                // Ignore clipboard refusal.
-              }
-              onClose();
-            }}
-          >
-            Copy
-          </button>
-        </div>
+      </div>
+      <div class="list">
+        ${caps?.hasFavWrite && onToggleStarFolder
+          ? html`
+              <${SheetAction} icon="star" label=${isStarred ? 'Remove star' : 'Star this folder'} onClick=${then(onToggleStarFolder)} />
+              <${SheetAction} icon="pin" label=${isPinned ? 'Unpin from Files' : 'Pin to Files'} onClick=${then(onTogglePinFolder)} />
+            `
+          : null}
+        <${CopyAction} text=${folderName} label="Copy name" />
+        <${CopyAction} text=${path} label="Copy path" />
       </div>
     <//>
   `;
@@ -1205,13 +1001,13 @@ export function GoToFolderSheet({ machine, path, onGo, onClose }) {
   const [target, setTarget] = useState(path);
   const field = useNameField();
   return html`
-    <${Sheet} title="Go to folder" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="Go to folder" onClose=${onClose}>
       <form onSubmit=${(e) => {
         e.preventDefault();
         if (target.trim()) onGo(target.trim());
       }}>
         <label class="field">
-          <span>Folder path on ${machine}</span>
+          <span>Folder path on ${shortName(machine)}</span>
           <input ref=${field} class="input plain" type="text" value=${target}
             onInput=${(e) => setTarget(e.target.value)}
             autocomplete="off" autocapitalize="off" spellcheck=${false} />
@@ -1228,8 +1024,7 @@ export function GoToFolderSheet({ machine, path, onGo, onClose }) {
 export function NewFolderSheet({ machine, parentPath, link, capsStore = null, folderChanges = null, onCreated, onClose }) {
   const field = useNameField();
   const [name, setName] = useState('');
-  const [error, setError] = useState(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, error, setError, close, cancel, closeIfShown, commit } = useCommit(onClose);
 
   async function submit(e) {
     e.preventDefault();
@@ -1238,28 +1033,21 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
       setError({ message: 'Enter a folder name without slashes.' });
       return;
     }
-    setBusy(true);
-    setError(null);
-    try {
-      const target = joinFilePath(parentPath, trimmed);
-      if (capsStore) {
-        await capsStore.call('fs.mkdir', { path: target, parents: false }, { on: machine, optional: ['parents'] });
-      } else {
-        await link.call('fs.mkdir', { path: target, parents: false }, { on: machine });
-      }
-      if (folderChanges) {
-        folderChanges.changed(machine, parentPath, { reason: 'mkdir' });
-      }
-      onClose();
-      if (onCreated) onCreated(target);
-    } catch (err) {
-      setError(err);
-      setBusy(false);
-    }
+    const target = joinFilePath(parentPath, trimmed);
+    const made = await commit(`Creating ${trimmed} on ${machine}`, () =>
+      capsStore
+        ? capsStore.call('fs.mkdir', { path: target, parents: false }, { on: machine, optional: ['parents'] })
+        : link.call('fs.mkdir', { path: target, parents: false }, { on: machine }),
+    );
+    // It may have happened without an answer.
+    folderChanges?.changed(machine, parentPath, { reason: 'mkdir' });
+    if (!made) return;
+    closeIfShown();
+    if (onCreated) onCreated(target);
   }
 
   return html`
-    <${Sheet} title="New folder" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="New folder" onClose=${close}>
       <form onSubmit=${submit}>
         <label class="field">
           <span>Folder name</span>
@@ -1268,6 +1056,7 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
             class="input plain"
             type="text"
             value=${name}
+            readonly=${busy}
             onInput=${(e) => setName(e.target.value)}
             placeholder="Holiday 2026"
             autocomplete="off"
@@ -1275,9 +1064,9 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
         </label>
         ${error ? html`<${Notice} error=${error} />` : null}
         <div class="actions">
-          <button type="button" class="btn" onClick=${onClose}>Cancel</button>
-          <button type="submit" class="btn primary" disabled=${busy || !name.trim()}>
-            ${busy ? 'Creating…' : 'Create'}
+          ${cancel}
+          <button type="submit" class="btn primary" disabled=${busy || !name.trim()} aria-busy=${busy ? 'true' : undefined}>
+            Create
           </button>
         </div>
       </form>
@@ -1288,8 +1077,7 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
 export function RenameSheet({ machine, entry, link, capsStore = null, folderChanges = null, onRenamed, onClose }) {
   const field = useNameField(entry?.kind !== 'dir');
   const [name, setName] = useState(entry?.name || baseFileName(entry?.path || ''));
-  const [error, setError] = useState(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, error, setError, close, cancel, closeIfShown, commit } = useCommit(onClose);
 
   async function submit(e) {
     e.preventDefault();
@@ -1304,31 +1092,21 @@ export function RenameSheet({ machine, entry, link, capsStore = null, folderChan
       onClose();
       return;
     }
-    setBusy(true);
-    setError(null);
-    try {
-      if (capsStore) {
-        await capsStore.call(
-          'fs.move',
-          { from: entry.path, to: nextPath, overwrite: false },
-          { on: machine, optional: ['overwrite'] },
-        );
-      } else {
-        await link.call('fs.move', { from: entry.path, to: nextPath, overwrite: false }, { on: machine });
-      }
-      if (folderChanges) {
-        folderChanges.changed(machine, parent || '~', { reason: 'rename' });
-      }
-      onClose();
-      if (onRenamed) onRenamed(nextPath, trimmed);
-    } catch (err) {
-      setError(err);
-      setBusy(false);
-    }
+    const args = { from: entry.path, to: nextPath, overwrite: false };
+    const renamed = await commit(`Renaming ${entry.name || baseFileName(entry.path)}`, () =>
+      capsStore
+        ? capsStore.call('fs.move', args, { on: machine, optional: ['overwrite'] })
+        : link.call('fs.move', args, { on: machine }),
+    );
+    // It may have happened without an answer.
+    folderChanges?.changed(machine, parent || '~', { reason: 'rename' });
+    if (!renamed) return;
+    closeIfShown();
+    if (onRenamed) onRenamed(nextPath, trimmed);
   }
 
   return html`
-    <${Sheet} title="Rename" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="Rename" onClose=${close}>
       <form onSubmit=${submit}>
         <label class="field">
           <span>New name</span>
@@ -1337,15 +1115,16 @@ export function RenameSheet({ machine, entry, link, capsStore = null, folderChan
             class="input plain"
             type="text"
             value=${name}
+            readonly=${busy}
             onInput=${(e) => setName(e.target.value)}
             autocomplete="off"
           />
         </label>
         ${error ? html`<${Notice} error=${error} />` : null}
         <div class="actions">
-          <button type="button" class="btn" onClick=${onClose}>Cancel</button>
-          <button type="submit" class="btn primary" disabled=${busy || !name.trim()}>
-            ${busy ? 'Renaming…' : 'Rename'}
+          ${cancel}
+          <button type="submit" class="btn primary" disabled=${busy || !name.trim()} aria-busy=${busy ? 'true' : undefined}>
+            Rename
           </button>
         </div>
       </form>
@@ -1359,56 +1138,26 @@ export function SearchFiltersSheet({ size, changed, onApply, onClose }) {
   const [nextSize, setNextSize] = useState(size || '');
   const [nextChanged, setNextChanged] = useState(changed || '');
 
-  const sizeOptions = [
-    { id: '', label: 'Any size' },
-    { id: 'small', label: 'Under 1 MB' },
-    { id: 'medium', label: '1 MB – 100 MB' },
-    { id: 'large', label: 'Over 100 MB' },
+  const sizes = [
+    ['', 'Any size'],
+    ['small', 'Under 1 MB'],
+    ['medium', '1 MB – 100 MB'],
+    ['large', 'Over 100 MB'],
   ];
-  const changedOptions = [
-    { id: '', label: 'Any time' },
-    { id: 'day', label: 'Past 24 hours' },
-    { id: 'week', label: 'Past week' },
-    { id: 'month', label: 'Past month' },
-    { id: 'year', label: 'Past year' },
+  const times = [
+    ['', 'Any time'],
+    ['day', 'Past 24 hours'],
+    ['week', 'Past week'],
+    ['month', 'Past month'],
+    ['year', 'Past year'],
   ];
 
   return html`
-    <${Sheet} title="More filters" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="More filters" onClose=${onClose}>
       <p class="label">Size</p>
-      <div class="chips" role="group" aria-label="File size">
-        ${sizeOptions.map(
-          (opt) => html`
-            <button
-              key=${opt.id || 'any'}
-              type="button"
-              class="chip-btn"
-              aria-pressed=${nextSize === opt.id ? 'true' : 'false'}
-              onClick=${() => setNextSize(opt.id)}
-            >
-              ${opt.label}
-            </button>
-          `,
-        )}
-      </div>
-
+      <${ChipChoices} label="File size" value=${nextSize} onChange=${setNextSize} options=${sizes} />
       <p class="label">Changed</p>
-      <div class="chips" role="group" aria-label="Changed date">
-        ${changedOptions.map(
-          (opt) => html`
-            <button
-              key=${opt.id || 'any'}
-              type="button"
-              class="chip-btn"
-              aria-pressed=${nextChanged === opt.id ? 'true' : 'false'}
-              onClick=${() => setNextChanged(opt.id)}
-            >
-              ${opt.label}
-            </button>
-          `,
-        )}
-      </div>
-
+      <${ChipChoices} label="Changed date" value=${nextChanged} onChange=${setNextChanged} options=${times} />
       <div class="actions">
         <button
           type="button"
@@ -1437,69 +1186,95 @@ export function SearchFiltersSheet({ size, changed, onApply, onClose }) {
 
 // ── Sync folder action sheets ────────────────────────────────────────────────────────────────
 
-export function SyncConflictsSheet({ syncFolder, link, folderChanges = null, onChanged, onClose }) {
-  const [conflicts, setConflicts] = useState(syncFolder?.conflicts || []);
-  const [busyPath, setBusyPath] = useState('');
-  const [error, setError] = useState(null);
+/** The files `tool` lists for a synced folder, and one action at a time on one of them. */
+function useSyncFiles({ syncFolder, localNode, link, folderChanges = null, onChanged, onClose }, known, tool, field) {
+  const { busy, error, close, commit } = useCommit(onClose);
+  // An empty list may only mean that it did not come with the folder.
+  const [files, setFiles] = useState(known?.length ? known : null);
+  const [unread, setUnread] = useState(null);
+  const [reads, setReads] = useState(0);
+  const [busyOn, setBusyOn] = useState('');
 
   useEffect(() => {
     let alive = true;
-    link
-      .call('sync.conflicts', { id: syncFolder.id })
-      .then((res) => {
-        if (alive && Array.isArray(res?.conflicts)) setConflicts(res.conflicts);
-      })
-      .catch(() => {});
+    link.call(tool, { id: syncFolder.id }, { on: localNode }).then(
+      (res) => {
+        if (!alive) return;
+        setFiles(res?.[field] || []);
+        setUnread(null);
+      },
+      (err) => alive && setUnread(err),
+    );
     return () => {
       alive = false;
     };
-  }, [syncFolder.id]);
+  }, [syncFolder.id, reads]);
 
-  async function resolve(c, keep) {
-    setBusyPath(c.path);
-    setError(null);
-    try {
-      await link.call('sync.resolve', { id: syncFolder.id, path: c.path, keep });
-      if (folderChanges) {
-        for (const mem of syncFolder?.members || []) {
-          if (!mem?.machine || !mem?.path) continue;
-          const full = joinFilePath(mem.path, c.path);
-          folderChanges.changed(mem.machine, parentFilePath(full) || mem.path, { reason: 'sync-resolve' });
-        }
-      }
-      setConflicts((prev) => prev.filter((item) => item.path !== c.path));
-      if (onChanged) onChanged();
-    } catch (err) {
-      setError(err);
-    } finally {
-      setBusyPath('');
+  async function act(file, doing, action, args = {}) {
+    setBusyOn(`${file.path}\0${args.keep || ''}`);
+    const done = await commit(doing, () =>
+      link.call(action, { id: syncFolder.id, path: file.path, ...args }, { on: localNode }),
+    );
+    // It may have happened without an answer, and an answer from before this would bring the file back.
+    setReads((n) => n + 1);
+    if (!done) return;
+    for (const mem of folderChanges ? syncFolder.members || [] : []) {
+      if (!mem?.machine || !mem?.path) continue;
+      const full = joinFilePath(mem.path, file.path);
+      folderChanges.changed(mem.machine, parentFilePath(full) || mem.path, { reason: 'sync' });
     }
+    setFiles((prev) => prev.filter((item) => item.path !== file.path));
+    if (onChanged) onChanged();
   }
 
+  return {
+    files,
+    busy,
+    close,
+    act,
+    isBusy: (file, keep = '') => (busy && busyOn === `${file.path}\0${keep}` ? 'true' : undefined),
+    notice: error
+      ? html`<${Notice} error=${error} />`
+      : unread
+        ? html`<${UnreadNotice} error=${unread} onRetry=${() => setReads((n) => n + 1)} />`
+        : files
+          ? null
+          : html`<p class="sheet-note late">Loading…</p>`,
+  };
+}
+
+export function SyncConflictsSheet(props) {
+  const { files, busy, close, act, isBusy, notice } = useSyncFiles(
+    props, props.syncFolder.conflicts, 'sync.conflicts', 'conflicts',
+  );
+  const resolve = (c, keep) => act(c, `Settling ${c.path}`, 'sync.resolve', { keep });
+
   return html`
-    <${Sheet} title="Files with two versions" onClose=${onClose}>
-      ${error ? html`<${Notice} error=${error} />` : null}
-      ${conflicts.length === 0
-        ? html`<div class="empty">No files have two versions right now.</div>`
+    <${Sheet} entry=${false} className="files-sheet" title="Files with two versions" onClose=${close}>
+      ${notice}
+      ${!files?.length
+        ? files && html`<div class="empty">No files have two versions right now.</div>`
         : html`
             <${FileNameList} className="list" lines=${2}>
-              ${conflicts.map(
+              ${files.map(
                 (c, idx) => html`
-                  <div class="row" key=${c.path} role="group" aria-label=${c.path}>
+                  <div class="row" key=${c.path}>
                     <div class="body">
                       <${FileName}
                         className="title fn-title"
                         name=${c.path}
-                        before=${idx > 0 ? conflicts[idx - 1].path : null}
-                        after=${idx + 1 < conflicts.length ? conflicts[idx + 1].path : null}
+                        before=${idx > 0 ? files[idx - 1].path : null}
+                        after=${idx + 1 < files.length ? files[idx + 1].path : null}
                         lines=${2}
                       />
                       <span class="sub wrap">${c.summary || 'Both versions are kept.'}</span>
                       <div class="row-actions">
                         <button
                           type="button"
-                          class="btn small primary"
-                          disabled=${busyPath === c.path}
+                          class="btn small"
+                          aria-label=${`Keep newer, ${c.path}`}
+                          disabled=${busy}
+                          aria-busy=${isBusy(c, 'newer')}
                           onClick=${() => resolve(c, 'newer')}
                         >
                           Keep newer
@@ -1507,7 +1282,9 @@ export function SyncConflictsSheet({ syncFolder, link, folderChanges = null, onC
                         <button
                           type="button"
                           class="btn small"
-                          disabled=${busyPath === c.path}
+                          aria-label=${`Keep both, ${c.path}`}
+                          disabled=${busy}
+                          aria-busy=${isBusy(c, 'both')}
                           onClick=${() => resolve(c, 'both')}
                         >
                           Keep both
@@ -1523,75 +1300,43 @@ export function SyncConflictsSheet({ syncFolder, link, folderChanges = null, onC
   `;
 }
 
-export function SyncBinSheet({ syncFolder, link, folderChanges = null, onChanged, onClose }) {
-  const [entries, setEntries] = useState(syncFolder?.bin || []);
-  const [busyPath, setBusyPath] = useState('');
-  const [error, setError] = useState(null);
-
-  useEffect(() => {
-    let alive = true;
-    link
-      .call('sync.bin', { id: syncFolder.id })
-      .then((res) => {
-        if (alive && Array.isArray(res?.entries)) setEntries(res.entries);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [syncFolder.id]);
-
-  async function restore(item) {
-    setBusyPath(item.path);
-    setError(null);
-    try {
-      await link.call('sync.restore', { id: syncFolder.id, path: item.path });
-      if (folderChanges) {
-        for (const mem of syncFolder?.members || []) {
-          if (!mem?.machine || !mem?.path) continue;
-          const full = joinFilePath(mem.path, item.path);
-          folderChanges.changed(mem.machine, parentFilePath(full) || mem.path, { reason: 'sync-restore' });
-        }
-      }
-      setEntries((prev) => prev.filter((e) => e.path !== item.path));
-      if (onChanged) onChanged();
-    } catch (err) {
-      setError(err);
-    } finally {
-      setBusyPath('');
-    }
-  }
+export function SyncBinSheet(props) {
+  const { files, busy, close, act, isBusy, notice } = useSyncFiles(
+    props, props.syncFolder.bin, 'sync.bin', 'entries',
+  );
 
   return html`
-    <${Sheet} title="Bin" onClose=${onClose}>
-      <p class="sheet-sub">Deleted files stay here for 30 days so nothing is lost quietly.</p>
-      ${error ? html`<${Notice} error=${error} />` : null}
-      ${entries.length === 0
-        ? html`<div class="empty">The bin is empty.</div>`
+    <${Sheet} entry=${false} className="files-sheet" title="Bin" onClose=${close}>
+      <p class="sheet-sub">Deleted files stay here for 30 days.</p>
+      ${notice}
+      ${!files?.length
+        ? files && html`<div class="empty">The bin is empty.</div>`
         : html`
             <${FileNameList} className="list" lines=${2}>
-              ${entries.map(
+              ${files.map(
                 (item, idx) => html`
-                  <div class="row" key=${item.path} role="group" aria-label=${item.path}>
+                  <div class="row" key=${item.path}>
                     <span class="body">
                       <${FileName}
                         className="title fn-title"
                         name=${item.path}
-                        before=${idx > 0 ? entries[idx - 1].path : null}
-                        after=${idx + 1 < entries.length ? entries[idx + 1].path : null}
+                        before=${idx > 0 ? files[idx - 1].path : null}
+                        after=${idx + 1 < files.length ? files[idx + 1].path : null}
                         lines=${2}
                       />
                       <span class="sub">
-                        ${formatBytes(item.size)} · deleted ${formatRelativeTime(item.deleted_at)}
+                        ${formatBytes(item.size)}, deleted ${formatRelativeTime(item.deleted_at)}
                       </span>
                     </span>
                     <button
                       type="button"
                       class="btn small"
-                      disabled=${busyPath === item.path}
-                      onClick=${() => restore(item)}
+                      aria-label=${`Restore ${item.path}`}
+                      disabled=${busy}
+                      aria-busy=${isBusy(item)}
+                      onClick=${() => act(item, `Restoring ${item.path}`, 'sync.restore')}
                     >
-                      ${busyPath === item.path ? 'Restoring…' : 'Restore'}
+                      Restore
                     </button>
                   </div>
                 `,
@@ -1602,55 +1347,50 @@ export function SyncBinSheet({ syncFolder, link, folderChanges = null, onChanged
   `;
 }
 
-export function SyncAddMachineSheet({ syncFolder, machines, link, onChanged, onClose }) {
+export function SyncAddMachineSheet({ syncFolder, localNode, machines, link, onChanged, onClose }) {
   const existing = new Set((syncFolder?.members || []).map((m) => m.machine));
   const candidates = (machines || []).filter((m) => !existing.has(m.name));
   const [machine, setMachine] = useState(candidates[0]?.name || '');
-  const [path, setPath] = useState(`/home/me/${syncFolder?.name || 'Synced'}`);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
+  const [path, setPath] = useState(`~/${syncFolder?.name || 'Synced'}`);
+  const { busy, error, close, cancel, closeIfShown, commit } = useCommit(onClose);
 
   async function submit(e) {
     e.preventDefault();
     if (!machine || !path.trim()) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await link.call('sync.add', { id: syncFolder.id, machine, path: path.trim() });
-      if (onChanged) onChanged();
-      onClose();
-    } catch (err) {
-      setError(err);
-      setBusy(false);
-    }
+    const added = await commit(`Adding ${machine} to ${syncFolder.name}`, () =>
+      link.call('sync.add', { id: syncFolder.id, machine, path: path.trim() }, { on: localNode }),
+    );
+    if (!added) return;
+    if (onChanged) onChanged();
+    closeIfShown();
   }
 
   return html`
-    <${Sheet} title="Add a machine" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="Add a machine" onClose=${close}>
       ${candidates.length === 0
         ? html`<div class="empty">Every machine in your fleet is already in ${syncFolder?.name}.</div>`
         : html`
             <form onSubmit=${submit}>
               <label class="field">
                 <span>Machine</span>
-                <select value=${machine} onChange=${(e) => setMachine(e.target.value)}>
-                  ${candidates.map((m) => html`<option key=${m.name} value=${m.name}>${m.name}</option>`)}
-                </select>
+                <${Select} value=${machine} disabled=${busy} options=${candidates.map((m) => ({ value: m.name, label: m.name }))} onChange=${setMachine} />
               </label>
               <label class="field">
-                <span>Folder path on ${machine}</span>
+                <span>Folder path on ${shortName(machine)}</span>
                 <input
-                  class="input"
+                  class="input plain"
                   type="text"
                   value=${path}
+                  readonly=${busy}
                   onInput=${(e) => setPath(e.target.value)}
+                  autocomplete="off" autocapitalize="off" spellcheck=${false}
                 />
               </label>
               ${error ? html`<${Notice} error=${error} />` : null}
               <div class="actions">
-                <button type="button" class="btn" onClick=${onClose}>Cancel</button>
-                <button type="submit" class="btn primary" disabled=${busy}>
-                  ${busy ? 'Adding…' : `Add ${machine}`}
+                ${cancel}
+                <button type="submit" class="btn primary" disabled=${busy} aria-busy=${busy ? 'true' : undefined}>
+                  <span>Add ${shortName(machine)}</span>
                 </button>
               </div>
             </form>
@@ -1668,39 +1408,31 @@ export function MissingItemSheet({
   onRemove,
   onClose,
 }) {
+  const [finding, setFinding] = useState(false);
+  const findIt = () => {
+    if (finding) return;
+    setFinding(true);
+    onFindIt();
+  };
   return html`
-    <${Sheet} title=${title} onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title=${title} onClose=${onClose}>
       ${subtitle ? html`<p class="sheet-sub">${subtitle}</p>` : null}
       <div class="list">
         ${showFindIt && onFindIt
           ? html`
-              <button
-                type="button"
-                class="row"
-                onClick=${() => {
-                  onFindIt();
-                }}
-              >
-                <span class="body">
-                  <span class="title">Find it</span>
-                </span>
-              </button>
+              <${SheetAction} icon="search" label="Find it" fact=${finding ? 'Looking…' : null} onClick=${findIt} />
             `
           : null}
         ${onRemove
           ? html`
-              <button
-                type="button"
-                class="row"
+              <${SheetAction}
+                icon="close"
+                label=${removeLabel}
                 onClick=${() => {
                   onClose();
                   onRemove();
                 }}
-              >
-                <span class="body">
-                  <span class="title">${removeLabel}</span>
-                </span>
-              </button>
+              />
             `
           : null}
       </div>

@@ -394,31 +394,6 @@ export function revealLabel(nav = typeof navigator === 'undefined' ? null : navi
 }
 
 /**
- * What a viewer card says when it can't show a file and offers no app for it, matching the buttons
- * the card shows: download it, or, for a file on this computer (nothing to download), open it from
- * its folder. `verb` is what the card could not do here ("open", "play").
- */
-export function viewerElsewhereSentence({
-  verb = 'open',
-  hasDownload = false,
-  canReveal = false,
-  deviceNoun = 'phone',
-  machine = '',
-  reveal = revealLabel(),
-} = {}) {
-  if (hasDownload) return `Download it to this ${deviceNoun} to ${verb} it.`;
-  if (canReveal) return `${reveal} to open it yourself.`;
-  return machine ? `Open it on ${machine} instead.` : 'Open it where it is instead.';
-}
-
-/** The line for a failed open in another app that came without a reason of its own. */
-export function viewerFailedOpenSentence({ hasDownload = false, canReveal = false } = {}) {
-  if (hasDownload) return 'Try again, or download the file instead.';
-  if (canReveal) return 'Try again, or open it from its folder.';
-  return 'Try again.';
-}
-
-/**
  * Resolves the effective category of a listing or search entry, using the server's `category`
  * when present and falling back to the client extension table for older nodes.
  */
@@ -594,10 +569,10 @@ export function filterEntries(
       }
     }
 
-    if (entry.kind !== 'dir') {
-      if (minSize != null && (entry.size ?? 0) < minSize) return false;
-      if (maxSize != null && (entry.size ?? 0) > maxSize) return false;
-    }
+    // How much is in a folder is not known, so no folder is of a chosen size.
+    if (entry.kind === 'dir' && (minSize != null || maxSize != null)) return false;
+    if (minSize != null && (entry.size ?? 0) < minSize) return false;
+    if (maxSize != null && (entry.size ?? 0) > maxSize) return false;
 
     if (Number.isFinite(afterMs)) {
       const ts = entry.mtime ? Date.parse(entry.mtime) : NaN;
@@ -676,6 +651,11 @@ export function formatFolderTotal(total, totalExact = true) {
   return total === 1 ? '1 item' : `${total.toLocaleString()} items`;
 }
 
+/** The button that picks every item of a folder, or as many of them as have been loaded. */
+export function selectAllLabel(loaded, partial = false) {
+  return partial ? `Select first ${loaded.toLocaleString()}` : 'Select all';
+}
+
 /**
  * Formats the folder pager status line, respecting `total_exact === false`.
  */
@@ -747,6 +727,7 @@ export function createThumbQueue({
   fit = 'cover',
   debounceMs = 24,
   batchGapMs = 30,
+  maxBatches = 2,
   schedule = (fn, ms) => setTimeout(fn, ms),
   cancel = (id) => clearTimeout(id),
 }) {
@@ -757,9 +738,11 @@ export function createThumbQueue({
   const retryCount = new Map();
   const retryTimers = new Map();
   let flushTimer = null;
+  let batchesOut = 0;
 
+  // While the batches out fill the line, rows wait here, where scrolling past still drops them.
   function scheduleFlush(delayMs) {
-    if (!alive || flushTimer !== null || !isVisible()) return;
+    if (!alive || flushTimer !== null || batchesOut >= maxBatches || !isVisible()) return;
     flushTimer = schedule(flush, delayMs);
   }
 
@@ -858,6 +841,7 @@ export function createThumbQueue({
     if (batch.length === 0) return;
 
     let activeBatch = batch;
+    batchesOut += 1;
     try {
       if (capsStore) {
         if (!capsStore.isKnown(machine)) {
@@ -918,6 +902,7 @@ export function createThumbQueue({
         thumbCache.set(key, { failed: true });
       }
     } finally {
+      batchesOut -= 1;
       if (alive && queue.size > 0 && isVisible()) {
         scheduleFlush(batchGapMs);
       }
@@ -1005,10 +990,21 @@ export function isWindowsPath(filePath) {
   return typeof filePath === 'string' && (/^[A-Za-z]:[\\/]/.test(filePath) || /^[A-Za-z]:$/.test(filePath) || filePath.startsWith('\\\\'));
 }
 
+/** Whether only `/` parts the folders of a path. To Unix a backslash is a character like any other. */
+export function isUnixPath(filePath) {
+  return typeof filePath === 'string' && /^~?\//.test(filePath);
+}
+
+/** The share a UNC path lies on, such as `\\nas\media`. The server above it is no folder. */
+function uncShare(filePath) {
+  return filePath.match(/^\\\\[^\\]+\\+[^\\]+/)?.[0] || null;
+}
+
 export function baseFileName(filePath) {
   if (!filePath || typeof filePath !== 'string') return '';
   if (filePath === '/' || filePath === '~') return filePath;
   if (/^[A-Za-z]:\\?$/.test(filePath)) return filePath.slice(0, 2);
+  if (isUnixPath(filePath)) return filePath.replace(/\/+$/, '').split('/').pop();
   const cleaned = filePath.replace(/[/\\]+$/, '');
   const idx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
   return idx === -1 ? cleaned : cleaned.slice(idx + 1);
@@ -1020,6 +1016,7 @@ export function parentFilePath(filePath) {
   if (/^[A-Za-z]:\\?$/.test(filePath)) return null;
   if (isWindowsPath(filePath)) {
     const cleaned = filePath.replace(/\\+$/, '');
+    if (cleaned.startsWith('\\\\') && (uncShare(cleaned) || cleaned) === cleaned) return null;
     const idx = cleaned.lastIndexOf('\\');
     if (idx <= 2) return `${cleaned.slice(0, 2)}\\`;
     return cleaned.slice(0, idx);
@@ -1032,7 +1029,7 @@ export function parentFilePath(filePath) {
 }
 
 export function joinFilePath(dir, name) {
-  const cleanName = String(name || '').replace(/^[/\\]+/, '');
+  const cleanName = String(name || '').replace(isWindowsPath(dir) ? /^[/\\]+/ : /^\/+/, '');
   if (!dir) return cleanName;
   if (!cleanName) return dir;
   if (isWindowsPath(dir)) {
@@ -1071,10 +1068,12 @@ export function splitFileCrumbs(machine, fullPath, { technical = false, homePath
       }
       return crumbs;
     }
-    const parts = norm.split(/\\+/).filter(Boolean);
-    let acc = '';
+    const share = uncShare(norm);
+    if (share) crumbs.push({ label: share, path: share });
+    const parts = norm.slice(share ? share.length : 0).split(/\\+/).filter(Boolean);
+    let acc = share || '';
     for (let i = 0; i < parts.length; i += 1) {
-      acc = i === 0 ? `${parts[i]}\\` : `${acc}${acc.endsWith('\\') ? '' : '\\'}${parts[i]}`;
+      acc = i === 0 && !share ? `${parts[i]}\\` : `${acc}${acc.endsWith('\\') ? '' : '\\'}${parts[i]}`;
       crumbs.push({ label: parts[i], path: acc });
     }
     return crumbs;
@@ -1203,6 +1202,19 @@ export function sizePresetBounds(preset) {
 }
 
 /**
+ * What to ask `fs.find` for the chosen kinds, one request each: it knows a folder by its `kind` and
+ * a file by its category, and takes only what fits both. It knows no size of a folder.
+ */
+export function findRequests(kinds = [], bySize = false) {
+  if (kinds.length === 0) return [{}];
+  const categories = kinds.filter((kind) => kind !== 'folder');
+  return [
+    ...(kinds.includes('folder') && !bySize ? [{ kind: 'dir' }] : []),
+    ...(categories.length > 0 ? [{ categories }] : []),
+  ];
+}
+
+/**
  * Translates a search changed-time preset into an ISO cutoff timestamp.
  */
 export function changedPresetCutoff(preset, nowMs = Date.now()) {
@@ -1231,19 +1243,21 @@ export function sortDescription({ sort = 'name', order = 'asc' } = {}) {
 }
 
 /**
- * Computes destination path when sending an item to a destination folder.
+ * Computes destination path when sending an item to a destination folder. Windows would read a
+ * backslash in a Unix name as a separator, and `~` may be on Windows.
  */
 export function buildTransferDestination(destDir, sourcePath) {
+  const dir = destDir || '~';
   const name = baseFileName(sourcePath);
-  return joinFilePath(destDir || '~', name);
+  return joinFilePath(dir, dir.startsWith('/') ? name : name.replaceAll('\\', '_'));
 }
 
 /**
  * The toast for a Move or Copy within one machine, once the machine has answered. `attempted`
  * names the items the machine was asked to move or copy, and `done` of them succeeded; `skipped`
  * names items that were already in the folder, so nothing was asked for them. `error` is the
- * first failure, put in the app's plain words. A failure, or nothing at all, never reads as
- * success.
+ * first failure, put in the app's plain words, and `unsure` says that an answer was lost. A failure,
+ * or nothing at all, never reads as success.
  */
 export function localSendResultToast({
   isMove,
@@ -1251,6 +1265,7 @@ export function localSendResultToast({
   attempted = [],
   skipped = [],
   done = 0,
+  unsure = false,
   error = null,
   technical = false,
   deviceNoun = 'device',
@@ -1276,8 +1291,9 @@ export function localSendResultToast({
 
   const failed = done < attempted.length;
   let headline = `${past} ${nameOf(attempted)} to ${folderName}.`;
-  if (failed && done === 0) headline = `Could not ${isMove ? 'move' : 'copy'} ${nameOf(attempted)}.`;
-  else if (failed) headline = `${past} ${done} of ${attempted.length} items to ${folderName}.`;
+  if (unsure && done === 0) headline = `${nameOf(attempted)} may not have been ${past.toLowerCase()}.`;
+  else if (failed && done === 0) headline = `Could not ${isMove ? 'move' : 'copy'} ${nameOf(attempted)}.`;
+  else if (failed) headline = `${past} ${unsure ? 'at least ' : ''}${done} of ${attempted.length} items to ${folderName}.`;
   const reason = failed ? plainErrorMessage(error, '', { technical, deviceNoun }) : '';
   return {
     message: [headline, reason, alreadyThere].filter(Boolean).join(' '),
@@ -1645,38 +1661,6 @@ export function createVirtualListLayout({ estimatedHeight = DEFAULT_VIRTUAL_ROW_
     resetMeasurements,
     computeWindow,
     computeScrollTargetForIndex,
-  };
-}
-
-/**
- * Computes the visible `[start, end)` row slice and top/bottom spacer heights in pixels
- * for a uniform-row-height virtualized list (convenience wrapper).
- */
-export function computeVirtualWindow({
-  total,
-  rowHeight = DEFAULT_VIRTUAL_ROW_HEIGHT,
-  scrollOffset = 0,
-  viewportHeight = 720,
-  overscan = 20,
-}) {
-  if (!Number.isFinite(total) || total <= 0) {
-    return { start: 0, end: 0, topPad: 0, bottomPad: 0 };
-  }
-  const count = Math.floor(total);
-  const h = Number.isFinite(rowHeight) && rowHeight > 0 ? rowHeight : DEFAULT_VIRTUAL_ROW_HEIGHT;
-  const vp = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 720;
-  const off = Number.isFinite(scrollOffset) && scrollOffset > 0 ? scrollOffset : 0;
-  const pad = Number.isFinite(overscan) && overscan > 0 ? Math.floor(overscan) : 0;
-
-  const firstVisible = Math.floor(off / h);
-  const visibleCount = Math.ceil(vp / h) + 1;
-  const start = Math.max(0, Math.min(count, firstVisible - pad));
-  const end = Math.max(start, Math.min(count, firstVisible + visibleCount + pad));
-  return {
-    start,
-    end,
-    topPad: Math.round(start * h),
-    bottomPad: Math.round((count - end) * h),
   };
 }
 

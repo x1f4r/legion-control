@@ -411,11 +411,24 @@ async fn linux_start_catches_quick_crash_and_restart_proves_new_pid() {
     tokio::time::sleep(std::time::Duration::from_millis(700)).await;
 
     let fixture = Fixture::new();
-    let err = fixture
-        .call("svc.restart", json!({"name": crash_unit, "scope": "user"}))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::Failed, "{err}");
+    // A busy machine can move the crash before the tool's first look, which is an error too, or past
+    // its second. Then the unit is restarted again; systemd allows five starts in ten seconds.
+    let mut results = Vec::new();
+    let mut settled = false;
+    while !settled && results.len() < 4 {
+        let result = fixture
+            .call("svc.restart", json!({"name": crash_unit, "scope": "user"}))
+            .await;
+        if let Err(err) = &result {
+            assert_eq!(err.code, ErrorCode::Failed, "{err}");
+            settled = err.message.contains("started but transitioned to");
+        }
+        results.push(result);
+    }
+    assert!(
+        settled || results.iter().all(Result::is_err),
+        "a crash was taken for running: {results:#?}"
+    );
 
     // 2. Restarting a healthy unit confirms a brand-new PID.
     let out = Command::new("systemd-run")

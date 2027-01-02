@@ -15,6 +15,8 @@ mod error;
 pub mod file_id;
 pub mod fs_kind;
 pub mod hardware;
+#[cfg(any(target_os = "ios", test))]
+pub mod ios_bridge;
 pub mod lock;
 pub mod mem_limit;
 pub mod mounts;
@@ -26,9 +28,11 @@ pub mod run;
 pub mod sandbox;
 pub mod shell;
 pub mod shell_open;
+pub mod toast;
 pub mod user;
 pub mod webview2;
 #[cfg(windows)]
 mod win_proc;
+pub mod window_frame;
 
 pub use error::{OsError, Result};

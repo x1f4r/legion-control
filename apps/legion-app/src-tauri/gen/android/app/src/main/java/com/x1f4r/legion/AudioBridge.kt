@@ -9,6 +9,7 @@ import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.io.Writer
 import java.lang.ref.WeakReference
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -39,13 +40,7 @@ object AudioBridge {
   @Volatile
   private var activeActivityRef: WeakReference<MainActivity>? = null
 
-  @Volatile
-  private var writer: BufferedWriter? = null
-
-  @Volatile
-  private var activeSocket: LocalSocket? = null
-
-  private val writerLock = Any()
+  private val link = BridgeLink()
   private val workerPool = Executors.newCachedThreadPool()
   private val pendingRustCalls = ConcurrentHashMap<Long, CompletableFuture<JSONObject>>()
   private val nextReqId = AtomicLong(1L)
@@ -66,7 +61,8 @@ object AudioBridge {
     val ctx = context.applicationContext
     appContext = ctx
     workerPool.execute {
-      connectLoop(ctx, socketPath, token)
+      val turn = link.begin()
+      link.keep(turn) { serveConnection(ctx, turn, socketPath, token) }
     }
   }
 
@@ -105,55 +101,26 @@ object AudioBridge {
     return reply.optJSONObject("result") ?: JSONObject()
   }
 
-  private fun connectLoop(context: Context, socketPath: String, token: String) {
-    synchronized(writerLock) {
-      runCatching { activeSocket?.close() }
-      activeSocket = null
-      writer = null
-    }
-
-    var socket: LocalSocket? = null
-    for (attempt in 1..20) {
-      try {
-        val candidate = LocalSocket()
-        candidate.connect(LocalSocketAddress(socketPath, LocalSocketAddress.Namespace.FILESYSTEM))
-        socket = candidate
-        break
-      } catch (e: Exception) {
-        if (attempt == 20) {
-          if (BuildConfig.DEBUG) {
-            Log.e(TAG, "Failed to connect to Rust audio bridge socket: ${e.message}")
-          } else {
-            Log.e(TAG, "Failed to connect to Rust audio bridge socket")
-          }
-          return
-        }
-        try {
-          Thread.sleep(100L)
-        } catch (_: InterruptedException) {
-          return
-        }
-      }
-    }
-
-    val liveSocket = socket ?: return
-    val outWriter = BufferedWriter(OutputStreamWriter(liveSocket.outputStream, Charsets.UTF_8))
-    val inReader = BufferedReader(InputStreamReader(liveSocket.inputStream, Charsets.UTF_8))
-
-    synchronized(writerLock) {
-      activeSocket = liveSocket
-      writer = outWriter
-    }
-
-    sendRaw(JSONObject().apply {
-      put("type", "hello")
-      put("token", token)
-    })
-    Log.i(TAG, "Connected to Rust audio bridge")
-
+  /** One connection, from connecting to its end. Returns whether Rust spoke on it. */
+  private fun serveConnection(context: Context, turn: Long, socketPath: String, token: String): Boolean {
+    var heard = false
+    val socket = LocalSocket()
     try {
+      socket.connect(LocalSocketAddress(socketPath, LocalSocketAddress.Namespace.FILESYSTEM))
+      val out = BufferedWriter(OutputStreamWriter(socket.outputStream, Charsets.UTF_8))
+      val inReader = BufferedReader(InputStreamReader(socket.inputStream, Charsets.UTF_8))
+      val opened = link.open(turn, socket, out) {
+        JSONObject().apply {
+          put("type", "hello")
+          put("token", token)
+        }.toString() + "\n"
+      }
+      if (!opened) return false
+      Log.i(TAG, "Connected to Rust audio bridge")
+
       while (true) {
         val line = inReader.readLine() ?: break
+        heard = true
         if (line.isBlank()) continue
         val msg = runCatching { JSONObject(line) }.getOrNull() ?: continue
         if (msg.has("respId")) {
@@ -166,55 +133,46 @@ object AudioBridge {
         val params = msg.optJSONObject("params") ?: JSONObject()
         if (id < 0L || method.isEmpty()) continue
         workerPool.execute {
-          handleRustRequest(context, id, method, params)
+          handleRustRequest(context, out, id, method, params)
         }
       }
+      Log.i(TAG, "Rust audio bridge closed")
     } catch (e: Exception) {
       if (BuildConfig.DEBUG) {
-        Log.i(TAG, "Rust audio bridge reader closed: ${e.message}")
+        Log.w(TAG, "Rust audio bridge ended: ${e.message}")
       } else {
-        Log.i(TAG, "Rust audio bridge reader closed")
+        Log.w(TAG, "Rust audio bridge ended")
       }
     } finally {
+      link.close(socket)
       failAllPendingRustCalls()
-      synchronized(writerLock) {
-        if (activeSocket === liveSocket) {
-          activeSocket = null
-          writer = null
-        }
+    }
+    return heard
+  }
+
+  /** [over] is the connection an answer belongs to, null for what nobody asked for. */
+  private fun sendRaw(obj: JSONObject, over: Writer? = null): Boolean {
+    return try {
+      link.write(obj.toString() + "\n", over)
+    } catch (e: Exception) {
+      if (BuildConfig.DEBUG) {
+        Log.w(TAG, "Failed writing to Rust audio bridge: ${e.message}")
+      } else {
+        Log.w(TAG, "Failed writing to Rust audio bridge")
       }
-      runCatching { liveSocket.close() }
+      false
     }
   }
 
-  private fun sendRaw(obj: JSONObject): Boolean {
-    val line = obj.toString() + "\n"
-    synchronized(writerLock) {
-      val w = writer ?: return false
-      return try {
-        w.write(line)
-        w.flush()
-        true
-      } catch (e: Exception) {
-        if (BuildConfig.DEBUG) {
-          Log.w(TAG, "Failed writing to Rust audio bridge: ${e.message}")
-        } else {
-          Log.w(TAG, "Failed writing to Rust audio bridge")
-        }
-        false
-      }
-    }
-  }
-
-  private fun handleRustRequest(context: Context, id: Long, method: String, params: JSONObject) {
+  private fun handleRustRequest(context: Context, out: Writer, id: Long, method: String, params: JSONObject) {
     try {
       val result = MusicPlaybackService.handleBridgeCommand(context, method, params)
-      sendRaw(JSONObject().apply {
+      sendRaw(over = out, obj = JSONObject().apply {
         put("id", id)
         put("result", result)
       })
     } catch (e: BridgeRpcException) {
-      sendRaw(JSONObject().apply {
+      sendRaw(over = out, obj = JSONObject().apply {
         put("id", id)
         put("error", e.message)
         put("errorCode", e.errorCode)
@@ -225,7 +183,7 @@ object AudioBridge {
       } else {
         Log.w(TAG, "Audio bridge method $method failed (${e.javaClass.simpleName})")
       }
-      sendRaw(JSONObject().apply {
+      sendRaw(over = out, obj = JSONObject().apply {
         put("id", id)
         put("error", e.message ?: "Android audio playback command failed.")
       })

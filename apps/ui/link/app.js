@@ -1,14 +1,20 @@
 // Native app link: calls the Tauri 2 shell through window.__TAURI__.core.invoke and Channel.
 
+import { dropBrowserHabits } from '../lib/browser-habits.js';
 import {
   isRealMachineName,
   LOCAL_PIPE_CONNECTION,
   PENDING_LOCAL_MACHINE_NAME,
 } from '../lib/local-machine.js';
-import { isLocal, markLocal, marksContentUnsupported } from '../lib/errors.js';
+import { isLocal, isPairingError, markLocal, marksContentUnsupported } from '../lib/errors.js';
 import { isFanOut } from '../lib/result.js';
+import { hasCamera } from '../lib/camera.js';
+import { connectDesktopShell, createJobWatch, startedJobs } from '../lib/desktop-shell.js';
+import { parseRoute } from '../lib/route.js';
 
 const CAPABILITY_TOOLS = new Set(['meta.version', 'meta.whoami', 'meta.tools']);
+// How long the first machine may take to say who this device is there. All the others wait for it.
+const WHOAMI_TIMEOUT_MS = 6_000;
 
 function tauriCore() {
   const tauri = typeof window !== 'undefined' ? window.__TAURI__ : null;
@@ -66,6 +72,16 @@ function normalizeError(err) {
   };
 }
 
+/** Stops waiting for `answer` after a while. It still counts for the next call when it comes late. */
+function inTime(answer) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    const error = { code: 'timeout', message: 'The machine did not answer in time.' };
+    timer = setTimeout(reject, WHOAMI_TIMEOUT_MS, error);
+  });
+  return Promise.race([answer, late]).finally(() => clearTimeout(timer));
+}
+
 function randomCallPrefix() {
   if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
     const bytes = new Uint8Array(8);
@@ -73,16 +89,6 @@ function randomCallPrefix() {
     return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
   }
   return Math.random().toString(16).slice(2, 10) + Date.now().toString(16);
-}
-
-function isPairingError(err) {
-  const reason = err?.details?.reason;
-  return (
-    err?.code === 'denied' &&
-    (reason === 'device_removed_or_unknown' ||
-      reason === 'auth_failed' ||
-      reason === 'host_key_mismatch')
-  );
 }
 
 function readCachedNodeIdentity(nodeName) {
@@ -146,9 +152,11 @@ export function createAppLink() {
   let selectedNode = '';
   const iosPlatform = isIosPlatform();
   const androidPlatform = isAndroidPlatform();
+  const desktopPlatform = !iosPlatform && !androidPlatform && Boolean(tauriCore());
   const unsupportedContentMachines = new Set();
   const contentSupportListeners = new Set();
   let hasLocalPipe = false;
+  if (!iosPlatform && !androidPlatform && tauriCore() && window.addEventListener) dropBrowserHabits();
   let localPipeNode = null;
   const appResumeListeners = new Set();
   const appSuspendListeners = new Set();
@@ -1214,6 +1222,7 @@ export function createAppLink() {
   function signalReady() {
     if (readySent) return;
     readySent = true;
+    if (typeof window !== 'undefined') window.__LEGION_ANDROID__?.ready?.();
     let fired = false;
     const fire = () => {
       if (fired) return;
@@ -1249,7 +1258,10 @@ export function createAppLink() {
 
   async function rawState() {
     try {
-      return await invoke('state');
+      const base = await invoke('state');
+      // The app has no scanner of its own on a computer, but the page can use a camera there.
+      if (desktopPlatform && base?.can_scan === false && (await hasCamera())) return { ...base, can_scan: true };
+      return base;
     } catch (err) {
       throw formatError(err);
     }
@@ -1277,8 +1289,10 @@ export function createAppLink() {
     const calledLocalPipe =
       hasLocalPipe && (wireOn === LOCAL_PIPE_CONNECTION || wireOn === null);
 
-    const channel = core && typeof core.Channel === 'function' ? new core.Channel() : null;
-    if (channel && typeof onEvent === 'function') {
+    // Only for a caller that shows events: a phone never lets go of a channel once it has one.
+    const channel =
+      typeof onEvent === 'function' && typeof core?.Channel === 'function' ? new core.Channel() : null;
+    if (channel) {
       channel.onmessage = (evt) => {
         try {
           const normalizedEvt =
@@ -1321,6 +1335,7 @@ export function createAppLink() {
       const res = await invoke('call', payload);
       const rewritten = rewriteCallResult(tool, res, calledLocalPipe);
       noteCapabilityContact(tool, displayMachineFor(on), rewritten);
+      if (followJob) startedJobs(tool, payload.args, rewritten, displayMachineFor(on)).forEach(followJob);
       return rewritten;
     } catch (err) {
       throw formatError(err);
@@ -1333,6 +1348,19 @@ export function createAppLink() {
   // `local` is listed with its real connection and stays in the list, so it can be forgotten.
   function isRawLocalPipeEntry(n) {
     return n?.node === LOCAL_PIPE_CONNECTION && n?.via === LOCAL_PIPE_CONNECTION;
+  }
+
+  /**
+   * The connections now that the first machine of `base` answered or gave up, which can take a while.
+   * Null when another machine was put first meanwhile, or this one was forgotten.
+   */
+  async function stillFirst(base) {
+    const latest = await rawState().catch(() => base);
+    const was = base.nodes[0];
+    const is = latest?.nodes?.[0];
+    const isPipe = is?.via === LOCAL_PIPE_CONNECTION;
+    const same = was.via === LOCAL_PIPE_CONNECTION ? isPipe : !isPipe && is?.node === was.node;
+    return same ? latest : null;
   }
 
   async function state() {
@@ -1357,9 +1385,11 @@ export function createAppLink() {
 
       try {
         const [whoami, version] = await Promise.all([
-          call('meta.whoami', {}, { on: probeTarget }),
-          call('meta.version', {}, { on: probeTarget }).catch(() => null),
+          inTime(call('meta.whoami', {}, { on: probeTarget })),
+          inTime(call('meta.version', {}, { on: probeTarget })).catch(() => null),
         ]);
+        const latestRaw = await stillFirst(base);
+        if (!latestRaw) return state();
         if (!primaryIsLocalPipe && whoami?.node && whoami.node !== rawTargetNode) {
           throw {
             code: 'denied',
@@ -1376,17 +1406,9 @@ export function createAppLink() {
         selectedNode = machineKey(resolvedNodeName);
         const nodeNamePending = primaryIsLocalPipe && !localPipeNode;
         const checkedAt = new Date().toISOString();
-        const latestRaw = await rawState().catch(() => base);
         const latest = normalizeBackendState(latestRaw);
-        const nodes =
-          Array.isArray(latest?.nodes) && latest.nodes.length > 0
-            ? latest.nodes
-            : normalizeBackendState(base).nodes;
-        const currentPrimary =
-          nodes[0]?.node === resolvedNodeName ||
-          (primaryIsLocalPipe && nodes[0]?.via === LOCAL_PIPE_CONNECTION)
-            ? nodes[0]
-            : primary;
+        const nodes = latest.nodes;
+        const currentPrimary = nodes[0];
         const resolvedPrincipal = whoami.principal || currentPrimary.principal;
         const resolvedRole = whoami.role || currentPrimary.role;
         if (isRealMachineName(resolvedNodeName)) {
@@ -1434,12 +1456,16 @@ export function createAppLink() {
         };
       } catch (err) {
         const normalized = formatError(err);
+        const latestRaw = await stillFirst(base);
+        if (!latestRaw) return state();
+        const latest = normalizeBackendState(latestRaw);
         if (isPairingError(normalized)) {
           return {
-            ...normalizeBackendState(base),
+            ...latest,
             error: normalized,
           };
         }
+        const currentPrimary = latestRaw.nodes[0];
         // Selected machine did not answer: keep it selected and mark it unreachable with its
         // last known role ("as of <when>"), never substituting another node's identity.
         const resolvedNodeName = primaryIsLocalPipe ? localDisplayName() : rawTargetNode;
@@ -1449,16 +1475,16 @@ export function createAppLink() {
           ? readCachedNodeIdentity(resolvedNodeName)
           : null;
         const lastRole =
-          cached?.role || (primary.role && primary.role !== 'unknown' ? primary.role : null);
-        const lastPrincipal = cached?.principal || primary.principal || '';
-        const checkedAt = cached?.checkedAt || primary.role_checked_at || null;
+          cached?.role || (currentPrimary.role && currentPrimary.role !== 'unknown' ? currentPrimary.role : null);
+        const lastPrincipal = cached?.principal || currentPrimary.principal || '';
+        const checkedAt = cached?.checkedAt || currentPrimary.role_checked_at || null;
         const offlinePrimary = {
-          ...primary,
+          ...currentPrimary,
           node: resolvedNodeName,
           isLocalComputer: primaryIsLocalPipe,
           nodeNamePending,
           principal: lastPrincipal,
-          role: lastRole || primary.role || 'unknown',
+          role: lastRole || currentPrimary.role || 'unknown',
           reachable: false,
           whoamiStale: true,
           roleCheckedAt: checkedAt,
@@ -1473,15 +1499,14 @@ export function createAppLink() {
               }
             : null,
         };
-        const normalizedBase = normalizeBackendState(base);
-        const restNodes = (normalizedBase.nodes || []).filter(
+        const restNodes = latest.nodes.filter(
           (n) =>
             n.node !== resolvedNodeName &&
             n.node !== rawTargetNode &&
             !isRawLocalPipeEntry(n),
         );
         return {
-          ...normalizedBase,
+          ...latest,
           nodes: [offlinePrimary, ...restNodes],
         };
       }
@@ -1507,101 +1532,42 @@ export function createAppLink() {
     }
   }
 
-  async function pair(inviteText, name, options = {}) {
-    const { signal } = options || {};
-    const cancelledError = () => ({
-      code: 'cancelled',
-      message: 'Pairing was cancelled.',
-      hint: null,
-      machine: null,
-      details: { sent: false },
-    });
-    if (signal?.aborted) {
-      throw cancelledError();
-    }
-    const granted = await ensureLocalNetworkPermission();
-    if (!granted) {
+  async function pairWith(command, args, signal) {
+    const stopIfCancelled = () => {
+      if (!signal?.aborted) return;
+      throw { code: 'cancelled', message: 'Pairing was cancelled.', hint: null, machine: null, details: { sent: false } };
+    };
+    stopIfCancelled();
+    if (!(await ensureLocalNetworkPermission())) {
       throw {
         code: 'denied',
-        message: 'Local network permission was denied.',
-        hint: 'Allow local network access for Legion in Android Settings to connect to machines on your LAN or Tailscale.',
+        message: 'Legion may not use your network yet.',
+        hint: 'Allow it in the settings of Android, under the permissions of Legion.',
         machine: null,
         details: null,
       };
     }
-    if (signal?.aborted) {
-      throw cancelledError();
-    }
+    stopIfCancelled();
     const onAbort = () => {
       invoke('cancel_pair').catch(() => {});
     };
-    if (signal) {
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
+    signal?.addEventListener('abort', onAbort, { once: true });
     try {
-      const paired = await invoke('pair', { invite: inviteText, name: name || null });
+      const paired = await invoke(command, args);
       clearUnsupportedContentMachines();
       const next = await state();
-      return {
-        ...next,
-        last_paired: paired?.last_paired || next?.last_paired || null,
-      };
+      return { ...next, last_paired: paired?.last_paired || next?.last_paired || null };
     } catch (err) {
       throw normalizeError(err);
     } finally {
-      if (signal) signal.removeEventListener('abort', onAbort);
+      signal?.removeEventListener('abort', onAbort);
     }
   }
 
-  async function restorePairing(inviteText, existingPrincipal, name, options = {}) {
-    const { signal } = options || {};
-    const cancelledError = () => ({
-      code: 'cancelled',
-      message: 'Restoring pairing was cancelled.',
-      hint: null,
-      machine: null,
-      details: { sent: false },
-    });
-    if (signal?.aborted) {
-      throw cancelledError();
-    }
-    const granted = await ensureLocalNetworkPermission();
-    if (!granted) {
-      throw {
-        code: 'denied',
-        message: 'Local network permission was denied.',
-        hint: 'Allow local network access for Legion in Android Settings to connect to machines on your LAN or Tailscale.',
-        machine: null,
-        details: null,
-      };
-    }
-    if (signal?.aborted) {
-      throw cancelledError();
-    }
-    const onAbort = () => {
-      invoke('cancel_pair').catch(() => {});
-    };
-    if (signal) {
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-    try {
-      const restored = await invoke('restore_pairing', {
-        invite: inviteText,
-        existingPrincipal,
-        name: name || null,
-      });
-      clearUnsupportedContentMachines();
-      const next = await state();
-      return {
-        ...next,
-        last_paired: restored?.last_paired || next?.last_paired || null,
-      };
-    } catch (err) {
-      throw normalizeError(err);
-    } finally {
-      if (signal) signal.removeEventListener('abort', onAbort);
-    }
-  }
+  const pair = (invite, name, { signal } = {}) => pairWith('pair', { invite, name: name || null }, signal);
+
+  const restorePairing = (invite, existingPrincipal, name, { signal } = {}) =>
+    pairWith('restore_pairing', { invite, existingPrincipal, name: name || null }, signal);
 
   async function learn() {
     try {
@@ -1727,17 +1693,20 @@ export function createAppLink() {
   }
 
   async function scanInvite() {
+    if (desktopPlatform && (await hasCamera())) {
+      const { scanWithCamera } = await import('../views/scan.js');
+      return scanWithCamera({
+        readFrame: (frame) => invoke('scan_invite_frame', frame),
+        openImage: scanNatively,
+      });
+    }
+    return scanNatively();
+  }
+
+  async function scanNatively() {
     try {
       const reply = await invoke('scan_invite');
       if (typeof reply === 'string') return reply;
-      if (reply && (reply.use_plugin || reply.usePlugin || reply.mode === 'use_plugin')) {
-        const scanned = await invoke('plugin:barcode-scanner|scan', {
-          windowed: false,
-          formats: ['QR_CODE'],
-        });
-        if (typeof scanned === 'string') return scanned;
-        return scanned?.content || '';
-      }
       return reply?.invite || reply?.content || '';
     } catch (err) {
       throw normalizeError(err);
@@ -2350,8 +2319,21 @@ export function createAppLink() {
     }
   }
 
+  // Says when a job started here ends while the person is elsewhere.
+  const followJob = desktopPlatform
+    ? createJobWatch({
+        status: (job) => call('job.status', { id: job.id }, { on: job.machine }),
+        notify: (news) => invoke('notify', news),
+      })
+    : null;
+  if (desktopPlatform && tauriEvent()) {
+    connectDesktopShell({ invoke, listen: (name, handler) => tauriEvent().listen(name, handler) });
+  }
+
   const link = {
     kind: 'app',
+    // Known here, so that a small window does not make a phone of a computer.
+    deviceNoun: desktopPlatform ? 'computer' : null,
     supportsContent: true,
     supportsContentFor,
     onContentSupportChange,
@@ -2393,6 +2375,8 @@ export function createAppLink() {
     onTransferEvent,
     transferSettings,
     setTransferSettings,
+    // A computer is never on a network that is paid for by size.
+    canWaitForWifi: iosPlatform || androidPlatform,
     immersive,
     canImmersive,
     onImmersiveChange,
@@ -2403,16 +2387,6 @@ export function createAppLink() {
   // On Android, background music runs in a native Media3 MediaSessionService over a private
   // LocalSocket bridge so songs keep advancing with the screen off and lock-screen controls work.
   if (androidPlatform && Boolean(tauriCore())) {
-    let audioPermissionAsked = false;
-    const ensureAudioNotificationPermissionOnce = async () => {
-      if (audioPermissionAsked) return;
-      audioPermissionAsked = true;
-      try {
-        await invoke('audio_request_notification_permission');
-      } catch {
-        // Refusing notification permission must never block playback.
-      }
-    };
     const audioStateListeners = new Set();
     let audioStateUnlisten = null;
     let audioStateReady = null;
@@ -2471,9 +2445,6 @@ export function createAppLink() {
 
     link.nativeAudio = {
       async loadQueue(payload = {}) {
-        if (payload?.autoPlay) {
-          await ensureAudioNotificationPermissionOnce();
-        }
         try {
           return await invoke('audio_load_queue', {
             payload: {
@@ -2486,9 +2457,6 @@ export function createAppLink() {
         }
       },
       async command(action, payload = {}) {
-        if (action === 'play' || action === 'toggle') {
-          await ensureAudioNotificationPermissionOnce();
-        }
         try {
           return await invoke('audio_command', { action: String(action || ''), payload });
         } catch (err) {
@@ -2644,14 +2612,27 @@ export function createAppLink() {
     };
   }
 
-  // On Android, other apps share files with Legion; the share screen takes them from here.
-  if (androidPlatform && Boolean(tauriCore())) {
+  // Files handed to Legion from outside: shared by another app on a phone or tablet, dropped on the
+  // window or opened with Legion on a computer. The share screen takes them from here.
+  if ((androidPlatform || iosPlatform || desktopPlatform) && Boolean(tauriCore())) {
     const shareCall = (command, args) =>
       invoke(command, args).catch((err) => {
         throw formatError(err);
       });
     link.share = {
-      pending: () => shareCall('share_pending'),
+      // Said in another way than what an app on a phone gave away.
+      ownFiles: desktopPlatform,
+      // iOS stops an app soon after it left the screen.
+      mustStayOpen: iosPlatform,
+      pending: async () => {
+        const held = await shareCall('share_pending');
+        if (!held?.id) return null;
+        if (held.sent || !desktopPlatform) return held;
+        // Files dropped while a folder is open are most likely meant for it.
+        const open = parseRoute(window.location.hash);
+        const folder = open.section === 'files' && open.view === 'folder' && open.machine && open.path;
+        return folder ? { ...held, shortcutMachine: open.machine, shortcutDir: open.path } : held;
+      },
       send: ({ id, machine, dir } = {}) =>
         shareCall('share_send', { id: id || '', machine: wireTargetFor(machine) || '', dir: dir || '' }),
       discard: (id) => shareCall('share_discard', { id: id || '' }),
@@ -2671,17 +2652,14 @@ export function createAppLink() {
           if (typeof unlisten === 'function') Promise.resolve().then(unlisten).catch(() => {});
         };
       },
+      // iOS has no way back to the app the share came from but the person's own.
       leave: () => window.__LEGION_ANDROID__?.leaveApp?.(),
     };
   }
 
-  // On iOS/iPadOS, native file-picker uploads and open-in-another-app are not yet wired; omit
-  // those methods so the interface hides unsupported actions instead of showing dead controls.
-  if (!iosPlatform) {
-    link.pickUploads = pickUploads;
-    link.upload = upload;
-    link.openExternally = openExternally;
-  }
+  link.pickUploads = pickUploads;
+  link.upload = upload;
+  link.openExternally = openExternally;
   if (!iosPlatform && !androidPlatform) {
     link.revealLocalFile = revealLocalFile;
   }

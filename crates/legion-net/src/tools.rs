@@ -8,7 +8,9 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use legion_core::config::{ConfigStore, NodeName};
-use legion_core::{BoxFuture, Ctx, NoArgs, Registry, Tool, ToolError, input_schema, parse_args};
+use legion_core::{
+    BoxFuture, Ctx, LazySpec, NoArgs, Registry, Tool, ToolError, input_schema, parse_args,
+};
 use legion_os::OsError;
 use legion_os::run::{RunOptions, run};
 use legion_os::shell::CommandSpec;
@@ -80,7 +82,7 @@ pub fn register(registry: &mut Registry, fleet: Fleet) {
 }
 
 struct FleetTool<A, O, F> {
-    spec: ToolSpec,
+    spec: LazySpec,
     fleet: Fleet,
     handler: F,
     types: PhantomData<fn(A) -> O>,
@@ -97,12 +99,7 @@ where
 {
     fn new(name: &str, effect: Effect, description: &str, fleet: Fleet, handler: F) -> Self {
         Self {
-            spec: ToolSpec {
-                name: name.to_owned(),
-                description: description.to_owned(),
-                effect,
-                input_schema: input_schema::<A>(),
-            },
+            spec: LazySpec::new(name, effect, description, input_schema::<A>),
             fleet,
             handler,
             types: PhantomData,
@@ -120,24 +117,32 @@ where
         + 'static,
 {
     fn spec(&self) -> &ToolSpec {
-        &self.spec
+        self.spec.get()
+    }
+
+    fn name(&self) -> &str {
+        self.spec.name()
+    }
+
+    fn effect(&self) -> Effect {
+        self.spec.effect()
     }
 
     fn call<'a>(&'a self, ctx: &'a Ctx, args: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
-            let parsed = parse_args::<A>(&self.spec.name, args)?;
+            let parsed = parse_args::<A>(self.spec.name(), args)?;
             let out = (self.handler)(&self.fleet, ctx, parsed).await?;
             match serde_json::to_value(&out) {
                 Ok(value @ Value::Object(_)) => Ok(value),
                 Ok(_) => Err(ErrorBody::new(
                     ErrorCode::Internal,
-                    format!("{} did not return a JSON object.", self.spec.name),
+                    format!("{} did not return a JSON object.", self.spec.name()),
                 )),
                 Err(error) => Err(ErrorBody::new(
                     ErrorCode::Internal,
                     format!(
                         "{} returned a result that cannot be written as JSON: {error}.",
-                        self.spec.name
+                        self.spec.name()
                     ),
                 )),
             }

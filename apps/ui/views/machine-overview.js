@@ -4,16 +4,14 @@
 // after three quiet minutes, and nothing after fifteen until the next click, key or touch.
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace } from './common.js';
-import { ActivityRow } from './activity.js';
-import {
-  formatFriendlyRelativeTime,
-  formatFriendlyUptime,
-  formatMachineDetailSubtitle,
-} from '../lib/activity.js';
+import { Choices, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace, UnreadNotice, useCutOff } from './common.js';
+import { ActivityRow, jobTitle, stoppingJob, useAction } from './activity.js';
+import { useLastSaid, useSending } from './kept.js';
+import { formatFriendlyRelativeTime } from '../lib/activity.js';
 import { createAttentionTracker } from '../lib/attention.js';
 import { isSealRefusal } from '../lib/errors.js';
-import { formatBusyReasonLines, formatBytes, osLabel } from '../lib/format.js';
+import { ACTION_TIMEOUT_MS, callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
+import { busyReasonLabel, formatBusyReasonLine, formatBytes, osLabel, shortName } from '../lib/format.js';
 import {
   ALL_PROGRAMS_LIMIT,
   OVERVIEW_POLL_MS,
@@ -29,21 +27,25 @@ import {
   formatAttentionStrip,
   formatNotReportedLine,
   formatOverviewStateLine,
+  isWorkKnown,
   formatPendingPower,
   formatStaleLine,
-  gpuSeriesKey,
-  isOverviewBusy,
+  isMachineOld,
+  loadHistory,
+  machineHeardAt,
   mergeSysInfo,
   nextTimedOutStreaks,
   transientParts,
-  overviewTraces,
   programCells,
   programFigure,
   programKey,
   protectionSentence,
+  recordLoad,
+  reportableGpus,
   selectBusyPrograms,
   stopConfirmText,
   stopSnapshot,
+  traceSpan,
 } from '../lib/machine-monitor.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { routeHref } from '../lib/route.js';
@@ -58,7 +60,7 @@ const SORTS = [
 const TABLE_COLUMNS = [
   { id: 'cpu', label: 'Processor' },
   { id: 'memory', label: 'Memory' },
-  { id: 'gpu_memory', label: 'Graphics mem', name: 'Graphics memory' },
+  { id: 'gpu_memory', label: 'Graphics', name: 'Graphics memory' },
 ];
 
 function targetFor(machineName, nodeName) {
@@ -114,14 +116,11 @@ export function overviewAccess(capsStore, machineName, allowedSet = null) {
   };
 }
 
-/** Whether the Overview has a "Using it now" section (the program list or why it is absent). */
-export function overviewShowsPrograms(capsStore, machineName, allowedSet = null) {
-  const access = overviewAccess(capsStore, machineName, allowedSet);
-  return access.procsDenied || (access.procs && access.groupProcs);
-}
+// ── The state beside the name of an open machine ─────────────────────────────────────────────
 
-// ── The state line on the wide label row ──────────────────────────────────────────────────────
-
+/** The programs each machine last named, and the age at which they are drawn as old until it answers. */
+const lastPrograms = new Map();
+const OLD_ROWS_MS = 30_000;
 const statusByMachine = new Map(); // machine -> { stale, mode, lastFreshAt }
 const statusListeners = new Set();
 
@@ -132,40 +131,43 @@ function publishStatus(machine, status) {
   for (const fn of statusListeners) fn(machine);
 }
 
-/** The time, once a second while `enabled` and the app is in front; nothing runs while hidden. */
-function useNow(enabled, link = null, everyMs = 1000) {
+/**
+ * The time, once a second while `enabled` and the app is in front; nothing runs while hidden. All
+ * clocks beat on the full step, so two that stand side by side say the same.
+ */
+export function useNow(enabled, link = null, everyMs = 1000) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!enabled) return undefined;
     let id = null;
     const run = () => {
-      if (id !== null) clearInterval(id);
+      if (id !== null) clearTimeout(id);
       id = null;
       if (!isForegroundVisible(link)) return;
-      setNow(Date.now());
-      id = setInterval(() => setNow(Date.now()), everyMs);
+      const at = Date.now();
+      setNow(at);
+      id = setTimeout(run, everyMs - (at % everyMs));
     };
     run();
     const unsub = subscribeForegroundVisibility(link, run);
     return () => {
       unsub();
-      if (id !== null) clearInterval(id);
+      if (id !== null) clearTimeout(id);
     };
   }, [enabled, link, everyMs]);
   return now;
 }
 
-function stateLineFor(status, sys, now) {
-  if (status?.mode === 'paused') {
-    return { text: `Paused. ${isTouchDevice() ? 'Tap' : 'Click'} to update.`, live: true, busy: false };
-  }
-  if (status?.stale) return { text: formatStaleLine(status.lastFreshAt, now), live: true, busy: false };
-  return { text: formatOverviewStateLine(sys), live: false, busy: isOverviewBusy(sys) };
+function pausedWords() {
+  return `Paused. ${isTouchDevice() ? 'Tap' : 'Click'} to update.`;
 }
 
-/** "Busy · on for 3 days" beside "Now" in the split view, or why the values are not fresh. */
-export function OverviewStateFact({ machine, link = null }) {
-  const name = machine?.name;
+/**
+ * Whether what is shown of a machine no longer stands for now, and since when it is known. Its row
+ * and its head both ask here, so they turn old together and name one age.
+ */
+export function useMachineAge(machine, link = null) {
+  const { name } = machine;
   const [status, setStatus] = useState(() => statusByMachine.get(name) || null);
   useEffect(() => {
     setStatus(statusByMachine.get(name) || null);
@@ -175,31 +177,25 @@ export function OverviewStateFact({ machine, link = null }) {
     statusListeners.add(listener);
     return () => statusListeners.delete(listener);
   }, [name]);
-  const now = useNow(Boolean(status?.stale) && status?.mode !== 'paused', link);
-  const line = stateLineFor(status, status?.sys || machine?.sys, now);
-  return html`
-    <span class="machine-state" role=${line.live ? 'status' : undefined}>
-      ${line.live ? null : html`<span class=${line.busy ? 'dot busy' : 'dot'} aria-hidden="true"></span>`}
-      <span>${line.text}</span>
-    </span>
-  `;
+  useNow(true, link, 10_000);
+  const old = Boolean(status?.stale) || isMachineOld(machine);
+  useNow(old, link);
+  return { status, old, heardAt: old ? machineHeardAt(machine, { freshAt: status?.lastFreshAt }) : null };
 }
 
-/** The split view's label row for the Overview: "Now" and its fact, and "Using it now" beside it. */
-export function OverviewLabelRow({ machine, link = null, capsStore = null, allowedSet = null }) {
-  const [, setRev] = useState(0);
-  useEffect(() => (capsStore ? capsStore.subscribe(() => setRev((n) => n + 1)) : undefined), [capsStore]);
-  const showPrograms = overviewShowsPrograms(capsStore, machine?.name, allowedSet);
+/** "Busy, on for 3 days", or why the values on its Overview are not fresh. */
+export function MachineState({ machine, link = null }) {
+  const { status, old, heardAt } = useMachineAge(machine, link);
+  const cutOff = Boolean(useCutOff());
+  const paused = status?.mode === 'paused';
+  const silent = Boolean(status?.stale || machine.unanswered);
+  const text = paused
+    ? pausedWords()
+    : old
+      ? formatStaleLine(heardAt, Date.now(), { saidWhy: cutOff || !silent })
+      : formatOverviewStateLine(status?.sys || machine.sys, { busy: machine.busy, isKnown: isWorkKnown(machine) });
   return html`
-    <span class=${showPrograms ? 'ov-split-label has-programs' : 'ov-split-label'}>
-      <span class="ov-split-inner">
-        <span class="ov-split-now">
-          <span class="split-label-text">Now</span>
-          <${OverviewStateFact} machine=${machine} link=${link} />
-        </span>
-        ${showPrograms ? html`<span class="ov-split-using split-label-text">Using it now</span>` : null}
-      </span>
-    </span>
+    <span class="machine-state" role=${paused || silent ? 'status' : undefined} title=${text} data-tauri-drag-region>${text}</span>
   `;
 }
 
@@ -222,29 +218,27 @@ function ProgramSheet({
   const [step, setStep] = useState(startAt);
   // What Stop acts on is fixed when the question is asked; a refresh only updates the figures.
   const [asked, setAsked] = useState(() => (startAt === 'confirm' ? stopSnapshot(program) : null));
-  const [sending, setSending] = useState(false);
+  const { busy: sending, slow, error, isOpen, send } = useSending();
   const [stillTargets, setStillTargets] = useState([]);
   const [refusals, setRefusals] = useState([]);
-  const [error, setError] = useState(null);
-  // A reply that lands after the sheet has gone (another machine, another screen) changes nothing.
-  const mountedRef = useRef(true);
-  useEffect(
-    () => () => {
-      mountedRef.current = false;
-    },
-    [],
-  );
 
   if (!program) return null;
 
   const protection = program.protection || null;
   const shown = asked || program;
-  const title = shown.count > 1 ? `${shown.name} × ${shown.count}` : shown.name;
+  const title = shown.count > 1 ? `${shortName(shown.name)} × ${shown.count}` : shortName(shown.name);
   const members = Array.isArray(program.members) ? program.members : [];
   const pidList = members.map((m) => m.pid).filter((p) => Number.isFinite(p));
   const liveTargets = stopSnapshot(program).targets;
   const unverified = !protection && canKill && liveTargets.length === 0;
   const stoppable = !protection && canKill && (asked ? asked.targets.length > 0 : liveTargets.length > 0);
+
+  // Asked straight from the list, there is nothing below the question.
+  const leaveQuestion = () => {
+    if (sending || startAt === 'confirm') return onClose();
+    setAsked(null);
+    setStep('detail');
+  };
 
   function askToStop() {
     setAsked(stopSnapshot(program));
@@ -265,52 +259,51 @@ function ProgramSheet({
 
   async function sendStop(targets, force) {
     if (targets.length === 0) return;
-    setSending(true);
-    setError(null);
-    try {
+    const done = await send(`Stopping ${shown.name} on ${machine.name}`, async () => {
       const args = { targets, force };
       const res = capsStore
-        ? (await capsStore.call('sys.kill', args, { on })).value
-        : await link.call('sys.kill', args, { on });
-      if (!mountedRef.current) return;
+        ? (await callWithTimeout(capsStore, 'sys.kill', args, { on }, ACTION_TIMEOUT_MS)).value
+        : await callWithTimeout(link, 'sys.kill', args, { on }, ACTION_TIMEOUT_MS);
       const items = Array.isArray(res?.results) ? res.results : [];
-      if (items.length === 0) {
-        if (res?.stopped === false) {
-          setStillTargets(targets);
-          setStep('still_running');
-        } else {
-          finishStopped();
-        }
-        return;
-      }
-
-      const targetByPid = new Map(targets.map((t) => [t.pid, t]));
-      const remaining = [];
-      const refusedMsgs = [];
-      for (const item of items) {
-        if (item.status === 'still_running') {
-          const matched = targetByPid.get(item.pid);
-          if (matched) remaining.push(matched);
-        } else if (item.status === 'refused') {
-          const msg = item.message || 'This program could not be stopped.';
-          if (!refusedMsgs.includes(msg)) refusedMsgs.push(msg);
-        }
-        // stopped, gone and reused all mean nothing of this program is left to stop.
-      }
-
-      setRefusals(refusedMsgs);
-      if (remaining.length > 0) {
-        setStillTargets(remaining);
+      const isLeft = res?.stopped === false || items.some((i) => i.status === 'still_running' || i.status === 'refused');
+      if (isLeft && !isOpen()) throw { code: 'failed', message: 'It is still running.', hint: null, machine: machine.name };
+      return { res, items };
+    });
+    // A reply that lands after the sheet has gone (another machine, another screen) changes nothing.
+    if (!done || !isOpen()) return;
+    const { res, items } = done.result;
+    if (items.length === 0) {
+      if (res?.stopped === false) {
+        setStillTargets(targets);
         setStep('still_running');
-      } else if (refusedMsgs.length > 0) {
-        setStep('refused');
       } else {
         finishStopped();
       }
-    } catch (err) {
-      if (mountedRef.current) setError(err);
-    } finally {
-      if (mountedRef.current) setSending(false);
+      return;
+    }
+
+    const targetByPid = new Map(targets.map((t) => [t.pid, t]));
+    const remaining = [];
+    const refusedMsgs = [];
+    for (const item of items) {
+      if (item.status === 'still_running') {
+        const matched = targetByPid.get(item.pid);
+        if (matched) remaining.push(matched);
+      } else if (item.status === 'refused') {
+        const msg = item.message || 'This program could not be stopped.';
+        if (!refusedMsgs.includes(msg)) refusedMsgs.push(msg);
+      }
+      // stopped, gone and reused all mean nothing of this program is left to stop.
+    }
+
+    setRefusals(refusedMsgs);
+    if (remaining.length > 0) {
+      setStillTargets(remaining);
+      setStep('still_running');
+    } else if (refusedMsgs.length > 0) {
+      setStep('refused');
+    } else {
+      finishStopped();
     }
   }
 
@@ -321,28 +314,26 @@ function ProgramSheet({
   if (step === 'confirm' && stoppable && asked) {
     const confirm = stopConfirmText(asked, machine.name);
     return html`
-      <${Sheet} title=${title} onClose=${sending ? () => {} : onClose}>
+      <${Sheet} step="confirm" title=${title} onBack=${startAt === 'confirm' ? null : leaveQuestion} onClose=${onClose}>
         <p>${confirm.question}</p>
         ${error ? html`<${Notice} error=${error} />` : null}
         <div class="actions">
           <button
             type="button"
             class="btn"
-            disabled=${sending}
-            onClick=${() => {
-              setAsked(null);
-              setStep('detail');
-            }}
+            disabled=${sending && !slow}
+            onClick=${leaveQuestion}
           >
-            Cancel
+            ${slow ? 'Close' : 'Cancel'}
           </button>
           <button
             type="button"
             class="btn danger full"
             disabled=${sending}
+            aria-busy=${sending ? 'true' : undefined}
             onClick=${() => sendStop(asked.targets, false)}
           >
-            ${sending ? 'Stopping…' : confirm.button}
+            <span>${confirm.button}</span>
           </button>
         </div>
       <//>
@@ -350,15 +341,18 @@ function ProgramSheet({
   }
 
   return html`
-    <${Sheet} title=${title} onClose=${sending ? () => {} : onClose}>
-      <div class="list">
-        <dl class=${technical ? 'kv' : 'kv plain'}>
-          <dt>${technical ? 'cpu' : 'Processor'}</dt>
-          <dd>
-            ${technical
-              ? `${Math.round(program.wholeCpuPct)}% (${Math.round(program.cpu_pct)}% across cores)`
-              : `${Math.round(program.wholeCpuPct)}%`}
-          </dd>
+    <${Sheet} title=${title} onClose=${onClose}>
+        <dl class=${technical ? 'ov-facts mono' : 'ov-facts'}>
+          ${program.wholeCpuPct !== null
+            ? html`
+                <dt>${technical ? 'cpu' : 'Processor'}</dt>
+                <dd>
+                  ${technical
+                    ? `${Math.round(program.wholeCpuPct)}% (${Math.round(program.cpu_pct)}% across cores)`
+                    : `${Math.round(program.wholeCpuPct)}%`}
+                </dd>
+              `
+            : null}
           <dt>${technical ? 'memory' : 'Memory'}</dt>
           <dd>
             ${formatBytes(program.memory)}
@@ -372,14 +366,14 @@ function ProgramSheet({
             : null}
           ${program.earliestStartTime
             ? html`
-                <dt>${technical ? 'started' : 'Running since'}</dt>
+                <dt>${technical ? 'started' : 'Started'}</dt>
                 <dd>${formatFriendlyRelativeTime(program.earliestStartTime)}</dd>
               `
             : null}
           ${program.user
             ? html`
                 <dt>${technical ? 'user' : 'Running as'}</dt>
-                <dd>${program.user}</dd>
+                <dd>${shortName(program.user)}</dd>
               `
             : null}
           ${technical && program.cmd
@@ -404,7 +398,6 @@ function ProgramSheet({
               `
             : null}
         </dl>
-      </div>
 
       ${error ? html`<${Notice} error=${error} />` : null}
 
@@ -457,14 +450,15 @@ function ProgramSheet({
           : step === 'still_running'
             ? html`
                 <div class="actions">
-                  <button type="button" class="btn" disabled=${sending} onClick=${onClose}>Close</button>
+                  <button type="button" class="btn" disabled=${sending && !slow} onClick=${onClose}>Close</button>
                   <button
                     type="button"
                     class="btn danger full"
                     disabled=${sending}
+                    aria-busy=${sending ? 'true' : undefined}
                     onClick=${() => sendStop(stillTargets, true)}
                   >
-                    ${sending ? 'Stopping…' : 'Force stop'}
+                    Force stop
                   </button>
                 </div>
               `
@@ -480,6 +474,7 @@ function ProgramSheet({
                     <button
                       type="button"
                       class="btn danger full"
+                      data-step="confirm"
                       disabled=${!stoppable}
                       onClick=${askToStop}
                     >
@@ -494,12 +489,12 @@ function ProgramSheet({
 // ── Sheets: all programs, every disk, what is not reported ──────────────────────────────────
 
 const SORT_KEYS = {
-  cpu: (p) => p.wholeCpuPct,
+  cpu: (p) => p.wholeCpuPct ?? p.cpu_pct ?? 0,
   memory: (p) => p.memory || 0,
   gpu_memory: (p) => p.gpuMemBytes || 0,
 };
 
-function AllProgramsSheet({ procs, sys, sort, sorts, onSort, onOpen, onClose }) {
+function AllProgramsSheet({ procs, limit, sys, sort, sorts, onSort, onOpen, onClose }) {
   // Until the node answers for a new sort, the rows already here are put in that order, so the
   // list never blanks out.
   const key = SORT_KEYS[sort] || SORT_KEYS.cpu;
@@ -513,20 +508,13 @@ function AllProgramsSheet({ procs, sys, sort, sorts, onSort, onOpen, onClose }) 
     <${Sheet} title="All programs" className="tall ov-all-sheet" onClose=${onClose}>
       ${sorts.length > 1
         ? html`
-            <div class="seg ov-sort" role="group" aria-label="Sort by">
-              ${sorts.map(
-                (s) => html`
-                  <button
-                    type="button"
-                    key=${s.id}
-                    aria-pressed=${sort === s.id ? 'true' : 'false'}
-                    onClick=${() => onSort(s.id)}
-                  >
-                    ${s.label}
-                  </button>
-                `,
-              )}
-            </div>
+            <${Choices}
+              className="seg ov-sort"
+              aria-label="Sort by"
+              value=${sort}
+              onChange=${onSort}
+              options=${sorts.map((s) => ({ value: s.id, label: s.label }))}
+            />
           `
         : null}
       <div class="list ov-all-list">
@@ -545,17 +533,19 @@ function AllProgramsSheet({ procs, sys, sort, sorts, onSort, onOpen, onClose }) 
             : rows.map(
                 (prog) => html`
                   <button type="button" class="row" key=${programKey(prog)} onClick=${() => onOpen(prog)}>
-                    <span class="body">
-                      <span class="title proc-title">
-                        <span class="proc-name">${prog.name}</span>
-                        ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
+                    <span class="row-pair">
+                      <span class="body">
+                        <span class="title">
+                          <bdi>${prog.name}</bdi>
+                          ${prog.count > 1 ? html` <span class="proc-count">× ${prog.count}</span>` : null}
+                        </span>
                       </span>
-                      <span class="sub">${programFigure(prog, sort)}</span>
+                      <span class="ov-figure">${programFigure(prog, sort)}</span>
                     </span>
-                    <span class="chev" aria-hidden="true">›</span>
                   </button>
                 `,
               )}
+        ${rows?.length >= limit ? html`<div class="row off"><span class="body"><span class="sub">The top ${rows.length}.</span></span></div>` : null}
       </div>
       <div class="actions">
         <button type="button" class="btn full" onClick=${onClose}>Close</button>
@@ -567,22 +557,11 @@ function AllProgramsSheet({ procs, sys, sort, sorts, onSort, onOpen, onClose }) 
 function DisksSheet({ machine, sys, technical, onClose }) {
   const rows = allDiskRows(sys, { technical });
   return html`
-    <${Sheet} title=${`Storage on ${machine.name}`} onClose=${onClose}>
-      <div class="list ov-rows">
-        ${rows.map(
-          (row) => html`
-            <div class="gauge" key=${row.id}>
-              <div class=${row.amber ? 'ov-line warn' : 'ov-line'} role="img" aria-label=${`${row.label}, ${row.value}`}>
-                <header>
-                  <span class="ov-label">${row.label}</span>
-                  <span class="ov-value">${row.value}</span>
-                </header>
-                <${Meter} value=${row.pct} level=${row.amber ? 'warn' : ''} />
-                ${row.tech ? html`<p class="ov-tech">${row.tech}</p>` : null}
-              </div>
-            </div>
-          `,
-        )}
+    <${Sheet} title=${`Storage on ${shortName(machine.name)}`} onClose=${onClose}>
+      <div class="ov-rows">
+        <div class="ov-capacity">
+          ${rows.map((row) => html`<${CapacityLine} key=${row.id} line=${row} />`)}
+        </div>
       </div>
       <div class="actions">
         <button type="button" class="btn full" onClick=${onClose}>Close</button>
@@ -593,7 +572,7 @@ function DisksSheet({ machine, sys, technical, onClose }) {
 
 function NotReportedSheet({ machine, items, technical, onClose }) {
   return html`
-    <${Sheet} title=${`What ${machine.name} does not report`} onClose=${onClose}>
+    <${Sheet} title=${`What ${shortName(machine.name)} does not report`} onClose=${onClose}>
       <div class="list">
         ${items.map(
           (item) => html`
@@ -602,7 +581,7 @@ function NotReportedSheet({ machine, items, technical, onClose }) {
                 <span class="title">${item.title}</span>
                 <span class="sub wrap">${item.sentence}</span>
                 ${technical
-                  ? html`<span class="sub wrap mono">${[item.part, item.reason, item.tech].filter(Boolean).join(' · ')}</span>`
+                  ? html`<span class="sub wrap mono">${[item.part, item.reason, item.tech].filter(Boolean).join(', ')}</span>`
                   : null}
               </span>
             </div>
@@ -618,41 +597,123 @@ function NotReportedSheet({ machine, items, technical, onClose }) {
 
 // ── Rows ──────────────────────────────────────────────────────────────────────────────────────
 
-function OverviewLine({ line, machineName, technical, onOpenDisks }) {
-  if (line.kind === 'link') {
-    return html`
-      <button type="button" class="ov-line ov-more" onClick=${onOpenDisks}>
-        <span class="ov-label">${line.label}</span>
-        <span class="chev" aria-hidden="true">›</span>
-      </button>
-    `;
-  }
-  const samples = line.series ? overviewTraces.get(machineName, line.series, Date.now()) : null;
+function TechLabel({ text }) {
+  return text ? html` <span class="mono dim">${text}</span>` : null;
+}
+
+/** Something the machine is doing: a large figure, its temperature, and the line it is the end of. */
+function LoadDial({ line, samples, windowMs, now, technical }) {
   return html`
-    <div
-      class=${line.amber ? 'ov-line warn' : 'ov-line'}
-      id=${`ov-line-${line.id}`}
-      role="img"
-      aria-label=${line.aria}
-    >
-      <header>
-        <span class="ov-label">
-          ${line.label}
-          ${technical && line.techLabel ? html` <span class="mono dim">${line.techLabel}</span>` : null}
-        </span>
+    <div class=${line.amber ? 'ov-line ov-dial warn' : 'ov-line ov-dial'} id=${`ov-line-${line.id}`} role="img" aria-label=${line.aria}>
+      <span class="ov-label" title=${line.label}>${line.label}<${TechLabel} text=${technical && line.techLabel} /></span>
+      <span class="ov-reading">
         <span class="ov-value">${line.value}</span>
-      </header>
-      ${line.kind === 'trace'
-        ? html`<${Trace} samples=${samples} amber=${line.amber} />`
-        : line.kind === 'bar'
-          ? html`<${Meter} value=${line.pct} level=${line.amber ? 'warn' : ''} ease=${true} />`
-          : null}
-      ${line.tech ? html`<p class="ov-tech">${line.tech}</p>` : null}
+        ${line.aside ? html` <span class="ov-aside">${line.aside}</span>` : null}
+      </span>
+      ${samples ? html`<${Trace} samples=${samples} amber=${line.amber} windowMs=${windowMs} nowMs=${now} />` : null}
+      ${line.tech ? html`<span class="ov-tech">${line.tech}</span>` : null}
     </div>
   `;
 }
 
-function ProgramRow({ prog, cols, canSwipeStop, leaving, onOpen }) {
+/** How full something is, or a plain fact beside it: name, bar and value on one line. */
+function CapacityLine({ line, technical = false }) {
+  const aria = line.aria || `${line.label}, ${line.value}`;
+  return html`
+    <div class=${line.amber || line.look ? 'ov-line ov-full warn' : 'ov-line ov-full'} id=${`ov-line-${line.id}`} role="img" aria-label=${aria}>
+      <span class="ov-label" title=${line.label}>${line.label}<${TechLabel} text=${technical && line.techLabel} /></span>
+      ${Number.isFinite(line.pct)
+        ? html`<${Meter} value=${line.pct} level=${line.amber || line.look ? 'warn' : ''} ease=${true} />`
+        : null}
+      <span class="ov-value">${[line.value, line.aside].filter(Boolean).join(', ')}</span>
+      ${line.note || line.tech
+        ? html`
+            <span class="ov-note">
+              ${line.note || null}${line.tech ? html`<span class="ov-tech">${line.tech}</span>` : null}
+            </span>
+          `
+        : null}
+    </div>
+  `;
+}
+
+/** The readings of a machine: what it is doing above, how full it is below. */
+function Readings({ blocks, machineName, technical, stale, onOpenDisks }) {
+  const lines = blocks.flatMap((b) => b.lines);
+  const isDial = (l) => l.kind === 'trace' || l.id === 'cpu' || l.id.endsWith(':load');
+  const dials = lines.filter(isDial);
+  const rest = lines.filter((l) => !isDial(l));
+  const now = Date.now();
+  const series = dials.map((l) => (l.series ? loadHistory.get(machineName, l.series, now) : null));
+  const windowMs = traceSpan(series, now);
+  return html`
+    <div class=${stale ? 'list ov-rows stale-values' : 'list ov-rows'}>
+      ${dials.length > 0
+        ? html`
+            <div class="ov-dials">
+              ${dials.map(
+                (line, i) => html`
+                  <${LoadDial}
+                    key=${line.id}
+                    line=${line}
+                    samples=${series[i]}
+                    windowMs=${windowMs}
+                    now=${now}
+                    technical=${technical}
+                  />
+                `,
+              )}
+            </div>
+          `
+        : null}
+      ${rest.length > 0
+        ? html`
+            <div class="ov-capacity">
+              ${rest.map((line) =>
+                line.kind === 'link'
+                  ? html`
+                      <button type="button" class="ov-more" key=${line.id} onClick=${onOpenDisks}>
+                        <span class="ov-label">${line.label}</span>
+                        <span class="chev" aria-hidden="true">›</span>
+                      </button>
+                    `
+                  : html`<${CapacityLine} key=${line.id} line=${line} technical=${technical} />`,
+              )}
+            </div>
+          `
+        : null}
+    </div>
+  `;
+}
+
+/** The place the readings will take, while the machine has not answered yet. */
+function ReadingsPlaceholder({ machineName }) {
+  return html`
+    <div class="list ov-waiting">
+      <div class="ov-dials" aria-hidden="true">
+        <div class="ov-line ov-dial">
+          <span class="ov-label">Processor</span>
+          <span class="ov-reading"></span>
+          <${Trace} samples=${[]} />
+        </div>
+      </div>
+      <div class="ov-capacity" aria-hidden="true">
+        ${['Memory', 'Storage'].map(
+          (label) => html`
+            <div class="ov-line ov-full" key=${label}>
+              <span class="ov-label">${label}</span>
+              <${Meter} value=${0} level="" />
+              <span class="ov-value"></span>
+            </div>
+          `,
+        )}
+      </div>
+      <p class="ov-waiting-words" role="status">Checking ${machineName}…</p>
+    </div>
+  `;
+}
+
+function ProgramRow({ prog, cols, sort, canSwipeStop, leaving, onOpen }) {
   const cells = programCells(prog);
   const row = html`
     <button
@@ -660,16 +721,22 @@ function ProgramRow({ prog, cols, canSwipeStop, leaving, onOpen }) {
       class=${leaving ? 'row ov-prog leaving' : 'row ov-prog'}
       onClick=${() => onOpen(prog, 'detail')}
     >
-      <span class="body">
-        <span class="title proc-title">
-          <span class="proc-name">${prog.name}</span>
-          ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
+      <span class="row-pair">
+        <span class="body">
+          <span class="title">
+            <bdi>${prog.name}</bdi>
+            ${prog.count > 1 ? html` <span class="proc-count">× ${prog.count}</span>` : null}
+          </span>
         </span>
-        <span class="sub ov-prog-sub">${prog.primaryText}</span>
+        <span class="ov-figure">${prog.primaryText}</span>
       </span>
-      ${cols.map(
-        (col) => html`<span class="ov-cell" key=${col} data-col=${col}>${cells[col] ?? '--'}</span>`,
-      )}
+      <span class="ov-cells">
+        ${cols.map(
+          (col) => html`
+            <span class=${col === sort ? 'ov-cell sorted' : 'ov-cell'} key=${col} data-col=${col}>${cells[col] ?? ''}</span>
+          `,
+        )}
+      </span>
       <span class="chev" aria-hidden="true">›</span>
     </button>
   `;
@@ -683,6 +750,65 @@ function ProgramRow({ prog, cols, canSwipeStop, leaving, onOpen }) {
   `;
 }
 
+// ── About ────────────────────────────────────────────────────────────────────────────────────
+
+/** What a machine is, as [term, value] pairs; only what it reported, or what was last known. */
+function machineFacts(machine, sys, technical) {
+  const os = sys?.os || null;
+  const family = os?.family || machine.os || null;
+  const system = [os?.name || (family ? osLabel(family) : null), os?.version].filter(Boolean).join(' ');
+  const cores = Number.isFinite(sys?.cpu?.cores) && sys.cpu.cores > 0 ? sys.cpu.cores : null;
+  const cards = reportableGpus(sys).map((gpu) => (typeof gpu.name === 'string' ? gpu.name.trim() : ''))
+    // A chip that is both is one fact.
+    .filter((name) => name && name !== sys?.cpu?.model);
+  const arch = os?.arch || machine.arch || null;
+  return [
+    [technical ? 'cpu' : 'Processor', [sys?.cpu?.model, cores ? `${cores} ${cores === 1 ? 'core' : 'cores'}` : null]],
+    [technical ? 'gpu' : 'Graphics', cards],
+    [
+      technical ? 'system' : 'System',
+      technical ? [system, os?.kernel ? `kernel ${os.kernel}` : null, arch] : [system],
+    ],
+    [
+      technical ? 'legion' : 'Legion',
+      [
+        machine.version
+          ? technical && machine.build
+            ? `${machine.version} (${String(machine.build).slice(0, 12)})`
+            : machine.version
+          : null,
+      ],
+    ],
+  ]
+    .map(([term, parts]) => [term, parts.filter(Boolean).join(', ')])
+    .filter(([, value]) => value);
+}
+
+function AboutSection({ facts, busyWith = [], notReported = null, technical, onOpenNotReported = null }) {
+  if (facts.length === 0 && busyWith.length === 0 && !notReported) return null;
+  return html`
+    <h2 class="label">About</h2>
+    <dl class=${technical ? 'ov-facts mono' : 'ov-facts'}>
+      ${busyWith.length > 0
+        ? html`
+            <dt>${technical ? 'busy' : 'Busy with'}</dt>
+            <dd class="allows-lines">${busyWith.map((line, i) => html`<span key=${i}>${line}</span>`)}</dd>
+          `
+        : null}
+      ${facts.map(([term, value]) => html`<dt key=${`t-${term}`}>${term}</dt><dd key=${`d-${term}`}>${value}</dd>`)}
+    </dl>
+    ${notReported
+      ? html`
+          <button type="button" class="ov-unreported" onClick=${onOpenNotReported}>
+            <span class="ov-unreported-term">Not reported</span>
+            <span class="ov-unreported-words">${notReported}</span>
+            <span class="chev" aria-hidden="true">›</span>
+          </button>
+        `
+      : null}
+  `;
+}
+
 // ── Overview tab ─────────────────────────────────────────────────────────────────────────────
 
 export function OverviewTab({
@@ -693,17 +819,16 @@ export function OverviewTab({
   allowedSet,
   technical,
   wide,
-  hideWideChrome = false,
-  wakePending,
+  away,
   onRegisterRefresh = null,
-  onEnsureAwake,
   onStopJob,
   onRefreshFleet,
   onUpdateMachineSys,
 }) {
   const [, setCapsRev] = useState(0);
   const [liveSys, setLiveSys] = useState(() => machine.sys || null);
-  const [procsState, setProcsState] = useState(null); // { rows, sort, limit }
+  const [procsState, setProcsState] = useLastSaid(lastPrograms, machine.name, null); // { rows, sort, limit, at }
+  const openedAtRef = useRef(0);
   const [procsFailed, setProcsFailed] = useState(false);
   const [liveJobs, setLiveJobs] = useState(null);
   const [power, setPower] = useState(null); // { pending, fetchedAt }
@@ -722,12 +847,12 @@ export function OverviewTab({
   const [leaving, setLeaving] = useState(() => new Set());
   const [twoCol, setTwoCol] = useState(false);
   const [stripShown, setStripShown] = useState(false);
+  const [act, stopNotice] = useAction(technical);
   const pollerRef = useRef(null);
   const rootRef = useRef(null);
   const liveSysRef = useRef(liveSys);
   const liveSysOwnerRef = useRef(machine.name);
   const streaksRef = useRef(streaks);
-  const modeRef = useRef('live');
   const procsParamsRef = useRef({ limit: OVERVIEW_PROCS_LIMIT, sort: 'cpu' });
   const firstPaintRef = useRef(true);
   const on = targetFor(machine.name, nodeInfo?.node);
@@ -742,10 +867,6 @@ export function OverviewTab({
     capsStore.ensure(machine.name).catch(() => {});
     return unsub;
   }, [capsStore, machine?.name, machine?.reachable]);
-
-  useEffect(() => {
-    overviewTraces.touch(machine.name);
-  }, [machine.name]);
 
   useEffect(() => {
     // Values never cross from one machine to another, even if this view is reused for the next.
@@ -778,7 +899,7 @@ export function OverviewTab({
   }, [drawsRows]);
 
   useEffect(() => {
-    setProcsState(null);
+    openedAtRef.current = Date.now();
     setProcsFailed(false);
     setLiveJobs(null);
     setPower(null);
@@ -792,10 +913,7 @@ export function OverviewTab({
     setCatchingUp(false);
     streaksRef.current = new Map();
     setStreaks(streaksRef.current);
-    if (!machine.reachable || !link || !pollable) {
-      publishStatus(machine.name, null);
-      return undefined;
-    }
+    if (!machine.reachable || !link || !pollable) return undefined;
 
     let mounted = true;
     const attention = createAttentionTracker();
@@ -803,8 +921,8 @@ export function OverviewTab({
 
     const call = (tool, args, opts = {}) =>
       capsStore
-        ? capsStore.call(tool, args, { on, ...opts })
-        : link.call(tool, args, { on, signal: opts.signal }).then((value) => ({ value, dropped: [] }));
+        ? callWithTimeout(capsStore, tool, args, { on, ...opts }, READ_TIMEOUT_MS)
+        : callWithTimeout(link, tool, args, { on, signal: opts.signal }, READ_TIMEOUT_MS).then((value) => ({ value, dropped: [] }));
 
     const poller = createOverviewPoller({
       isVisible: () => isForegroundVisible(link),
@@ -813,7 +931,6 @@ export function OverviewTab({
         if (mounted) setStale(nextStale);
       },
       onModeChange(nextMode) {
-        modeRef.current = nextMode;
         if (mounted) setMode(nextMode);
       },
       onCatchUpChange(next) {
@@ -870,7 +987,7 @@ export function OverviewTab({
         let infoOk = false;
         let procsOk = false;
         const at = Date.now();
-        const gapMs = 3 * (modeRef.current === 'relaxed' ? OVERVIEW_RELAXED_MS : OVERVIEW_POLL_MS);
+        const gapMs = 3 * (poller.currentMode() === 'relaxed' ? OVERVIEW_RELAXED_MS : OVERVIEW_POLL_MS);
         settled.forEach((res, i) => {
           const kind = kinds[i];
           if (kind === 'info') {
@@ -883,14 +1000,7 @@ export function OverviewTab({
                 carry: transientParts(reply.unreported, streaksRef.current),
               });
               liveSysRef.current = merged;
-              if (Number.isFinite(reply.cpu?.usage_pct)) {
-                overviewTraces.push(machine.name, 'cpu', at, reply.cpu.usage_pct, gapMs);
-              }
-              (Array.isArray(reply.gpus) ? reply.gpus : []).forEach((gpu, idx) => {
-                if (Number.isFinite(gpu?.utilization_pct)) {
-                  overviewTraces.push(machine.name, gpuSeriesKey(gpu, idx), at, gpu.utilization_pct, gapMs);
-                }
-              });
+              recordLoad(loadHistory, machine.name, reply, { at, gapMs, seen: merged });
               setLiveSys(merged);
               setStreaks(streaksRef.current);
               setInfoError(null);
@@ -901,7 +1011,7 @@ export function OverviewTab({
           } else if (kind === 'procs') {
             if (res.status === 'fulfilled' && Array.isArray(res.value?.value?.procs)) {
               procsOk = true;
-              setProcsState({ rows: res.value.value.procs, sort: params.sort, limit: params.limit });
+              setProcsState({ rows: res.value.value.procs, sort: params.sort, limit: params.limit, at: Date.now() });
               setProcsFailed(false);
               setLeaving(new Set());
             } else if (res.status === 'rejected') {
@@ -934,13 +1044,14 @@ export function OverviewTab({
       unsubInput();
       unsubVis();
       attention.stop();
-      publishStatus(machine.name, null);
     };
   }, [machine.name, machine.reachable, link, capsStore, on, pollable]);
 
   useEffect(() => {
     publishStatus(machine.name, { stale, mode, lastFreshAt, sys: liveSys });
   }, [machine.name, stale, mode, lastFreshAt, liveSys]);
+  // The other tabs show the machine's state too, and nothing keeps these values fresh there.
+  useEffect(() => () => publishStatus(machine.name, null), [machine.name]);
 
   // The All programs sheet asks at once when it opens and when its sort changes.
   useEffect(() => {
@@ -987,67 +1098,29 @@ export function OverviewTab({
   }, []);
 
   const statusNow = useNow(stale && mode !== 'paused', link);
+  // The head of a phone says "Not reachable".
+  const saidWhy = Boolean(useCutOff()) || machine.unanswered;
+  const isHeard = !machine.unanswered;
+  useEffect(() => {
+    if (isHeard && stale) pollerRef.current?.refreshNow({ full: true });
+  }, [isHeard]);
 
-  if (machine.status === 'asking' || machine.asking) {
-    return html`<div class="empty">Checking ${machine.name}…</div>`;
+  const facts = machineFacts(machine, sys, technical);
+
+  if ((machine.status === 'asking' || machine.asking) && !machine.unanswered) {
+    return html`
+      <div class="overview">
+        ${wide ? null : html`<p class="ov-status"></p>`}
+        <${ReadingsPlaceholder} machineName=${machine.name} />
+      </div>
+    `;
   }
 
-  const systemLine = (() => {
-    if (!sys?.os) return null;
-    const name = sys.os.name || (sys.os.family ? osLabel(sys.os.family) : null);
-    const plain = [name, sys.os.version].filter(Boolean).join(' ');
-    if (!technical) return plain || null;
-    return [plain, sys.os.kernel ? `kernel ${sys.os.kernel}` : null, sys.os.arch || null].filter(Boolean).join(' · ');
-  })();
-  const legionVersion = machine.version || null;
-
-  if (!machine.reachable) {
-    const sub = formatMachineDetailSubtitle(machine, Date.now(), { wakePending });
-    const canWake = !wakePending && machine.canWake && allowedSet?.has('power.wake');
+  if (away) {
     return html`
-      <div>
-        <div class="notice">
-          <strong>${wakePending ? `${machine.name} is waking up.` : `${machine.name} is off.`}</strong>
-          <span>
-            ${wakePending
-              ? sub
-              : `${sub !== 'Off' ? `${sub}. ` : ''}${
-                  canWake
-                    ? 'You can switch it on from here.'
-                    : machine.canWake
-                      ? 'This device is not allowed to wake machines.'
-                      : 'Wake-on-LAN is not set up for this machine.'
-                }`}
-          </span>
-        </div>
-        ${canWake
-          ? html`
-              <div class="actions">
-                <button
-                  type="button"
-                  class="btn primary"
-                  onClick=${() => {
-                    if (onEnsureAwake) {
-                      onEnsureAwake(machine, { kind: 'wake', immediate: true, forgettable: true });
-                    }
-                  }}
-                >
-                  Wake ${machine.name}
-                </button>
-              </div>
-            `
-          : null}
-        ${systemLine || legionVersion
-          ? html`
-              <p class="label">About</p>
-              <div class="list">
-                <dl class=${technical ? 'kv' : 'kv plain'}>
-                  ${systemLine ? html`<dt>${technical ? 'system' : 'System'}</dt><dd>${systemLine}</dd>` : null}
-                  ${legionVersion ? html`<dt>${technical ? 'legion' : 'Legion'}</dt><dd>${legionVersion}</dd>` : null}
-                </dl>
-              </div>
-            `
-          : null}
+      <div class="overview">
+        ${away}
+        <${AboutSection} facts=${facts} technical=${technical} />
       </div>
     `;
   }
@@ -1055,8 +1128,12 @@ export function OverviewTab({
   const capsEntry = capsStore && machine?.name ? capsStore.get(machine.name) : null;
   const missingFeatures = capsStore && machine?.name ? capsStore.missingFeatures(machine.name) : [];
   const canKill = access.kill && access.killTargets;
-  const showPrograms = access.procsDenied || (access.procs && access.groupProcs);
   const procRows = procsState?.rows || null;
+  const isFromBefore = procsState?.at < openedAtRef.current && Date.now() - procsState.at > OLD_ROWS_MS;
+  // They have their place from the start, so that what stands below it is not moved by an answer.
+  const showPrograms =
+    access.procsDenied ||
+    ((access.known ? access.procs && access.groupProcs : !capsError) && Boolean(sys || procRows || !infoError));
   const tableOrder = twoCol;
   let busyPrograms = selectBusyPrograms(procRows || [], sys, { order: 'figure' });
   if (tableOrder) {
@@ -1076,25 +1153,24 @@ export function OverviewTab({
     : [];
   const jobsSource = !access.known ? snapshotJobs : access.jobs ? liveJobs ?? snapshotJobs : [];
   const unreported = describeUnreported(sys, { machine: machine.name, timedOutStreaks: streaks });
-  const notReportedLine = formatNotReportedLine(unreported, machine.name);
-  const pendingText = power?.pending
-    ? formatPendingPower(power.pending, { fetchedAt: power.fetchedAt, nowMs: Date.now() })
-    : null;
+  const notReportedLine = sys && !access.infoDenied ? formatNotReportedLine(unreported) : null;
+  // Both read it, each at its own times. The later answer counts.
+  const powerAt = Math.max(power?.fetchedAt || 0, machine.power?.at || 0);
+  const pendingPower = powerAt === power?.fetchedAt ? power.pending : machine.power?.pending;
+  const pendingText = pendingPower ? formatPendingPower(pendingPower, { fetchedAt: powerAt, nowMs: Date.now() }) : null;
 
   const paused = mode === 'paused';
   const showStale = stale && !paused;
   // A sealed connection refused is about the route, not the machine: say so even over cached values.
   const sealError = [infoError, capsError].find((e) => e && isSealRefusal(e)) || null;
   // Paused, stale, or catching up after a pause: the values on screen are old until an answer comes.
-  const dimValues = showStale || paused || catchingUp ? ' stale-values' : '';
-  const busyReasonLines = formatBusyReasonLines(machine.busyReasons);
-  const uptime = Number.isFinite(sys?.uptime_s) ? formatFriendlyUptime(sys.uptime_s) : '';
-  const splitLabel = wide && hideWideChrome;
-  const statusLine = paused
-    ? `Paused. ${isTouchDevice() ? 'Tap' : 'Click'} to update.`
-    : showStale
-      ? formatStaleLine(lastFreshAt || null, statusNow)
-      : null;
+  const oldValues = showStale || paused || catchingUp;
+  // Jobs have their own list; what else keeps the machine busy is a fact about it.
+  const busyWith = (Array.isArray(machine.busyReasons) ? machine.busyReasons : [])
+    .filter((reason) => reason?.source !== 'job' || jobsSource.length === 0)
+    .map(technical ? formatBusyReasonLine : busyReasonLabel)
+    .filter(Boolean);
+  const statusLine = paused ? pausedWords() : showStale && sys ? formatStaleLine(machineHeardAt(machine, { freshAt: lastFreshAt }), statusNow, { saidWhy }) : null;
 
   function openProgram(prog, startAt = 'detail') {
     setSelected({ prog, startAt });
@@ -1120,9 +1196,7 @@ export function OverviewTab({
   }
 
   const nowSection = html`
-    ${statusLine && !splitLabel
-      ? html`<p class="ov-status" role="status">${statusLine}</p>`
-      : null}
+    ${wide ? null : html`<p class="ov-status" role=${statusLine ? 'status' : undefined}>${statusLine}</p>`}
     ${stripText
       ? html`
           <button
@@ -1138,7 +1212,6 @@ export function OverviewTab({
               </svg>
             </span>
             <span class="ov-strip-text">${stripText}</span>
-            <span class="chev" aria-hidden="true">›</span>
           </button>
         `
       : null}
@@ -1163,58 +1236,30 @@ export function OverviewTab({
         `
       : blocks.length > 0
         ? html`
-            ${!splitLabel ? html`<p class="label">Now</p>` : null}
-            <div class=${`list ov-rows${dimValues}`}>
-              ${blocks.map(
-                (block) => html`
-                  <div class="gauge ov-block" key=${block.id}>
-                    ${block.lines.map(
-                      (line) => html`
-                        <${OverviewLine}
-                          key=${line.id}
-                          line=${line}
-                          machineName=${machine.name}
-                          technical=${technical}
-                          onOpenDisks=${() => setSheet('disks')}
-                        />
-                      `,
-                    )}
-                  </div>
-                `,
-              )}
-            </div>
+            <${Readings}
+              blocks=${blocks}
+              machineName=${machine.name}
+              technical=${technical}
+              stale=${oldValues}
+              onOpenDisks=${() => setSheet('disks')}
+            />
           `
-        : (infoError || capsError) && !sys
-          ? html`<${Notice} error=${infoError || capsError} technical=${technical} />`
-          : !sys
-            ? html`
-                ${!splitLabel ? html`<p class="label">Now</p>` : null}
-                <div class="empty">Checking ${machine.name}…</div>
-              `
-            : null}
-    ${notReportedLine && sys && !access.infoDenied
-      ? html`
-          <button type="button" class="ov-unreported" onClick=${() => setSheet('unreported')}>
-            <span>${notReportedLine}</span>
-            <span class="chev" aria-hidden="true">›</span>
-          </button>
-        `
-      : null}
+        : sys
+          ? null
+          : infoError || capsError
+            ? html`<${UnreadNotice} error=${infoError || capsError} technical=${technical} alone=${true} onRetry=${() => pollerRef.current?.refreshNow({ full: true })} />`
+            : html`<${ReadingsPlaceholder} machineName=${machine.name} />`}
   `;
 
   const programsSection = showPrograms
     ? html`
-        <p class="label ov-using-label">Using it now</p>
+        <h2 class=${access.known ? 'label ov-using-label' : 'label ov-using-label late'}>Using it now</h2>
         ${access.procsDenied
           ? html`
-              <div class="list">
-                <div class="row off">
-                  <span class="body"><span class="sub">This device may not see what is running on ${machine.name}.</span></span>
-                </div>
-              </div>
+              <p class="ov-nothing">This device may not see what is running on ${machine.name}.</p>
             `
           : html`
-              <div class=${`list ov-programs${procsFailed || paused || catchingUp ? ' stale-values' : ''}`}>
+              <div class=${`list ov-programs${procsFailed || paused || catchingUp || isFromBefore ? ' stale-values' : ''}`}>
                 ${procRows !== null && busyPrograms.length > 0
                   ? html`
                       <div class="ov-thead" role="presentation">
@@ -1234,28 +1279,20 @@ export function OverviewTab({
                             </button>
                           `,
                         )}
-                        <span class="chev" aria-hidden="true"></span>
                       </div>
                     `
                   : null}
                 ${procRows === null
-                  ? html`
-                      <div class="row off">
-                        <span class="body"><span class="sub">Checking…</span></span>
-                      </div>
-                    `
+                  ? html`<p class="ov-nothing late">${procsFailed ? 'This could not be read.' : sys ? 'Checking…' : '\u00a0'}</p>`
                   : busyPrograms.length === 0
-                    ? html`
-                        <div class="row off">
-                          <span class="body"><span class="sub">Nothing much is running.</span></span>
-                        </div>
-                      `
+                    ? html`<p class="ov-nothing">Nothing much is running.</p>`
                     : busyPrograms.map(
                         (prog) => html`
                           <${ProgramRow}
                             key=${programKey(prog)}
                             prog=${prog}
                             cols=${cols}
+                            sort=${tableSort}
                             leaving=${leaving.has(programKey(prog))}
                             canSwipeStop=${!wide && canKill && !prog.protection && stopSnapshot(prog).targets.length > 0}
                             onOpen=${openProgram}
@@ -1275,11 +1312,14 @@ export function OverviewTab({
       `
     : null;
 
+  // The programs above it are given a moment, so that a Stop is not pushed from under a finger.
+  const waitsForPrograms = showPrograms && !access.procsDenied && procRows === null && !procsFailed;
   const jobsSection =
-    jobsSource.length > 0
+    jobsSource.length > 0 || stopNotice
       ? html`
-          <p class="label">Running now</p>
-          <div class="list">
+          <h2 class=${waitsForPrograms ? 'label late' : 'label'}>Running now</h2>
+          ${stopNotice}
+          <div class=${waitsForPrograms ? 'list late' : 'list'}>
             ${jobsSource.map(
               (job) => html`
                 <${ActivityRow}
@@ -1294,40 +1334,15 @@ export function OverviewTab({
                   includeMachine=${false}
                   technical=${technical}
                   canCancel=${access.cancel}
-                  onStop=${async (j) => {
-                    await onStopJob(j);
-                    pollerRef.current?.refreshNow({ full: true });
-                  }}
+                  hasTwin=${jobsSource.some((other) => other.id !== job.id && jobTitle(other, technical) === jobTitle(job, technical))}
+                  onStop=${(j) =>
+                    act(async () => {
+                      await onStopJob(j);
+                      pollerRef.current?.refreshNow({ full: true });
+                    }, stoppingJob(j, machine.name, technical))}
                 />
               `,
             )}
-          </div>
-        `
-      : null;
-
-  const aboutSection =
-    systemLine || legionVersion || uptime || busyReasonLines.length > 0
-      ? html`
-          <p class="label">About</p>
-          <div class="list">
-            <dl class=${technical ? 'kv' : 'kv plain'}>
-              ${systemLine ? html`<dt>${technical ? 'system' : 'System'}</dt><dd>${systemLine}</dd>` : null}
-              ${legionVersion
-                ? html`
-                    <dt>${technical ? 'legion' : 'Legion'}</dt>
-                    <dd>${technical && machine.build ? `${legionVersion} (${String(machine.build).slice(0, 12)})` : legionVersion}</dd>
-                  `
-                : null}
-              ${uptime ? html`<dt>${technical ? 'up' : 'On for'}</dt><dd>${uptime}</dd>` : null}
-              ${busyReasonLines.length > 0
-                ? html`
-                    <dt>${technical ? 'busy' : 'Busy'}</dt>
-                    <dd class="allows-lines">
-                      ${busyReasonLines.map((line, i) => html`<span key=${i}>${line}</span>`)}
-                    </dd>
-                  `
-                : null}
-            </dl>
           </div>
         `
       : null;
@@ -1354,7 +1369,16 @@ export function OverviewTab({
       <div class="ov-wrap">
         <div class=${showPrograms ? 'ov-grid has-programs' : 'ov-grid'}>
           <div class="ov-col ov-col-now">${nowSection}</div>
-          <div class="ov-col ov-col-side">${programsSection}${jobsSection}${aboutSection}</div>
+          <div class="ov-col ov-col-side">${programsSection}${jobsSection}</div>
+          <div class="ov-col ov-col-about">
+            <${AboutSection}
+              facts=${facts}
+              busyWith=${wide && !technical ? [] : busyWith}
+              notReported=${notReportedLine}
+              technical=${technical}
+              onOpenNotReported=${() => setSheet('unreported')}
+            />
+          </div>
         </div>
       </div>
 
@@ -1379,6 +1403,7 @@ export function OverviewTab({
           ? html`
               <${AllProgramsSheet}
                 procs=${procsState ? procsState.rows : null}
+                limit=${procsState?.limit}
                 sys=${sys}
                 sort=${allSort}
                 sorts=${sorts}

@@ -16,13 +16,38 @@ use legion_sync::{
 };
 use legion_xfer::{Hash, Timestamp};
 
-pub fn scratch() -> tempfile::TempDir {
-    let base = PathBuf::from(std::env::var("HOME").unwrap()).join(".cache/legion-sync-tests");
+/// A folder on the real disk whose sync folders and indexes do not wait for flushes: nothing in
+/// these tests cuts the power, and waiting was nearly all they did on a slow disk. What must reach
+/// the disk is held by the durability audit, the power-loss simulator and `real_disk.rs`.
+pub struct Scratch {
+    dir: tempfile::TempDir,
+    _skip: legion_sync::testing::SkipDiskFlushes,
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = tempfile::TempDir;
+    fn deref(&self) -> &Self::Target {
+        &self.dir
+    }
+}
+
+pub fn scratch() -> Scratch {
+    // On a real disk, which the temporary directory of a Unix system may not be. Windows has it on
+    // one, and only there CI's machines have a disk that is not slow.
+    let base = if cfg!(windows) {
+        std::env::temp_dir()
+    } else {
+        PathBuf::from(std::env::var("HOME").unwrap()).join(".cache")
+    }
+    .join("legion-sync-tests");
     fs::create_dir_all(&base).unwrap();
-    tempfile::Builder::new()
-        .prefix("t")
-        .tempdir_in(base)
-        .unwrap()
+    Scratch {
+        dir: tempfile::Builder::new()
+            .prefix("t")
+            .tempdir_in(base)
+            .unwrap(),
+        _skip: legion_sync::testing::skip_disk_flushes(),
+    }
 }
 
 pub struct EnginePeer<'a, F: SyncFs, S: IndexStore> {
@@ -108,6 +133,7 @@ pub struct HookFs {
     pub log: RefCell<Vec<String>>,
     pub no_exchange: bool,
     pub force_local_staging: bool,
+    pub free_space: Option<u64>,
     pub no_replace_backup: bool,
     pub simulate_replace_with_backup: bool,
     pub capabilities_override: Option<FsCapabilities>,
@@ -123,6 +149,7 @@ impl HookFs {
             log: RefCell::new(Vec::new()),
             no_exchange: false,
             force_local_staging: false,
+            free_space: None,
             no_replace_backup: false,
             simulate_replace_with_backup: false,
             capabilities_override: None,
@@ -421,7 +448,7 @@ impl SyncFs for HookFs {
     }
     fn available_space_for(&self, rel_path: &str) -> legion_sync::Result<Option<u64>> {
         self.w("available_space_for", rel_path, |f| {
-            f.available_space_for(rel_path)
+            Ok(self.free_space.or(f.available_space_for(rel_path)?))
         })
     }
     fn needs_local_staging(&self, rel_path: &str) -> legion_sync::Result<bool> {

@@ -110,6 +110,9 @@ function toUtf8Bytes(text) {
   return out;
 }
 
+/** What the largest code here holds. */
+export const MAX_QR_BYTES = 858;
+
 function chooseVersion(byteLen) {
   for (let v = 1; v < VERSION_L.length; v += 1) {
     const [, , g1b, g1d, g2b, g2d] = VERSION_L[v];

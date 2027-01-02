@@ -7,10 +7,12 @@ import {
   parseRoute,
   ROOT_SECTIONS,
   routeHref,
+  filesRouteOf,
+  scrollPlace,
 } from '../route.js';
 
-test('ROOT_SECTIONS includes the four top-level tabs in order', () => {
-  assert.deepEqual(ROOT_SECTIONS, ['machines', 'files', 'activity', 'actions']);
+test('ROOT_SECTIONS includes the three top-level places in order', () => {
+  assert.deepEqual(ROOT_SECTIONS, ['machines', 'files', 'activity']);
 });
 
 test('extractHashToken reads #token= once and clears it', () => {
@@ -43,9 +45,9 @@ test('parseRoute and routeHref round-trip all v2 views', () => {
       '#/machines/tower/command',
     ],
     [
-      '#/machines/tower/more',
-      { section: 'machines', machine: 'tower', tab: 'more', jobId: null },
-      '#/machines/tower/more',
+      '#/machines/tower/power',
+      { section: 'machines', machine: 'tower', tab: 'overview', jobId: null, power: true },
+      '#/machines/tower/power',
     ],
     [
       '#/machines/tower/activity/abc-1',
@@ -63,6 +65,11 @@ test('parseRoute and routeHref round-trip all v2 views', () => {
       '#/actions/sleep',
       { section: 'actions', allTools: false, tool: null, action: 'sleep' },
       '#/actions/sleep',
+    ],
+    [
+      '#/actions/history/studio%20one',
+      { section: 'actions', allTools: false, tool: null, action: 'history', item: 'studio one' },
+      '#/actions/history/studio%20one',
     ],
     [
       '#/actions/all',
@@ -96,6 +103,28 @@ test('parseRoute and routeHref round-trip all v2 views', () => {
     assert.deepEqual(parsed, expected, hash);
     assert.equal(routeHref(parsed), href, hash);
   }
+});
+
+test('a link to the former More page opens the machine', () => {
+  assert.equal(routeHref(parseRoute('#/machines/tower/more')), '#/machines/tower');
+});
+
+test('each place keeps its own scroll position', () => {
+  const place = (hash) => scrollPlace(parseRoute(hash));
+  assert.notEqual(place('#/machines/tower'), place('#/machines/tower/services'));
+  assert.notEqual(place('#/machines/tower'), place('#/machines/pi'));
+  assert.equal(place('#/machines/tower/power'), place('#/machines/tower'), 'The power menu is not a place');
+  assert.equal(place('#/machines/tower/command'), null, 'Command output follows its last line');
+  assert.equal(place('#/files/tower/~'), null, 'A folder keeps its own position');
+});
+
+test('the Files tab of a machine shows the folder Files opens for that machine', () => {
+  const shown = (hash) => filesRouteOf(parseRoute(hash));
+  const tab = shown('#/machines/tower/files');
+  assert.equal(routeHref(tab), '#/files/tower/~');
+  assert.deepEqual(shown('#/files/tower//home/me/docs'), parseRoute('#/files/tower//home/me/docs'));
+  assert.equal(shown('#/machines/tower/command'), null);
+  assert.equal(shown('#/activity'), null);
 });
 
 test('Files routes encode and decode every path shape safely', () => {

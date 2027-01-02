@@ -518,7 +518,7 @@ test('folder queue keeps same kind in folder sort order and music prev restarts 
 test('music display uses tags, omits missing artist/album parts, and never outputs Unknown artist', () => {
   assert.deepEqual(
     formatMusicDisplay({ title: 'Morning Light', artist: 'Klara', album: 'Early Hours' }, '01.flac'),
-    { title: 'Morning Light', subtitle: 'Klara · Early Hours' },
+    { title: 'Morning Light', subtitle: 'Klara, Early Hours' },
   );
   assert.deepEqual(
     formatMusicDisplay({ title: 'Sketch', artist: 'Klara' }, '03.ogg'),
@@ -1806,6 +1806,15 @@ test('reopening a track shares pending tags, but switching tracks cancels them a
   calls[2].resolve({ results: [{ path: '/b.wav', ok: { title: 'New', cover: false } }] });
   await Promise.resolve();
   assert.equal(ctrl.getState().tags.title, 'New');
+});
+
+test('a playing song keeps what its machine can do while that is asked again', (t) => {
+  const ctrl = createMusicController({ storage: createMemoryStorage(), link: { contentUrl: async ({ path }) => ({ url: path }) } });
+  t.after(() => ctrl.dispose());
+  const caps = { known: true, hasContentUrl: true };
+  ctrl.openTrack({ machine: 'tower', path: '/a.wav', caps });
+  ctrl.openTrack({ machine: 'tower', path: '/a.wav', caps: { known: false } });
+  assert.equal(ctrl.getState().caps, caps);
 });
 
 test('createMusicController preserves started playback when loadedmetadata fires late, and respects explicit pause while loading', async () => {

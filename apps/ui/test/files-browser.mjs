@@ -7,7 +7,9 @@ import path from 'node:path';
 import { SAMPLE_PNG_BASE64, SAMPLE_VIDEO_WEBM_BASE64 } from '../link/mock-media.js';
 import {
   browserTest,
+  holdAnswer,
   launchBrowser,
+  letAnswer,
   seekAndWait,
   setTheme,
   startStaticUiServer,
@@ -63,30 +65,49 @@ async function assertNoToolNames(page, label) {
   assert.deepEqual(matches, [], `Tool name(s) leaked in plain mode (${label}): ${matches.join(', ')}`);
 }
 
-browserTest(
-  'Files tab: history back, deep reload, viewer & video seek, selection & Send to, search, star/pin, sync, and transfers',
-  { timeout: 120_000 },
-  async (_t, tracker) => {
+/** One part of the Files tab in a context of its own, with no console or page error at the end. */
+function filesTabTest(name, viewport, run) {
+  browserTest(`Files tab: ${name}`, { timeout: 120_000 }, async (_t, tracker) => {
     const server = await startStaticUiServer();
     const browser = await launchBrowser({ autoplay: true });
     const consoleErrors = [];
     const pageErrors = [];
 
     try {
-      const ctx = await browser.newContext({
-        viewport: { width: 390, height: 844 },
-        colorScheme: 'dark',
-      });
+      const ctx = await browser.newContext({ viewport, colorScheme: 'dark' });
       const page = tracker.attach(await ctx.newPage(), {
-        label: 'phone',
+        label: `${viewport.width}x${viewport.height}`,
         collectConsole: consoleErrors,
         collectPage: pageErrors,
       });
+      await run({ server, page, tracker });
+      await ctx.close();
+      assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('\n')}`);
+      assert.deepEqual(consoleErrors, [], `Console/CSP errors: ${consoleErrors.join('\n')}`);
+    } finally {
+      await browser.close();
+      await server.stop();
+    }
+  });
+}
 
+const PHONE = { width: 390, height: 844 };
+
+/** Opens Holiday, which defaults to a grid, as a list. */
+async function openHolidayAsList(page, server) {
+  await page.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday`, { waitUntil: 'domcontentloaded' });
+  await page.locator('.dock button[aria-label="Show as list"]').click();
+  await page.locator('.list a.row', { hasText: 'IMG_2041.jpg' }).waitFor();
+}
+
+filesTabTest(
+  'first screen, three folders deep and back, and a reload on a deep address',
+  PHONE,
+  async ({ server, page }) => {
     // 1. Start on Machines, open Files 4th tab, inspect Files first screen.
     await page.goto(`${server.url}/?mock#/machines`, { waitUntil: 'domcontentloaded' });
     await page.getByText('3 are on, 2 are off').waitFor();
-    assert.equal(await page.locator('nav.nav a').count(), 4);
+    assert.equal(await page.locator('nav.nav a').count(), 3);
     await page.locator('nav.nav a', { hasText: 'Files' }).click();
     await page.locator('header.top h1', { hasText: 'Files' }).waitFor();
     await page.getByText('Pinned').waitFor();
@@ -139,6 +160,14 @@ browserTest(
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.locator('header.top h1', { hasText: 'Holiday' }).waitFor();
     await page.locator('.list a.row', { hasText: 'IMG_2041.jpg' }).waitFor();
+  },
+);
+
+filesTabTest(
+  'viewer pictures, video seek, unplayable video, PDF, sound and long names',
+  PHONE,
+  async ({ server, page, tracker }) => {
+    await openHolidayAsList(page, server);
 
     // 5. Open a picture and swipe to the next picture in the current sort order.
     await page.locator('.list a.row', { hasText: 'IMG_2041.jpg' }).click();
@@ -187,7 +216,7 @@ browserTest(
       'unplayable video message',
     );
     await page.locator('.viewer').getByRole('button', { name: 'Open in another app' }).waitFor();
-    await page.locator('.viewer').getByRole('button', { name: 'Download to this phone' }).waitFor();
+    await page.locator('.viewer').getByRole('button', { name: 'Download', exact: true }).waitFor();
     await maybeFilesShot(page, '06-viewer-unsupported', { alsoLight: true });
     await page.locator('.viewer-top button[aria-label="Close"]').click();
     await page.locator('.viewer').waitFor({ state: 'hidden' });
@@ -196,10 +225,10 @@ browserTest(
     tracker.setStep('verify PDF non-inline view');
     await page.locator('.list a.row', { hasText: 'Tickets.pdf' }).click();
     await page.locator('.viewer .said strong', { hasText: 'Tickets.pdf' }).waitFor();
-    await page.locator('.viewer .said', { hasText: 'Document · 310 KB' }).waitFor();
+    await page.locator('.viewer .said', { hasText: 'Document, 310 KB' }).waitFor();
     assert.equal(await page.locator('.viewer iframe, .viewer embed, .viewer object').count(), 0);
     await page.locator('.viewer').getByRole('button', { name: 'Open in another app' }).waitFor();
-    await page.locator('.viewer').getByRole('button', { name: 'Download to this phone' }).waitFor();
+    await page.locator('.viewer').getByRole('button', { name: 'Download', exact: true }).waitFor();
     await page.locator('.viewer-top button[aria-label="Close"]').click();
     await page.locator('.viewer').waitFor({ state: 'hidden' });
 
@@ -275,10 +304,17 @@ browserTest(
     await page.locator('.viewer').waitFor();
     await page.locator('.viewer-top button[aria-label="Close"]').click();
     await page.locator('.viewer').waitFor({ state: 'hidden' });
+  },
+);
+
+filesTabTest(
+  'selection, Send to, star, pin and search',
+  PHONE,
+  async ({ server, page, tracker }) => {
+    await openHolidayAsList(page, server);
 
     // 10. Select files + folder: size hidden when a folder is selected, shown when only sized files are selected.
-    await page.locator('.dock button[aria-label="More"]').click();
-    await page.locator('.sheet button.row', { hasText: 'Select' }).click();
+    await page.locator('.folder-select').click();
     await page.locator('.list a.row', { hasText: 'Raw' }).click();
     await page.locator('.list a.row', { hasText: 'Arrival.mp4' }).click();
     await page.locator('header.top h1', { hasText: '2 selected' }).waitFor();
@@ -304,11 +340,11 @@ browserTest(
     await maybeFilesShot(page, '07-sheet-send-to', { alsoLight: true });
 
     // Wake an off machine (`laptop`) right inside Send to via the shared wake sheet: shows
-    // "Then: send 2 items to laptop", keeps Send to open underneath, and selects laptop once awake.
+    // "Then: choose laptop", keeps Send to open underneath, and selects laptop once awake.
     await sendSheet.locator('.row', { hasText: 'laptop' }).getByRole('button', { name: 'Wake' }).click();
-    const wakePrompt = page.locator('.sheet', { hasText: 'laptop is off.' });
+    const wakePrompt = page.locator('.sheet', { hasText: 'laptop is off' });
     await wakePrompt.waitFor();
-    await wakePrompt.getByText('Then: send 2 items to laptop').waitFor();
+    await wakePrompt.getByText('Then: choose laptop', { exact: true }).waitFor();
     await wakePrompt.getByRole('button', { name: 'Wake it and continue' }).click();
     const wakingSheet = page.locator('.sheet', { hasText: 'Waking laptop…' });
     await tracker.waitForLocator(wakingSheet, 'Waking laptop sheet visible');
@@ -320,13 +356,13 @@ browserTest(
 
     // Send to sheet offers only Copy when sending to another machine (no Move button).
     assert.equal(
-      await sendSheet.getByRole('button', { name: 'Move', exact: true }).count(),
+      await sendSheet.getByRole('radio', { name: 'Move', exact: true }).count(),
       0,
       'Cross-machine Send to must offer only Copy when move capability is absent',
     );
     await sendSheet.locator('button[role="radio"]', { hasText: 'pi' }).click();
     assert.equal(
-      await sendSheet.getByRole('button', { name: 'Move', exact: true }).count(),
+      await sendSheet.getByRole('radio', { name: 'Move', exact: true }).count(),
       0,
       'Cross-machine Send to must offer only Copy when move capability is absent',
     );
@@ -334,7 +370,7 @@ browserTest(
     await sendSheet.waitFor({ state: 'hidden' });
     // Non-blocking toast confirms transfer started while user remains free to browse (no em-dash).
     const copyToast = page.locator('.toast-banner', {
-      hasText: 'Copying 2 items to pi. Watch progress in Activity.',
+      hasText: 'Copying 2 items to pi.',
     });
     await copyToast.waitFor();
     assert.ok(!(await copyToast.innerText()).includes('—'), 'Toast wording must not contain an em-dash');
@@ -381,18 +417,25 @@ browserTest(
 
     // 12b. Search with nothing found offers Clear filters when filters are active.
     await page.locator('.dock input[type="search"]').fill('zzzz_nonexistent_query');
-    await page.getByText('Nothing found. Try a shorter word or fewer filters.').waitFor();
+    await page.getByText('Nothing found. Hidden files were not searched.').waitFor();
     await page.getByRole('button', { name: 'Clear filters' }).click();
     assert.equal(await page.locator('.filters button[aria-pressed="true"]').count(), 0);
+  },
+);
 
+filesTabTest(
+  'a synced folder, empty and denied folders, and the text viewer',
+  PHONE,
+  async ({ server, page, tracker }) => {
     // 13. Kept in sync folder screen.
     await page.goto(`${server.url}/?mock#/files/@sync/sync-camera`, { waitUntil: 'domcontentloaded' });
     await page.locator('header.top h1', { hasText: 'Camera' }).waitFor();
-    await page.getByText('Getting 3 files · 410 MB left').waitFor();
-    await page.getByText('1 file has two versions').waitFor();
-    await page.getByText('6 deleted files · kept for 30 days').waitFor();
-    // Only the actively syncing copy (`studio`) has an amber dot.
-    assert.equal(await page.locator('.dot.busy').count(), 1);
+    await page.getByText('Getting 3 files, 410 MB left').waitFor();
+    await page.locator('.list button.row', { hasText: '1 file has two versions' }).waitFor();
+    await page.locator('.list button.row', { hasText: '6 deleted files' }).getByText('Kept for 30 days').waitFor();
+    // Amber means "needs a look": the file with two versions, and the copy that is still syncing.
+    assert.equal(await page.locator('button.row .dot.look').count(), 1);
+    assert.equal(await page.locator('a.row .dot.busy').count(), 1);
     await assertNoToolNames(page, 'sync folder');
     await maybeFilesShot(page, '10-sync-folder', { alsoLight: true });
 
@@ -400,26 +443,29 @@ browserTest(
     await page.goto(`${server.url}/?mock#/files/studio//home/me/Pictures/Camera`, { waitUntil: 'domcontentloaded' });
     await page.locator('.list a.row', { hasText: 'PXL_1003.jpg' }).click();
     await page.locator('.viewer-top .name', { hasText: 'PXL_1003.jpg' }).waitFor();
-    const singlePicSub = await page.locator('.viewer-top .name small').innerText();
-    assert.ok(!singlePicSub.includes('1 of 1'), `Viewer must omit "1 of 1", got: ${singlePicSub}`);
+    const singlePicHead = await page.locator('.viewer-top').innerText();
+    assert.ok(!singlePicHead.includes('1 of 1'), `Viewer must omit "1 of 1", got: ${singlePicHead}`);
+    assert.equal(await page.locator('.viewer-top .name small').count(), 0);
     await page.locator('.viewer-top button[aria-label="Close"]').click();
 
     // 13c. Empty folder & denied folder states with helpful actions.
     await page.goto(`${server.url}/?mock#/files/tower//home/me/Documents/Empty`, { waitUntil: 'domcontentloaded' });
-    await page.getByText('This folder is empty.').waitFor();
+    await page.getByText('Nothing here. Hidden files are not shown.').waitFor();
     await page.getByRole('button', { name: 'New folder' }).waitFor();
     await page.goto(`${server.url}/?mock#/files/tower//home/me/Private`, { waitUntil: 'domcontentloaded' });
     await page.getByText("You're not allowed to open this folder.").waitFor();
     await page.getByRole('button', { name: 'Back to Files' }).waitFor();
 
-    // 14. Text viewer with 128 KiB chunk, "Showing X of Y", remembered "Wrap lines" toggle, and Load more.
+    // 14. Text viewer with 128 KiB chunk, its size, remembered "Wrap lines" toggle, and Load more.
     await page.goto(`${server.url}/?mock#/files/tower//home/me/Documents`, { waitUntil: 'domcontentloaded' });
     // Broken thumbnail stays silently as the kind icon without errors.
     await page.locator('.list a.row', { hasText: 'broken-preview.jpg' }).waitFor();
     await page.locator('.list a.row', { hasText: 'long-log.txt' }).click();
     await page.locator('.viewer pre.viewer-text').waitFor();
-    await page.locator('.viewer-text-bar', { hasText: /Showing \d+(\.\d+)? [KM]B of/ }).waitFor();
-    const wrapBtn = page.locator('.viewer-text-bar button', { hasText: 'Wrap lines' });
+    await page.locator('.viewer-text-bar .reader-percent.partial', { hasText: /^\d+%\s+of \d+(\.\d+)? [KM]B$/ }).waitFor();
+    const textSettings = page.locator('.viewer-top button[aria-label="Text settings"]');
+    const wrapBtn = page.locator('.viewer-text-tools button', { hasText: 'Wrap lines' });
+    await textSettings.click();
     assert.equal(await wrapBtn.getAttribute('aria-pressed'), 'true');
     await maybeFilesShot(page, '16-viewer-text', { alsoLight: true });
     await wrapBtn.click();
@@ -439,13 +485,73 @@ browserTest(
     // A wide log must not force prose offscreen. Each preference survives reopening.
     await page.locator('.list a.row', { hasText: 'README.md' }).click();
     await page.locator('.viewer pre.viewer-text.prose').waitFor();
+    if (!(await wrapBtn.isVisible())) await textSettings.click();
     assert.equal(await wrapBtn.getAttribute('aria-pressed'), 'true');
     await page.locator('.viewer-top button[aria-label="Close"]').click();
     await page.locator('.list a.row', { hasText: 'long-log.txt' }).click();
     await page.locator('.viewer pre.viewer-text.nowrap').waitFor();
-    await page.locator('.viewer-text-bar button', { hasText: 'Wrap lines' }).click(); // restore default wrap
+    if (!(await wrapBtn.isVisible())) await textSettings.click();
+    await wrapBtn.click(); // restore default wrap
     await page.locator('.viewer-top button[aria-label="Close"]').click();
+  },
+);
 
+filesTabTest(
+  'a tap counts although the row settles under the finger',
+  PHONE,
+  async ({ server, page, tracker }) => {
+    // A name that comes into an open folder is fitted in the next frame, so without one it stays as it is first shown.
+    await page.addInitScript(() => {
+      const next = window.requestAnimationFrame.bind(window);
+      let held = null;
+      window.requestAnimationFrame = (run) => (held ? held.push(run) && -1 : next(run));
+      window.holdFrames = () => (held = []);
+      window.releaseFrames = () => {
+        const runs = held;
+        held = null;
+        runs.forEach(next);
+      };
+    });
+    await page.goto(`${server.url}/?mock#/files/tower//home/me/Documents`, { waitUntil: 'domcontentloaded' });
+    await tracker.waitForLocator(page.locator('.list a.row .fn-slot[data-fn-ready="1"]', { hasText: 'README.md' }), 'README.md row');
+    await page.evaluate(() => {
+      window.holdFrames();
+      window.__LEGION_MOCK__.addExternalFile('tower', '/home/me/Documents', 'NEW.md');
+      const now = Date.now.bind(Date);
+      Date.now = () => now() + 11_000;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    const name = page.locator('.list a.row', { hasText: 'NEW.md' }).locator('.fn-slot');
+    await tracker.waitForLocator(name, 'NEW.md row');
+    assert.equal(await name.getAttribute('data-fn-ready'), '0');
+    const box = await name.boundingBox();
+    await page.mouse.move(box.x + 20, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.evaluate(() => window.releaseFrames());
+    await tracker.waitForLocator(page.locator('.list a.row .fn-slot[data-fn-ready="1"]', { hasText: 'NEW.md' }), 'fitted name');
+    await page.mouse.up();
+    await tracker.waitForLocator(page.locator('.viewer'), 'viewer for NEW.md');
+
+    // An icon becomes a picture whenever its thumbnail arrives, in a list and in a grid.
+    const pressed = (selector) =>
+      page.locator(selector).first().evaluate((el) => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        const target = document.elementFromPoint(x + width / 2, y + height / 2);
+        return target === el ? 'the picture' : target.className;
+      });
+    await openHolidayAsList(page, server);
+    await tracker.waitForLocator(page.locator('.list .thumb img').first(), 'thumbnail in the list');
+    assert.equal(await pressed('.list .thumb img'), 'thumb');
+    await page.locator('.dock button[aria-label="Show as grid"]').click();
+    await tracker.waitForLocator(page.locator('.grid .cell img').first(), 'thumbnail in the grid');
+    assert.equal(await pressed('.grid .cell img'), 'cell');
+  },
+);
+
+filesTabTest(
+  'transfers in Activity, a large folder, and a thumbnail that is busy',
+  PHONE,
+  async ({ server, page, tracker }) => {
     // 15. Activity screen with transfers & non-blocking device transfer queue controls (pause/resume/open).
     await page.goto(`${server.url}/?mock=transfers#/activity`, { waitUntil: 'domcontentloaded' });
     await page.getByText('Copying Arrival.mp4 to pi').waitFor();
@@ -455,34 +561,33 @@ browserTest(
     await maybeFilesShot(page, '11-activity-transfers', { alsoLight: true });
 
     // Pause then Resume running download, and Resume failed download.
-    const beachRow = page.locator('.row', { hasText: 'Downloading Beach.mp4' });
+    const beachRow = page.locator('.act', { hasText: 'Beach.mp4' });
     await beachRow.getByRole('button', { name: 'Pause' }).click();
     await beachRow.locator('.state', { hasText: 'Paused' }).waitFor();
     await beachRow.getByRole('button', { name: 'Resume' }).click();
     await beachRow.locator('.state.running').waitFor();
 
-    const failedRow = page.locator('.row', { hasText: 'photos-backup.zip' });
+    const failedRow = page.locator('.act', { hasText: 'photos-backup.zip' });
     await failedRow.getByRole('button', { name: 'Resume' }).click();
     await failedRow.locator('.state.running').waitFor();
 
     // Tap finished download to open it.
     await page.locator('button.row', { hasText: 'Downloaded Tickets.pdf' }).click();
-    await page.locator('.viewer-top .name', { hasText: 'Tickets.pdf' }).waitFor();
+    await page.locator('.viewer .name', { hasText: 'Tickets.pdf' }).waitFor();
     await page.locator('.viewer-top button[aria-label="Close"]').click();
 
     tracker.setStep('Large folder manual and automatic paging, then scroll restoration on Back');
     await page.goto(`${server.url}/?mock=large,inexact#/files/tower//home/me/Archive5000`, { waitUntil: 'domcontentloaded' });
     await page.locator('header.top h1', { hasText: 'Archive5000' }).waitFor();
     await page.getByText('Showing 120 of more than 5,000').waitFor();
-    // A pointer click would scroll the pager into view and race automatic paging.
-    const showMore = page.getByRole('button', { name: 'Show more' });
-    await showMore.evaluate(button => button.focus({ preventScroll: true }));
-    await page.keyboard.press('Enter');
-    await page.getByText('Showing 200 of more than 5,000').waitFor();
-    await showMore.scrollIntoViewIfNeeded();
-    await page.getByText('Showing 700 of more than 5,000').waitFor();
-    await page.locator('main.main').evaluate(main => { main.scrollTop = 900; });
-    await waitForLayoutSettled(page);
+    // Not with the pointer, which would scroll there first. The list loads more by itself while its
+    // end is near the viewport, so the button would move on from under every click.
+    await page.getByRole('button', { name: 'Show more' }).dispatchEvent('click');
+    await page.getByText(/Showing (?!120 )[\d,]+ of more than 5,000/).waitFor();
+    await page.evaluate(() => {
+      const m = document.querySelector('main.main');
+      if (m) m.scrollTop = 900;
+    });
     await page.locator('.list a.row').nth(15).click();
     await page.locator('.viewer').waitFor();
     // Close immediately (even while loading) and verify scroll position comes back.
@@ -507,45 +612,133 @@ browserTest(
     await page.goto(`${server.url}/?mock=nosync#/files`, { waitUntil: 'domcontentloaded' });
     await page.getByText('Pinned').waitFor();
     assert.equal(await page.getByText('Kept in sync').count(), 0);
+  },
+);
 
-    await ctx.close();
-
+filesTabTest(
+  'wide desktop layout',
+  { width: 1100, height: 720 },
+  async ({ server, page, tracker }) => {
     // 18. Wide desktop layout (1100x720) screenshots and assertions.
     tracker.setStep('wide desktop Files layout');
-    const wideCtx = await browser.newContext({
-      viewport: { width: 1100, height: 720 },
-      colorScheme: 'dark',
-    });
-    const widePage = tracker.attach(await wideCtx.newPage(), {
-      label: 'wide',
-      collectConsole: consoleErrors,
-      collectPage: pageErrors,
-    });
+    await page.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday`, { waitUntil: 'domcontentloaded' });
+    await page.locator('.split').waitFor();
+    await page.locator('nav.nav a', { hasText: 'Files' }).waitFor();
+    await page.locator('.grid .cell').first().waitFor();
+    await tracker.waitForLocator(page.locator('.grid .cell img').first(), 'wide grid first thumbnail');
+    await maybeFilesShot(page, '13-wide-grid');
 
-    await widePage.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday`, { waitUntil: 'domcontentloaded' });
-    await widePage.locator('.split').waitFor();
-    await widePage.locator('nav.nav a', { hasText: 'Files' }).waitFor();
-    await widePage.locator('.grid .cell').first().waitFor();
-    await tracker.waitForLocator(widePage.locator('.grid .cell img').first(), 'wide grid first thumbnail');
-    await maybeFilesShot(widePage, '13-wide-grid');
+    await page.locator('.files-wide-tools button[aria-label="Show as list"]').click();
+    await page.locator('.list a.row', { hasText: 'Arrival.mp4' }).waitFor();
+    await maybeFilesShot(page, '12-wide-files', { alsoLight: true });
 
-    await widePage.locator('.files-wide-tools button[aria-label="Show as list"]').click();
-    await widePage.locator('.list a.row', { hasText: 'Arrival.mp4' }).waitFor();
-    await maybeFilesShot(widePage, '12-wide-files', { alsoLight: true });
+    await page.goto(`${server.url}/?mock=transfers#/activity`, { waitUntil: 'domcontentloaded' });
+    await page.locator('.split-left').getByText('Copying Arrival.mp4 to pi').waitFor();
+    await maybeFilesShot(page, '14-wide-activity-transfers');
+  },
+);
 
-    await widePage.goto(`${server.url}/?mock=transfers#/activity`, { waitUntil: 'domcontentloaded' });
-    await widePage.getByText('Copying Arrival.mp4 to pi').waitFor();
-    await maybeFilesShot(widePage, '14-wide-activity-transfers');
+const names = (page) =>
+  page.locator('.split-right a[data-entry-path]').evaluateAll((rows) => rows.map((row) => row.getAttribute('aria-label')));
+const places = (page) =>
+  page
+    .locator('.split a.row, .split a.tile')
+    .evaluateAll((rows) => rows.map((row) => Math.round(row.getBoundingClientRect().top)).join());
 
-    await wideCtx.close();
+filesTabTest(
+  'wide window: heads sort, one menu opens beside its row, and choosing moves nothing',
+  { width: 1180, height: 760 },
+  async ({ server, page }) => {
+    await page.goto(`${server.url}/?mock#/files/tower//home/me/Documents`, { waitUntil: 'domcontentloaded' });
+    await page.locator('a.row', { hasText: 'README.md' }).waitFor();
+    const byName = ['Empty', 'broken-preview.jpg', 'long-log.txt', 'Passport.pdf', 'README.md'];
+    const largest = ['Empty', 'Passport.pdf', 'long-log.txt', 'broken-preview.jpg', 'README.md'];
+    const sorted = (want) =>
+      page.waitForFunction(
+        (list) =>
+          JSON.stringify([...document.querySelectorAll('.split-right a[data-entry-path]')].map((el) => el.getAttribute('aria-label'))) === list,
+        JSON.stringify(want),
+      );
+    await sorted(byName);
 
-    assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('\n')}`);
-    assert.deepEqual(consoleErrors, [], `Console/CSP errors: ${consoleErrors.join('\n')}`);
-  } finally {
-    await browser.close();
-    await server.stop();
-  }
-});
+    const unsorted = await places(page);
+    // A head sorts by its column, a second press turns it round, and the pressed one says which.
+    await page.getByRole('button', { name: 'Size', exact: true }).click();
+    await sorted(largest);
+    await page.locator('.file-head[aria-pressed="true"]', { hasText: 'Size' }).click();
+    await sorted(['Empty', ...largest.slice(1).reverse()]);
+    assert.equal(await places(page), unsorted, 'sorting reorders the rows and moves nothing else');
+    await page.getByRole('button', { name: 'Name', exact: true }).click();
+    await sorted(byName);
+
+    // Right click and the button at the end of the row open the same menu, next to that row.
+    const row = page.locator('a.row', { hasText: 'broken-preview.jpg' });
+    const box = await row.boundingBox();
+    await row.click({ button: 'right', position: { x: 200, y: 20 } });
+    const menu = page.locator('.sheet.files-menu');
+    await menu.waitFor();
+    const items = await menu.locator('button.row').allInnerTexts();
+    const at = await menu.boundingBox();
+    assert.ok(Math.abs(at.x - (box.x + 200)) < 12 && at.y - (box.y + 20) < 12, `menu opens at the pointer: ${JSON.stringify({ at, box })}`);
+    await page.keyboard.press('Escape');
+    await menu.waitFor({ state: 'detached' });
+    await row.hover();
+    await page.getByRole('button', { name: 'Options for broken-preview.jpg' }).click();
+    await menu.waitFor();
+    assert.deepEqual(await menu.locator('button.row').allInnerTexts(), items, 'one menu per item');
+    await page.keyboard.press('ArrowDown');
+    assert.equal(await page.evaluate(() => document.activeElement.innerText.trim()), 'Send to');
+    await page.keyboard.press('Escape');
+    await menu.waitFor({ state: 'detached' });
+
+    const before = await places(page);
+    await page.locator('.folder-select').click();
+    await page.locator('.selection-tools').waitFor();
+    assert.equal(await places(page), before, 'choosing files must not move them');
+  },
+);
+
+filesTabTest(
+  'wide window: files dragged onto a folder move there, can come back, and go to another machine',
+  { width: 1180, height: 760 },
+  async ({ server, page }) => {
+    await page.goto(`${server.url}/?mock#/files/tower//home/me/Documents`, { waitUntil: 'domcontentloaded' });
+    await page.locator('a.row', { hasText: 'README.md' }).waitFor();
+    const centre = async (selector) => {
+      const box = await page.locator(selector).first().boundingBox();
+      return [box.x + box.width / 2, box.y + box.height / 2];
+    };
+    const drag = async (name, target) => {
+      await page.mouse.move(...(await centre(`a.row[aria-label="${name}"]`)));
+      await page.mouse.down();
+      await page.mouse.move(...(await centre(target)), { steps: 10 });
+      await page.locator('.drop-target').waitFor();
+      assert.equal((await page.locator('.file-drag').innerText()).trim(), name);
+    };
+    const folder = 'a.row[data-kind="folder"]';
+
+    // Escape gives up: nothing moves and nothing opens.
+    await drag('README.md', folder);
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    assert.equal(await page.locator('.file-drag, .drop-target').count(), 0);
+    assert.ok((await names(page)).includes('README.md'));
+    assert.match(page.url(), /Documents$/);
+
+    await drag('README.md', folder);
+    await page.mouse.up();
+    await page.getByText('Moved README.md to Empty.').waitFor();
+    await page.locator('a.row[aria-label="README.md"]').waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: 'Undo' }).click();
+    await page.locator('a.row[aria-label="README.md"]').waitFor();
+
+    // Another machine needs a choice of folder, so it opens Send to with that machine chosen.
+    await drag('README.md', '.split-left [data-drop-machine="pi"]');
+    await page.mouse.up();
+    await page.locator('.sheet h2', { hasText: 'Send README.md' }).waitFor();
+    await page.locator('.sheet [aria-checked="true"]', { hasText: 'pi' }).waitFor();
+  },
+);
 
 browserTest(
   'Files tab degrades cleanly against an old node with none of the new tools (?mock=old)',
@@ -586,9 +779,13 @@ browserTest(
     await page.locator('.grid a.cell[aria-label="Arrival.mp4"]').waitFor();
     await page.locator('.dock button[aria-label="Show as list"]').click();
     await page.locator('.list a.row', { hasText: 'Arrival.mp4' }).waitFor();
-    // Client-side extension table still classifies kind plainly ("Video", "Picture", "Text").
-    await page.locator('.list a.row', { hasText: 'Arrival.mp4' }).getByText(/Video/).waitFor();
-    await page.locator('.list a.row', { hasText: 'IMG_2041.jpg' }).getByText(/Picture/).waitFor();
+    // Client-side extension table still classifies each kind: as its picture in the row, in words in its menu.
+    await page.locator('.list a.row', { hasText: 'Arrival.mp4' }).locator('.thumb[data-kind="video"]').waitFor();
+    await page.locator('.list a.row', { hasText: 'IMG_2041.jpg' }).locator('.thumb[data-kind="image"]').waitFor();
+    await page.getByRole('button', { name: 'Options for Arrival.mp4' }).click();
+    await page.locator('.sheet .sheet-sub', { hasText: /^\s*Video/ }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('.sheet').waitFor({ state: 'detached' });
     // No star indicator when fav.* absent.
     assert.equal(await page.locator('.list .star').count(), 0);
 
@@ -612,12 +809,11 @@ browserTest(
     await page.locator('.viewer-top button[aria-label="Close"]').click();
 
     await page.locator('.list a.row', { hasText: 'IMG_2041.jpg' }).click();
-    await page.locator('.viewer').getByText("Can't show this picture here").waitFor();
+    await page.locator('.viewer').getByText('Legion on tower needs an update to show pictures here.').waitFor();
     await page.locator('.viewer-top button[aria-label="Close"]').click();
 
     // 4. Select two files and Send to (Copy only; "This phone" hidden without download).
-    await page.locator('.dock button[aria-label="More"]').click();
-    await page.locator('.sheet button.row', { hasText: 'Select' }).click();
+    await page.locator('.folder-select').click();
     await page.locator('.list a.row', { hasText: 'notes.txt' }).click();
     await page.locator('.list a.row', { hasText: 'Tickets.pdf' }).click();
     await page.locator('.dock .bar4 button', { hasText: 'Send to' }).click();
@@ -680,7 +876,7 @@ browserTest(
         await page.locator(`.swipe-row:has-text("${name}") .swipe-action`, { hasText: 'Send to' }).click();
         const sheet = page.locator('.sheet');
         await sheet.locator('button[role="radio"]', { hasText: 'tower' }).click();
-        await sheet.getByRole('button', { name: 'Move', exact: true }).click();
+        await sheet.getByRole('radio', { name: 'Move', exact: true }).click();
         await sheet.getByRole('button', { name: 'Move here' }).click();
         await sheet.waitFor({ state: 'hidden' });
         await page.waitForFunction(() => window.__heldMoves.length === 1);
@@ -860,7 +1056,7 @@ browserTest(
         await tracker.waitForLocator(uploadToast, 'upload toast banner');
         const uploadText = await uploadToast.innerText();
         assert.ok(
-          uploadText.includes('Uploading to tower. Watch progress in Activity.'),
+          uploadText.includes('Uploading to tower.'),
           `Unexpected upload toast text: ${uploadText}`,
         );
         assert.ok(!uploadText.includes('—'), `Upload toast must not contain an em-dash: ${uploadText}`);
@@ -893,7 +1089,7 @@ browserTest(
         await tracker.waitForLocator(dlToast, 'download toast banner');
         const dlText = await dlToast.innerText();
         assert.ok(
-          dlText.includes('Downloading Passport.pdf. Watch progress in Activity.'),
+          dlText.includes('Downloading Passport.pdf.'),
           `Unexpected download toast text: ${dlText}`,
         );
         assert.ok(!dlText.includes('—'), `Download toast must not contain an em-dash: ${dlText}`);
@@ -925,7 +1121,7 @@ browserTest(
         await sendSheet.getByRole('button', { name: 'Copy to pi' }).click();
         await sendSheet.waitFor({ state: 'hidden' });
         const sendToast = page.locator('.toast-banner', {
-          hasText: 'Copying Passport.pdf to pi. Watch progress in Activity.',
+          hasText: 'Copying Passport.pdf to pi.',
         });
         await tracker.waitForLocator(sendToast, 'send-to toast banner');
         await assertToastDoesNotCoverFirstRow(page, 'narrow send-to toast');
@@ -974,7 +1170,7 @@ browserTest(
       // Resuming a failed transfer on Activity also shows no started toast.
       tracker.setStep('Case 2b: resume failed transfer on Activity');
       await page.goto(`${server.url}/?mock=transfers#/activity`, { waitUntil: 'domcontentloaded' });
-      const failedRow = page.locator('.row', { hasText: 'photos-backup.zip' });
+      const failedRow = page.locator('.act', { hasText: 'photos-backup.zip' });
       await failedRow.getByRole('button', { name: 'Resume' }).click();
       await failedRow.locator('.state.running').waitFor();
       assert.equal(await page.locator('.toast-banner').count(), 0);
@@ -987,7 +1183,7 @@ browserTest(
       await page.locator('.dock button[aria-label="More"]').click();
       await page.locator('.sheet button.row', { hasText: /Add from this/ }).click();
       await tracker.waitForLocator(
-        page.locator('.toast-banner', { hasText: 'Uploading to tower. Watch progress in Activity.' }),
+        page.locator('.toast-banner', { hasText: 'Uploading to tower.' }),
         'upload started toast',
       );
       const toastShownAt = Date.now();
@@ -1010,11 +1206,11 @@ browserTest(
       await page.locator('.dock button[aria-label="More"]').click();
       await page.locator('.sheet button.row', { hasText: /Add from this/ }).click();
       await tracker.waitForLocator(
-        page.locator('.toast-banner', { hasText: 'Uploading to tower. Watch progress in Activity.' }),
+        page.locator('.toast-banner', { hasText: 'Uploading to tower.' }),
         'failing upload started toast',
       );
       const failToast = page.locator('.toast-banner.error', {
-        hasText: /Upload of Upload-\d+\.jpg failed\. Can't reach tower right now\./,
+        hasText: /Upload-\d+\.jpg may not have been uploaded\. Can't reach tower right now\./,
       });
       await tracker.waitForLocator(failToast, 'upload failure toast');
       await assertToastDoesNotCoverFirstRow(page, 'narrow failure toast');
@@ -1041,7 +1237,7 @@ browserTest(
         await widePage.locator('.files-wide-tools button[aria-label="More"]').click();
         await widePage.locator('.sheet button.row', { hasText: /Add from this/ }).click();
         await tracker.waitForLocator(
-          widePage.locator('.toast-banner', { hasText: 'Uploading to tower. Watch progress in Activity.' }),
+          widePage.locator('.toast-banner', { hasText: 'Uploading to tower.' }),
           'wide upload toast banner',
         );
         await assertToastDoesNotCoverFirstRow(widePage, 'wide upload toast');
@@ -1084,7 +1280,7 @@ browserTest(
 
     // 1. Server 413, 502, mid-stream truncation, and unrouted mint errors NEVER claim "can't play".
     for (const [fileName, expectedText] of [
-      ['fail-413.flac', 'This file is too large to open inline'],
+      ['fail-413.flac', 'Too large to show here.'],
       ['fail-502.flac', "Can't reach tower right now."],
       ['fail-truncated.flac', "Can't reach tower right now."],
       ['no-route.flac', 'Machine tower is not paired on this device.'],
@@ -1142,24 +1338,25 @@ browserTest(
 
     // 2. Known-unplayable formats (WMA, AVI) skip the media player and offer Open in another app.
     await page.locator('.list a.row', { hasText: 'legacy-track.wma' }).click();
-    await page.locator('.viewer').getByText("This phone can't play WMA audio directly").waitFor();
+    await page.locator('.viewer').getByText("This phone can't play WMA audio.").waitFor();
     assert.equal(await page.locator('audio[data-legion-music-audio][src]').count(), 0);
     await page.locator('.viewer').getByRole('button', { name: 'Open in another app' }).waitFor();
     await page.locator('.viewer-top button[aria-label="Close"]').click();
 
     await page.locator('.list a.row', { hasText: 'legacy-clip.avi' }).click();
-    await page.locator('.viewer').getByText("This phone can't play AVI video directly").waitFor();
+    await page.locator('.viewer').getByText("This phone can't play AVI video.").waitFor();
     assert.equal(await page.locator('.viewer video').count(), 0);
     await page.locator('.viewer-top button[aria-label="Close"]').click();
 
     // 3. HEIC tries machine-made fs.thumb preview with quiet note; DNG with failed thumb falls back cleanly.
     await page.locator('.list a.row', { hasText: 'iphone-shot.heic' }).click();
     await page.locator('.viewer img.viewer-img').waitFor();
-    await page.locator('.viewer-preview-note', { hasText: 'Preview. Open in another app for the original.' }).waitFor();
+    await page.locator('.viewer-preview-note', { hasText: 'Preview' }).waitFor();
+    await page.locator('.viewer-bar').getByRole('button', { name: 'Open in…' }).waitFor();
     await page.locator('.viewer-top button[aria-label="Close"]').click();
 
     await page.locator('.list a.row', { hasText: 'camera-raw.dng' }).click();
-    await page.locator('.viewer').getByText("Can't show this picture here").waitFor();
+    await page.locator('.viewer').getByText("This phone can't show this kind of picture.").waitFor();
     await page.locator('.viewer').getByRole('button', { name: 'Open in another app' }).waitFor();
     await page.locator('.viewer-top button[aria-label="Close"]').click();
 
@@ -1263,10 +1460,10 @@ browserTest(
     await page.locator('.viewer').getByRole('button', { name: 'Open in another app' }).click();
     await page.locator('.viewer').getByText(/Getting it ready…/).waitFor();
     await tracker.waitForLocator(
-      page.locator('.viewer').getByText('No app on this phone can open this file type.'),
+      page.locator('.viewer').getByText('No app on this phone can open this file.'),
       'no-handler error message',
     );
-    await page.locator('.viewer').getByRole('button', { name: 'Download to this phone' }).waitFor();
+    await page.locator('.viewer').getByRole('button', { name: 'Download', exact: true }).waitFor();
 
     await ctx.close();
 
@@ -1314,59 +1511,59 @@ browserTest(
       await openTrack();
       assert.equal(await viewer.locator('button', { hasText: /Download/ }).count(), 0, 'no Download for a local file');
       await viewer.getByRole('button', { name: 'Show in folder' }).waitFor();
-      const barOpen = page.locator('.viewer-bar .bar4 button', { hasText: 'Open in' });
-      assert.equal(await barOpen.locator('use').getAttribute('href'), '#i-open-external');
-      const widthBefore = (await barOpen.boundingBox()).width;
+      // One set of actions: the card's. The bar belongs to a file that is on screen.
+      assert.equal(await page.locator('.viewer-bar').count(), 0);
+      const cardActions = page.locator('.viewer .viewer-card-actions');
+      const cardOpen = cardActions.getByRole('button', { name: 'Open in another app' });
+      const widthBefore = await cardOpen.evaluate((el) => el.offsetWidth);
 
-      // Pressing twice opens once; the label reads "Opening…" with no progress card or banner.
-      await barOpen.click();
-      await barOpen.click();
-      const opening = page.locator('.viewer-bar .bar4').getByRole('button', { name: 'Opening…' });
-      await opening.waitFor();
-      assert.equal((await opening.boundingBox()).width, widthBefore, 'the busy label keeps the button size');
-      assert.equal(await page.locator('.viewer-open-progress, .viewer-open-banner').count(), 0);
-      await page.locator('.viewer-bar .bar4').getByRole('button', { name: 'Open in…' }).waitFor();
+      // Pressing twice opens once; the button turns, with no progress card or banner.
+      const opening = cardActions.locator('button[aria-busy="true"]', { hasText: 'Open in another app' });
+      await Promise.all([opening.waitFor(), cardActions.locator('button').first().dblclick()]);
+      assert.equal(await opening.evaluate((el) => el.offsetWidth), widthBefore, 'the busy label keeps the button size');
+      assert.equal(await page.locator('.viewer-track, .viewer-open-banner').count(), 0);
+      await cardOpen.waitFor();
       assert.deepEqual(await openCalls(), [{ machine: 'tower', path: '/home/me/Formats/legacy-track.wma' }]);
-      assert.equal(await page.locator('.viewer-open-progress, .viewer-open-banner').count(), 0);
+      assert.equal(await page.locator('.viewer-track, .viewer-open-banner').count(), 0);
 
-      // More: the reveal row sits under the actions; no Download row.
+      // More holds only what the card does not show, and still no Download.
       await page.locator('.viewer-top button[aria-label="More options"]').click();
       const sheet = page.locator('.sheet');
       await sheet.waitFor();
-      assert.equal(await sheet.locator('button', { hasText: /Download to this/ }).count(), 0);
-      await sheet.getByRole('button', { name: 'Show in folder' }).click();
+      assert.equal(await sheet.locator('button', { hasText: /Download/ }).count(), 0);
+      assert.equal(await sheet.getByRole('button', { name: 'Show in folder' }).count(), 0, 'already on the card');
+      assert.equal(await sheet.getByRole('button', { name: 'Open in another app' }).count(), 0, 'already on the card');
+      await page.keyboard.press('Escape');
       await sheet.waitFor({ state: 'hidden' });
+      await viewer.getByRole('button', { name: 'Show in folder' }).click();
       assert.deepEqual(await revealCalls(), [{ machine: 'tower', path: '/home/me/Formats/legacy-track.wma' }]);
 
       tracker.setStep('local file: no app, failure, gone');
       await page.evaluate(() => window.__LEGION_MOCK__.setLocalOpenOutcome('no_handler'));
       await viewer.getByRole('button', { name: 'Open in another app' }).click();
-      await viewer.getByText('No app on this computer can open this file', { exact: true }).waitFor();
-      await viewer.getByText('Show in folder to choose an app yourself.', { exact: true }).waitFor();
+      await viewer.getByText('No app on this computer can open this file.', { exact: true }).waitFor();
       const noAppReveal = viewer.getByRole('button', { name: 'Show in folder' });
       assert.match(await noAppReveal.getAttribute('class'), /\bprimary\b/, 'reveal is the primary action');
       assert.equal(await viewer.getByRole('button', { name: 'Try again' }).count(), 0);
       await noAppReveal.click();
       assert.equal((await revealCalls()).length, 2);
-      await viewer.getByRole('button', { name: 'Back' }).click();
 
+      // The card no longer offers opening, so the menu does.
       await page.evaluate(() => window.__LEGION_MOCK__.setLocalOpenOutcome('failed'));
-      await viewer.getByRole('button', { name: 'Open in another app' }).click();
-      await viewer.getByText("Couldn't open in another app").waitFor();
+      await page.locator('.viewer-top button[aria-label="More options"]').click();
+      await sheet.getByRole('button', { name: 'Open in another app' }).click();
       await viewer.getByText("This computer couldn't start an app for this file.").waitFor();
       assert.match(await viewer.getByRole('button', { name: 'Try again' }).getAttribute('class'), /\bprimary\b/);
       assert.doesNotMatch(
         await viewer.getByRole('button', { name: 'Show in folder' }).getAttribute('class'),
         /\bprimary\b/,
       );
-      await viewer.getByRole('button', { name: 'Back' }).click();
 
       await page.evaluate(() => window.__LEGION_MOCK__.setLocalOpenOutcome('not_found'));
-      await viewer.getByRole('button', { name: 'Open in another app' }).click();
+      await viewer.getByRole('button', { name: 'Try again' }).click();
       await viewer.getByText('This file is no longer there.').waitFor();
       assert.equal(await viewer.getByRole('button', { name: 'Try again' }).count(), 0);
       assert.equal(await viewer.getByRole('button', { name: 'Show in folder' }).count(), 0);
-      await viewer.getByRole('button', { name: 'Back' }).click();
       await closeViewer();
 
       // The item sheet offers Show in folder in Download's place.
@@ -1394,7 +1591,7 @@ browserTest(
       await page.locator('.scrim').click({ position: { x: 10, y: 10 } });
       await page.locator('.sheet').waitFor({ state: 'hidden' });
       await openTrack();
-      await viewer.getByRole('button', { name: /Download to this/ }).waitFor();
+      await viewer.getByRole('button', { name: 'Download', exact: true }).waitFor();
       assert.equal(await viewer.getByRole('button', { name: 'Show in folder' }).count(), 0);
       await page.locator('.viewer-top button[aria-label="More options"]').click();
       await page.locator('.sheet').waitFor();
@@ -1408,28 +1605,29 @@ browserTest(
 
       tracker.setStep('Activity: show a finished download in its folder');
       await page.goto(`${server.url}/?mock#/activity`, { waitUntil: 'domcontentloaded' });
-      const doneRow = '.swipe-row:has-text("Tickets.pdf")';
+      const doneRow = '.act:has-text("Tickets.pdf")';
       await page.locator(doneRow).waitFor();
       const showCalls = () => page.evaluate(() => window.__LEGION_MOCK_SHOW_IN_FOLDER_CALLS__ || []);
-      // A visible button at the end of the row, not only the swipe.
-      const inlineReveal = page.locator(doneRow).getByRole('button', { name: 'Show in folder', exact: true });
+      // A visible button at the end of the row.
+      const inlineReveal = page.locator(doneRow).getByRole('button', { name: 'Show in folder, Downloaded Tickets.pdf', exact: true });
       await inlineReveal.waitFor();
       assert.equal(await inlineReveal.locator('use').getAttribute('href'), '#i-files');
       const geometry = await inlineReveal.evaluate((btn) => {
         const box = btn.getBoundingClientRect();
         const glyph = btn.querySelector('svg').getBoundingClientRect();
-        const row = btn.closest('.swipe-row').getBoundingClientRect();
+        const row = btn.closest('.act').getBoundingClientRect();
         return {
           dx: glyph.left + glyph.width / 2 - (box.left + box.width / 2),
           dy: glyph.top + glyph.height / 2 - (box.top + box.height / 2),
           rowDy: box.top + box.height / 2 - (row.top + row.height / 2),
           glyphRightInset: row.right - glyph.right,
+          textInset: Number.parseFloat(getComputedStyle(btn.closest('.act').querySelector('.row')).paddingRight),
           restColor: getComputedStyle(btn).color,
         };
       });
       assert.ok(Math.abs(geometry.dx) <= 0.5 && Math.abs(geometry.dy) <= 0.5, `glyph centred: ${JSON.stringify(geometry)}`);
       assert.ok(Math.abs(geometry.rowDy) <= 0.5, `button centred on the row: ${JSON.stringify(geometry)}`);
-      assert.ok(Math.abs(geometry.glyphRightInset - 14) <= 0.5, `glyph on the row's content edge: ${JSON.stringify(geometry)}`);
+      assert.ok(Math.abs(geometry.glyphRightInset - geometry.textInset) <= 0.5, `glyph on the row's content edge: ${JSON.stringify(geometry)}`);
       await page.locator(doneRow).hover();
       await page.waitForTimeout(200);
       assert.notEqual(
@@ -1450,32 +1648,13 @@ browserTest(
       );
       await page.keyboard.press('Enter');
       assert.deepEqual(await showCalls(), [{ id: 'dt-done-1' }, { id: 'dt-done-1' }]);
-      // The swipe stays as a shortcut. Swiped open, its action stands in for the button, so the
-      // row never shows Show in folder twice, and the row's text keeps its usual inset.
-      await dispatchSwipe(page, doneRow, { startX: 600, startY: 10, endX: 400, endY: 12 });
-      const swipeReveal = page.locator(`${doneRow} .swipe-action`, { hasText: 'Show in folder' });
-      await swipeReveal.waitFor();
-      await page.locator(`${doneRow} > .transfer-reveal`).waitFor({ state: 'hidden' });
-      assert.equal(
-        await page.locator(doneRow).getByRole('button', { name: 'Show in folder', exact: true }).count(),
-        1,
-        'one Show in folder while swiped open',
-      );
-      const swipedInset = await page
-        .locator(doneRow)
-        .locator('button.row')
-        .evaluate((row) => getComputedStyle(row).paddingRight);
-      assert.equal(swipedInset, '14px', 'the swiped row keeps the padding other swiped rows have');
-      await swipeReveal.click();
-      assert.equal((await showCalls()).length, 3);
-      await inlineReveal.waitFor();
       // A download moved or deleted since says so in the same words as opening it.
       await page.evaluate(() => {
         window.__LEGION_MOCK_GONE_DOWNLOADS__ = ['dt-done-1'];
       });
       await inlineReveal.click();
       await page.locator('.toast-banner', { hasText: /^No longer on this computer\./ }).waitFor();
-      assert.equal((await showCalls()).length, 4);
+      assert.equal((await showCalls()).length, 3);
 
       await ctx.close();
       assert.deepEqual(pageErrors, [], `Uncaught page errors (local open): ${pageErrors.join('\n')}`);
@@ -1551,11 +1730,11 @@ browserTest(
     assert.equal(await overviewNote.locator('button, a').count(), 0, 'Older note must not contain a button');
     // Overview shows the meters studio actually reports, omits "Using it now" (no sys.procs group),
     // and produces zero rejected protocol calls.
-    await page.locator('.gauge', { hasText: 'Processor' }).waitFor();
-    await page.locator('.gauge', { hasText: 'Memory' }).waitFor();
-    await page.locator('.gauge', { hasText: 'Storage' }).waitFor();
+    await page.locator('.ov-line', { hasText: 'Processor' }).waitFor();
+    await page.locator('.ov-line', { hasText: 'Memory' }).waitFor();
+    await page.locator('.ov-line', { hasText: 'Storage' }).waitFor();
     assert.equal(
-      await page.locator('p.label', { hasText: 'Using it now' }).count(),
+      await page.locator('.label', { hasText: 'Using it now' }).count(),
       0,
       'Old machine Overview must omit "Using it now" when sys.procs lacks group',
     );
@@ -1565,7 +1744,7 @@ browserTest(
     await maybeOldShot(page, '01-old-machine-overview');
 
     // 2. Open studio > Files -> search/sort/grid/more live in bottom thumb dock (not at top!).
-    await page.locator('nav.nav.parts a', { hasText: 'Files' }).click();
+    await page.getByRole('tab', { name: 'Files' }).click();
     await page.locator('.list a.row', { hasText: 'Documents' }).waitFor();
     assert.equal(await page.locator('.files-wide-tools').count(), 0, 'Phone machine > Files must not put tools at top');
     const dock = page.locator('.dock.tools');
@@ -1606,7 +1785,8 @@ browserTest(
     await maybeOldShot(page, '03-old-files-documents');
 
     // 4. Client-side sort (Largest first) & kind filter (Pictures) work with zero server invalid_args.
-    await page.locator('.dock.tools button[aria-label^="Sort:"]').click();
+    await page.locator('.dock.tools button[aria-label="More"]').click();
+    await page.locator('.sheet button.row', { hasText: 'Sort and filter' }).click();
     const sortSheet = page.locator('.sheet');
     await sortSheet.waitFor();
     await sortSheet.locator('button.row', { hasText: 'Largest first' }).click();
@@ -1621,7 +1801,8 @@ browserTest(
     );
 
     // Filter by kind: Pictures.
-    await page.locator('.dock.tools button[aria-label^="Sort:"]').click();
+    await page.locator('.dock.tools button[aria-label="More"]').click();
+    await page.locator('.sheet button.row', { hasText: 'Sort and filter' }).click();
     const filterSheet = page.locator('.sheet');
     await filterSheet.waitFor();
     await filterSheet.locator('.chips button', { hasText: 'Pictures' }).click();
@@ -1668,17 +1849,17 @@ browserTest(
     await page.locator('.viewer').waitFor({ state: 'hidden' });
 
     await page.locator('.list a.row', { hasText: 'Poster.jpg' }).click();
-    await page.locator('.viewer').getByText("Can't show this picture here").waitFor();
-    await page.locator('.viewer').getByRole('button', { name: 'Download to this phone' }).click();
-    await page.locator('.toast-banner', { hasText: /Downloading Poster\.jpg/ }).waitFor();
+    await page.locator('.viewer').getByText('Legion on studio needs an update to show pictures here.').waitFor();
+    await page.locator('.viewer').getByRole('button', { name: 'Download', exact: true }).click();
+    await page.locator('.viewer-open-banner', { hasText: 'Downloading.' }).waitFor();
     await page.locator('.viewer-top button[aria-label="Close"]').click();
     await page.locator('.viewer').waitFor({ state: 'hidden' });
     const dismissBtn = page.locator('.toast-banner button[aria-label="Dismiss"]');
     if (await dismissBtn.count()) await dismissBtn.click();
 
     await page.locator('.list a.row', { hasText: 'Clip.mp4' }).click();
-    await page.locator('.viewer').getByText("Video playback isn't available from studio yet").waitFor();
-    await page.locator('.viewer').getByRole('button', { name: 'Download to this phone' }).waitFor();
+    await page.locator('.viewer').getByText("Legion on studio needs an update to play video here.").waitFor();
+    await page.locator('.viewer').getByRole('button', { name: 'Download', exact: true }).waitFor();
     await page.locator('.viewer-top button[aria-label="Close"]').click();
     await page.locator('.viewer').waitFor({ state: 'hidden' });
 
@@ -1694,12 +1875,12 @@ browserTest(
     await assertNoPlainLeaks(page, 'old studio search');
     await maybeOldShot(page, '05-old-search');
 
-    // 8. Check Activity, Actions, and Settings with Technical details off for plain-mode cleanliness.
+    // 8. Check Activity, the action index, and Settings with Technical details off for plain-mode cleanliness.
     await page.goto(`${server.url}/?mock=multi,mixed#/activity`, { waitUntil: 'domcontentloaded' });
     await page.locator('header.top h1', { hasText: 'Activity' }).waitFor();
     await assertNoPlainLeaks(page, 'activity plain');
     await page.goto(`${server.url}/?mock=multi,mixed#/actions`, { waitUntil: 'domcontentloaded' });
-    await page.locator('header.top h1', { hasText: 'Actions' }).waitFor();
+    await page.getByRole('combobox', { name: 'Jump to' }).waitFor();
     await assertNoPlainLeaks(page, 'actions plain');
     await page.goto(`${server.url}/?mock=multi,mixed#/settings`, { waitUntil: 'domcontentloaded' });
     await page.locator('header.top h1', { hasText: 'Settings' }).waitFor();
@@ -2072,7 +2253,7 @@ browserTest(
     await page.locator('.viewer img.viewer-img').waitFor({ timeout: 10_000 });
     await page.locator('.viewer-bar .bar4').getByRole('button', { name: 'Open in…' }).click();
     const sealBanner = page.locator('.viewer-open-banner.error');
-    await sealBanner.getByText('studio needs an update before it can pass a sealed connection along to tower.').waitFor({ timeout: 5_000 });
+    await sealBanner.getByText('studio needs a newer Legion to reach tower for you.').waitFor({ timeout: 5_000 });
     assert.doesNotMatch(await sealBanner.innerText(), /No app/);
     assert.equal(await sealBanner.locator('.btn.primary').count(), 0, 'a seal refusal never leads with a button');
     await sealBanner.getByRole('button', { name: 'Dismiss' }).click();
@@ -2086,13 +2267,12 @@ browserTest(
       .click();
     await page.locator('.viewer').getByRole('button', { name: 'Open in another app' }).click();
     const sealCard = page.locator('.viewer .said');
-    await sealCard.locator('strong', { hasText: "Couldn't reach this file" }).waitFor({ timeout: 5_000 });
-    await sealCard.getByText('studio needs an update before it can pass a sealed connection along to tower.').waitFor();
+    await sealCard.locator('strong', { hasText: 'notes.pdf' }).waitFor({ timeout: 5_000 });
+    await sealCard.getByText('studio needs a newer Legion to reach tower for you.').waitFor();
     assert.doesNotMatch(await sealCard.innerText(), /No app/);
     await page.locator('.viewer').getByRole('button', { name: 'Try again' }).click();
-    await page
-      .locator('.viewer .said strong', { hasText: "Couldn't open in another app" })
-      .waitFor({ timeout: 5_000 });
+    await sealCard.getByText('Refused to reach tower through an unsealed relay.').waitFor({ timeout: 5_000 });
+    assert.doesNotMatch(await sealCard.innerText(), /No app/);
     await page.locator('.viewer-top button[aria-label="Close"]').click();
     await page.locator('.viewer').waitFor({ state: 'hidden', timeout: 5_000 });
 
@@ -2121,4 +2301,325 @@ browserTest(
     await browser.close();
     await mediaServer.stop();
   }
+});
+
+const findCalls = (page) =>
+  page.evaluate(() => (window.__LEGION_MOCK_CALLS__ || []).filter((c) => c.tool === 'fs.find' && c.on === 'tower').map((c) => c.args));
+
+/** Draws the list down as a finger does, until it loads again. */
+async function pullDown(page) {
+  const finger = await page.context().newCDPSession(page);
+  const touch = (type, y) => finger.send('Input.dispatchTouchEvent', { type, touchPoints: y ? [{ x: 195, y }] : [] });
+  await touch('touchStart', 240);
+  for (let y = 252; y <= 396; y += 12) {
+    await touch('touchMove', y);
+    await page.waitForTimeout(16);
+  }
+  await touch('touchEnd');
+  await page.locator('main[data-pull-state="refreshing"]').waitFor();
+}
+
+filesTabTest('a search finds folders beside pictures, and hidden files when they are shown', PHONE, async ({ server, page }) => {
+  await page.goto(`${server.url}/?mock#/files/@search?q=holiday&kinds=folder,image`, { waitUntil: 'domcontentloaded' });
+  await page.locator('a.row', { hasText: 'Holiday' }).first().waitFor();
+
+  await page.goto(`${server.url}/?mock#/files/tower/~`, { waitUntil: 'domcontentloaded' });
+  await page.locator('.dock button[aria-label="More"]').click();
+  await page.locator('.sheet label', { hasText: 'hidden' }).click();
+  await page.keyboard.press('Escape');
+  await page.locator('a.row', { hasText: '.profile' }).waitFor();
+  await page.locator('.dock input').fill('profile');
+  await page.locator('a.row', { hasText: '.profile' }).waitFor();
+  await page.getByText('Searching…').waitFor({ state: 'detached' });
+  // What Git ignores and other drives come last, so that they do not crowd out the rest.
+  const calls = (await findCalls(page)).slice(-2);
+  assert.deepEqual(calls.map((c) => [c.hidden, c.ignore, c.cross_filesystems]), [[true, undefined, undefined], [true, false, true]]);
+});
+
+filesTabTest('a transfer that may have begun is not started a second time', { width: 1180, height: 760 }, async ({ server, page }) => {
+  await page.addInitScript(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) => {
+      if (tool === 'fs.transfer') throw window.refusal;
+    };
+  });
+  // The second is what a machine says that does not know `started` yet.
+  for (const refusal of [
+    { code: 'failed', details: { id: 'j-1', started: null } },
+    { code: 'timeout', details: { id: 'j-1', state: 'running', survivors: [] } },
+  ]) {
+    await page.goto('about:blank');
+    await page.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday`, { waitUntil: 'domcontentloaded' });
+    await page.evaluate((error) => { window.refusal = { message: 'No answer.', machine: 'tower', ...error }; }, refusal);
+    await page.locator('.list a.row', { hasText: 'notes.txt' }).click({ button: 'right' });
+    await page.locator('button', { hasText: /^Send to/ }).click();
+    await page.locator('.sheet button[role="radio"]', { hasText: 'pi' }).click();
+    await page.locator('.sheet').getByRole('button', { name: 'Copy to pi' }).click();
+    // The job is followed on the machine that may have begun it.
+    await page.waitForFunction(() => window.__LEGION_MOCK_CALLS__.some((call) => call.tool === 'job.status' && call.args.id === 'j-1' && call.on === 'tower'));
+    assert.equal(await page.evaluate(() => window.__LEGION_MOCK_CALLS__.filter((call) => call.tool === 'fs.transfer').length), 1);
+    // It does not know that job, and is not asked for ever.
+    await page.getByText('notes.txt may not have been copied to pi.').waitFor();
+    const asked = () => page.evaluate(() => window.__LEGION_MOCK_CALLS__.filter((call) => call.tool === 'job.status').length);
+    const before = await asked();
+    await page.waitForTimeout(1800);
+    assert.equal(await asked(), before);
+  }
+});
+
+filesTabTest('a star for a folder on another machine says that it is a folder', PHONE, async ({ server, page }) => {
+  await page.goto(`${server.url}/?mock#/files/pi/~`, { waitUntil: 'domcontentloaded' });
+  await page.locator('.dock button[aria-label="More"]').click();
+  await page.locator('.sheet button', { hasText: 'Star this folder' }).click();
+  await page.getByText(/^Starred/).waitFor();
+  const sent = await page.evaluate(() => window.__LEGION_MOCK_CALLS__.find((c) => c.tool === 'fav.add').args.kind);
+  assert.equal(sent, 'dir');
+});
+
+filesTabTest('a machine that never answers holds up no sheet, no list and no later refresh', PHONE, async ({ server, page }) => {
+  await page.clock.install();
+  await page.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday`, { waitUntil: 'domcontentloaded' });
+  const row = page.locator('.list a.row', { hasText: 'notes.txt' });
+  const sheetButton = (name) => page.locator('.sheet').last().getByRole('button', { name, exact: true });
+
+  // A deletion can be left after a moment. What came of it is said later, also that nobody knows.
+  for (const [end, said] of [
+    [() => page.evaluate(() => window.refuse()), 'Deleting notes.txt from tower did not work. The disk is full.'],
+    [() => page.clock.fastForward(15 * 60_000), 'It is not known whether notes.txt was deleted from tower.'],
+  ]) {
+    await row.click({ button: 'right' });
+    await sheetButton('Delete').click();
+    await page.evaluate(() => {
+      window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) =>
+        tool === 'fs.remove'
+          ? new Promise((_, no) => {
+              window.refuse = () => no({ code: 'failed', message: 'The disk is full.' });
+            })
+          : null;
+    });
+    await sheetButton('Delete').click();
+    assert.ok(await sheetButton('Cancel').isDisabled());
+    await page.clock.runFor(3100);
+    await sheetButton('Close').click();
+    await page.locator('.sheet').waitFor({ state: 'detached' });
+    await end();
+    await page.getByText(said).waitFor();
+  }
+
+  // What is being copied is said for as long as it takes.
+  await holdAnswer(page, 'fs.copy');
+  await row.click({ button: 'right' });
+  await sheetButton('Send to').click();
+  await page.locator('.sheet button[role="radio"]', { hasText: 'tower' }).click();
+  await sheetButton('Copy here').click();
+  await page.clock.runFor(5 * 60_000);
+  await page.getByText('Copying notes.txt…').waitFor();
+  // Another message in between does not end it.
+  await row.click({ button: 'right' });
+  await page.locator('.sheet').getByText('Star', { exact: true }).click();
+  await page.getByText('Starred notes.txt.').waitFor();
+  await page.clock.runFor(5000);
+  await page.getByText('Copying notes.txt…').waitFor();
+  await letAnswer(page);
+  await page.getByText('Copying notes.txt…').waitFor({ state: 'detached' });
+
+  // One lost refresh is said, and the next one brings what changed since.
+  await holdAnswer(page, 'fs.list');
+  await page.getByRole('button', { name: 'More' }).last().click();
+  await sheetButton('New folder').click();
+  await page.locator('.sheet input').fill('New ones');
+  await sheetButton('Create').click();
+  await page.waitForFunction(() => window.letAnswer);
+  await page.evaluate(() => { window.__LEGION_MOCK_CALL_GATE__ = null; });
+  await page.clock.runFor(31_000);
+  await page.getByText('Not refreshed. This list may be old.').waitFor();
+  await page.locator('.folder-retry button').click();
+  await page.locator('[aria-label="New ones"]').first().waitFor();
+});
+
+filesTabTest('a name whose change got no answer is read again', PHONE, async ({ server, page }) => {
+  await page.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday`, { waitUntil: 'domcontentloaded' });
+  await page.locator('.list a.row', { hasText: 'notes.txt' }).click({ button: 'right' });
+  await page.locator('.sheet button', { hasText: 'Rename' }).click();
+  await page.locator('.sheet input').fill('other.txt');
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALLS__.length = 0;
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) => {
+      if (tool === 'fs.move') throw { code: 'timeout', message: 'No answer.', machine: 'tower' };
+    };
+  });
+  await page.locator('.sheet button[type="submit"]').click();
+  await page.waitForFunction(() => window.__LEGION_MOCK_CALLS__.some((call) => call.tool === 'fs.list'));
+});
+
+browserTest('Files tab: a refresh waits for the new answers, and what failed is not "nothing found"', async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    const ctx = await browser.newContext({ viewport: PHONE, hasTouch: true, isMobile: true });
+    const page = tracker.attach(await ctx.newPage());
+    await page.goto(`${server.url}/?mock#/files/@search?q=zzznothing`, { waitUntil: 'domcontentloaded' });
+    await page.getByText('Nothing found.').waitFor();
+
+    await page.evaluate(() => {
+      const held = new Promise((done) => {
+        window.letAnswer = done;
+      });
+      window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) => (tool === 'fs.find' ? held : null);
+    });
+    await pullDown(page);
+    await page.waitForTimeout(600);
+    assert.equal(await page.locator('main[data-pull-state="refreshing"]').count(), 1, 'the refresh ended before the answers');
+    await letAnswer(page);
+    await page.locator('main[data-pull-state="idle"]').waitFor();
+    await page.evaluate(() => {
+      window.__LEGION_MOCK_FAIL_TOOLS__ = ['fs.find'];
+    });
+    await pullDown(page);
+    await page.getByText(/^Could not search/).waitFor();
+    assert.equal(await page.getByText('Nothing found').count(), 0);
+
+    // An answer from before the switch does not set it back.
+    await page.goto(`${server.url}/?mock#/files/@sync/sync-documents`, { waitUntil: 'domcontentloaded' });
+    await page.reload();
+    const pause = page.locator('.sync-folder input[type="checkbox"]');
+    await pause.waitFor();
+    await page.evaluate(() => {
+      window.__LEGION_MOCK_CALL_GATE__ = ({ tool, args }) =>
+        tool === 'sync.status' && !window.heldStatus
+          ? new Promise((done) => {
+              window.heldStatus = { args, done };
+            })
+          : null;
+    });
+    await pullDown(page);
+    await page.locator('.sync-folder .switch').click();
+    await page.getByText('Paused').first().waitFor();
+    await page.evaluate(() => {
+      // Another folder that is not paused stands for what was true before.
+      window.heldStatus.args.id = 'sync-camera';
+      window.heldStatus.done();
+    });
+    await page.locator('main[data-pull-state="idle"]').waitFor();
+    assert.ok(await pause.isChecked());
+
+    // Nobody sees the switch any more when its machine refuses.
+    await page.evaluate(() => {
+      window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) =>
+        tool === 'sync.resume'
+          ? new Promise((_, refuse) => {
+              window.refuse = () => refuse({ code: 'failed', message: 'The disk is full.' });
+            })
+          : null;
+    });
+    await page.locator('.sync-folder .switch').click();
+    await page.evaluate(() => {
+      window.location.hash = '#/files';
+    });
+    await pause.waitFor({ state: 'detached' });
+    await page.evaluate(() => window.refuse());
+    await page.getByText('Resuming Documents did not work. The disk is full.').waitFor();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
+filesTabTest('a file deleted or renamed in a search is not listed there any more', PHONE, async ({ server, page }) => {
+  await page.goto(`${server.url}/?mock#/files/@search?q=tickets`, { waitUntil: 'domcontentloaded' });
+  const rows = page.locator('main a.file-row', { hasText: 'Tickets.pdf' });
+  const count = async (n) => page.waitForFunction((want) => document.querySelectorAll('main a.file-row').length === want, n);
+  const choose = async (action) => {
+    await page.locator('main button[aria-label*="Tickets.pdf"]').first().click();
+    await page.locator('.sheet button', { hasText: action }).click();
+  };
+  await rows.nth(2).waitFor();
+  // No new answer comes, so what is on the screen is known here.
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) => (tool === 'fs.find' ? new Promise(() => {}) : null);
+  });
+  await choose('Delete');
+  await page.locator('[role="dialog"] button, [role="alertdialog"] button').filter({ hasText: /^Delete$/ }).last().click();
+  await count(2);
+  await choose('Rename');
+  await page.locator('.sheet input').first().fill('Journey.pdf');
+  await page.locator('.sheet button').filter({ hasText: /^Rename$/ }).last().click();
+  await page.locator('main a.file-row', { hasText: 'Journey.pdf' }).waitFor();
+  assert.equal(await rows.count(), 1);
+});
+
+filesTabTest('one path on two machines is two files, a picture and a song', PHONE, async ({ server, page }) => {
+  await page.goto(`${server.url}/?mock=multi#/files`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.__LEGION_MOCK__);
+  const go = async (to) => {
+    await page.evaluate((hash) => (window.location.hash = hash), to);
+    await page.waitForTimeout(700);
+  };
+  await page.evaluate(() => {
+    const { addExternalFile } = window.__LEGION_MOCK__;
+    addExternalFile('studio', '/home/me/Pictures', 'IMG_2042.jpg', { size: 900000, sampleMedia: 'image' });
+    addExternalFile('studio', '/home/me', 'Music', { kind: 'dir' });
+    addExternalFile('studio', '/home/me/Music', 'Album', { kind: 'dir' });
+    addExternalFile('studio', '/home/me/Music/Album', '02 - Rain on Glass.mp3', { sampleMedia: 'audio' });
+  });
+  // Opened on studio, and again from Recent after the folder of tower with that path was seen.
+  for (const [folder, name] of [['Pictures', 'IMG_2042.jpg'], ['Music/Album', '02 - Rain on Glass.mp3']]) {
+    await go(`#/files/studio//home/me/${folder}`);
+    await page.getByText(name).first().click();
+    await page.waitForTimeout(700);
+    await go(`#/files/tower//home/me/${folder}`);
+    await go('#/files/@recent');
+    await page.getByText(name).first().click();
+    await page.getByRole('button', { name: 'More options' }).waitFor();
+    // What stands beside it on tower is not what follows it here.
+    assert.equal(await page.getByText(/^\d+ of \d+$/).count(), 0, name);
+  }
+});
+
+filesTabTest('a file that is gone already does not keep the others from being deleted', { width: 1180, height: 760 }, async ({ server, page }) => {
+  await page.goto(`${server.url}/?mock=multi#/files/tower//home/me/Documents`, { waitUntil: 'domcontentloaded' });
+  const names = ['broken-preview.jpg', 'long-log.txt', 'README.md'];
+  await page.getByRole('button', { name: 'Select', exact: true }).first().click();
+  for (const name of names) await page.locator('main .file-row', { hasText: name }).click();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool, args }) => {
+      if (tool !== 'fs.remove' || !args.path.endsWith('broken-preview.jpg')) return null;
+      window.__LEGION_MOCK__.vanishPath('tower', args.path);
+      throw { code: 'not_found', message: 'No such file.', hint: null, machine: 'tower' };
+    };
+  });
+  await page.getByRole('button', { name: /^Delete/ }).first().click();
+  await page.locator('.sheet').getByRole('button', { name: /^Delete/ }).click();
+  await page.locator('.sheet').waitFor({ state: 'detached' });
+  for (const name of names) await page.locator('main .file-row', { hasText: name }).waitFor({ state: 'detached' });
+});
+
+filesTabTest('a favourite is called gone once its machine is on again', PHONE, async ({ server, page }) => {
+  const setOn = (on) => page.evaluate((to) => window.__LEGION_MOCK__.setMachineReachable('pi', to), on);
+  await page.goto(`${server.url}/?mock#/files/@favourites`, { waitUntil: 'domcontentloaded' });
+  await page.locator('main .row', { hasText: 'Passport.pdf' }).waitFor();
+  await setOn(false);
+  await pullDown(page);
+  await page.locator('main[data-pull-state="idle"]').waitFor();
+  await page.evaluate(() => window.__LEGION_MOCK__.vanishPath('pi', '/home/me/Documents/Passport.pdf'));
+  await setOn(true);
+  await pullDown(page);
+  await page.locator('main .row', { hasText: 'Passport.pdf' }).filter({ hasText: 'Moved or deleted' }).waitFor();
+});
+
+filesTabTest('a recent file tells its size and date as they are, not as they were', PHONE, async ({ server, page }) => {
+  await page.goto(`${server.url}/?mock=multi#/files`, { waitUntil: 'domcontentloaded' });
+  await page.evaluate(() => {
+    const seen = { machine: 'tower', path: '/home/me/notes.txt', name: 'notes.txt', kind: 'file', category: 'text', size: 7, mtime: '2024-01-02T03:04:05Z' };
+    localStorage.setItem('legion.files.recent.v1', JSON.stringify([{ ...seen, openedAt: Date.now() - 86_400_000 }]));
+  });
+  await page.goto(`${server.url}/?mock=multi&again#/files/@recent`, { waitUntil: 'domcontentloaded' });
+  const asked = (times) => page.waitForFunction((n) => window.__LEGION_MOCK_CALLS__?.filter((call) => call.tool === 'fs.stat').length >= n, times);
+  await asked(1);
+  await page.waitForTimeout(300);
+  await page.locator('.file-row', { hasText: 'notes.txt' }).click();
+  // Once opened it is asked again, as it may have changed since.
+  await asked(2);
+  await page.locator('.viewer').getByRole('button', { name: 'More' }).click();
+  const facts = await page.locator('.viewer-menu .sheet-sub').innerText();
+  assert.match(facts, /^Text, 124 B, changed 1 h ago, on tower$/);
 });

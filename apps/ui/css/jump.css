@@ -1,0 +1,240 @@
+/* ── Tiles ──────────────────────────────────────────────────────────────────────────────────── */
+
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@container shell (min-width: 820px) {
+  .tiles {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.tile {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  min-height: 86px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  text-align: left;
+  text-decoration: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.tile:active {
+  background: var(--raised);
+}
+
+.tile strong {
+  font-weight: 600;
+}
+
+.tile.missing {
+  color: var(--dim);
+  transition: transform 120ms ease, color 140ms ease;
+}
+
+.tile.missing:active {
+  transform: scale(0.97);
+  transition-duration: 0ms;
+}
+
+.tile.missing strong,
+.tile.missing .thumb,
+.tile.missing .thumb svg {
+  color: var(--dim);
+}
+
+/* ── Jump to ────────────────────────────────────────────────────────────────────────────────── */
+
+/* The dialog is the backdrop too, so the tokens reach it in every engine. */
+.jump {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  padding: 0 var(--safe-right) var(--ime-inset-bottom, 0px) var(--safe-left);
+  border: 0;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.jump::backdrop {
+  background: none;
+}
+
+.jump-content {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.jump .jump-content {
+  height: 100%;
+  padding-top: calc(var(--safe-top) + var(--titlebar));
+}
+
+.jump-search {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: calc(var(--tap) + 16px);
+  padding-inline: var(--pad) calc(var(--pad) - 11px);
+  color: var(--dim);
+}
+
+.jump-search input {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--tap);
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: none;
+  color: var(--text);
+  /* A smaller field makes iOS zoom into it. */
+  font-size: max(16px, var(--text-heading));
+  text-overflow: ellipsis;
+}
+
+.jump-search input::placeholder {
+  color: var(--faint);
+  letter-spacing: -0.015em;
+}
+
+.jump-none {
+  margin: 0;
+  padding: 8px var(--pad);
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+
+#jump-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 0 8px calc(var(--safe-bottom) + 12px);
+}
+
+#jump-list .label {
+  margin: 14px 0 4px;
+}
+
+.jump-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: var(--tap);
+  padding: 6px 12px;
+  border-radius: var(--radius-s);
+  cursor: pointer;
+}
+
+.jump-mark {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 21px;
+  color: var(--dim);
+}
+
+.jump-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.jump-detail {
+  flex: none;
+  color: var(--dim);
+  font-size: var(--text-sub);
+}
+
+.jump-option[aria-selected="true"] {
+  background: var(--selection);
+}
+
+.jump-option[aria-selected="true"] .jump-mark {
+  color: var(--text);
+}
+
+.jump-option:active {
+  background: var(--press-surface);
+}
+
+@media (hover: hover) {
+  .jump-option[aria-selected="false"]:not(:active):hover {
+    background: var(--surface);
+  }
+
+  .jump .jump-option[aria-selected="false"]:not(:active):hover {
+    background: var(--raised);
+  }
+}
+
+@container shell (min-width: 820px) {
+  .jump {
+    background: var(--scrim);
+  }
+
+  .jump .jump-content {
+    width: min(560px, calc(100% - 48px));
+    height: auto;
+    max-height: min(520px, 76%);
+    margin: min(14dvh, 120px) auto 0;
+    padding-top: 0;
+    border-radius: var(--radius-l);
+    background: var(--surface);
+    box-shadow: var(--lift);
+    overflow: hidden;
+    animation: dialog-in var(--quick) var(--ease);
+  }
+
+  .jump #jump-list {
+    padding-bottom: 8px;
+  }
+}
+
+/* As a page the list scrolls with the screen, and the line to type on stays at the top. */
+.jump-page {
+  max-width: 640px;
+}
+
+.jump-page .jump-search {
+  position: sticky;
+  top: -4px;
+  z-index: 1;
+  padding-inline: 14px;
+  margin-bottom: 4px;
+  min-height: var(--tap);
+  border: 1px solid var(--control);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.jump-page .jump-search:focus-within {
+  border-color: var(--accent);
+}
+
+.jump-page .jump-search input {
+  font-size: max(16px, var(--text-base));
+}
+
+.jump-page #jump-list {
+  overflow: visible;
+  padding: 0;
+}
+
+.jump-page .jump-none {
+  padding-inline: 12px;
+}

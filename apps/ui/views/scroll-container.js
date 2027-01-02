@@ -1,12 +1,80 @@
 // Shared scroll container with touch-only pull-to-refresh used by every scrollable screen.
 
-import { html, useCallback, useEffect, useRef, useState } from '../vendor/preact-htm.js';
+import { html, useCallback, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { EDGE_BACK_ZONE_PX, PULL_REFRESH_PX } from '../lib/gestures.js';
 
 const MIN_REFRESH_MS = 400;
 const LOCK_DEADZONE_PX = 8;
 const MAX_PULL_VISUAL_PX = 76;
 const REFRESHING_HEIGHT_PX = 44;
+
+/** Where each place was last scrolled to, so coming back to it does not start at the top. */
+const positions = new Map();
+const MAX_POSITIONS = 80;
+/** The link each place was last left by, to put the keyboard back on it. */
+const leftBy = new Map();
+/** How long a place may take to grow back to the height it was left at. */
+const RESTORE_MS = 4000;
+
+function rememberPosition(place, top) {
+  positions.delete(place);
+  positions.set(place, top);
+  if (positions.size > MAX_POSITIONS) positions.delete(positions.keys().next().value);
+}
+
+/** Keeps the scroll position of `place` while it is shown and puts it back on the next visit. */
+function useScrollPlace(ref, place) {
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || !place) return undefined;
+    let target = positions.get(place) || 0;
+    el.scrollTop = target;
+    const link = leftBy.get(place);
+    leftBy.delete(place);
+    // Only after Back: a tab bar or a screen that placed the focus itself keeps it.
+    const focused = document.activeElement;
+    if (link && (focused === document.body || focused?.matches('.top .back, .scroll-container'))) {
+      el.querySelector(`a[href="${CSS.escape(link)}"]`)?.focus({ preventScroll: true });
+    }
+    function onClick(e) {
+      const href = e.target.closest?.('a[href^="#/"]')?.getAttribute('href');
+      if (href) leftBy.set(place, href);
+    }
+    el.addEventListener('click', onClick);
+    let observer = null;
+    let timer = null;
+    function settle() {
+      target = null;
+      observer?.disconnect();
+      window.clearTimeout(timer);
+    }
+    function reach() {
+      if (target === null) return;
+      el.scrollTop = target;
+      if (el.scrollTop >= target - 1) settle();
+    }
+    if (target > 0 && el.scrollTop < target - 1) {
+      // The content is still loading. Follow it until it is tall enough or the person scrolls.
+      observer = new ResizeObserver(reach);
+      for (const child of el.children) observer.observe(child);
+      timer = window.setTimeout(settle, RESTORE_MS);
+    } else {
+      target = null;
+    }
+    function onScroll() {
+      if (target === null) rememberPosition(place, el.scrollTop);
+    }
+    el.addEventListener('scroll', onScroll, { passive: true });
+    const gestures = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+    for (const type of gestures) el.addEventListener(type, settle, { passive: true });
+    return () => {
+      settle();
+      el.removeEventListener('click', onClick);
+      el.removeEventListener('scroll', onScroll);
+      for (const type of gestures) el.removeEventListener(type, settle);
+    };
+  }, [place]);
+}
 
 function prefersReducedMotion() {
   try {
@@ -74,6 +142,7 @@ export function ScrollContainer({
   containerRef = null,
   onRefresh = null,
   disabled = false,
+  place = null,
   children,
   ...rest
 }) {
@@ -86,6 +155,8 @@ export function ScrollContainer({
   onRefreshRef.current = onRefresh;
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
+
+  useScrollPlace(internalRef, place);
 
   const [phase, setPhase] = useState('idle'); // 'idle' | 'pulling' | 'armed' | 'refreshing'
   const phaseRef = useRef('idle');

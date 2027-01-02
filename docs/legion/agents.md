@@ -56,6 +56,66 @@ Long-lived MCP sessions watch the registry dynamically, so extension tools added
 `tools.d/` appear without restarting the session; full-mode sessions also emit
 `notifications/tools/list_changed` when `tools.d/` changes.
 
+### Long lists come as tables
+
+An answer is sent once, as one line of JSON text. (`structuredContent` is not sent as well: the
+protocol asks for it only from tools that declare an output schema, and many clients would show the
+model both.) When an answer has long lists of entries, such as the files of `fs.list` or the
+services of `svc.list`, MCP sends them as tables. For a large directory that is about a third of the
+characters and half of the tokens. Nothing is left out, and the answer begins with `tables`, a text
+that says how to read it:
+
+```json
+{
+  "tables": "An object with `columns` and `rows` is a table of entries, with nothing left out. …",
+  "path": "/usr/bin",
+  "entries": {
+    "columns": ["path", "size", "mtime", "kind", "mode", "target"],
+    "prefix": {"path": "/usr/bin/"},
+    "also": {"name": "the last part of path"},
+    "usual": {"kind": "file", "mode": "0755", "target": null},
+    "rows": [
+      ["bash", 1446024, "2026-02-05T09:55:13.000Z"],
+      ["sh", 4, "2026-02-05T09:55:13.000Z", "symlink", "0777", "dash"]
+    ]
+  },
+  "total": 2, "total_exact": true, "truncated": false
+}
+```
+
+- Each row has the values of `columns`, in that order.
+- A row that ends early has the `usual` values in the columns it leaves out: `bash` is a `file` with
+  the mode `0755`.
+- `null` means that the entry has no such field: `bash` has no `target`.
+- Put the `prefix` of a column before each of its values: the path is `/usr/bin/bash`.
+- `also` says how to get a field that has no column.
+
+`prefix`, `also` and `usual` are there only when the table uses them. The rule is the same for every
+tool, extension tools included. Only a list that has entries, all of them objects, becomes a table.
+Either all such lists in an answer are tables, for every machine of a fan-out, or none is. An empty
+list stays `[]` next to tables, for example for a machine where nothing matched, and a list inside an
+entry always stays a list. The whole answer keeps the tool's own form when
+
+- the tables would not make it shorter by at least a fifth,
+- an entry has a field that is `null`, or the entries of a list share few of their fields, or
+- the tool's own data has an object with `rows`, as the answer of a database has, or a top-level
+  field called `tables`. So in an answer with tables, every object with `rows` is a table of this kind.
+
+**Programs look at `_meta`, not at `tables`.** The text is the tool's, and an extension may return a
+stored answer that had tables, note and all. Only when this door itself made the tables does the
+result of `tools/call` have
+
+```json
+"_meta": {"com.x1f4r.legion/tables": true}
+```
+
+Without it, the text is what the tool answered, whatever it looks like. The command line (`--json`)
+and the HTTP API always give the plain form, which is what the rest of this documentation shows.
+
+A table makes each entry smaller, not the number of entries. For a directory of thousands, ask for
+less: `limit` and `offset` of `fs.list` page through it, and `fs.find` with `name`, `glob` or
+`categories` returns only what matches.
+
 ## Finding tools
 
 Use the same filters to narrow the tool list in a shell, over HTTP or in compact MCP.

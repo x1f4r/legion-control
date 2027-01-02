@@ -28,11 +28,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
     ACCESS_CONTROL_EXPOSE_HEADERS, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, HeaderName, HeaderValue, ORIGIN, RANGE,
-    REFERRER_POLICY, VARY, X_CONTENT_TYPE_OPTIONS,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName, HeaderValue, ORIGIN, RANGE, REFERRER_POLICY,
+    VARY, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
-use http_body::Body as _;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -48,29 +47,10 @@ use legion_link::{ContentRoutePolicy, Route};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{AppError, Backend, ErrorCode, NodeRouteIdentity};
-
-/// Custom URI scheme name registered with Tauri on Android.
-pub const CUSTOM_SCHEME_NAME: &str = "legion-content";
-
-/// Authority host `wry` uses on Android for [`CUSTOM_SCHEME_NAME`].
-pub const CUSTOM_SCHEME_HOST: &str = "legion-content.localhost";
-
-/// Maximum byte piece answered for one `Range` request over the buffered custom URI scheme (2 MiB).
-pub const CUSTOM_SCHEME_MAX_RANGE_BYTES: u64 = 2 * 1024 * 1024;
-
-/// Maximum unranged response body served over the buffered custom URI scheme (16 MiB). Larger
-/// unranged requests are rejected with `413 Payload Too Large` before reading a single byte.
-pub const CUSTOM_SCHEME_MAX_FULL_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Maximum total in-flight buffered memory across concurrent custom-scheme responses (24 MiB).
-pub const CUSTOM_SCHEME_TOTAL_MEMORY_BUDGET_BYTES: usize = 24 * 1024 * 1024;
-
-/// Accounting unit for the custom-scheme memory budget semaphore (64 KiB).
-const CUSTOM_SCHEME_BUDGET_UNIT_BYTES: usize = CHUNK_SIZE;
 
 /// Maximum simultaneous TCP connections accepted by the loopback content listener.
 pub const MAX_LOOPBACK_CONNECTIONS: usize = 32;
@@ -137,22 +117,6 @@ const MAX_REQUEST_LOG: usize = 64;
 
 const CROSS_ORIGIN_RESOURCE_POLICY: HeaderName =
     HeaderName::from_static("cross-origin-resource-policy");
-
-/// Transport mount used to reach [`AppContentServer`] from the web view.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ContentMountMode {
-    /// Streaming loopback HTTP/1.1 listener on `127.0.0.1:0` (all platforms).
-    Loopback,
-    /// Legacy buffered Tauri custom URI scheme `legion-content` (retained for tests).
-    CustomScheme,
-}
-
-impl ContentMountMode {
-    /// Returns the content transport mount selected for the current target platform.
-    pub const fn current_platform() -> Self {
-        Self::Loopback
-    }
-}
 
 /// Returns the app's own web view page origins for the current platform (never `"null"`).
 pub fn platform_app_origins() -> Vec<String> {
@@ -784,11 +748,9 @@ fn map_link_open_error(err: ProtoErrorBody) -> OpenRangeError {
     OpenRangeError::Error(err)
 }
 
-/// Ticketed content server mounted either on `127.0.0.1:0` (lazy/idle-stopped) or on Android's
-/// `legion-content` custom URI scheme.
+/// Ticketed content server on `127.0.0.1:0`, started when needed and stopped when idle.
 pub struct AppContentServer {
     backend: Arc<dyn Backend>,
-    mode: ContentMountMode,
     tickets: Arc<TicketTable>,
     limiter: ContentLimiter,
     source: Arc<LinkContentSource>,
@@ -798,10 +760,6 @@ pub struct AppContentServer {
     probe_timeout: Duration,
     probe_freshness: Duration,
     loopback_conns: Arc<Mutex<LoopbackConnTable>>,
-    custom_scheme_max_full_bytes: u64,
-    custom_scheme_memory_budget: Arc<Semaphore>,
-    custom_scheme_buffered_bytes: Arc<AtomicUsize>,
-    custom_scheme_peak_buffered_bytes: Arc<AtomicUsize>,
     listener_lock: AsyncMutex<()>,
     listener: Mutex<Option<ListenerHandle>>,
     active_streams: Arc<AtomicUsize>,
@@ -814,52 +772,43 @@ pub struct AppContentServer {
 }
 
 impl AppContentServer {
-    /// Creates a content server using the current platform's mount mode and default TTLs.
+    /// Creates a content server with default TTLs.
     pub fn new(backend: Arc<dyn Backend>) -> Self {
         Self::with_config(
             backend,
-            ContentMountMode::current_platform(),
             TicketConfig::default(),
             DEFAULT_IDLE_SHUTDOWN,
             platform_app_origins(),
         )
     }
 
-    /// Creates a content server with explicit mount mode, ticket config, idle shutdown timeout,
-    /// and allowed page origins.
+    /// Creates a content server with explicit ticket config, idle shutdown timeout, and allowed
+    /// page origins.
     pub fn with_config(
         backend: Arc<dyn Backend>,
-        mode: ContentMountMode,
         ticket_config: TicketConfig,
         idle_shutdown: Duration,
         allowed_origins: Vec<String>,
     ) -> Self {
         Self::with_limits(
             backend,
-            mode,
             ticket_config,
             idle_shutdown,
             allowed_origins,
             MAX_LOOPBACK_CONNECTIONS,
             LOOPBACK_HEADER_READ_TIMEOUT,
-            CUSTOM_SCHEME_MAX_FULL_BYTES,
-            CUSTOM_SCHEME_TOTAL_MEMORY_BUDGET_BYTES,
         )
     }
 
-    /// Creates a content server with explicit connection, header-timeout, and custom-scheme memory
-    /// limits (used with tighter budgets in tests).
-    #[allow(clippy::too_many_arguments)]
+    /// Creates a content server with explicit connection and header-timeout limits (tighter in
+    /// tests).
     pub fn with_limits(
         backend: Arc<dyn Backend>,
-        mode: ContentMountMode,
         ticket_config: TicketConfig,
         idle_shutdown: Duration,
         allowed_origins: Vec<String>,
         max_loopback_connections: usize,
         header_read_timeout: Duration,
-        custom_scheme_max_full_bytes: u64,
-        custom_scheme_total_memory_budget_bytes: usize,
     ) -> Self {
         let tickets = Arc::new(TicketTable::with_config(ticket_config));
         let ticket_cancels = Arc::new(Mutex::new(HashMap::new()));
@@ -871,12 +820,8 @@ impl AppContentServer {
             route_bindings: Arc::clone(&route_bindings),
         });
         let conn_cap = max_loopback_connections.max(1);
-        let budget_units = custom_scheme_total_memory_budget_bytes
-            .div_ceil(CUSTOM_SCHEME_BUDGET_UNIT_BYTES)
-            .max(1);
         Self {
             backend,
-            mode,
             tickets,
             limiter: ContentLimiter::default(),
             source,
@@ -886,10 +831,6 @@ impl AppContentServer {
             probe_timeout: LOOPBACK_PROBE_TIMEOUT,
             probe_freshness: LOOPBACK_PROBE_FRESHNESS,
             loopback_conns: Arc::new(Mutex::new(LoopbackConnTable::new(conn_cap))),
-            custom_scheme_max_full_bytes,
-            custom_scheme_memory_budget: Arc::new(Semaphore::new(budget_units)),
-            custom_scheme_buffered_bytes: Arc::new(AtomicUsize::new(0)),
-            custom_scheme_peak_buffered_bytes: Arc::new(AtomicUsize::new(0)),
             listener_lock: AsyncMutex::new(()),
             listener: Mutex::new(None),
             active_streams: Arc::new(AtomicUsize::new(0)),
@@ -902,11 +843,6 @@ impl AppContentServer {
             ticket_cancels,
             route_bindings,
         }
-    }
-
-    /// Returns which content mount mode this server uses.
-    pub fn mode(&self) -> ContentMountMode {
-        self.mode
     }
 
     /// Returns the currently bound loopback TCP port, or `None` when no loopback listener is running.
@@ -987,7 +923,6 @@ impl AppContentServer {
         status: StatusCode,
         headers: &HeaderMap,
         error_body: Option<&[u8]>,
-        increment_count: bool,
     ) {
         let content_type = headers
             .get(CONTENT_TYPE)
@@ -1003,9 +938,7 @@ impl AppContentServer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = statuses.iter_mut().find(|entry| entry.key_hash == key_hash) {
-            if increment_count {
-                entry.request_count = entry.request_count.saturating_add(1);
-            }
+            entry.request_count = entry.request_count.saturating_add(1);
             entry.status = Some(status.as_u16());
             entry.content_type = content_type;
             entry.error_code = error_code;
@@ -1017,7 +950,7 @@ impl AppContentServer {
         }
         statuses.push_back(TicketStatusEntry {
             key_hash,
-            request_count: u32::from(increment_count),
+            request_count: 1,
             status: Some(status.as_u16()),
             content_type,
             stream_failed: Arc::new(AtomicBool::new(false)),
@@ -1112,21 +1045,11 @@ impl AppContentServer {
 
         let encoded_name = encode_path_segment(&issued.file_name);
         let suffix = if download { "?download=1" } else { "" };
-        let url = match self.mode {
-            ContentMountMode::Loopback => {
-                let port = self.ensure_live_loopback_listener().await?;
-                format!(
-                    "http://127.0.0.1:{port}/v1/content/{}/{encoded_name}{suffix}",
-                    issued.id
-                )
-            }
-            ContentMountMode::CustomScheme => {
-                format!(
-                    "http://{CUSTOM_SCHEME_HOST}/v1/content/{}/{encoded_name}{suffix}",
-                    issued.id
-                )
-            }
-        };
+        let port = self.ensure_live_loopback_listener().await?;
+        let url = format!(
+            "http://127.0.0.1:{port}/v1/content/{}/{encoded_name}{suffix}",
+            issued.id
+        );
 
         Ok(ContentUrlResult {
             url,
@@ -1262,9 +1185,6 @@ impl AppContentServer {
     /// Probes the loopback listener after an app resume (e.g. iOS foregrounding after background
     /// suspension) and tears down + rebinds it if the OS reclaimed the listening socket.
     pub fn on_app_resumed(self: &Arc<Self>) {
-        if self.mode != ContentMountMode::Loopback {
-            return;
-        }
         let server = Arc::clone(self);
         crate::transfers::spawn_bg(async move {
             let _ = server.probe_or_recover_loopback().await;
@@ -1276,9 +1196,6 @@ impl AppContentServer {
     /// tickets remain, tears down the stale handle and binds a fresh OS-chosen port on
     /// `127.0.0.1:0`.
     pub async fn probe_or_recover_loopback(self: &Arc<Self>) -> Result<Option<u16>, AppError> {
-        if self.mode != ContentMountMode::Loopback {
-            return Ok(None);
-        }
         let _guard = self.listener_lock.lock().await;
         let state = {
             let slot = self
@@ -1317,97 +1234,6 @@ impl AppContentServer {
         }
         let new_port = self.bind_loopback_listener_locked().await?;
         Ok(Some(new_port))
-    }
-
-    /// Returns the peak concurrent custom-scheme response bytes buffered so far.
-    #[cfg(test)]
-    pub fn peak_custom_scheme_buffered_bytes(&self) -> usize {
-        self.custom_scheme_peak_buffered_bytes
-            .load(Ordering::Acquire)
-    }
-
-    /// Handles one Tauri custom URI scheme request (`http://legion-content.localhost/v1/content/...`)
-    /// with bounded range pieces, pre-read size capping, global in-flight memory budgeting, and
-    /// full [`HostOriginGuard`] + `legion-content` security headers.
-    pub async fn handle_custom_scheme(&self, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
-        let method = request.method().clone();
-        let uri = request.uri().clone();
-        let mut headers = request.headers().clone();
-
-        // Android WebView's WebResourceRequest omits the transport Host header while carrying the
-        // full URI (`http://legion-content.localhost/...`). Enforce that the URI authority is
-        // strictly our custom scheme host with no port or userinfo, and supply Host only if absent
-        // so any mismatched explicit Host header is rejected by HostOriginGuard.
-        let canonical_host = match (
-            uri.scheme_str().map(str::to_ascii_lowercase).as_deref(),
-            uri.authority().map(|a| a.as_str()),
-        ) {
-            // `wry` on Android rewrites `http://legion-content.localhost/...` to
-            // `legion-content://localhost/...` before invoking the custom-scheme handler.
-            (Some(CUSTOM_SCHEME_NAME), Some(auth)) if auth.eq_ignore_ascii_case("localhost") => {
-                Some("localhost")
-            }
-            (Some("http" | "https"), Some(auth))
-                if auth.eq_ignore_ascii_case(CUSTOM_SCHEME_HOST) =>
-            {
-                Some(CUSTOM_SCHEME_HOST)
-            }
-            _ => None,
-        };
-        let max_bytes = usize::try_from(self.custom_scheme_max_full_bytes).unwrap_or(usize::MAX);
-        let Some(expected_host) = canonical_host else {
-            return collect_bounded_response(
-                guard_error_response(GuardRejection::MisdirectedHost, CorpPolicy::CrossOrigin),
-                max_bytes,
-                &self.custom_scheme_memory_budget,
-                &self.custom_scheme_buffered_bytes,
-                &self.custom_scheme_peak_buffered_bytes,
-            )
-            .await;
-        };
-        if !headers.contains_key(HOST) {
-            headers.insert(HOST, HeaderValue::from_static(expected_host));
-        }
-
-        let guard = HostOriginGuard {
-            port: 0,
-            allowed_hosts: vec![expected_host.to_owned()],
-            allowed_origins: self.allowed_origins.clone(),
-            allow_same_origin: false,
-        };
-        let options = ServeOptions {
-            corp: CorpPolicy::CrossOrigin,
-            max_range_bytes: Some(CUSTOM_SCHEME_MAX_RANGE_BYTES),
-            max_full_bytes: Some(self.custom_scheme_max_full_bytes),
-            ..ServeOptions::default()
-        };
-
-        let response = self
-            .handle_checked_request(&guard, &method, &uri, &headers, options, None)
-            .await;
-        let ticket_key_hash = parse_content_path(uri.path()).map(|(id, _)| ticket_hash(id));
-        let initial_status = response.status();
-        let collected = collect_bounded_response(
-            response,
-            max_bytes,
-            &self.custom_scheme_memory_budget,
-            &self.custom_scheme_buffered_bytes,
-            &self.custom_scheme_peak_buffered_bytes,
-        )
-        .await;
-        if let Some(key_hash) = ticket_key_hash
-            && collected.status() != initial_status
-            && self.tickets.contains_hash(&key_hash)
-        {
-            self.record_ticket_status(
-                key_hash,
-                collected.status(),
-                collected.headers(),
-                Some(collected.body().as_slice()),
-                false,
-            );
-        }
-        collected
     }
 
     fn touch_activity(&self) {
@@ -1844,7 +1670,6 @@ impl AppContentServer {
                 response.status(),
                 response.headers(),
                 response.body().fixed_bytes(),
-                true,
             );
         }
         self.record_request_log(method, file_name, headers, &response);
@@ -2220,165 +2045,6 @@ fn is_fatal_accept_error(err: &std::io::Error) -> bool {
     )
 }
 
-fn payload_too_large_response() -> Response<Vec<u8>> {
-    let msg = serde_json::to_vec(&ProtoErrorBody::new(
-        ProtoErrorCode::Unsupported,
-        "Unranged custom-scheme response exceeds the in-memory size limit.",
-    ))
-    .unwrap_or_default();
-    let len = msg.len() as u64;
-    let mut err_resp = Response::new(msg);
-    *err_resp.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
-    apply_base_security_headers(err_resp.headers_mut(), CorpPolicy::CrossOrigin);
-    err_resp
-        .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    err_resp
-        .headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(len));
-    err_resp
-}
-
-struct MemoryUsageGuard<'a> {
-    current: &'a AtomicUsize,
-    bytes: usize,
-}
-
-impl<'a> MemoryUsageGuard<'a> {
-    fn acquire(current: &'a AtomicUsize, peak: &AtomicUsize, bytes: usize) -> Self {
-        if bytes > 0 {
-            let now = current.fetch_add(bytes, Ordering::AcqRel) + bytes;
-            peak.fetch_max(now, Ordering::AcqRel);
-        }
-        Self { current, bytes }
-    }
-
-    fn grow(&mut self, peak: &AtomicUsize, extra: usize) {
-        if extra > 0 {
-            let now = self.current.fetch_add(extra, Ordering::AcqRel) + extra;
-            peak.fetch_max(now, Ordering::AcqRel);
-            self.bytes = self.bytes.saturating_add(extra);
-        }
-    }
-}
-
-impl Drop for MemoryUsageGuard<'_> {
-    fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.current.fetch_sub(self.bytes, Ordering::AcqRel);
-        }
-    }
-}
-
-async fn collect_bounded_response(
-    response: Response<ContentBody>,
-    max_bytes: usize,
-    budget: &Semaphore,
-    current_buffered: &AtomicUsize,
-    peak_buffered: &AtomicUsize,
-) -> Response<Vec<u8>> {
-    let (parts, mut body) = response.into_parts();
-    let declared_len = parts
-        .headers
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok());
-
-    if let Some(len) = declared_len
-        && len > max_bytes
-    {
-        return payload_too_large_response();
-    }
-
-    let initial_units = declared_len
-        .filter(|&len| len > 0)
-        .map(|len| len.div_ceil(CUSTOM_SCHEME_BUDGET_UNIT_BYTES))
-        .unwrap_or(0);
-
-    let mut held_permits = Vec::new();
-    let mut reserved_bytes = 0usize;
-    if initial_units > 0 {
-        let Ok(permits) = budget
-            .acquire_many(u32::try_from(initial_units).unwrap_or(u32::MAX))
-            .await
-        else {
-            return payload_too_large_response();
-        };
-        held_permits.push(permits);
-        reserved_bytes = initial_units.saturating_mul(CUSTOM_SCHEME_BUDGET_UNIT_BYTES);
-    }
-    let mut usage_guard =
-        MemoryUsageGuard::acquire(current_buffered, peak_buffered, declared_len.unwrap_or(0));
-    let mut out = match declared_len {
-        Some(len) if len > 0 => Vec::with_capacity(len),
-        _ => Vec::new(),
-    };
-
-    let mut pinned = Pin::new(&mut body);
-    while let Some(frame) = std::future::poll_fn(|cx| pinned.as_mut().poll_frame(cx)).await {
-        match frame {
-            Ok(frame) => {
-                if let Ok(data) = frame.into_data() {
-                    let next_len = out.len().saturating_add(data.len());
-                    if next_len > max_bytes {
-                        return payload_too_large_response();
-                    }
-                    if next_len > reserved_bytes {
-                        let extra_bytes = next_len - reserved_bytes;
-                        let extra_units = extra_bytes.div_ceil(CUSTOM_SCHEME_BUDGET_UNIT_BYTES);
-                        let Ok(permits) = budget
-                            .acquire_many(u32::try_from(extra_units).unwrap_or(u32::MAX))
-                            .await
-                        else {
-                            return payload_too_large_response();
-                        };
-                        held_permits.push(permits);
-                        reserved_bytes = reserved_bytes.saturating_add(
-                            extra_units.saturating_mul(CUSTOM_SCHEME_BUDGET_UNIT_BYTES),
-                        );
-                    }
-                    if declared_len.is_none() {
-                        usage_guard.grow(peak_buffered, data.len());
-                    }
-                    out.extend_from_slice(&data);
-                }
-            }
-            Err(err) => {
-                let (status, code, message) = if err.kind() == std::io::ErrorKind::PermissionDenied
-                {
-                    (
-                        StatusCode::GONE,
-                        ProtoErrorCode::NotFound,
-                        "Content stream expired or was evicted.",
-                    )
-                } else {
-                    (
-                        StatusCode::BAD_GATEWAY,
-                        ProtoErrorCode::Failed,
-                        "Content stream ended before completing.",
-                    )
-                };
-                let msg =
-                    serde_json::to_vec(&ProtoErrorBody::new(code, message)).unwrap_or_default();
-                let len = msg.len() as u64;
-                let mut err_resp = Response::new(msg);
-                *err_resp.status_mut() = status;
-                apply_base_security_headers(err_resp.headers_mut(), CorpPolicy::CrossOrigin);
-                err_resp
-                    .headers_mut()
-                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                err_resp
-                    .headers_mut()
-                    .insert(CONTENT_LENGTH, HeaderValue::from(len));
-                return err_resp;
-            }
-        }
-    }
-    drop(usage_guard);
-    drop(held_permits);
-    Response::from_parts(parts, out)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -2386,6 +2052,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+    use http::header::HOST;
     use legion_link::proto::{
         ErrorBody, ErrorCode as ProtoCode, HelloResult, PROTOCOL, Response as ProtoResp, VERSION,
     };
@@ -2898,7 +2565,6 @@ mod tests {
         let backend = Arc::new(MockContentBackend::new(files));
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["tauri://localhost".to_owned()],
@@ -3017,7 +2683,6 @@ mod tests {
         let live = Arc::clone(&backend.live);
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig {
                 sliding_ttl: Duration::from_millis(120),
                 absolute_ttl: Duration::from_secs(10),
@@ -3070,121 +2735,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_scheme_enforces_guard_and_clamps_open_ended_ranges() {
-        let mut files = HashMap::new();
-        let video: Vec<u8> = (0..(CUSTOM_SCHEME_MAX_RANGE_BYTES as usize + 50_000))
-            .map(|i| (i % 251) as u8)
-            .collect();
-        files.insert("/home/me/video.webm".to_owned(), video.clone());
-        let backend = Arc::new(MockContentBackend::new(files));
-        let server = Arc::new(AppContentServer::with_config(
-            backend,
-            ContentMountMode::CustomScheme,
-            TicketConfig::default(),
-            Duration::from_secs(30),
-            vec!["http://tauri.localhost".to_owned()],
-        ));
-
-        let minted = server
-            .mint_url("tower", "/home/me/video.webm", false)
-            .await
-            .unwrap();
-        assert!(
-            minted
-                .url
-                .starts_with("http://legion-content.localhost/v1/content/"),
-            "got {}",
-            minted.url
-        );
-        assert!(server.loopback_port().is_none());
-
-        // Open-ended range `bytes=0-` returns a bounded 2 MiB 206 Partial Content piece.
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(&minted.url)
-            .header(RANGE, "bytes=0-")
-            .body(Vec::new())
-            .unwrap();
-        let resp = server.handle_custom_scheme(req).await;
-        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(resp.body().len() as u64, CUSTOM_SCHEME_MAX_RANGE_BYTES);
-        assert_eq!(
-            resp.body(),
-            &video[..CUSTOM_SCHEME_MAX_RANGE_BYTES as usize]
-        );
-        assert_eq!(
-            resp.headers().get(CONTENT_RANGE).unwrap(),
-            &format!(
-                "bytes 0-{}/{}",
-                CUSTOM_SCHEME_MAX_RANGE_BYTES - 1,
-                video.len()
-            )
-        );
-
-        // Android `wry` rewrites `http://legion-content.localhost/...` into
-        // `legion-content://localhost/...` before calling the custom-scheme handler.
-        let wry_rewritten = minted.url.replacen(
-            "http://legion-content.localhost",
-            "legion-content://localhost",
-            1,
-        );
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(&wry_rewritten)
-            .header(RANGE, "bytes=0-1023")
-            .body(Vec::new())
-            .unwrap();
-        let resp = server.handle_custom_scheme(req).await;
-        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(resp.body().len(), 1024);
-
-        // Origin: null and evil origins are refused with 403.
-        for bad_origin in ["null", "https://evil.example"] {
-            let req = Request::builder()
-                .method(Method::GET)
-                .uri(&minted.url)
-                .header("origin", bad_origin)
-                .body(Vec::new())
-                .unwrap();
-            let resp = server.handle_custom_scheme(req).await;
-            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        }
-
-        // Wrong URI authority / Host spoofing is refused with 421.
-        for bad_uri in [
-            "http://evil.example/v1/content/abc/video.webm",
-            "legion-content://evil.example/v1/content/abc/video.webm",
-            "legion-content://localhost:8080/v1/content/abc/video.webm",
-        ] {
-            let spoof = Request::builder()
-                .method(Method::GET)
-                .uri(bad_uri)
-                .body(Vec::new())
-                .unwrap();
-            let resp = server.handle_custom_scheme(spoof).await;
-            assert_eq!(
-                resp.status(),
-                StatusCode::MISDIRECTED_REQUEST,
-                "uri={bad_uri}"
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn loopback_enforces_connection_cap_header_timeout_and_recovers_after_death() {
         let mut files = HashMap::new();
         files.insert("/home/me/hello.txt".to_owned(), b"hello-loopback".to_vec());
         let backend = Arc::new(MockContentBackend::new(files));
         let server = Arc::new(AppContentServer::with_limits(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["tauri://localhost".to_owned()],
             2,
             Duration::from_millis(400),
-            CUSTOM_SCHEME_MAX_FULL_BYTES,
-            CUSTOM_SCHEME_TOTAL_MEMORY_BUDGET_BYTES,
         ));
 
         let minted = server
@@ -3297,128 +2858,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_scheme_rejects_oversize_unranged_pre_read_and_bounds_parallel_memory() {
-        let mut files = HashMap::new();
-        // 1.2 MiB file against a tight 1 MiB max_full_bytes cap and 2 MiB total budget.
-        let oversize = vec![0x5Au8; 1_200_000];
-        let chunk_file: Vec<u8> = (0..512 * 1024usize).map(|i| (i % 251) as u8).collect();
-        files.insert("/home/me/huge.png".to_owned(), oversize);
-        files.insert("/home/me/clip.webm".to_owned(), chunk_file.clone());
-
-        let backend = Arc::new(MockContentBackend::new(files));
-        let budget_bytes = 2 * 1024 * 1024; // 2 MiB budget across 20 parallel 512 KiB requests
-        let server = Arc::new(AppContentServer::with_limits(
-            backend,
-            ContentMountMode::CustomScheme,
-            TicketConfig::default(),
-            Duration::from_secs(30),
-            vec!["http://tauri.localhost".to_owned()],
-            MAX_LOOPBACK_CONNECTIONS,
-            LOOPBACK_HEADER_READ_TIMEOUT,
-            1024 * 1024, // 1 MiB max_full_bytes
-            budget_bytes,
-        ));
-
-        // 1) Unranged GET for 1.2 MiB file fails immediately with 413 Payload Too Large.
-        let huge = server
-            .mint_url("tower", "/home/me/huge.png", false)
-            .await
-            .unwrap();
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(&huge.url)
-            .body(Vec::new())
-            .unwrap();
-        let resp = server.handle_custom_scheme(req).await;
-        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        // Ranged GET on the same file still succeeds with 206 Partial Content!
-        let range_req = Request::builder()
-            .method(Method::GET)
-            .uri(&huge.url)
-            .header(RANGE, "bytes=0-1023")
-            .body(Vec::new())
-            .unwrap();
-        let range_resp = server.handle_custom_scheme(range_req).await;
-        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(range_resp.body().len(), 1024);
-
-        // 2) Fire 12 parallel 512 KiB requests across 4 tickets (6 MiB total, within
-        // ContentLimiter's per-ticket=8 / per-holder=16 caps) against a 2 MiB global memory budget
-        // and verify every single one succeeds with exact bytes while peak buffered memory stays
-        // strictly <= budget.
-        let mut urls = Vec::new();
-        for _ in 0..4 {
-            urls.push(
-                server
-                    .mint_url("tower", "/home/me/clip.webm", false)
-                    .await
-                    .unwrap()
-                    .url,
-            );
-        }
-        let mut tasks = Vec::new();
-        for i in 0..12 {
-            let srv = Arc::clone(&server);
-            let url = urls[i % urls.len()].clone();
-            tasks.push(tokio::spawn(async move {
-                let req = Request::builder()
-                    .method(Method::GET)
-                    .uri(&url)
-                    .header(RANGE, "bytes=0-524287")
-                    .body(Vec::new())
-                    .unwrap();
-                srv.handle_custom_scheme(req).await
-            }));
-        }
-        for t in tasks {
-            let resp = t.await.unwrap();
-            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
-            assert_eq!(resp.body().len(), chunk_file.len());
-            assert_eq!(resp.body(), &chunk_file);
-        }
-
-        // Also fire a storm of 24 parallel requests across 6 tickets: excess streams cleanly
-        // receive 429 while accepted ones return 206, and peak buffered memory still stays <= budget.
-        let mut storm = Vec::new();
-        for i in 0..24 {
-            let srv = Arc::clone(&server);
-            let url = urls[i % urls.len()].clone();
-            storm.push(tokio::spawn(async move {
-                let req = Request::builder()
-                    .method(Method::GET)
-                    .uri(&url)
-                    .header(RANGE, "bytes=0-524287")
-                    .body(Vec::new())
-                    .unwrap();
-                srv.handle_custom_scheme(req).await
-            }));
-        }
-        let mut ok_count = 0usize;
-        for t in storm {
-            let resp = t.await.unwrap();
-            assert!(
-                matches!(
-                    resp.status(),
-                    StatusCode::PARTIAL_CONTENT | StatusCode::TOO_MANY_REQUESTS
-                ),
-                "unexpected status {}",
-                resp.status()
-            );
-            if resp.status() == StatusCode::PARTIAL_CONTENT {
-                assert_eq!(resp.body(), &chunk_file);
-                ok_count += 1;
-            }
-        }
-        assert!(ok_count >= 1);
-        let peak = server.peak_custom_scheme_buffered_bytes();
-        assert!(
-            peak <= budget_bytes,
-            "peak in-flight buffered memory ({peak}) exceeded budget ({budget_bytes})"
-        );
-    }
-
-    #[tokio::test]
-    async fn html_and_svg_carry_sandbox_csp_nosniff_and_safe_content_types_on_both_mounts() {
+    async fn html_and_svg_carry_sandbox_csp_nosniff_and_safe_content_types() {
         fn assert_raw_security_headers(head: &str, expected_ct: Option<&str>) {
             let lower = head.to_ascii_lowercase();
             assert!(
@@ -3506,11 +2946,9 @@ mod tests {
         files.insert("/home/me/evil-large.html".to_owned(), large_html.clone());
         files.insert("/home/me/evil.svg".to_owned(), svg_bytes.clone());
 
-        // 1) Loopback mount (desktop & iOS).
         let lb_backend = Arc::new(MockContentBackend::new(files.clone()));
         let lb = Arc::new(AppContentServer::with_config(
             Arc::clone(&lb_backend) as Arc<dyn Backend>,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["tauri://localhost".to_owned()],
@@ -3747,235 +3185,6 @@ mod tests {
             large_html.len()
         );
         lb.shutdown();
-
-        // 2) Custom-scheme mount (Android).
-        let cs_backend = Arc::new(MockContentBackend::new(files));
-        let cs = Arc::new(AppContentServer::with_limits(
-            Arc::clone(&cs_backend) as Arc<dyn Backend>,
-            ContentMountMode::CustomScheme,
-            TicketConfig::default(),
-            Duration::from_secs(30),
-            vec!["http://tauri.localhost".to_owned()],
-            MAX_LOOPBACK_CONNECTIONS,
-            LOOPBACK_HEADER_READ_TIMEOUT,
-            1024,
-            64 * 1024,
-        ));
-        let cs_html = cs
-            .mint_url("tower", "/home/me/evil.html", false)
-            .await
-            .unwrap();
-        let cs_svg = cs
-            .mint_url("tower", "/home/me/evil.svg", false)
-            .await
-            .unwrap();
-
-        // 200 OK & 206 Partial Content for both HTML and SVG.
-        let mut cs_html_etag = HeaderValue::from_static("");
-        for (url, expected_ct) in [
-            (&cs_html.url, "text/plain; charset=utf-8"),
-            (&cs_svg.url, "image/svg+xml"),
-        ] {
-            let req = Request::builder()
-                .method(Method::GET)
-                .uri(url)
-                .body(Vec::new())
-                .unwrap();
-            let resp = cs.handle_custom_scheme(req).await;
-            assert_eq!(resp.status(), StatusCode::OK);
-            assert_response_security_headers(&resp, Some(expected_ct));
-            if url == &cs_html.url {
-                cs_html_etag = resp.headers().get(http::header::ETAG).unwrap().clone();
-            }
-
-            let req206 = Request::builder()
-                .method(Method::GET)
-                .uri(url)
-                .header(RANGE, "bytes=0-7")
-                .body(Vec::new())
-                .unwrap();
-            let resp206 = cs.handle_custom_scheme(req206).await;
-            assert_eq!(resp206.status(), StatusCode::PARTIAL_CONTENT);
-            assert_response_security_headers(&resp206, Some(expected_ct));
-        }
-
-        // Conditional If-None-Match on custom scheme -> 200 OK (no 304, no-store preserved).
-        let req_cond = Request::builder()
-            .method(Method::GET)
-            .uri(&cs_html.url)
-            .header("if-none-match", cs_html_etag)
-            .body(Vec::new())
-            .unwrap();
-        let resp_cond = cs.handle_custom_scheme(req_cond).await;
-        assert_eq!(resp_cond.status(), StatusCode::OK);
-        assert_response_security_headers(&resp_cond, Some("text/plain; charset=utf-8"));
-
-        // 403, 421, 405, 404 on custom scheme.
-        let req403 = Request::builder()
-            .method(Method::GET)
-            .uri(&cs_html.url)
-            .header("origin", "https://evil.example")
-            .body(Vec::new())
-            .unwrap();
-        let resp403 = cs.handle_custom_scheme(req403).await;
-        assert_eq!(resp403.status(), StatusCode::FORBIDDEN);
-        assert_response_security_headers(&resp403, Some("application/json"));
-
-        let req421 = Request::builder()
-            .method(Method::GET)
-            .uri("http://evil.example/v1/content/tok/evil.html")
-            .body(Vec::new())
-            .unwrap();
-        let resp421 = cs.handle_custom_scheme(req421).await;
-        assert_eq!(resp421.status(), StatusCode::MISDIRECTED_REQUEST);
-        assert_response_security_headers(&resp421, Some("application/json"));
-
-        let req405 = Request::builder()
-            .method(Method::POST)
-            .uri(&cs_html.url)
-            .body(Vec::new())
-            .unwrap();
-        let resp405 = cs.handle_custom_scheme(req405).await;
-        assert_eq!(resp405.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert_response_security_headers(&resp405, Some("application/json"));
-
-        for bad_uri in [
-            "http://legion-content.localhost/v1/content/doesnotexist/evil.html",
-            "http://legion-content.localhost/not-content/evil.html",
-        ] {
-            let req404 = Request::builder()
-                .method(Method::GET)
-                .uri(bad_uri)
-                .body(Vec::new())
-                .unwrap();
-            let resp404 = cs.handle_custom_scheme(req404).await;
-            assert_eq!(resp404.status(), StatusCode::NOT_FOUND);
-            assert_response_security_headers(&resp404, Some("application/json"));
-        }
-
-        // 413 Payload Too Large on custom scheme (max_full_bytes = 8 < html_bytes.len()).
-        let cs_small = Arc::new(AppContentServer::with_limits(
-            Arc::clone(&cs_backend) as Arc<dyn Backend>,
-            ContentMountMode::CustomScheme,
-            TicketConfig::default(),
-            Duration::from_secs(30),
-            vec!["http://tauri.localhost".to_owned()],
-            MAX_LOOPBACK_CONNECTIONS,
-            LOOPBACK_HEADER_READ_TIMEOUT,
-            8,
-            64 * 1024,
-        ));
-        let cs_small_html = cs_small
-            .mint_url("tower", "/home/me/evil.html", false)
-            .await
-            .unwrap();
-        let req413 = Request::builder()
-            .method(Method::GET)
-            .uri(&cs_small_html.url)
-            .body(Vec::new())
-            .unwrap();
-        let resp413 = cs_small.handle_custom_scheme(req413).await;
-        assert_eq!(resp413.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_response_security_headers(&resp413, Some("application/json"));
-
-        // 416 Range Not Satisfiable on custom scheme.
-        let req416 = Request::builder()
-            .method(Method::GET)
-            .uri(&cs_html.url)
-            .header(RANGE, "bytes=99999-")
-            .body(Vec::new())
-            .unwrap();
-        let resp416 = cs.handle_custom_scheme(req416).await;
-        assert_eq!(resp416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
-        assert_response_security_headers(&resp416, None);
-
-        // 429 Too Many Requests on custom scheme (saturate holder permits).
-        let mut cs_held = Vec::new();
-        for idx in 0u8..64 {
-            let mut key_hash = [0xBBu8; 32];
-            key_hash[0] = idx;
-            match cs.limiter.try_acquire(key_hash, "pairing:tower:1") {
-                Ok(permit) => cs_held.push(permit),
-                Err(_) => break,
-            }
-        }
-        let req429 = Request::builder()
-            .method(Method::GET)
-            .uri(&cs_html.url)
-            .body(Vec::new())
-            .unwrap();
-        let resp429 = cs.handle_custom_scheme(req429).await;
-        drop(cs_held);
-        assert_eq!(resp429.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_response_security_headers(&resp429, Some("application/json"));
-
-        // 502 Bad Gateway (upstream unreachable) & 503 Service Unavailable (upstream busy).
-        *cs_backend.fault.lock().unwrap() = MockStreamFault::ErrorOnGet {
-            code: ProtoCode::Unreachable,
-            message: "machine unreachable",
-        };
-        let req502 = Request::builder()
-            .method(Method::GET)
-            .uri(&cs_html.url)
-            .body(Vec::new())
-            .unwrap();
-        let resp502 = cs.handle_custom_scheme(req502).await;
-        assert_eq!(resp502.status(), StatusCode::BAD_GATEWAY);
-        assert_response_security_headers(&resp502, Some("application/json"));
-
-        *cs_backend.fault.lock().unwrap() = MockStreamFault::ErrorOnGet {
-            code: ProtoCode::Busy,
-            message: "all stream slots busy",
-        };
-        let req503 = Request::builder()
-            .method(Method::GET)
-            .uri(&cs_html.url)
-            .body(Vec::new())
-            .unwrap();
-        let resp503 = cs.handle_custom_scheme(req503).await;
-        assert_eq!(resp503.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_response_security_headers(&resp503, Some("application/json"));
-
-        // Aborted body on custom scheme -> 502 Bad Gateway (EOF/I/O error) and 410 Gone
-        // (PermissionDenied / evicted parked stream), both carrying full security headers.
-        *cs_backend.fault.lock().unwrap() = MockStreamFault::TruncateAfterBytes(10);
-        let req_abort = Request::builder()
-            .method(Method::GET)
-            .uri(&cs_html.url)
-            .body(Vec::new())
-            .unwrap();
-        let resp_abort = cs.handle_custom_scheme(req_abort).await;
-        *cs_backend.fault.lock().unwrap() = MockStreamFault::None;
-        assert_eq!(resp_abort.status(), StatusCode::BAD_GATEWAY);
-        assert_response_security_headers(&resp_abort, Some("application/json"));
-
-        // 410 Gone on custom scheme when a parked stream is evicted mid-body.
-        struct EvictedReader;
-        impl tokio::io::AsyncRead for EvictedReader {
-            fn poll_read(
-                self: Pin<&mut Self>,
-                _cx: &mut std::task::Context<'_>,
-                _buf: &mut tokio::io::ReadBuf<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                std::task::Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "Content stream was closed while idle.",
-                )))
-            }
-        }
-        let budget = Arc::new(tokio::sync::Semaphore::new(16));
-        let buffered = AtomicUsize::new(0);
-        let peak = AtomicUsize::new(0);
-        let resp410 = collect_bounded_response(
-            Response::new(ContentBody::stream(Box::new(EvictedReader), 64)),
-            1024,
-            &budget,
-            &buffered,
-            &peak,
-        )
-        .await;
-        assert_eq!(resp410.status(), StatusCode::GONE);
-        assert_response_security_headers(&resp410, Some("application/json"));
     }
 
     async fn read_http_head_and_prefix(
@@ -4463,7 +3672,6 @@ mod tests {
         // reads on `studio` via relay `tower`, with both desktop and Android origins allowed.
         let lb = Arc::new(AppContentServer::with_config(
             backend.clone(),
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec![
@@ -4580,7 +3788,6 @@ mod tests {
         let stats = Arc::clone(&backend.stats);
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["tauri://localhost".to_owned()],
@@ -4716,76 +3923,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_scheme_maps_evicted_parked_stream_to_410_gone() {
-        struct FailAfterPrefix {
-            prefix: Option<Vec<u8>>,
-            kind: std::io::ErrorKind,
-        }
-
-        impl tokio::io::AsyncRead for FailAfterPrefix {
-            fn poll_read(
-                mut self: Pin<&mut Self>,
-                _cx: &mut std::task::Context<'_>,
-                buf: &mut tokio::io::ReadBuf<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                if let Some(prefix) = self.prefix.take() {
-                    buf.put_slice(&prefix);
-                    return std::task::Poll::Ready(Ok(()));
-                }
-                std::task::Poll::Ready(Err(std::io::Error::new(
-                    self.kind,
-                    "Content stream was closed while idle.",
-                )))
-            }
-        }
-
-        let budget = Arc::new(tokio::sync::Semaphore::new(64));
-        let buffered = AtomicUsize::new(0);
-        let peak = AtomicUsize::new(0);
-
-        // 1) Evicted parked stream (PermissionDenied) -> 410 Gone with full security headers.
-        let mut ok_resp = Response::new(ContentBody::stream(
-            Box::new(FailAfterPrefix {
-                prefix: Some(b"partial".to_vec()),
-                kind: std::io::ErrorKind::PermissionDenied,
-            }),
-            1024,
-        ));
-        *ok_resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-        ok_resp
-            .headers_mut()
-            .insert(CONTENT_LENGTH, HeaderValue::from_static("1024"));
-        let evicted =
-            collect_bounded_response(ok_resp, 1024 * 1024, &budget, &buffered, &peak).await;
-        assert_eq!(evicted.status(), StatusCode::GONE);
-        assert_eq!(
-            evicted.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
-            "nosniff"
-        );
-        assert_eq!(
-            evicted.headers().get(CONTENT_SECURITY_POLICY).unwrap(),
-            CONTENT_SANDBOX_CSP
-        );
-        assert_eq!(
-            evicted.headers().get(CROSS_ORIGIN_RESOURCE_POLICY).unwrap(),
-            "cross-origin"
-        );
-
-        // 2) Non-eviction I/O error (BrokenPipe) -> 502 Bad Gateway.
-        let mut err_resp = Response::new(ContentBody::stream(
-            Box::new(FailAfterPrefix {
-                prefix: Some(b"partial".to_vec()),
-                kind: std::io::ErrorKind::BrokenPipe,
-            }),
-            1024,
-        ));
-        *err_resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-        let broken =
-            collect_bounded_response(err_resp, 1024 * 1024, &budget, &buffered, &peak).await;
-        assert_eq!(broken.status(), StatusCode::BAD_GATEWAY);
-    }
-
-    #[tokio::test]
     async fn suspend_drops_loopback_listener_and_evicts_parked_streams_then_resume_recovers_cleanly()
      {
         let image_bytes = b"\x89PNG\r\n\x1a\nresume-image-payload".to_vec();
@@ -4818,7 +3955,6 @@ mod tests {
         let stats = Arc::clone(&backend.stats);
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["tauri://localhost".to_owned()],
@@ -5021,7 +4157,6 @@ mod tests {
         let stats = Arc::clone(&backend.stats);
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["tauri://localhost".to_owned()],
@@ -5084,14 +4219,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn current_platform_uses_loopback_everywhere() {
-        assert_eq!(
-            ContentMountMode::current_platform(),
-            ContentMountMode::Loopback
-        );
-    }
-
     #[tokio::test]
     async fn loopback_handles_range_edge_cases_parallel_small_and_duplicate_ranges() {
         let payload: Vec<u8> = (0..(2 * 1024 * 1024usize))
@@ -5103,7 +4230,6 @@ mod tests {
         let backend = Arc::new(MockContentBackend::new(files));
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -5225,7 +4351,6 @@ mod tests {
         let backend = Arc::new(MockContentBackend::new(files));
         let server = Arc::new(AppContentServer::with_config(
             Arc::clone(&backend) as Arc<dyn Backend>,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -5342,7 +4467,6 @@ mod tests {
         let backend = Arc::new(MockContentBackend::new(files));
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -5450,7 +4574,6 @@ mod tests {
         let backend = Arc::new(MockContentBackend::new(files));
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -5528,7 +4651,6 @@ mod tests {
         let backend = Arc::new(MockContentBackend::new(files));
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -5654,7 +4776,6 @@ mod tests {
         let backend = Arc::new(MockContentBackend::new(files));
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -5955,7 +5076,6 @@ mod tests {
         let backend: Arc<dyn Backend> = Arc::new(RelayedOnlyBackend { link: link.clone() });
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -6355,7 +5475,6 @@ mod tests {
 
         let server = Arc::new(AppContentServer::with_config(
             Arc::new(LiveRelayedBackend { link: link.clone() }),
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -6763,7 +5882,6 @@ mod tests {
         });
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -7396,7 +6514,6 @@ mod tests {
         });
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -7594,7 +6711,6 @@ mod tests {
         let backend = Arc::new(MockContentBackend::new(files));
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -7738,7 +6854,6 @@ mod tests {
         let backend = Arc::new(MockContentBackend::new(files));
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -7926,7 +7041,6 @@ mod tests {
         let backend = Arc::new(MockContentBackend::new(files));
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -8023,7 +7137,6 @@ mod tests {
         let backend = Arc::new(MockContentBackend::new(files));
         let server = Arc::new(AppContentServer::with_config(
             backend,
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -8504,7 +7617,6 @@ mod tests {
                 link: link.clone(),
                 tower_key,
             }),
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["tauri://localhost".to_owned()],

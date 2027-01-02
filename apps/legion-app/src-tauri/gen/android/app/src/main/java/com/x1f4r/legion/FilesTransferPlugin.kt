@@ -2,7 +2,6 @@ package com.x1f4r.legion
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -72,22 +71,10 @@ class FilesTransferPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(JSObject().put("granted", false))
         return@runOnUiThread
       }
-      AlertDialog.Builder(hostActivity)
-        .setTitle("Transfer notifications")
-        .setMessage("Legion uses a notification to keep downloads and uploads running while you use other apps.")
-        .setCancelable(true)
-        .setPositiveButton("Continue") { _, _ ->
-          hostActivity.requestNotificationPermission { granted ->
-            invoke.resolve(JSObject().put("granted", granted))
-          }
-        }
-        .setNegativeButton("Not now") { _, _ ->
-          invoke.resolve(JSObject().put("granted", false))
-        }
-        .setOnCancelListener {
-          invoke.resolve(JSObject().put("granted", false))
-        }
-        .show()
+      // Android's own question follows the tap that needs it, so it needs no introduction.
+      hostActivity.requestNotificationPermission { granted ->
+        invoke.resolve(JSObject().put("granted", granted))
+      }
     }
   }
 
@@ -160,8 +147,8 @@ class FilesTransferPlugin(private val activity: Activity) : Plugin(activity) {
           if (cursor.moveToFirst()) {
             val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-              val queried = cursor.getString(nameIdx)?.trim().orEmpty()
-              if (queried.isNotEmpty()) displayName = queried
+              val queried = cursor.getString(nameIdx).orEmpty()
+              if (queried.isNotBlank()) displayName = queried
             }
             val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
             if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {

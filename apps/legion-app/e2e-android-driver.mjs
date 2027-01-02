@@ -313,7 +313,8 @@ async function connectWebView() {
 
   try {
     await waitForCdpEndpoint(port);
-    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+    // A WebView has no browser contexts, which Playwright's defaults try to set up.
+    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true });
     let page = null;
     const deadline = Date.now() + 20000;
     while (Date.now() < deadline) {
@@ -415,7 +416,7 @@ async function pairViaUi(page, invite, deviceName) {
   await inviteTextarea.fill(invite);
   await inviteTextarea.blur();
   await sleep(300);
-  const pairBtn = page.getByRole('button', { name: 'Pair device' });
+  const pairBtn = page.getByRole('button', { name: /^Pair (with tower|device)$/ });
   await pairBtn.scrollIntoViewIfNeeded();
   await pairBtn.click();
 }
@@ -424,12 +425,14 @@ async function waitForMachineWithStats(page, machineName, timeoutMs = 30000) {
   await page.locator('.start-heading').waitFor({ state: 'detached', timeout: timeoutMs }).catch(() => {});
   const card = page.locator('a.machine', { hasText: machineName }).first();
   await card.waitFor({ state: 'visible', timeout: timeoutMs });
-  const stats = card.locator('.stats');
-  await stats.waitFor({ state: 'visible', timeout: timeoutMs });
-  const text = await stats.innerText();
-  assert.match(text, /Processor[\s\S]*\d+%/, `Unexpected stats text for ${machineName}: ${text}`);
-  assert.match(text, /Memory[\s\S]*\d+%/, `Unexpected stats text for ${machineName}: ${text}`);
-  assert.match(text, /(?:Disk|Storage)[\s\S]*\d+%/, `Unexpected stats text for ${machineName}: ${text}`);
+  const figures = card.locator('.machine-figures');
+  await figures.waitFor({ state: 'visible', timeout: timeoutMs });
+  const text = await figures.textContent();
+  assert.match(
+    text,
+    /Processor\s*\d+%[\s\S]*Memory\s*\d+%[\s\S]*Storage\s*\d+%/,
+    `Unexpected figures for ${machineName}: ${text}`,
+  );
   return card;
 }
 
@@ -475,10 +478,10 @@ async function runCommandOnMachine(page, machineName, cmdText, expectedOutput) {
   await page.evaluate((m) => {
     window.location.hash = `#/machines/${m}/command`;
   }, machineName);
-  const cmdInput = page.locator('.dock input[aria-label="Command"]');
+  const cmdInput = page.locator('form.prompt input[aria-label="Command"]');
   await cmdInput.waitFor({ state: 'visible', timeout: 15000 });
   await cmdInput.fill(cmdText);
-  await page.locator('.dock form.prompt button[type="submit"]').click();
+  await page.locator('form.prompt button[type="submit"]').click();
   await page.locator('pre.out', { hasText: expectedOutput }).waitFor({
     state: 'visible',
     timeout: 20000,
@@ -543,7 +546,7 @@ async function runPhoneSuite() {
   await waitForMachineWithStats(page, 'tower');
   await waitForMachineWithStats(page, 'pi');
   await page.getByText('Paired with tower and shared with pi.').waitFor({ state: 'visible', timeout: 15000 });
-  assert.equal(await page.locator('nav.nav a').count(), 4, 'Expected 4 root bottom nav items');
+  assert.equal(await page.locator('nav.nav a').count(), 3, 'Expected 3 root bottom nav items');
   await takeShot(page, '02-paired-fleet.png');
 
   // 2b. Second machine reached only through the fleet:
@@ -591,7 +594,7 @@ async function runPhoneSuite() {
   await techToggle.waitFor({ state: 'visible', timeout: 15000 });
   await techToggle.click();
   await page.evaluate(() => {
-    window.location.hash = '#/settings/connections';
+    window.location.hash = '#/settings/connections/node/pi';
   });
   await page.getByText(/Direct route skipped \(malformed_endpoint\)/).waitFor({ state: 'visible', timeout: 15000 });
   await page.evaluate(() => {
@@ -604,8 +607,8 @@ async function runPhoneSuite() {
   await page.evaluate((dir) => {
     window.location.hash = `#/files/pi/${dir}`;
   }, FILES_B_DIR);
-  await page.locator('.list a.row', { hasText: 'photo.png' }).waitFor({ state: 'visible', timeout: 20000 });
-  await page.locator('.list a.row', { hasText: 'photo.png' }).click();
+  await page.locator('a.file-row[data-entry-path$="/photo.png"]').waitFor({ state: 'visible', timeout: 20000 });
+  await page.locator('a.file-row[data-entry-path$="/photo.png"]').click();
   await page.waitForFunction(
     () => {
       const img = document.querySelector('.viewer img');
@@ -808,14 +811,14 @@ async function runPhoneSuite() {
   );
   log('Confirmed ranged media stream on pi switched seamlessly to direct route after learn()');
 
-  // 3. Settings -> Connections shows BOTH tower and pi as "directly".
+  // 3. Settings -> Connections shows a direct route to BOTH tower and pi.
   log('Step 3: verifying Settings -> Connections shows direct routes to both tower and pi');
   await page.evaluate(() => {
     window.location.hash = '#/settings/connections';
   });
-  await page.getByText('Paired machines').waitFor({ state: 'visible', timeout: 15000 });
-  await page.locator('a.row[href="#/settings/connections/node/tower"]').getByText('directly').waitFor({ timeout: 20000 });
-  await page.locator('a.row[href="#/settings/connections/node/pi"]').getByText('directly').waitFor({ timeout: 20000 });
+  await page.getByText(/^Machines this (phone|tablet) can use$/).waitFor({ state: 'visible', timeout: 15000 });
+  await page.locator('a.row[href="#/settings/connections/node/tower"]').getByText('Used first').waitFor({ timeout: 20000 });
+  await page.locator('a.row[href="#/settings/connections/node/pi"]').getByText('Direct').waitFor({ timeout: 20000 });
   const connText = await page.locator('main.main').innerText();
   const connLeaks = connText.match(/\b(?:power|fs|exec|job|svc|proj|fleet|sys|meta|device|token|config)\.[a-z_]+\b/g) || [];
   assert.deepEqual(connLeaks, [], `Tool name(s) leaked in plain Connections: ${connLeaks.join(', ')}`);
@@ -872,33 +875,33 @@ async function runPhoneSuite() {
   await runCommandOnMachine(page, 'tower', 'echo tower-while-pi-off', 'tower-while-pi-off');
   await takeShot(page, '08-tower-works-pi-off.png');
 
-  // 7. Start B (pi)'s sshd again, then pair a second device from the app ("Let another device in")
+  // 7. Start B (pi)'s sshd again, then pair a second device from the app ("Let a device in")
   //    with a chosen role (observer) and verify it appears on both nodes.
   log('Step 7: inviting a second device from the app with chosen role and verifying fleet delivery');
   await startSshd('pi');
   await page.evaluate(() => {
     window.location.hash = '#/settings/connections/invite';
   });
-  const roleSelect = page.locator('label.field:has-text("Role") select');
-  await roleSelect.waitFor({ state: 'visible', timeout: 15000 });
+  const role = (label) => page.getByRole('radiogroup', { name: 'Access' }).getByRole('radio', { name: new RegExp(`^${label}`) });
+  await role('Everything').waitFor({ state: 'visible', timeout: 15000 });
   await page.getByText('Name for this device').waitFor({ state: 'visible' });
   await page.locator('label.field input[type="text"]').fill('tablet-peer');
 
   // Verify owner-strength switch gates owner role.
-  await roleSelect.selectOption('owner');
+  await role('Everything').check();
   await page.getByText('Allow full owner access').waitFor({ state: 'visible' });
   const makeInviteBtn = page.getByRole('button', { name: 'Make invite' });
   assert.equal(await makeInviteBtn.isDisabled(), true, 'Owner invite must stay disabled until confirmed');
 
   // Choose observer role (plain description "Look only...") and create the invite.
-  await roleSelect.selectOption('observer');
-  await page.locator('small', { hasText: /Look only/i }).waitFor({ state: 'visible' });
+  await role('Look only').check();
+  await page.locator('.choice:has(input:checked)', { hasText: /Look only/i }).waitFor({ state: 'visible' });
   const plainInviteText = await page.locator('main.main').innerText();
   const inviteLeaks = plainInviteText.match(/\b(?:power|fs|exec|job|svc|proj|fleet|sys|meta|device|token|config)\.[a-z_]+\b/g) || [];
   assert.deepEqual(inviteLeaks, [], `Tool name(s) leaked in plain invite screen: ${inviteLeaks.join(', ')}`);
   await makeInviteBtn.click();
 
-  const codeEl = page.locator('.code code').first();
+  const codeEl = page.locator('.invite-line code').first();
   await codeEl.waitFor({ state: 'visible', timeout: 15000 });
   const appInvite = (await codeEl.innerText()).trim();
   assert.ok(appInvite.startsWith('legion-invite-'), `Unexpected app-generated invite: ${appInvite}`);
@@ -952,14 +955,14 @@ async function runPhoneSuite() {
   await page.evaluate(() => {
     window.location.hash = '#/machines/pi/command';
   });
-  const piCmd = page.locator('.dock input[aria-label="Command"]');
+  const piCmd = page.locator('form.prompt input[aria-label="Command"]');
   await piCmd.waitFor({ state: 'visible', timeout: 15000 });
   await piCmd.fill('echo after-revoke-on-b');
-  await page.locator('.dock form.prompt button[type="submit"]').click();
+  await page.locator('form.prompt button[type="submit"]').click();
   await page.getByRole('button', { name: 'Pair again' }).waitFor({ state: 'visible', timeout: 20000 });
   const revokedBText = await page.locator('main.main').innerText();
   assert.ok(
-    revokedBText.includes('pi no longer lets this phone in. It may have been removed there.'),
+    revokedBText.includes('pi no longer lets this phone in.'),
     `Expected plain removed-device message for pi, got:\n${revokedBText}`,
   );
   assert.ok(
@@ -988,7 +991,7 @@ async function runPhoneSuite() {
   await page.getByRole('button', { name: 'Pair again' }).waitFor({ state: 'visible', timeout: 25000 });
   const revokedAText = await page.locator('main.main').innerText();
   assert.ok(
-    /no longer lets this phone in\. It may have been removed there\./.test(revokedAText),
+    /no longer lets this phone in\./.test(revokedAText),
     `Expected plain removed-device message after sync, got:\n${revokedAText}`,
   );
   assert.ok(
@@ -1021,7 +1024,7 @@ async function runTabletSuite() {
   await page.waitForFunction(
     () => {
       const text = document.body.innerText || '';
-      return /health/i.test(text) && text.includes('Processor') && text.includes('tower') && text.includes('pi');
+      return text.includes('Overview') && text.includes('Processor') && text.includes('tower') && text.includes('pi');
     },
     null,
     { timeout: 20000 },

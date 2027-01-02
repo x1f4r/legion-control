@@ -1,9 +1,42 @@
-// First-start screen: bearer token entry for HTTP, or device pairing for the native app.
+// First run: pair this device with a machine (the apps), or give this browser a token. It also
+// opens when the saved pairings could not be read, and over the app to pair again.
 
-import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { html, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { createPairingController } from '../lib/pairing.js';
-import { CopyButton, Notice } from './common.js';
+import { READ_MS, within } from '../lib/errors.js';
+import { shortName } from '../lib/format.js';
+import { Notice } from './common.js';
+import { CommandLine, PairFlow, usePairing } from './pair-flow.js';
+
+/** The page every first-run screen shares: one title, one column, its button within reach. */
+function StartPage({ title, lede = null, onBack = null, children }) {
+  return html`
+    <div class="app standalone start">
+      ${onBack
+        ? html`
+            <header class="top sub">
+              <button type="button" class="btn icon back" aria-label="Back" onClick=${onBack}>
+                <${Icon} name="back" />
+              </button>
+              <h1 class="start-heading">${title}</h1>
+            </header>
+          `
+        : null}
+      <main class="main">
+        <div class="start-column">
+          ${onBack
+            ? null
+            : html`
+                <img class="start-mark" width="44" height="44" src="/icons/legion.svg" alt="Legion" />
+                <h1 class="start-heading">${title}</h1>
+              `}
+          ${lede ? html`<p class="start-lede">${lede}</p>` : null}
+          ${children}
+        </div>
+      </main>
+    </div>
+  `;
+}
 
 export function StartView({
   link,
@@ -13,465 +46,207 @@ export function StartView({
   pairingController = null,
   pairingState = null,
 }) {
-  const [token, setToken] = useState('');
-  const [pasteOpen, setPasteOpen] = useState(linkState?.can_scan === false);
-  const [busy, setBusy] = useState(false);
-  const [localError, setLocalError] = useState(linkState?.error || null);
-  const [archivedInfo, setArchivedInfo] = useState(null);
-  const inviteInputRef = useRef(null);
+  const [archived, setArchived] = useState(null);
+  const pairing = usePairing({
+    link,
+    pairingController,
+    pairingState,
+    home: '#/machines',
+    onConnected,
+  });
 
-  const fallbackController = useMemo(
-    () =>
-      pairingController
-        ? null
-        : createPairingController({
-            link,
-            onPaired: ({ next }) => {
-              window.location.hash = '#/machines';
-              onConnected?.(next);
-            },
-          }),
-    [pairingController, link, onConnected],
-  );
-  const ctrl = pairingController || fallbackController;
-  const [fallbackState, setFallbackState] = useState(() => ctrl.getState());
-  useEffect(() => {
-    if (pairingController) return undefined;
-    setFallbackState(ctrl.getState());
-    return ctrl.subscribe(setFallbackState);
-  }, [pairingController, ctrl]);
-
-  const pState = pairingState || fallbackState;
-  const invite = pState.invite;
-  const deviceName = pState.deviceName;
-  const pairing = pState.inFlight;
-  const cancelling = pState.cancelling;
-  const pairingNode = pState.node;
-  const pairNotice = pState.notice;
-  const error = pState.error || localError;
-  const controlsDisabled = busy || pairing;
-
-  function cancelPairing() {
-    ctrl.cancelPair();
+  if (linkState?.needs === 'repair') {
+    return html`
+      <${RepairScreen}
+        link=${link}
+        repair=${linkState.repair || {}}
+        onRepaired=${(info) => {
+          setArchived(info);
+          if (info.nextState && !info.nextState.ready) onConnected(info.nextState);
+        }}
+      />
+    `;
   }
 
-  useEffect(() => {
-    if (pasteOpen && linkState?.can_scan !== false && inviteInputRef.current) {
-      inviteInputRef.current.focus();
-      inviteInputRef.current.scrollIntoView({ block: 'nearest', behavior: 'auto' });
-    }
-  }, [pasteOpen, linkState?.can_scan]);
+  if (archived?.nextState?.ready) {
+    return html`
+      <${StartPage} title="The damaged file is set aside">
+        <${ArchivedNote} archivedTo=${archived.archivedTo} />
+        <div class="pair-actions">
+          <button
+            type="button"
+            class="btn primary"
+            onClick=${() => {
+              const next = archived.nextState;
+              setArchived(null);
+              onConnected(next);
+            }}
+          >
+            Continue
+          </button>
+        </div>
+      <//>
+    `;
+  }
 
-  const nodeName = linkState?.health?.node || 'this machine';
-  const needsRepair = linkState?.needs === 'repair';
-  const needsPairing = !needsRepair && (linkState?.needs === 'pairing' || link.kind === 'app');
+  if (linkState?.needs === 'pairing' || link.kind === 'app') {
+    const noLocalNode = linkState?.can_scan === false && !onCancel && !linkState?.ready;
+    return html`
+      <${StartPage}
+        title="Pair this device"
+        lede=${noLocalNode
+          ? 'This computer does not run Legion as a machine, so it connects to one that does.'
+          : 'Connect it to a machine you trust.'}
+        onBack=${onCancel}
+      >
+        ${archived?.archivedTo ? html`<${ArchivedNote} archivedTo=${archived.archivedTo} />` : null}
+        <${PairFlow}
+          link=${link}
+          linkState=${linkState}
+          ctrl=${pairing.ctrl}
+          state=${pairing.state}
+          screen="start"
+          footer=${html`<${PairingAccess} />`}
+        />
+      <//>
+    `;
+  }
 
-  useEffect(() => {
-    if (!needsPairing || typeof link.deviceName !== 'function') return;
-    let alive = true;
-    link
-      .deviceName()
-      .then((name) => {
-        if (alive && name && !ctrl.getState().deviceName) {
-          ctrl.setDeviceName(name);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [link, needsPairing, ctrl]);
+  return html`<${TokenScreen} link=${link} linkState=${linkState} onConnected=${onConnected} />`;
+}
 
-  async function submitToken(e) {
-    e.preventDefault();
-    setLocalError(null);
+/** What pairing gives away, in one line, and the rest for whoever asks. */
+export function PairingAccess() {
+  return html`
+    <details class="access-note">
+      <summary>The invite decides what this device may do.</summary>
+      <p>
+        This device gets a key of its own. It can also reach the other machines that share their
+        device list with the one you pair. Anyone who manages that machine can remove this device at
+        any time, under Settings, Connections.
+      </p>
+    </details>
+  `;
+}
+
+function ArchivedNote({ archivedTo }) {
+  return html`
+    <div class="notice" role="status">
+      <strong>The damaged file is kept</strong>
+      <span class="start-path"><code>${archivedTo}</code></span>
+      <span>
+        Machines that were paired with this device still list it. Remove the old entry there, under
+        Settings, Connections.
+      </span>
+    </div>
+  `;
+}
+
+function RepairScreen({ link, repair, onRepaired }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+
+  async function onRepair() {
+    setError(null);
     setBusy(true);
     try {
-      const next = await link.setToken(token);
+      const res = await link.repairStore();
+      onRepaired({ archivedTo: res?.archived_to || '', nextState: res?.state || null });
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return html`
+    <${StartPage}
+      title="Saved pairings can't be read"
+      lede="Legion stopped before changing anything, so this device's key and pairings are still in the file."
+    >
+      <div class="notice bad" role="status">
+        <strong>${repair.message || 'The file is damaged or from a newer version.'}</strong>
+        ${repair.path ? html`<span class="start-path"><code>${repair.path}</code></span>` : null}
+      </div>
+      <p class="start-lede">
+        Starting fresh keeps the file as a backup. You then pair this device again, and machines it
+        was paired with list the old entry until you remove it there.
+      </p>
+      ${error ? html`<${Notice} error=${error} />` : null}
+      <div class="pair-actions">
+        <button type="button" class="btn primary" disabled=${busy} aria-busy=${busy ? 'true' : undefined} onClick=${onRepair}>
+          Set the file aside and start fresh
+        </button>
+      </div>
+    <//>
+  `;
+}
+
+function TokenScreen({ link, linkState, onConnected }) {
+  const [token, setToken] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(linkState?.error || null);
+  const node = linkState?.health?.node || 'this machine';
+
+  async function onSubmit(e) {
+    e.preventDefault();
+    if (!token.trim()) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const next = await within(READ_MS, node, () => link.setToken(token));
       setToken('');
       window.location.hash = '#/machines';
       onConnected(next);
     } catch (err) {
-      setLocalError(err);
+      setError(err);
     } finally {
       setBusy(false);
     }
-  }
-
-  async function onScan() {
-    setLocalError(null);
-    ctrl.clearOutcome();
-    setBusy(true);
-    try {
-      const scanned = await link.scanInvite();
-      if (scanned && linkState?.can_scan === false) {
-        // Preview the target before using an invite from a screenshot.
-        ctrl.setInvite(scanned);
-        setPasteOpen(true);
-        return;
-      }
-      if (scanned) {
-        setBusy(false);
-        await ctrl.startPair({
-          invite: scanned,
-          deviceName: ctrl.getState().deviceName,
-          source: 'scan',
-          screen: 'start',
-        });
-      }
-    } catch (err) {
-      if (err?.code !== 'cancelled') {
-        setLocalError(err);
-      }
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function submitInvite(e) {
-    e.preventDefault();
-    setLocalError(null);
-    const trimmed = invite.trim();
-    if (!trimmed) return;
-    await ctrl.startPair({
-      invite: trimmed,
-      deviceName: ctrl.getState().deviceName,
-      source: 'paste',
-      screen: 'start',
-    });
-  }
-
-  async function onRepairStore() {
-    setLocalError(null);
-    setBusy(true);
-    try {
-      const res = await link.repairStore();
-      setArchivedInfo({
-        archivedTo: res?.archived_to || '',
-        message: res?.message || '',
-        nextState: res?.state || null,
-      });
-      if (res?.state && !res.state.ready) {
-        onConnected(res.state);
-      }
-    } catch (err) {
-      setLocalError(err);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  if (needsRepair) {
-    const repair = linkState?.repair || {};
-    return html`
-      <div class="app standalone">
-        <header class="top">
-          <h1>Saved state</h1>
-        </header>
-        <main class="main">
-          <div class="start-column">
-            <h2 class="start-heading">Saved device state could not be read.</h2>
-            <p class="lede">
-              Legion stopped before writing anything so your existing device key and pairings are
-              not overwritten.
-            </p>
-            <div class="notice bad">
-              <strong>${repair.message || 'The saved state file is damaged or from a newer version.'}</strong>
-              ${repair.path ? html`<span>File: <code>${repair.path}</code></span>` : null}
-            </div>
-            ${error ? html`<${Notice} error=${error} />` : null}
-            <div class="actions">
-              <button type="button" class="btn primary" disabled=${busy} onClick=${onRepairStore}>
-                ${busy ? 'Moving file aside…' : 'Move file aside and start fresh'}
-              </button>
-            </div>
-            <div class="notice spaced-lg">
-              <strong>What happens next</strong>
-              <span>
-                The unreadable file is moved to a timestamped backup in the same folder and never
-                deleted. Any machines already paired with this device will still list it until you
-                remove it there with <code>legion device.remove</code>.
-              </span>
-            </div>
-          </div>
-        </main>
-      </div>
-    `;
-  }
-
-  if (archivedInfo && archivedInfo.nextState?.ready) {
-    return html`
-      <div class="app standalone">
-        <header class="top">
-          <h1>Saved state</h1>
-        </header>
-        <main class="main">
-          <div class="start-column">
-            <h2 class="start-heading">Damaged state file moved aside.</h2>
-            <div class="notice">
-              <strong>Saved backup</strong>
-              <span>Moved to <code>${archivedInfo.archivedTo}</code>.</span>
-            </div>
-            <p class="lede spaced">
-              Any machines already paired with this device still list it until you remove it there
-              with <code>legion device.remove</code>.
-            </p>
-            <div class="actions">
-              <button
-                type="button"
-                class="btn primary"
-                onClick=${() => {
-                  const next = archivedInfo.nextState;
-                  setArchivedInfo(null);
-                  onConnected(next);
-                }}
-              >
-                Continue
-              </button>
-            </div>
-          </div>
-        </main>
-      </div>
-    `;
-  }
-
-  if (needsPairing) {
-    const canScan = linkState?.can_scan !== false;
-    const isDesktopFirstStart = !canScan && !onCancel && !linkState?.ready;
-    return html`
-      <div class="app standalone">
-        <header class=${onCancel ? 'top sub' : 'top'}>
-          ${onCancel
-            ? html`
-                <button type="button" class="btn icon back" aria-label="Back" onClick=${onCancel}>
-                  <${Icon} name="back" />
-                </button>
-              `
-            : null}
-          ${!onCancel && html`<img width="38" height="38" src="/icons/legion.svg" alt="Legion" />`}
-          <h1>Pair this device</h1>
-        </header>
-        <main class="main">
-          <div class="start-column">
-            ${archivedInfo?.archivedTo
-              ? html`
-                  <div class="notice">
-                    <strong>Damaged state file moved aside</strong>
-                    <span>
-                      Saved at <code>${archivedInfo.archivedTo}</code>. Previously paired machines
-                      still list this device until removed there with <code>legion device.remove</code>.
-                    </span>
-                  </div>
-                `
-              : null}
-            <h2 class="start-heading">Connect to a machine</h2>
-            <p class="lede">
-              ${isDesktopFirstStart ? 'No local Legion node was found. ' : ''}
-              Run this on a machine you trust to create a one-time invite.
-            </p>
-            <div class="code">
-              <code>legion pair</code>
-              <${CopyButton} text="legion pair" label="Copy command" iconOnly=${true} />
-            </div>
-            <p class="lede spaced">
-              ${canScan
-                ? 'It shows a code. Scan it here, or paste the line under it.'
-                : 'Paste the invite below or open a screenshot of its QR code.'}
-            </p>
-            <label class="field">
-              <span>Name this device</span>
-              <input
-                type="text"
-                value=${deviceName}
-                onInput=${(e) => ctrl.setDeviceName(e.target.value)}
-                placeholder=${canScan ? 'phone' : 'computer'}
-                disabled=${controlsDisabled}
-              />
-            </label>
-            ${pairing
-              ? html`
-                  <div class="notice" role="status" aria-live="polite">
-                    <strong>
-                      ${cancelling
-                        ? pairingNode
-                          ? `Checking ${pairingNode}…`
-                          : 'Checking…'
-                        : pairingNode
-                          ? `Pairing with ${pairingNode}…`
-                          : 'Pairing…'}
-                    </strong>
-                    <span>
-                      ${cancelling
-                        ? `Checking whether ${pairingNode || 'the machine'} finished pairing before stopping.`
-                        : `Waiting for ${pairingNode || 'the machine'} to confirm. This can take up to 45 seconds on a slow connection.`}
-                    </span>
-                  </div>
-                `
-              : null}
-            ${pairNotice
-              ? html`
-                  <div
-                    class=${pairNotice.kind === 'neutral' ? 'notice neutral' : 'notice'}
-                    role="status"
-                  >
-                    <strong>${pairNotice.title}</strong>
-                    ${pairNotice.restorable && invite && typeof ctrl.restorePair === 'function'
-                      ? html`
-                          <div class="actions">
-                            <button
-                              type="button"
-                              class="btn small primary"
-                              disabled=${controlsDisabled}
-                              onClick=${() => ctrl.restorePair()}
-                            >
-                              Restore pairing
-                            </button>
-                          </div>
-                        `
-                      : pairNotice.retryable && invite
-                        ? html`
-                            <div class="actions">
-                              <button
-                                type="button"
-                                class="btn small primary"
-                                disabled=${controlsDisabled}
-                                onClick=${() => ctrl.retryPair()}
-                              >
-                                Try again
-                              </button>
-                            </div>
-                          `
-                        : null}
-                  </div>
-                `
-              : null}
-            ${error ? html`<${Notice} error=${error} />` : null}
-            ${error && pState.source === 'scan' && invite && !pairing
-              ? html`
-                  <div class="actions">
-                    <button
-                      type="button"
-                      class="btn primary"
-                      disabled=${controlsDisabled}
-                      onClick=${() => ctrl.retryPair()}
-                    >
-                      Try again
-                    </button>
-                  </div>
-                `
-              : null}
-            <div class="actions">
-              ${canScan
-                ? html`
-                    <button type="button" class="btn primary" disabled=${controlsDisabled} onClick=${onScan}>
-                      ${pairing && !pasteOpen ? 'Pairing…' : 'Scan the code'}
-                    </button>
-                  `
-                : null}
-              ${canScan
-                ? html`<button type="button" class="btn" disabled=${controlsDisabled} onClick=${() => setPasteOpen((v) => !v)}>
-                    Paste invite
-                  </button>`
-                : html`<button type="button" class="btn" disabled=${controlsDisabled} onClick=${onScan}>
-                    Open QR image
-                  </button>`}
-              ${pairing && !pasteOpen && canScan
-                ? html`
-                    <button type="button" class="btn" disabled=${cancelling} onClick=${cancelPairing}>
-                      ${cancelling ? 'Stopping…' : 'Cancel'}
-                    </button>
-                  `
-                : null}
-            </div>
-            ${pasteOpen || !canScan
-              ? html`
-                  <form onSubmit=${submitInvite}>
-                    <label class="field">
-                      <span>Invite</span>
-                      <textarea
-                        ref=${inviteInputRef}
-                        value=${invite}
-                        onInput=${(e) => ctrl.setInvite(e.target.value)}
-                        placeholder="Paste the invite line from legion pair"
-                        disabled=${controlsDisabled}
-                        required
-                      ></textarea>
-                    </label>
-                    <div class="actions">
-                      <button type="submit" class="btn primary" disabled=${controlsDisabled}>
-                        ${pairing ? 'Pairing…' : pairingNode ? 'Pair with ' + pairingNode : 'Pair device'}
-                      </button>
-                      ${pairing
-                        ? html`
-                            <button type="button" class="btn" disabled=${cancelling} onClick=${cancelPairing}>
-                              ${cancelling ? 'Stopping…' : 'Cancel'}
-                            </button>
-                          `
-                        : null}
-                    </div>
-                  </form>
-                `
-              : null}
-            <div class="notice spaced-lg">
-              <strong>What pairing allows</strong>
-              <span>
-                This device gets its own key and the role set by the invite. It can reach other
-                machines that sync the device list. You can revoke access in Connections.
-              </span>
-            </div>
-          </div>
-        </main>
-      </div>
-    `;
   }
 
   return html`
-    <div class="app standalone">
-      <header class="top">
-        <img width="38" height="38" src="/icons/legion.svg" alt="Legion" />
-        <h1>Connect</h1>
-      </header>
-      <main class="main">
-        <div class="start-column">
-          <h2 class="start-heading">Connect this browser to ${nodeName}.</h2>
-          <p class="lede">On that machine, make a token for this browser and paste it here.</p>
-          <div class="code">
-            <code>legion token.add phone phone</code>
-            <${CopyButton} text="legion token.add phone phone" label="Copy command" iconOnly=${true} />
-          </div>
-          <form onSubmit=${submitToken}>
-            <div class="field">
-              <label htmlFor="start-token" class="field-label">
-                <span>Token</span>
-              </label>
-              <input
-                id="start-token"
-                type="password"
-                autocomplete="off"
-                spellcheck="false"
-                value=${token}
-                onInput=${(e) => setToken(e.target.value)}
-                placeholder="lgn_…"
-                required
-              />
-              <small>Kept in this browser only. You can remove it anytime under Settings.</small>
-            </div>
-            ${error ? html`<${Notice} error=${error} />` : null}
-            <div class="actions">
-              <button type="submit" class="btn primary" disabled=${busy}>
-                ${busy ? 'Connecting…' : 'Connect'}
-              </button>
-            </div>
-          </form>
-          <div class="notice spaced-lg">
-            <strong>What a token allows</strong>
-            <span>
-              Everything this browser does runs as the role you gave the token, and that machine
-              keeps a record. Remove the token there and this browser is locked out at once.
-            </span>
-          </div>
+    <${StartPage} title=${`Connect to ${shortName(node)}`} lede="This browser needs a token from it.">
+      <form class="pair" onSubmit=${onSubmit}>
+        <ol class="steps">
+          <li>
+            <p>On ${shortName(node)}, run</p>
+            <${CommandLine} text="legion token.add phone phone" />
+          </li>
+          <li>
+            <p>Paste the token it prints</p>
+            <input
+              class="input start-token"
+              type="password"
+              aria-label="Token"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              value=${token}
+              readonly=${busy}
+              onInput=${(e) => {
+                setToken(e.target.value);
+                setError(null);
+              }}
+              placeholder="lgn_…"
+            />
+          </li>
+        </ol>
+        <div class="pair-outcome">${error ? html`<${Notice} error=${error} />` : null}</div>
+        <details class="access-note">
+          <summary>The token's role decides what this browser may do.</summary>
+          <p>
+            In the command, the first word names the token and the second says who it acts as.
+            ${shortName(node)} keeps a record of what is done with it. Removing the token there locks this
+            browser out at once.
+          </p>
+        </details>
+        <div class="pair-actions">
+          <button type="submit" class="btn primary" disabled=${busy || !token.trim()} aria-busy=${busy ? 'true' : undefined}>
+            Connect
+          </button>
         </div>
-      </main>
-    </div>
+      </form>
+    <//>
   `;
 }

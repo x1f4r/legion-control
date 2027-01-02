@@ -31,6 +31,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.io.Writer
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -51,6 +52,7 @@ import java.util.concurrent.atomic.AtomicReference
 object TransferBridge {
   private const val TAG = "legion-transfers"
   private const val MAX_CHUNK_BYTES = 64 * 1024
+  private const val KEPT_EVENTS = "events"
 
   private class NoHandlerException(message: String) : IllegalStateException(message)
 
@@ -61,15 +63,9 @@ object TransferBridge {
   private var activeActivityRef: WeakReference<MainActivity>? = null
 
   @Volatile
-  private var writer: BufferedWriter? = null
-
-  @Volatile
-  private var activeSocket: LocalSocket? = null
-
-  @Volatile
   private var lastUnmeteredWifi: Boolean = true
 
-  private val writerLock = Any()
+  private val link = BridgeLink()
   private val networkRegistered = AtomicBoolean(false)
   private val workerPool = Executors.newCachedThreadPool()
   private val uriReaders = ConcurrentHashMap<Long, InputStream>()
@@ -97,25 +93,44 @@ object TransferBridge {
         TransferPathPolicy.pruneCacheDirectory(File(ctx.cacheDir, "open-externally"))
       }
       runCatching { ShareInbox.sweepStaging(ctx) }
-      connectLoop(ctx, socketPath, token)
+      val turn = link.begin()
+      link.keep(turn) { serveConnection(ctx, turn, socketPath, token) }
     }
   }
 
-  fun sendEvent(payload: JSONObject) {
-    val line = payload.toString() + "\n"
-    synchronized(writerLock) {
-      try {
-        writer?.write(line)
-        writer?.flush()
-      } catch (e: Exception) {
-        if (BuildConfig.DEBUG) {
-          Log.w(TAG, "Could not push event to Rust transfer bridge: ${e.message}")
-        } else {
-          Log.w(TAG, "Could not push event to Rust transfer bridge")
-        }
+  /**
+   * Tells Rust something it did not ask for. Returns false when it was not sent: there is no
+   * connection in a process Android started only for a notification's button.
+   */
+  fun sendEvent(payload: JSONObject): Boolean {
+    return try {
+      link.write(payload.toString() + "\n")
+    } catch (e: Exception) {
+      if (BuildConfig.DEBUG) {
+        Log.w(TAG, "Could not push event to Rust transfer bridge: ${e.message}")
+      } else {
+        Log.w(TAG, "Could not push event to Rust transfer bridge")
       }
+      false
     }
   }
+
+  /** Keeps what [sendEvent] could not send, as Legion was not running, until it starts. */
+  fun keepForStart(context: Context, event: JSONObject) {
+    val kept = keptEvents(context)
+    val events = kept.getStringSet(KEPT_EVENTS, null).orEmpty() + event.toString()
+    kept.edit().putStringSet(KEPT_EVENTS, events).apply()
+  }
+
+  private fun sendKept(context: Context) {
+    val kept = keptEvents(context)
+    val events = kept.getStringSet(KEPT_EVENTS, null).orEmpty()
+    kept.edit().clear().apply()
+    events.forEach { sendEvent(JSONObject(it)) }
+  }
+
+  private fun keptEvents(context: Context) =
+    context.getSharedPreferences("legion_transfer_events", Context.MODE_PRIVATE)
 
   fun isUnmeteredWifi(context: Context): Boolean {
     return try {
@@ -141,15 +156,16 @@ object TransferBridge {
     try {
       cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-          pushNetworkState(context)
+          // Another network may reach a machine that gave no answer over the last one.
+          pushNetworkState(isUnmeteredWifi(context), isNew = true)
         }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-          pushNetworkState(context, capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+          pushNetworkState(capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
         }
 
         override fun onLost(network: Network) {
-          pushNetworkState(context, false)
+          pushNetworkState(false)
         }
       })
     } catch (e: Exception) {
@@ -161,70 +177,43 @@ object TransferBridge {
     }
   }
 
-  private fun pushNetworkState(context: Context, explicit: Boolean? = null) {
-    val unmetered = explicit ?: isUnmeteredWifi(context)
-    if (unmetered == lastUnmeteredWifi) return
-    lastUnmeteredWifi = unmetered
-    sendEvent(JSONObject().apply {
-      put("event", "network_changed")
-      put("unmeteredWifi", unmetered)
-    })
+  private fun pushNetworkState(unmetered: Boolean, isNew: Boolean = false) {
+    // A hello says what the network is like too: whichever is written last must be the newer one.
+    synchronized(link) {
+      if (unmetered == lastUnmeteredWifi && !isNew) return
+      lastUnmeteredWifi = unmetered
+      sendEvent(JSONObject().apply {
+        put("event", "network_changed")
+        put("unmeteredWifi", unmetered)
+      })
+    }
   }
 
-  private fun connectLoop(context: Context, socketPath: String, token: String) {
-    // Close any previous bridge socket cleanly when reconnecting.
-    synchronized(writerLock) {
-      runCatching { activeSocket?.close() }
-      activeSocket = null
-      writer = null
-    }
-
-    var socket: LocalSocket? = null
-    for (attempt in 1..20) {
-      try {
-        val candidate = LocalSocket()
-        candidate.connect(LocalSocketAddress(socketPath, LocalSocketAddress.Namespace.FILESYSTEM))
-        socket = candidate
-        break
-      } catch (e: Exception) {
-        if (attempt == 20) {
-          if (BuildConfig.DEBUG) {
-            Log.e(TAG, "Failed to connect to Rust transfer bridge socket: ${e.message}")
-          } else {
-            Log.e(TAG, "Failed to connect to Rust transfer bridge socket")
-          }
-          return
-        }
-        try {
-          Thread.sleep(100L)
-        } catch (_: InterruptedException) {
-          return
-        }
-      }
-    }
-
-    val liveSocket = socket ?: return
-    val outWriter = BufferedWriter(OutputStreamWriter(liveSocket.outputStream, Charsets.UTF_8))
-    val inReader = BufferedReader(InputStreamReader(liveSocket.inputStream, Charsets.UTF_8))
-
-    synchronized(writerLock) {
-      activeSocket = liveSocket
-      writer = outWriter
-    }
-
-    val unmetered = isUnmeteredWifi(context)
-    lastUnmeteredWifi = unmetered
-    sendRaw(JSONObject().apply {
-      put("type", "hello")
-      put("token", token)
-      put("unmeteredWifi", unmetered)
-      put("tablet", context.resources.configuration.smallestScreenWidthDp >= 600)
-    })
-    Log.i(TAG, "Connected to Rust transfer bridge (unmeteredWifi=$unmetered)")
-
+  /** One connection, from connecting to its end. Returns whether Rust spoke on it. */
+  private fun serveConnection(context: Context, turn: Long, socketPath: String, token: String): Boolean {
+    var heard = false
+    val socket = LocalSocket()
     try {
+      socket.connect(LocalSocketAddress(socketPath, LocalSocketAddress.Namespace.FILESYSTEM))
+      val out = BufferedWriter(OutputStreamWriter(socket.outputStream, Charsets.UTF_8))
+      val inReader = BufferedReader(InputStreamReader(socket.inputStream, Charsets.UTF_8))
+      val opened = link.open(turn, socket, out) {
+        val unmetered = isUnmeteredWifi(context)
+        lastUnmeteredWifi = unmetered
+        JSONObject().apply {
+          put("type", "hello")
+          put("token", token)
+          put("unmeteredWifi", unmetered)
+          put("tablet", context.resources.configuration.smallestScreenWidthDp >= 600)
+        }.toString() + "\n"
+      }
+      if (!opened) return false
+      Log.i(TAG, "Connected to Rust transfer bridge (unmeteredWifi=$lastUnmeteredWifi)")
+      sendKept(context)
+
       while (true) {
         val line = inReader.readLine() ?: break
+        heard = true
         if (line.isBlank()) continue
         val req = runCatching { JSONObject(line) }.getOrNull() ?: continue
         val id = req.optLong("id", -1L)
@@ -232,44 +221,36 @@ object TransferBridge {
         val params = req.optJSONObject("params") ?: JSONObject()
         if (id < 0L || method.isEmpty()) continue
         workerPool.execute {
-          handleRequest(context, id, method, params)
+          handleRequest(context, out, id, method, params)
         }
       }
+      Log.i(TAG, "Rust transfer bridge closed")
     } catch (e: Exception) {
       if (BuildConfig.DEBUG) {
-        Log.i(TAG, "Rust transfer bridge reader closed: ${e.message}")
+        Log.w(TAG, "Rust transfer bridge ended: ${e.message}")
       } else {
-        Log.i(TAG, "Rust transfer bridge reader closed")
+        Log.w(TAG, "Rust transfer bridge ended")
       }
     } finally {
       closeAllUriReaders()
-      synchronized(writerLock) {
-        if (activeSocket === liveSocket) {
-          activeSocket = null
-          writer = null
-        }
-      }
-      runCatching { liveSocket.close() }
+      link.close(socket)
     }
+    return heard
   }
 
-  private fun sendRaw(obj: JSONObject) {
-    val line = obj.toString() + "\n"
-    synchronized(writerLock) {
-      try {
-        writer?.write(line)
-        writer?.flush()
-      } catch (e: Exception) {
-        if (BuildConfig.DEBUG) {
-          Log.w(TAG, "Failed writing to Rust transfer bridge: ${e.message}")
-        } else {
-          Log.w(TAG, "Failed writing to Rust transfer bridge")
-        }
+  private fun answer(out: Writer, obj: JSONObject) {
+    try {
+      link.write(obj.toString() + "\n", over = out)
+    } catch (e: Exception) {
+      if (BuildConfig.DEBUG) {
+        Log.w(TAG, "Failed writing to Rust transfer bridge: ${e.message}")
+      } else {
+        Log.w(TAG, "Failed writing to Rust transfer bridge")
       }
     }
   }
 
-  private fun handleRequest(context: Context, id: Long, method: String, params: JSONObject) {
+  private fun handleRequest(context: Context, out: Writer, id: Long, method: String, params: JSONObject) {
     try {
       val result: JSONObject = when (method) {
         "syncService" -> {
@@ -291,7 +272,11 @@ object TransferBridge {
         "skipUriBytes" -> skipUriBytes(params)
         "closeUriRead" -> closeUriRead(params)
         "releaseUriPermission" -> releaseUriPermission(context, params)
-        "takePendingShare" -> ShareInbox.takePending(params.optBoolean("wait", false))
+        "takePendingShare" -> {
+          // The page asks for it as soon as it listens.
+          currentActivity()?.pageIsListening()
+          ShareInbox.takePending(params.optBoolean("wait", false))
+        }
         "openShareRead" -> openShareRead(context, params)
         "releaseShare" -> releaseShare(params)
         "notifyBatch" -> {
@@ -304,7 +289,7 @@ object TransferBridge {
         )
         else -> throw IllegalArgumentException("Unknown bridge method: $method")
       }
-      sendRaw(JSONObject().apply {
+      answer(out, JSONObject().apply {
         put("id", id)
         put("result", result)
       })
@@ -322,7 +307,7 @@ object TransferBridge {
         is FileNotFoundException -> "not_found"
         else -> null
       }
-      sendRaw(JSONObject().apply {
+      answer(out, JSONObject().apply {
         put("id", id)
         put("error", e.message ?: "Android transfer operation failed.")
         if (errorCode != null) {
@@ -408,7 +393,7 @@ object TransferBridge {
     if (!cacheDir.exists() && !cacheDir.mkdirs()) {
       throw IllegalStateException("Could not create open-externally cache directory.")
     }
-    TransferPathPolicy.pruneCacheDirectory(cacheDir)
+    TransferPathPolicy.pruneCacheDirectory(cacheDir, incomingBytes = partFile.length())
 
     val destFile = TransferPathPolicy.createUniqueCacheFile(cacheDir, transferId, fileName)
     try {
@@ -700,9 +685,8 @@ object TransferBridge {
   private fun releaseShare(params: JSONObject): JSONObject {
     val shareId = params.optString("shareId", "")
     val n = if (params.has("n")) params.optInt("n", -1).takeIf { it >= 0 } else null
-    if (shareId.isNotEmpty()) {
-      ShareInbox.release(shareId, n)
-    }
+    // Not waited for: a read that hangs in the other app holds the file until it ends.
+    if (shareId.isNotEmpty()) workerPool.execute { ShareInbox.release(shareId, n) }
     return JSONObject().put("ok", true)
   }
 

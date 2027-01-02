@@ -1,0 +1,227 @@
+/* ── Machines ───────────────────────────────────────────────────────────────────────────────── */
+
+/* A machine that is on: its name, one plain state with its three figures, and its recent load as
+   the floor of the row. The line is the sign of life, so a row has no dot and a list no rules. */
+.machine {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  padding: var(--row-py) var(--row-px);
+  border-radius: var(--radius-s);
+  color: inherit;
+  text-decoration: none;
+  touch-action: manipulation;
+}
+
+a.machine:active {
+  background: var(--press-surface);
+}
+
+.machine.selected,
+.row.selected {
+  background: var(--selection);
+}
+
+/* What does not fit beside the name or the state stands under it. */
+.machine-head,
+.machine-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 8px;
+  min-width: 0;
+}
+
+.machine-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+}
+
+/* What needs a look, in words, across from the name. */
+.machine-look {
+  flex: none;
+  color: var(--warn-ink);
+  font-size: var(--text-sub);
+  font-weight: 500;
+}
+
+.machine-line {
+  min-height: 1.45em;
+  color: var(--dim);
+  font-size: var(--text-sub);
+}
+
+.machine-word {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Three figures in columns that hold still, so a fleet reads down as well as across. */
+.machine-figures {
+  flex: none;
+  margin-inline-start: auto;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(2.1em, auto));
+  column-gap: 8px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.machine-figures .look {
+  color: var(--warn-ink);
+  font-weight: 600;
+}
+
+/* Said for someone who listens; seen, the legend above the list says it once. */
+.machine-aside {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.label .fleet-legend {
+  margin-inline-start: auto;
+  font-weight: 400;
+}
+
+.split-label .fleet-legend {
+  padding-inline-end: var(--row-px);
+  font-weight: 400;
+}
+
+.fleet .trace {
+  --trace-h: 22px;
+  --trace-tip: var(--live);
+  margin-top: 4px;
+}
+
+:root[data-density="compact"] .fleet .trace {
+  --trace-h: 15px;
+  margin-top: 2px;
+}
+
+/* Figures from a while ago: still there, no longer live. */
+.machine.old .trace {
+  --trace-tip: var(--faint);
+  color: var(--faint);
+}
+
+/* Without the figures a row is a name and a state. */
+.machine.plain {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  min-height: var(--tap);
+  column-gap: 12px;
+}
+
+.machine.plain .machine-line {
+  min-height: 0;
+}
+
+.machine.asking .machine-name {
+  color: var(--dim);
+}
+
+/* Most answers arrive at once: the words wait, the place does not. */
+.machine.asking .machine-word {
+  animation: fleet-late var(--quick) 400ms backwards;
+}
+
+@keyframes fleet-late {
+  from { opacity: 0; }
+}
+
+.machine-blank {
+  width: 7em;
+  height: 1.45em;
+}
+
+/* Off: one quiet line. */
+.machine.off {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  min-height: var(--tap);
+  padding-block: 0;
+  color: var(--dim);
+}
+
+.machine-link {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: center;
+  gap: 0 12px;
+  min-width: 0;
+  min-height: var(--tap);
+  padding-block: 4px;
+  border-radius: var(--radius-s);
+  color: inherit;
+  text-decoration: none;
+}
+
+/* The whole row opens the machine; Wake stays above it. */
+.machine-link::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-s);
+}
+
+.machine-link:focus-visible {
+  outline: none;
+}
+
+.machine-link:focus-visible::before {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}
+
+.machine-link:active::before {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.machine.off .machine-word {
+  flex: none;
+  max-width: 100%;
+  font-size: var(--text-sub);
+}
+
+.machine.off .machine-name {
+  font-weight: 400;
+}
+
+.machine.off.waking {
+  color: var(--text);
+}
+
+.machine.off .btn {
+  position: relative;
+  margin-inline-start: 12px;
+}
+
+@media (hover: hover) {
+  .machine.off:not(.selected):hover {
+    background: var(--surface);
+  }
+}
+
+@media (pointer: coarse) {
+  .machine.off .btn::after {
+    content: "";
+    position: absolute;
+    inset: calc((100% - var(--tap)) / 2) 0;
+  }
+}
+
+/* A machine's Activity has no label row of its own: its first label stands level with the list's. */
+.split-body .activity:first-child > :first-child > .label {
+  margin-top: 0;
+}

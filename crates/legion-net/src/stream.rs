@@ -17,20 +17,32 @@
 //! before it and tell a refusal (`{"error": …}`) from data. While an operation works on something
 //! long (hashing a large file, listing a large tree, verifying what it received), it writes
 //! `{"busy": true}` every [`HEARTBEAT`] where a line is awaited, so a reader can give up on
-//! silence without giving up on work:
+//! silence without giving up on work. A line that cannot be written also tells a `put` that whoever
+//! sent the file is gone, and then it leaves the old file where it is:
 //!
 //! | `op` | Header | Reply |
 //! | --- | --- | --- |
 //! | `manifest` | `{root, checksum?, exclude?}` | one line per entry, then `{done, entries, skipped}` |
-//! | `stat` | `{path, checksum?, if_size?}` | `{kind, size, mode?, hash?, mtime?, partial?, …}` |
-//! | `get` | `{path, offset?, length?}` | `{size, offset, length, mtime}`, then `length` bytes starting at `offset` |
-//! | `put` | `{path, size, hash, offset?, mode?, mtime?}` | `{offset}`; reads the rest; `{ok, size, hash}` |
+//! | `stat` | `{path, name?, checksum?, if_size?, if_hash?, blocks?}` | `{kind, size, mode?, hash?, mtime?, partial?, …}`; with `blocks`, `{block, blocks}` from the reading that gives the hash |
+//! | `blocks` | `{path, name?, block, length?}` | `{size, mtime, block, hashes}`: the hash of every `block` bytes of a file, or of its start |
+//! | `get` | `{path, name?, offset?, length?}` | `{size, offset, length, mtime}`, then `length` bytes starting at `offset` |
+//! | `get_ranges` | `{path, name?, ranges}` | as `get`, then just what the `ranges` hold |
+//! | `put` | `{path, name?, size, hash, offset?, mode?, mtime?}` | `{offset}`; reads the rest; `{ok, size, hash}` |
+//! | `patch` | `{path, name?, size, hash, ranges, mode?, mtime?}` | as `put`, reading just what the `ranges` hold; the rest is taken from the file being replaced |
 //! | `pack` | `{root, names}` | `{ready, skipped}`, then a tar stream of those names |
 //! | `unpack` | `{root, entries}` | `{ready}`; reads a tar stream to its end; `{ok, files, …}` |
 //! | `delete` | `{root, names}` | `{removed, skipped}` |
 //!
-//! Each operation is authorised as the file tool it amounts to would be (`fs.read` for the first
-//! four reads, `fs.write` for `put` and `unpack`, `fs.remove` for `delete`), every path goes through
+//! What a node may not know has an operation of its own rather than a field of an old one. A field it
+//! does not know is ignored, which would take a few ranges for the whole file, or let a relay pass
+//! on what it would have to refuse; an operation it does not know is refused. `blocks` is a field of
+//! `stat` because an answer without them is as good: it saves asking an older node twice. With
+//! `name` an operation is about that file of the tree `path`, and one that does not know it finds a
+//! directory there, which it refuses.
+//!
+//! Each operation is authorised as the file tool it amounts to would be (`fs.read` for what only
+//! reads, `fs.write` for `put`, `patch` and `unpack`, `fs.remove` for `delete`; a `patch`, which
+//! keeps part of the file it replaces, needs `fs.read` too), every path goes through
 //! [`Grant::check_path`], and each is written to the audit log with the door `stream`. The same
 //! code serves the ends of a transfer that are on the node running it, so a local end is held to
 //! exactly what a remote one is.
@@ -39,14 +51,14 @@
 //! ends and the reason goes to stderr. A receiver that refuses replies and returns at once, which
 //! closes its input, so a sender writing to it is never left blocked.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, FileTimes};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -62,10 +74,14 @@ use legion_os::atomic::{
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use legion_tools::device::registry::DevicesFile;
 use legion_tools::xfer::{error as xfer_error, manifest, resolve_root};
+use legion_xfer::blocks::{
+    ByteRange, FileBlocks, MAX_BLOCKS, MIN_BLOCK_LEN, OldFile, PatchedReader, block_len,
+    check_ranges, ranges_from, ranges_len,
+};
 pub use legion_xfer::recover_pending_renames;
 use legion_xfer::{
-    CaseCollision, Entry, EntryKind, Hash, IfExists, ManifestOptions, PlacedFileMeta, PutSession,
-    RenameRecoveryScope, RenamedEntry, SkippedEntry, StreamCheckedError, Timestamp,
+    CaseCollision, Entry, EntryKind, Hash, IfExists, ManifestOptions, PlacedFileMeta, PutQuestions,
+    PutSession, RenameRecoveryScope, RenamedEntry, SkippedEntry, StreamCheckedError, Timestamp,
     case_insensitive, case_insensitive_in_dir, directory_contains_exact_name, move_no_replace_safe,
     pending_renames_dir, probe_dir_name_behavior, recover_pending_renames_checked,
     rename_intent_key, resolve_relative_path, unicode_normalizing, unicode_normalizing_in_dir,
@@ -77,12 +93,16 @@ pub(crate) use legion_xfer::{
 };
 #[cfg(test)]
 use legion_xfer::{PendingRenameRecovery, decide_pending_rename_recovery};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// The version of this exchange: a header names it, and a node refuses one it does not speak.
 pub const STREAM_PROTOCOL: u32 = 1;
 
+/// Stream capability: node knows `blocks`, `get_ranges` and `patch`, with which a
+/// file is sent as the blocks that differ from the version the destination holds.
+pub const CAP_BLOCKS: &str = "blocks";
 /// Stream capability: destination honours `if_exists` (`fail`, `skip`, `replace`, `rename`).
 pub const CAP_IF_EXISTS: &str = "if_exists";
 /// Stream capability: node supports `lock` (ordered exclusive move locks in the node's state dir).
@@ -105,7 +125,8 @@ pub const CAP_STREAM_RELAY_TUNNEL: &str = "stream.relay.tunnel";
 
 /// Capabilities advertised in this node's stream greeting line.
 #[cfg(feature = "move-between-places")]
-pub const STREAM_CAPABILITIES: [&str; 8] = [
+pub const STREAM_CAPABILITIES: [&str; 9] = [
+    CAP_BLOCKS,
     CAP_IF_EXISTS,
     CAP_LOCK,
     CAP_MOVE,
@@ -117,7 +138,8 @@ pub const STREAM_CAPABILITIES: [&str; 8] = [
 ];
 /// Capabilities advertised in this node's stream greeting line.
 #[cfg(not(feature = "move-between-places"))]
-pub const STREAM_CAPABILITIES: [&str; 5] = [
+pub const STREAM_CAPABILITIES: [&str; 6] = [
+    CAP_BLOCKS,
     CAP_IF_EXISTS,
     CAP_RENAME,
     CAP_STREAM_RELAY,
@@ -127,6 +149,16 @@ pub const STREAM_CAPABILITIES: [&str; 5] = [
 
 /// How often an operation at work on something long says so, where a reply line is awaited.
 pub const HEARTBEAT: Duration = Duration::from_secs(10);
+
+/// [`HEARTBEAT`] of a `patch`. It works on long after the last byte has arrived, and a
+/// line that cannot be written is how it learns that nobody waits for it any more.
+const PATCH_HEARTBEAT: Duration = Duration::from_secs(1);
+
+/// [`HEARTBEAT`] of a `put` of a whole file. Released apps give up at the 61st of these lines, and
+/// until now there was one every 10 seconds. There is one more now, with which a `put` asks whether
+/// the file is still wanted. At 11 seconds that is no more in all than it was from the 100th second
+/// on: 55 instead of 60 after the 10 minutes that those apps wait at most.
+const PUT_HEARTBEAT: Duration = Duration::from_secs(11);
 
 /// Maximum time a relayed stream waits between messages or data chunks from its downstream target.
 pub const DEFAULT_RELAY_READ_TIMEOUT: Duration = Duration::from_secs(120);
@@ -141,16 +173,32 @@ pub(crate) const RECHECK_INTERVAL_TIME: Duration = Duration::from_secs(2);
 /// Watchdog polling cadence while waiting on stalled stream I/O.
 pub(crate) const RECHECK_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// How long a stream that lost its grant may take to say so before its process ends anyway. One
+/// whose reader has stopped reading never gets there.
+pub const REVOCATION_REPLY_TIME: Duration = Duration::from_millis(750);
+
+// So nothing outlives its grant by more than this, however stalled it is, besides the moment in
+// which a refusal is confirmed.
+const _: () = assert!(
+    RECHECK_INTERVAL_TIME.as_millis()
+        + RECHECK_POLL_INTERVAL.as_millis()
+        + REVOCATION_REPLY_TIME.as_millis()
+        <= 3_000
+);
+
 /// Monotonic sequence number for unique sibling probe/rename temp names.
 static STREAM_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The operations this node knows, as `unsupported` names them.
 #[cfg(feature = "move-between-places")]
-pub(crate) const OPS: [&str; 13] = [
+pub(crate) const OPS: [&str; 16] = [
     "manifest",
     "stat",
+    "blocks",
     "get",
+    "get_ranges",
     "put",
+    "patch",
     "pack",
     "unpack",
     "delete",
@@ -163,13 +211,30 @@ pub(crate) const OPS: [&str; 13] = [
 ];
 /// The operations this node knows, as `unsupported` names them.
 #[cfg(not(feature = "move-between-places"))]
-pub(crate) const OPS: [&str; 10] = [
-    "manifest", "stat", "get", "put", "pack", "unpack", "delete", "rename", "relay", "tunnel",
+pub(crate) const OPS: [&str; 13] = [
+    "manifest",
+    "stat",
+    "blocks",
+    "get",
+    "get_ranges",
+    "put",
+    "patch",
+    "pack",
+    "unpack",
+    "delete",
+    "rename",
+    "relay",
+    "tunnel",
 ];
 
 /// The longest header read. A header carries the names a `pack` or `delete` acts on, which a
 /// transfer sends in batches well below this; anything longer is a client gone wrong.
 pub const LONGEST_HEADER: usize = 64 * 1024 * 1024;
+
+/// The most values a header holds, the names of fields among them. Each takes far more memory than
+/// its text, up to some hundred bytes for two characters. A header with [`MAX_BLOCKS`] ranges has
+/// three for each, and an `unpack` of the 20,000 entries that a transfer sends at once eleven.
+const MOST_VALUES: usize = 4 * MAX_BLOCKS as usize;
 
 /// How much output is gathered before it is written: a file's bytes go out in large writes, and
 /// a listing's lines are not written one by one.
@@ -262,17 +327,36 @@ pub(crate) enum Op {
         #[serde(default)]
         exclude: Vec<String>,
     },
+    /// Here, and wherever else it is beside a `path`, `name` is a file of the tree `path`, see [`At`].
     Stat {
         path: String,
+        #[serde(default)]
+        name: Option<String>,
         #[serde(default)]
         checksum: bool,
         #[serde(default)]
         if_size: Option<u64>,
         #[serde(default)]
         if_hash: Option<String>,
+        /// Also say what `blocks` would of a file that is hashed, which saves reading the file once
+        /// more for it. The block length is the one for the file's own size, and a file whose hash
+        /// is `if_hash` has nothing to compare.
+        #[serde(default)]
+        blocks: bool,
+    },
+    /// The hash of every `block` bytes of a regular file, or of its first `length` bytes.
+    Blocks {
+        path: String,
+        #[serde(default)]
+        name: Option<String>,
+        block: u64,
+        #[serde(default)]
+        length: Option<u64>,
     },
     Get {
         path: String,
+        #[serde(default)]
+        name: Option<String>,
         #[serde(default)]
         offset: u64,
         #[serde(default)]
@@ -280,13 +364,40 @@ pub(crate) enum Op {
         #[serde(default)]
         keep_open: bool,
     },
+    /// Sends each `[offset, length]` of `ranges`, one after the other.
+    #[serde(rename = "get_ranges")]
+    GetRanges {
+        path: String,
+        #[serde(default)]
+        name: Option<String>,
+        ranges: Vec<ByteRange>,
+    },
     /// A sender's `offset` is not read: what is on disk decides where it starts. `mtime`, the
     /// source's modification time, is given to the file once it is in place, so a tree that holds
     /// it later finds it unchanged.
     Put {
         path: String,
+        #[serde(default)]
+        name: Option<String>,
         size: u64,
         hash: String,
+        #[serde(default)]
+        mode: Option<u32>,
+        #[serde(default)]
+        mtime: Option<Timestamp>,
+        #[serde(default)]
+        if_exists: IfExists,
+    },
+    /// A `put` to which only what each `[offset, length]` of `ranges` holds from the starting
+    /// offset on is sent, while the rest is taken from the file being replaced. The result is
+    /// verified and put in place like any other.
+    Patch {
+        path: String,
+        #[serde(default)]
+        name: Option<String>,
+        size: u64,
+        hash: String,
+        ranges: Vec<ByteRange>,
         #[serde(default)]
         mode: Option<u32>,
         #[serde(default)]
@@ -409,8 +520,11 @@ impl Op {
         match self {
             Op::Manifest { .. } => "manifest",
             Op::Stat { .. } => "stat",
+            Op::Blocks { .. } => "blocks",
             Op::Get { .. } => "get",
+            Op::GetRanges { .. } => "get_ranges",
             Op::Put { .. } => "put",
+            Op::Patch { .. } => "patch",
             Op::Pack { .. } => "pack",
             Op::Unpack { .. } => "unpack",
             Op::Delete { .. } => "delete",
@@ -427,13 +541,26 @@ impl Op {
     pub(crate) fn authorised_as(&self) -> (&'static str, Effect) {
         op_tool(self.name()).unwrap_or(("fs.write", Effect::Write))
     }
+
+    /// What else the operation needs besides [`Self::authorised_as`].
+    pub(crate) fn also_needs(&self) -> Option<(&'static str, Effect)> {
+        op_also_needs(self.name())
+    }
+}
+
+/// What else an operation needs besides what [`op_tool`] says. A `patch` tells its sender whether
+/// the file it replaces holds what they claim, so the right to write is not enough for it.
+pub(crate) fn op_also_needs(op: &str) -> Option<(&'static str, Effect)> {
+    (op == "patch").then_some(("fs.read", Effect::Read))
 }
 
 /// Maps a stream header's `op` name to the file tool and effect it corresponds to.
 pub(crate) fn op_tool(op: &str) -> Option<(&'static str, Effect)> {
     match op {
-        "manifest" | "stat" | "get" | "pack" | "probe_read" => Some(("fs.read", Effect::Read)),
-        "put" | "unpack" | "probe_write" | "lock" => Some(("fs.write", Effect::Write)),
+        "manifest" | "stat" | "blocks" | "get" | "get_ranges" | "pack" | "probe_read" => {
+            Some(("fs.read", Effect::Read))
+        }
+        "put" | "patch" | "unpack" | "probe_write" | "lock" => Some(("fs.write", Effect::Write)),
         "rename" => Some(("fs.move", Effect::Write)),
         "delete" => Some(("fs.remove", Effect::Destroy)),
         _ => None,
@@ -505,6 +632,12 @@ pub(crate) struct StatReply {
     /// Whether the path as given (before following the final link) is a symbolic link.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_symlink: bool,
+    /// With `blocks`, the file's blocks as [`BlocksReply::hashes`] has them, when it was hashed
+    /// and has another hash than the request named, and how long each of them is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<u64>,
 }
 
 /// The line that ends a `manifest`.
@@ -517,6 +650,18 @@ pub(crate) struct ManifestDone {
     /// How many entries could not be read, when `skipped` names only the first of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_total: Option<u64>,
+}
+
+/// The line that answers `blocks`.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct BlocksReply {
+    /// The whole file's, however much of it was hashed.
+    pub size: u64,
+    pub mtime: Timestamp,
+    /// The block length asked for.
+    pub block: u64,
+    /// What BLAKE3 makes of each block in order ([`FileBlocks::hashes`]).
+    pub hashes: String,
 }
 
 /// The line that answers a `get` before its bytes.
@@ -745,15 +890,20 @@ pub struct StreamServeOptions {
     /// Optional cancellation token triggered by the mid-stream auth watchdog when policy or device
     /// access is revoked while output is stalled.
     pub abort_on_revoke: Option<CancellationToken>,
+    /// How often that watchdog looks whether a re-check is due.
+    pub watchdog_poll: Duration,
     /// Optional shutdown signal (such as SIGTERM/SIGINT) that flushes pending audit records and
     /// ends a `keep_open` session cleanly.
     pub shutdown: Option<CancellationToken>,
     /// Optional signal cancelled when the upstream client closes its read side before the stream
-    /// ends, allowing relayed streams blocked on a stuck target to tear down promptly.
+    /// ends, allowing relayed streams blocked on a stuck target to tear down promptly, and a `put`
+    /// that has all it needs to leave the old file alone.
     pub client_gone: Option<CancellationToken>,
     /// Maximum time a relayed stream waits between messages or data chunks from its downstream
     /// target before failing both sides with `timeout`.
     pub downstream_read_timeout: Duration,
+    /// How long that target may say that it is busy, and do nothing else, before it is given up on.
+    pub most_busy: Duration,
     /// Optional fleet session pool reused when serving `op: "relay"` requests. When absent,
     /// relayed requests construct a short-lived fleet handle over `host.paths()`.
     pub fleet: Option<crate::Fleet>,
@@ -770,9 +920,11 @@ impl Default for StreamServeOptions {
             recheck_interval: GET_RECHECK_INTERVAL,
             pairing_id: None,
             abort_on_revoke: None,
+            watchdog_poll: RECHECK_POLL_INTERVAL,
             shutdown: None,
             client_gone: None,
             downstream_read_timeout: DEFAULT_RELAY_READ_TIMEOUT,
+            most_busy: crate::transfer::MOST_BUSY,
             fleet: None,
             runtime: None,
         }
@@ -859,24 +1011,24 @@ pub fn serve_with_options<R: Read + Send + 'static, W: Write>(
     };
     if let Op::Relay { on, request, hops } = header.op {
         if on == host.name {
-            let (inner_op, _) =
-                match crate::stream_relay::validate_relay_header(host, &on, &request) {
-                    Ok(parsed) => parsed,
-                    Err(error) => {
-                        let _ = reply_error(&mut output, &error);
-                        record(
-                            host,
-                            pinned.map(str::to_owned),
-                            door,
-                            device,
-                            "stream.relay",
-                            recorded,
-                            started,
-                            &Err(error.clone()),
-                        );
-                        return Err(error);
-                    }
-                };
+            let (inner_op, _) = match crate::stream_relay::validate_relay_header(host, &on, request)
+            {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let _ = reply_error(&mut output, &error);
+                    record(
+                        host,
+                        pinned.map(str::to_owned),
+                        door,
+                        device,
+                        "stream.relay",
+                        recorded,
+                        started,
+                        &Err(error.clone()),
+                    );
+                    return Err(error);
+                }
+            };
             let local_header = Header {
                 as_principal: header.as_principal,
                 op: inner_op,
@@ -1225,7 +1377,8 @@ fn serve_keep_open_gets_with_source<W: Write>(
     mut next_header: impl FnMut(&mut Option<GetAuditBucket>) -> NextHeader,
 ) -> Result<(), ErrorBody> {
     let config = Arc::new(ConfigStore::new(host.paths.config_dir()));
-    let watchdog = RevokeWatchdog::start_reusable(options.abort_on_revoke.clone());
+    let watchdog =
+        RevokeWatchdog::start_reusable(options.abort_on_revoke.clone(), options.watchdog_poll);
     let mut bucket: Option<GetAuditBucket> = None;
     let mut current = Some((first_header, first_recorded));
 
@@ -1309,13 +1462,14 @@ fn serve_keep_open_gets_with_source<W: Write>(
         match get_range_framed(
             host,
             &config,
-            pinned,
-            header.as_principal.as_deref(),
+            &ActsAs::new(pinned, header.as_principal.as_deref(), &principal),
             &grant,
             options,
-            &path,
-            offset,
-            length,
+            At {
+                path: &path,
+                name: None,
+            },
+            Part::From(offset, length),
             true,
             Some(&watchdog),
             &mut output,
@@ -1449,7 +1603,7 @@ pub(crate) fn read_next_header<R: BufRead>(
     if read == 0 {
         return Ok(None);
     }
-    parse_header_bytes(&line).map(Some)
+    parse_header_bytes(line).map(Some)
 }
 
 /// Reads and parses the header line, returning it and the arguments the audit log records.
@@ -1472,10 +1626,125 @@ fn read_header<R: BufRead>(input: &mut R) -> Result<(Header, Value), ErrorBody> 
         )
         .with_hint("Send one JSON object on the first line, such as {\"op\":\"stat\",\"path\":\"~/notes.txt\"}."));
     }
-    parse_header_bytes(&line)
+    parse_header_bytes(line)
 }
 
-fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
+/// Reads any JSON value as [`Value`] does, and stops at the first one past as many as are left.
+struct Counted<'a> {
+    left: &'a Cell<usize>,
+}
+
+impl Counted<'_> {
+    fn count<E: serde::de::Error>(&self) -> Result<(), E> {
+        let left = self.left.get().checked_sub(1);
+        self.left
+            .set(left.ok_or_else(|| E::custom("too many values"))?);
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Counted<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        self.count()?;
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Counted<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(Counted { left: self.left })? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut fields = serde_json::Map::new();
+        while let Some(name) = map.next_key::<String>()? {
+            self.count()?;
+            fields.insert(name, map.next_value_seed(Counted { left: self.left })?);
+        }
+        Ok(Value::Object(fields))
+    }
+}
+
+/// Reads the JSON of a header, refusing one of too many values where the first of them is.
+fn header_value(line: &[u8]) -> Result<Value, ErrorBody> {
+    let left = Cell::new(MOST_VALUES);
+    let mut json = serde_json::Deserializer::from_slice(line);
+    Counted { left: &left }
+        .deserialize(&mut json)
+        .and_then(|value| json.end().map(|()| value))
+        .map_err(|error| {
+            if error.is_data() {
+                return ErrorBody::new(
+                    ErrorCode::InvalidArgs,
+                    format!("The stream's header has more than {MOST_VALUES} values."),
+                )
+                .with_hint("Send the names of a big tree in several operations.");
+            }
+            ErrorBody::new(
+                ErrorCode::InvalidArgs,
+                format!("The stream's header is not JSON: {error}."),
+            )
+        })
+}
+
+/// A header of `len` bytes as the audit log is given it: without whom it acts as, and with the
+/// length of its `ranges` instead of them, which would push out the path and everything else the
+/// line is there to say. The same goes for every list of a header that is too long for the log.
+pub(crate) fn for_audit(header: &Value, len: usize) -> Value {
+    let Value::Object(fields) = header else {
+        return header.clone();
+    };
+    let kept = fields.iter().filter(|(name, _)| *name != "as");
+    let kept = kept.map(|(name, value)| {
+        let value = match value {
+            Value::Object(_) if name == "request" => for_audit(value, len),
+            Value::Array(items) if len > audit::LARGEST_ARGS || name == "ranges" => {
+                json!(items.len())
+            }
+            _ => value.clone(),
+        };
+        (name.clone(), value)
+    });
+    Value::Object(kept.collect())
+}
+
+fn parse_header_bytes(line: Vec<u8>) -> Result<(Header, Value), ErrorBody> {
     if line.len() > LONGEST_HEADER {
         return Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
@@ -1483,12 +1752,9 @@ fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
         )
         .with_hint("Send the names of a big tree in several operations."));
     }
-    let value: Value = serde_json::from_slice(line).map_err(|error| {
-        ErrorBody::new(
-            ErrorCode::InvalidArgs,
-            format!("The stream's header is not JSON: {error}."),
-        )
-    })?;
+    let value = header_value(&line)?;
+    let len = line.len();
+    drop(line);
     let Value::Object(fields) = &value else {
         return Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
@@ -1526,27 +1792,66 @@ fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
             )));
         }
     }
-    let header: Header = serde_json::from_value(value.clone()).map_err(|error| {
+    refuse_stray_ranges(fields)?;
+    // Before the list is copied; what it says is checked against the file by whoever uses it.
+    for place in RANGES_AT {
+        if value
+            .pointer(place)
+            .and_then(Value::as_array)
+            .is_some_and(|ranges| ranges.len() as u64 > MAX_BLOCKS)
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::InvalidArgs,
+                format!("The stream's header has more than {MAX_BLOCKS} ranges."),
+            ));
+        }
+    }
+    let recorded = for_audit(&value, len);
+    let header: Header = serde_json::from_value(value).map_err(|error| {
         ErrorBody::new(
             ErrorCode::InvalidArgs,
             format!("The stream's header does not name an operation it can do: {error}."),
         )
-        .with_hint("op is one of manifest, stat, get, put, pack, unpack, delete, relay and tunnel.")
+        .with_hint("op is one of manifest, stat, blocks, get, get_ranges, put, patch, pack, unpack, delete, relay and tunnel.")
     })?;
     validate_op_enabled(&header.op)?;
-    let mut recorded = value;
-    if let Value::Object(map) = &mut recorded {
-        map.remove("as");
-        if let Some(Value::Object(req)) = map.get_mut("request") {
-            req.remove("as");
-        }
-    }
     Ok((header, recorded))
 }
+
+/// Refuses `ranges` in an operation that has none. Ignoring them would send the whole file for a
+/// few ranges of it, or take those for the whole file.
+pub(crate) fn refuse_stray_ranges(
+    fields: &serde_json::Map<String, Value>,
+) -> Result<(), ErrorBody> {
+    let op = fields.get("op").and_then(Value::as_str).unwrap_or_default();
+    if matches!(op, "get_ranges" | "patch") || !fields.contains_key("ranges") {
+        return Ok(());
+    }
+    Err(ErrorBody::new(
+        ErrorCode::InvalidArgs,
+        format!("The stream operation {op} takes no ranges."),
+    )
+    .with_hint("Use get_ranges to read ranges of a file, and patch to send them."))
+}
+
+/// Where a header can have `ranges`.
+const RANGES_AT: [&str; 2] = ["/ranges", "/request/ranges"];
 
 /// Refuses stream operations or move-only `delete` options disabled in this build (when the
 /// `move-between-places` feature is off), matching direct and relayed requests identically.
 pub(crate) fn validate_op_enabled(op: &Op) -> Result<(), ErrorBody> {
+    // The log of a pipe that stays open is kept by path.
+    if let Op::Get {
+        name: Some(_),
+        keep_open: true,
+        ..
+    } = op
+    {
+        return Err(ErrorBody::new(
+            ErrorCode::InvalidArgs,
+            "A persistent keep_open get takes no name.",
+        ));
+    }
     #[cfg(not(feature = "move-between-places"))]
     if let Op::Delete {
         dry_run,
@@ -1569,8 +1874,6 @@ pub(crate) fn validate_op_enabled(op: &Op) -> Result<(), ErrorBody> {
                 .to_owned(),
         ));
     }
-    #[cfg(feature = "move-between-places")]
-    let _ = op;
     Ok(())
 }
 
@@ -1638,6 +1941,47 @@ pub(crate) fn check_pairing_not_revoked(
     Ok(())
 }
 
+/// Whom a stream acts as, and how that came about, so that it can be asked again. The role that
+/// lets a caller act `as` another can be taken away while the stream runs, and the other's own
+/// rights say nothing of that.
+#[derive(Clone, Debug)]
+pub(crate) struct ActsAs {
+    pinned: Option<String>,
+    requested: Option<String>,
+    principal: String,
+}
+
+impl ActsAs {
+    pub(crate) fn new(pinned: Option<&str>, requested: Option<&str>, principal: &str) -> Self {
+        Self {
+            pinned: pinned.map(str::to_owned),
+            requested: requested.map(str::to_owned),
+            principal: principal.to_owned(),
+        }
+    }
+
+    pub(crate) fn pinned(&self) -> Option<&str> {
+        self.pinned.as_deref()
+    }
+
+    /// The principal the stream was started for, if `policy` still gives its caller that one. A
+    /// pinned caller that may no longer act as another resolves to itself, which is not whom the
+    /// stream was allowed for.
+    pub(crate) fn still(&self, policy: &Policy) -> Result<&str, ErrorBody> {
+        let now = policy.resolve(self.requested.as_deref(), self.pinned.as_deref())?;
+        if now == self.principal {
+            return Ok(&self.principal);
+        }
+        Err(ErrorBody::new(
+            ErrorCode::Denied,
+            format!(
+                "{now} may no longer act as {}, so the stream was stopped.",
+                self.principal
+            ),
+        ))
+    }
+}
+
 /// Live permission and device-revocation re-checker run periodically while streaming large files
 /// (every [`RECHECK_INTERVAL_BYTES`] or [`RECHECK_INTERVAL_TIME`], whichever comes first, and even
 /// while a stream is stalled).
@@ -1645,13 +1989,15 @@ pub(crate) fn check_pairing_not_revoked(
 struct StreamAuthCheck {
     paths: Paths,
     config: Arc<ConfigStore>,
-    principal: String,
+    acts_as: ActsAs,
     pairing_id: Option<String>,
     tool: &'static str,
     effect: Effect,
     path: PathBuf,
     access: Access,
     create_kind: Option<CreateKind>,
+    /// Whether `path` must stay readable too, whatever else is done to it.
+    also_read: bool,
     last_check: Arc<Mutex<Instant>>,
     denied: Arc<Mutex<Option<ErrorBody>>>,
 }
@@ -1672,7 +2018,7 @@ impl StreamAuthCheck {
         Self::with_config(
             host,
             Arc::new(ConfigStore::new(host.paths.config_dir())),
-            grant,
+            &ActsAs::new(Some(grant.principal()), None, grant.principal()),
             pairing_id,
             tool,
             effect,
@@ -1686,7 +2032,7 @@ impl StreamAuthCheck {
     fn with_config(
         host: &Host,
         config: Arc<ConfigStore>,
-        grant: &Grant,
+        acts_as: &ActsAs,
         pairing_id: Option<&str>,
         tool: &'static str,
         effect: Effect,
@@ -1697,16 +2043,23 @@ impl StreamAuthCheck {
         Self {
             paths: host.paths.clone(),
             config,
-            principal: grant.principal().to_owned(),
+            acts_as: acts_as.clone(),
             pairing_id: pairing_id.map(str::to_owned),
             tool,
             effect,
             path,
             access,
             create_kind,
+            also_read: false,
             last_check: Arc::new(Mutex::new(Instant::now())),
             denied: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Holds the caller to `fs.read` on the path as well, in every check from here on.
+    fn and_read(mut self) -> Self {
+        self.also_read = true;
+        self
     }
 
     fn verify_once(&self) -> Result<(), ErrorBody> {
@@ -1720,10 +2073,21 @@ impl StreamAuthCheck {
             effect: self.effect,
             input_schema: json!({"type": "object"}),
         };
-        let live_grant = policy.authorize(&self.principal, &spec, &self.paths)?;
+        let principal = self.acts_as.still(&policy)?;
+        let live_grant = policy.authorize(principal, &spec, &self.paths)?;
         let checked = live_grant.check_path(&self.path, self.access)?;
         if let Some(kind) = self.create_kind {
             live_grant.check_create(&checked, kind, true)?;
+        }
+        if self.also_read {
+            let spec = ToolSpec {
+                name: "fs.read".to_owned(),
+                effect: Effect::Read,
+                ..spec
+            };
+            policy
+                .authorize(principal, &spec, &self.paths)?
+                .check_path(&self.path, Access::Read)?;
         }
         Ok(())
     }
@@ -1824,15 +2188,19 @@ impl Drop for WatchdogArmGuard<'_> {
 }
 
 impl RevokeWatchdog {
-    fn start(check: StreamAuthCheck, abort: Option<CancellationToken>) -> Self {
-        Self::spawn(Some(check), abort)
+    fn start(check: StreamAuthCheck, abort: Option<CancellationToken>, poll: Duration) -> Self {
+        Self::spawn(Some(check), abort, poll)
     }
 
-    fn start_reusable(abort: Option<CancellationToken>) -> Self {
-        Self::spawn(None, abort)
+    fn start_reusable(abort: Option<CancellationToken>, poll: Duration) -> Self {
+        Self::spawn(None, abort, poll)
     }
 
-    fn spawn(initial: Option<StreamAuthCheck>, abort: Option<CancellationToken>) -> Self {
+    fn spawn(
+        initial: Option<StreamAuthCheck>,
+        abort: Option<CancellationToken>,
+        poll: Duration,
+    ) -> Self {
         let state = Arc::new((
             Mutex::new(WatchdogState {
                 stopped: false,
@@ -1859,7 +2227,7 @@ impl RevokeWatchdog {
                     continue;
                 }
                 let (next, _) = cvar
-                    .wait_timeout(guard, RECHECK_POLL_INTERVAL)
+                    .wait_timeout(guard, poll)
                     .unwrap_or_else(|p| p.into_inner());
                 guard = next;
                 if guard.stopped {
@@ -2070,8 +2438,13 @@ fn run<R: Read + Send + 'static, W: Write>(
     input: &mut Option<BufReader<R>>,
     output: &mut BufWriter<W>,
 ) -> Result<(), Failure> {
+    let acts_as = &ActsAs::new(pinned, as_principal, grant.principal());
     let pairing_id = options.pairing_id.as_deref();
     let abort_on_revoke = options.abort_on_revoke.clone();
+    fn at<'a>(path: &'a str, name: &'a Option<String>) -> At<'a> {
+        let name = name.as_deref();
+        At { path, name }
+    }
     match op {
         Op::Manifest {
             root,
@@ -2080,33 +2453,67 @@ fn run<R: Read + Send + 'static, W: Write>(
         } => list(host, grant, &root, checksum, exclude, output),
         Op::Stat {
             path,
+            name,
             checksum,
             if_size,
             if_hash,
+            blocks,
         } => stat(
             host,
+            config,
+            acts_as,
+            options,
             grant,
-            &path,
+            at(&path, &name),
             checksum,
             if_size,
             if_hash.as_deref(),
+            blocks,
+            output,
+        ),
+        Op::Blocks {
+            path,
+            name,
+            block,
+            length,
+        } => blocks(
+            host,
+            config,
+            acts_as,
+            options,
+            grant,
+            at(&path, &name),
+            block,
+            length,
             output,
         ),
         Op::Get {
             path,
+            name,
             offset,
             length,
-            keep_open: _,
+            ..
         } => get_range_framed(
             host,
             config,
-            pinned,
-            as_principal,
+            acts_as,
             grant,
             options,
-            &path,
-            offset,
-            length,
+            at(&path, &name),
+            Part::From(offset, length),
+            false,
+            None,
+            output,
+        )
+        .map(|_| ()),
+        Op::GetRanges { path, name, ranges } => get_range_framed(
+            host,
+            config,
+            acts_as,
+            grant,
+            options,
+            at(&path, &name),
+            Part::Ranges(ranges),
             false,
             None,
             output,
@@ -2114,18 +2521,57 @@ fn run<R: Read + Send + 'static, W: Write>(
         .map(|_| ()),
         Op::Put {
             path,
+            name,
             size,
             hash,
             mode,
             mtime,
             if_exists,
         } => put(
-            host, config, grant, pairing_id, &path, size, &hash, mode, mtime, if_exists, input,
+            host,
+            config,
+            acts_as,
+            grant,
+            options,
+            at(&path, &name),
+            size,
+            &hash,
+            mode,
+            mtime,
+            if_exists,
+            None,
+            input,
+            output,
+        ),
+        Op::Patch {
+            path,
+            name,
+            size,
+            hash,
+            ranges,
+            mode,
+            mtime,
+            if_exists,
+        } => put(
+            host,
+            config,
+            acts_as,
+            grant,
+            options,
+            at(&path, &name),
+            size,
+            &hash,
+            mode,
+            mtime,
+            if_exists,
+            Some(&ranges),
+            input,
             output,
         ),
         Op::Pack { root, names } => pack(
             host,
             config,
+            acts_as,
             grant,
             pairing_id,
             abort_on_revoke,
@@ -2138,7 +2584,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             entries,
             if_exists,
         } => unpack(
-            host, config, grant, pairing_id, &root, &entries, if_exists, input, output,
+            host, config, acts_as, grant, pairing_id, &root, &entries, if_exists, input, output,
         ),
         Op::Delete {
             root,
@@ -2314,19 +2760,28 @@ fn write_listing<W: Write>(
     flush_retry(output)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stat<W: Write>(
     host: &Host,
+    config: &Arc<ConfigStore>,
+    acts_as: &ActsAs,
+    options: &StreamServeOptions,
     grant: &Grant,
-    path: &str,
+    at: At<'_>,
     checksum: bool,
     if_size: Option<u64>,
     if_hash: Option<&str>,
+    with_blocks: bool,
     output: &mut W,
 ) -> Result<(), Failure> {
     // The partial file a `put` to this path would continue sits beside the path as given, a link
     // kept as a link, and is only looked at when it may be read itself and matches the expected
     // source size and hash. Sidecar metadata/locks live in the node's state directory.
-    let given = grant.check_path(path, Access::Read)?;
+    let path = at.check(grant, Access::Read)?;
+    let given = match at.name {
+        Some(_) => path.clone(),
+        None => grant.check_path(at.path, Access::Read)?,
+    };
     let state_dir = host.paths.state_dir();
     let is_symlink = fs::symlink_metadata(&given).is_ok_and(|meta| meta.file_type().is_symlink());
     let expected_hash = if_hash.and_then(|s| s.parse::<Hash>().ok());
@@ -2346,7 +2801,6 @@ fn stat<W: Write>(
             })
             .filter(|len| *len > 0)
     };
-    let path = resolve_root(grant, path, Access::Read)?;
     let resolved_path = Some(path.to_string_lossy().into_owned());
     let parent_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     let parent_id = parent_dir.and_then(|p| file_identity(p).ok());
@@ -2404,19 +2858,36 @@ fn stat<W: Write>(
         }
     } else if kind.is_file() {
         let hash = checksum && if_size.is_none_or(|size| size == found.len());
-        let options = ManifestOptions {
-            checksum: hash,
-            exclude: Vec::new(),
-        };
-        let listed =
-            busy(output, || legion_xfer::manifest::build(&path, &options))?.map_err(xfer_error)?;
-        let entry = listed.entries.into_iter().next();
+        // Derived here, so that whoever asks need not know the size first.
+        let block = block_len(found.len());
+        let (entry, mtime, read) = busy(output, || {
+            let list = |checksum| {
+                let options = ManifestOptions {
+                    checksum,
+                    exclude: Vec::new(),
+                };
+                legion_xfer::manifest::build(&path, &options)
+                    .map(|listed| listed.entries.into_iter().next())
+            };
+            // A file of one block is hashed as it is without them.
+            let read = || {
+                (with_blocks && found.len() > block)
+                    .then(|| FileBlocks::read_whole(&path, block).ok().flatten())
+                    .flatten()
+            };
+            look_at_file(hash, list, read)
+        })?
+        .map_err(xfer_error)?;
+        let (blocks, whole) = read.unzip();
+        let blocks = blocks.filter(|_| whole != expected_hash);
         StatReply {
             kind: "file".to_owned(),
             size: entry.as_ref().map_or(found.len(), |entry| entry.size),
             mode: entry.as_ref().and_then(|entry| entry.mode),
-            mtime: entry.as_ref().map(|entry| entry.mtime),
-            hash: entry.and_then(|entry| entry.hash),
+            mtime,
+            hash: whole.or(entry.and_then(|entry| entry.hash)),
+            block: blocks.as_ref().map(|_| block),
+            blocks: blocks.map(|blocks| blocks.hashes),
             partial: partial(),
             case_insensitive: case_insensitive(&path),
             unicode_normalizing: unicode_normalizing(&path),
@@ -2445,26 +2916,155 @@ fn stat<W: Write>(
             ..StatReply::default()
         }
     };
-    reply(output, &answer)
+    if answer.blocks.is_some() {
+        reply_with_blocks(host, config, acts_as, options, at, path, output, &answer)
+    } else {
+        reply(output, &answer)
+    }
+}
+
+/// A file's blocks, and the hash of the whole from the same reading.
+type ReadWhole = (FileBlocks, Hash);
+
+/// What `list` says of a file, with its hash when asked, the time of what was hashed, and what `read`
+/// found in it. When the file changed while it was read in blocks, if only its time, it is read once
+/// more. One that changes again, or cannot be read in blocks, is hashed without them.
+///
+/// When it changed during that too, nobody knows which time belongs to the hash, and it is given
+/// none. A copy that got the wrong one could pass for another version of the file, and a later sync
+/// would leave it out. Whether size and hash belong together shows in the transfer.
+fn look_at_file(
+    hash: bool,
+    mut list: impl FnMut(bool) -> legion_xfer::Result<Option<Entry>>,
+    mut read: impl FnMut() -> Option<ReadWhole>,
+) -> legion_xfer::Result<(Option<Entry>, Option<Timestamp>, Option<ReadWhole>)> {
+    let state = |entry: &Option<Entry>| entry.as_ref().map(|entry| (entry.size, entry.mtime));
+    for _ in 0..2 {
+        // One that grew or shrank under the reading gives nothing either.
+        let Some(read) = hash.then(&mut read).flatten() else {
+            continue;
+        };
+        let entry = list(false)?;
+        if state(&entry) == Some((read.0.size, read.0.mtime)) {
+            return Ok((entry, Some(read.0.mtime), Some(read)));
+        }
+    }
+    let entry = list(hash)?;
+    // One that is gone by now was hashed all the same.
+    let steady = !hash || list(false).is_ok_and(|now| state(&now) == state(&entry));
+    let mtime = entry.as_ref().map(|entry| entry.mtime);
+    Ok((entry, mtime.filter(|_| steady), None))
+}
+
+/// Refuses a block length that no list of hashes is made for.
+fn check_block_len(block: u64) -> Result<(), ErrorBody> {
+    if block >= MIN_BLOCK_LEN && block.is_power_of_two() {
+        return Ok(());
+    }
+    Err(ErrorBody::new(
+        ErrorCode::InvalidArgs,
+        format!("A file cannot be compared in blocks of {block} bytes."),
+    )
+    .with_hint(format!(
+        "block is a power of two and at least {MIN_BLOCK_LEN}."
+    )))
+}
+
+/// The hash of every block of a file. A hash says something about what the file holds, so this is
+/// held to what a `get` of the whole file is.
+#[allow(clippy::too_many_arguments)]
+fn blocks<W: Write>(
+    host: &Host,
+    config: &Arc<ConfigStore>,
+    acts_as: &ActsAs,
+    options: &StreamServeOptions,
+    grant: &Grant,
+    at: At<'_>,
+    block: u64,
+    length: Option<u64>,
+    output: &mut W,
+) -> Result<(), Failure> {
+    let checked = at.check(grant, Access::Read)?;
+    check_block_len(block)?;
+    let length = length.unwrap_or(u64::MAX);
+    let read = busy(output, || FileBlocks::read(&checked, block, length))?.map_err(xfer_error)?;
+    let answer = BlocksReply {
+        size: read.size,
+        mtime: read.mtime,
+        block,
+        hashes: read.hashes,
+    };
+    reply_with_blocks(host, config, acts_as, options, at, checked, output, &answer)
+}
+
+/// Answers with the hashes of blocks of `path`, which is where `at` was found. That can be some
+/// megabytes, so as with the bytes of a `get` the right to read is looked at again first, and for as
+/// long as it takes to send them.
+#[allow(clippy::too_many_arguments)]
+fn reply_with_blocks<W: Write>(
+    host: &Host,
+    config: &Arc<ConfigStore>,
+    acts_as: &ActsAs,
+    options: &StreamServeOptions,
+    at: At<'_>,
+    path: PathBuf,
+    output: &mut W,
+    answer: &impl Serialize,
+) -> Result<(), Failure> {
+    let pairing_id = options.pairing_id.as_deref();
+    recheck_get_access(host, config, acts_as, pairing_id, at)?;
+    let check = StreamAuthCheck::with_config(
+        host,
+        Arc::clone(config),
+        acts_as,
+        pairing_id,
+        "fs.read",
+        Effect::Read,
+        path,
+        Access::Read,
+        None,
+    );
+    // The one that stops it while nothing is taken, which the writer does not notice.
+    let _watchdog = RevokeWatchdog::start(
+        check.clone(),
+        options.abort_on_revoke.clone(),
+        options.watchdog_poll,
+    );
+    let mut text = Vec::new();
+    line(&mut text, answer).map_err(|error| Failure::Raw(gone(&error)))?;
+    let mut guarded = RecheckingWriter::new(output, check.clone());
+    text.chunks(OUTPUT_BUFFER)
+        .try_for_each(|chunk| guarded.write_all(chunk))
+        .and_then(|()| flush_retry(&mut guarded))
+        .map_err(|error| Failure::Raw(check.take_denied().unwrap_or_else(|| gone(&error))))
+}
+
+/// What of a file is sent.
+enum Part {
+    /// From an offset on, all or so many bytes.
+    From(u64, Option<u64>),
+    Ranges(Vec<ByteRange>),
 }
 
 #[allow(clippy::too_many_arguments)]
 fn get_range_framed<W: Write>(
     host: &Host,
     config: &Arc<ConfigStore>,
-    pinned: Option<&str>,
-    as_principal: Option<&str>,
+    acts_as: &ActsAs,
     grant: &Grant,
     options: &StreamServeOptions,
-    raw_path: &str,
-    offset: u64,
-    length: Option<u64>,
+    at: At<'_>,
+    part: Part,
     keep_open: bool,
     shared_watchdog: Option<&RevokeWatchdog>,
     output: &mut BufWriter<W>,
 ) -> Result<u64, Failure> {
-    let checked_path = grant.check_path(raw_path, Access::Read)?;
-    let source = legion_xfer::open_get_range(&checked_path, offset, length).map_err(xfer_error)?;
+    let checked_path = at.check(grant, Access::Read)?;
+    let source = match part {
+        Part::Ranges(ranges) => legion_xfer::open_get_ranges(&checked_path, ranges),
+        Part::From(offset, length) => legion_xfer::open_get_range(&checked_path, offset, length),
+    }
+    .map_err(xfer_error)?;
     reply(
         output,
         &GetReady {
@@ -2480,7 +3080,7 @@ fn get_range_framed<W: Write>(
     let check = StreamAuthCheck::with_config(
         host,
         Arc::clone(config),
-        grant,
+        acts_as,
         options.pairing_id.as_deref(),
         "fs.read",
         Effect::Read,
@@ -2497,6 +3097,7 @@ fn get_range_framed<W: Write>(
         _owned_watchdog = Some(RevokeWatchdog::start(
             check.clone(),
             options.abort_on_revoke.clone(),
+            options.watchdog_poll,
         ));
         _armed_watchdog = None;
     }
@@ -2528,14 +3129,7 @@ fn get_range_framed<W: Write>(
             }
             last_checked_bytes = written;
             last_checked_at = Instant::now();
-            recheck_get_access(
-                host,
-                config,
-                pinned,
-                as_principal,
-                options.pairing_id.as_deref(),
-                raw_path,
-            )
+            recheck_get_access(host, config, acts_as, options.pairing_id.as_deref(), at)
         })
         .map_err(|err| {
             if let Some(denied) = check.take_denied() {
@@ -2549,49 +3143,49 @@ fn get_range_framed<W: Write>(
     Ok(written)
 }
 
-/// Re-verifies live `policy.toml` authorization for `fs.read` and `Grant::check_path` (plus
+/// Re-verifies whom the caller acts as, live `policy.toml` authorization for `fs.read` and `Grant::check_path` (plus
 /// paired-device status when applicable) during a long `get` so revoking a principal's role,
 /// narrowing its allowed paths, or removing its paired device stops active streams.
 fn recheck_get_access(
     host: &Host,
     config: &ConfigStore,
-    pinned: Option<&str>,
-    as_principal: Option<&str>,
+    acts_as: &ActsAs,
     pairing_id: Option<&str>,
-    raw_path: &str,
+    at: At<'_>,
 ) -> Result<(), ErrorBody> {
     if let Some(pid) = pairing_id {
         check_pairing_not_revoked(config, pid)?;
     }
     let policy = config.get::<Policy>()?;
-    let principal = policy.resolve(as_principal, pinned)?;
+    let principal = acts_as.still(&policy)?;
     let spec = ToolSpec {
         name: "fs.read".to_owned(),
         description: String::new(),
         effect: Effect::Read,
         input_schema: json!({"type": "object"}),
     };
-    let grant = policy.authorize(&principal, &spec, &host.paths)?;
-    let _ = grant.check_path(raw_path, Access::Read)?;
-    Ok(())
+    let grant = policy.authorize(principal, &spec, &host.paths)?;
+    at.check(&grant, Access::Read).map(drop)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn put<R: Read + Send + 'static, W: Write>(
     host: &Host,
     config: &Arc<ConfigStore>,
+    acts_as: &ActsAs,
     grant: &Grant,
-    pairing_id: Option<&str>,
-    path: &str,
+    options: &StreamServeOptions,
+    at: At<'_>,
     size: u64,
     hash: &str,
     mode: Option<u32>,
     mtime: Option<Timestamp>,
     if_exists: IfExists,
+    ranges: Option<&[ByteRange]>,
     input: &mut Option<BufReader<R>>,
     output: &mut BufWriter<W>,
 ) -> Result<(), Failure> {
-    let target = grant.check_path(path, Access::Write)?;
+    let target = at.check(grant, Access::Write)?;
     legion_tools::fs::check_not_protected_tree(grant, &target)?;
     grant.check_create(&target, CreateKind::File, true)?;
     let state_dir = host.paths.state_dir().to_path_buf();
@@ -2649,6 +3243,41 @@ fn put<R: Read + Send + 'static, W: Write>(
             ));
         }
     }
+    let mut check = StreamAuthCheck::with_config(
+        host,
+        Arc::clone(config),
+        acts_as,
+        options.pairing_id.as_deref(),
+        "fs.write",
+        Effect::Write,
+        target.clone(),
+        Access::Write,
+        Some(CreateKind::File),
+    );
+    // What `ranges` leaves out comes from the file being replaced. Whoever sends chooses what that
+    // is, and hears whether the result has the hash they named, so they must be allowed to read it,
+    // and that until they hear it.
+    let patch = match ranges {
+        Some(ranges) => {
+            if if_exists != IfExists::Replace {
+                return Err(Failure::Reply(ErrorBody::new(
+                    ErrorCode::InvalidArgs,
+                    "A patch keeps part of the file it replaces, so it only works with if_exists=\"replace\".",
+                )));
+            }
+            check_ranges(ranges, size).map_err(|reason| {
+                ErrorBody::new(
+                    ErrorCode::InvalidArgs,
+                    format!("The ranges of the patch cannot be used: {reason}."),
+                )
+            })?;
+            check = check.and_read();
+            check.verify_once()?;
+            let old = OldFile::open(&target, ranges, size).map_err(xfer_error)?;
+            Some((ranges, old))
+        }
+        None => None,
+    };
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -2663,32 +3292,45 @@ fn put<R: Read + Send + 'static, W: Write>(
     let offset = session.offset();
     reply(output, &PutReady { offset })?;
     let grant_for_check = grant.clone();
-    let check = StreamAuthCheck::with_config(
-        host,
-        Arc::clone(config),
-        grant,
-        pairing_id,
-        "fs.write",
-        Effect::Write,
-        target.clone(),
-        Access::Write,
-        Some(CreateKind::File),
-    );
     let check_for_feed = check.clone();
-    let outcome = feed(
+    let asked_for = target.clone();
+    let in_tree = at.name.is_some();
+    let expected = match ranges {
+        Some(ranges) => ranges_len(&ranges_from(ranges, offset)),
+        None => size - offset,
+    };
+    let every = match ranges {
+        Some(_) => PATCH_HEARTBEAT,
+        None => PUT_HEARTBEAT,
+    };
+    let outcome = feed_while_wanted(
         input,
-        Some(size - offset),
+        Some(expected),
         output,
         Some(check.clone()),
-        move |fed| {
-            let guarded = RecheckingReader::new(fed, check_for_feed.clone());
+        every,
+        options.client_gone.clone(),
+        move |fed, listener| {
+            let patched = patch.is_some();
+            let whole: Box<dyn Read> = match patch {
+                Some((ranges, old)) => Box::new(PatchedReader::new(old, fed, ranges, offset, size)),
+                None => Box::new(fed),
+            };
+            let guarded = WhileWanted {
+                inner: RecheckingReader::new(whole, check_for_feed.clone()),
+                listener: &listener,
+            };
             let mut policy_err: Option<ErrorBody> = None;
-            let res = session.finish(hash, guarded, mode, |candidate| {
+            let check_target = |candidate: &Path| {
                 if let Err(err) = grant_for_check
                     .check_path(candidate, Access::Write)
                     .and_then(|checked| {
                         legion_tools::fs::check_not_protected_tree(&grant_for_check, &checked)?;
                         grant_for_check.check_create(&checked, CreateKind::File, true)?;
+                        // A link that got on the way since leads elsewhere.
+                        if in_tree && checked != candidate {
+                            return Err(out_of_tree(candidate));
+                        }
                         Ok(())
                     })
                 {
@@ -2697,12 +3339,40 @@ fn put<R: Read + Send + 'static, W: Write>(
                         path: candidate.to_path_buf(),
                         source: io::Error::new(
                             io::ErrorKind::PermissionDenied,
-                            "policy refused renamed target",
+                            "the target may not be written",
                         ),
                     });
                 }
                 Ok(())
-            });
+            };
+            let still_allowed = || {
+                // Once refused it stays so, and there is little time to say so in which to look again.
+                let mut due = u64::MAX;
+                check_for_feed.maybe_recheck(&mut due).map_err(|source| {
+                    legion_xfer::Error::PermissionDenied {
+                        path: asked_for.clone(),
+                        source,
+                    }
+                })
+            };
+            let mut may_read = || still_allowed();
+            let mut still_wanted = || {
+                delay_placing_in_tests(&listener);
+                listener.ask()?;
+                // A big file takes long to sync and hash, in which the right to write can go, too.
+                // With ranges `may_read`, which is asked next, looks at both.
+                if patched { Ok(()) } else { still_allowed() }
+            };
+            let res = session.finish_asking(
+                hash,
+                guarded,
+                mode,
+                check_target,
+                PutQuestions {
+                    may_read: patched.then_some(&mut may_read),
+                    still_wanted: Some(&mut still_wanted),
+                },
+            );
             if let Some(denied) = check_for_feed.take_denied() {
                 return Err(denied);
             }
@@ -2750,10 +3420,26 @@ fn put<R: Read + Send + 'static, W: Write>(
     )
 }
 
+/// Holds back a debug build that a test asked to, until whoever sent the file is known to be gone.
+fn delay_placing_in_tests(listener: &Listener) {
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("LEGION_TEST_PUT_PLACE_DELAY_MS")
+        && let Ok(ms) = raw.trim().parse()
+    {
+        let until = Instant::now() + Duration::from_millis(ms);
+        while listener.check().is_ok() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = listener;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pack<W: Write>(
     host: &Host,
     config: &Arc<ConfigStore>,
+    acts_as: &ActsAs,
     grant: &Grant,
     pairing_id: Option<&str>,
     abort_on_revoke: Option<CancellationToken>,
@@ -2798,7 +3484,7 @@ fn pack<W: Write>(
     let check = StreamAuthCheck::with_config(
         host,
         Arc::clone(config),
-        grant,
+        acts_as,
         pairing_id,
         "fs.read",
         Effect::Read,
@@ -2806,7 +3492,7 @@ fn pack<W: Write>(
         Access::Read,
         None,
     );
-    let _watchdog = RevokeWatchdog::start(check.clone(), abort_on_revoke);
+    let _watchdog = RevokeWatchdog::start(check.clone(), abort_on_revoke, RECHECK_POLL_INTERVAL);
     let mut guarded = RecheckingWriter::new(output.get_mut(), check.clone());
     if let Err(error) = legion_xfer::pack(&root, &keep, &mut guarded) {
         if let Some(denied) = check.take_denied() {
@@ -2821,6 +3507,7 @@ fn pack<W: Write>(
 fn unpack<R: Read + Send + 'static, W: Write>(
     host: &Host,
     config: &Arc<ConfigStore>,
+    acts_as: &ActsAs,
     grant: &Grant,
     pairing_id: Option<&str>,
     root: &str,
@@ -2879,7 +3566,7 @@ fn unpack<R: Read + Send + 'static, W: Write>(
     let check = StreamAuthCheck::with_config(
         host,
         Arc::clone(config),
-        grant,
+        acts_as,
         pairing_id,
         "fs.write",
         Effect::Write,
@@ -3244,7 +3931,17 @@ fn remove_one(
             .or_else(|error| fs::remove_dir(&path).map_err(|_| error))
             .map_err(|error| error.to_string())
     } else {
-        fs::remove_file(&path).map_err(|error| error.to_string())
+        fs::remove_file(&path)
+            .map(|()| {
+                // No listing names what an interrupted transfer to it left, so nobody else would
+                // remove that, nor could the directory go.
+                if legion_xfer::part_path(&path)
+                    .is_ok_and(|part| grant.check_path(&part, Access::Write).is_ok())
+                {
+                    legion_xfer::remove_recorded_part(state_dir, &path);
+                }
+            })
+            .map_err(|error| error.to_string())
     };
     match removed {
         Ok(()) => RemoveOutcome::Removed,
@@ -4714,6 +5411,76 @@ fn feed<R: Read + Send + 'static, W: Write, T: Send>(
     check: Option<StreamAuthCheck>,
     work: impl FnOnce(Fed) -> T + Send,
 ) -> Result<T, Failure> {
+    feed_while_wanted(input, limit, output, check, HEARTBEAT, None, |fed, _| {
+        work(fed)
+    })
+}
+
+/// What work that [`feed_while_wanted`] runs knows about the end that waits for its answer.
+#[derive(Clone)]
+struct Listener {
+    /// Set when a line could not be written.
+    lost: Arc<AtomicBool>,
+    /// Cancelled when the other end is seen to close the stream.
+    client_gone: Option<CancellationToken>,
+    /// Asks the thread that writes to say something now, and to answer whether that went well.
+    asks: mpsc::Sender<mpsc::Sender<()>>,
+}
+
+impl Listener {
+    /// Fails once the other end is known to be gone.
+    fn check(&self) -> io::Result<()> {
+        let closed = self
+            .client_gone
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled);
+        if closed || self.lost.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "whoever sent the file went away before it was in place",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::check`], but finds out, by writing a line: that the last one could be written
+    /// says nothing about now, however short ago that was.
+    fn ask(&self) -> io::Result<()> {
+        let (answer, answered) = mpsc::channel();
+        // No answer means that the thread stopped writing, which it notes before it does.
+        if self.asks.send(answer).is_ok() {
+            let _ = answered.recv();
+        }
+        self.check()
+    }
+}
+
+/// Ends the input with an error once nobody listens for the result any more. Most of what it reads
+/// can come from a file on this node, so that the input has ended says nothing.
+struct WhileWanted<'a, R> {
+    inner: R,
+    listener: &'a Listener,
+}
+
+impl<R: Read> Read for WhileWanted<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.listener.check()?;
+        self.inner.read(buf)
+    }
+}
+
+/// [`feed`] for work that is to stop, and can ask, when nobody listens for its result any more.
+/// The thread scope waits for the work whatever happens to the stream, so it has to know itself. The
+/// other end is told `every` so often that it goes on.
+fn feed_while_wanted<R: Read + Send + 'static, W: Write, T: Send>(
+    input: &mut Option<BufReader<R>>,
+    limit: Option<u64>,
+    output: &mut W,
+    check: Option<StreamAuthCheck>,
+    every: Duration,
+    client_gone: Option<CancellationToken>,
+    work: impl FnOnce(Fed, Listener) -> T + Send,
+) -> Result<T, Failure> {
     let Some(mut reader) = input.take() else {
         return Err(Failure::Reply(ErrorBody::new(
             ErrorCode::Internal,
@@ -4759,18 +5526,66 @@ fn feed<R: Read + Send + 'static, W: Write, T: Send>(
         }
         drop(chunks);
     });
+    let (asks, asked) = mpsc::channel();
+    let listener = Listener {
+        lost: Arc::new(AtomicBool::new(false)),
+        client_gone,
+        asks,
+    };
+    let lost = Arc::clone(&listener.lost);
     std::thread::scope(|scope| {
-        let (done, finished) = mpsc::channel();
-        scope.spawn(move || {
-            let _ = done.send(work(Fed {
+        let worker = scope.spawn(move || {
+            let fed = Fed {
                 chunks: fed,
                 chunk: Vec::new(),
                 at: 0,
                 check,
-            }));
+                listener: listener.clone(),
+            };
+            work(fed, listener)
         });
-        wait_for(&finished, output)
+        let listened = listen(asked, every, &lost, output);
+        let done = worker.join();
+        listened?;
+        done.map_err(|_| Failure::Reply(stopped_without_an_answer()))
     })
+}
+
+/// Says that the work goes on, `every` so often and when it asks, until it drops its end of `asked`
+/// or a line cannot be written.
+fn listen<W: Write>(
+    asked: Receiver<mpsc::Sender<()>>,
+    every: Duration,
+    lost: &AtomicBool,
+    output: &mut W,
+) -> Result<(), Failure> {
+    let mut said = Instant::now();
+    loop {
+        let answer = match asked.recv_timeout(every.saturating_sub(said.elapsed())) {
+            Ok(answer) => Some(answer),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        // Before `asked` and `answer` are dropped, which is all that whoever asks gets to see.
+        say_busy(output).inspect_err(|_| lost.store(true, Ordering::SeqCst))?;
+        said = Instant::now();
+        if let Some(answer) = answer {
+            let _ = answer.send(());
+        }
+    }
+}
+
+fn say_busy<W: Write>(output: &mut W) -> Result<(), Failure> {
+    line(output, &json!({"busy": true}))
+        .and_then(|()| flush_retry(output))
+        .map_err(|error| Failure::Raw(gone(&error)))
+}
+
+fn stopped_without_an_answer() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Internal,
+        "The stream operation stopped without an answer.",
+    )
 }
 
 /// Waits for work to finish, saying it is busy every [`HEARTBEAT`].
@@ -4778,16 +5593,9 @@ fn wait_for<W: Write, T>(finished: &Receiver<T>, output: &mut W) -> Result<T, Fa
     loop {
         match finished.recv_timeout(HEARTBEAT) {
             Ok(result) => return Ok(result),
-            Err(RecvTimeoutError::Timeout) => {
-                line(output, &json!({"busy": true}))
-                    .and_then(|()| flush_retry(output))
-                    .map_err(|error| Failure::Raw(gone(&error)))?;
-            }
+            Err(RecvTimeoutError::Timeout) => say_busy(output)?,
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(Failure::Reply(ErrorBody::new(
-                    ErrorCode::Internal,
-                    "The stream operation stopped without an answer.",
-                )));
+                return Err(Failure::Reply(stopped_without_an_answer()));
             }
         }
     }
@@ -4799,6 +5607,7 @@ struct Fed {
     chunk: Vec<u8>,
     at: usize,
     check: Option<StreamAuthCheck>,
+    listener: Listener,
 }
 
 impl Read for Fed {
@@ -4810,6 +5619,7 @@ impl Read for Fed {
                     self.at = 0;
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    self.listener.check()?;
                     if let Some(ref check) = self.check {
                         let mut zero = 0u64;
                         check.maybe_recheck(&mut zero)?;
@@ -4883,6 +5693,78 @@ fn named(grant: &Grant, root: &Path, name: &str, access: Access) -> Result<PathB
         .map_err(|error| Named::Refused(error.message))
 }
 
+/// What an operation on a single file is about: `path`, or the file `name` of the tree `path`. Only the
+/// node itself knows how the two are joined on its system.
+///
+/// On top of the right to the path, a `name` is held to what an archive of the tree is, as the file may
+/// be looked at long after the tree was listed: like `pack`, reading follows no link below the tree, and
+/// like `unpack`, writing none that leads out of it.
+#[derive(Clone, Copy)]
+struct At<'a> {
+    path: &'a str,
+    name: Option<&'a str>,
+}
+
+impl At<'_> {
+    /// Checks the right to the file and says where it is. Whoever checks the `name` again finds what is
+    /// there then, so the work is done with this path.
+    fn check(self, grant: &Grant, access: Access) -> Result<PathBuf, ErrorBody> {
+        let Some(name) = self.name else {
+            return match access {
+                Access::Read => resolve_root(grant, self.path, access),
+                Access::Write => grant.check_path(self.path, access),
+            };
+        };
+        let root = resolve_root(grant, self.path, access)?;
+        let refused = |reason: &str| {
+            ErrorBody::new(
+                ErrorCode::Conflict,
+                format!("{name} in {} cannot be read: {reason}.", root.display()),
+            )
+        };
+        let path = match access {
+            Access::Read => named(grant, &root, name, access).map_err(|error| match error {
+                Named::Missing => ErrorBody::new(
+                    ErrorCode::NotFound,
+                    format!("{name} does not exist in {}.", root.display()),
+                ),
+                Named::Refused(reason) => refused(&reason),
+            })?,
+            Access::Write => {
+                let path = resolve_relative_path(&root, name).map_err(xfer_error)?;
+                grant.check_path(path, access)?
+            }
+        };
+        if access == Access::Read && path.is_symlink() {
+            return Err(refused("it is a symbolic link, which is never followed"));
+        }
+        let real_root =
+            dunce::canonicalize(&root).map_err(|error| io_error("look at", &root, &error))?;
+        if !without_verbatim(&path).starts_with(without_verbatim(&real_root)) {
+            return Err(out_of_tree(&path));
+        }
+        Ok(path)
+    }
+}
+
+/// `path` without the `\\?\` that Windows paths have before their drive when they are long, and only
+/// then: a file can have it where the directory above it does not.
+fn without_verbatim(path: &Path) -> &Path {
+    let plain = path.to_str().and_then(|text| text.strip_prefix(r"\\?\"));
+    let plain = plain.filter(|text| text.as_bytes().get(1) == Some(&b':'));
+    plain.map_or(path, Path::new)
+}
+
+fn out_of_tree(path: &Path) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Conflict,
+        format!(
+            "{} cannot be used as a file of its tree: a symbolic link on the way leads elsewhere.",
+            path.display()
+        ),
+    )
+}
+
 /// A relative name under `root`, validated as a transfer path and checked for creating or
 /// replacing an entry of `kind` (including any missing parent directories).
 fn checked_create(
@@ -4934,6 +5816,255 @@ mod tests {
         case_insensitive: true,
         unicode_normalizing: true,
     };
+
+    fn parsed(header: &str) -> Result<(Header, Value), ErrorBody> {
+        read_header(&mut header.as_bytes())
+    }
+
+    /// What a header says must not depend on how its values are counted: a field given twice, say,
+    /// would otherwise be one thing to this node and another to one that it is passed on to.
+    #[test]
+    fn a_header_is_read_as_any_other_json_is() {
+        for text in [
+            r#"{"op":"stat","path":"a","op":"get","path":"b","x":{"y":1,"y":[2]}}"#,
+            r#"{"\u006fp":"\ud83d\ude00\n\"","":null," ":[true,false,[],{}]}"#,
+            "[0,-0,-1,1.0,1e2,-0.0,18446744073709551615,18446744073709551616,-9223372036854775808]",
+            " [ ] \r\n",
+            "\"text\"",
+        ] {
+            let plain: Value = serde_json::from_str(text).unwrap();
+            let counted = header_value(text.as_bytes()).unwrap();
+            assert_eq!(counted.to_string(), plain.to_string());
+        }
+        let deep = "[".repeat(200);
+        for text in [
+            "",
+            "{",
+            "[1,]",
+            "{} {}",
+            "1e999",
+            r#"{"a":"\ud800"}"#,
+            &deep,
+        ] {
+            let plain = serde_json::from_str::<Value>(text).unwrap_err();
+            let refused = header_value(text.as_bytes()).unwrap_err();
+            let said = format!("The stream's header is not JSON: {plain}.");
+            assert_eq!(refused.message, said);
+        }
+    }
+
+    /// The most that a transfer of any version sends: [`MAX_BLOCKS`] ranges, and 20,000 entries or
+    /// names at once.
+    #[test]
+    fn the_longest_headers_a_transfer_sends_are_read() {
+        let name = |at: usize| format!("{at:05}/{}", "n".repeat(200));
+        let names: Vec<String> = (0..20_000).map(name).collect();
+        let hash = legion_xfer::hash::hash_bytes(b"x");
+        // No kind of entry has a size and a target, and one day one may.
+        let entries: Vec<Value> = names
+            .iter()
+            .map(|n| json!({"path": n, "kind": "file", "size": 1, "hash": hash, "target": n}))
+            .collect();
+        let ranges: Vec<ByteRange> = (0..MAX_BLOCKS).map(|at| (at << 40, 1 << 39)).collect();
+        for request in [
+            json!({"op": "pack", "root": "~/a", "names": names}),
+            json!({"op": "delete", "root": "~/a", "names": names}),
+            json!({"op": "unpack", "root": "~/a", "entries": entries, "if_exists": "skip"}),
+            json!({"op": "get_ranges", "path": "~/a", "ranges": ranges}),
+            json!({
+                "op": "patch", "path": "~/a", "size": 1, "hash": hash, "ranges": ranges,
+                "mode": 1, "mtime": {"secs": 1, "nanos": 1}, "if_exists": "replace",
+            }),
+        ] {
+            let mut request = request;
+            request["protocol"] = json!(1);
+            request["as"] = json!("owner");
+            let relayed = json!({
+                "op": "relay", "protocol": 1, "on": "studio", "hops": 1, "as": "owner",
+                "request": request,
+            });
+            let (direct, recorded) = parsed(&request.to_string()).unwrap();
+            assert_eq!(direct.op.name(), request["op"]);
+            // The log is told where it was and how long the list, and not as whom.
+            let mut short = request.clone();
+            short.as_object_mut().unwrap().remove("as");
+            for list in ["names", "entries", "ranges"] {
+                if let Some(items) = request[list].as_array() {
+                    short[list] = json!(items.len());
+                }
+            }
+            assert_eq!(recorded, short);
+            let (relay, recorded) = parsed(&relayed.to_string()).unwrap();
+            let Op::Relay { request: inner, .. } = relay.op else {
+                panic!("{relayed}");
+            };
+            assert!(inner == request);
+            let logged = json!({
+                "op": "relay", "protocol": 1, "on": "studio", "hops": 1, "request": short,
+            });
+            assert_eq!(recorded, logged);
+        }
+    }
+
+    /// A list goes into the log for as long as the log has room for it, and beyond that only its
+    /// length, with which the rest of the line stays.
+    #[test]
+    fn the_log_is_told_what_a_short_list_holds_and_how_long_a_long_one_is() {
+        for (names, kept) in [(3, true), (300, true), (600, false)] {
+            let names: Vec<String> = (0..names).map(|at| format!("{at:030}")).collect();
+            let request = json!({"op": "pack", "protocol": 1, "root": "~/a", "names": names});
+            let relayed = json!({"op": "relay", "protocol": 1, "on": "b", "request": request});
+            for (header, place) in [(request, "/names"), (relayed, "/request/names")] {
+                let (_, recorded) = parsed(&header.to_string()).unwrap();
+                let mut logged = header.clone();
+                if !kept {
+                    *logged.pointer_mut(place).unwrap() = json!(names.len());
+                }
+                assert_eq!(audit::redact(&recorded), logged);
+            }
+        }
+        // What is not a list stays as it is, and whether blocks were asked for with it.
+        let stat = json!({"op": "stat", "protocol": 1, "path": "~/a", "blocks": true});
+        let mut asked = stat.clone();
+        asked["as"] = json!("owner");
+        asked["x"] = json!(vec![0; 10_000]);
+        for (place, header) in [
+            ("", asked.clone()),
+            (
+                "/request",
+                json!({"op": "relay", "protocol": 1, "on": "b", "request": asked}),
+            ),
+        ] {
+            let mut logged = parsed(&header.to_string()).unwrap().1;
+            let request = logged.pointer_mut(place).unwrap();
+            assert_eq!(
+                request.as_object_mut().unwrap().remove("x"),
+                Some(json!(10_000))
+            );
+            assert_eq!(*request, stat);
+        }
+    }
+
+    /// Each of these takes some hundred times the memory of its text. What comes after the value too
+    /// many is no JSON, so a node that says so has read on.
+    #[test]
+    fn a_header_of_too_many_values_is_refused_where_they_are_too_many() {
+        for (item, values) in [("[0]", 2), ("[[]]", 2), (r#"{"":0}"#, 3), (r#""""#, 1)] {
+            let list = |values: usize| [item].repeat(values).join(",");
+            let most = MOST_VALUES / values;
+            for (before, after) in [
+                (r#"{"op":"pack","protocol":1,"root":"a","names":["#, "]}"),
+                (
+                    r#"{"op":"stat","protocol":1,"path":"a","blocks":true,"x":["#,
+                    "]}",
+                ),
+                (
+                    r#"{"op":"relay","protocol":1,"on":"b","request":{"blocks":true,"x":["#,
+                    "]}}",
+                ),
+            ] {
+                let refused = parsed(&format!("{before}{},?{after}", list(most))).unwrap_err();
+                assert_eq!(refused.code, ErrorCode::InvalidArgs);
+                let said = "The stream's header has more than 262144 values.";
+                assert_eq!(refused.message, said, "{before}{item}");
+                let fewer = header_value(format!("{before}{}{after}", list(most - 20)).as_bytes());
+                assert!(fewer.is_ok(), "{before}{item}");
+            }
+        }
+    }
+
+    /// Hashing a big file takes a while. When it changes meanwhile, if only its time, what is said of
+    /// it is what it holds afterwards, with its blocks unless it changes each time it is read. Only
+    /// one that changes under the last hash as well has no time, as it may not be that of the hash.
+    #[test]
+    fn a_file_that_changes_while_its_blocks_are_read_is_still_hashed() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        let block = MIN_BLOCK_LEN;
+        let old = vec![1; 3 * usize::try_from(block).unwrap()];
+        let list = |checksum| {
+            let options = ManifestOptions {
+                checksum,
+                exclude: Vec::new(),
+            };
+            legion_xfer::manifest::build(&path, &options).map(|mut listed| listed.entries.pop())
+        };
+        // In `grown` the file grows before its end is read, and there is nothing to say of it.
+        for (changes, appended, grown) in [
+            (0, "", false),
+            (1, "", false),
+            (1, "more", false),
+            (1, "more", true),
+            (2, "", false),
+            (2, "more", false),
+            (3, "", false),
+        ] {
+            fs::write(&path, &old).unwrap();
+            let readings = Cell::new(0);
+            let change = || {
+                readings.set(readings.get() + 1);
+                if readings.get() > changes {
+                    return false;
+                }
+                let mut file = fs::File::options().append(true).open(&path).unwrap();
+                file.write_all(appended.as_bytes()).unwrap();
+                drop(file);
+                let file = fs::File::options().write(true).open(&path).unwrap();
+                let time = SystemTime::now() + Duration::from_secs(60 * readings.get());
+                file.set_modified(time).unwrap();
+                true
+            };
+            let hashed = |checksum| {
+                let listed = list(checksum);
+                if checksum {
+                    change();
+                }
+                listed
+            };
+            let (entry, mtime, read) = look_at_file(true, hashed, || {
+                let read = FileBlocks::read_whole(&path, block).unwrap();
+                read.filter(|_| !change() || !grown)
+            })
+            .unwrap();
+            let what = format!("{changes} changes, {appended:?} appended, grown {grown}");
+            assert_eq!(read.is_some(), changes < 2, "{what}");
+            let now = fs::read(&path).unwrap();
+            let entry = entry.unwrap();
+            assert_eq!(entry.size, now.len() as u64, "{what}");
+            let after = list(false).unwrap().unwrap().mtime;
+            assert_eq!(mtime, (changes < 3).then_some(after), "{what}");
+            if let Some((blocks, _)) = &read {
+                let whole = FileBlocks::read(&path, block, u64::MAX).unwrap();
+                assert_eq!(blocks.hashes, whole.hashes, "{what}");
+            }
+            let hash = read.map(|(_, hash)| hash).or(entry.hash);
+            assert_eq!(hash, Some(legion_xfer::hash::hash_bytes(&now)), "{what}");
+        }
+
+        // One that goes away right after it was hashed has a hash, and no time.
+        let gone = |checksum| {
+            let listed = list(checksum);
+            if checksum {
+                fs::remove_file(&path).unwrap();
+            }
+            listed
+        };
+        let (entry, mtime, _) = look_at_file(true, gone, || None).unwrap();
+        assert!(entry.unwrap().hash.is_some());
+        assert_eq!(mtime, None);
+    }
+
+    /// Released apps count these lines over all of a `put`, its upload included, and give up at the
+    /// 61st. A node that wrote one every 10 seconds, and did not ask, set the measure.
+    #[test]
+    fn a_put_that_asks_is_no_more_often_busy_than_one_that_did_not() {
+        for seconds in 100..3600 {
+            let now = seconds / PUT_HEARTBEAT.as_secs() + 1;
+            assert!(now <= seconds / 10, "{now} lines in {seconds} seconds");
+        }
+    }
 
     #[test]
     fn classify_same_entry_covers_case_normalization_identities_and_aliases() {
@@ -5897,8 +7028,10 @@ mod tests {
                 tick_check: None,
             };
             serve(&host, Some("owner"), put_in, &mut put_out).unwrap();
-            let (put_lines, _) = split_header_lines(&put_out.out, 3);
-            assert_eq!(put_lines[2]["ok"], Value::Bool(true), "put on seed {seed}");
+            // Before the last line it asks with another whether it is still listened to.
+            let (put_lines, _) = split_header_lines(&put_out.out, 4);
+            assert_eq!(put_lines[2], json!({"busy": true}), "put on seed {seed}");
+            assert_eq!(put_lines[3]["ok"], Value::Bool(true), "put on seed {seed}");
             assert_eq!(
                 fs::read(&dst_file).unwrap(),
                 payload,
@@ -6231,6 +7364,62 @@ mod tests {
         assert!(!target_lock_path.exists());
     }
 
+    /// `fs.read` can go while the file is hashed, and while the list is sent.
+    #[test]
+    fn a_list_of_blocks_needs_the_right_to_read_until_its_end() {
+        const REVOKED: &str = "default = \"reader\"\n\n[principals.reader]\nrole = \"none\"\n\n[roles.none]\nallow = []\n";
+        struct Caller {
+            policy: PathBuf,
+            taken: usize,
+        }
+        impl Write for Caller {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.taken += buf.len();
+                fs::write(&self.policy, REVOKED)?;
+                // From then on the next look is due.
+                std::thread::sleep(RECHECK_INTERVAL_TIME);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path().join("legion"));
+        fs::create_dir_all(paths.config_dir()).unwrap();
+        let policy = paths.config_dir().join("policy.toml");
+        let host = Host::new(paths.clone(), "box");
+        let file = dir.path().join("f.bin");
+        fs::write(&file, "x").unwrap();
+        let answer = json!({ "hashes": "0".repeat(4 * OUTPUT_BUFFER) });
+        for (before, taken) in [
+            (REVOKED, 0),
+            (&REVOKED.replace("[]", "[\"fs.read\"]"), OUTPUT_BUFFER),
+        ] {
+            fs::write(&policy, before).unwrap();
+            let mut caller = Caller {
+                policy: policy.clone(),
+                taken: 0,
+            };
+            let refused = reply_with_blocks(
+                &host,
+                &Arc::new(ConfigStore::new(paths.config_dir())),
+                &ActsAs::new(Some("reader"), None, "reader"),
+                &StreamServeOptions::default(),
+                At {
+                    path: file.to_str().unwrap(),
+                    name: None,
+                },
+                file.clone(),
+                &mut caller,
+                &answer,
+            );
+            let (Failure::Raw(error) | Failure::Reply(error)) = refused.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Denied, "{error:?}");
+            assert_eq!(caller.taken, taken);
+        }
+    }
+
     #[test]
     fn revoke_watchdog_drops_promptly_and_still_aborts_on_revocation() {
         let dir = tempfile::tempdir().unwrap();
@@ -6260,8 +7449,8 @@ mod tests {
         };
         let grant = policy.authorize("reader", &spec, &paths).unwrap();
 
-        // 1. Dropping a live watchdog must wake via Condvar immediately rather than waiting out
-        //    the 250 ms polling sleep.
+        // 1. Dropping a live watchdog must wake it and not wait for its next poll, which here is an
+        //    hour away.
         let check = StreamAuthCheck::new(
             &host,
             &grant,
@@ -6272,23 +7461,27 @@ mod tests {
             Access::Read,
             None,
         );
-        let abort = CancellationToken::new();
-        let wd = RevokeWatchdog::start(check.clone(), Some(abort.clone()));
-        // Give the background thread a moment to enter wait_timeout.
-        std::thread::sleep(Duration::from_millis(15));
-        let drop_started = Instant::now();
-        drop(wd);
-        assert!(
-            drop_started.elapsed() < Duration::from_millis(100),
-            "RevokeWatchdog::drop blocked for {:?} (expected < 100ms)",
-            drop_started.elapsed()
-        );
-        assert!(!abort.is_cancelled());
+        let (dropped, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..5 {
+                let abort = CancellationToken::new();
+                let hour = Duration::from_secs(3600);
+                let wd = RevokeWatchdog::start(check.clone(), Some(abort.clone()), hour);
+                // Give the background thread a moment to enter wait_timeout.
+                std::thread::sleep(Duration::from_millis(15));
+                drop(wd);
+                assert!(!abort.is_cancelled());
+            }
+            dropped.send(()).unwrap();
+        });
+        wait.recv_timeout(Duration::from_secs(60))
+            .expect("RevokeWatchdog::drop waited for the next poll");
 
         // 2. While armed with an expired check interval, revoking policy must still cancel
         //    `abort_on_revoke` promptly even when no bytes are flowing.
         let revoke_abort = CancellationToken::new();
-        let reusable = RevokeWatchdog::start_reusable(Some(revoke_abort.clone()));
+        let reusable =
+            RevokeWatchdog::start_reusable(Some(revoke_abort.clone()), RECHECK_POLL_INTERVAL);
         let check_rev = StreamAuthCheck::new(
             &host,
             &grant,
@@ -6309,14 +7502,65 @@ mod tests {
         )
         .unwrap();
         let _armed = reusable.arm(check_rev);
-        let wait_started = Instant::now();
-        while !revoke_abort.is_cancelled() && wait_started.elapsed() < Duration::from_secs(3) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // The check is due, so the first look has to find it. Three seconds, but counted in waits:
+        // a busy machine delays them and the watchdog alike.
+        let waits = (0..60)
+            .take_while(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                !revoke_abort.is_cancelled()
+            })
+            .count();
         assert!(
-            revoke_abort.is_cancelled(),
+            waits < 60,
             "reusable RevokeWatchdog did not cancel abort_on_revoke after policy revocation"
         );
+    }
+
+    #[test]
+    fn long_windows_paths_compare_with_short_ones() {
+        for (path, plain) in [
+            (r"\\?\C:\d\f", r"C:\d\f"),
+            (r"C:\d\f", r"C:\d\f"),
+            (r"\\?\UNC\pi\d\f", r"\\?\UNC\pi\d\f"),
+            ("/d/f", "/d/f"),
+        ] {
+            assert_eq!(without_verbatim(Path::new(path)), Path::new(plain));
+        }
+    }
+
+    /// The tree has a short path and the file in it a long one, which Windows writes in another way.
+    #[test]
+    fn a_file_deep_in_a_tree_is_found_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let name = format!("{0}/{0}/f", "a".repeat(150));
+        let file = name
+            .split('/')
+            .fold(root.clone(), |path, part| path.join(part));
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"deep").unwrap();
+        let paths = Paths::under(dir.path().join("legion"));
+        let policy = ConfigStore::new(paths.config_dir())
+            .get::<Policy>()
+            .unwrap();
+        let at = At {
+            path: root.to_str().unwrap(),
+            name: Some(&name),
+        };
+        for (tool, effect, access) in [
+            ("fs.read", Effect::Read, Access::Read),
+            ("fs.write", Effect::Write, Access::Write),
+        ] {
+            let spec = ToolSpec {
+                name: tool.to_owned(),
+                description: String::new(),
+                effect,
+                input_schema: json!({"type": "object"}),
+            };
+            let grant = policy.authorize("owner", &spec, &paths).unwrap();
+            let found = at.check(&grant, access).unwrap();
+            assert_eq!(without_verbatim(&found), file);
+        }
     }
 
     #[test]

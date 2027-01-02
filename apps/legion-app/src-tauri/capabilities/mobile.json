@@ -1,9 +1,9 @@
 {
   "$schema": "../gen/schemas/mobile-schema.json",
   "identifier": "mobile-scanner",
-  "description": "Camera barcode scanner permissions for pairing invites on Android and iOS",
+  "description": "Camera barcode scanner permissions for pairing invites on Android",
   "windows": ["main"],
-  "platforms": ["android", "iOS"],
+  "platforms": ["android"],
   "permissions": [
     "barcode-scanner:allow-check-permissions",
     "barcode-scanner:allow-request-permissions",

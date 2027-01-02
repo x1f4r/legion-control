@@ -240,3 +240,43 @@ export function formatBusyReasonLines(reasons) {
   if (!Array.isArray(reasons) || reasons.length === 0) return [];
   return reasons.map(formatBusyReasonLine).filter(Boolean);
 }
+
+// Colour, cursor and title sequences a program writes for a terminal.
+const TERMINAL_SEQUENCES =
+  /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|[@-Z\\-_])/g;
+
+/**
+ * A program's output as text: without terminal sequences, and with a line that was redrawn in place
+ * (a progress counter) shown as it last stood.
+ */
+export function cleanOutput(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(TERMINAL_SEQUENCES, '')
+    .replace(/\r+\n/g, '\n')
+    .split('\n')
+    .map((line) => (line.includes('\r') ? line.split('\r').filter(Boolean).at(-1) || '' : line))
+    .join('\n');
+}
+
+/**
+ * A name as part of a sentence, a line of facts or a button. No machine, token or project has one of
+ * more than 64 characters, and two of them never read the same. A longer one of something else would be
+ * all there is to see, so it is cut in its middle: its end is what tells it from others.
+ */
+export function shortName(name, most = 64) {
+  const letters = Array.from(String(name ?? ''));
+  if (letters.length <= most) return letters.join('');
+  const end = Math.floor(most * 0.45);
+  return `${letters.slice(0, most - end - 1).join('')}…${letters.slice(-end).join('')}`;
+}
+
+/** What fits a path or a line of code on a row, in `shortName`. */
+export const LONG_LINE = 96;
+
+/** "a", "a and b", "a, b and c". */
+export function joinNames(names) {
+  const list = (names || []).filter(Boolean).map((name) => shortName(name));
+  if (list.length < 2) return list[0] || '';
+  return `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
+}

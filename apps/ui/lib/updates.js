@@ -1,5 +1,7 @@
 // Pure formatting, cadence, and auto-install safety helpers for Legion's Updates section.
 
+import { shortName } from './format.js';
+
 export const RESUME_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 export const PERIODIC_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 export const ERROR_RETRY_INTERVAL_MS = 5 * 60 * 1000;
@@ -18,12 +20,13 @@ export function shouldCheckOnResume(lastCheckedAt, nowMs = Date.now(), { phase }
 
 /**
  * Counts device transfers that represent active work blocking an app update:
- * `queued`, `running`, and `cancelling` (still stopping workers or deleting leftover files).
+ * `queued`, `running`, and `cancelling` (still stopping workers or deleting leftover files). What is
+ * only queued for a machine that gives no answer goes on after a restart too.
  */
 export function countActiveTransfers(transfers) {
   if (!Array.isArray(transfers)) return 0;
   return transfers.filter(
-    (t) => t && (t.state === 'running' || t.state === 'queued' || t.state === 'cancelling'),
+    (t) => t && (t.state === 'running' || (t.state === 'queued' && !t.waiting) || t.state === 'cancelling'),
   ).length;
 }
 
@@ -88,13 +91,13 @@ export function formatDownloadPercent(progress) {
 }
 
 /**
- * Plain-language summary for Settings > About > Updates.
+ * Plain-language summary for Settings > Updates.
  *
  * Returns `{ line, detail, actionLabel, canAction, showCheck, showAutoSwitch, manualCommand, manualSha256, notes }`.
  */
 export function describeUpdateSummary(updateState, { doorKind = 'app', nodeName = '' } = {}) {
   if (doorKind !== 'app' && !updateState) {
-    const host = nodeName || 'the machine serving it';
+    const host = shortName(nodeName) || 'the machine serving it';
     return {
       line: 'Always up to date',
       detail: `The browser interface is always as new as ${host}.`,
@@ -261,12 +264,10 @@ export function describeUpdateSummary(updateState, { doorKind = 'app', nodeName 
   if (phase === 'unsupported') {
     const isSeqZero = (updateState.current?.sequence || 0) === 0;
     return {
-      line: isSeqZero ? 'Updates disabled in this build' : 'Managed outside Legion',
-      detail:
-        updateState.unsupported_reason ||
-        (isSeqZero
-          ? 'This build has sequence 0, so self-updates are disabled.'
-          : 'This platform installs updates through its store.'),
+      line: isSeqZero ? 'This build does not update itself' : 'Managed outside Legion',
+      detail: isSeqZero
+        ? ''
+        : updateState.unsupported_reason || 'This platform installs updates through its store.',
       actionLabel: null,
       canAction: false,
       showCheck: false,
@@ -293,7 +294,7 @@ export function describeUpdateSummary(updateState, { doorKind = 'app', nodeName 
         : 'Could not finish the update.');
     return {
       line,
-      detail: avail ? `Version ${avail.version}` : '',
+      detail: '',
       actionLabel,
       canAction: Boolean(actionLabel),
       showCheck: true,
@@ -351,7 +352,7 @@ export function formatUpdateTechnicalRows(updateState) {
   if (avail) {
     rows.push({
       key: 'next',
-      value: `${avail.version} · ${avail.channel} · seq ${avail.sequence} (${avail.build})`,
+      value: `${avail.version}, ${avail.channel}, seq ${avail.sequence} (${avail.build})`,
     });
     rows.push({
       key: 'signed by',
@@ -381,7 +382,7 @@ export function formatUpdateTechnicalRows(updateState) {
     }
     rows.push({
       key: 'failed',
-      value: `${f.version} · seq ${f.sequence}${suffix}`,
+      value: `${f.version}, seq ${f.sequence}${suffix}`,
     });
   }
   if (Array.isArray(updateState.checked_nodes) && updateState.checked_nodes.length > 0) {

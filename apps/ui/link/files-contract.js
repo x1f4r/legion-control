@@ -40,9 +40,13 @@
  * @property {boolean} [canOpen] - Whether tapping the finished row opens the local file.
  * @property {{ code?: string, message: string, hint?: string, reason?: string, details?: object } | null} [openError] - Error if opening externally failed after finishing.
  * @property {boolean} [openExternally] - True when started by "Open in another app" into the cache.
- * @property {'user' | 'wifi_only' | 'background' | 'fgs_timeout' | 'stalled'} [pausedReason] - Why a paused transfer waits.
+ * @property {'user' | 'wifi_only' | 'background' | 'fgs_timeout'} [pausedReason] - Why a paused transfer waits.
  * @property {string} [batch] - Batch of uploads started together (a share, or several picked files):
  *   its members post one notification between them when the last one ends.
+ * @property {{ names: string[], count: number, total: number } | null} [unsent] - Of a folder that
+ *   ended with only some of its files there: how many are not, and the names of those refused.
+ * @property {boolean} [unsure] - True when it ended without an answer to its last step, so that more
+ *   may have arrived than is known.
  * @property {'preparing' | 'sending'} [phase] - While an upload runs: `preparing` is the check of the
  *   file before any byte is sent (`bytes_done` stays 0), then `sending`.
  * @property {number} [phase_bytes] - Bytes of the file checked so far while `phase` is `preparing`.
@@ -102,7 +106,7 @@
  *   watch: (listener: () => void) => () => void,
  *   leave: () => void,
  * }} [share]
- *   Android only: what another app shared with Legion. `pending` returns the held share's summary
+ *   Android and iOS: what another app shared with Legion. `pending` returns the held share's summary
  *   (names, sizes, and where it was last sent; never a device path), `send` queues its items as
  *   one batch to `machine:dir` and returns their transfer ids in item order, `discard` cancels
  *   what is unfinished and lets the share go, `watch` calls back when a new share arrives, and
@@ -125,15 +129,3 @@
  *   Trigger light native tactile feedback (`'tick'` for state transitions, `'tap'` reserved).
  *   Present only on Android and iOS/iPadOS; absent on desktop and browser.
  */
-
-export const DEVICE_TRANSFER_STATES = Object.freeze([
-  'queued',
-  'running',
-  'paused',
-  'cancelling',
-  'done',
-  'failed',
-  'cancelled',
-]);
-
-export const DEVICE_TRANSFER_ACTIONS = Object.freeze(['pause', 'resume', 'cancel']);

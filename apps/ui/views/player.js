@@ -3,6 +3,7 @@
 // native/browser immersive full screen, and music listening screen with tags, covers & MediaSession.
 
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { useLongWait } from './common.js';
 import { VideoSettings } from './video-settings.js';
 import { Icon } from '../icons.js';
 import {
@@ -272,7 +273,7 @@ function VolumeControl({ volume, muted, onToggleMute, onSetVolume, onInteract })
       <button
         type="button"
         class="btn icon player-btn"
-        aria-label=${effective === 0 ? 'Unmute' : 'Mute'}
+        aria-label="Mute"
         aria-pressed=${effective === 0 ? 'true' : 'false'}
         onClick=${(e) => {
           e.stopPropagation();
@@ -437,7 +438,7 @@ export function VideoPlayer({
   const skipRef = useRef(prefs.skip);
   skipRef.current = prefs.skip;
   const [loop, setLoop] = useState(false);
-  const [sleep, setSleep] = useState(null);
+  const [sleep, setSleep] = useState(null); // { minutes, at }
   const [panel, setPanel] = useState(null);
   const [tracks, setTracks] = useState([]);
   const updatePrefs = useCallback((change) => setPrefs((prev) => ({ ...prev, ...change })), []);
@@ -699,10 +700,10 @@ export function VideoPlayer({
   }, [pipActive]);
 
   const settingsReturnFocus = useRef(null);
-  function openSettings(e, page) {
+  function openSettings(e) {
     // A pointer user expects Space to resume playback. Keyboard users return to their button.
     settingsReturnFocus.current = e.detail === 0 ? e.currentTarget : viewerRef.current;
-    setPanel(page);
+    setPanel('settings');
   }
 
   // Keep hidden controls inert and restore focus after the sheet closes.
@@ -920,9 +921,9 @@ export function VideoPlayer({
       setPendingPlayIntent(pending);
       videoRef.current?.pause();
     };
-    const timer = scheduleClockTimeout(pause, Math.max(0, sleep - Date.now()));
+    const timer = scheduleClockTimeout(pause, Math.max(0, sleep.at - Date.now()));
     const check = () => {
-      if (Date.now() >= sleep) pause();
+      if (Date.now() >= sleep.at) pause();
     };
     document.addEventListener('visibilitychange', check);
     return () => {
@@ -1109,7 +1110,7 @@ export function VideoPlayer({
         controller.setLoading(true);
         return;
       }
-      const loadingNext = !v || !mediaUrlRef.current || v.readyState < 1;
+      const loadingNext = !v || !mediaUrlRef.current || v.readyState < 1 || Boolean(v.error);
       if (loadingNext) {
         const nextWant = !wantPlayAfterSwapRef.current;
         wantPlayAfterSwapRef.current = nextWant;
@@ -1300,7 +1301,8 @@ export function VideoPlayer({
           await v.requestPictureInPicture();
         }
       } catch {
-        // Ignore platform rejections (e.g. metadata still loading).
+        // For example while the video has not begun to arrive.
+        showZoomChipFor('Picture in picture did not open.');
       }
       return;
     }
@@ -1309,10 +1311,10 @@ export function VideoPlayer({
         const nextMode = v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
         v.webkitSetPresentationMode(nextMode);
       } catch {
-        // Ignore WebKit presentation mode rejections.
+        showZoomChipFor('Picture in picture did not open.');
       }
     }
-  }, [link, syncAndroidPipConfig]);
+  }, [link, syncAndroidPipConfig, showZoomChipFor]);
 
   // The system clock advances between updates. Re-anchor it when playback changes.
   useEffect(() => {
@@ -1801,6 +1803,10 @@ export function VideoPlayer({
         : zoomMode === 'fill'
           ? zoomMetrics.fillScale
           : 1;
+  const waiting = Boolean(ctrl.stalled || mediaLoading);
+  const longWait = useLongWait(waiting);
+  // Android shrinks the whole app into its window. Elsewhere the page stays, without its picture.
+  const pipElsewhere = pipActive && pipMode !== 'android';
   const effectiveZoomMode = isFullscreen && !pipActive && zoomMetrics.available ? zoomMode : 'fit';
 
   return html`
@@ -1869,25 +1875,23 @@ export function VideoPlayer({
           wantPlayAfterSwapRef.current = false;
           pendingPlayIntentRef.current = null;
           setPendingPlayIntent(null);
-          if (!recovered) {
-            if (wantPlay) {
-              controller.setPlaying(true);
-              v.play().catch(() => {
-                controller.setPlaying(false);
-              });
-            } else if (pendingIntent === false) {
-              if (!v.paused) {
-                try {
-                  v.pause();
-                } catch {
-                  // Ignore pause errors.
-                }
-              }
+          if (wantPlay) {
+            controller.setPlaying(true);
+            v.play().catch(() => {
               controller.setPlaying(false);
-            } else {
-              // Preserve playback that already started before the queued loadedmetadata event fired.
-              controller.setPlaying(!v.paused && !v.ended);
+            });
+          } else if (pendingIntent === false) {
+            if (!v.paused) {
+              try {
+                v.pause();
+              } catch {
+                // Ignore pause errors.
+              }
             }
+            controller.setPlaying(false);
+          } else if (!recovered) {
+            // Preserve playback that already started before the queued loadedmetadata event fired.
+            controller.setPlaying(!v.paused && !v.ended);
           }
         }}
         onLoadedData=${(e) => {
@@ -1935,8 +1939,9 @@ export function VideoPlayer({
         onWaiting=${() => {
           if (mediaUrlRef.current) controller.onWaiting();
         }}
-        onStalled=${() => {
-          if (mediaUrlRef.current) controller.onWaiting();
+        onStalled=${(e) => {
+          // Nothing arrives, which matters only once what is there has been played.
+          if (mediaUrlRef.current && e.currentTarget.readyState < 3) controller.onWaiting();
         }}
         onSeeked=${(e) => {
           const v = e.currentTarget;
@@ -1979,7 +1984,7 @@ export function VideoPlayer({
           onMediaEndedRef.current?.(e.currentTarget);
           resumeStore.clear(identityRef.current);
           controller.setEnded(true);
-          if (prefs.autoplay && !loop && queue.next && onNavigateSibling && (!sleep || Date.now() < sleep)) {
+          if (prefs.autoplay && !loop && queue.next && onNavigateSibling && (!sleep || Date.now() < sleep.at)) {
             pendingPlayIntentRef.current = true;
             setPendingPlayIntent(true);
             onNavigateSibling(queue.next);
@@ -1989,8 +1994,12 @@ export function VideoPlayer({
           if (!mediaUrlRef.current || !e.currentTarget.getAttribute('src')) return;
           endHold2x();
           spaceHoldRef.current?.cancel?.();
+          const want = effectivePlayingRef.current;
           wantPlayAfterSwapRef.current = false;
           if (onMediaError && onMediaError(e.currentTarget) === true) return;
+          // It goes on, or does not, with the next address.
+          wantPlayAfterSwapRef.current = want;
+          setPendingPlayIntent(want);
           controller.setError(true);
         }}
       />
@@ -2047,15 +2056,19 @@ export function VideoPlayer({
           `
         : null}
 
-      ${ctrl.stalled || mediaLoading
-        ? html`<div class="player-spinner" role="status" aria-label="Buffering"><span></span></div>`
+      ${waiting
+        ? html`
+            <div class="player-spinner" role="status" aria-label="Loading">
+              <span></span>
+              ${longWait ? html`<p>Waiting for ${machine}…</p>` : null}
+            </div>
+          `
         : null}
 
       ${ctrl.resumeChip
         ? html`
             <div class="player-resume-chip" role="status">
               <span>Resumed at ${formatPlayerTime(ctrl.resumeChip.position)}</span>
-              <span aria-hidden="true">·</span>
               <button type="button" class="player-resume-btn" onClick=${handleStartOver}>
                 Start over
               </button>
@@ -2089,29 +2102,14 @@ export function VideoPlayer({
             aria-label=${fullscreenSource === 'button' ? 'Back' : 'Close'}
             onClick=${handleBackClick}
           >
-            <${Icon} name=${fullscreenSource === 'button' ? 'back' : 'down'} />
+            <${Icon} name=${fullscreenSource === 'button' ? 'back' : 'close'} />
           </button>
-          <div class="video-title">
-            <div class="name" role="heading" aria-level="2" aria-label=${name} title=${name}><${FileNameSingle} name=${name} lines=${1} titleOnHover=${false} /></div>
-            <small>${machine}${queue.hasOther && queue.index >= 0 ? ` · ${queue.index + 1} of ${queue.items.length}` : ''}</small>
+          <div class="name video-title" role="heading" aria-level="2" aria-label=${name} title=${name}>
+            <${FileNameSingle} name=${name} lines=${1} titleOnHover=${false} />
+            ${queue.hasOther && queue.index >= 0
+              ? html`<small>${queue.index + 1} of ${queue.items.length}</small>`
+              : null}
           </div>
-          <button type="button" class="btn icon" aria-label="Playback settings" aria-haspopup="dialog"
-            onClick=${(e) => openSettings(e, 'settings')}>
-            <${Icon} name="gear" />
-          </button>
-          ${pipMode
-            ? html`
-                <button
-                  type="button"
-                  class="btn icon player-pip-btn"
-                  aria-label=${pipActive ? 'Exit picture in picture' : 'Picture in picture'}
-                  aria-pressed=${pipActive ? 'true' : 'false'}
-                  onClick=${handleTogglePip}
-                >
-                  <${Icon} name="pip" />
-                </button>
-              `
-            : null}
           <button
             type="button"
             class="btn icon"
@@ -2219,10 +2217,16 @@ export function VideoPlayer({
             </div>
 
             <div class="player-controls-group">
-              <button type="button" class="btn player-btn player-speed-btn"
-                aria-label=${`Playback speed ${formatSpeed(playbackRate)}`} aria-haspopup="dialog"
-                onClick=${(e) => openSettings(e, 'speed')}>
-                ${formatSpeed(playbackRate)}
+              <button
+                type="button"
+                class="btn icon player-btn player-settings-btn"
+                aria-label="Playback settings"
+                aria-haspopup="dialog"
+                title="Playback settings"
+                onClick=${openSettings}
+              >
+                ${playbackRate !== 1 ? html`<span class="player-rate">${formatSpeed(playbackRate)}</span>` : null}
+                <${Icon} name="gear" />
               </button>
               ${canFs
                 ? html`
@@ -2244,8 +2248,20 @@ export function VideoPlayer({
         <${VideoSettings} page=${panel} open=${setPanel} onClose=${() => setPanel(null)}
           prefs=${prefs} update=${updatePrefs} applyRate=${applyRate}
           loop=${loop} setLoop=${setLoop} sleep=${sleep} setSleep=${setSleep}
-          dims=${videoDims} tracks=${tracks} />
+          dims=${videoDims} tracks=${tracks} pipMode=${pipMode} onTogglePip=${handleTogglePip} />
       `}
+      ${pipElsewhere
+        ? html`
+            <div class="player-pip-card">
+              <button type="button" class="btn icon" aria-label="Close" onClick=${handleBackClick}>
+                <${Icon} name="close" />
+              </button>
+              <${Icon} name="pip" />
+              <p>Playing in picture in picture</p>
+              <button type="button" class="btn" onClick=${handleTogglePip}>Bring back</button>
+            </div>
+          `
+        : null}
     </div>
   `;
 }
@@ -2429,6 +2445,7 @@ export function MusicPlayer({
   const bufferedEnd = Number.isFinite(musicState?.bufferedEnd) ? musicState.bufferedEnd : 0;
   const displayTime = musicState?.pendingSeekTime != null ? musicState.pendingSeekTime : currentTime;
   const busy = Boolean(musicState?.stalled || musicState?.mediaLoading);
+  const longWait = useLongWait(busy);
   const resumeChip = musicState?.resumeChip || null;
   const shuffle = Boolean(musicState?.shuffle);
   const repeat = musicState?.repeat || 'off';
@@ -2437,15 +2454,13 @@ export function MusicPlayer({
 
   const prevIsRestart = !queue.prev || shouldMusicPrevRestart(displayTime);
   const showNext = Boolean(queue.next);
-  const repeatLabel =
-    repeat === 'folder'
-      ? 'Repeat folder (tap for repeat one)'
-      : repeat === 'one'
-        ? 'Repeat one song (tap to turn off)'
-        : 'Repeat off (tap to repeat folder)';
+  const repeatLabel = { folder: 'Repeat folder', one: 'Repeat song' }[repeat] || 'Repeat';
 
   return html`
-    <div ref=${screenRef} class=${coverUrl ? 'music-screen has-cover' : 'music-screen'}>
+    <div
+      ref=${screenRef}
+      class=${['music-screen', coverUrl ? 'has-cover' : '', playing ? '' : 'paused'].filter(Boolean).join(' ')}
+    >
       ${coverUrl
         ? html`
             <div class="music-backdrop" aria-hidden="true">
@@ -2458,8 +2473,12 @@ export function MusicPlayer({
         <button type="button" class="btn icon" aria-label="Close" onClick=${onClose}>
           <${Icon} name="down" />
         </button>
-        <span class="name">
-          ${queue.items.length > 1 && queue.index >= 0 ? `${queue.index + 1} of ${queue.items.length}` : ''}
+        <span class="name" role="status">
+          ${longWait && musicState?.machine
+            ? `Waiting for ${musicState.machine}…`
+            : queue.items.length > 1 && queue.index >= 0
+              ? `${queue.index + 1} of ${queue.items.length}`
+              : ''}
         </span>
         <button type="button" class="btn icon" aria-label="More options" onClick=${onOpenMore}>
           <${Icon} name="more" />
@@ -2491,7 +2510,6 @@ export function MusicPlayer({
             ? html`
                 <div class="player-resume-chip inline" role="status">
                   <span>Resumed at ${formatPlayerTime(resumeChip.position)}</span>
-                  <span aria-hidden="true">·</span>
                   <button type="button" class="player-resume-btn" onClick=${handleStartOver}>
                     Start over
                   </button>
@@ -2517,7 +2535,7 @@ export function MusicPlayer({
               <button
                 type="button"
                 class=${shuffle ? 'btn icon music-mode-btn active' : 'btn icon music-mode-btn'}
-                aria-label=${shuffle ? 'Shuffle on' : 'Shuffle off'}
+                aria-label="Shuffle"
                 aria-pressed=${shuffle ? 'true' : 'false'}
                 onClick=${handleToggleShuffle}
               >

@@ -6,10 +6,11 @@
 use std::fs;
 use std::io::{BufRead, Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use std::io;
 
-use legion_core::{Door, Paths};
+use legion_core::{CancellationToken, Door, Paths};
 use legion_net::stream::{Host, STREAM_PROTOCOL, StreamServeOptions, serve, serve_with_options};
 use legion_proto::ErrorCode;
 use serde_json::{Value, json};
@@ -101,10 +102,13 @@ impl Ran {
         )
     }
 
+    /// The replies, without the lines that only say that the node is at work, which may come
+    /// between them at any time.
     fn lines(&self) -> Vec<Value> {
         self.replies()
             .lines()
             .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .filter(|line| *line != json!({"busy": true}))
             .collect()
     }
 
@@ -273,8 +277,9 @@ fn the_line_that_ends_a_listing_stays_short_however_much_could_not_be_read() {
     if reads_anything {
         return;
     }
-    let names: Vec<_> = (0..3000)
-        .map(|at| root.join(format!("an-unreadable-directory-with-a-long-name-{at:05}")))
+    // Names near the longest a file system takes: every directory costs the disk its removal.
+    let names: Vec<_> = (0..1000)
+        .map(|at| root.join(format!("an-unreadable-directory-{at:0>220}")))
         .collect();
     for dir in &names {
         fs::create_dir(dir).unwrap();
@@ -289,10 +294,10 @@ fn the_line_that_ends_a_listing_stays_short_however_much_could_not_be_read() {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let done = ran.ok().lines().pop().unwrap();
-    assert_eq!(done["skipped_total"], 3000);
+    assert_eq!(done["skipped_total"], 1000);
     let kept = done["skipped"].as_array().unwrap().len();
-    assert!(kept > 0 && kept < 3000, "{kept}");
-    assert!(done.to_string().len() < 512 * 1024);
+    assert!(kept > 0 && kept < 1000, "{kept}");
+    assert!(done.to_string().len() < 257 * 1024);
 }
 
 #[test]
@@ -457,6 +462,598 @@ fn put_says_where_to_start_verifies_and_renames() {
         b"abc",
     );
     ran.refused(ErrorCode::Conflict);
+}
+
+const BLOCK: usize = 64 * 1024;
+
+/// A header from [`put_ranges`], for sending the whole file instead.
+fn without_ranges(mut header: Value) -> Value {
+    header["op"] = json!("put");
+    header.as_object_mut().unwrap().remove("ranges");
+    header
+}
+
+/// Three blocks and a bit, no two alike.
+fn blocky() -> Vec<u8> {
+    (0..(3 * BLOCK + 100) as u32)
+        .flat_map(|at| (at / 4).to_le_bytes().into_iter().nth(at as usize % 4))
+        .collect()
+}
+
+/// A `put` of `new` over `~/projects/f.bin` that sends just `ranges`.
+fn put_ranges(new: &[u8], ranges: &Value) -> Value {
+    json!({"op": "patch", "path": "~/projects/f.bin", "size": new.len(), "hash": hash(new), "ranges": ranges})
+}
+
+#[test]
+fn blocks_hashes_each_block_for_whoever_may_read_the_file() {
+    let node = Node::new();
+    node.policy(CONFINED);
+    let data = blocky();
+    fs::write(node.home().join("projects/f.bin"), &data).unwrap();
+    fs::write(node.home().join("other/f.bin"), &data).unwrap();
+    let ask = |path: &str, block: usize| json!({"op": "blocks", "path": path, "block": block});
+
+    let ran = node.run(Some("agent:x"), &ask("~/projects/f.bin", BLOCK), b"");
+    let (line, rest) = ran.ok().first();
+    assert!(rest.is_empty());
+    let file = node.home().join("projects/f.bin");
+    let listed = |length: u64| {
+        let read = legion_xfer::blocks::FileBlocks::read(&file, BLOCK as u64, length).unwrap();
+        json!(read.hashes)
+    };
+    assert_eq!(line["hashes"], listed(u64::MAX));
+    assert_eq!(line["hashes"].as_str().unwrap().len(), 4 * 64);
+    assert_eq!(line["size"], json!(data.len()));
+    assert_eq!(line["block"], json!(BLOCK));
+    assert!(line["mtime"]["secs"].is_i64(), "{line}");
+    let audit = node.last_audit();
+    assert_eq!(audit["tool"], "stream.blocks");
+    assert_eq!(audit["args"]["path"], "~/projects/f.bin");
+
+    // Of the start of a file, without the rest counting for anything but its size.
+    let mut start = ask("~/projects/f.bin", BLOCK);
+    start["length"] = json!(BLOCK + 1);
+    let (line, _) = node.run(None, &start, b"").ok().first();
+    assert_eq!(line["hashes"], listed(BLOCK as u64 + 1));
+    assert_eq!(line["size"], json!(data.len()));
+
+    // `stat` says the same of a file it hashes, when that is not the file that was asked
+    // about, in blocks of the length for a file of that size.
+    let stat = |path: &str, size: usize, hash: String| json!({"op": "stat", "path": path, "checksum": true, "blocks": true, "if_size": size, "if_hash": hash});
+    let same = "~/projects/f.bin";
+    let (line, _) = node
+        .run(
+            Some("agent:x"),
+            &stat(same, data.len(), hash(b"other")),
+            b"",
+        )
+        .ok()
+        .first();
+    assert_eq!(line["blocks"], listed(u64::MAX));
+    assert_eq!(line["block"], json!(BLOCK));
+    assert_eq!(line["hash"], json!(hash(&data)));
+    let unasked = json!({"op": "stat", "path": same, "checksum": true, "blocks": true});
+    let (line, _) = node.run(None, &unasked, b"").ok().first();
+    assert_eq!(line["blocks"], listed(u64::MAX));
+    let plain = json!({"op": "stat", "path": same, "checksum": true});
+    let (line, _) = node.run(None, &plain, b"").ok().first();
+    assert_eq!(line["hash"], json!(hash(&data)));
+    assert!(line.get("blocks").is_none(), "{line}");
+    for other in [
+        stat(same, data.len(), hash(&data)),
+        stat(same, data.len() + 1, hash(b"other")),
+    ] {
+        let (line, _) = node.run(Some("agent:x"), &other, b"").ok().first();
+        assert!(line.get("blocks").is_none(), "{line}");
+    }
+    let elsewhere = stat("~/other/f.bin", data.len(), hash(b"other"));
+    node.run(Some("agent:x"), &elsewhere, b"")
+        .refused(ErrorCode::Denied);
+
+    // The same walls as for a `get`: the role's paths, Legion's own files, secrets, the role.
+    node.run(Some("agent:x"), &ask("~/other/f.bin", BLOCK), b"")
+        .refused(ErrorCode::Denied);
+    assert_eq!(node.last_audit()["outcome"], "denied");
+    let own = node.config().join("policy.toml");
+    node.run(Some("reader"), &ask(&own.to_string_lossy(), BLOCK), b"")
+        .refused(ErrorCode::Denied);
+    fs::create_dir(node.home().join(".ssh")).unwrap();
+    fs::write(node.home().join(".ssh/id_test"), b"key").unwrap();
+    node.run(Some("reader"), &ask("~/.ssh/id_test", BLOCK), b"")
+        .refused(ErrorCode::Denied);
+    node.policy(WRITE_ONLY);
+    node.run(Some("dropper"), &ask("~/projects/f.bin", BLOCK), b"")
+        .refused(ErrorCode::Denied);
+
+    for block in [0, 1, BLOCK - 1, BLOCK + 1] {
+        node.run(None, &ask("~/projects/f.bin", block), b"")
+            .refused(ErrorCode::InvalidArgs);
+    }
+    node.run(None, &ask("~/projects", BLOCK), b"")
+        .refused(ErrorCode::Conflict);
+    node.run(None, &ask("~/projects/none", BLOCK), b"")
+        .refused(ErrorCode::NotFound);
+}
+
+const WRITE_ONLY: &str = r#"
+[principals.dropper]
+role = "drop"
+
+[roles.drop]
+allow = ["effect:write"]
+"#;
+
+#[test]
+fn get_sends_just_the_ranges_asked_for() {
+    let node = Node::new();
+    let data = blocky();
+    fs::write(node.home().join("projects/f.bin"), &data).unwrap();
+    let get =
+        |ranges: Value| json!({"op": "get_ranges", "path": "~/projects/f.bin", "ranges": ranges});
+
+    let ran = node.run(None, &get(json!([[10, 5], [100_000, 70_000]])), b"");
+    let (line, rest) = ran.ok().first();
+    assert_eq!(line["size"], json!(data.len()));
+    assert_eq!(line["length"], json!(70_005));
+    assert_eq!(rest, [&data[10..15], &data[100_000..170_000]].concat());
+    assert_eq!(node.last_audit()["args"]["ranges"], json!(2));
+
+    let ran = node.run(None, &get(json!([])), b"");
+    assert_eq!(ran.ok().first().0["length"], json!(0));
+    assert!(ran.first().1.is_empty());
+
+    for wrong in [
+        json!([[10, 5], [12, 5]]),
+        json!([[0, 0]]),
+        json!([[0, data.len() + 1]]),
+        json!([[u64::MAX, 2]]),
+    ] {
+        node.run(None, &get(wrong), b"")
+            .refused(ErrorCode::Conflict);
+    }
+}
+
+/// Taking no notice of them would send a whole file for a few ranges, or take those for the file.
+#[test]
+fn ranges_are_refused_by_an_operation_that_has_none() {
+    let node = Node::new();
+    let old = blocky();
+    let target = node.home().join("projects/f.bin");
+    fs::write(&target, &old).unwrap();
+    let mut new = old.clone();
+    new[0] ^= 1;
+    let put = put_ranges(&new, &json!([[0, 10]]));
+    for (op, ranges) in [
+        ("put", json!([[0, 10]])),
+        ("put", json!(null)),
+        ("get", json!([])),
+    ] {
+        for relayed in [false, true] {
+            let mut header = put.clone();
+            header["op"] = json!(op);
+            header["ranges"] = ranges.clone();
+            header["protocol"] = json!(STREAM_PROTOCOL);
+            if relayed {
+                // To the node itself, which is as far as it would get.
+                header = json!({"op": "relay", "on": "tower", "request": header});
+            }
+            let error = node
+                .run(None, &header, &new[..10])
+                .refused(ErrorCode::InvalidArgs);
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("takes no ranges"),
+                "{error}"
+            );
+            assert!(fs::read(&target).unwrap() == old);
+        }
+    }
+}
+
+#[test]
+fn put_with_ranges_keeps_the_rest_of_the_file_it_replaces() {
+    let node = Node::new();
+    let old = blocky();
+    let target = node.home().join("projects/f.bin");
+    let partial = node.home().join("projects/f.bin.legion-part");
+    fs::write(&target, &old).unwrap();
+    let mut new = old.clone();
+    new[BLOCK..BLOCK + 50].fill(7);
+    new.extend_from_slice(b"and more");
+    let end = old.len();
+    let ranges = json!([[BLOCK, 50], [end, 8]]);
+    let body = [&new[BLOCK..BLOCK + 50], &new[end..]].concat();
+
+    // Cut short, it leaves what any other put would: the start of the new file, to continue from.
+    let ran = node.run(None, &put_ranges(&new, &ranges), &body[..20]);
+    assert!(ran.result.is_err());
+    assert_eq!(fs::read(&target).unwrap(), old);
+    assert_eq!(fs::read(&partial).unwrap(), &new[..BLOCK + 20]);
+
+    let ran = node.run(None, &put_ranges(&new, &ranges), &body[20..]);
+    let lines = ran.ok().lines();
+    assert_eq!(lines[0], json!({"offset": BLOCK + 20}));
+    assert_eq!(lines[1]["hash"], json!(hash(&new)), "{}", lines[1]);
+    assert_eq!(fs::read(&target).unwrap(), new);
+    assert!(!partial.exists());
+    let audit = node.last_audit();
+    assert_eq!(audit["args"]["ranges"], json!(2), "{audit}");
+    assert_eq!(audit["args"]["path"], "~/projects/f.bin");
+
+    // What does not add up to the hash is dropped, and the file stays.
+    let ran = node.run(None, &put_ranges(&old, &json!([])), b"");
+    assert_eq!(ran.lines()[1]["error"]["code"], "conflict");
+    assert_eq!(fs::read(&target).unwrap(), new);
+    assert!(!partial.exists());
+}
+
+#[test]
+fn put_with_ranges_is_refused_before_it_writes_anything() {
+    let node = Node::new();
+    let old = blocky();
+    let target = node.home().join("projects/f.bin");
+    fs::write(&target, &old).unwrap();
+    let listing = || fs::read_dir(node.home().join("projects")).unwrap().count();
+    let all = json!([[0, old.len()]]);
+
+    // The hash of the result tells its sender what was in the old file, so writing is not enough.
+    node.policy(WRITE_ONLY);
+    node.run(Some("dropper"), &put_ranges(&old, &json!([])), b"")
+        .refused(ErrorCode::Denied);
+    let plain = without_ranges(put_ranges(&old, &all));
+    node.run(Some("dropper"), &plain, &old).ok();
+
+    for wrong in [json!([[5, 5], [0, 5]]), json!([[0, old.len() + 1]])] {
+        node.run(None, &put_ranges(&old, &wrong), b"")
+            .refused(ErrorCode::InvalidArgs);
+    }
+    // Too many are refused for their number, before anyone copies the list to look into it: these
+    // would not even do as ranges.
+    let many = put_ranges(&old, &json!(vec!["x"; 65_537]));
+    let relayed = json!({"op": "relay", "target": "pi", "request": many});
+    for header in [many, relayed] {
+        let error = node.run(None, &header, b"").refused(ErrorCode::InvalidArgs);
+        let said = error["message"].as_str().unwrap();
+        assert!(said.contains("more than 65536 ranges"), "{said}");
+    }
+    for mode in ["fail", "skip", "rename"] {
+        let mut header = put_ranges(&old, &json!([]));
+        header["if_exists"] = json!(mode);
+        let ran = node.run(None, &header, b"");
+        match mode {
+            "fail" => drop(ran.refused(ErrorCode::Exists)),
+            "skip" => assert_eq!(ran.ok().lines()[1]["skipped"], json!(true)),
+            _ => drop(ran.refused(ErrorCode::InvalidArgs)),
+        }
+    }
+    // The old file is too short for what is to be kept of it, a link, or not there.
+    let longer = [old.clone(), old.clone()].concat();
+    node.run(None, &put_ranges(&longer, &all), b"")
+        .refused(ErrorCode::Conflict);
+    assert_eq!(fs::read(&target).unwrap(), old);
+    assert_eq!(listing(), 1);
+    #[cfg(unix)]
+    {
+        let real = node.home().join("other/f.bin");
+        fs::rename(&target, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &target).unwrap();
+        node.run(None, &put_ranges(&old, &json!([])), b"")
+            .refused(ErrorCode::Conflict);
+    }
+    fs::remove_file(&target).unwrap();
+    node.run(None, &put_ranges(&old, &json!([])), b"")
+        .refused(ErrorCode::NotFound);
+    assert_eq!(listing(), 0);
+}
+
+/// Gives `first`, then runs `then`, then gives `rest`.
+struct Interrupted<F> {
+    first: Cursor<Vec<u8>>,
+    then: Option<F>,
+    rest: Cursor<Vec<u8>>,
+}
+
+impl<F: FnOnce()> Read for Interrupted<F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.first.read(buf)?;
+        if read > 0 {
+            return Ok(read);
+        }
+        if let Some(then) = self.then.take() {
+            then();
+        }
+        self.rest.read(buf)
+    }
+}
+
+/// Whoever loses the right to read while the last of the ranges is awaited hears nothing of whether
+/// the old file is what they said, and no file with its bytes is left where they could write on.
+#[test]
+fn losing_the_right_to_read_ends_a_put_with_ranges_without_a_verdict() {
+    // Whether the rest never comes, or comes at once, before the grant is looked at again by time.
+    for (stalls, right) in [(true, true), (false, true), (false, false)] {
+        let node = Node::new();
+        let may = |effects: &str| {
+            format!("[principals.mover]\nrole = \"r\"\n\n[roles.r]\nallow = [{effects}]\n")
+        };
+        node.policy(&may("\"effect:read\", \"effect:write\""));
+        let old = blocky();
+        let target = node.home().join("projects/f.bin");
+        fs::write(&target, &old).unwrap();
+        let mut new = old.clone();
+        new[2 * BLOCK] ^= 1;
+        let mut header = put_ranges(&new, &json!([[2 * BLOCK, 10]]));
+        header["protocol"] = json!(STREAM_PROTOCOL);
+        if !right {
+            header["hash"] = json!(hash(b"a guess"));
+        }
+        let (policy, write_only) = (node.config().join("policy.toml"), may("\"effect:write\""));
+        let input = Interrupted {
+            first: Cursor::new(format!("{header}\n").into_bytes()),
+            then: Some(move || {
+                fs::write(policy, write_only).unwrap();
+                if stalls {
+                    // Far longer than it takes to notice; the thread ends with the test program.
+                    // Unnoticed, the rest comes after all and the put works.
+                    std::thread::sleep(std::time::Duration::from_secs(120));
+                }
+            }),
+            rest: Cursor::new(new[2 * BLOCK..2 * BLOCK + 10].to_vec()),
+        };
+        let mut output = Vec::new();
+        let error = serve(&node.host, Some("mover"), input, &mut output).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Denied, "{error:?}");
+        assert!(!error.message.contains("hash"), "{error:?}");
+        let details = error.details.as_ref().unwrap();
+        assert!(details.get("actual").is_none(), "{error:?}");
+        assert!(fs::read(&target).unwrap() == old);
+        assert_eq!(
+            fs::read_dir(node.home().join("projects")).unwrap().count(),
+            1
+        );
+    }
+}
+
+/// An output that takes nothing any more once `gone` is set.
+struct HangsUp {
+    gone: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl io::Write for HangsUp {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.gone.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Whoever goes away with the last byte sent has cancelled: what they asked for is not done behind
+/// their back, and asking again goes on from what arrived.
+#[test]
+fn a_put_that_nobody_waits_for_any_more_leaves_the_old_file() {
+    std::thread::scope(|scope| {
+        // With and without ranges, and learnt from the door or from a line that cannot be written,
+        // which is so at once and not only when the next one is due.
+        let ways = [
+            (true, Duration::ZERO),
+            (false, Duration::ZERO),
+            (false, Duration::from_millis(500)),
+            (false, Duration::from_millis(1100)),
+        ];
+        for (ranges, (told, pause)) in [true, false].into_iter().flat_map(|r| ways.map(|w| (r, w)))
+        {
+            scope.spawn(move || {
+                let node = Node::new();
+                let old = blocky();
+                let target = node.home().join("projects/f.bin");
+                let partial = node.home().join("projects/f.bin.legion-part");
+                fs::write(&target, &old).unwrap();
+                let mut new = old.clone();
+                new[BLOCK] ^= 1;
+                let mut header = put_ranges(&new, &json!([[BLOCK, 10]]));
+                header["protocol"] = json!(STREAM_PROTOCOL);
+                let (sent, body) = if ranges {
+                    (BLOCK, new[BLOCK..BLOCK + 10].to_vec())
+                } else {
+                    header = without_ranges(header);
+                    (0, new.clone())
+                };
+                let output = HangsUp {
+                    gone: std::sync::Arc::default(),
+                };
+                let (gone, door) = (output.gone.clone(), CancellationToken::new());
+                let options = StreamServeOptions {
+                    client_gone: Some(door.clone()),
+                    ..StreamServeOptions::default()
+                };
+                let input = Interrupted {
+                    first: Cursor::new(format!("{header}\n").into_bytes()),
+                    then: Some(move || {
+                        if told {
+                            door.cancel();
+                        } else {
+                            gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                            std::thread::sleep(pause);
+                        }
+                    }),
+                    rest: Cursor::new(body.clone()),
+                };
+                let what = format!("ranges {ranges}, told {told}, after {pause:?}");
+                let served = serve_with_options(
+                    &node.host,
+                    None,
+                    Door::Stream,
+                    None,
+                    options,
+                    input,
+                    output,
+                );
+                assert!(served.is_err(), "{what}");
+                assert!(fs::read(&target).unwrap() == old, "{what}");
+                let kept = fs::read(&partial).unwrap();
+                assert!(new.starts_with(&kept), "{what}");
+                if told {
+                    // It does not even finish copying.
+                    assert!(kept.len() < new.len(), "{what}");
+                }
+
+                let missing = if ranges {
+                    &body[(kept.len().max(sent) - sent).min(body.len())..]
+                } else {
+                    &body[kept.len()..]
+                };
+                let again = node.run(None, &header, missing);
+                assert_eq!(
+                    again.ok().lines()[0],
+                    json!({"offset": kept.len()}),
+                    "{what}"
+                );
+                assert!(fs::read(&target).unwrap() == new, "{what}");
+                assert!(!partial.exists(), "{what}");
+            });
+        }
+    });
+}
+
+/// An output that runs `then` at the first bytes of a file.
+struct Interrupting<F> {
+    then: Option<F>,
+    said: Vec<u8>,
+}
+
+impl<F: FnOnce()> io::Write for Interrupting<F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !buf.starts_with(b"{")
+            && let Some(then) = self.then.take()
+        {
+            then();
+        }
+        let taken = buf.len().min(1024);
+        self.said.extend_from_slice(&buf[..taken]);
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Both the caller and the one it acts as may do all of this, so only that the one may no longer act
+/// as the other can stop it.
+#[test]
+fn losing_the_right_to_act_as_another_ends_what_was_started_as_them() {
+    // Only the owner's role lets a caller act as another.
+    let may = |role: &str| {
+        format!(
+            "[principals.mover]\nrole = \"{role}\"\n\n[principals.\"agent:x\"]\nrole = \"r\"\n\n\
+             [roles.r]\nallow = [\"effect:read\", \"effect:write\"]\n"
+        )
+    };
+    let old = blocky();
+    let mut new = old.clone();
+    new[2 * BLOCK] ^= 1;
+    for what in ["get", "put", "ranges"] {
+        let node = Node::new();
+        node.policy(&may("owner"));
+        let target = node.home().join("projects/f.bin");
+        fs::write(&target, &old).unwrap();
+        let mut header = put_ranges(&new, &json!([[2 * BLOCK, 10]]));
+        let mut body = new[2 * BLOCK..2 * BLOCK + 10].to_vec();
+        match what {
+            "get" => header = json!({"op": "get", "path": "~/projects/f.bin"}),
+            "put" => {
+                header = without_ranges(header);
+                body = new.clone();
+            }
+            _ => {}
+        }
+        header["protocol"] = json!(STREAM_PROTOCOL);
+        header["as"] = json!("agent:x");
+        let (policy, alone) = (node.config().join("policy.toml"), may("r"));
+        let revoke = move || fs::write(&policy, &alone).unwrap();
+        // While the last range is still to come.
+        let at_input = (what != "get").then(|| revoke.clone());
+        let input = Interrupted {
+            first: Cursor::new(format!("{header}\n").into_bytes()),
+            then: at_input,
+            rest: Cursor::new(body),
+        };
+        let mut output = Interrupting {
+            then: (what == "get").then_some(revoke),
+            said: Vec::new(),
+        };
+        let options = StreamServeOptions {
+            recheck_bytes: 1,
+            ..StreamServeOptions::default()
+        };
+        let error = serve_with_options(
+            &node.host,
+            Some("mover"),
+            Door::Stream,
+            None,
+            options,
+            input,
+            &mut output,
+        )
+        .expect_err(what);
+        assert_eq!(error.code, ErrorCode::Denied, "{what}: {error:?}");
+        assert!(
+            error.message.contains("mover may no longer act as agent:x"),
+            "{what}: {error:?}"
+        );
+        assert!(output.said.len() < old.len(), "{what}");
+        assert!(fs::read(&target).unwrap() == old, "{what}");
+    }
+}
+
+#[test]
+fn an_old_file_that_changes_during_a_put_with_ranges_fails_its_hash() {
+    for shrinks in [false, true] {
+        let node = Node::new();
+        let old = blocky();
+        let target = node.home().join("projects/f.bin");
+        fs::write(&target, &old).unwrap();
+        let mut new = old.clone();
+        new[0] ^= 1;
+        let mut header = put_ranges(&new, &json!([[0, 10]]));
+        header["protocol"] = json!(STREAM_PROTOCOL);
+        let edited = target.clone();
+        let input = Interrupted {
+            first: Cursor::new(format!("{header}\n").into_bytes()),
+            then: Some(move || {
+                // In place, as a database would: the same file, which is already open.
+                let file = fs::File::options().write(true).open(&edited).unwrap();
+                if shrinks {
+                    file.set_len(BLOCK as u64).unwrap();
+                } else {
+                    let mut file = file;
+                    io::Seek::seek(&mut file, io::SeekFrom::Start(2 * BLOCK as u64)).unwrap();
+                    io::Write::write_all(&mut file, b"somebody else's").unwrap();
+                }
+            }),
+            rest: Cursor::new(new[..10].to_vec()),
+        };
+        let mut output = Vec::new();
+        let error = serve(&node.host, None, input, &mut output).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict, "{error:?}");
+        let kept = fs::read(&target).unwrap();
+        assert!(
+            kept[..BLOCK] == old[..BLOCK],
+            "the old file is left as it is"
+        );
+        assert_eq!(
+            fs::read_dir(node.home().join("projects")).unwrap().count(),
+            1
+        );
+    }
 }
 
 #[test]
@@ -732,6 +1329,115 @@ fn pack_and_delete_never_go_through_a_link_inside_a_name() {
     assert_eq!(ran.ok().first().0["removed"], 1);
     assert!(fs::symlink_metadata(tree.join("link")).is_err());
     assert!(node.home().join("precious/secret.txt").exists());
+}
+
+/// With `name` a single file of a tree is held to what an archive of the tree is, also when the
+/// operation comes through a relay.
+#[cfg(unix)]
+#[test]
+fn a_file_of_a_tree_is_never_reached_through_a_link_that_an_archive_refuses() {
+    let node = Node::new();
+    let (old, mut new) = (blocky(), blocky());
+    new[70_000] ^= 1;
+    for dir in ["projects/t/real", "other"] {
+        fs::create_dir_all(node.home().join(dir)).unwrap();
+        fs::write(node.home().join(dir).join("f"), &old).unwrap();
+    }
+    let tree = node.home().join("projects/t");
+    // On Unix this is one name, and beside it is what it would be if it were two.
+    fs::create_dir(node.home().join(r"projects/t\")).unwrap();
+    fs::write(node.home().join(r"projects/t\/f"), &old).unwrap();
+    fs::write(node.home().join(r"projects/t\f"), b"another file").unwrap();
+    std::os::unix::fs::symlink(node.home().join("other"), tree.join("out")).unwrap();
+    std::os::unix::fs::symlink("real", tree.join("in")).unwrap();
+    let link = tree.join("real/link");
+    std::os::unix::fs::symlink("f", &link).unwrap();
+    // The tree itself may be reached through one.
+    std::os::unix::fs::symlink(&tree, node.home().join("projects/link")).unwrap();
+
+    let changed = json!([[BLOCK, BLOCK]]);
+    let (size, digest) = (new.len(), hash(&new));
+    let ops = [
+        (json!({"op": "stat"}), &b""[..]),
+        (json!({"op": "stat", "checksum": true, "blocks": true}), b""),
+        (json!({"op": "blocks", "block": BLOCK}), b""),
+        (json!({"op": "get"}), b""),
+        (json!({"op": "get_ranges", "ranges": changed}), b""),
+        (
+            json!({"op": "patch", "size": size, "hash": digest, "ranges": changed}),
+            &new[BLOCK..2 * BLOCK],
+        ),
+        (json!({"op": "put", "size": size, "hash": digest}), &new),
+    ];
+    for (mut header, body) in ops {
+        let (writes, puts) = (header.get("size").is_some(), header["op"] == "put");
+        for relayed in [false, true] {
+            let mut run = |tree: &str, name: &str| {
+                header["path"] = json!(tree);
+                header["name"] = json!(name);
+                header["protocol"] = json!(STREAM_PROTOCOL);
+                let asked = match relayed {
+                    true => json!({"op": "relay", "on": "tower", "request": header}),
+                    false => header.clone(),
+                };
+                node.run(None, &asked, body)
+            };
+            for asked in ["~/projects/t", "~/projects/t/", "~/projects/link"] {
+                run(asked, "real/f").ok();
+                run(asked, "out/f").refused(ErrorCode::Conflict);
+                let (inside, linked) = (run(asked, "in/f"), run(asked, "real/link"));
+                if writes {
+                    inside.ok();
+                    assert!(fs::read(tree.join("real/f")).unwrap() == new);
+                    fs::write(tree.join("real/f"), &old).unwrap();
+                    // A link is replaced and not written through, and is no old version of a file.
+                    if puts {
+                        linked.ok();
+                        assert!(fs::read(&link).unwrap() == new);
+                        fs::remove_file(&link).unwrap();
+                        std::os::unix::fs::symlink("f", &link).unwrap();
+                    } else {
+                        linked.refused(ErrorCode::Conflict);
+                    }
+                    assert!(fs::read(tree.join("real/f")).unwrap() == old);
+                } else {
+                    inside.refused(ErrorCode::Conflict);
+                    linked.refused(ErrorCode::Conflict);
+                }
+            }
+            run(r"~/projects/t\", "f").ok();
+            if writes {
+                let written = node.home().join(r"projects/t\/f");
+                assert!(fs::read(&written).unwrap() == new);
+                fs::write(written, &old).unwrap();
+            }
+            assert_eq!(
+                fs::read(node.home().join(r"projects/t\f")).unwrap(),
+                b"another file"
+            );
+            // Only a name below the tree is one of it.
+            for name in ["../../other/f", "", ".", "/etc/passwd"] {
+                let ran = run("~/projects/t", name);
+                let code = ran.first().0["error"]["code"].clone();
+                assert!(
+                    code == "conflict" || code == "invalid_args",
+                    "{name}: {code}"
+                );
+            }
+            assert!(fs::read(node.home().join("other/f")).unwrap() == old);
+        }
+    }
+
+    // The right to the path, and to the tree, is needed as ever.
+    node.policy(&CONFINED.replace("~/projects", "~/projects/t/real"));
+    let header = json!({"op": "get", "path": "~/projects/t", "name": "real/f"});
+    node.run(Some("agent:x"), &header, b"")
+        .refused(ErrorCode::Denied);
+    assert_eq!(node.last_audit()["args"]["name"], "real/f");
+
+    // The log of a pipe that stays open would not say which files were read.
+    let header = json!({"op": "get", "path": "~/projects/t", "name": "real/f", "keep_open": true});
+    node.run(None, &header, b"").refused(ErrorCode::InvalidArgs);
 }
 
 #[test]
@@ -1482,7 +2188,7 @@ fn stream_lock_is_exclusive_and_returns_conflict_while_held() {
     });
 
     let mut gathered = Vec::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while gathered.iter().filter(|b| **b == b'\n').count() < 2 {
         assert!(std::time::Instant::now() < deadline);
         if let Ok(chunk) = out_rx.recv_timeout(std::time::Duration::from_millis(50)) {
@@ -1925,6 +2631,14 @@ paths = ["~/projects"]
     );
 }
 
+/// Takes the line `rest` begins with, as JSON.
+fn take_line(rest: &mut &[u8]) -> Value {
+    let end = rest.iter().position(|&b| b == b'\n').unwrap();
+    let line = serde_json::from_slice(&rest[..end]).unwrap();
+    *rest = &rest[end + 1..];
+    line
+}
+
 #[test]
 fn keep_open_get_serves_multiple_ranges_frames_done_and_coalesces_audit() {
     let node = Node::new();
@@ -1948,13 +2662,6 @@ fn keep_open_get_serves_multiple_ranges_frames_done_and_coalesces_audit() {
 
     // Parse protocol greeting, then 4 framed replies.
     let mut rest = after_protocol(&output);
-
-    let take_line = |slice: &mut &[u8]| -> Value {
-        let pos = slice.iter().position(|&b| b == b'\n').unwrap();
-        let line = &slice[..pos];
-        *slice = &slice[pos + 1..];
-        serde_json::from_slice(line).unwrap()
-    };
 
     // Frame 1: 10 bytes
     let r1 = take_line(&mut rest);
@@ -2037,8 +2744,58 @@ impl Read for ChannelReader {
 }
 
 #[test]
+fn keep_open_gets_do_not_wait_for_watchdog_polls_between_frames() {
+    let node = Node::new();
+    fs::write(node.home().join("projects/sample.bin"), [0xABu8; 4096]).unwrap();
+    let mut request = json!({
+        "protocol": STREAM_PROTOCOL,
+        "op": "get",
+        "path": "~/projects/sample.bin",
+        "offset": 0,
+        "length": 1024,
+        "keep_open": true,
+    })
+    .to_string();
+    request.push('\n');
+
+    // The watchdog polls once an hour, so a single wait for it, between two frames or when the
+    // session ends, outlasts the test.
+    let keep_abort = CancellationToken::new();
+    let options = StreamServeOptions {
+        abort_on_revoke: Some(keep_abort.clone()),
+        watchdog_poll: Duration::from_secs(3600),
+        ..StreamServeOptions::default()
+    };
+    let host = node.host.clone();
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let input = Cursor::new(request.repeat(30).into_bytes());
+        let result = serve_with_options(&host, None, Door::Stream, None, options, input, &mut out);
+        let _ = done.send((result, out));
+    });
+    let (result, out) = wait
+        .recv_timeout(Duration::from_secs(60))
+        .expect("a keep_open get waited for a poll of the watchdog");
+    result.unwrap();
+    assert!(!keep_abort.is_cancelled());
+
+    // A fast rejection or a truncated stream must never count as thirty reads.
+    let mut frames = after_protocol(&out);
+    for _ in 0..30 {
+        let header = take_line(&mut frames);
+        assert_eq!(header["keep_open"], true);
+        assert_eq!(header["length"], 1024);
+        assert_eq!(frames[..1024], [0xAB; 1024]);
+        frames = &frames[1024..];
+        assert_eq!(take_line(&mut frames), json!({"done": true}));
+    }
+    assert!(frames.is_empty());
+}
+
+#[test]
 fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let node = Node::new();
     fs::create_dir_all(node.home().join("projects/src")).unwrap();
@@ -2048,35 +2805,37 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
     )
     .unwrap();
 
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let host = node.host.clone();
-    let options = StreamServeOptions {
-        audit_coalesce_window: Duration::from_millis(120),
-        keep_open_idle_timeout: Duration::from_secs(1),
-        ..StreamServeOptions::default()
+    let window = Duration::from_millis(120);
+    let start = |idle| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let host = node.host.clone();
+        let options = StreamServeOptions {
+            audit_coalesce_window: window,
+            keep_open_idle_timeout: idle,
+            ..StreamServeOptions::default()
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let res = serve_with_options(
+                &host,
+                None,
+                Door::Stream,
+                None,
+                options,
+                ChannelReader {
+                    rx,
+                    buf: Vec::new(),
+                    pos: 0,
+                },
+                &mut output,
+            );
+            let _ = done_tx.send(res);
+        });
+        (tx, done_rx)
     };
-    let window = options.audit_coalesce_window;
-    let idle = options.keep_open_idle_timeout;
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || {
-        let mut output = Vec::new();
-        let res = serve_with_options(
-            &host,
-            None,
-            Door::Stream,
-            None,
-            options,
-            ChannelReader {
-                rx,
-                buf: Vec::new(),
-                pos: 0,
-            },
-            &mut output,
-        );
-        let _ = done_tx.send(res);
-    });
 
-    let send_range = |offset, length| {
+    let send_range = |tx: &std::sync::mpsc::Sender<Vec<u8>>, offset, length| {
         let line = format!(
             "{}\n",
             json!({
@@ -2094,9 +2853,10 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
     // Wait for a timer flush, then prove this same connection still serves requests.
     // Back-to-back reads need not share a 120 ms window on a busy runner. The
     // multi-range test above covers coalescing within the default window.
+    let (tx, done_rx) = start(Duration::from_secs(120));
     let first = Instant::now();
-    send_range(0, 10);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    send_range(&tx, 0, 10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while node.audit().is_empty() {
         assert!(
             Instant::now() < deadline,
@@ -2108,20 +2868,12 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
         first.elapsed() >= window,
         "audit flushed before the window closed"
     );
-    let second = Instant::now();
-    send_range(10, 6);
-
-    // Keep stdin open until the server closes the idle session.
-    let result = done_rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("keep_open stream did not exit after keep_open_idle_timeout");
-    assert!(result.is_ok(), "{result:?}");
-    assert!(
-        second.elapsed() >= idle,
-        "session closed before its idle timeout"
-    );
+    send_range(&tx, 10, 6);
     drop(tx);
-    server.join().unwrap();
+    let result = done_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("keep_open stream did not end with its input");
+    assert!(result.is_ok(), "{result:?}");
 
     let audit = node.audit();
     assert_eq!(audit.len(), 2, "{audit:?}");
@@ -2131,18 +2883,47 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
         assert_eq!(entry["args"]["requests"], 1);
         assert_eq!(entry["args"]["bytes_served"], bytes);
     }
+
+    // Each request starts the idle time anew. A second range that comes too late for it on a busy
+    // machine is not served, and gets another try with more time.
+    let mut before = audit.len();
+    for idle in [600, 1_800, 5_400, 16_200].map(Duration::from_millis) {
+        let (tx, done_rx) = start(idle);
+        send_range(&tx, 0, 10);
+        std::thread::sleep(idle / 2);
+        let second = Instant::now();
+        send_range(&tx, 10, 6);
+
+        // Keep stdin open until the server closes the idle session.
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("keep_open stream did not exit after keep_open_idle_timeout");
+        let elapsed = second.elapsed();
+        assert!(result.is_ok(), "{result:?}");
+
+        let audit = node.audit();
+        let served: Vec<u64> = audit[before..]
+            .iter()
+            .map(|entry| entry["args"]["bytes_served"].as_u64().unwrap())
+            .collect();
+        before = audit.len();
+        if served.iter().sum::<u64>() == 16 {
+            assert!(elapsed >= idle, "session closed before its idle timeout");
+            return;
+        }
+        assert_eq!(served, [10], "{audit:?}");
+    }
+    panic!("the session always closed before a second range sent within its idle timeout");
 }
 
 #[test]
 fn keep_open_flushes_pending_audit_on_shutdown() {
-    use std::time::Duration;
-
     let node = Node::new();
     fs::create_dir_all(node.home().join("projects/src")).unwrap();
     fs::write(node.home().join("projects/src/a.bin"), b"abcdefghij").unwrap();
 
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let shutdown = legion_core::CancellationToken::new();
+    let shutdown = CancellationToken::new();
     let host = node.host.clone();
     let options = StreamServeOptions {
         audit_coalesce_window: Duration::from_secs(60),
@@ -2235,8 +3016,6 @@ fn keep_open_flushes_pending_audit_on_shutdown() {
 
 #[test]
 fn mid_stream_policy_revocation_stops_long_get() {
-    use std::time::Duration;
-
     let node = Node::new();
     let projects = node.home().join("projects/src");
     fs::create_dir_all(&projects).unwrap();

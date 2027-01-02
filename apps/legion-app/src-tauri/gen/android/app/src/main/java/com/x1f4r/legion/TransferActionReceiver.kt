@@ -14,12 +14,17 @@ class TransferActionReceiver : BroadcastReceiver() {
     if (intent.action == ACTION_RETRY_BATCH) {
       val batch = intent.getStringExtra(EXTRA_BATCH).orEmpty()
       if (batch.isEmpty()) return
-      TransferForegroundService.cancelBatchNotification(context, batch)
-      TransferBridge.sendEvent(JSONObject().apply {
+      val event = JSONObject().apply {
         put("event", "notification_action")
         put("action", "retry_batch")
         put("batch", batch)
-      })
+      }
+      if (TransferBridge.sendEvent(event)) {
+        TransferForegroundService.cancelBatchNotification(context, batch)
+      } else {
+        TransferBridge.keepForStart(context, event)
+        TransferForegroundService.askToOpenForBatch(context, batch)
+      }
       return
     }
     val actionName = when (intent.action) {
@@ -29,13 +34,20 @@ class TransferActionReceiver : BroadcastReceiver() {
       else -> return
     }
     val transferId = intent.getStringExtra(EXTRA_TRANSFER_ID).orEmpty()
-    TransferBridge.sendEvent(JSONObject().apply {
+    val event = JSONObject().apply {
       put("event", "notification_action")
       put("action", actionName)
       if (transferId.isNotEmpty()) {
         put("transferId", transferId)
       }
-    })
+    }
+    if (!TransferBridge.sendEvent(event)) {
+      // Without Legion running nothing moves, and opening it is for things to go on.
+      if (actionName != "pause") {
+        TransferBridge.keepForStart(context, event)
+      }
+      TransferForegroundService.askToOpenForTransfers(context, toCancel = actionName == "cancel")
+    }
   }
 
   companion object {

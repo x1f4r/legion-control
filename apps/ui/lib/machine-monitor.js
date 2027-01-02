@@ -4,15 +4,19 @@
 // agree on what "almost full", "running hot" and "battery low" mean.
 
 import {
+  busyReasonLabel,
   clampPct,
   diskUsagePct,
   formatBytePair,
   formatBytes,
   formatDuration,
+  formatRelativeTime,
+  machineMetrics,
   osLabel,
   realDisks,
+  shortName,
 } from './format.js';
-import { formatFriendlyUptime } from './activity.js';
+import { formatFriendlyUptime, machineRefused } from './activity.js';
 
 export const OVERVIEW_POLL_MS = 5_000;
 export const OVERVIEW_RELAXED_MS = 30_000;
@@ -33,6 +37,8 @@ export const RUNNING_JOBS_LIMIT = 20;
 
 export const BUSY_PCT_THRESHOLD = 60;
 export const STORAGE_LOW_FREE_PCT = 5;
+/** From here on a disk's figure is amber, before it is almost full and gets a sentence. */
+export const STORAGE_WATCH_PCT = 90;
 export const STORAGE_SMALL_FREE_BYTES = 2 * 1024 ** 3;
 export const STORAGE_SMALL_GUARD_PCT = 20;
 export const TEMP_AMBER_C = 85;
@@ -40,6 +46,8 @@ export const BATTERY_AMBER_PCT = 15;
 export const MEMORY_SHORT_PCT = 5;
 export const PROC_MIN_CPU_PCT = 5;
 export const PROC_MIN_MEM_PCT = 5;
+/** The same bar where the machine did not say how much memory it has. */
+export const PROC_MIN_MEM_BYTES = 1e9;
 export const PROC_MIN_GPU_BYTES = 256 * 1000 * 1000;
 export const MAX_USING_NOW_ROWS = 5;
 export const MAX_STORAGE_ROWS = 3;
@@ -50,6 +58,12 @@ export const TRACE_WINDOW_MS = 120_000;
 export const TRACE_POINTS = 24;
 export const TRACE_GAP_MS = 15_000;
 export const TRACE_MACHINES = 3;
+/** Without automatic refreshing a sample counts as current for this long. */
+export const MANUAL_GAP_MS = 60_000;
+/** The shared history: as long as a trace ever reaches, for every machine of a large fleet. */
+export const HISTORY_WINDOW_MS = 10 * 60_000;
+export const HISTORY_POINTS = 180;
+export const HISTORY_MACHINES = 200;
 
 // ── Thresholds ────────────────────────────────────────────────────────────────────────────────
 
@@ -88,6 +102,11 @@ export function isStorageAlmostFull(disk) {
   return available < STORAGE_SMALL_FREE_BYTES && freePct < STORAGE_SMALL_GUARD_PCT;
 }
 
+/** A disk whose figure deserves a look: almost full, or 90% used and up. */
+export function isStorageWatched(disk) {
+  return isStorageAlmostFull(disk) || diskUsagePct(disk) >= STORAGE_WATCH_PCT;
+}
+
 export function isTemperatureAmber(tempC) {
   return Number.isFinite(tempC) && tempC >= TEMP_AMBER_C;
 }
@@ -124,29 +143,128 @@ export function isOverviewBusy(sysInfo) {
 }
 
 /**
- * The state line of the Overview: "Busy · on for 3 days" or "Idle · on for 3 days".
+ * The state line of the Overview: "Busy, on for 3 days" or "Idle, on for 3 days". `busy` is what
+ * the machine says about itself (jobs, agents), which counts as much as its load. Without `isKnown`
+ * it did not say that yet.
  */
-export function formatOverviewStateLine(sysInfo) {
-  const status = isOverviewBusy(sysInfo) ? 'Busy' : 'Idle';
+export function formatOverviewStateLine(sysInfo, { busy = false, isKnown = true } = {}) {
+  // Without figures all that is known is that it answers, as its row in the list says too.
+  const status = busy || isOverviewBusy(sysInfo) ? 'Busy' : sysInfo && isKnown ? 'Idle' : 'On';
   if (sysInfo && Number.isFinite(sysInfo.uptime_s) && sysInfo.uptime_s >= 0) {
     const up = formatFriendlyUptime(sysInfo.uptime_s);
-    if (up) return `${status} · on for ${up}`;
+    if (up) return status === 'On' ? `On for ${up}` : `${status}, on for ${up}`;
   }
   return status;
 }
 
-/** "20 s ago", "3 min ago" for the not-answering line. */
-export function formatAge(ms) {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return `${s} s ago`;
-  const min = Math.round(s / 60);
-  if (min < 60) return `${min} min ago`;
-  return `${formatDuration(s)} ago`;
+// ── A machine in words ────────────────────────────────────────────────────────────────────────
+
+function isAsking(machine) {
+  return machine.status === 'asking' || Boolean(machine.asking);
 }
 
-export function formatStaleLine(lastFreshAt, nowMs = Date.now()) {
-  if (!Number.isFinite(lastFreshAt) || lastFreshAt <= 0) return 'Not answering';
-  return `Not answering · last update ${formatAge(nowMs - lastFreshAt)}`;
+/** Whether a machine said what it does: nobody is idle before that. */
+export const isWorkKnown = (machine) => Array.isArray(machine.jobs) && Boolean(machine.busyState);
+
+function formatMachineWork(machine) {
+  if (machine.runningJobs > 0) {
+    return `${machine.runningJobs} ${machine.runningJobs === 1 ? 'thing' : 'things'} running`;
+  }
+  const labels = (Array.isArray(machine.busyReasons) ? machine.busyReasons : []).map(busyReasonLabel).filter(Boolean);
+  if (labels.length === 1) return `Busy with ${labels[0]}`;
+  if (labels.length > 1) return `Busy with ${labels[0]} and ${labels.length - 1} more`;
+  if (machine.busy || isOverviewBusy(machine.sys)) return 'Busy';
+  return isWorkKnown(machine) ? 'Idle' : 'On';
+}
+
+/**
+ * One plain state for a machine's row: "2 things running", "Busy with agents", "Idle", "Waking…",
+ * "14 days ago". Under the heading Off the last one is when it was last on; a machine never seen
+ * there has nothing to add and gives ''. `seenAt` is when what is shown was true, if that is old,
+ * and `saidWhy`: the screen already says that no machine is heard.
+ */
+export function formatMachineRowState(machine, nowMs = Date.now(), { wakePending = false, seenAt = null, saidWhy = false } = {}) {
+  if (!machine) return '';
+  if (machine.unanswered) {
+    return saidWhy ? formatStaleLine(seenAt || machine.lastSeenAt, nowMs, { saidWhy }) : 'Not reachable';
+  }
+  if (isAsking(machine)) return 'Checking…';
+  if (!machine.reachable) {
+    if (wakePending) return 'Waking…';
+    if (machineRefused(machine)) return 'No access';
+    return machine.lastSeenAt ? formatRelativeTime(machine.lastSeenAt, nowMs) || '' : '';
+  }
+  // What it was doing back then is not what it is doing: say how old the figures are instead.
+  const text = seenAt ? formatStaleLine(seenAt, nowMs, { saidWhy: true }) : formatMachineWork(machine);
+  if (!machine.isLocalComputer || machine.name === 'This computer') return text;
+  return `This computer, ${text.charAt(0).toLowerCase()}${text.slice(1)}`;
+}
+
+/** The state beside a machine's own title: "Busy, on for 11 hours", "Off, last on 14 days ago". */
+export function formatMachineStateLine(machine, nowMs = Date.now(), { wakePending = false } = {}) {
+  if (!machine) return '';
+  if (machine.unanswered) return 'Not reachable';
+  if (isAsking(machine)) return 'Checking…';
+  if (!machine.reachable) {
+    if (wakePending) return 'Waking…';
+    if (machineRefused(machine)) return 'No access';
+    const seen = machine.lastSeenAt ? formatRelativeTime(machine.lastSeenAt, nowMs) : '';
+    return seen && seen !== 'just now' ? `Off, last on ${seen}` : 'Off';
+  }
+  return formatOverviewStateLine(machine.sys, { busy: machine.busy, isKnown: isWorkKnown(machine) });
+}
+
+/**
+ * The three figures of a machine's row, in the order its legend names them. A figure the machine
+ * does not report is null, so the others keep their place. `look` marks one that needs a look.
+ */
+export function machineFigures(sysInfo) {
+  const metrics = machineMetrics(sysInfo);
+  if (!metrics) return null;
+  const memory = sysInfo.memory;
+  const figures = [
+    {
+      id: 'cpu',
+      label: 'Processor',
+      pct: Number.isFinite(sysInfo.cpu?.usage_pct) ? metrics.cpuPct : null,
+      look: false,
+    },
+    {
+      id: 'memory',
+      label: 'Memory',
+      pct: Number.isFinite(memory?.total) && memory.total > 0 ? metrics.memPct : null,
+      look: isMemoryShort(memory),
+    },
+    {
+      id: 'storage',
+      label: 'Storage',
+      pct: metrics.disk ? metrics.diskPct : null,
+      look: realDisks(sysInfo.disks).some(isStorageWatched),
+    },
+  ];
+  return figures.some((f) => f.pct !== null) ? figures : null;
+}
+
+/**
+ * The amber words of a machine's row, or null. With the figures shown, a disk that is filling up
+ * is already an amber figure; without them it needs the words: "Storage 93%".
+ */
+export function machineLook(sysInfo, { figures = true } = {}) {
+  const words = machineAttentionLabel(sysInfo);
+  if (words || figures) return words;
+  const storage = (machineFigures(sysInfo) || []).find((f) => f.id === 'storage');
+  return storage?.look ? `Storage ${storage.pct}%` : null;
+}
+
+/** How old the figures shown of a machine are, in its row, its head and its Overview: "Updated 20 s ago". */
+export function formatStaleLine(heardAt, nowMs = Date.now(), { saidWhy = false } = {}) {
+  let age = null;
+  if (Number.isFinite(heardAt) && heardAt > 0) {
+    const s = Math.max(0, Math.round((nowMs - heardAt) / 1000));
+    age = s < 60 ? `${s} s ago` : formatRelativeTime(heardAt, nowMs);
+  }
+  if (saidWhy) return age ? `Updated ${age}` : '';
+  return age ? `Not answering, updated ${age}` : 'Not answering';
 }
 
 /** The hottest reported part, processor or a graphics card, or null. */
@@ -221,26 +339,16 @@ export function machineAttentionLabel(sysInfo) {
 
 // ── Rows ──────────────────────────────────────────────────────────────────────────────────────
 
-function formatBatteryDetail(battery) {
-  const pct = clampPct(battery.percent);
+/** What the battery is doing, in words, or null: "charging, 1 h 5 min left", "3 h 10 min left". */
+function formatBatteryNote(battery) {
   const time =
     Number.isFinite(battery.time_left_s) && battery.time_left_s > 0
       ? `${formatDuration(battery.time_left_s)} left`
       : null;
-
-  if (battery.state === 'charging') {
-    return time ? `${pct}% · charging, ${time}` : `${pct}% · charging`;
-  }
-  if (battery.state === 'full') {
-    return `${pct}% · full`;
-  }
-  if (battery.state === 'discharging') {
-    return time ? `${pct}% · ${time}` : `${pct}%`;
-  }
-  if (battery.on_ac === true) {
-    return `${pct}% · plugged in`;
-  }
-  return `${pct}%`;
+  if (battery.state === 'charging') return time ? `charging, ${time}` : 'charging';
+  if (battery.state === 'full') return 'full';
+  if (battery.state === 'discharging') return time;
+  return battery.on_ac === true ? 'plugged in' : null;
 }
 
 function formatRpm(rpm) {
@@ -287,13 +395,25 @@ export function reportableGpus(sysInfo) {
 }
 
 function joinParts(parts) {
-  return parts.filter(Boolean).join(' · ');
+  return parts.filter(Boolean).join(', ');
+}
+
+/** The name people know a card by: "RTX 4070", not "NVIDIA GeForce RTX 4070". */
+function gpuShortName(name) {
+  const short = name
+    .replace(/\((?:R|TM)\)/gi, '')
+    .replace(/^(?:nvidia|amd|intel)\s+/i, '')
+    .replace(/^geforce\s+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return short && !GENERIC_GPU_NAME.test(short) ? short : name;
 }
 
 /**
- * Builds the Overview rows strictly from values the machine reports. Each block is one card
- * section; each line is a label, a value, and either a trace (activity), a bar (capacity) or
- * nothing. Nothing is emitted for a missing value: no empty rows, no dashes.
+ * Builds the Overview's readings strictly from values the machine reports. Each block is one part;
+ * each line is a label, a value with an optional quieter `aside`, and either a trace (activity), a
+ * bar (capacity) or nothing. Nothing is emitted for a missing value: no empty rows, no dashes.
+ * `amber` also earns a sentence in the attention strip; `look` only colours the figure.
  */
 export function buildOverviewRows(sysInfo, { technical = false } = {}) {
   if (!sysInfo || typeof sysInfo !== 'object') return [];
@@ -306,12 +426,8 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
   if (hasLoad || hasTemp) {
     const pct = hasLoad ? clampPct(cpu.usage_pct) : null;
     const amber = hasTemp && isTemperatureAmber(cpu.temperature_c);
-    const tech = technical
-      ? joinParts([
-          Array.isArray(cpu.load) && Number.isFinite(cpu.load[0]) ? `load ${cpu.load[0].toFixed(1)}` : null,
-          Number.isFinite(cpu.cores) && cpu.cores > 0 ? `${cpu.cores} cores` : null,
-        ]) || null
-      : null;
+    const tech =
+      technical && Array.isArray(cpu.load) && Number.isFinite(cpu.load[0]) ? `load ${cpu.load[0].toFixed(1)}` : null;
     blocks.push({
       id: 'cpu',
       lines: [
@@ -319,7 +435,8 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
           id: 'cpu',
           label: 'Processor',
           techLabel: technical ? 'cpu' : null,
-          value: joinParts([pct != null ? `${pct}%` : null, hasTemp ? degrees(cpu.temperature_c) : null]),
+          value: pct != null ? `${pct}%` : degrees(cpu.temperature_c),
+          aside: pct != null && hasTemp ? degrees(cpu.temperature_c) : null,
           kind: hasLoad ? 'trace' : 'plain',
           series: hasLoad ? 'cpu' : null,
           sample: pct,
@@ -329,7 +446,7 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
             'Processor',
             pct != null ? `${pct} percent` : null,
             hasTemp ? `${Math.round(cpu.temperature_c)} degrees` : null,
-          ]).replaceAll(' · ', ', '),
+          ]),
           strip: amber ? 'Processor running hot' : null,
         },
       ],
@@ -373,7 +490,7 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
   const multi = cards.length > 1;
   cards.forEach((gpu, idx) => {
     const key = gpuSeriesKey(gpu, idx);
-    const name = gpuDisplayName(gpu, idx);
+    const name = gpuShortName(gpuDisplayName(gpu, idx));
     const label = multi ? name : 'Graphics';
     const hasUtil = Number.isFinite(gpu.utilization_pct);
     const hasGpuTemp = Number.isFinite(gpu.temperature_c);
@@ -390,7 +507,8 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
         id: `${key}:load`,
         label,
         techLabel: technical && !multi ? 'gpu' : null,
-        value: joinParts([pct != null ? `${pct}%` : null, hasGpuTemp ? degrees(gpu.temperature_c) : null]),
+        value: pct != null ? `${pct}%` : degrees(gpu.temperature_c),
+        aside: pct != null && hasGpuTemp ? degrees(gpu.temperature_c) : null,
         kind: hasUtil ? 'trace' : 'plain',
         series: hasUtil ? key : null,
         sample: pct,
@@ -399,26 +517,26 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
           ? joinParts([
               Number.isFinite(gpu.power_w) ? `${Math.round(gpu.power_w)} W` : null,
               fan,
-              !multi && gpu.name ? gpu.name : null,
             ]) || null
           : null,
         aria: joinParts([
           label,
           pct != null ? `${pct} percent` : null,
           hasGpuTemp ? `${Math.round(gpu.temperature_c)} degrees` : null,
-        ]).replaceAll(' · ', ', '),
+        ]),
         strip: amber ? `${label} running hot` : null,
       });
     }
     if (gpuHasMemory(gpu)) {
       const used = Math.max(0, gpu.memory_used);
-      const memLabel = lines.length > 0 ? 'Graphics memory' : multi ? `${name} memory` : 'Graphics memory';
+      const memLabel = multi ? `${name} memory` : 'Graphics memory';
       if (gpu.memory_shared === true) {
         lines.push({
           id: `${key}:memory`,
           label: memLabel,
           techLabel: technical ? 'vram' : null,
-          value: `${formatBytesInGb(used)} · shared`,
+          value: formatBytesInGb(used),
+          aside: 'shared',
           kind: 'plain',
           amber: false,
           tech: null,
@@ -462,6 +580,7 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
         kind: 'bar',
         pct,
         amber,
+        look: isStorageWatched(disk),
         tech: technical ? joinParts([disk.mount, disk.fs || null]) : null,
         aria: `${label}, ${free}, ${pct} percent used`,
         strip: amber ? (name && !sole ? `Storage almost full on ${name}` : 'Storage almost full') : null,
@@ -492,7 +611,7 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
   if (fans.length > 0) {
     const fastest = Math.max(...fans.map((f) => f.rpm));
     const speed = fastest > 0 ? formatRpm(fastest) : 'stopped';
-    const value = fans.length > 1 ? `${fans.length} fans · ${fastest > 0 ? `up to ${speed}` : speed}` : speed;
+    const value = fans.length > 1 ? `${fans.length} fans, ${fastest > 0 ? `up to ${speed}` : speed}` : speed;
     blocks.push({
       id: 'fans',
       lines: [
@@ -505,7 +624,7 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
           amber: false,
           tech:
             technical && fans.length > 1
-              ? fans.map((f) => `${f.label || f.chip} ${formatRpm(f.rpm)}`).join(' · ')
+              ? fans.map((f) => `${f.label || f.chip} ${formatRpm(f.rpm)}`).join(', ')
               : technical
                 ? fans[0].label || fans[0].chip || null
                 : null,
@@ -525,7 +644,7 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
   if (sysInfo.battery && Number.isFinite(sysInfo.battery.percent)) {
     const pct = clampPct(sysInfo.battery.percent);
     const amber = isBatteryAmber(sysInfo.battery);
-    const value = formatBatteryDetail(sysInfo.battery);
+    const note = formatBatteryNote(sysInfo.battery);
     blocks.push({
       id: 'battery',
       lines: [
@@ -533,12 +652,13 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
           id: 'battery',
           label: 'Battery',
           techLabel: null,
-          value,
+          value: `${pct}%`,
+          note,
           kind: 'bar',
           pct,
           amber,
           tech: null,
-          aria: `Battery, ${value.replaceAll(' · ', ', ')}`,
+          aria: joinParts([`Battery, ${pct} percent`, note]),
           strip: amber ? 'Battery low' : null,
         },
       ],
@@ -562,6 +682,8 @@ export function attentionItems(blocks) {
 export function formatAttentionStrip(items) {
   if (!Array.isArray(items) || items.length === 0) return null;
   if (items.length === 1) return items[0].text;
+  const hot = items.filter((i) => i.text.endsWith(' running hot')).map((i) => i.text.slice(0, -' running hot'.length));
+  if (items.length === 2 && hot.length === 2) return `${hot[0]} and ${hot[1].replace(/^Graphics/, 'graphics')} running hot`;
   return `${items[0].text} and ${items.length - 1} more`;
 }
 
@@ -575,6 +697,7 @@ export function allDiskRows(sysInfo, { technical = false } = {}) {
     value: `${formatBytes(Math.max(0, disk.available))} free of ${formatBytes(disk.total)}`,
     pct: diskUsagePct(disk),
     amber: isStorageAlmostFull(disk),
+    look: isStorageWatched(disk),
     tech: technical ? joinParts([disk.mount, disk.fs || null]) : null,
   }));
 }
@@ -653,17 +776,17 @@ export function describeUnreported(sysInfo, { machine = 'This machine', timedOut
         sentence = notExposedSentence(osFamily);
         break;
       case 'no_sensor':
-        sentence = `${machine} has no sensor for this that Legion can read.`;
+        sentence = `${shortName(machine)} has no sensor for this that Legion can read.`;
         break;
       case 'needs_vendor_tool':
-        sentence = `Install the graphics driver's tools on ${machine} to see this.`;
+        sentence = `Install the graphics driver's tools on ${shortName(machine)} to see this.`;
         tech = hasNvidia ? 'nvidia-smi was not found.' : null;
         break;
       case 'asleep':
         sentence = 'The graphics card is asleep to save power. Legion does not wake it just to look.';
         break;
       case 'not_permitted':
-        sentence = `The account Legion uses on ${machine} is not allowed to read this.`;
+        sentence = `The account Legion uses on ${shortName(machine)} is not allowed to read this.`;
         break;
       case 'timed_out':
         sentence = 'This took too long to answer.';
@@ -689,12 +812,12 @@ export function describeUnreported(sysInfo, { machine = 'This machine', timedOut
   return items;
 }
 
-/** "Not reported by tower: fan speed, processor temperature" and "and 2 more" past three. */
-export function formatNotReportedLine(items, machine) {
+/** "Fan speed, processor temperature" and "and 2 more" past three, for the row Not reported. */
+export function formatNotReportedLine(items) {
   if (!Array.isArray(items) || items.length === 0) return null;
-  const shown = items.slice(0, NOT_REPORTED_LINE_ITEMS).map((i) => i.words);
-  const rest = items.length - shown.length;
-  return `Not reported by ${machine}: ${shown.join(', ')}${rest > 0 ? ` and ${rest} more` : ''}`;
+  const shown = items.slice(0, NOT_REPORTED_LINE_ITEMS).map((i) => i.words).join(', ');
+  const rest = items.length - NOT_REPORTED_LINE_ITEMS;
+  return `${shown.charAt(0).toUpperCase()}${shown.slice(1)}${rest > 0 ? ` and ${rest} more` : ''}`;
 }
 
 // ── Merging a partial reply ───────────────────────────────────────────────────────────────────
@@ -868,7 +991,7 @@ function totalGpuMemory(sysInfo) {
 
 /** Adds the whole-machine shares a person is shown to one grouped `sys.procs` row. */
 export function describeProgram(row, sysInfo) {
-  const cores = Number.isFinite(sysInfo?.cpu?.cores) && sysInfo.cpu.cores > 0 ? sysInfo.cpu.cores : 1;
+  const cores = Number.isFinite(sysInfo?.cpu?.cores) && sysInfo.cpu.cores > 0 ? sysInfo.cpu.cores : null;
   const memTotal = Number.isFinite(sysInfo?.memory?.total) && sysInfo.memory.total > 0 ? sysInfo.memory.total : 0;
   const gpuMemTotal = totalGpuMemory(sysInfo);
   const rawCpu = Number.isFinite(row.cpu_pct) ? Math.max(0, row.cpu_pct) : 0;
@@ -877,8 +1000,9 @@ export function describeProgram(row, sysInfo) {
   return {
     ...row,
     count: Number.isFinite(row.count) && row.count > 0 ? row.count : 1,
-    wholeCpuPct: rawCpu / cores,
-    memPct: memTotal > 0 ? (memBytes / memTotal) * 100 : 0,
+    // A share of the whole processor needs the number of cores.
+    wholeCpuPct: cores ? rawCpu / cores : null,
+    memPct: memTotal > 0 ? (memBytes / memTotal) * 100 : null,
     gpuMemBytes: gpuBytes > 0 ? gpuBytes : null,
     gpuPct: gpuMemTotal > 0 ? (gpuBytes / gpuMemTotal) * 100 : gpuBytes >= PROC_MIN_GPU_BYTES ? 50 : 0,
     protection: programProtection(row),
@@ -903,8 +1027,8 @@ export function selectBusyPrograms(rows, sysInfo, { order = 'figure' } = {}) {
     if (!row || typeof row !== 'object' || !row.name) continue;
     const prog = describeProgram(row, sysInfo);
     const gpuBytes = prog.gpuMemBytes || 0;
-    const passesCpu = prog.wholeCpuPct >= PROC_MIN_CPU_PCT;
-    const passesMem = prog.memPct >= PROC_MIN_MEM_PCT;
+    const passesCpu = prog.wholeCpuPct !== null && prog.wholeCpuPct >= PROC_MIN_CPU_PCT;
+    const passesMem = prog.memPct === null ? row.memory >= PROC_MIN_MEM_BYTES : prog.memPct >= PROC_MIN_MEM_PCT;
     const passesGpu = gpuBytes >= PROC_MIN_GPU_BYTES;
     if (!passesCpu && !passesMem && !passesGpu) continue;
 
@@ -917,7 +1041,7 @@ export function selectBusyPrograms(rows, sysInfo, { order = 'figure' } = {}) {
       });
     }
     if (passesMem) {
-      candidates.push({ kind: 'memory', score: prog.memPct, text: `${formatBytes(row.memory)} of memory` });
+      candidates.push({ kind: 'memory', score: prog.memPct ?? row.memory / PROC_MIN_MEM_BYTES, text: `${formatBytes(row.memory)} of memory` });
     }
     if (passesGpu) {
       candidates.push({ kind: 'gpu', score: prog.gpuPct, text: `${formatBytes(gpuBytes)} of graphics memory` });
@@ -941,13 +1065,13 @@ export function programFigure(prog, sort) {
   if (sort === 'gpu_memory') {
     return prog.gpuMemBytes ? `${formatBytes(prog.gpuMemBytes)} of graphics memory` : 'No graphics memory';
   }
-  return `${Math.round(prog.wholeCpuPct)}% of the processor`;
+  return prog.wholeCpuPct === null ? '' : `${Math.round(prog.wholeCpuPct)}% of the processor`;
 }
 
 /** Wide table cells: processor share, memory, graphics memory; null where the row has none. */
 export function programCells(prog) {
   return {
-    cpu: `${Math.round(prog.wholeCpuPct)}%`,
+    cpu: prog.wholeCpuPct === null ? null : `${Math.round(prog.wholeCpuPct)}%`,
     memory: Number.isFinite(prog.memory) ? formatBytes(prog.memory) : null,
     gpu_memory: prog.gpuMemBytes ? formatBytes(prog.gpuMemBytes) : null,
   };
@@ -968,24 +1092,26 @@ export function stopSnapshot(program) {
 }
 
 /** The confirm step's sentence and button for stopping one program or a group of them. */
-export function stopConfirmText(program, machine) {
+export function stopConfirmText(program, machineName) {
+  const name = shortName(program.name);
+  const machine = shortName(machineName);
   const count = Number.isFinite(program?.count) && program.count > 1 ? program.count : 1;
   const targeted = Array.isArray(program?.targets) ? program.targets.length : count;
   if (targeted < count) {
     return {
-      question: `Stop ${targeted} of the ${count} ${program.name} programs on ${machine}? Anything unsaved in them is lost.`,
+      question: `Stop ${targeted} of the ${count} ${name} programs on ${machine}? Anything unsaved in them is lost.`,
       button: `Stop ${targeted}`,
     };
   }
   if (count > 1) {
     return {
-      question: `Stop all ${count} ${program.name} programs on ${machine}? Anything unsaved in them is lost.`,
+      question: `Stop all ${count} ${name} programs on ${machine}? Anything unsaved in them is lost.`,
       button: `Stop all ${count}`,
     };
   }
   return {
-    question: `Stop ${program.name} on ${machine}? Anything unsaved in it is lost.`,
-    button: `Stop ${program.name}`,
+    question: `Stop ${name} on ${machine}? Anything unsaved in it is lost.`,
+    button: `Stop ${name}`,
   };
 }
 
@@ -995,7 +1121,7 @@ export function protectionSentence(protection, { machine, user = null, osFamily 
     return { title: 'Legion cannot stop this program.', detail: 'Legion is running inside it.' };
   }
   if (protection === 'system') {
-    return { title: `${machine} needs this program to run, so Legion will not stop it.`, detail: null };
+    return { title: `${shortName(machine)} needs this program to run, so Legion will not stop it.`, detail: null };
   }
   if (protection === 'other_user' && osFamily === 'windows') {
     // Windows also marks a program started "as administrator" this way, even under the same account.
@@ -1006,7 +1132,7 @@ export function protectionSentence(protection, { machine, user = null, osFamily 
   }
   if (protection === 'other_user') {
     return {
-      title: `This program belongs to another account${user ? ` (${user})` : ''}, so Legion is not allowed to stop it.`,
+      title: `This program belongs to another account${user ? ` (${shortName(user)})` : ''}, so Legion is not allowed to stop it.`,
       detail: null,
     };
   }
@@ -1047,8 +1173,10 @@ export function createTraceStore({
     if (!byMachine.has(machine)) touch(machine);
     const seriesMap = byMachine.get(machine);
     const samples = seriesMap.get(series) || [];
-    if (samples.length > 0 && samples[samples.length - 1].t >= t) return;
-    samples.push({ t, v: value, gapMs });
+    const last = samples[samples.length - 1];
+    if (last?.t >= t) return;
+    // An open Overview asks often, but once it is closed the next answer may take as long as before.
+    samples.push({ t, v: value, gapMs: last ? Math.max(gapMs, last.t + allowedGap(last) - t) : gapMs });
     prune(samples, t);
     seriesMap.set(series, samples);
   }
@@ -1069,36 +1197,109 @@ export function createTraceStore({
   };
 }
 
-/** Shared across screens so Files and back keeps the trace. */
-export const overviewTraces = createTraceStore();
+/**
+ * Shared by the machines list and every Overview, so a machine's trace is already drawn when its
+ * page opens and is still there on the way back.
+ */
+export const loadHistory = createTraceStore({
+  maxMachines: HISTORY_MACHINES,
+  windowMs: HISTORY_WINDOW_MS,
+  maxPoints: HISTORY_POINTS,
+});
+
+// Each reply is one sample, however often the screen that holds it is drawn.
+const sampled = new WeakSet();
+
+/** Adds one machine's reply to the history: its processor, and every graphics card with a load. */
+export function recordLoad(store, machine, sysInfo, { at = Date.now(), gapMs = TRACE_GAP_MS, seen = null } = {}) {
+  if (!machine || !sysInfo || typeof sysInfo !== 'object' || sampled.has(sysInfo)) return;
+  sampled.add(sysInfo);
+  if (seen && typeof seen === 'object') sampled.add(seen);
+  if (Number.isFinite(sysInfo.cpu?.usage_pct)) store.push(machine, 'cpu', at, sysInfo.cpu.usage_pct, gapMs);
+  (Array.isArray(sysInfo.gpus) ? sysInfo.gpus : []).forEach((gpu, idx) => {
+    if (Number.isFinite(gpu?.utilization_pct)) store.push(machine, gpuSeriesKey(gpu, idx), at, gpu.utilization_pct, gapMs);
+  });
+}
+
+/** Adds what a fleet refresh brought. `refreshMs` is its interval; 0 is "only when you refresh". */
+export function recordFleetLoad(machines, { refreshMs = 0, at = Date.now(), store = loadHistory } = {}) {
+  const gapMs = refreshMs > 0 ? Math.max(TRACE_GAP_MS, refreshMs * 3) : MANUAL_GAP_MS;
+  for (const m of machines || []) {
+    if (m?.reachable && m.sys) recordLoad(store, m.name, m.sys, { at, gapMs });
+  }
+}
+
+/**
+ * How far back traces drawn side by side reach: two minutes at first, then as far as the longest
+ * of them, up to ten. They share it, so the same place in two traces is the same moment.
+ */
+export function traceSpan(seriesList, nowMs = Date.now()) {
+  let span = TRACE_WINDOW_MS;
+  for (const samples of seriesList || []) {
+    if (samples?.length > 0) span = Math.max(span, traceEdge(samples[samples.length - 1], nowMs) - samples[0].t);
+  }
+  return Math.min(HISTORY_WINDOW_MS, span);
+}
+
+/** The time at a trace's right edge: its newest sample while that is current, otherwise now. */
+function traceEdge(newest, nowMs) {
+  return Number.isFinite(nowMs) && !isSampleCurrent(newest, nowMs) ? nowMs : newest.t;
+}
+
+/** Whether a sample still stands for now, or its machine has gone quiet since. */
+export function isSampleCurrent(sample, nowMs = Date.now()) {
+  return nowMs - sample.t <= allowedGap(sample);
+}
+
+function newestSample(machine, store) {
+  return store.get(machine.name, 'cpu').at(-1) || null;
+}
+
+/** When the figures shown of a machine were true. `freshAt` is a later answer only its Overview knows. */
+export function machineHeardAt(machine, { freshAt = 0, store = loadHistory } = {}) {
+  return Math.max(freshAt, newestSample(machine, store)?.t ?? machine.lastSeenAt ?? 0) || null;
+}
+
+/** Whether those figures no longer stand for now. One without a sample left was heard before all of them. */
+export function isMachineOld(machine, nowMs = Date.now(), { store = loadHistory } = {}) {
+  if (machine.unanswered) return true;
+  if (!machine.reachable) return false;
+  const newest = newestSample(machine, store);
+  if (newest) return !isSampleCurrent(newest, nowMs);
+  return Boolean(machine.lastSeenAt) && nowMs - machine.lastSeenAt > HISTORY_WINDOW_MS;
+}
+
+function allowedGap(sample) {
+  return Number.isFinite(sample.gapMs) ? sample.gapMs : TRACE_GAP_MS;
+}
 
 function round2(n) {
   return Math.round(n * 100) / 100;
 }
 
 /**
- * Geometry for a trace in a `width × height` box: the newest sample sits at the right edge, the
- * vertical axis is 0 to 100 percent, and a gap longer than a sample's allowed gap breaks the line.
+ * Geometry for a trace in a `width × height` box. The newest sample sits at the right edge while
+ * it is current; with `nowMs` and a sample older than its allowed gap, the edge is now and the line
+ * ends where the samples did. The vertical axis is 0 to 100 percent. `gaps` are the stretches
+ * nothing was seen in: before the first sample, between two that are too far apart, after the last.
  */
 export function buildTraceGeometry(
   samples,
-  { width = 100, height = 28, inset = 2, windowMs = TRACE_WINDOW_MS, stepMs = OVERVIEW_POLL_MS } = {},
+  { width = 100, height = 28, inset = 2, windowMs = TRACE_WINDOW_MS, stepMs = OVERVIEW_POLL_MS, nowMs = null } = {},
 ) {
   const list = Array.isArray(samples) ? samples.filter((s) => Number.isFinite(s?.t) && Number.isFinite(s?.v)) : [];
   const yOf = (v) => round2(inset + (1 - Math.max(0, Math.min(100, v)) / 100) * (height - inset * 2));
-  if (list.length === 0) return { lines: [], areas: [], dotY: null };
+  if (list.length === 0) return { lines: [], areas: [], gaps: [[0, width]], dotX: null, dotY: null };
   const newest = list[list.length - 1];
-  const dotY = yOf(newest.v);
-  const xOf = (t) => round2(width * (1 - (newest.t - t) / windowMs));
+  const edge = traceEdge(newest, nowMs);
+  const xOf = (t) => round2(Math.max(0, width * (1 - (edge - t) / windowMs)));
   const step = (width * stepMs) / windowMs;
 
   const segments = [];
   let current = [list[0]];
   for (let i = 1; i < list.length; i += 1) {
-    const prev = list[i - 1];
     const s = list[i];
-    const allowed = Number.isFinite(s.gapMs) ? s.gapMs : TRACE_GAP_MS;
-    if (s.t - prev.t > allowed) {
+    if (s.t - list[i - 1].t > allowedGap(s)) {
       segments.push(current);
       current = [s];
     } else {
@@ -1109,22 +1310,25 @@ export function buildTraceGeometry(
 
   const lines = [];
   const areas = [];
-  const bottom = height;
+  const gaps = [];
+  let drawnTo = 0;
   for (const seg of segments) {
-    if (seg.length < 2) {
-      // A lone sample is a level stroke one refresh wide, so it never shows as a dot on its own.
-      const x = xOf(seg[0].t);
-      const y = yOf(seg[0].v);
-      lines.push(`M${round2(Math.max(0, x - step))},${y}L${x},${y}`);
-      continue;
-    }
+    const end = xOf(seg[seg.length - 1].t);
+    // A stretch shorter than one refresh starts with a level stroke, so a trace that has only just
+    // begun never shows as a dot on its own.
+    const first = xOf(seg[0].t);
+    const start = Math.min(first, round2(Math.max(0, end - step)));
+    if (start > drawnTo) gaps.push([drawnTo, start]);
+    drawnTo = end;
     const pts = seg.map((s) => `${xOf(s.t)},${yOf(s.v)}`);
+    if (start < first) pts.unshift(`${start},${yOf(seg[0].v)}`);
     lines.push(`M${pts.join('L')}`);
     // Two points make a sliver, not an area: the fill waits for a third.
     if (seg.length < 3) continue;
-    areas.push(`M${xOf(seg[0].t)},${bottom}L${pts.join('L')}L${xOf(seg[seg.length - 1].t)},${bottom}Z`);
+    areas.push(`M${start},${height}L${pts.join('L')}L${end},${height}Z`);
   }
-  return { lines, areas, dotY };
+  if (drawnTo < width) gaps.push([drawnTo, width]);
+  return { lines, areas, gaps, dotX: xOf(newest.t), dotY: yOf(newest.v) };
 }
 
 // ── Polling ───────────────────────────────────────────────────────────────────────────────────
@@ -1164,8 +1368,6 @@ function defaultClock() {
     now: () => Date.now(),
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: (id) => clearTimeout(id),
-    setInterval: (fn, ms) => setInterval(fn, ms),
-    clearInterval: (id) => clearInterval(id),
   };
 }
 
@@ -1225,6 +1427,7 @@ export function createOverviewPoller({
   function setMode(next) {
     if (mode === next) return;
     mode = next;
+    clearStaleTimer(); // Live and relaxed wait differently long.
     if (typeof onModeChange === 'function') onModeChange(mode);
   }
 
@@ -1264,7 +1467,7 @@ export function createOverviewPoller({
 
   function clearStaleTimer() {
     if (staleTimer !== null) {
-      c.clearInterval(staleTimer);
+      c.clearTimeout(staleTimer);
       staleTimer = null;
     }
   }
@@ -1289,18 +1492,21 @@ export function createOverviewPoller({
     }
   }
 
+  /** One timer for the moment the values turn old, instead of looking every second. */
   function ensureStaleTimer() {
-    if (staleTimer === null) {
-      staleTimer = c.setInterval(() => {
-        if (!isVisible()) {
-          noteHidden();
-          stopTimers();
-          abortInFlight();
-          return;
-        }
-        checkStale();
-      }, 1000);
-    }
+    if (staleTimer !== null || stale) return;
+    const left = lastFreshAt + staleLimit() - c.now();
+    staleTimer = c.setTimeout(() => {
+      staleTimer = null;
+      if (!isVisible()) {
+        noteHidden();
+        stopTimers();
+        abortInFlight();
+        return;
+      }
+      checkStale();
+      ensureStaleTimer();
+    }, Math.max(left + 1, 1000));
   }
 
   function schedule() {
@@ -1442,6 +1648,7 @@ export function createOverviewPoller({
   return {
     start,
     stop,
+    currentMode,
     refreshNow: ({ full = true } = {}) => runTick({ full }),
     noteInput,
     onVisibilityChange,

@@ -45,8 +45,9 @@ export const FILES_EXTRA_TOOLS = [
         modified_before: { type: 'string' },
         sort: { type: 'string', enum: ['name', 'modified', 'size'] },
         order: { type: 'string', enum: ['asc', 'desc'] },
-        hidden: { type: 'boolean', default: false },
-        ignore: { type: 'boolean', default: false },
+        hidden: { type: 'boolean' },
+        ignore: { type: 'boolean', default: true },
+        cross_filesystems: { type: 'boolean', default: false },
         limit: { type: 'integer', default: 200, minimum: 1, maximum: 5000 },
         budget_ms: { type: 'integer', default: 10000, minimum: 100, maximum: 60000 },
       },
@@ -88,6 +89,20 @@ export const FILES_EXTRA_TOOLS = [
       properties: {
         path: { type: 'string' },
         parents: { type: 'boolean', default: true },
+      },
+    },
+  },
+  {
+    name: 'fs.write',
+    effect: 'write',
+    description: 'Write a file: create it, replace it, or append to it.',
+    input_schema: {
+      type: 'object',
+      required: ['path', 'content'],
+      properties: {
+        path: { type: 'string' },
+        content: { type: 'string' },
+        mode: { type: 'string', enum: ['create', 'overwrite', 'append'], default: 'create' },
       },
     },
   },
@@ -161,6 +176,7 @@ export const FILES_EXTRA_TOOLS = [
       properties: {
         machine: { type: 'string' },
         path: { type: 'string' },
+        kind: { type: 'string', enum: ['file', 'dir'] },
         label: { type: 'string' },
         pinned: { type: 'boolean' },
       },
@@ -1641,6 +1657,9 @@ export function createMockFilesState({
         }
         const rawEntries = tree?.get(requested);
         if (!rawEntries) {
+          if (findEntryOnMachine(machineName, requested)?.kind === 'file') {
+            throw { code: 'invalid_args', message: `${requested} is not a directory.`, hint: null, machine: machineName };
+          }
           throw { code: 'not_found', message: `${requested} does not exist.`, hint: null, machine: machineName };
         }
         const includeHidden = args?.hidden !== false;
@@ -1838,7 +1857,7 @@ export function createMockFilesState({
       case 'fs.find': {
         const requested = normalizePath(args?.path || '~');
         const all = collectAllUnder(machineName, requested);
-        const includeHidden = Boolean(args?.hidden);
+        const includeHidden = args?.hidden ?? args?.ignore === false;
         let q = args?.name || '';
         if (!q && typeof args?.glob === 'string') {
           // Support both simple `*word*` globs and case-insensitive character-class globs like `*[nN][oO]*`.
@@ -2178,12 +2197,14 @@ export function createMockFilesState({
         const norm = normalizePath(args?.path || '');
         const existing = favourites.find((f) => f.machine === mName && f.path === norm);
         if (existing) {
-          if (typeof args?.pinned === 'boolean') existing.pinned = args.pinned;
+          // Like the node, it never unpins.
+          if (args?.pinned) existing.pinned = true;
           if (args?.label) existing.label = args.label;
           return { entry: { ...existing } };
         }
-        const entry = findEntryOnMachine(mName, norm);
-        const kind = entry?.kind || 'file';
+        // Like the node, it looks at its own files only.
+        const entry = mName === machineName ? findEntryOnMachine(mName, norm) : null;
+        const kind = args?.kind || (entry?.kind === 'dir' ? 'dir' : 'file');
         const created = {
           id: `fav-${favCounter++}`,
           machine: mName,
@@ -2192,7 +2213,7 @@ export function createMockFilesState({
           category: kind === 'dir' ? null : categoryFromName(norm),
           label: args?.label || null,
           pinned: Boolean(args?.pinned),
-          exists: Boolean(entry),
+          exists: mName === machineName ? Boolean(entry) : undefined,
           added_at: new Date().toISOString(),
           added_by: 'phone',
         };
@@ -2216,6 +2237,9 @@ export function createMockFilesState({
       case 'fav.remove': {
         if (isOld) {
           throw { code: 'unknown_tool', message: 'Unknown tool: fav.remove', hint: null, machine: machineName };
+        }
+        if (!favourites.some((f) => f.id === args?.id)) {
+          throw { code: 'not_found', message: `Favourite ${args?.id} not found.`, hint: null, machine: machineName };
         }
         favourites = favourites.filter((f) => f.id !== args?.id);
         return { removed: true, id: args?.id };

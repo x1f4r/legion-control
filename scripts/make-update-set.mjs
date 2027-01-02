@@ -158,8 +158,10 @@ export function macosBundleVersion(rawSequence) {
  * - Windows uses `<ver>+seq<seq>` (non-numeric build metadata keeps `VIProductVersion` at
  *   `<major>.<minor>.<patch>.0` without overflowing 16-bit components while embedding the exact
  *   sequence in PE `VS_VERSION_INFO` `FileVersion`/`ProductVersion` as UTF-16LE).
+ *
+ * The Windows installer of a `disposable` build, which nobody downloads, is not compressed.
  */
-export function tauriBundleConfig({ baseVersion, sequence, os: targetOs }) {
+export function tauriBundleConfig({ baseVersion, sequence, os: targetOs, disposable = false }) {
   const clean = String(baseVersion || '').trim().split('+', 1)[0];
   if (!clean || !/^[A-Za-z0-9.-]+$/.test(clean)) {
     throw new Error(`Invalid base version ${JSON.stringify(baseVersion)}.`);
@@ -178,7 +180,10 @@ export function tauriBundleConfig({ baseVersion, sequence, os: targetOs }) {
     };
   }
   if (targetOs === 'windows') {
-    return { version: `${clean}+seq${seq}` };
+    return {
+      version: `${clean}+seq${seq}`,
+      ...(disposable && { bundle: { windows: { nsis: { compression: 'none' } } } }),
+    };
   }
   throw new Error(`Unsupported target OS for tauri-config: ${JSON.stringify(targetOs)} (expected linux, macos, or windows).`);
 }
@@ -2057,7 +2062,9 @@ function runCli(argv) {
       else if (rest[i] === '--sequence') sequence = rest[++i];
       else throw new Error(`Unknown option: ${rest[i]}`);
     }
-    console.log(JSON.stringify(tauriBundleConfig({ baseVersion, sequence, os: targetOs })));
+    console.log(JSON.stringify(tauriBundleConfig({
+      baseVersion, sequence, os: targetOs, disposable: process.env.LEGION_DISPOSABLE_BUILD === '1',
+    })));
     return;
   }
   if (cmd === 'keygen') {
