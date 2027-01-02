@@ -208,17 +208,21 @@ async fn an_unmonitored_or_busy_machine_is_not_interrupted_without_force() {
 async fn an_abandoned_launch_keeps_the_machine_busy_only_until_a_power_action_settles_it() {
     enum Left {
         Nothing,
+        /// As its supervisor leaves it between creating the file and taking the lock.
+        FreeLock,
         HeldLock,
         RecordInTheWay,
     }
     const IN_TIME: &str = "2200-01-01T00:00:00.000Z";
     for (marks_start, deadline, left, goes_ahead, runs) in [
         (true, IN_TIME, Left::Nothing, false, true),
+        (true, IN_TIME, Left::FreeLock, false, true),
         (true, LONG_AGO, Left::Nothing, true, false),
         (true, LONG_AGO, Left::HeldLock, false, true),
         (true, LONG_AGO, Left::RecordInTheWay, false, true),
         // Of an older version.
         (false, IN_TIME, Left::Nothing, false, true),
+        (false, IN_TIME, Left::FreeLock, false, true),
         (false, LONG_AGO, Left::Nothing, true, true),
         (false, LONG_AGO, Left::HeldLock, false, true),
         (false, LONG_AGO, Left::RecordInTheWay, true, true),
@@ -250,6 +254,10 @@ async fn an_abandoned_launch_keeps_the_machine_busy_only_until_a_power_action_se
 
         let lock = match left {
             Left::Nothing => None,
+            Left::FreeLock => {
+                std::fs::write(dir.join("lock"), "").unwrap();
+                None
+            }
             Left::HeldLock => {
                 Some(legion_os::lock::FileLock::try_lock_exclusive(dir.join("lock")).unwrap())
             }
@@ -272,7 +280,8 @@ async fn an_abandoned_launch_keeps_the_machine_busy_only_until_a_power_action_se
         // Nothing is written for a job of an older version.
         if !marks_start {
             assert!(!exit.is_file() && !dir.join("cancel").exists());
-            assert_eq!(dir.join("lock").exists(), lock.is_some());
+            let left_lock = matches!(left, Left::FreeLock | Left::HeldLock);
+            assert_eq!(dir.join("lock").exists(), left_lock);
         }
 
         // The supervisor comes after all.

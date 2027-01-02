@@ -1342,6 +1342,8 @@ async fn finish_start(
             record.detach = Some(handle.clone());
             // The supervisor is there whether or not this can be written.
             if let Err(err) = write_launched(dir, &mut record).await {
+                // Nobody else will know of it.
+                record.detach = None;
                 warnings.push(format!(
                     "`job.cancel` can only ask this job to stop, because its process was not recorded: {}",
                     err.message
@@ -2739,6 +2741,16 @@ mod tests {
         assert_eq!(started["state"], json!("failed"), "{started:#}");
         let warning = started["warnings"][0].as_str().unwrap();
         assert!(warning.contains("not recorded"), "{started:#}");
+
+        // Nor can anybody else tell then that something of the job is left without its supervisor.
+        let tmp = tempfile::tempdir().unwrap();
+        let node = node_launching(tmp.path(), |dir| {
+            mark_started(dir).unwrap();
+            block(&dir.join(store::JOB_FILE));
+            Ok(current_process())
+        });
+        let started = start_once(&node).await.unwrap();
+        assert_eq!(started["state"], json!("interrupted"), "{started:#}");
 
         // The supervisor ran the job and died before anybody looked.
         let tmp = tempfile::tempdir().unwrap();

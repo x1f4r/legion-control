@@ -941,9 +941,11 @@ fn inspect_local(
     // Without a record that it never runs, its supervisor can still come, however late. So it has
     // not ended. Whoever cancels it or starts it again settles that; reading writes nothing.
     // A job of an older version gets no such record, so it ends with its launch, as it did there.
+    // Its lock file is there a moment before its supervisor holds the lock.
     // If nobody can look whether it ran, it has not ended as far as anybody knows.
     let may_come = match ran {
-        Ok(ran) => !ran && (record.marks_start || !launch_overdue(record, now)),
+        Ok(ran) if record.marks_start => !ran,
+        Ok(ran) => (!ran || record.detach.is_none()) && !launch_overdue(record, now),
         Err(_) => true,
     };
     if may_come {
