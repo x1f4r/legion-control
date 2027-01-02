@@ -17,8 +17,8 @@ use legion_xfer::{EntryKind, Hash, Timestamp};
 use crate::error::{FsErrorKind, Result, SyncError};
 use crate::model::{
     BinEntry, BinReason, ConflictChoice, ExpectedLocalSnapshot, FetchClock, FetchOptions,
-    FolderMeta, IndexRecord, MAX_ANCESTRY_HASHES, MIN_PLAUSIBLE_CLOCK_SECS, MemberId, PendingOp,
-    ProblemKind, RecordProvenance, RestoreStrategy, SyncProblem, random_hex_token,
+    FolderMeta, IndexRecord, MIN_PLAUSIBLE_CLOCK_SECS, MemberId, PendingOp, ProblemKind,
+    RecordProvenance, RestoreStrategy, SyncProblem, random_hex_token,
 };
 use crate::path::{
     IgnoreMatcher, ancestors, basename, check_symlink_target_contained, conflict_copy_path,
@@ -3785,7 +3785,7 @@ fn ensure_ancestors_are_dirs<F: SyncFs, S: IndexStore>(
                     base_hash: None,
                     modified_by: meta.local_member.clone(),
                     seq: 0,
-                    recent_hashes: Vec::new(),
+                    recent_hashes: rec.ancestry_for(None),
                     conflict_of: None,
                     conflict_dismissed: false,
                 };
@@ -4075,7 +4075,9 @@ fn ensure_ancestors_are_dirs<F: SyncFs, S: IndexStore>(
                     base_hash: None,
                     modified_by: meta.local_member.clone(),
                     seq,
-                    recent_hashes: Vec::new(),
+                    recent_hashes: prev_deleted_or_none
+                        .as_ref()
+                        .map_or_else(Vec::new, |p| p.recent_hashes.clone()),
                     conflict_of: None,
                     conflict_dismissed: false,
                 };
@@ -4561,18 +4563,15 @@ pub fn restore_from_bin<F: SyncFs, S: IndexStore>(
         .map_or_else(VersionVector::new, |p| p.provenance.to_version_vector());
     meta.bump_version(&mut version);
 
-    let mut recent_hashes = existing
+    let recent_hashes = existing
         .as_ref()
-        .map_or_else(Vec::new, |p| p.recent_hashes.clone());
+        .map_or_else(Vec::new, |p| p.ancestry_for(entry.hash));
     let mut base_hash = None;
     if let Some(old_rec) = existing_live
         && let Some(old_h) = old_rec.hash
         && Some(old_h) != entry.hash
     {
         base_hash = Some(old_h);
-        recent_hashes.retain(|h| *h != old_h);
-        recent_hashes.insert(0, old_h);
-        recent_hashes.truncate(MAX_ANCESTRY_HASHES);
     }
 
     let mut restored_record = IndexRecord {
@@ -4882,12 +4881,7 @@ pub fn resolve_conflict<F: SyncFs, S: IndexStore>(
 
             let mut version = conflict_rec.provenance.to_version_vector();
             meta.bump_version(&mut version);
-            let mut recent_hashes = conflict_rec.recent_hashes.clone();
-            if let Some(h) = conflict_rec.hash {
-                recent_hashes.retain(|x| *x != h);
-                recent_hashes.insert(0, h);
-                recent_hashes.truncate(MAX_ANCESTRY_HASHES);
-            }
+            let recent_hashes = conflict_rec.ancestry_for(None);
             let tombstone = IndexRecord {
                 path: clean_conflict.clone(),
                 kind: conflict_rec.kind,
@@ -5039,28 +5033,20 @@ pub fn resolve_conflict<F: SyncFs, S: IndexStore>(
                 .map_or_else(VersionVector::new, |r| r.provenance.to_version_vector());
             meta.bump_version(&mut orig_version);
 
-            let mut orig_recent = orig_rec
+            let orig_recent = orig_rec
                 .as_ref()
-                .map_or_else(Vec::new, |r| r.recent_hashes.clone());
+                .map_or_else(Vec::new, |r| r.ancestry_for(conflict_rec.hash));
             let mut orig_base_hash = None;
             if let Some(o) = orig_live
                 && let Some(oh) = o.hash
                 && Some(oh) != conflict_rec.hash
             {
                 orig_base_hash = Some(oh);
-                orig_recent.retain(|h| *h != oh);
-                orig_recent.insert(0, oh);
-                orig_recent.truncate(MAX_ANCESTRY_HASHES);
             }
 
             let mut conflict_version = conflict_rec.provenance.to_version_vector();
             meta.bump_version(&mut conflict_version);
-            let mut conflict_recent = conflict_rec.recent_hashes.clone();
-            if let Some(ch) = conflict_rec.hash {
-                conflict_recent.retain(|h| *h != ch);
-                conflict_recent.insert(0, ch);
-                conflict_recent.truncate(MAX_ANCESTRY_HASHES);
-            }
+            let conflict_recent = conflict_rec.ancestry_for(None);
 
             let mut promoted = IndexRecord {
                 path: orig_path.clone(),

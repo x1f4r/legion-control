@@ -1275,6 +1275,46 @@ impl IndexRecord {
         wire
     }
 
+    /// What stands for the content of this entry in the ancestry of a later version. A directory
+    /// and a deletion have none that anyone could lose.
+    pub(crate) fn content_id(&self) -> Option<Hash> {
+        match self.kind {
+            _ if self.deleted => None,
+            EntryKind::File => self.hash,
+            EntryKind::Symlink => {
+                let target = self.link_target.as_deref()?;
+                Some(blake3::hash(format!("symlink\0{target}").as_bytes()).into())
+            }
+            EntryKind::Dir => None,
+        }
+    }
+
+    /// The ancestry of a version that replaces this one with `content`.
+    pub(crate) fn ancestry_for(&self, content: Option<Hash>) -> Vec<Hash> {
+        let own = self.content_id().filter(|own| Some(*own) != content);
+        let older = self.recent_hashes.iter().copied();
+        let older = older.filter(|hash| Some(*hash) != own);
+        own.into_iter()
+            .chain(older)
+            .take(MAX_ANCESTRY_HASHES)
+            .collect()
+    }
+
+    /// Whether whoever made this version had seen the content of `other`, or the content is so old
+    /// that the ancestry does not reach back to it. The counters alone do not say that: a member
+    /// that was restored from a backup gives the same ones to other changes.
+    pub(crate) fn knew_content_of(&self, other: &Self) -> bool {
+        let Some(content) = other.content_id() else {
+            return true;
+        };
+        let knew = |hash: &Hash| self.recent_hashes.contains(hash);
+        self.content_id() == Some(content)
+            || self.base_hash == Some(content)
+            || knew(&content)
+            || (self.recent_hashes.len() == MAX_ANCESTRY_HASHES
+                && !other.recent_hashes.iter().any(knew))
+    }
+
     /// Prepends `hash` to [`Self::recent_hashes`], deduplicating and truncating to
     /// [`MAX_ANCESTRY_HASHES`].
     pub fn push_ancestry_hash(&mut self, hash: Hash) {
@@ -1284,6 +1324,14 @@ impl IndexRecord {
         self.recent_hashes.retain(|h| *h != hash);
         self.recent_hashes.insert(0, hash);
         self.recent_hashes.truncate(MAX_ANCESTRY_HASHES);
+    }
+
+    /// Adds the content of `other` to the ancestry, and what came before it.
+    pub(crate) fn take_over_ancestry_of(&mut self, other: &Self) {
+        if let Some(content) = other.content_id() {
+            self.push_ancestry_hash(content);
+        }
+        self.merge_ancestry_from(other);
     }
 
     /// Merges ancestry hashes from `other` into `self.recent_hashes`, capped to

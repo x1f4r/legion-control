@@ -13,7 +13,6 @@ use legion_xfer::{EntryKind, Hash, Timestamp};
 use crate::error::{FsErrorKind, Result, SyncError};
 use crate::model::{
     DeletionBrake, DeletionBrakeConfig, DeletionWindowState, FolderMeta, IndexRecord,
-    MAX_ANCESTRY_HASHES,
     PendingLocalDeletion, ProblemKind, RecordProvenance, SyncProblem,
 };
 use crate::path::{
@@ -890,6 +889,7 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
     let mut meta_dirty = kept_dirs_changed || brake_meta_dirty;
 
     for old in deletes {
+        let recent_hashes = old.ancestry_for(None);
         let mut version = old.provenance.into_version_vector();
         meta.bump_version(&mut version);
         let seq = meta.next_seq();
@@ -897,12 +897,6 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
         meta_dirty = true;
 
         let base_hash = old.hash;
-        let mut recent_hashes = old.recent_hashes;
-        if let Some(h) = base_hash {
-            recent_hashes.retain(|x| *x != h);
-            recent_hashes.insert(0, h);
-            recent_hashes.truncate(MAX_ANCESTRY_HASHES);
-        }
 
         let rec = IndexRecord {
             path: old.path,
@@ -974,14 +968,9 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
             None
         };
 
-        let mut recent_hashes = prev
+        let recent_hashes = prev
             .as_ref()
-            .map_or_else(Vec::new, |p| p.recent_hashes.clone());
-        if let Some(old_h) = base_hash {
-            recent_hashes.retain(|h| *h != old_h);
-            recent_hashes.insert(0, old_h);
-            recent_hashes.truncate(MAX_ANCESTRY_HASHES);
-        }
+            .map_or_else(Vec::new, |p| p.ancestry_for(hash));
 
         let conflict_dismissed = prev
             .as_ref()
@@ -1186,17 +1175,12 @@ pub fn flush_settled_deletions<F: SyncFs, S: IndexStore>(
     let mut batch = StoreBatch::default();
     let count = deletes.len();
     for old in deletes {
+        let recent_hashes = old.ancestry_for(None);
         let mut version = old.provenance.into_version_vector();
         meta.bump_version(&mut version);
         let seq = meta.next_seq();
         meta.record_change_mark(seq, now);
         let base_hash = old.hash;
-        let mut recent_hashes = old.recent_hashes;
-        if let Some(h) = base_hash {
-            recent_hashes.retain(|x| *x != h);
-            recent_hashes.insert(0, h);
-            recent_hashes.truncate(MAX_ANCESTRY_HASHES);
-        }
         let rec = IndexRecord {
             path: old.path,
             kind: old.kind,
@@ -1306,17 +1290,12 @@ pub fn rescan_single_path_with_force<F: SyncFs, S: IndexStore>(
             let mut main_record = None;
             for item in to_tombstone {
                 let is_main = item.path == clean;
+                let recent_hashes = item.ancestry_for(None);
                 let mut version = item.provenance.into_version_vector();
                 meta.bump_version(&mut version);
                 let seq = meta.next_seq();
                 meta.record_change_mark(seq, now);
                 let base_hash = item.hash;
-                let mut recent_hashes = item.recent_hashes;
-                if let Some(h) = base_hash {
-                    recent_hashes.retain(|x| *x != h);
-                    recent_hashes.insert(0, h);
-                    recent_hashes.truncate(MAX_ANCESTRY_HASHES);
-                }
                 let rec = IndexRecord {
                     path: item.path,
                     kind: item.kind,
@@ -1461,14 +1440,9 @@ pub fn rescan_single_path_with_force<F: SyncFs, S: IndexStore>(
                 None
             };
 
-            let mut recent_hashes = prev_opt
+            let recent_hashes = prev_opt
                 .as_ref()
-                .map_or_else(Vec::new, |p| p.recent_hashes.clone());
-            if let Some(old_h) = base_hash {
-                recent_hashes.retain(|h| *h != old_h);
-                recent_hashes.insert(0, old_h);
-                recent_hashes.truncate(MAX_ANCESTRY_HASHES);
-            }
+                .map_or_else(Vec::new, |p| p.ancestry_for(hash));
             let conflict_dismissed = prev_opt
                 .as_ref()
                 .is_some_and(|p| !p.deleted && !is_kind_change && p.conflict_dismissed);

@@ -309,7 +309,7 @@ fn machine(t: &Path, who: &str) -> Vec<String> {
 }
 
 /// Copies a machine that is off.
-fn back_up(t: &Path, who: &str) {
+pub(crate) fn back_up(t: &Path, who: &str) {
     let backup = t.join(format!("backup-{who}"));
     let _ = fs::remove_dir_all(&backup);
     fs::create_dir(&backup).unwrap();
@@ -322,7 +322,7 @@ fn back_up(t: &Path, who: &str) {
     }
 }
 
-fn restore(t: &Path, who: &str) {
+pub(crate) fn restore(t: &Path, who: &str) {
     for name in machine(t, who) {
         if t.join(&name).is_dir() {
             fs::remove_dir_all(t.join(&name)).unwrap();

@@ -676,26 +676,9 @@ fn reconcile_with_local(
         // Both sides carry version vectors -> causal comparison, then Decision 4 before conflicts.
         (RecordProvenance::Versioned(lv), RecordProvenance::Versioned(rv)) => {
             match lv.compare(rv) {
-                VersionOrder::Newer => ReconcileDecision::Keep,
-                VersionOrder::Equal => {
-                    if (local.deleted && remote.deleted) || local.content_equal(remote) {
-                        return ReconcileDecision::Keep;
-                    }
-                    // Defensive fallback: identical versions with divergent content should never
-                    // occur, but treating them as concurrent guarantees neither version is lost.
-                    reconcile_concurrent_versioned(
-                        local_view,
-                        local,
-                        remote,
-                        lv,
-                        rv,
-                        clean_path,
-                        peer_member,
-                        meta,
-                        caps,
-                    )
-                }
-                VersionOrder::Older => reconcile_remote_newer(
+                VersionOrder::Newer if local.knew_content_of(remote) => ReconcileDecision::Keep,
+                VersionOrder::Equal if local.content_equal(remote) => ReconcileDecision::Keep,
+                VersionOrder::Older if remote.knew_content_of(local) => reconcile_remote_newer(
                     local_view,
                     local,
                     remote,
@@ -706,7 +689,9 @@ fn reconcile_with_local(
                     meta,
                     caps,
                 ),
-                VersionOrder::Concurrent => reconcile_concurrent_versioned(
+                // Also when the counters say that one replaced the other, but its author cannot
+                // have seen it: a member restored from a backup counts from there again.
+                _ => reconcile_concurrent_versioned(
                     local_view,
                     local,
                     remote,
@@ -758,13 +743,8 @@ fn reconcile_remote_newer(
         }
 
         let mut tombstone = sanitize_remote(remote, clean_path, meta);
-        if let Some(lh) = local.hash {
-            if tombstone.base_hash.is_none() {
-                tombstone.base_hash = Some(lh);
-            }
-            tombstone.push_ancestry_hash(lh);
-        }
-        tombstone.merge_ancestry_from(local);
+        tombstone.base_hash = tombstone.base_hash.or(local.hash);
+        tombstone.take_over_ancestry_of(local);
         tombstone.conflict_of = None;
         return ReconcileDecision::DeleteToBin {
             tombstone,
@@ -845,12 +825,7 @@ fn reconcile_remote_newer(
     }
 
     let mut target = sanitize_remote(remote, clean_path, meta);
-    if !local.deleted
-        && let Some(lh) = local.hash
-    {
-        target.push_ancestry_hash(lh);
-    }
-    target.merge_ancestry_from(local);
+    target.take_over_ancestry_of(local);
     ReconcileDecision::Fetch {
         record: target,
         bin_reason: BinReason::ReplacedByPeer,
@@ -872,6 +847,8 @@ fn reconcile_concurrent_versioned(
 ) -> ReconcileDecision {
     let merged_version = lv.merge(rv);
     let merged_prov = RecordProvenance::Versioned(merged_version);
+    // Without a count of its own, what is decided here would bear the same version as one of them.
+    let bump = lv.compare(rv) != VersionOrder::Concurrent;
 
     // Concurrent deletions merge quietly.
     if local.deleted && remote.deleted {
@@ -914,10 +891,7 @@ fn reconcile_concurrent_versioned(
         {
             let mut tombstone = sanitize_remote(remote, clean_path, meta);
             tombstone.provenance = merged_prov;
-            if let Some(lh) = local.hash {
-                tombstone.push_ancestry_hash(lh);
-            }
-            tombstone.merge_ancestry_from(local);
+            tombstone.take_over_ancestry_of(local);
             tombstone.conflict_of = None;
             return ReconcileDecision::DeleteToBin {
                 tombstone,
@@ -928,6 +902,9 @@ fn reconcile_concurrent_versioned(
         let mut kept = local.clone();
         kept.provenance = merged_prov;
         kept.merge_ancestry_from(remote);
+        if bump {
+            return ReconcileDecision::KeepAndSupersede { record: kept };
+        }
         return ReconcileDecision::MetadataOnly {
             record: kept,
             update_disk_metadata: false,
@@ -944,10 +921,7 @@ fn reconcile_concurrent_versioned(
         {
             let mut tombstone = local.clone();
             tombstone.provenance = merged_prov;
-            if let Some(rh) = remote.hash {
-                tombstone.push_ancestry_hash(rh);
-            }
-            tombstone.merge_ancestry_from(remote);
+            tombstone.take_over_ancestry_of(remote);
             tombstone.conflict_of = None;
             return ReconcileDecision::MetadataOnly {
                 record: tombstone,
@@ -972,7 +946,7 @@ fn reconcile_concurrent_versioned(
         return ReconcileDecision::Fetch {
             record: revived,
             bin_reason: BinReason::ReplacedByPeer,
-            bump_clock: false,
+            bump_clock: bump,
         };
     }
 
@@ -1030,10 +1004,7 @@ fn reconcile_concurrent_versioned(
             }
             let mut target = sanitize_remote(remote, clean_path, meta);
             target.provenance = merged_prov;
-            if let Some(lh) = local.hash {
-                target.push_ancestry_hash(lh);
-            }
-            target.merge_ancestry_from(local);
+            target.take_over_ancestry_of(local);
             return ReconcileDecision::Fetch {
                 record: target,
                 bin_reason: BinReason::ReplacedByPeer,
@@ -1043,10 +1014,7 @@ fn reconcile_concurrent_versioned(
         if local_built_on_remote && !remote_built_on_local {
             let mut kept = local.clone();
             kept.provenance = merged_prov;
-            if let Some(rh) = remote.hash {
-                kept.push_ancestry_hash(rh);
-            }
-            kept.merge_ancestry_from(remote);
+            kept.take_over_ancestry_of(remote);
             return ReconcileDecision::MetadataOnly {
                 record: kept,
                 update_disk_metadata: false,
@@ -1064,8 +1032,8 @@ fn reconcile_concurrent_versioned(
         meta,
         caps,
         merged_prov,
-        false,
-        false,
+        bump,
+        bump,
     )
 }
 
@@ -1210,7 +1178,7 @@ fn build_remote_loses_conflict(
 
     let mut winner = local.clone();
     winner.provenance = winner_provenance;
-    winner.merge_ancestry_from(remote);
+    winner.take_over_ancestry_of(remote);
 
     // Conflict copy is a new independent file; its version is assigned fresh by apply.
     let mut loser = sanitize_remote(remote, &conflict_path, meta);
@@ -1269,7 +1237,7 @@ fn build_local_loses_conflict(
 
     let mut winner = sanitize_remote(remote, clean_path, meta);
     winner.provenance = winner_provenance;
-    winner.merge_ancestry_from(local);
+    winner.take_over_ancestry_of(local);
 
     // Conflict copy is a new independent file; its version is assigned fresh by apply.
     let mut loser = local.clone();

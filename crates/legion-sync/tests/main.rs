@@ -17,6 +17,7 @@ mod placement_races;
 mod platform_rules;
 mod race_stress;
 mod real_disk;
+mod restored;
 mod review3_resilience;
 mod review4_resilience;
 mod review5_resilience;

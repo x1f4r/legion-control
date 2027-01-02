@@ -751,7 +751,10 @@ across sooner when others are off.
    (non-symmetrically) wins without a conflict copy and takes over both sides' version keys. The
    reasoning is one sentence: **if my change was made on top of content H, a copy that is still H
    holds nothing I have not seen.** Otherwise the existing rules apply unchanged: a real change
-   beats a deletion, and two real concurrent changes produce a conflict copy.
+   beats a deletion, and two real concurrent changes produce a conflict copy. Counters alone never
+   replace a file either: a member restored from a backup counts from there again, so its new edit can
+   look older or newer than one it made before. A version that counts as newer has to have the other
+   content among the 16 it came from; if not, the two are treated as concurrent and both are kept.
 
 ### Scanning, pulling, serving, and the runner
 
@@ -831,6 +834,11 @@ across sooner when others are off.
   are refused on both sides without losing data or blocking other files, and the folder is set up
   afresh from one healthy member). Per-path ancestry keeps 16 recent hashes, so a joiner more than
   16 edits behind keeps both copies as a conflict rather than overwriting.
+- **One order after a restore loses an edit to the bin:** a member is restored from a backup, and one
+  file is then saved there 16 times or more. Only after that it meets a member that has an edit of
+  this file from between the backup and the restore, but got it from a third one, and so cannot tell
+  that there was a restore. Nothing in the two versions then shows that they parted. The one that
+  counts more stays, and the other goes to the bin without a conflict copy.
 - **Power-loss durability by OS:** on Linux and macOS, every staged write, metadata update, marker
   write, bin write, directory creation (including nested ancestors), rename, atomic exchange, and
   unlink flushes file data and every touched parent directory with `fsync` (propagating errors)
