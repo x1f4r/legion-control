@@ -18,9 +18,9 @@ use super::pen;
 use super::width::Ruler;
 
 /// The largest size. Larger ones cost too much time for a single sequence, such as one that clears
-/// the screen, and no screen that someone looks at comes near.
+/// the screen, and a terminal on the largest monitors has about as many cells.
 const MOST_COLUMNS: usize = 4096;
-const MOST_CELLS: usize = 1 << 19;
+const MOST_CELLS: usize = 1 << 18;
 
 /// Marks that one character can carry. Terminals differ here, and people need two or three.
 const MARKS: usize = 8;
@@ -47,6 +47,14 @@ impl Page {
             keyboards: vec![0],
         }
     }
+
+    /// As it was when it was new. What was never written costs nothing here.
+    pub(super) fn clear(&mut self) {
+        self.grid.reset::<Color>();
+        self.saved_origin = false;
+        self.saved_shift = CharsetIndex::G0;
+        self.keyboards = vec![0];
+    }
 }
 
 /// The state of a terminal.
@@ -54,6 +62,9 @@ pub(super) struct Canvas {
     pub(super) page: Page,
     /// The main screen, while the second one is shown.
     pub(super) main: Option<Page>,
+    /// An empty page for the second screen, while the main one is shown. A program that changes
+    /// between them all the time would otherwise make a new one each time.
+    pub(super) spare: Option<Page>,
     pub(super) history: History,
     /// The margins: the first row between them, and the first one below.
     pub(super) top: usize,
@@ -104,10 +115,17 @@ pub(super) struct Links {
 impl Canvas {
     pub(super) fn new(columns: usize, rows: usize, history: usize) -> Canvas {
         let (columns, rows) = bounded(columns, rows);
+        Canvas::on(Page::new(columns, rows), History::new(history))
+    }
+
+    /// A new terminal on an empty page.
+    fn on(page: Page, history: History) -> Canvas {
+        let (columns, rows) = (page.grid.columns(), page.grid.screen_lines());
         Canvas {
-            page: Page::new(columns, rows),
+            page,
             main: None,
-            history: History::new(history),
+            spare: None,
+            history,
             top: 0,
             bottom: rows,
             tabs: (0..columns).map(|column| column % TAB == 0).collect(),
@@ -133,6 +151,24 @@ impl Canvas {
             ruler: Ruler::new(),
             keeper: Keeper::default(),
         }
+    }
+
+    /// Everything as it was at first, but for what a viewer that missed this may still have from
+    /// before. A snapshot has to name that again.
+    pub(super) fn reset(&mut self) {
+        self.show_main();
+        self.page.clear();
+        self.history.clear();
+        let page = std::mem::replace(&mut self.page, Page::new(2, 1));
+        let history = std::mem::replace(&mut self.history, History::new(0));
+        let old = std::mem::replace(self, Canvas::on(page, history));
+        (self.spare, self.ruler) = (old.spare, old.ruler);
+        (self.title, self.titles) = (old.title, old.titles);
+        self.modes = old.modes.into_keys().map(|mode| (mode, false)).collect();
+        self.tabs_changed = old.tabs_changed;
+        (self.kitty, self.recolored) = (old.kitty, old.recolored);
+        self.cursor_style = old.cursor_style.map(|_| 0);
+        self.other_keys = old.other_keys.map(|_| 0);
     }
 
     pub(super) fn columns(&self) -> usize {
@@ -260,7 +296,6 @@ impl Canvas {
         let columns = self.columns();
         self.wrap_if_due();
         let (mut row, mut column) = self.place();
-        let mut pen = self.pen().clone();
         if column + width > columns {
             if !self.wraps {
                 self.last = None;
@@ -268,24 +303,33 @@ impl Canvas {
             }
             // It does not fit into the last column, which stays empty.
             self.make_way(row, column, columns);
-            pen.flags.insert(Flags::LEADING_WIDE_CHAR_SPACER);
-            self.cells(row)[Column(column)] = pen.clone();
-            pen.flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
+            self.write(row, column, ' ', Flags::LEADING_WIDE_CHAR_SPACER);
             self.wrap();
             (row, column) = self.place();
         }
         self.last = Some(c);
         self.make_way(row, column, column + width);
-        let cells = self.cells(row);
         if width == 2 {
-            pen.flags.insert(Flags::WIDE_CHAR_SPACER);
-            cells[Column(column + 1)] = pen.clone();
-            pen.flags.remove(Flags::WIDE_CHAR_SPACER);
-            pen.flags.insert(Flags::WIDE_CHAR);
+            self.write(row, column + 1, ' ', Flags::WIDE_CHAR_SPACER);
+            self.write(row, column, c, Flags::WIDE_CHAR);
+        } else {
+            self.write(row, column, c, Flags::empty());
         }
-        pen.c = c;
-        cells[Column(column)] = pen;
         self.advance(column + width);
+    }
+
+    /// Writes one cell with the looks of the pen.
+    fn write(&mut self, row: usize, column: usize, c: char, part: Flags) {
+        let grid = &mut self.page.grid;
+        let pen = &grid.cursor.template;
+        let (fg, bg, flags) = (pen.fg, pen.bg, pen.flags);
+        let extra = pen.extra.clone();
+        let cell = &mut grid[line(row)][Column(column)];
+        cell.c = c;
+        (cell.fg, cell.bg, cell.flags) = (fg, bg, flags | part);
+        if cell.extra.is_some() || extra.is_some() {
+            cell.extra = extra;
+        }
     }
 
     /// A mark over the character before the cursor.

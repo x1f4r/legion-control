@@ -22,6 +22,7 @@ impl Canvas {
             return;
         }
         self.last = None;
+        self.spare = None;
         if let Some(main) = &mut self.main {
             resize_second(&mut self.page.grid, columns, rows);
             resize_main(&mut main.grid, &mut self.history, columns, rows);

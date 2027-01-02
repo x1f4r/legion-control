@@ -199,22 +199,6 @@ impl Canvas {
         self.settle();
     }
 
-    /// Everything as in a new terminal, but for the title.
-    fn reset(&mut self) {
-        let fresh = Canvas::new(self.columns(), self.rows(), 0);
-        let old = std::mem::replace(self, fresh);
-        self.history = old.history;
-        self.history.clear();
-        (self.title, self.titles) = (old.title, old.titles);
-        // A viewer may have missed this, and still have what was changed before. So a snapshot has
-        // to name these again.
-        self.modes = old.modes.into_keys().map(|mode| (mode, false)).collect();
-        self.tabs_changed = old.tabs_changed;
-        (self.kitty, self.recolored) = (old.kitty, old.recolored);
-        self.cursor_style = old.cursor_style.map(|_| 0);
-        self.other_keys = old.other_keys.map(|_| 0);
-    }
-
     /// The smaller reset, which leaves the text and the cursor where they are.
     fn soft_reset(&mut self) {
         (self.insert, self.origin, self.keypad) = (false, false, false);
@@ -308,7 +292,7 @@ impl Canvas {
             },
             (b'?', 0, b'W') if csi.number(0) == 5 => {
                 self.tabs = (0..columns).map(|column| column % TAB == 0).collect();
-                self.tabs_cleared = false;
+                (self.tabs_changed, self.tabs_cleared) = (true, false);
             }
             (0, 0, b'm') => {
                 let pen = self.pen();
@@ -440,7 +424,9 @@ impl Canvas {
         if self.main.is_some() {
             return;
         }
-        let mut page = Page::new(self.columns(), self.rows());
+        let (columns, rows) = (self.columns(), self.rows());
+        let new = || Page::new(columns, rows);
+        let mut page = self.spare.take().unwrap_or_else(new);
         page.grid.cursor = self.page.grid.cursor.clone();
         let mut main = std::mem::replace(&mut self.page, page);
         // As for the cursor that is shown.
@@ -453,10 +439,12 @@ impl Canvas {
         self.erase_rows(0, self.rows());
     }
 
-    fn show_main(&mut self) {
+    pub(super) fn show_main(&mut self) {
         if let Some(main) = self.main.take() {
-            let second = std::mem::replace(&mut self.page, main);
-            self.page.grid.cursor = second.grid.cursor;
+            let mut second = std::mem::replace(&mut self.page, main);
+            self.page.grid.cursor = second.grid.cursor.clone();
+            second.clear();
+            self.spare = Some(second);
         }
     }
 
