@@ -1745,7 +1745,7 @@ mod tests {
             code.as_str().to_owned(),
             code.replace('-', " ").to_lowercase(),
             together.clone(),
-            format!("the code is {}, keep it", &*code),
+            format!("the code is {}, keep it", *code),
             format!("legion sign {together}"),
         ];
         for text in &typed {

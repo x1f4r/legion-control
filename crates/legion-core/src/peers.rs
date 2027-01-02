@@ -124,11 +124,14 @@ struct State {
     unwritten: Option<String>,
 }
 
+/// The book in a file, or why it is none.
+type Read = Result<Arc<Book>, String>;
+
 /// What is remembered from one reading of the file to the next.
 #[derive(Default)]
 struct Kept {
-    /// The bytes that were there last, and the book in them.
-    seen: Option<(Vec<u8>, Result<Arc<Book>, String>)>,
+    /// The bytes that were there last, and what was in them.
+    seen: Option<(Vec<u8>, Read)>,
     /// What could not be written, and why.
     unwritten: Option<(Arc<Book>, String)>,
     /// Whether a thread is there that tries again.
@@ -367,40 +370,13 @@ impl PeerBook {
             // What is left of a damaged file still says which fleet this machine is in.
             Found::Unreadable(_) => inner.salvage(&kept).map(|old| Arc::new(Book::new(old))),
         };
-        let (book, took) = match old {
-            None => {
-                let none = Book::before(&opened);
-                let mut book = none;
-                let took = book.take(&opened);
-                (book, took)
-            }
-            Some(old) if old.fleet() == *fleet => {
-                let mut book = Book::clone(&old);
-                let took = book.take(&opened);
-                (book, took)
-            }
-            Some(old) if !replace => {
-                return Err(ErrorBody::new(
-                    ErrorCode::Conflict,
-                    format!(
-                        "This machine belongs to another fleet, {}.",
-                        old.fleet().short()
-                    ),
-                )
-                .with_hint("If it is to leave that one, say `replace=true`. `legion fleet.peers` shows the fleet it is in."));
-            }
-            Some(old) => {
-                let moved = Moved {
-                    from: old.fleet(),
-                    at: at_text(Timestamp::now()),
-                    by: by.to_vec(),
-                    door,
-                };
-                let mut book = Book::clone(&old);
-                let took = book.move_to(opened, moved);
-                (book, took)
-            }
+        let moved = |from| Moved {
+            from,
+            at: at_text(Timestamp::now()),
+            by: by.to_vec(),
+            door,
         };
+        let (book, took) = Book::adopt(old.as_deref(), opened, replace, moved)?;
         inner.write(&mut kept, &book)?;
         drop(lock);
         inner.publish(&kept, &Found::Book(Arc::new(book)));
@@ -551,19 +527,23 @@ impl Inner {
             Ok(book) => Arc::clone(book),
             Err(why) => return Found::Unreadable(why.clone()),
         };
-        match &kept.unwritten {
+        let book = match &kept.unwritten {
             Some((more, _)) if more.fleet() == book.fleet() => {
                 let mut whole = Book::clone(&book);
                 whole.merge(more);
-                Found::Book(Arc::new(whole))
+                Arc::new(whole)
             }
             // It went over to another fleet meanwhile, whose lists know nothing of ours.
             Some(_) => {
                 kept.unwritten = None;
-                Found::Book(book)
+                book
             }
-            None => Found::Book(book),
-        }
+            None => book,
+        };
+        // The next change writes them down.
+        let own = MachineKey::load(&self.paths).ok().flatten();
+        let other = own.and_then(|own| book.with_ids_of(&Own::from(&own).key));
+        Found::Book(other.map_or(book, Arc::new))
     }
 
     /// The list in a file that is no book any more.

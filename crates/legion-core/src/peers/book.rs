@@ -78,7 +78,7 @@ impl Book {
 
     /// The book of a machine that has no list yet and is about to get this one: nothing stands in it
     /// but the fleet.
-    pub(super) fn before(list: &Opened) -> Book {
+    fn before(list: &Opened) -> Book {
         Book::new(Opened {
             signed: Arc::new(SignedList {
                 v: 0,
@@ -142,9 +142,33 @@ impl Book {
         })
     }
 
+    /// The book of a machine that is to trust the fleet of this list: for the first time, once more,
+    /// or in place of another fleet, which only `replace` allows. `moved` is what is written down then.
+    pub(super) fn adopt(
+        old: Option<&Book>,
+        list: Opened,
+        replace: bool,
+        moved: impl FnOnce(PeerKey) -> Moved,
+    ) -> Result<(Book, Took), ErrorBody> {
+        let mut book = old.map_or_else(|| Book::before(&list), Book::clone);
+        let from = book.fleet();
+        let took = if from == list.list.fleet {
+            book.take(&list)
+        } else if replace {
+            book.move_to(list, moved(from))
+        } else {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                format!("This machine belongs to another fleet, {}.", from.short()),
+            )
+            .with_hint("If it is to leave that one, say `replace=true`. `legion fleet.peers` shows the fleet it is in."));
+        };
+        Ok((book, took))
+    }
+
     /// Goes over to another fleet. What its lists do not know ends: the removals of the old fleet
     /// and the requests it has answered. What this machine said itself stays.
-    pub(super) fn move_to(&mut self, list: Opened, moved: Moved) -> Took {
+    fn move_to(&mut self, list: Opened, moved: Moved) -> Took {
         self.watched(|book| {
             book.asked = book.open_requests().cloned().collect();
             book.blocked.retain(|block| !block.signed);
@@ -509,6 +533,24 @@ impl Book {
         self.asked
             .iter()
             .filter(move |request| !answered.contains(&request.id))
+    }
+
+    /// Gives the open requests the ids that they have on the machine with this key, which a new key
+    /// changes. Whoever collects requests works the ids out again and passes over one that is not
+    /// right, so without this a removal that was asked for before would be lost with the old key.
+    ///
+    /// Gives `None` if all of them are right, as they nearly always are.
+    pub(super) fn with_ids_of(&self, own: &PeerKey) -> Option<Book> {
+        let wrong = |request: &&Request| request.id != request.id_on(own);
+        self.open_requests().find(wrong)?;
+        let answered = &self.list.list.answered;
+        let mut book = self.clone();
+        for request in &mut book.asked {
+            if !answered.contains(&request.id) {
+                request.id = request.id_on(own);
+            }
+        }
+        Some(book)
     }
 
     /// Lets go of requests that were answered and are old.
