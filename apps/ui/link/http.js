@@ -523,6 +523,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         status: 401,
       };
     }
+    const signal = AbortSignal.timeout(START_TIMEOUT_MS);
     let res;
     try {
       res = await fetchOnceOrRetry('/v1/tools?all=1', {
@@ -530,7 +531,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
           Authorization: `Bearer ${current}`,
           Accept: 'application/json',
         },
-        signal: AbortSignal.timeout(START_TIMEOUT_MS),
+        signal,
       });
     } catch {
       throw {
@@ -540,7 +541,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         machine: null,
       };
     }
-    const parsed = await readAnswer(res);
+    const parsed = await readAnswer(res, signal);
     if (!res.ok) throw toError(parsed, res.status);
     if (localNodeName) clearContentUnsupported([localNodeName]);
     const list = Array.isArray(parsed?.tools) ? parsed.tools : [];
