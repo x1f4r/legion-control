@@ -6,21 +6,27 @@
 //! administrators and the system, and nothing for anybody else.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 use crate::Result;
-use crate::atomic::{WriteOptions, write_atomic_prepared};
+use crate::atomic::{WriteOptions, write_atomic_secret};
 
-/// Writes `bytes` to `path` as [`write_atomic`](crate::atomic::write_atomic) does, and makes the file
-/// private before it can be seen under its name, whatever rights an older one had.
+/// Writes `bytes` to `path` as [`write_atomic`](crate::atomic::write_atomic) does, for this account
+/// alone, whatever rights an older file had or the folder hands on. No other account can open the
+/// file once there is something in it, also not under its temporary name.
+///
+/// One gap is left, on macOS and in a folder that hands on rights: whoever opens the file in the
+/// instant in which it is still empty can go on reading it. In a folder that
+/// [`make_private`] has closed there is none.
 pub fn write_private(path: &Path, bytes: &[u8], options: WriteOptions) -> Result<()> {
-    write_atomic_prepared(
-        path,
-        bytes,
-        options.mode(0o600).force_mode(true),
-        make_private,
-    )
+    write_private_from(path, &mut io::Cursor::new(bytes), options)
+}
+
+fn write_private_from<R: Read>(path: &Path, reader: &mut R, options: WriteOptions) -> Result<()> {
+    let options = options.mode(0o600).force_mode(true);
+    write_atomic_secret(path, reader, options, platform::take_from_others)?;
+    Ok(())
 }
 
 /// Takes every right to a file or a folder from other accounts. What is made in such a folder from
@@ -60,6 +66,15 @@ mod platform {
         File::open(path)
             .and_then(|file| super::access_list::clear(&file))
             .map_err(failed)?;
+        Ok(())
+    }
+
+    /// The same for a file that was just made with the mode 0600.
+    pub(super) fn take_from_others(file: &File) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        super::access_list::clear(file)?;
+        #[cfg(not(target_os = "macos"))]
+        let _ = file;
         Ok(())
     }
 
@@ -194,11 +209,11 @@ mod platform {
     use std::ptr::null_mut;
 
     use windows::Win32::Foundation::{
-        GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
+        GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree, WIN32_ERROR,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW, SetSecurityInfo,
     };
     use windows::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce,
@@ -237,17 +252,61 @@ mod platform {
         current_windows_sid().ok_or_else(|| io::Error::other("this account has no SID"))
     }
 
-    #[allow(unsafe_code)]
     pub(super) fn make_private(path: &Path) -> Result<()> {
-        let failed = |error: io::Error| {
-            OsError::from_io(
-                format!("cannot take {} from other accounts", path.display()),
-                error,
-            )
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let set = |acl: *const ACL| {
+            // SAFETY: `name` ends with a zero, and `with_private_list` gives a whole list.
+            #[allow(unsafe_code)]
+            unsafe {
+                SetNamedSecurityInfoW(
+                    PCWSTR::from_raw(name.as_ptr()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(acl),
+                    None,
+                )
+            }
         };
-        let own = own_sid().map_err(failed)?;
+        std::fs::metadata(path)
+            .and_then(|meta| with_private_list(meta.is_dir(), set))
+            .map_err(|error| {
+                OsError::from_io(
+                    format!("cannot take {} from other accounts", path.display()),
+                    error,
+                )
+            })
+    }
+
+    /// The same for an open file, whose handle has the right `WRITE_DAC`.
+    pub(super) fn take_from_others(file: &File) -> io::Result<()> {
+        with_private_list(false, |acl| {
+            // SAFETY: the handle is open as long as `file` is, and `with_private_list` gives a whole
+            // list.
+            #[allow(unsafe_code)]
+            unsafe {
+                SetSecurityInfo(
+                    HANDLE(file.as_raw_handle()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(acl),
+                    None,
+                )
+            }
+        })
+    }
+
+    /// Makes the list of rights that a private file or folder has, and hands it to `set`.
+    #[allow(unsafe_code)]
+    fn with_private_list(
+        folder: bool,
+        set: impl FnOnce(*const ACL) -> WIN32_ERROR,
+    ) -> io::Result<()> {
+        let own = own_sid()?;
         // What is made in a private folder later is private too.
-        let folder = std::fs::metadata(path).map_err(failed)?.is_dir();
         let inherit = if folder { "OICI" } else { "" };
         let rights =
             format!("D:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)(A;{inherit};FA;;;{own})\0");
@@ -261,35 +320,20 @@ mod platform {
                 &mut descriptor,
                 None,
             )
-        }
-        .map_err(|error| failed(error.into()))?;
+        }?;
         let _freed = Freed(descriptor.0);
 
         let (mut present, mut defaulted) = (BOOL::default(), BOOL::default());
         let mut acl: *mut ACL = null_mut();
         // SAFETY: `descriptor` was made above and lives until the end of this function, and `acl`
         // points into it.
-        unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted) }
-            .map_err(|error| failed(error.into()))?;
+        unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted) }?;
         // A missing list would mean full control for everybody.
         if !present.as_bool() || acl.is_null() {
-            return Err(failed(io::Error::other("the list of rights is empty")));
+            return Err(io::Error::other("the list of rights is empty"));
         }
-
-        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        // SAFETY: `name` ends with a zero and `acl` is a whole list inside `descriptor`.
-        let code = unsafe {
-            SetNamedSecurityInfoW(
-                PCWSTR::from_raw(name.as_ptr()),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                Some(acl),
-                None,
-            )
-        };
-        code.ok().map_err(|error| failed(error.into()))
+        set(acl).ok()?;
+        Ok(())
     }
 
     #[allow(unsafe_code)]
@@ -409,13 +453,84 @@ mod tests {
         );
     }
 
+    /// Gives its bytes one by one, and looks before each whether others could read the file they go to.
+    struct Watched<'a> {
+        folder: &'a Path,
+        bytes: &'a [u8],
+        seen: usize,
+        fails: bool,
+    }
+
+    impl Read for Watched<'_> {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            let mut entries = std::fs::read_dir(self.folder).unwrap();
+            let file = entries.next().unwrap().unwrap().path();
+            assert!(entries.next().is_none());
+            assert!(file.to_string_lossy().contains("legion-tmp"));
+            // On Windows nobody can open it, and on Unix nobody but this account.
+            #[cfg(windows)]
+            assert_eq!(File::open(&file).unwrap_err().raw_os_error(), Some(32));
+            #[cfg(unix)]
+            assert_eq!(others(&file), None);
+            self.seen += 1;
+            let Some((first, rest)) = self.bytes.split_first() else {
+                return match self.fails {
+                    true => Err(io::Error::other("nothing more to read")),
+                    false => Ok(0),
+                };
+            };
+            into[0] = *first;
+            self.bytes = rest;
+            Ok(1)
+        }
+    }
+
     #[test]
-    fn a_private_folder_can_still_be_used() {
+    fn nobody_can_open_a_private_file_while_it_is_written() {
         let dir = tempfile::tempdir().unwrap();
+        hand_on(dir.path());
+        // Any other file that is made here can be read by everybody.
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let plain = dir.path().join("plain");
+            std::fs::write(&plain, "").unwrap();
+            assert!(others(&plain).is_some());
+            std::fs::remove_file(&plain).unwrap();
+        }
+
+        let path = dir.path().join("key");
+        for fails in [true, false] {
+            let mut reader = Watched {
+                folder: dir.path(),
+                bytes: b"one",
+                seen: 0,
+                fails,
+            };
+            let written = write_private_from(&path, &mut reader, WriteOptions::create_new());
+            assert_eq!((written.is_err(), reader.seen), (fails, 4), "{written:?}");
+            let left = std::fs::read_dir(dir.path()).unwrap().count();
+            assert_eq!(left, usize::from(!fails), "{written:?}");
+        }
+        assert_eq!(others(&path), None);
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+    }
+
+    #[test]
+    fn a_private_folder_can_still_be_used_and_hands_nothing_on() {
+        let dir = tempfile::tempdir().unwrap();
+        hand_on(dir.path());
         make_private(dir.path()).unwrap();
         let path = dir.path().join("file");
         std::fs::write(&path, b"one").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        // Its mode is that of any new file on Unix, where the folder is closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(others(dir.path()), None);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(others(&path), None);
         make_private(&path).unwrap();
         assert_eq!(others(&path), None);
     }
@@ -437,11 +552,36 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn run(program: &str, args: &[&str], path: &Path) {
         let mut command = std::process::Command::new(program);
-        let done = command.args(args).arg(path).output().unwrap();
+        // `icacls` wants the path first, and `chmod` last.
+        match cfg!(windows) {
+            true => command.arg(path).args(args),
+            false => command.args(args).arg(path),
+        };
+        let done = command.output().unwrap();
         assert!(done.status.success(), "{done:?}");
+    }
+
+    /// Lets every account into a folder and into all that is made in it, where a system knows that.
+    fn hand_on(folder: &Path) {
+        #[cfg(windows)]
+        run("icacls", &["/grant", "*S-1-1-0:(OI)(CI)(M)"], folder);
+        #[cfg(target_os = "macos")]
+        run(
+            "/bin/chmod",
+            &[
+                "+a",
+                "everyone allow read,execute,list,search,file_inherit,directory_inherit",
+            ],
+            folder,
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -454,12 +594,7 @@ mod tests {
     /// Gives every account the right to read it.
     #[cfg(windows)]
     fn open_it(path: &Path) {
-        let done = std::process::Command::new("icacls")
-            .arg(path)
-            .args(["/grant", "*S-1-1-0:(R)"])
-            .output()
-            .unwrap();
-        assert!(done.status.success(), "{done:?}");
+        run("icacls", &["/grant", "*S-1-1-0:(R)"], path);
         assert_eq!(others(path).unwrap(), "S-1-1-0 has a right to it");
     }
 }
