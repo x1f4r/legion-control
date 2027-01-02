@@ -1,0 +1,369 @@
+\x1b[?1049h\x1b[22;0;0t\x1b[30;1H\x1b[?1h\x1b=\r2027-01-01 10:00:00 tower \x1b[31merror
+\x1b[0m packet 0 from 192.0.2.1 which came twice, and was not sent again bec\x1b[m \x08
+\x1b[31m\x1b[0mause the other side had seen it already, as it said\x1b[m\r\n
+2027-01-01 10:00:01 tower \x1b[33mwarning\x1b[0m packet 37 from 192.0.2.2\x1b[m\r\n
+2027-01-01 10:00:02 tower \x1b[32minfo\x1b[0m packet 74 from 192.0.2.3\x1b[m\r\n
+2027-01-01 10:00:03 tower \x1b[32minfo\x1b[0m packet 111 from 192.0.2.4\x1b[m\r\n
+2027-01-01 10:00:04 tower \x1b[32minfo\x1b[0m packet 148 from 192.0.2.5\x1b[m\r\n
+2027-01-01 10:00:05 tower \x1b[32minfo\x1b[0m packet 185 from 192.0.2.6\x1b[m\r\n
+2027-01-01 10:00:06 tower \x1b[32minfo\x1b[0m packet 222 from 192.0.2.7\x1b[m\r\n
+2027-01-01 10:00:07 tower \x1b[31merror\x1b[0m packet 259 from 192.0.2.8\x1b[m\r\n
+2027-01-01 10:00:08 tower \x1b[33mwarning\x1b[0m packet 296 from 192.0.2.9\x1b[m\r\n
+2027-01-01 10:00:09 tower \x1b[32minfo\x1b[0m packet 333 from 192.0.2.10 which came twice, and was n
+ot sent again b\x1b[m \x08\x1b[32m\x1b[0mecause the other side had seen it already, as it said
+\x1b[m\r\n
+2027-01-01 10:00:10 tower \x1b[32minfo\x1b[0m packet 370 from 192.0.2.11\x1b[m\r\n
+2027-01-01 10:00:11 tower \x1b[32minfo\x1b[0m packet 407 from 192.0.2.12\x1b[m\r\n
+2027-01-01 10:00:12 tower \x1b[32minfo\x1b[0m packet 444 from 192.0.2.13\x1b[m\r\n
+2027-01-01 10:00:13 tower \x1b[32minfo\x1b[0m packet 481 from 192.0.2.14\x1b[m\r\n
+2027-01-01 10:00:14 tower \x1b[31merror\x1b[0m packet 518 from 192.0.2.15\x1b[m\r\n
+2027-01-01 10:00:15 tower \x1b[33mwarning\x1b[0m packet 555 from 192.0.2.16\x1b[m\r\n
+2027-01-01 10:00:16 tower \x1b[32minfo\x1b[0m packet 592 from 192.0.2.17\x1b[m\r\n
+2027-01-01 10:00:17 tower \x1b[32minfo\x1b[0m packet 629 from 192.0.2.18\x1b[m\r\n
+2027-01-01 10:00:18 tower \x1b[32minfo\x1b[0m packet 666 from 192.0.2.19 which came twice, and was n
+ot sent again b\x1b[m \x08\x1b[32m\x1b[0mecause the other side had seen it already, as it said
+\x1b[m\r\n
+2027-01-01 10:00:19 tower \x1b[32minfo\x1b[0m packet 703 from 192.0.2.20\x1b[m\r\n
+2027-01-01 10:00:20 tower \x1b[32minfo\x1b[0m packet 740 from 192.0.2.21\x1b[m\r\n
+2027-01-01 10:00:21 tower \x1b[31merror\x1b[0m packet 777 from 192.0.2.22\x1b[m\r\n
+2027-01-01 10:00:22 tower \x1b[33mwarning\x1b[0m packet 814 from 192.0.2.23\x1b[m\r\n
+2027-01-01 10:00:23 tower \x1b[32minfo\x1b[0m packet 851 from 192.0.2.24\x1b[m\r\n
+2027-01-01 10:00:24 tower \x1b[32minfo\x1b[0m packet 888 from 192.0.2.25\x1b[m\r\n
+2027-01-01 10:00:25 tower \x1b[32minfo\x1b[0m packet 925 from 192.0.2.26\x1b[m\r\n
+\x1b[7mlog.txt\x1b[27m\x1b[K\r\x1b[K2027-01-01 10:00:26 tower \x1b[32minfo\x1b[0m packet 962 from 19
+2.0.2.27\x1b[m\r\n
+2027-01-01 10:00:27 tower \x1b[32minfo\x1b[0m packet 999 from 192.0.2.28 which came twice, and was n
+ot sent again b\x1b[m \x08\x1b[32m\x1b[0mecause the other side had seen it already, as it said
+\x1b[m\r\n
+2027-01-01 10:00:28 tower \x1b[31merror\x1b[0m packet 36 from 192.0.2.29\x1b[m\r\n
+2027-01-01 10:00:29 tower \x1b[33mwarning\x1b[0m packet 73 from 192.0.2.30\x1b[m\r\n
+2027-01-01 10:00:30 tower \x1b[32minfo\x1b[0m packet 110 from 192.0.2.31\x1b[m\r\n
+2027-01-01 10:00:31 tower \x1b[32minfo\x1b[0m packet 147 from 192.0.2.32\x1b[m\r\n
+2027-01-01 10:00:32 tower \x1b[32minfo\x1b[0m packet 184 from 192.0.2.33\x1b[m\r\n
+2027-01-01 10:00:33 tower \x1b[32minfo\x1b[0m packet 221 from 192.0.2.34\x1b[m\r\n
+2027-01-01 10:00:34 tower \x1b[32minfo\x1b[0m packet 258 from 192.0.2.35\x1b[m\r\n
+2027-01-01 10:00:35 tower \x1b[31merror\x1b[0m packet 295 from 192.0.2.36\x1b[m\r\n
+2027-01-01 10:00:36 tower \x1b[33mwarning\x1b[0m packet 332 from 192.0.2.37 which came twice, and wa
+s not sent agai\x1b[m \x08\x1b[33m\x1b[0mn because the other side had seen it already, as it said
+\x1b[m\r\n
+2027-01-01 10:00:37 tower \x1b[32minfo\x1b[0m packet 369 from 192.0.2.38\x1b[m\r\n
+2027-01-01 10:00:38 tower \x1b[32minfo\x1b[0m packet 406 from 192.0.2.39\x1b[m\r\n
+2027-01-01 10:00:39 tower \x1b[32minfo\x1b[0m packet 443 from 192.0.2.40\x1b[m\r\n
+2027-01-01 10:00:40 tower \x1b[32minfo\x1b[0m packet 480 from 192.0.2.41\x1b[m\r\n
+2027-01-01 10:00:41 tower \x1b[32minfo\x1b[0m packet 517 from 192.0.2.42\x1b[m\r\n
+2027-01-01 10:00:42 tower \x1b[31merror\x1b[0m packet 554 from 192.0.2.43\x1b[m\r\n
+2027-01-01 10:00:43 tower \x1b[33mwarning\x1b[0m packet 591 from 192.0.2.44\x1b[m\r\n
+2027-01-01 10:00:44 tower \x1b[32minfo\x1b[0m packet 628 from 192.0.2.45\x1b[m\r\n
+2027-01-01 10:00:45 tower \x1b[32minfo\x1b[0m packet 665 from 192.0.2.46 which came twice, and was n
+ot sent again b\x1b[m \x08\x1b[32m\x1b[0mecause the other side had seen it already, as it said
+\x1b[m\r\n
+2027-01-01 10:00:46 tower \x1b[32minfo\x1b[0m packet 702 from 192.0.2.47\x1b[m\r\n
+2027-01-01 10:00:47 tower \x1b[32minfo\x1b[0m packet 739 from 192.0.2.48\x1b[m\r\n
+2027-01-01 10:00:48 tower \x1b[32minfo\x1b[0m packet 776 from 192.0.2.49\x1b[m\r\n
+2027-01-01 10:00:49 tower \x1b[31merror\x1b[0m packet 813 from 192.0.2.50\x1b[m\r\n
+2027-01-01 10:00:50 tower \x1b[33mwarning\x1b[0m packet 850 from 192.0.2.51\x1b[m\r\n
+2027-01-01 10:00:51 tower \x1b[32minfo\x1b[0m packet 887 from 192.0.2.52\x1b[m\r\n
+:\x1b[K\r\x1b[K2027-01-01 10:00:52 tower \x1b[32minfo\x1b[0m packet 924 from 192.0.2.53
+\x1b[m\r\n
+:\x1b[K\r\x1b[K2027-01-01 10:00:53 tower \x1b[32minfo\x1b[0m packet 961 from 192.0.2.54
+\x1b[m\r\n
+:\x1b[K\r\x1b[K/\x1b[Ke\x08e\x1b[Kr\x08r\x1b[Kr\x08r\x1b[Ko\x08o\x1b[Kr\x08r\r\x1b[K
+\x1b[1;1H\x1b[K\x1b[32m\x1b[0mecause the other side had seen it already, as it said
+\x1b[m\r\n
+\x1b[2;1H\x1b[K2027-01-01 10:00:28 tower \x1b[31merror\x1b[0m packet 36 from 192.0.2.29
+\x1b[m\r\n
+\x1b[3;1H\x1b[K2027-01-01 10:00:29 tower \x1b[33mwarning\x1b[0m packet 73 from 192.0.2.30
+\x1b[m\r\n
+\x1b[4;1H\x1b[K2027-01-01 10:00:30 tower \x1b[32minfo\x1b[0m packet 110 from 192.0.2.31
+\x1b[m\r\n
+\x1b[5;1H\x1b[K2027-01-01 10:00:31 tower \x1b[32minfo\x1b[0m packet 147 from 192.0.2.32
+\x1b[m\r\n
+\x1b[6;1H\x1b[K2027-01-01 10:00:32 tower \x1b[32minfo\x1b[0m packet 184 from 192.0.2.33
+\x1b[m\r\n
+\x1b[7;1H\x1b[K2027-01-01 10:00:33 tower \x1b[32minfo\x1b[0m packet 221 from 192.0.2.34
+\x1b[m\r\n
+\x1b[8;1H\x1b[K2027-01-01 10:00:34 tower \x1b[32minfo\x1b[0m packet 258 from 192.0.2.35
+\x1b[m\r\n
+\x1b[9;1H\x1b[K2027-01-01 10:00:35 tower \x1b[31merror\x1b[0m packet 295 from 192.0.2.36
+\x1b[m\r\n
+\x1b[10;1H\x1b[K2027-01-01 10:00:36 tower \x1b[33mwarning\x1b[0m packet 332 from 192.0.2.37 which ca
+me twice, and was not sent agai\x1b[m \x08\x1b[11;1H\x1b[K\x1b[33m\x1b[0mn because the other side ha
+d seen it already, as it said\x1b[m\r\n
+\x1b[12;1H\x1b[K2027-01-01 10:00:37 tower \x1b[32minfo\x1b[0m packet 369 from 192.0.2.38
+\x1b[m\r\n
+\x1b[13;1H\x1b[K2027-01-01 10:00:38 tower \x1b[32minfo\x1b[0m packet 406 from 192.0.2.39
+\x1b[m\r\n
+\x1b[14;1H\x1b[K2027-01-01 10:00:39 tower \x1b[32minfo\x1b[0m packet 443 from 192.0.2.40
+\x1b[m\r\n
+\x1b[15;1H\x1b[K2027-01-01 10:00:40 tower \x1b[32minfo\x1b[0m packet 480 from 192.0.2.41
+\x1b[m\r\n
+\x1b[16;1H\x1b[K2027-01-01 10:00:41 tower \x1b[32minfo\x1b[0m packet 517 from 192.0.2.42
+\x1b[m\r\n
+\x1b[17;1H\x1b[K2027-01-01 10:00:42 tower \x1b[31merror\x1b[0m packet 554 from 192.0.2.43
+\x1b[m\r\n
+\x1b[18;1H\x1b[K2027-01-01 10:00:43 tower \x1b[33mwarning\x1b[0m packet 591 from 192.0.2.44
+\x1b[m\r\n
+\x1b[19;1H\x1b[K2027-01-01 10:00:44 tower \x1b[32minfo\x1b[0m packet 628 from 192.0.2.45
+\x1b[m\r\n
+\x1b[20;1H\x1b[K2027-01-01 10:00:45 tower \x1b[32minfo\x1b[0m packet 665 from 192.0.2.46 which came\x20
+twice, and was not sent again b\x1b[m \x08\x1b[21;1H\x1b[K\x1b[32m\x1b[0mecause the other side had s
+een it already, as it said\x1b[m\r\n
+\x1b[22;1H\x1b[K2027-01-01 10:00:46 tower \x1b[32minfo\x1b[0m packet 702 from 192.0.2.47
+\x1b[m\r\n
+\x1b[23;1H\x1b[K2027-01-01 10:00:47 tower \x1b[32minfo\x1b[0m packet 739 from 192.0.2.48
+\x1b[m\r\n
+\x1b[24;1H\x1b[K2027-01-01 10:00:48 tower \x1b[32minfo\x1b[0m packet 776 from 192.0.2.49
+\x1b[m\r\n
+\x1b[25;1H\x1b[K2027-01-01 10:00:49 tower \x1b[31merror\x1b[0m packet 813 from 192.0.2.50
+\x1b[m\r\n
+\x1b[26;1H\x1b[K2027-01-01 10:00:50 tower \x1b[33mwarning\x1b[0m packet 850 from 192.0.2.51
+\x1b[m\r\n
+\x1b[27;1H\x1b[K2027-01-01 10:00:51 tower \x1b[32minfo\x1b[0m packet 887 from 192.0.2.52
+\x1b[m\r\n
+\x1b[28;1H\x1b[K2027-01-01 10:00:52 tower \x1b[32minfo\x1b[0m packet 924 from 192.0.2.53
+\x1b[m\r\n
+\x1b[29;1H\x1b[K2027-01-01 10:00:53 tower \x1b[32minfo\x1b[0m packet 961 from 192.0.2.54
+\x1b[m\r\n
+\x1b[30;1H\x1b[1;1H\x1b[K\x1b[32m\x1b[0mecause the other side had seen it already, as it said
+\x1b[m\r\n
+\x1b[2;1H\x1b[K2027-01-01 10:00:28 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 36 from\x20
+192.0.2.29\x1b[m\r\n
+\x1b[3;1H\x1b[K2027-01-01 10:00:29 tower \x1b[33mwarning\x1b[0m packet 73 from 192.0.2.30
+\x1b[m\r\n
+\x1b[4;1H\x1b[K2027-01-01 10:00:30 tower \x1b[32minfo\x1b[0m packet 110 from 192.0.2.31
+\x1b[m\r\n
+\x1b[5;1H\x1b[K2027-01-01 10:00:31 tower \x1b[32minfo\x1b[0m packet 147 from 192.0.2.32
+\x1b[m\r\n
+\x1b[6;1H\x1b[K2027-01-01 10:00:32 tower \x1b[32minfo\x1b[0m packet 184 from 192.0.2.33
+\x1b[m\r\n
+\x1b[7;1H\x1b[K2027-01-01 10:00:33 tower \x1b[32minfo\x1b[0m packet 221 from 192.0.2.34
+\x1b[m\r\n
+\x1b[8;1H\x1b[K2027-01-01 10:00:34 tower \x1b[32minfo\x1b[0m packet 258 from 192.0.2.35
+\x1b[m\r\n
+\x1b[9;1H\x1b[K2027-01-01 10:00:35 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 295 from
+ 192.0.2.36\x1b[m\r\n
+\x1b[10;1H\x1b[K2027-01-01 10:00:36 tower \x1b[33mwarning\x1b[0m packet 332 from 192.0.2.37 which ca
+me twice, and was not sent agai\x1b[m \x08\x1b[11;1H\x1b[K\x1b[33m\x1b[0mn because the other side ha
+d seen it already, as it said\x1b[m\r\n
+\x1b[12;1H\x1b[K2027-01-01 10:00:37 tower \x1b[32minfo\x1b[0m packet 369 from 192.0.2.38
+\x1b[m\r\n
+\x1b[13;1H\x1b[K2027-01-01 10:00:38 tower \x1b[32minfo\x1b[0m packet 406 from 192.0.2.39
+\x1b[m\r\n
+\x1b[14;1H\x1b[K2027-01-01 10:00:39 tower \x1b[32minfo\x1b[0m packet 443 from 192.0.2.40
+\x1b[m\r\n
+\x1b[15;1H\x1b[K2027-01-01 10:00:40 tower \x1b[32minfo\x1b[0m packet 480 from 192.0.2.41
+\x1b[m\r\n
+\x1b[16;1H\x1b[K2027-01-01 10:00:41 tower \x1b[32minfo\x1b[0m packet 517 from 192.0.2.42
+\x1b[m\r\n
+\x1b[17;1H\x1b[K2027-01-01 10:00:42 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 554 fro
+m 192.0.2.43\x1b[m\r\n
+\x1b[18;1H\x1b[K2027-01-01 10:00:43 tower \x1b[33mwarning\x1b[0m packet 591 from 192.0.2.44
+\x1b[m\r\n
+\x1b[19;1H\x1b[K2027-01-01 10:00:44 tower \x1b[32minfo\x1b[0m packet 628 from 192.0.2.45
+\x1b[m\r\n
+\x1b[20;1H\x1b[K2027-01-01 10:00:45 tower \x1b[32minfo\x1b[0m packet 665 from 192.0.2.46 which came\x20
+twice, and was not sent again b\x1b[m \x08\x1b[21;1H\x1b[K\x1b[32m\x1b[0mecause the other side had s
+een it already, as it said\x1b[m\r\n
+\x1b[22;1H\x1b[K2027-01-01 10:00:46 tower \x1b[32minfo\x1b[0m packet 702 from 192.0.2.47
+\x1b[m\r\n
+\x1b[23;1H\x1b[K2027-01-01 10:00:47 tower \x1b[32minfo\x1b[0m packet 739 from 192.0.2.48
+\x1b[m\r\n
+\x1b[24;1H\x1b[K2027-01-01 10:00:48 tower \x1b[32minfo\x1b[0m packet 776 from 192.0.2.49
+\x1b[m\r\n
+\x1b[25;1H\x1b[K2027-01-01 10:00:49 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 813 fro
+m 192.0.2.50\x1b[m\r\n
+\x1b[26;1H\x1b[K2027-01-01 10:00:50 tower \x1b[33mwarning\x1b[0m packet 850 from 192.0.2.51
+\x1b[m\r\n
+\x1b[27;1H\x1b[K2027-01-01 10:00:51 tower \x1b[32minfo\x1b[0m packet 887 from 192.0.2.52
+\x1b[m\r\n
+\x1b[28;1H\x1b[K2027-01-01 10:00:52 tower \x1b[32minfo\x1b[0m packet 924 from 192.0.2.53
+\x1b[m\r\n
+\x1b[29;1H\x1b[K2027-01-01 10:00:53 tower \x1b[32minfo\x1b[0m packet 961 from 192.0.2.54
+\x1b[m\r\n
+\x1b[30;1H2027-01-01 10:00:54 tower \x1b[32minfo\x1b[0m packet 998 from 192.0.2.55 which came twice,
+ and was not sent again b\x1b[m \x08:\x1b[K\r\x1b[K/\r\x1b[K\x1b[32m\x1b[0mecause the other side had
+ seen it already, as it said\x1b[m\r\n
+2027-01-01 10:00:55 tower \x1b[32minfo\x1b[0m packet 35 from 192.0.2.56\x1b[m\r\n
+2027-01-01 10:00:56 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 72 from 192.0.2.57
+\x1b[m\r\n
+2027-01-01 10:00:57 tower \x1b[33mwarning\x1b[0m packet 109 from 192.0.2.58\x1b[m\r\n
+2027-01-01 10:00:58 tower \x1b[32minfo\x1b[0m packet 146 from 192.0.2.59\x1b[m\r\n
+2027-01-01 10:00:59 tower \x1b[32minfo\x1b[0m packet 183 from 192.0.2.60\x1b[m\r\n
+2027-01-01 10:01:00 tower \x1b[32minfo\x1b[0m packet 220 from 192.0.2.61\x1b[m\r\n
+:\x1b[K\r\x1b[K/\r\x1b[K2027-01-01 10:01:01 tower \x1b[32minfo\x1b[0m packet 257 from 192.0.2.62
+\x1b[m\r\n
+2027-01-01 10:01:02 tower \x1b[32minfo\x1b[0m packet 294 from 192.0.2.63\x1b[m\r\n
+2027-01-01 10:01:03 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 331 from 192.0.2.64 whi
+ch came twice, and was not sent again \x1b[m \x08\x1b[31m\x1b[31m\x1b[0mbecause the other side had s
+een it already, as it said\x1b[m\r\n
+2027-01-01 10:01:04 tower \x1b[33mwarning\x1b[0m packet 368 from 192.0.2.65\x1b[m\r\n
+2027-01-01 10:01:05 tower \x1b[32minfo\x1b[0m packet 405 from 192.0.2.66\x1b[m\r\n
+2027-01-01 10:01:06 tower \x1b[32minfo\x1b[0m packet 442 from 192.0.2.67\x1b[m\r\n
+2027-01-01 10:01:07 tower \x1b[32minfo\x1b[0m packet 479 from 192.0.2.68\x1b[m\r\n
+:\x1b[K\r\x1b[K...skipping...\r\n
+2027-01-01 10:02:54 tower \x1b[32minfo\x1b[0m packet 438 from 192.0.2.175\x1b[m\r\n
+2027-01-01 10:02:55 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 475 from 192.0.2.176
+\x1b[m\r\n
+2027-01-01 10:02:56 tower \x1b[33mwarning\x1b[0m packet 512 from 192.0.2.177\x1b[m\r\n
+2027-01-01 10:02:57 tower \x1b[32minfo\x1b[0m packet 549 from 192.0.2.178\x1b[m\r\n
+2027-01-01 10:02:58 tower \x1b[32minfo\x1b[0m packet 586 from 192.0.2.179\x1b[m\r\n
+2027-01-01 10:02:59 tower \x1b[32minfo\x1b[0m packet 623 from 192.0.2.180\x1b[m\r\n
+2027-01-01 10:03:00 tower \x1b[32minfo\x1b[0m packet 660 from 192.0.2.181 which came twice, and was\x20
+not sent again \x1b[m \x08\x1b[32m\x1b[0mbecause the other side had seen it already, as it said
+\x1b[m\r\n
+2027-01-01 10:03:01 tower \x1b[32minfo\x1b[0m packet 697 from 192.0.2.182\x1b[m\r\n
+2027-01-01 10:03:02 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 734 from 192.0.2.183
+\x1b[m\r\n
+2027-01-01 10:03:03 tower \x1b[33mwarning\x1b[0m packet 771 from 192.0.2.184\x1b[m\r\n
+2027-01-01 10:03:04 tower \x1b[32minfo\x1b[0m packet 808 from 192.0.2.185\x1b[m\r\n
+2027-01-01 10:03:05 tower \x1b[32minfo\x1b[0m packet 845 from 192.0.2.186\x1b[m\r\n
+2027-01-01 10:03:06 tower \x1b[32minfo\x1b[0m packet 882 from 192.0.2.187\x1b[m\r\n
+2027-01-01 10:03:07 tower \x1b[32minfo\x1b[0m packet 919 from 192.0.2.188\x1b[m\r\n
+2027-01-01 10:03:08 tower \x1b[32minfo\x1b[0m packet 956 from 192.0.2.189\x1b[m\r\n
+2027-01-01 10:03:09 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 993 from 192.0.2.190 wh
+ich came twice, and was not sent again\x1b[m \x08\x1b[31m\x1b[31m\x1b[0m because the other side had\x20
+seen it already, as it said\x1b[m\r\n
+2027-01-01 10:03:10 tower \x1b[33mwarning\x1b[0m packet 30 from 192.0.2.191\x1b[m\r\n
+2027-01-01 10:03:11 tower \x1b[32minfo\x1b[0m packet 67 from 192.0.2.192\x1b[m\r\n
+2027-01-01 10:03:12 tower \x1b[32minfo\x1b[0m packet 104 from 192.0.2.193\x1b[m\r\n
+2027-01-01 10:03:13 tower \x1b[32minfo\x1b[0m packet 141 from 192.0.2.194\x1b[m\r\n
+2027-01-01 10:03:14 tower \x1b[32minfo\x1b[0m packet 178 from 192.0.2.195\x1b[m\r\n
+2027-01-01 10:03:15 tower \x1b[32minfo\x1b[0m packet 215 from 192.0.2.196\x1b[m\r\n
+2027-01-01 10:03:16 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 252 from 192.0.2.197
+\x1b[m\r\n
+2027-01-01 10:03:17 tower \x1b[33mwarning\x1b[0m packet 289 from 192.0.2.198\x1b[m\r\n
+2027-01-01 10:03:18 tower \x1b[32minfo\x1b[0m packet 326 from 192.0.2.199 which came twice, and was\x20
+not sent again \x1b[m \x08\x1b[32m\x1b[0mbecause the other side had seen it already, as it said
+\x1b[m\r\n
+2027-01-01 10:03:19 tower \x1b[32minfo\x1b[0m packet 363 from 192.0.2.200\x1b[m\r\n
+\x1b[7m(END)\x1b[27m\x1b[K\r\x1b[K\x1b[H\x1bM2027-01-01 10:02:53 tower \x1b[32minfo
+\x1b[0m packet 401 from 192.0.2.174\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:52 tower \x1b[32minfo\x1b[0m packet 364 from 192.0.2.173
+\x1b[m\r\n
+\x1b[H\x1bM\x1b[32m\x1b[0mbecause the other side had seen it already, as it said
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:51 tower \x1b[32minfo\x1b[0m packet 327 from 192.0.2.172 which came twic
+e, and was not sent again \x1b[m\x1b[H\x1bM2027-01-01 10:02:50 tower \x1b[32minfo
+\x1b[0m packet 290 from 192.0.2.171\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:49 tower \x1b[33mwarning\x1b[0m packet 253 from 192.0.2.170
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:48 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 216 from 192
+.0.2.169\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:47 tower \x1b[32minfo\x1b[0m packet 179 from 192.0.2.168
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:46 tower \x1b[32minfo\x1b[0m packet 142 from 192.0.2.167
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:45 tower \x1b[32minfo\x1b[0m packet 105 from 192.0.2.166
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:44 tower \x1b[32minfo\x1b[0m packet 68 from 192.0.2.165
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:43 tower \x1b[32minfo\x1b[0m packet 31 from 192.0.2.164
+\x1b[m\r\n
+\x1b[H\x1bM\x1b[33m\x1b[0min because the other side had seen it already, as it said
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:42 tower \x1b[33mwarning\x1b[0m packet 994 from 192.0.2.163 which came t
+wice, and was not sent aga\x1b[m\x1b[H\x1bM2027-01-01 10:02:41 tower \x1b[31m\x1b[7merror
+\x1b[27m\x1b[31m\x1b[0m packet 957 from 192.0.2.162\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:40 tower \x1b[32minfo\x1b[0m packet 920 from 192.0.2.161
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:39 tower \x1b[32minfo\x1b[0m packet 883 from 192.0.2.160
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:38 tower \x1b[32minfo\x1b[0m packet 846 from 192.0.2.159
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:37 tower \x1b[32minfo\x1b[0m packet 809 from 192.0.2.158
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:36 tower \x1b[32minfo\x1b[0m packet 772 from 192.0.2.157
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:35 tower \x1b[33mwarning\x1b[0m packet 735 from 192.0.2.156
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:34 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 698 from 192
+.0.2.155\x1b[m\r\n
+\x1b[H\x1bM\x1b[32m\x1b[0mbecause the other side had seen it already, as it said
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:33 tower \x1b[32minfo\x1b[0m packet 661 from 192.0.2.154 which came twic
+e, and was not sent again \x1b[m\x1b[H\x1bM2027-01-01 10:02:32 tower \x1b[32minfo
+\x1b[0m packet 624 from 192.0.2.153\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:31 tower \x1b[32minfo\x1b[0m packet 587 from 192.0.2.152
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:30 tower \x1b[32minfo\x1b[0m packet 550 from 192.0.2.151
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:29 tower \x1b[32minfo\x1b[0m packet 513 from 192.0.2.150
+\x1b[m\r\n
+\x1b[H\x1bM2027-01-01 10:02:28 tower \x1b[33mwarning\x1b[0m packet 476 from 192.0.2.149
+\x1b[m\r\n
+\x1b[30;1H\r\x1b[K:\x1b[K\r\x1b[K\x1b[H\x1bM2027-01-01 10:02:27 tower \x1b[31m\x1b[7merror
+\x1b[27m\x1b[31m\x1b[0m packet 439 from 192.0.2.148\x1b[m\r\n
+\x1b[30;1H\r\x1b[K:\x1b[K\r\x1b[K\x1b[H\x1bM2027-01-01 10:02:26 tower \x1b[32minfo
+\x1b[0m packet 402 from 192.0.2.147\x1b[m\r\n
+\x1b[30;1H\r\x1b[K:\x1b[K\r\x1b[K-\r\x1b[K\x1b[7mChop long lines  (press RETURN)
+\x1b[27m\x1b[30;1H\x1b[K\x1b[H\x1b[2J\x1b[H2027-01-01 10:02:26 tower \x1b[32minfo
+\x1b[0m packet 402 from 192.0.2.147\x1b[m\r\n
+2027-01-01 10:02:27 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 439 from 192.0.2.148
+\x1b[m\r\n
+2027-01-01 10:02:28 tower \x1b[33mwarning\x1b[0m packet 476 from 192.0.2.149\x1b[m\r\n
+2027-01-01 10:02:29 tower \x1b[32minfo\x1b[0m packet 513 from 192.0.2.150\x1b[m\r\n
+2027-01-01 10:02:30 tower \x1b[32minfo\x1b[0m packet 550 from 192.0.2.151\x1b[m\r\n
+2027-01-01 10:02:31 tower \x1b[32minfo\x1b[0m packet 587 from 192.0.2.152\x1b[m\r\n
+2027-01-01 10:02:32 tower \x1b[32minfo\x1b[0m packet 624 from 192.0.2.153\x1b[m\r\n
+2027-01-01 10:02:33 tower \x1b[32minfo\x1b[0m packet 661 from 192.0.2.154 which came twice, and was\x20
+not sent again\x1b[m\x1b[7m>\x1b[27m\r\n
+2027-01-01 10:02:34 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 698 from 192.0.2.155
+\x1b[m\r\n
+2027-01-01 10:02:35 tower \x1b[33mwarning\x1b[0m packet 735 from 192.0.2.156\x1b[m\r\n
+2027-01-01 10:02:36 tower \x1b[32minfo\x1b[0m packet 772 from 192.0.2.157\x1b[m\r\n
+2027-01-01 10:02:37 tower \x1b[32minfo\x1b[0m packet 809 from 192.0.2.158\x1b[m\r\n
+2027-01-01 10:02:38 tower \x1b[32minfo\x1b[0m packet 846 from 192.0.2.159\x1b[m\r\n
+2027-01-01 10:02:39 tower \x1b[32minfo\x1b[0m packet 883 from 192.0.2.160\x1b[m\r\n
+2027-01-01 10:02:40 tower \x1b[32minfo\x1b[0m packet 920 from 192.0.2.161\x1b[m\r\n
+2027-01-01 10:02:41 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 957 from 192.0.2.162
+\x1b[m\r\n
+2027-01-01 10:02:42 tower \x1b[33mwarning\x1b[0m packet 994 from 192.0.2.163 which came twice, and w
+as not sent ag\x1b[m\x1b[7m>\x1b[27m\r\n
+2027-01-01 10:02:43 tower \x1b[32minfo\x1b[0m packet 31 from 192.0.2.164\x1b[m\r\n
+2027-01-01 10:02:44 tower \x1b[32minfo\x1b[0m packet 68 from 192.0.2.165\x1b[m\r\n
+2027-01-01 10:02:45 tower \x1b[32minfo\x1b[0m packet 105 from 192.0.2.166\x1b[m\r\n
+2027-01-01 10:02:46 tower \x1b[32minfo\x1b[0m packet 142 from 192.0.2.167\x1b[m\r\n
+2027-01-01 10:02:47 tower \x1b[32minfo\x1b[0m packet 179 from 192.0.2.168\x1b[m\r\n
+2027-01-01 10:02:48 tower \x1b[31m\x1b[7merror\x1b[27m\x1b[31m\x1b[0m packet 216 from 192.0.2.169
+\x1b[m\r\n
+2027-01-01 10:02:49 tower \x1b[33mwarning\x1b[0m packet 253 from 192.0.2.170\x1b[m\r\n
+2027-01-01 10:02:50 tower \x1b[32minfo\x1b[0m packet 290 from 192.0.2.171\x1b[m\r\n
+2027-01-01 10:02:51 tower \x1b[32minfo\x1b[0m packet 327 from 192.0.2.172 which came twice, and was\x20
+not sent again\x1b[m\x1b[7m>\x1b[27m\r\n
+2027-01-01 10:02:52 tower \x1b[32minfo\x1b[0m packet 364 from 192.0.2.173\x1b[m\r\n
+2027-01-01 10:02:53 tower \x1b[32minfo\x1b[0m packet 401 from 192.0.2.174\x1b[m\r\n
+2027-01-01 10:02:54 tower \x1b[32minfo\x1b[0m packet 438 from 192.0.2.175\x1b[m\r\n
+:\x1b[K\r\x1b[K \x1b[KESC\x08\x08\x08ESC\x1b[K[\x08[\x1b[KC\x08C\x07\r\x1b[K:\x1b[K\r
+\x1b[K&/\x1b[Kw\x08w\x1b[Ka\x08a\x1b[Kr\x08r\x1b[Kn\x08n\x1b[Ki\x08i\x1b[Kn\x08n
+\x1b[Kg\x08g\r\x1b[K\x1b[H\x1b[2J\x1b[H2027-01-01 10:02:28 tower \x1b[33mwarning
+\x1b[0m packet 476 from 192.0.2.149\x1b[m\r\n
+2027-01-01 10:02:35 tower \x1b[33mwarning\x1b[0m packet 735 from 192.0.2.156\x1b[m\r\n
+2027-01-01 10:02:42 tower \x1b[33mwarning\x1b[0m packet 994 from 192.0.2.163 which came twice, and w
+as not sent ag\x1b[m\x1b[7m>\x1b[27m\r\n
+2027-01-01 10:02:49 tower \x1b[33mwarning\x1b[0m packet 253 from 192.0.2.170\x1b[m\r\n
+2027-01-01 10:02:56 tower \x1b[33mwarning\x1b[0m packet 512 from 192.0.2.177\x1b[m\r\n
+2027-01-01 10:03:03 tower \x1b[33mwarning\x1b[0m packet 771 from 192.0.2.184\x1b[m\r\n
+2027-01-01 10:03:10 tower \x1b[33mwarning\x1b[0m packet 30 from 192.0.2.191\x1b[m\r\n
+2027-01-01 10:03:17 tower \x1b[33mwarning\x1b[0m packet 289 from 192.0.2.198\x1b[m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+\x1b[1m~\x1b[0m\r\n
+& \x1b[7m(END)\x1b[27m\x1b[K\r\x1b[K\x1b[?1l\x1b>\x1b[?1049l\x1b[23;0;0t

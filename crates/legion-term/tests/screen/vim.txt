@@ -1,0 +1,346 @@
+\x1b[?1006;1000h\x1b[?1002h\x1b[?1049h\x1b[22;0;0t\x1b[>4;2m\x1b[?1h\x1b=\x1b[?2004h
+\x1b[?1004h\x1b[1;30r\x1b[?12h\x1b[?12l\x1b[22;2t\x1b[22;1t\x1b[27m\x1b[23m\x1b[29m
+\x1b[m\x1b[H\x1b[2J\x1b[?25l\x1b[30;1H"lib.rs" 35L, 939B\x1b[2;1H▽\x1b[6n\x1b[2;1H \x20
+\x1b[3;1H\x1bPzz\x1b\\\x1b[0%m\x1b[6n\x1b[3;1H           \x1b[1;1H\x1b[>c\x1b]10;?\x07
+\x1b]11;?\x07\x1b[1;1H\x1b[4m\x1b[38;2;106;90;205m\x1b[48;2;229;229;229m//! Talks to the machines of
+ a fleet.\x1b[m\x1b[4m\x1b[48;2;229;229;229m                                                       \x20
+       \x1b[m\x1b[2;1H\x1b[K\x1b[3;1H\x1b[38;2;165;42;42muse\x1b[m \x1b[38;2;106;13;173mstd
+\x1b[m\x1b[38;2;106;90;205m::\x1b[m\x1b[38;2;106;13;173mcollections\x1b[m\x1b[38;2;106;90;205m::
+\x1b[mHashMap;\x1b[3;31H\x1b[K\x1b[4;1H\x1b[38;2;165;42;42muse\x1b[m \x1b[38;2;106;13;173mstd
+\x1b[m\x1b[38;2;106;90;205m::\x1b[m\x1b[38;2;106;13;173mio\x1b[m\x1b[38;2;106;90;205m::
+\x1b[m{\x1b[38;2;255;0;255mself\x1b[m, Read};\r\n
+\r\n
+\x1b[38;2;106;90;205m/// A machine and where it is.\x1b[m\r\n
+\x1b[38;2;106;13;173m#[derive(\x1b[m\x1b[38;2;46;139;87mDebug\x1b[m\x1b[38;2;106;13;173m,\x20
+\x1b[m\x1b[38;2;46;139;87mClone\x1b[m\x1b[38;2;106;13;173m)]\x1b[m\r\n
+\x1b[38;2;165;42;42mpub\x1b[m \x1b[38;2;165;42;42mstruct\x1b[m \x1b[38;2;0;139;139mMachine
+\x1b[m {\r\n
+    name: \x1b[38;2;46;139;87mString\x1b[m,\r\n
+    address: [\x1b[38;2;46;139;87mu8\x1b[m; \x1b[38;2;255;0;255m4\x1b[m],\r\n
+}\r\n
+\r\n
+\x1b[38;2;165;42;42mimpl\x1b[m Machine {\r\n
+    \x1b[38;2;165;42;42mpub\x1b[m \x1b[38;2;165;42;42mfn\x1b[m \x1b[38;2;0;139;139mnew
+\x1b[m(name: \x1b[38;2;46;139;87m&str\x1b[m, address: [\x1b[38;2;46;139;87mu8\x1b[m;\x20
+\x1b[38;2;255;0;255m4\x1b[m]) \x1b[38;2;165;42;42m->\x1b[m Machine {\x1b[15;9H\x1b[38;2;0;0;255m// 世
+界 and 😀\x1b[15;23H are two cells wide each.\x1b[m\x1b[16;9H\x1b[38;2;165;42;42mlet
+\x1b[m greeting \x1b[38;2;165;42;42m=\x1b[m \x1b[38;2;255;0;255m"こんにちは, tower"\x1b[m;
+\x1b[17;9H\x1b[38;2;106;13;173mprintln!\x1b[m(\x1b[38;2;255;0;255m"{greeting}"\x1b[m);
+\x1b[18;9HMachine { name: name.\x1b[38;2;0;139;139mto_string\x1b[m(), address }\r\n
+    }\r\n
+}\r\n
+\r\n
+\x1b[38;2;165;42;42mfn\x1b[m \x1b[38;2;0;139;139mread_all\x1b[m(\x1b[38;2;46;139;87mmut
+\x1b[m input: \x1b[38;2;165;42;42mimpl\x1b[m Read) \x1b[38;2;165;42;42m->\x1b[m\x20
+\x1b[38;2;106;13;173mio\x1b[m\x1b[38;2;106;90;205m::\x1b[m\x1b[38;2;46;139;87mResult
+\x1b[m\x1b[38;2;165;42;42m<\x1b[m\x1b[38;2;46;139;87mVec\x1b[m\x1b[38;2;165;42;42m<
+\x1b[m\x1b[38;2;46;139;87mu8\x1b[m\x1b[38;2;165;42;42m>>\x1b[m {\r\n
+    \x1b[38;2;165;42;42mlet\x1b[m \x1b[38;2;46;139;87mmut\x1b[m bytes \x1b[38;2;165;42;42m=
+\x1b[m \x1b[38;2;46;139;87mVec\x1b[m\x1b[38;2;106;90;205m::\x1b[m\x1b[38;2;0;139;139mwith_capacity
+\x1b[m(\x1b[38;2;255;0;255m0x1000\x1b[m);\r\n
+    input.\x1b[38;2;0;139;139mread_to_end\x1b[m(\x1b[38;2;46;139;87m&mut\x1b[m bytes)
+\x1b[38;2;106;90;205m?\x1b[m;\r\n
+    \x1b[38;2;255;0;255mOk\x1b[m(bytes)\r\n
+}\r\n
+\r\n
+\x1b[38;2;165;42;42mfn\x1b[m \x1b[38;2;0;139;139mmain\x1b[m() \x1b[38;2;165;42;42m->
+\x1b[m \x1b[38;2;106;13;173mio\x1b[m\x1b[38;2;106;90;205m::\x1b[m\x1b[38;2;46;139;87mResult
+\x1b[m\x1b[38;2;165;42;42m<\x1b[m()\x1b[38;2;165;42;42m>\x1b[m {\r\n
+\x1b[1m\x1b[7mlib.rs                                                                            1,1\x20
+           Top\x1b]2;lib.rs (~) - VIM\x07\x1b[1;1H\x1b[?25h\x1b[?4m\x1bP+q436f\x1b\\
+\x1bP+q6b75\x1b\\\x1bP+q6b64\x1b\\\x1bP+q6b72\x1b\\\x1bP+q6b6c\x1b\\\x1bP+q2332\x1b\\
+\x1bP+q2334\x1b\\\x1bP+q2569\x1b\\\x1bP+q2a37\x1b\\\x1bP+q6b31\x1b\\\x07\x1b[27m
+\x1b[23m\x1b[29m\x1b[m\x1b[H\x1b[2J\x1b[?25l\x1b[1;1H\x1b[4m\x1b[38;2;255;165;0m
+\x1b[48;2;102;102;102m//! Talks to the machines of a fleet.\x1b[m\x1b[4m\x1b[48;2;102;102;102m     \x20
+                                                         \x1b[m\x1b[3;1H\x1b[38;2;255;255;96muse
+\x1b[m \x1b[38;2;255;128;255mstd\x1b[m\x1b[38;2;255;165;0m::\x1b[m\x1b[38;2;255;128;255mcollections
+\x1b[m\x1b[38;2;255;165;0m::\x1b[mHashMap;\r\n
+\x1b[38;2;255;255;96muse\x1b[m \x1b[38;2;255;128;255mstd\x1b[m\x1b[38;2;255;165;0m::
+\x1b[m\x1b[38;2;255;128;255mio\x1b[m\x1b[38;2;255;165;0m::\x1b[m{\x1b[38;2;255;160;160mself
+\x1b[m, Read};\r\n
+\r\n
+\x1b[38;2;255;165;0m/// A machine and where it is.\x1b[m\r\n
+\x1b[38;2;255;128;255m#[derive(\x1b[m\x1b[38;2;96;255;96mDebug\x1b[m\x1b[38;2;255;128;255m,\x20
+\x1b[m\x1b[38;2;96;255;96mClone\x1b[m\x1b[38;2;255;128;255m)]\x1b[m\r\n
+\x1b[38;2;255;255;96mpub\x1b[m \x1b[38;2;255;255;96mstruct\x1b[m \x1b[1m\x1b[38;2;64;255;255mMachine
+\x1b[m {\r\n
+    name: \x1b[38;2;96;255;96mString\x1b[m,\r\n
+    address: [\x1b[38;2;96;255;96mu8\x1b[m; \x1b[38;2;255;160;160m4\x1b[m],\r\n
+}\r\n
+\r\n
+\x1b[38;2;255;255;96mimpl\x1b[m Machine {\r\n
+    \x1b[38;2;255;255;96mpub\x1b[m \x1b[38;2;255;255;96mfn\x1b[m \x1b[1m\x1b[38;2;64;255;255mnew
+\x1b[m(name: \x1b[38;2;96;255;96m&str\x1b[m, address: [\x1b[38;2;96;255;96mu8\x1b[m;\x20
+\x1b[38;2;255;160;160m4\x1b[m]) \x1b[38;2;255;255;96m->\x1b[m Machine {\x1b[15;9H
+\x1b[38;2;128;160;255m// 世界 and 😀\x1b[15;23H are two cells wide each.\x1b[m\x1b[16;9H
+\x1b[38;2;255;255;96mlet\x1b[m greeting \x1b[38;2;255;255;96m=\x1b[m \x1b[38;2;255;160;160m"こんにちは, t
+ower"\x1b[m;\x1b[17;9H\x1b[38;2;255;128;255mprintln!\x1b[m(\x1b[38;2;255;160;160m"{greeting}"
+\x1b[m);\x1b[18;9HMachine { name: name.\x1b[1m\x1b[38;2;64;255;255mto_string\x1b[m(), address }\r\n
+    }\r\n
+}\r\n
+\r\n
+\x1b[38;2;255;255;96mfn\x1b[m \x1b[1m\x1b[38;2;64;255;255mread_all\x1b[m(\x1b[38;2;96;255;96mmut
+\x1b[m input: \x1b[38;2;255;255;96mimpl\x1b[m Read) \x1b[38;2;255;255;96m->\x1b[m\x20
+\x1b[38;2;255;128;255mio\x1b[m\x1b[38;2;255;165;0m::\x1b[m\x1b[38;2;96;255;96mResult
+\x1b[m\x1b[38;2;255;255;96m<\x1b[m\x1b[38;2;96;255;96mVec\x1b[m\x1b[38;2;255;255;96m<
+\x1b[m\x1b[38;2;96;255;96mu8\x1b[m\x1b[38;2;255;255;96m>>\x1b[m {\r\n
+    \x1b[38;2;255;255;96mlet\x1b[m \x1b[38;2;96;255;96mmut\x1b[m bytes \x1b[38;2;255;255;96m=
+\x1b[m \x1b[38;2;96;255;96mVec\x1b[m\x1b[38;2;255;165;0m::\x1b[m\x1b[1m\x1b[38;2;64;255;255mwith_cap
+acity\x1b[m(\x1b[38;2;255;160;160m0x1000\x1b[m);\r\n
+    input.\x1b[1m\x1b[38;2;64;255;255mread_to_end\x1b[m(\x1b[38;2;96;255;96m&mut
+\x1b[m bytes)\x1b[38;2;255;165;0m?\x1b[m;\r\n
+    \x1b[38;2;255;160;160mOk\x1b[m(bytes)\r\n
+}\r\n
+\r\n
+\x1b[38;2;255;255;96mfn\x1b[m \x1b[1m\x1b[38;2;64;255;255mmain\x1b[m() \x1b[38;2;255;255;96m->
+\x1b[m \x1b[38;2;255;128;255mio\x1b[m\x1b[38;2;255;165;0m::\x1b[m\x1b[38;2;96;255;96mResult
+\x1b[m\x1b[38;2;255;255;96m<\x1b[m()\x1b[38;2;255;255;96m>\x1b[m {\r\n
+\x1b[1m\x1b[7mlib.rs                                                                            1,1\x20
+           Top\x1b[m\x1b[30;1H"lib.rs" 35L, 939B\x1b[1;1H\x1b[?25h\x1b[?25l\x1b[30;1H
+\x1b[K\x1b[30;1H/\x1b[2 qMachine\r\x1b[1;1H\x1b[38;2;255;165;0m//! Talks to the machines of a fleet.
+\x1b[m\x1b[1;38H\x1b[K\x1b[8;1H\x1b[4m\x1b[38;2;255;255;96m\x1b[48;2;102;102;102mpub
+\x1b[m\x1b[4m\x1b[48;2;102;102;102m \x1b[m\x1b[4m\x1b[38;2;255;255;96m\x1b[48;2;102;102;102mstruct
+\x1b[m\x1b[4m\x1b[48;2;102;102;102m \x1b[m\x1b[1m\x1b[4m\x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine
+\x1b[m\x1b[4m\x1b[48;2;102;102;102m {                                                              \x20
+                 \x1b[m\x1b[13;6H\x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine\x1b[14;49HMachine
+\x1b[18;9HMachine\x1b[m\x1b[29;83H\x1b[1m\x1b[7m8,12\x1b[8;12H\x1b[?25h\x1b[?25l
+\x1b[m\x1b[30;90Hn\x1b[8;12H\x1b[30;90H\x1b[K\x1b[30;1H\x1b[13;6H\x1b[8;1H\x1b[38;2;255;255;96mpub
+\x1b[m \x1b[38;2;255;255;96mstruct\x1b[m \x1b[1m\x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine
+\x1b[m {\x1b[8;21H\x1b[K\x1b[13;1H\x1b[4m\x1b[38;2;255;255;96m\x1b[48;2;102;102;102mimpl
+\x1b[m\x1b[4m\x1b[48;2;102;102;102m \x1b[m\x1b[4m\x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine
+\x1b[m\x1b[4m\x1b[48;2;102;102;102m {                                                              \x20
+                       \x1b[m\x1b[29;83H\x1b[1m\x1b[7m13,6 \x1b[13;6H\x1b[?25h\x1b[?25l
+\x1b[m\x1b[30;90Hn\x1b[13;6H\x1b[30;90H\x1b[K\x1b[30;1H\x1b[14;49H\x1b[13;1H\x1b[38;2;255;255;96mimp
+l\x1b[m \x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine\x1b[m {\x1b[13;15H\x1b[K\x1b[14;1H
+\x1b[4m\x1b[48;2;102;102;102m    \x1b[m\x1b[4m\x1b[38;2;255;255;96m\x1b[48;2;102;102;102mpub
+\x1b[m\x1b[4m\x1b[48;2;102;102;102m \x1b[m\x1b[4m\x1b[38;2;255;255;96m\x1b[48;2;102;102;102mfn
+\x1b[m\x1b[4m\x1b[48;2;102;102;102m \x1b[m\x1b[1m\x1b[4m\x1b[38;2;64;255;255m\x1b[48;2;102;102;102mn
+ew\x1b[m\x1b[4m\x1b[48;2;102;102;102m(name: \x1b[m\x1b[4m\x1b[38;2;96;255;96m\x1b[48;2;102;102;102m&
+str\x1b[m\x1b[4m\x1b[48;2;102;102;102m, address: [\x1b[m\x1b[4m\x1b[38;2;96;255;96m
+\x1b[48;2;102;102;102mu8\x1b[m\x1b[4m\x1b[48;2;102;102;102m; \x1b[m\x1b[4m\x1b[38;2;255;160;160m
+\x1b[48;2;102;102;102m4\x1b[m\x1b[4m\x1b[48;2;102;102;102m]) \x1b[m\x1b[4m\x1b[38;2;255;255;96m
+\x1b[48;2;102;102;102m->\x1b[m\x1b[4m\x1b[48;2;102;102;102m \x1b[m\x1b[4m\x1b[38;2;0;0;0m
+\x1b[48;2;255;255;0mMachine\x1b[m\x1b[4m\x1b[48;2;102;102;102m {                                   \x20
+       \x1b[m\x1b[29;84H\x1b[1m\x1b[7m4,49\x1b[14;49H\x1b[?25h\x1b[?25l\x1b[m\x1b[30;90Hgg
+\x1b[14;49H\x1b[30;90H  \x1b[1;1H\x1b[4m\x1b[38;2;255;165;0m\x1b[48;2;102;102;102m//! Talks to the m
+achines of a fleet.\x1b[m\x1b[4m\x1b[48;2;102;102;102m                                             \x20
+                 \x1b[m\x1b[14;1H    \x1b[38;2;255;255;96mpub\x1b[m \x1b[38;2;255;255;96mfn
+\x1b[m \x1b[1m\x1b[38;2;64;255;255mnew\x1b[m(name: \x1b[38;2;96;255;96m&str\x1b[m, address: [
+\x1b[38;2;96;255;96mu8\x1b[m; \x1b[38;2;255;160;160m4\x1b[m]) \x1b[38;2;255;255;96m->
+\x1b[m \x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine\x1b[m {\x1b[14;58H\x1b[K\x1b[29;84H
+\x1b[1m\x1b[7m,1   \x1b[1;1H\x1b[?25h\x1b[?25l\x1b[m\x1b[30;1H\x1b[1m-- INSERT --
+\x1b[5 q\x1b[m\x1b[30;1H\x1b[K\x1b[2;20H\x1b[1;1H\x1b[38;2;255;165;0m//! Talks to the machines of a\x20
+fleet.\x1b[m\x1b[1;38H\x1b[K\x1b[2;28r\x1b[2;1H\x1b[L\x1b[1;30r\x1b[2;1H\x1b[4m\x1b[38;2;128;160;255
+m\x1b[48;2;102;102;102m// 新しい行 and more\x1b[m\x1b[4m\x1b[48;2;102;102;102m                         \x20
+                                                      \x1b[m\x1b[29;8H\x1b[1m\x1b[7m[+]
+\x1b[72C2,25-21\x1b[m\r\n
+\x1b[1m-- INSERT --\x1b[2;21H\x1b[m\x1b[30;90H^[\x1b[2;20H\x1b[?25h\x1b[?25l\x1b[30;90H \x20
+\x1b[2;21H\x1b[2 q\x1b[30;1H\x1b[K\x1b]2;lib.rs + (~) - VIM\x07\x1b[29;86H\x1b[1m
+\x1b[7m4-20 \x1b[2;20H\x1b[?25h\x1b[?25l\x1b[m\x1b[30;90Hdd\x1b[2;20H\x1b[30;90H \x20
+\x1b[2;1H\x1b[2;28r\x1b[28;1H\r\n
+\x1b[1;30r\x1b[2;1H\x1b[4m\x1b[48;2;102;102;102m                                                   \x20
+                                                \x1b[m\x1b[28;1H\x1b[38;2;255;255;96mfn
+\x1b[m \x1b[1m\x1b[38;2;64;255;255mmain\x1b[m() \x1b[38;2;255;255;96m->\x1b[m \x1b[38;2;255;128;255m
+io\x1b[m\x1b[38;2;255;165;0m::\x1b[m\x1b[38;2;96;255;96mResult\x1b[m\x1b[38;2;255;255;96m<
+\x1b[m()\x1b[38;2;255;255;96m>\x1b[m {\x1b[29;85H\x1b[1m\x1b[7m0-1   \x1b[2;1H\x1b[?25h
+\x1b[?25l\x1b[m\x1b[30;90Hu\x1b[2;1H\x1b[30;1H1 more line; before #2  0 seconds ago
+\x1b[30;90H\x1b[K\x1b[2;1H\x1b[2;28r\x1b[2;1H\x1b[L\x1b[1;30r\x1b[2;1H\x1b[4m\x1b[38;2;128;160;255m
+\x1b[48;2;102;102;102m// 新しい行 and more\x1b[m\x1b[4m\x1b[48;2;102;102;102m                          \x20
+                                                     \x1b[m\x1b[3;1H\x1b[K\x1b[30;1H
+\x1b[K\x1b[30;1H1 more line; before #2  0 seconds ago\x1b[29;85H\x1b[1m\x1b[7m1  \x20
+\x1b[2;1H\x1b[?25h\x1b[?25l\x1b[m\x1b[30;1H\x1b[K\x1b[30;1H:set number\r\x1b[1;1H
+\x1b[38;2;255;255;0m  1 \x1b[m\x1b[38;2;255;165;0m//! Talks to the machines of a fleet.
+\x1b[m\r\n
+\x1b[4m\x1b[38;2;255;255;0m  2 \x1b[m\x1b[4m\x1b[38;2;128;160;255m\x1b[48;2;102;102;102m// 新しい行 and\x20
+more\x1b[m\r\n
+\x1b[38;2;255;255;0m  3 \r\n
+  4 \x1b[m\x1b[38;2;255;255;96muse\x1b[m \x1b[38;2;255;128;255mstd\x1b[m\x1b[38;2;255;165;0m::
+\x1b[m\x1b[38;2;255;128;255mcollections\x1b[m\x1b[38;2;255;165;0m::\x1b[mHashMap;\r\n
+\x1b[38;2;255;255;0m  5 \x1b[m\x1b[38;2;255;255;96muse\x1b[m \x1b[38;2;255;128;255mstd
+\x1b[2Cio\x1b[m\x1b[38;2;255;165;0m::\x1b[m{\x1b[38;2;255;160;160mself\x1b[m, Read};\r\n
+\x1b[38;2;255;255;0m  6 \r\n
+  7 \x1b[m\x1b[38;2;255;165;0m/// A machine and where it is.\x1b[m\r\n
+\x1b[38;2;255;255;0m  8 \x1b[m\x1b[38;2;255;128;255m#[derive(\x1b[m\x1b[38;2;96;255;96mDebug
+\x1b[m\x1b[38;2;255;128;255m, \x1b[m\x1b[38;2;96;255;96mClone\x1b[m\x1b[38;2;255;128;255m)]
+\x1b[m\r\n
+\x1b[38;2;255;255;0m  9 \x1b[m\x1b[38;2;255;255;96mpub\x1b[m \x1b[38;2;255;255;96mstruct
+\x1b[m \x1b[1m\x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine\x1b[m {\r\n
+\x1b[38;2;255;255;0m 10 \x1b[m    name: \x1b[38;2;96;255;96mString\x1b[m,\r\n
+\x1b[38;2;255;255;0m 11 \x1b[m    address: [\x1b[38;2;96;255;96mu8\x1b[m; \x1b[38;2;255;160;160m4
+\x1b[m],\r\n
+\x1b[38;2;255;255;0m 12 \x1b[m}\r\n
+\x1b[38;2;255;255;0m 13 \r\n
+ 14 \x1b[m\x1b[38;2;255;255;96mimpl\x1b[m \x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine
+\x1b[m {\r\n
+\x1b[38;2;255;255;0m 15 \x1b[m    \x1b[38;2;255;255;96mpub\x1b[m \x1b[38;2;255;255;96mfn
+\x1b[m \x1b[1m\x1b[38;2;64;255;255mnew\x1b[m(name: \x1b[38;2;96;255;96m&str\x1b[m, address: [
+\x1b[38;2;96;255;96mu8\x1b[m; \x1b[38;2;255;160;160m4\x1b[m]) \x1b[38;2;255;255;96m->
+\x1b[m \x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine\x1b[m {\r\n
+\x1b[38;2;255;255;0m 16 \x1b[m        \x1b[38;2;128;160;255m// 世界 and 😀\x1b[16;28Hare two cells wide
+ each.\x1b[m\r\n
+\x1b[38;2;255;255;0m 17 \x1b[m        \x1b[38;2;255;255;96mlet\x1b[m greeting \x1b[38;2;255;255;96m=
+\x1b[m \x1b[38;2;255;160;160m"こんにちは, tower"\x1b[m;\r\n
+\x1b[38;2;255;255;0m 18 \x1b[m        \x1b[38;2;255;128;255mprintln!\x1b[m(\x1b[38;2;255;160;160m"{g
+reeting}"\x1b[m);\r\n
+\x1b[38;2;255;255;0m 19 \x1b[m        \x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine
+\x1b[m { name: name.\x1b[1m\x1b[38;2;64;255;255mto_string\x1b[m(), address }\r\n
+\x1b[38;2;255;255;0m 20 \x1b[m    }\r\n
+\x1b[38;2;255;255;0m 21 \x1b[m}\r\n
+\x1b[38;2;255;255;0m 22 \r\n
+ 23 \x1b[m\x1b[38;2;255;255;96mfn\x1b[m \x1b[1m\x1b[38;2;64;255;255mread_all\x1b[m(
+\x1b[38;2;96;255;96mmut\x1b[m input: \x1b[38;2;255;255;96mimpl\x1b[m Read) \x1b[38;2;255;255;96m->
+\x1b[m \x1b[38;2;255;128;255mio\x1b[m\x1b[38;2;255;165;0m::\x1b[m\x1b[38;2;96;255;96mResult
+\x1b[1CVec\x1b[m\x1b[38;2;255;255;96m<\x1b[m\x1b[38;2;96;255;96mu8\x1b[m\x1b[38;2;255;255;96m>>
+\x1b[m {\r\n
+\x1b[38;2;255;255;0m 24 \x1b[m    \x1b[38;2;255;255;96mlet\x1b[m \x1b[38;2;96;255;96mmut
+\x1b[m bytes \x1b[38;2;255;255;96m=\x1b[m \x1b[38;2;96;255;96mVec\x1b[m\x1b[38;2;255;165;0m::
+\x1b[m\x1b[1m\x1b[38;2;64;255;255mwith_capacity\x1b[m(\x1b[1C\x1b[38;2;255;160;160mx1000
+\x1b[m);\r\n
+\x1b[38;2;255;255;0m 25 \x1b[m    input.\x1b[1m\x1b[38;2;64;255;255mread_to_end\x1b[m(
+\x1b[38;2;96;255;96m&mut\x1b[m bytes)\x1b[38;2;255;165;0m?\x1b[m;\r\n
+\x1b[38;2;255;255;0m 26 \x1b[m    \x1b[38;2;255;160;160mOk\x1b[m(bytes)\r\n
+\x1b[38;2;255;255;0m 27 \x1b[m}\r\n
+\x1b[38;2;255;255;0m 28 \x1b[2;5H\x1b[?25h\x1b[?25l\x1b[m\x1b[30;90H5j\x1b[2;5H\x1b[30;90H \x20
+\x1b[7;5H\x1b[2;1H\x1b[38;2;255;255;0m  2 \x1b[m\x1b[38;2;128;160;255m// 新しい行 and more
+\x1b[m\x1b[2;25H\x1b[K\x1b[7;1H\x1b[4m\x1b[38;2;255;255;0m  7 \x1b[m\x1b[4m\x1b[38;2;255;165;0m
+\x1b[48;2;102;102;102m/// A machine and where it is.\x1b[m\x1b[4m\x1b[48;2;102;102;102m            \x20
+                                                     \x1b[m\x1b[29;83H\x1b[1m\x1b[7m7,
+\x1b[7;5H\x1b[?25h\x1b[?25l\x1b[m\x1b[38;2;255;165;0m/\x1b[m\x1b[38;2;211;211;211m
+\x1b[48;2;87;87;87m// A machine and where it is. \x1b[m\x1b[7;36H\x1b[K\x1b[30;1H
+\x1b[1m-- VISUAL LINE --\x1b[7;5H\x1b[?25h\x1b[?25l\x1b[m\x1b[30;90H3j\x1b[7;5H\x1b[30;90H4\x20
+\x1b[10;5H\x1b[7;1H\x1b[38;2;255;255;0m  7 \x1b[m\x1b[38;2;211;211;211m\x1b[48;2;87;87;87m/
+\x1b[8;5H#[derive(Debug, Clone)] \x1b[9;5Hpub struct \x1b[m\x1b[1m\x1b[38;2;211;211;211m
+\x1b[48;2;87;87;87mMachine\x1b[m\x1b[38;2;211;211;211m\x1b[48;2;87;87;87m { \x1b[m\r\n
+\x1b[4m\x1b[38;2;255;255;0m 10 \x1b[m \x1b[38;2;211;211;211m\x1b[48;2;87;87;87m   name: String,\x20
+\x1b[m\x1b[29;83H\x1b[1m\x1b[7m10,1\x1b[10;5H\x1b[?25h\x1b[?25l\x1b[m\x1b[30;90H^[
+\x1b[10;5H\x1b[?25h\x1b[?25l\x1b[30;90H4 \x1b[10;5H\x1b[30;90H \x1b[10;5H\x1b[7;5H
+\x1b[38;2;255;165;0m/// A machine and where it is.\x1b[m\x1b[7;35H\x1b[K\x1b[8;5H
+\x1b[38;2;255;128;255m#[derive(\x1b[m\x1b[38;2;96;255;96mDebug\x1b[m\x1b[38;2;255;128;255m,\x20
+\x1b[m\x1b[38;2;96;255;96mClone\x1b[m\x1b[38;2;255;128;255m)]\x1b[m\x1b[8;28H\x1b[K
+\x1b[9;5H\x1b[38;2;255;255;96mpub\x1b[m \x1b[38;2;255;255;96mstruct\x1b[m \x1b[1m
+\x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine\x1b[m {\x1b[9;25H\x1b[K\x1b[10;5H\x1b[4m
+\x1b[48;2;102;102;102m    name: \x1b[m\x1b[4m\x1b[38;2;96;255;96m\x1b[48;2;102;102;102mString
+\x1b[m\x1b[4m\x1b[48;2;102;102;102m,                                                               \x20
+               \x1b[m\x1b[30;1H\x1b[K\x1b[10;5H\x1b[?25h\x1b[?25l\x1b[30;1H:vsplit notes.md\r"notes.
+md" \x1b[30;12H\x1b[K\x1b[30;12H5L, 100B\x1b[1;1H\x1b[4m\x1b[38;2;255;255;0m  1\x20
+\x1b[m\x1b[4m\x1b[38;2;255;165;0m\x1b[48;2;102;102;102m# \x1b[m\x1b[4m\x1b[38;2;255;0;255m
+\x1b[48;2;102;102;102mNotes\x1b[m\x1b[4m\x1b[48;2;102;102;102m                                     \x20
+ \x1b[m\x1b[7m|\x1b[m\x1b[2;5H                     \x1b[25C\x1b[7m|\x1b[m\x1b[3;5H
+\x1b[38;2;255;255;96m-\x1b[m \x1b[38;2;255;165;0m`\x1b[mtower\x1b[38;2;255;165;0m`
+\x1b[m stands at 192.0.2.10\x1b[16C\x1b[7m|\x1b[m\x1b[4;5H\x1b[38;2;255;255;96m-
+\x1b[m \x1b[38;2;255;165;0m`\x1b[mpi\x1b[38;2;255;165;0m`\x1b[m has the door          \x20
+\x1b[16C\x1b[7m|\x1b[m\x1b[5;5H\x1b[38;2;255;255;96m-\x1b[m 資料は nas.example にあります
+\x1b[15C\x1b[7m|\x1b[6;51H|\x1b[7;51H|\x1b[8;51H|\x1b[9;51H|\x1b[10;51H|\x1b[11;51H|
+\x1b[12;51H|\x1b[13;51H|\x1b[14;51H|\x1b[15;51H|\x1b[16;51H|\x1b[17;51H|\x1b[18;51H|
+\x1b[19;51H|\x1b[20;51H|\x1b[21;51H|\x1b[22;51H|\x1b[23;51H|\x1b[24;51H|\x1b[25;51H|
+\x1b[26;51H|\x1b[27;51H|\x1b[28;51H|\x1b[m\x1b[6;1H\x1b[38;2;0;0;255m~                             \x20
+                   \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \r\n
+~                                                 \x1b[m\r\n
+\x1b[1m\x1b[7mnotes.md+\x08   \x1b[21C1,1\x1b[12CAll\x1b[m\x1b[1;52H\x1b[38;2;255;255;0m  1\x20
+\x1b[m\x1b[38;2;255;165;0m//! Talks to the machines of a fleet.\x1b[m\x1b[2;52H\x1b[38;2;255;255;0m\x20
+ 2 \x1b[m\x1b[38;2;128;160;255m// 新しい行 and more\x1b[m\x1b[3;52H\x1b[38;2;255;255;0m  3\x20
+\x1b[4;52H  4 \x1b[m\x1b[38;2;255;255;96muse\x1b[m \x1b[38;2;255;128;255mstd\x1b[m
+\x1b[38;2;255;165;0m::\x1b[m\x1b[38;2;255;128;255mcollections\x1b[m\x1b[38;2;255;165;0m::
+\x1b[mHashMap;\x1b[5;52H\x1b[38;2;255;255;0m  5 \x1b[m\x1b[38;2;255;255;96muse\x1b[m\x20
+\x1b[38;2;255;128;255mstd\x1b[m\x1b[38;2;255;165;0m::\x1b[m\x1b[38;2;255;128;255mio
+\x1b[m\x1b[38;2;255;165;0m::\x1b[m{\x1b[38;2;255;160;160mself\x1b[m, Read};\x1b[6;52H
+\x1b[38;2;255;255;0m  6 \x1b[7;52H  7 \x1b[m\x1b[38;2;255;165;0m/// A machine and where it is.
+\x1b[m\x1b[8;52H\x1b[38;2;255;255;0m  8 \x1b[m\x1b[38;2;255;128;255m#[derive(\x1b[m
+\x1b[38;2;96;255;96mDebug\x1b[m\x1b[38;2;255;128;255m, \x1b[m\x1b[38;2;96;255;96mClone
+\x1b[m\x1b[38;2;255;128;255m)]\x1b[m\x1b[9;52H\x1b[38;2;255;255;0m  9 \x1b[m\x1b[38;2;255;255;96mpub
+\x1b[m \x1b[38;2;255;255;96mstruct\x1b[m \x1b[1m\x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine
+\x1b[m {\x1b[10;52H\x1b[4m\x1b[38;2;255;255;0m 10 \x1b[m\x1b[4C\x1b[4m\x1b[48;2;102;102;102mname:
+\x1b[m\x1b[1C\x1b[4m\x1b[38;2;96;255;96m\x1b[48;2;102;102;102mString\x1b[m\x1b[4m
+\x1b[48;2;102;102;102m,\x1b[m\x1b[11;52H\x1b[38;2;255;255;0m 11 \x1b[m    address: [
+\x1b[38;2;96;255;96mu8\x1b[m; \x1b[38;2;255;160;160m4\x1b[m],\x1b[12;52H\x1b[38;2;255;255;0m 12\x20
+\x1b[m}\x1b[13;52H\x1b[38;2;255;255;0m 13 \x1b[14;52H 14 \x1b[m\x1b[38;2;255;255;96mimpl
+\x1b[m \x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine\x1b[m {\x1b[15;52H\x1b[38;2;255;255;0m 15\x20
+\x1b[m    \x1b[38;2;255;255;96mpub\x1b[m \x1b[38;2;255;255;96mfn\x1b[m \x1b[1m\x1b[38;2;64;255;255mn
+ew\x1b[m(name: \x1b[38;2;96;255;96m&str\x1b[m, address: [\x1b[38;2;96;255;96mu8\x1b[m;\x20
+\x1b[38;2;255;160;160m4\x1b[m])\x1b[16;52H\x1b[38;2;255;255;0m    \x1b[m\x1b[38;2;255;255;96m->
+\x1b[m \x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine\x1b[m {\x1b[17;52H\x1b[38;2;255;255;0m 16\x20
+\x1b[m\x1b[8C\x1b[38;2;128;160;255m// 世界 and 😀\x1b[17;78H are two cells wide eac
+\x1b[m\x1b[18;52H\x1b[38;2;255;255;0m    \x1b[m\x1b[38;2;128;160;255mh.\x1b[m\x1b[19;52H
+\x1b[38;2;255;255;0m 17 \x1b[m\x1b[8C\x1b[38;2;255;255;96mlet\x1b[m greeting \x1b[38;2;255;255;96m=
+\x1b[m \x1b[38;2;255;160;160m"こんにちは, tower"\x1b[m;\x1b[20;52H\x1b[38;2;255;255;0m 18\x20
+\x1b[m\x1b[8C\x1b[38;2;255;128;255mprintln!\x1b[m(\x1b[38;2;255;160;160m"{greeting}"
+\x1b[m);\x1b[21;52H\x1b[38;2;255;255;0m 19 \x1b[m\x1b[8C\x1b[38;2;0;0;0m\x1b[48;2;255;255;0mMachine
+\x1b[m { name: name.\x1b[1m\x1b[38;2;64;255;255mto_string\x1b[m(), add\x1b[22;52H
+\x1b[38;2;255;255;0m    \x1b[mress }\x1b[23;52H\x1b[38;2;255;255;0m 20 \x1b[m    }
+\x1b[23;62H\x1b[K\x1b[24;52H\x1b[38;2;255;255;0m 21 \x1b[m}\x1b[25;52H\x1b[38;2;255;255;0m 22\x20
+\x1b[26;52H 23 \x1b[m\x1b[38;2;255;255;96mfn\x1b[m \x1b[1m\x1b[38;2;64;255;255mread_all
+\x1b[m(\x1b[38;2;96;255;96mmut\x1b[m input: \x1b[38;2;255;255;96mimpl\x1b[m Read)\x20
+\x1b[38;2;255;255;96m->\x1b[m \x1b[38;2;255;128;255mio\x1b[m\x1b[38;2;255;165;0m::
+\x1b[m\x1b[38;2;96;255;96mResu\x1b[m\x1b[27;52H\x1b[38;2;255;255;0m    \x1b[m\x1b[38;2;96;255;96mlt
+\x1b[m\x1b[38;2;255;255;96m<\x1b[m\x1b[38;2;96;255;96mVec\x1b[m\x1b[38;2;255;255;96m<
+\x1b[m\x1b[38;2;96;255;96mu8\x1b[m\x1b[38;2;255;255;96m>>\x1b[m {\x1b[28;52H\x1b[38;2;255;255;0m 24\x20
+\x1b[m    \x1b[38;2;255;255;96mlet\x1b[m \x1b[38;2;96;255;96mmut\x1b[m bytes \x1b[38;2;255;255;96m=
+\x1b[m \x1b[38;2;96;255;96mVec\x1b[m\x1b[38;2;255;165;0m::\x1b[m\x1b[1m\x1b[38;2;64;255;255mwith_cap
+acity\x1b[m(\x1b[38;2;255;160;160m0x1000\x1b[m\x1b[28;53H\x1b[38;2;255;255;0m  \x20
+\x1b[m\x1b[38;2;0;0;255m@                                            \x1b[m\x1b[29;52H
+\x1b[7mlib.rs [+]                     10,1           Top\x1b]2;notes.md (~) - VIM\x07
+\x1b[1;5H\x1b[?25h\x1b[?25l\x1b[m\x1b[30;90HG\x1b[1;5H\x1b[30;90H \x1b[5;5H\x1b[1;1H
+\x1b[38;2;255;255;0m  1 \x1b[m\x1b[38;2;255;165;0m# \x1b[m\x1b[38;2;255;0;255mNotes
+\x1b[m                                       \x1b[5;1H\x1b[4m\x1b[38;2;255;255;0m  5\x20
+\x1b[m\x1b[4m\x1b[38;2;255;255;96m\x1b[48;2;102;102;102m-\x1b[m\x1b[4m\x1b[48;2;102;102;102m 資料は nas
+.example にあります               \x1b[m\x1b[29;33H\x1b[1m\x1b[7m5,\x1b[5;5H\x1b[?25h
+\x1b[?25l\x1b[m\x1b[30;90Hp\x1b[5;5H\x1b[30;90H \x1b[6;5H\x1b[5;1H\x1b[38;2;255;255;0m  5\x20
+\x1b[m\x1b[38;2;255;255;96m-\x1b[m 資料は nas.example にあります               \r\n
+\x1b[4m\x1b[38;2;255;255;0m  6 \x1b[m\x1b[4m\x1b[38;2;255;255;96m\x1b[48;2;102;102;102m-
+\x1b[m\x1b[4m\x1b[48;2;102;102;102m 資料は nas.example にあります               \x1b[m\x1b[29;10H
+\x1b[1m\x1b[7m[+]\x1b[20C6,\x1b]2;notes.md + (~) - VIM\x07\x1b[6;5H\x1b[?25h\x1b[?25l
+\x1b[m\x1b[30;1H\x1b[K\x1b[30;1H:split\r\x1b[15;1H\x1b[1m\x1b[7mnotes.md [+]                    6,1\x20
+           All\x1b[m\r\n
+\x1b[38;2;255;255;0m  1 \x1b[m\x1b[38;2;255;165;0m# \x1b[m\x1b[38;2;255;0;255mNotes
+\x1b[m                                       \r\n
+\x1b[38;2;255;255;0m  2 \x1b[m                                              \r\n
+\x1b[38;2;255;255;0m  3 \x1b[m\x1b[38;2;255;255;96m-\x1b[m \x1b[38;2;255;165;0m`
+\x1b[mtower\x1b[38;2;255;165;0m`\x1b[m stands at 192.0.2.10                \r\n
+\x1b[38;2;255;255;0m  4 \x1b[m\x1b[38;2;255;255;96m-\x1b[m \x1b[38;2;255;165;0m`
+\x1b[mpi\x1b[38;2;255;165;0m`\x1b[m has the door                           \r\n
+\x1b[38;2;255;255;0m  5 \x1b[m\x1b[38;2;255;255;96m-\x1b[m 資料は nas.example にあります               \r\n
+\x1b[4m\x1b[38;2;255;255;0m  6 \x1b[m\x1b[4m\x1b[38;2;255;255;96m\x1b[48;2;102;102;102m-
+\x1b[m\x1b[4m\x1b[48;2;102;102;102m 資料は nas.example にあります               \x1b[m\x1b[29;1H
+\x1b[7mnotes.md [+]\x1b[m\x1b[1m\x1b[7m \x1b[m\x08\x1b[7m                    6,1            All
+\x1b[m\x1b[1m\x1b[7m \x1b[m\x08\x1b[7m \x1b[6;5H\x1b[?25h\x1b[?25l\x1b[m\x1b[30;90H^Ww
+\x1b[6;5H\x1b[30;90H   \x1b[21;5H\x1b[15;1H\x1b[7mnotes.md [+]\x1b[m\x1b[1m\x1b[7m\x20
+\x1b[m\x08\x1b[7m                    6,1            All|\x1b[m\x1b[29;1H\x1b[1m\x1b[7mnotes.md [+] \x20
+                  6,1            All \x1b[21;5H\x1b[?25h\x1b[?25l\x1b[m\x1b[30;90H^D
+\x1b[21;5H\x07\x1b[30;90H  \x1b[21;5H\x1b[?25h\x1b[?25l\x1b[30;1H\x1b[K\x1b[30;1H/machines\r
+\x1b[38;2;255;0;0msearch hit BOTTOM, continuing at TOP\x1b[m\r\x1b[38;2;255;255;255m
+\x1b[48;2;255;0;0mE486: Pattern not found: machines\x1b[m\x1b[30;34H\x1b[K\x1b[1;73H
+\x1b[38;2;0;0;0m\x1b[48;2;255;255;0mmachines\x1b[m\x1b[9;67H\x1b[1m\x1b[38;2;64;255;255mMachine
+\x1b[m \x1b[14;61HMachine\x1b[16;59HMachine\x1b[21;64HMachine\x1b[21;5H\x1b[?25h
+\x1b[?25l\x1b[30;1H\x1b[K\x1b[30;1H:echo 'done'\rdone\x1b[30;5H\x1b[K\x1b[21;5H\x1b[?25h
+\x1b[?25l\x1b[30;1H\x1b[1m-- INSERT --\x1b[5 q\x1b[m\x1b[6;5H\x1b[4m\x1b[48;2;102;102;102mx- 資料は nas
+.example にあります\x1b[21;5Hx- 資料は nas.example にあります\x1b[m\x1b[29;35H\x1b[1m\x1b[7m2\x20
+\x1b[21;6H\x1b[?25h\x1b[?25l\x1b[m\x1b[6;6H\x1b[4m\x1b[48;2;102;102;102my- 資料は nas.example にあります
+\x1b[21;6Hy- 資料は nas.example にあります\x1b[m\x1b[29;35H\x1b[1m\x1b[7m3 \x1b[21;7H\x1b[?25h
+\x1b[?25l\x1b[m\x1b[6;7H\x1b[4m\x1b[48;2;102;102;102mz- 資料は nas.example にあります\x1b[21;7Hz- 資料は nas.ex
+ample にあります\x1b[m\x1b[29;35H\x1b[1m\x1b[7m4 \x1b[21;8H\x1b[?25h\x1b[m\x1b[30;1H\x1b[K
+\x1b[21;7H\x1b[?25l\x1b[30;90H^[\x1b[21;7H\x1b[?25h\x1b[?25l\x1b[30;90H  \x1b[21;8H
+\x1b[2 q\x1b[29;35H\x1b[1m\x1b[7m3 \x1b[21;7H\x1b[?25h\x1b[?25l\x1b[30;1H\x1b[m:qa!\r
+\x1b[?1006;1000l\x1b[?1002l\x1b[?2004l\x1b[>4;m\x1b]2;Thanks for flying Vim\x07\x1b[23;2t
+\x1b[23;1t\x1b[22;2t\x1b[22;1t\x1b[23;2t\x1b[23;1t\x1b[30;1H\x1b[K\x1b[30;1H\x1b[?1004l
+\x1b[?2004l\x1b[?1l\x1b>\x1b[?1049l\x1b[23;0;0t\x1b[?25h\x1b[>4;m
