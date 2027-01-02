@@ -491,6 +491,7 @@ fn apply_throughput_1k_small_files_real_disk() {
             modified_by: "src".into(),
             seq,
             recent_hashes: Vec::new(),
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         });
@@ -613,6 +614,7 @@ fn apply_throughput_10k_small_and_large_files_real_disk() {
             modified_by: "src".into(),
             seq,
             recent_hashes: Vec::new(),
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         });
@@ -669,6 +671,7 @@ fn apply_throughput_10k_small_and_large_files_real_disk() {
             modified_by: "src".into(),
             seq,
             recent_hashes: Vec::new(),
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         });

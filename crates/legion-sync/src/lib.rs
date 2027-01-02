@@ -35,8 +35,9 @@
 //! - **Safe scanning & identity**: unreadable directories never emit deletions; `.legion-sync/marker.json`
 //!   stops unmounted or replaced folders before any deletion can be recorded; a mass-deletion
 //!   brake pauses before recording large-scale deletions; random per-index incarnations detect
-//!   backup restores, reinstalls, and cloned member IDs; short per-path hash ancestry and deleted
-//!   history prevent stale copies from winning or resurrecting deletions on join or re-add.
+//!   backup restores, reinstalls, and cloned member IDs; each version names the changes it was made
+//!   on top of, and replaces nothing else; short per-path hash ancestry and deleted history prevent
+//!   stale copies from winning or resurrecting deletions on join or re-add.
 //! - **Single in-folder store**: all sync history — records, permanent deletions, peer
 //!   acknowledgements, member identity, and bin metadata — lives in `.legion-sync/index.redb`
 //!   inside the folder so files and history travel together. Schema upgrades migrate in place.
@@ -103,7 +104,7 @@ pub use model::{
     BinEntry, BinReason, ConflictChoice, ConflictInfo, DEFAULT_BIN_RETENTION,
     DEFAULT_BRAKE_MIN_FILES, DEFAULT_BRAKE_MIN_PERCENT, DEFAULT_BRAKE_SETTLE_SECS,
     DEFAULT_BRAKE_WINDOW_SECS, DEFAULT_FETCH_TIMEOUT, DeferredItem, DeletionBrake,
-    DeletionBrakeConfig, DeletionBrakeDecision, DeletionWindowState, ExpectedLocalSnapshot,
+    DeletionBrakeConfig, DeletionBrakeDecision, DeletionWindowState, Edit, ExpectedLocalSnapshot,
     FORCED_ROTATION_COOLDOWN_SECS, FetchClock, FetchOptions, FolderConfig, FolderId, FolderMarker,
     FolderMeta, FolderStatus, HandshakeHello, HeldBackRecord, INDEX_SCHEMA_VERSION,
     InboundDeletionBrake, InboundDeletionBrakeDecision, IndexRecord, MAX_ANCESTRY_HASHES,

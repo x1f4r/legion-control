@@ -922,6 +922,7 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
         let recent_hashes = old.ancestry_for(None);
         let mut version = old.provenance.into_version_vector();
         meta.bump_version(&mut version);
+        let edits = meta.edits_after(&old.edits);
         let seq = meta.next_seq();
         meta.record_change_mark(seq, now);
         meta_dirty = true;
@@ -944,6 +945,7 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
             modified_by: meta.local_member.clone(),
             seq,
             recent_hashes,
+            edits,
             conflict_of: None,
             conflict_dismissed: false,
         };
@@ -963,6 +965,7 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
     {
         let is_new = prev.as_ref().is_none_or(|p| p.deleted);
         let is_unversioned_join = prev.is_none() && join_mode_active;
+        let mut edits = Vec::new();
         let provenance = if is_unversioned_join {
             // Decision 3: content found on disk with no prior history has no version and adds no
             // incarnation key.
@@ -972,6 +975,7 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
                 .as_ref()
                 .map_or_else(VersionVector::new, |p| p.provenance.to_version_vector());
             meta.bump_version(&mut version);
+            edits = meta.edits_after(prev.as_ref().map_or(&[], |p| &p.edits));
             RecordProvenance::Versioned(version)
         };
         let seq = meta.next_seq();
@@ -1026,6 +1030,7 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
             modified_by: meta.local_member.clone(),
             seq,
             recent_hashes,
+            edits,
             conflict_of: None,
             conflict_dismissed,
         };
@@ -1208,6 +1213,7 @@ pub fn flush_settled_deletions<F: SyncFs, S: IndexStore>(
         let recent_hashes = old.ancestry_for(None);
         let mut version = old.provenance.into_version_vector();
         meta.bump_version(&mut version);
+        let edits = meta.edits_after(&old.edits);
         let seq = meta.next_seq();
         meta.record_change_mark(seq, now);
         let base_hash = old.hash;
@@ -1227,6 +1233,7 @@ pub fn flush_settled_deletions<F: SyncFs, S: IndexStore>(
             modified_by: meta.local_member.clone(),
             seq,
             recent_hashes,
+            edits,
             conflict_of: None,
             conflict_dismissed: false,
         };
@@ -1323,6 +1330,7 @@ pub fn rescan_single_path_with_force<F: SyncFs, S: IndexStore>(
                 let recent_hashes = item.ancestry_for(None);
                 let mut version = item.provenance.into_version_vector();
                 meta.bump_version(&mut version);
+                let edits = meta.edits_after(&item.edits);
                 let seq = meta.next_seq();
                 meta.record_change_mark(seq, now);
                 let base_hash = item.hash;
@@ -1342,6 +1350,7 @@ pub fn rescan_single_path_with_force<F: SyncFs, S: IndexStore>(
                     modified_by: meta.local_member.clone(),
                     seq,
                     recent_hashes,
+                    edits,
                     conflict_of: None,
                     conflict_dismissed: false,
                 };
@@ -1449,6 +1458,7 @@ pub fn rescan_single_path_with_force<F: SyncFs, S: IndexStore>(
                 .as_ref()
                 .map_or_else(VersionVector::new, |p| p.provenance.to_version_vector());
             meta.bump_version(&mut version);
+            let edits = meta.edits_after(prev_opt.as_ref().map_or(&[], |p| &p.edits));
             let seq = meta.next_seq();
             meta.record_change_mark(seq, now);
             let mode = disk_meta.mode.or_else(|| {
@@ -1497,6 +1507,7 @@ pub fn rescan_single_path_with_force<F: SyncFs, S: IndexStore>(
                 modified_by: meta.local_member.clone(),
                 seq,
                 recent_hashes,
+                edits,
                 conflict_of: None,
                 conflict_dismissed,
             };

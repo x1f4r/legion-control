@@ -72,6 +72,7 @@ impl Link {
                 modified_by: "tower".into(),
                 seq,
                 recent_hashes: Vec::new(),
+                edits: Vec::new(),
                 conflict_of: None,
                 conflict_dismissed: false,
             })

@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use crate::histories::{back_up, restore};
 use crate::safety_common::*;
 use legion_sync::{
-    FORCED_ROTATION_COOLDOWN_SECS, FetchOptions, HandshakeHello, IndexRecord, IndexStore,
+    Edit, FORCED_ROTATION_COOLDOWN_SECS, FetchOptions, HandshakeHello, IndexRecord, IndexStore,
     MAX_VERSION_COUNTER, MemberState, Peer, PeerAckView, PeerHandshake, PeerRollbackClaimDecision,
     ProblemKind, RealFs, RecordsPage, RedbIndexStore, SYNC_PROTOCOL_VERSION, SyncEngine, SyncError,
     VersionKey, VersionVector,
@@ -116,6 +116,7 @@ fn file_record(
         modified_by: modified_by.to_string(),
         seq,
         recent_hashes: Vec::new(),
+        edits: Vec::new(),
         conflict_of: None,
         conflict_dismissed: false,
     }
@@ -375,6 +376,62 @@ fn forged_changes_that_an_honest_member_passes_on_do_not_cost_it_its_report() {
     assert_eq!(String::from_utf8(text).unwrap(), "lost week");
 }
 
+/// Nobody can have seen a change that we did not make yet, or names more than are ever kept.
+#[test]
+fn a_record_that_claims_our_next_changes_or_too_many_is_refused() {
+    for (ahead, names, refused) in [(0, 16, false), (1, 1, true), (0, 17, true)] {
+        let root = scratch();
+        let t = root.path();
+        let mut tower = open_real(
+            &t.join("tower"),
+            &t.join("tower.redb"),
+            "tower",
+            &["tower", "evil"],
+        );
+        fs::write(t.join("tower/doc.txt"), "original").unwrap();
+        tower.scan(ts(0)).unwrap();
+        let meta = tower.meta().unwrap();
+        let version = VersionVector::singleton(VersionKey::new("evil", 7), 1);
+        let mut record = file_record("new.txt", b"new", version, "evil", 1, ts(1));
+        record.edits = vec![
+            Edit {
+                session: 1,
+                counter: 1
+            };
+            names - 1
+        ];
+        for (n, edit) in record.edits.iter_mut().enumerate() {
+            edit.session += n as u64;
+        }
+        record.edits.push(Edit {
+            session: meta.session,
+            counter: meta.local_clock + ahead,
+        });
+        let page = RecordsPage {
+            incarnation: 7,
+            records: vec![record],
+            snapshot_seq: 1,
+            has_more: false,
+            caller_acked: None,
+            caller_acked_fingerprint: None,
+            head_fingerprint: None,
+            chain_fingerprints: BTreeMap::new(),
+        };
+        let evil = LyingPeer {
+            id: "evil".into(),
+            incarnation: 7,
+            snapshot_seq: 1,
+            caller_pulled: None,
+            caller_acked: None,
+            pages: RefCell::new(vec![page]),
+            payloads: [("new.txt".to_string(), b"new".to_vec())].into(),
+        };
+        let report = tower.pull_from_peer(&evil, ts(2)).unwrap();
+        assert_eq!(report.invalid_skipped, usize::from(refused));
+        assert_eq!(t.join("tower/new.txt").exists(), !refused);
+    }
+}
+
 #[test]
 fn peer_forced_rotation_is_rate_limited_and_requires_confirmation_after_three() {
     let tmp = scratch();
@@ -578,6 +635,7 @@ fn inbound_escaping_and_absolute_symlinks_are_held_back_unacked() {
         modified_by: "evil".to_string(),
         seq,
         recent_hashes: Vec::new(),
+        edits: Vec::new(),
         conflict_of: None,
         conflict_dismissed: false,
     };

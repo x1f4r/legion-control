@@ -748,18 +748,24 @@ across sooner when others are off.
    records are offered to peers like any other so files only the joiner holds still spread (received
    unversioned by a peer with no record for the path). The first real edit or deletion authors a
    `(member, incarnation)` version key and records the hash it replaced or deleted.
-4. **Content decides what a change was made on top of.** Every edit records the content hash it
-   replaced and every deletion records the hash it deleted (`base_hash`). When two records for a
-   path are concurrent (or one is unversioned), before any conflict rule runs: a deletion whose
-   deleted hash equals the other side's live content wins, takes over both sides' version keys, and
-   moves the other copy to the bin; an edit whose `base_hash` equals the other side's live content
-   (non-symmetrically) wins without a conflict copy and takes over both sides' version keys. The
-   reasoning is one sentence: **if my change was made on top of content H, a copy that is still H
-   holds nothing I have not seen.** Otherwise the existing rules apply unchanged: a real change
-   beats a deletion, and two real concurrent changes produce a conflict copy. Counters alone never
-   replace a file either: a member restored from a backup counts from there again, so its new edit can
-   look older or newer than one it made before. A version that counts as newer has to have the other
-   content among the 16 it came from; if not, the two are treated as concurrent and both are kept.
+4. **Nothing replaces what its maker had not seen.** The counters do not show what that was: a member
+   restored from a backup counts from there again, so its new edit can look older or newer than one
+   it made before. So every change has a name of its own: a random number that is new whenever the
+   index is opened, rotated or forgets missing files (a session), and the author's counter. A
+   version carries the names of the changes it was made on top of, the last one of each session and
+   up to 16 sessions. It replaces a file only if the change that made that file is among them; if it
+   is not, both are kept. When the counters do not say that it is newer, as after a restore, all the
+   changes that the other version names must be among them. Going back to an earlier content is a new
+   change, too. If all 16 are in use and do not reach back far enough, the counters decide, except
+   that a member never lets a later count of its own that it does not know replace a file.
+   Every edit also records the content hash it replaced and every deletion the hash it deleted
+   (`base_hash`). They decide when one of the two records has no version, or both have one but not
+   one change in common: a deletion whose deleted hash equals the other side's live content wins,
+   takes over both sides' version keys, and moves the other copy to the bin; an edit whose
+   `base_hash` equals the other side's live content (non-symmetrically) wins without a conflict copy
+   and takes over both sides' version keys. The reasoning is one sentence: **if my change was made
+   on top of content H, a copy that is still H holds nothing I have not seen.** Otherwise a real
+   change beats a deletion, and two real concurrent changes produce a conflict copy.
 
 ### Scanning, pulling, serving, and the runner
 
@@ -768,19 +774,18 @@ across sooner when others are off.
   stops without deleting or writing anything, whatever else is in the folder, and a missing one is
   never made again by itself: only rebuilding from disk does that, when a person asks for it. The
   index is written before the first marker and says so until the marker is there, so a first start
-  that was interrupted goes on.
-  Changes are found by watching the folder (inotify, FSEvents, `ReadDirectoryChangesW`, incremental
-  subtree scans) plus periodic full scans
-  (with optional checksum verification) and bin late-write checks. Still-changing files wait;
-  unreadable paths are skipped and never deleted. The outbound brake ignores hash-matched moves,
-  holds unmatched deletions for 30 seconds inside `.legion-sync/index.redb`, and pauses if distinct
-  deletions over 10 minutes exceed 50 files and 25% of live files; a matching inbound brake looks
-  ahead across pending peer pages so the person confirms once for the whole batch. Both count
-  everything that went in those 10 minutes together, whether it was deleted here or by any other
-  member, also after a rotation, a rebuild, or when that member left, and what was confirmed counts
-  no more. Both also pause when a folder that had five or more files would lose every one of them. A
-  folder of up to 50 files passes other deletions on at once, so if it is emptied in several scans,
-  only what is still held when the last files go waits for the answer.
+  that was interrupted goes on. Changes are found by watching the folder (inotify, FSEvents,
+  `ReadDirectoryChangesW`, incremental subtree scans) plus periodic full scans (with optional
+  checksum verification) and bin late-write checks. Still-changing files wait; unreadable paths are
+  skipped and never deleted. The outbound brake ignores hash-matched moves, holds unmatched
+  deletions for 30 seconds inside `.legion-sync/index.redb`, and pauses if distinct deletions over
+  10 minutes exceed 50 files and 25% of live files; a matching inbound brake looks ahead across
+  pending peer pages so the person confirms once for the whole batch. Both count everything that
+  went in those 10 minutes together, whether it was deleted here or by any other member, also after
+  a rotation, a rebuild, or when that member left, and what was confirmed counts no more. Both also
+  pause when a folder that had five or more files would lose every one of them. A folder of up to 50
+  files passes other deletions on at once, so if it is emptied in several scans, only what is still
+  held when the last files go waits for the answer.
 - **Three answers to the outbound brake.** The files were really deleted: the deletions go to the
   others. They were not: scan again. Or bring them back: this member forgets the missing files and
   reads the lists of the other members once more from the start. Versions decide like in any pull,
@@ -840,13 +845,25 @@ across sooner when others are off.
   zero keys across migrations, reinstalls, and rebuilds; a 64-incarnation-per-member cap per record
   bounds growth if one file is edited across 64 distinct rotations (if ever hit, affected records
   are refused on both sides without losing data or blocking other files, and the folder is set up
-  afresh from one healthy member). Per-path ancestry keeps 16 recent hashes, so a joiner more than
-  16 edits behind keeps both copies as a conflict rather than overwriting.
+  afresh from one healthy member). Per-path ancestry keeps 16 recent hashes, so a file without a
+  version that is more than 16 edits behind stays as a conflict copy.
 - **One order after a restore loses an edit to the bin:** a member is restored from a backup, and one
-  file is then saved there 16 times or more. Only after that it meets a member that has an edit of
-  this file from between the backup and the restore, but got it from a third one, and so cannot tell
-  that there was a restore. Nothing in the two versions then shows that they parted. The one that
-  counts more stays, and the other goes to the bin without a conflict copy.
+  file is then saved there in 16 or more sessions, which takes as many restarts of Legion. Only
+  after that it meets a member that has an edit of this file from between the backup and the
+  restore, but got it from a third one, and so cannot tell that there was a restore. Nothing in the
+  two versions then shows that they parted. The one that counts more stays, and the other goes to
+  the bin without a conflict copy. How often the file is saved in one session does not matter. A
+  virtual machine that is set back to a snapshot of its memory goes on in the same session, so there
+  a single save is enough.
+- **A conflict copy is on one machine first:** the member that meets two versions of a file makes the
+  copy, and the others get it from there. If that folder loses its files before anyone fetched the
+  copy, and no one else met both versions, that version is only in the bin of the member that made
+  it.
+- **Going back to an old content can lose to what came after it:** two members can have a file
+  without one change in common: after a rebuild, while missing files are brought back, or when a
+  member was restored to a time before it knew the file. If one of them then writes the very content
+  that the other one replaced or deleted, the newer version or the deletion wins. What goes to the
+  bin is nothing that the other one had not seen.
 - **A restored member can stay refused:** when another member hears from it first, and all it lost
   were confirmations, neither can tell that it has to join again. Nothing is lost, and status says
   which machine it waits for. It rarely happens when the restored member asks the others first, as a

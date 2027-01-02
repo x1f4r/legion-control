@@ -422,6 +422,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                             let inc =
                                 choose_fresh_incarnation(config.initial_incarnation, avoid_inc)?;
                             let mut meta = FolderMeta::new(&config, inc, random_instance_token()?);
+                            meta.session = random_incarnation_id()?;
                             meta.join_mode = has_live_entries;
                             meta.setting_up = true;
                             store.apply_batch(StoreBatch {
@@ -444,6 +445,13 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                                 ),
                             });
                         }
+
+                        // Before anything else can make a change.
+                        existing.session = random_incarnation_id()?;
+                        store.apply_batch(StoreBatch {
+                            folder_meta: Some(existing.clone()),
+                            ..StoreBatch::default()
+                        })?;
 
                         // Interrupted the first time. Nothing was done with the folder since, and
                         // a marker is there only if it was the next step.
@@ -766,6 +774,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         self.token_store.write_token(&self.config.id, &new_token)?;
 
         let mut new_meta = FolderMeta::new(&self.config, new_inc, new_token);
+        new_meta.session = random_incarnation_id()?;
         new_meta.deletion_window = window;
         let reset_batch = StoreBatch {
             folder_meta: Some(new_meta),
@@ -942,6 +951,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             }
         }
         meta.version_incarnation = Some(choose_fresh_incarnation(None, Some(meta.incarnation))?);
+        meta.session = random_incarnation_id()?;
         meta.pending_deletions.clear();
         meta.deletion_window = None;
         for (peer, mut cursor) in self.store.load_peer_cursors()? {
@@ -1046,12 +1056,16 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                         if local.deleted {
                             continue;
                         }
-                        let mut version = local.provenance.into_version_vector();
-                        if let Some(tv) = tomb.provenance.as_versioned() {
+                        if let (Some(version), Some(tv)) = (
+                            local.provenance.as_versioned_mut(),
+                            tomb.provenance.as_versioned(),
+                        ) {
                             version.merge_in_place(tv);
+                        } else {
+                            local.provenance = tomb.provenance.clone();
                         }
-                        meta.bump_version(&mut version);
-                        local.provenance = RecordProvenance::Versioned(version);
+                        local.merge_ancestry_from(tomb);
+                        meta.author(&mut local);
                         let seq = meta.next_seq();
                         meta.record_change_mark(seq, now);
                         local.seq = seq;
@@ -5356,6 +5370,7 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
     meta.local_seq = 0;
     meta.local_clock = 0;
     meta.version_incarnation = None;
+    meta.session = random_incarnation_id()?;
     meta.join_mode = false;
     meta.head_fingerprint = None;
     meta.unacked_change_marks.clear();

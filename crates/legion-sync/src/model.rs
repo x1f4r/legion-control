@@ -647,6 +647,11 @@ pub struct FolderMeta {
     /// next change would seem to know versions that are not back yet, and replace them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_incarnation: Option<u64>,
+    /// Random, and new whenever the index is opened, its clock begins again or it forgets files. So a
+    /// member restored from a backup never gives a change the same [`Edit`] as one that it made
+    /// before, and a file in the place of one that is not back yet does not seem to replace it.
+    #[serde(default)]
+    pub session: u64,
     /// Set until the folder has its marker for the first time. Only then may opening it make one.
     #[serde(default, skip_serializing_if = "is_false")]
     pub setting_up: bool,
@@ -692,6 +697,8 @@ pub struct FolderMeta {
 impl FolderMeta {
     /// Creates initial folder metadata from a [`FolderConfig`], `incarnation`, and
     /// `instance_token`.
+    ///
+    /// Opening an index gives it its first [`Self::session`].
     pub fn new(config: &FolderConfig, incarnation: u64, instance_token: String) -> Self {
         let mut former = config.former_members.clone();
         for m in &config.members {
@@ -708,6 +715,7 @@ impl FolderMeta {
             local_seq: 0,
             local_clock: 0,
             version_incarnation: None,
+            session: 0,
             setting_up: false,
             paused: false,
             pending_brake: None,
@@ -796,6 +804,24 @@ impl FolderMeta {
             self.local_clock = issued;
         }
         issued
+    }
+
+    /// What [`IndexRecord::edits`] is for a change that was just given its version by
+    /// [`Self::bump_version`], and was made on top of `earlier`.
+    pub(crate) fn edits_after(&self, earlier: &[Edit]) -> Vec<Edit> {
+        let this = Edit {
+            session: self.session,
+            counter: self.local_clock,
+        };
+        merge_edits(&[this], earlier)
+    }
+
+    /// Makes `record` a change of this member, on top of what it is.
+    pub(crate) fn author(&mut self, record: &mut IndexRecord) {
+        let mut version = record.provenance.to_version_vector();
+        self.bump_version(&mut version);
+        record.provenance = RecordProvenance::Versioned(version);
+        record.edits = self.edits_after(&record.edits);
     }
 
     /// Returns `true` if `member` is a current or known former member of this folder.
@@ -1189,6 +1215,15 @@ impl RecordProvenance {
     }
 }
 
+/// Names a change to a path, or the last one of several that were made in the same session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Edit {
+    /// See [`FolderMeta::session`].
+    pub session: u64,
+    /// The author's counter at the change. Within a session it only ever rises.
+    pub counter: u64,
+}
+
 /// One path's indexed state on a member, exchanged incrementally by sequence number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexRecord {
@@ -1234,6 +1269,10 @@ pub struct IndexRecord {
     /// that was deleted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_hashes: Vec<Hash>,
+    /// The change that made this version, and those it had seen, the newest first (up to
+    /// [`MAX_ANCESTRY_HASHES`] sessions). Empty only for a file without a version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<Edit>,
     /// Locally derived original path when this live file is a conflict copy.
     ///
     /// Never accepted from a peer on the wire; always derived locally from the canonical conflict
@@ -1244,6 +1283,28 @@ pub struct IndexRecord {
     /// longer listed as an open conflict locally.
     #[serde(skip)]
     pub conflict_dismissed: bool,
+}
+
+/// Everything that is in one of the two, the newest first as far as they tell. The first stays first.
+fn merge_edits(first: &[Edit], other: &[Edit]) -> Vec<Edit> {
+    let mut merged: Vec<Edit> = Vec::with_capacity(first.len() + other.len());
+    let mut add = |edit: &Edit| match merged.iter_mut().find(|e| e.session == edit.session) {
+        Some(same) => same.counter = same.counter.max(edit.counter),
+        None => merged.push(*edit),
+    };
+    let (head, mut rest) = first.split_at(first.len().min(1));
+    head.iter().for_each(&mut add);
+    for edit in other {
+        // What the first one has before something that both have is newer than that.
+        if let Some(at) = rest.iter().position(|e| e.session == edit.session) {
+            rest[..=at].iter().for_each(&mut add);
+            rest = &rest[at + 1..];
+        }
+        add(edit);
+    }
+    rest.iter().for_each(&mut add);
+    merged.truncate(MAX_ANCESTRY_HASHES);
+    merged
 }
 
 fn is_false(v: &bool) -> bool {
@@ -1294,23 +1355,9 @@ impl IndexRecord {
         wire
     }
 
-    /// What stands for the content of this entry in the ancestry of a later version. A directory
-    /// and a deletion have none that anyone could lose.
-    pub(crate) fn content_id(&self) -> Option<Hash> {
-        match self.kind {
-            _ if self.deleted => None,
-            EntryKind::File => self.hash,
-            EntryKind::Symlink => {
-                let target = self.link_target.as_deref()?;
-                Some(blake3::hash(format!("symlink\0{target}").as_bytes()).into())
-            }
-            EntryKind::Dir => None,
-        }
-    }
-
     /// The ancestry of a version that replaces this one with `content`.
     pub(crate) fn ancestry_for(&self, content: Option<Hash>) -> Vec<Hash> {
-        let own = self.content_id().filter(|own| Some(*own) != content);
+        let own = self.hash.filter(|own| Some(*own) != content);
         let older = self.recent_hashes.iter().copied();
         let older = older.filter(|hash| Some(*hash) != own);
         own.into_iter()
@@ -1319,19 +1366,35 @@ impl IndexRecord {
             .collect()
     }
 
-    /// Whether whoever made this version had seen the content of `other`, or the content is so old
-    /// that the ancestry does not reach back to it. The counters alone do not say that: a member
-    /// that was restored from a backup gives the same ones to other changes.
-    pub(crate) fn knew_content_of(&self, other: &Self) -> bool {
-        let Some(content) = other.content_id() else {
-            return true;
-        };
-        let knew = |hash: &Hash| self.recent_hashes.contains(hash);
-        self.content_id() == Some(content)
-            || self.base_hash == Some(content)
-            || knew(&content)
-            || (self.recent_hashes.len() == MAX_ANCESTRY_HASHES
-                && !other.recent_hashes.iter().any(knew))
+    /// Whether whoever made this version had seen `other`, or has the same contents, so that
+    /// nothing is lost when this one replaces it. The counters alone do not say that: a member that
+    /// was restored from a backup gives the same ones to other changes.
+    ///
+    /// `None` if that is too long ago for [`Self::edits`] to tell.
+    pub(crate) fn had_seen(&self, other: &Self) -> Option<bool> {
+        if other.deleted || other.kind == EntryKind::Dir || self.content_equal(other) {
+            return Some(true);
+        }
+        if self.names(other.edits.first()?) {
+            return Some(true);
+        }
+        // If it goes back to before that change and does not have it, it is not one of them.
+        let goes_back_far_enough = self.edits.len() < MAX_ANCESTRY_HASHES
+            || other.edits.iter().any(|e| self.edits.contains(e));
+        goes_back_far_enough.then_some(false)
+    }
+
+    /// Whether whoever made this version had seen every change that `other` names. If the counters
+    /// have nothing in common, the last one is not enough: two members can have made the same content
+    /// apart from each other, and then there are two last ones.
+    pub(crate) fn had_seen_all_of(&self, other: &Self) -> bool {
+        !other.edits.is_empty() && other.edits.iter().all(|e| self.names(e))
+    }
+
+    /// Whether `edit`, or a later one of its session, is among the changes of this version.
+    fn names(&self, edit: &Edit) -> bool {
+        let later = |e: &Edit| e.session == edit.session && e.counter >= edit.counter;
+        self.edits.iter().any(later)
     }
 
     /// Prepends `hash` to [`Self::recent_hashes`], deduplicating and truncating to
@@ -1347,13 +1410,13 @@ impl IndexRecord {
 
     /// Adds the content of `other` to the ancestry, and what came before it.
     pub(crate) fn take_over_ancestry_of(&mut self, other: &Self) {
-        if let Some(content) = other.content_id() {
+        if let Some(content) = other.hash {
             self.push_ancestry_hash(content);
         }
         self.merge_ancestry_from(other);
     }
 
-    /// Merges ancestry hashes from `other` into `self.recent_hashes`, capped to
+    /// Merges the ancestry of `other` into [`Self::recent_hashes`] and [`Self::edits`], capped to
     /// [`MAX_ANCESTRY_HASHES`].
     pub fn merge_ancestry_from(&mut self, other: &Self) {
         let mut combined = Vec::with_capacity(MAX_ANCESTRY_HASHES);
@@ -1372,6 +1435,7 @@ impl IndexRecord {
         }
         combined.truncate(MAX_ANCESTRY_HASHES);
         self.recent_hashes = combined;
+        self.edits = merge_edits(&self.edits, &other.edits);
     }
 
     /// Computes a compact digest of this record's identity for chained sequence fingerprinting.
@@ -1430,7 +1494,8 @@ impl IndexRecord {
         let link_bytes = self.link_target.as_ref().map_or(0, String::len);
         let hash_bytes = if self.hash.is_some() { 64 } else { 0 };
         let base_hash_bytes = if self.base_hash.is_some() { 64 } else { 0 };
-        let ancestry_bytes = self.recent_hashes.len().saturating_mul(68);
+        let ancestry_bytes =
+            self.recent_hashes.len().saturating_mul(68) + self.edits.len().saturating_mul(64);
         let vv_bytes: usize = match &self.provenance {
             RecordProvenance::Unversioned => 24,
             RecordProvenance::Versioned(vv) => vv
@@ -2025,6 +2090,29 @@ pub struct SyncProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The newest of both stay when 16 are not enough, whoever had seen them.
+    #[test]
+    fn merged_changes_keep_the_newest_of_both() {
+        let edits = |sessions: &[u64]| -> Vec<Edit> {
+            let named = sessions.iter().map(|session| Edit {
+                session: *session,
+                counter: 1,
+            });
+            named
+                .chain((100..115).rev().map(|session| Edit {
+                    session,
+                    counter: 1,
+                }))
+                .collect()
+        };
+        for (first, other) in [(&[9, 8][..], &[7][..]), (&[9], &[8, 7])] {
+            let merged = merge_edits(&edits(first), &edits(other));
+            let newest: BTreeSet<u64> = merged[..3].iter().map(|e| e.session).collect();
+            assert_eq!((merged[0].session, merged.len()), (9, 16));
+            assert_eq!(newest, BTreeSet::from([7, 8, 9]));
+        }
+    }
 
     #[test]
     fn records_page_chain_fingerprints_roundtrip_inside_tagged_and_untagged_json() {

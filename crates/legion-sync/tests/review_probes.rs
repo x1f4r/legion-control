@@ -659,6 +659,7 @@ fn rec(
         modified_by: by.to_string(),
         seq,
         recent_hashes: Vec::new(),
+        edits: Vec::new(),
         conflict_of: None,
         conflict_dismissed: false,
     }

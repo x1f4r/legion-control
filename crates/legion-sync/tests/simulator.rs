@@ -5510,6 +5510,7 @@ fn run_hostile_peer_seed(root_seed: u64, seed: u64, record_trace: bool) {
         modified_by: modified_by.into(),
         seq,
         recent_hashes: Vec::new(),
+        edits: Vec::new(),
         conflict_of: None,
         conflict_dismissed: false,
     };
@@ -6590,6 +6591,7 @@ fn run_adversary_counters_rotation_and_symlinks_seed(
         modified_by: "m1".into(),
         seq: 1,
         recent_hashes: Vec::new(),
+        edits: Vec::new(),
         conflict_of: None,
         conflict_dismissed: false,
     };
@@ -6611,6 +6613,7 @@ fn run_adversary_counters_rotation_and_symlinks_seed(
         modified_by: "m1".into(),
         seq: 2,
         recent_hashes: Vec::new(),
+        edits: Vec::new(),
         conflict_of: None,
         conflict_dismissed: false,
     };
@@ -9291,7 +9294,7 @@ const REGRESSION_SEEDS: &[u64] = &[
     3286448, 3551221, 3660488, 3739249, 3804523, 3810856, 3954961, 4066064, 4139193, 4319726,
     4376094, 4377839, 4395930, 4560644, 4628071, 4689380, 4717156, 5028251, 6102439, 6250401,
     6508085, 6656918, 6972988, 7227298, 7504275, 7909139, 8482679, 8730315, 8855009, 9067232,
-    9625426, 13635160, 17469556, 18877611, 19447454, 37147542,
+    9625426, 13635160, 17469556, 18877611, 19447454, 30493504, 37147542,
 ];
 
 #[test]

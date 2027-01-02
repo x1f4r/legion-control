@@ -1400,9 +1400,7 @@ pub fn apply_decision<F: SyncFs, S: IndexStore>(
         ReconcileDecision::HoldBack { .. } => Ok(ApplyOutcome::Applied),
         ReconcileDecision::KeepAndSupersede { mut record } => {
             let mut meta = load_meta_required(store)?;
-            let mut version = record.provenance.into_version_vector();
-            meta.bump_version(&mut version);
-            record.provenance = RecordProvenance::Versioned(version);
+            meta.author(&mut record);
             let seq = meta.next_seq();
             meta.record_change_mark(seq, now);
             record.seq = seq;
@@ -1471,6 +1469,7 @@ pub fn apply_decision<F: SyncFs, S: IndexStore>(
             let mut meta = load_meta_required(store)?;
             let mut version = base_version;
             meta.bump_version(&mut version);
+            let known = store.get_record(&path)?.map_or_else(Vec::new, |r| r.edits);
             let seq = meta.next_seq();
             meta.record_change_mark(seq, now);
             let stat = match fs.stat_live(&path) {
@@ -1496,6 +1495,7 @@ pub fn apply_decision<F: SyncFs, S: IndexStore>(
                 modified_by: meta.local_member.clone(),
                 seq,
                 recent_hashes: Vec::new(),
+                edits: meta.edits_after(&known),
                 conflict_of: None,
                 conflict_dismissed: false,
             };
@@ -2399,9 +2399,7 @@ fn apply_fetch<F: SyncFs, S: IndexStore>(
 
     if bump_clock {
         let mut meta = load_meta_required(store)?;
-        let mut version = target.provenance.into_version_vector();
-        meta.bump_version(&mut version);
-        target.provenance = RecordProvenance::Versioned(version);
+        meta.author(&mut target);
         target.modified_by = meta.local_member.clone();
         let batch = StoreBatch {
             folder_meta: Some(meta),
@@ -3122,9 +3120,7 @@ fn apply_conflict_local_loses<F: SyncFs, S: IndexStore>(
 
     if bump_winner_clock {
         let mut meta = load_meta_required(store)?;
-        let mut version = winner_record.provenance.into_version_vector();
-        meta.bump_version(&mut version);
-        winner_record.provenance = RecordProvenance::Versioned(version);
+        meta.author(&mut winner_record);
         winner_record.modified_by = meta.local_member.clone();
         let batch = StoreBatch {
             folder_meta: Some(meta),
@@ -3594,9 +3590,7 @@ fn apply_conflict_remote_loses<F: SyncFs, S: IndexStore>(
 
     if bump_winner_clock {
         let mut meta = load_meta_required(store)?;
-        let mut version = winner_record.provenance.into_version_vector();
-        meta.bump_version(&mut version);
-        winner_record.provenance = RecordProvenance::Versioned(version);
+        meta.author(&mut winner_record);
         let batch = StoreBatch {
             folder_meta: Some(meta),
             ..StoreBatch::default()
@@ -3762,6 +3756,7 @@ fn ensure_ancestors_are_dirs<F: SyncFs, S: IndexStore>(
                 loser.provenance = RecordProvenance::Unversioned;
                 loser.base_hash = None;
                 loser.recent_hashes.clear();
+                loser.edits.clear();
                 loser.conflict_dismissed = false;
                 loser.conflict_of =
                     derive_conflict_of(&loser, &meta_ro).or_else(|| Some(anc.to_string()));
@@ -3786,6 +3781,7 @@ fn ensure_ancestors_are_dirs<F: SyncFs, S: IndexStore>(
                     modified_by: meta.local_member.clone(),
                     seq: 0,
                     recent_hashes: rec.ancestry_for(None),
+                    edits: meta.edits_after(&rec.edits),
                     conflict_of: None,
                     conflict_dismissed: false,
                 };
@@ -4078,6 +4074,8 @@ fn ensure_ancestors_are_dirs<F: SyncFs, S: IndexStore>(
                     recent_hashes: prev_deleted_or_none
                         .as_ref()
                         .map_or_else(Vec::new, |p| p.recent_hashes.clone()),
+                    edits: meta
+                        .edits_after(prev_deleted_or_none.as_ref().map_or(&[], |p| &p.edits)),
                     conflict_of: None,
                     conflict_dismissed: false,
                 };
@@ -4112,21 +4110,13 @@ fn finalize_independent_conflict_version<S: IndexStore>(
         // Bump the existing record's version even when the same conflict copy is still live
         // locally: a new conflict re-asserting this path must causally outrank any unseen or
         // held-back deletion of an earlier copy (e.g. after a peer ran `KeepConflict`).
-        let mut version = existing.provenance.into_version_vector();
-        meta.bump_version(&mut version);
-        loser_record.provenance = RecordProvenance::Versioned(version);
-        loser_record.base_hash = None;
-        let batch = StoreBatch {
-            folder_meta: Some(meta),
-            ..StoreBatch::default()
-        };
-        store.apply_batch(batch)?;
-        return Ok(());
+        loser_record.provenance = existing.provenance;
+        loser_record.edits = existing.edits;
+    } else {
+        loser_record.provenance = RecordProvenance::Versioned(VersionVector::new());
+        loser_record.edits.clear();
     }
-
-    let vkey = meta.version_key();
-    let clock = meta.next_clock();
-    loser_record.provenance = RecordProvenance::Versioned(VersionVector::singleton(vkey, clock));
+    meta.author(loser_record);
     loser_record.base_hash = None;
     let batch = StoreBatch {
         folder_meta: Some(meta),
@@ -4309,6 +4299,7 @@ fn promote_modified_bin_entry<F: SyncFs, S: IndexStore>(
         modified_by: meta.local_member.clone(),
         seq,
         recent_hashes: Vec::new(),
+        edits: meta.edits_after(&[]),
         conflict_of: None,
         conflict_dismissed: false,
     };
@@ -4562,6 +4553,7 @@ pub fn restore_from_bin<F: SyncFs, S: IndexStore>(
         .as_ref()
         .map_or_else(VersionVector::new, |p| p.provenance.to_version_vector());
     meta.bump_version(&mut version);
+    let edits = meta.edits_after(existing.as_ref().map_or(&[], |p| &p.edits));
 
     let recent_hashes = existing
         .as_ref()
@@ -4590,6 +4582,7 @@ pub fn restore_from_bin<F: SyncFs, S: IndexStore>(
         modified_by: meta.local_member.clone(),
         seq: 0,
         recent_hashes,
+        edits,
         conflict_of: None,
         conflict_dismissed: false,
     };
@@ -4881,6 +4874,7 @@ pub fn resolve_conflict<F: SyncFs, S: IndexStore>(
 
             let mut version = conflict_rec.provenance.to_version_vector();
             meta.bump_version(&mut version);
+            let edits = meta.edits_after(&conflict_rec.edits);
             let recent_hashes = conflict_rec.ancestry_for(None);
             let tombstone = IndexRecord {
                 path: clean_conflict.clone(),
@@ -4898,6 +4892,7 @@ pub fn resolve_conflict<F: SyncFs, S: IndexStore>(
                 modified_by: meta.local_member.clone(),
                 seq: 0,
                 recent_hashes,
+                edits,
                 conflict_of: None,
                 conflict_dismissed: false,
             };
@@ -5032,6 +5027,7 @@ pub fn resolve_conflict<F: SyncFs, S: IndexStore>(
                 .as_ref()
                 .map_or_else(VersionVector::new, |r| r.provenance.to_version_vector());
             meta.bump_version(&mut orig_version);
+            let orig_edits = meta.edits_after(orig_rec.as_ref().map_or(&[], |r| &r.edits));
 
             let orig_recent = orig_rec
                 .as_ref()
@@ -5046,6 +5042,7 @@ pub fn resolve_conflict<F: SyncFs, S: IndexStore>(
 
             let mut conflict_version = conflict_rec.provenance.to_version_vector();
             meta.bump_version(&mut conflict_version);
+            let conflict_edits = meta.edits_after(&conflict_rec.edits);
             let conflict_recent = conflict_rec.ancestry_for(None);
 
             let mut promoted = IndexRecord {
@@ -5064,6 +5061,7 @@ pub fn resolve_conflict<F: SyncFs, S: IndexStore>(
                 modified_by: meta.local_member.clone(),
                 seq: 0,
                 recent_hashes: orig_recent,
+                edits: orig_edits,
                 conflict_of: None,
                 conflict_dismissed: false,
             };
@@ -5083,6 +5081,7 @@ pub fn resolve_conflict<F: SyncFs, S: IndexStore>(
                 modified_by: meta.local_member.clone(),
                 seq: 0,
                 recent_hashes: conflict_recent,
+                edits: conflict_edits,
                 conflict_of: None,
                 conflict_dismissed: false,
             };
@@ -5201,9 +5200,7 @@ pub fn resolve_conflict<F: SyncFs, S: IndexStore>(
         ConflictChoice::KeepBoth => {
             let mut meta = load_meta_required(store)?;
             let mut updated = conflict_rec;
-            let mut version = updated.provenance.into_version_vector();
-            meta.bump_version(&mut version);
-            updated.provenance = RecordProvenance::Versioned(version);
+            meta.author(&mut updated);
             let seq = meta.next_seq();
             meta.record_change_mark(seq, now);
             updated.seq = seq;
@@ -6574,6 +6571,7 @@ fn preserve_tmp_as_conflict_copy_with_hash<F: SyncFs, S: IndexStore>(
         modified_by: meta.local_member.clone(),
         seq,
         recent_hashes: Vec::new(),
+        edits: meta.edits_after(&[]),
         conflict_of: None,
         conflict_dismissed: false,
     };
