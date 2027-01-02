@@ -106,6 +106,8 @@ test('what a dry run of meta.update means', () => {
   assert.equal(summarizeVersions(rows('current', 'package')), 'Nothing to update');
   assert.equal(summarizeVersions(rows('denied', 'denied')), 'This device may not update Legion');
   assert.equal(summarizeVersions(rows('current', 'checking')), 'Looking for a newer Legion…');
+  assert.equal(summarizeVersions(rows('unknown', 'unknown')), 'Could not look for a newer Legion');
+  assert.equal(summarizeVersions(rows('current', 'unknown')), 'Could not look for a newer Legion everywhere');
 });
 
 test('shared settings: what differs, which way it goes and what that gives away', () => {

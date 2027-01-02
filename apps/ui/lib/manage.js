@@ -180,7 +180,7 @@ export function summarizeVersions(rows, next = null, everyone = true) {
   const some = (state) => rows.some((r) => r.state === state);
   if (next) return `Legion ${next} is ready`;
   if (some('checking')) return 'Looking for a newer Legion…';
-  if (some('unknown')) return 'Could not look for a newer Legion everywhere';
+  if (some('unknown')) return `Could not look for a newer Legion${rows.every((r) => r.state === 'unknown') ? '' : ' everywhere'}`;
   if (rows.length && rows.every((r) => r.state === 'denied')) return 'This device may not update Legion';
   return rows.every((r) => r.state === 'current')
     ? `Every machine ${everyone ? 'has' : 'that answered has'} the newest Legion`
