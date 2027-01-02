@@ -59,7 +59,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
     let entry = { found: false, simple: false, keep: {} };
     let unread = null;
     // Why it cannot be changed here, should that be so.
-    let why = `This device cannot read fleet.toml on ${node}.`;
+    let why = `This device cannot read how ${machine.name} is set up in fleet.toml on ${node}.`;
     if (may('config.read')) {
       why = `${machine.name} is set up by hand in fleet.toml on ${node}.`;
       try {
