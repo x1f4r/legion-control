@@ -227,8 +227,8 @@ fn should_defer_to_active_update(verify_only: bool) -> bool {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DesktopCloseOutcome {
-    /// Device transfers are active: keep the app alive hidden until the queue drains, and never
-    /// spawn an update supervisor while transfers run.
+    /// Device transfers are unfinished: keep the app alive hidden until nothing of the queue moves
+    /// any more and that is said, and never spawn an update supervisor while transfers run.
     HideForDrain,
     /// No active transfers remain and the detached close-time update supervisor was spawned.
     CloseWithUpdate,
@@ -248,8 +248,8 @@ pub(crate) fn desktop_close_active_ops(
 }
 
 /// Coordinates desktop window close between active transfers and close-time auto-updates:
-/// hides to drain if any transfer is active (`queued`, `running`, or `cancelling`, never spawning
-/// a supervisor), waits briefly for any mid-call passive background refresh to finish cleanly so
+/// hides to drain if any transfer is unfinished (`queued`, `running`, or `cancelling`, never
+/// spawning a supervisor), waits briefly for any mid-call passive background refresh to finish cleanly so
 /// installs run between poll ticks without cutting off an RPC, and only spawns the close-time
 /// update supervisor when both `!transfers.has_active_work()` and the native updater gate allow it.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -273,7 +273,7 @@ pub(crate) fn handle_desktop_close_request_with_timeout(
     transfers: &TransferManager,
     refresh_drain_timeout: Duration,
 ) -> DesktopCloseOutcome {
-    if transfers.has_active_work() {
+    if transfers.has_unfinished_work() {
         return DesktopCloseOutcome::HideForDrain;
     }
     let active_ops = desktop_close_active_ops(backend, transfers);
@@ -286,7 +286,7 @@ pub(crate) fn handle_desktop_close_request_with_timeout(
     if !backend.wait_for_background_refreshes_sync(refresh_drain_timeout) {
         return DesktopCloseOutcome::CloseNormally;
     }
-    if transfers.has_active_work() {
+    if transfers.has_unfinished_work() {
         return DesktopCloseOutcome::HideForDrain;
     }
     let active_ops_after = desktop_close_active_ops(backend, transfers);

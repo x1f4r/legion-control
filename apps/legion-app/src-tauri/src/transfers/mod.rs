@@ -1332,6 +1332,13 @@ impl TransferManager {
         summary.active_count > 0 || summary.cancelling_count > 0
     }
 
+    /// Like [`Self::has_active_work`], and also true for what only waits for a silent machine.
+    /// Nobody paused that, so a closing app says that it did not arrive.
+    pub fn has_unfinished_work(&self) -> bool {
+        let summary = self.notification_summary();
+        summary.can_pause || summary.cancelling_count > 0
+    }
+
     /// Returns true if any transfer is `queued`, `running`, `paused`, or `cancelling` (used on
     /// Android so the foreground service stays alive while transfers or cancel cleanup finish).
     pub fn has_unfinished_or_paused(&self) -> bool {
@@ -7987,6 +7994,11 @@ mod tests {
         assert_eq!(summary.detail, "Open Legion to go on.");
         assert_eq!((summary.active_count, summary.paused_count), (0, 4));
         assert!(summary.can_pause && !summary.can_resume);
+        // A window closed now says that this did not arrive.
+        let updater = crate::updater::UpdateManager::for_app(dir.path(), None);
+        let backend = MockBackend::new(Arc::clone(&remote));
+        let closes = || crate::handle_desktop_close_request(&updater, &backend, &mgr);
+        assert_eq!(closes(), crate::DesktopCloseOutcome::HideForDrain);
 
         {
             let mut st = remote.lock().unwrap();
@@ -8005,6 +8017,8 @@ mod tests {
         let kept = wait_for_state(&mgr, &paused, |_| true).await;
         assert_eq!(kept.state, TransferState::Paused);
         assert_eq!(kept.paused_reason, Some(PauseReason::User));
+        // Nothing is left but what was paused on purpose.
+        assert_eq!(closes(), crate::DesktopCloseOutcome::CloseNormally);
         mgr.shutdown();
     }
 
