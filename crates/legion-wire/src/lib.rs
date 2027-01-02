@@ -138,6 +138,13 @@ pub fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
+/// The same for text of several lines: newlines and tabs stay.
+pub(crate) fn clean_lines(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
 /// [`clean`] for every text in a JSON value, the names of fields among them.
 pub(crate) fn clean_json(value: &mut Value) {
     match value {

@@ -26,7 +26,7 @@ use crate::dial::{ResetCode, StreamIo};
 use crate::frame::{Frame, FrameReader, FrameWriter, WireError, Zip, tag};
 use crate::lines::Gatherer;
 use crate::mem::LAST_WAIT;
-use crate::{BoxFuture, BoxRead, BoxWrite, clean_json};
+use crate::{BoxFuture, BoxRead, BoxWrite, clean_json, clean_lines};
 
 pub use crate::lines::has_id;
 pub use crate::progress::Progress;
@@ -605,14 +605,15 @@ impl ChannelEnd {
         self.0.0.kept().nothing_ran.clone()
     }
 
-    /// The last 8 KiB the far program wrote to its standard error.
+    /// The last 8 KiB the far program wrote to its standard error, without the control characters
+    /// in it other than newlines and tabs.
     pub fn stderr_tail(&self) -> String {
         let (front, back) = {
             let kept = self.0.0.kept();
             let (front, back) = kept.stderr.as_slices();
             (front.to_vec(), back.to_vec())
         };
-        String::from_utf8_lossy(&[front, back].concat()).into_owned()
+        clean_lines(&String::from_utf8_lossy(&[front, back].concat()))
     }
 
     /// Waits for the end. What the reader has not taken yet must still be read.

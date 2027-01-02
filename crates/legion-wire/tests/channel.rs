@@ -175,6 +175,21 @@ async fn a_reason_keeps_no_control_character() {
 }
 
 #[tokio::test]
+async fn complaints_keep_their_lines_and_no_other_control_character() {
+    let ((_reader, _writer, end_of), mut far) = pair(Gather::Line);
+    far.out
+        .send_all(vec![
+            Frame::new(tag::ERR, &b"\x1b]0;x\x07one\r\n\ttwo\xc2"[..]),
+            Frame::new(tag::ERR, &b"\x9b2J\x7f\n"[..]),
+            end(1),
+        ])
+        .await
+        .unwrap();
+    end_of.finished().await;
+    assert_eq!(end_of.stderr_tail(), "]0;xone\n\ttwo2J\n");
+}
+
+#[tokio::test]
 async fn a_refusal_is_heard_while_a_long_request_is_still_written() {
     let ((mut reader, mut writer, end_of), far) = pair_with(Gather::Line, Zip::Off);
     let writing = tokio::spawn(async move {
