@@ -828,11 +828,13 @@ def check_together():
                 time.sleep(0.001)
             time.sleep(moment / 1000)
             with contextlib.suppress(ProcessLookupError):
-                os.kill(int(number), signal.SIGTERM)
+                os.kill(int(number), signal.SIGUSR1)
             ended.append(run(NET, "down", "lan").returncode)
             up.wait(60)
             if ended[-1]:
-                os.kill(int(read(STATE / "lan" / "supervisor")), signal.SIGKILL)
+                # It may have ended by now.
+                with contextlib.suppress(ValueError, ProcessLookupError):
+                    os.kill(int(read(STATE / "lan" / "supervisor")), signal.SIGKILL)
                 run(NET, "down", "lan")
         check(not any(ended), f"together: a network is taken down at any moment of its beginning: {ended}")
     # Nobody gets a network that is on its way out.
