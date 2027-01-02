@@ -946,8 +946,9 @@ export function createMusicController({
     const canRefresh = Boolean(
       !isLocalMediaUrl(expectedUrl) && state.caps?.hasContentUrl && typeof link?.contentUrl === 'function',
     );
-    const savedTime =
-      el && typeof el.currentTime === 'number' && Number.isFinite(el.currentTime) && el.currentTime > 0
+    const savedTime = pendingResume
+      ? pendingResume.time
+      : el && typeof el.currentTime === 'number' && Number.isFinite(el.currentTime) && el.currentTime > 0
         ? el.currentTime
         : hidden.time > 0
           ? hidden.time
@@ -1002,7 +1003,7 @@ export function createMusicController({
     const signal = loadAbort?.signal;
 
     const inspection = await inspectFailedMedia(link, 'audio', expectedUrl, el, signal);
-    if (!inspection || fileKeyOf(state.machine, state.path) !== expectedKey || state.mediaUrl !== expectedUrl) {
+    if (!inspection || recovery.inFlight || fileKeyOf(state.machine, state.path) !== expectedKey || state.mediaUrl !== expectedUrl) {
       return;
     }
 
@@ -1013,15 +1014,6 @@ export function createMusicController({
       !recentlyTried &&
       canRefresh
     ) {
-      const savedTime =
-        el && typeof el.currentTime === 'number' && Number.isFinite(el.currentTime) && el.currentTime > 0
-          ? el.currentTime
-          : playbackTrack.key === expectedKey
-            ? playbackTrack.time
-            : 0;
-      const savedPlay = Boolean(
-        (playbackTrack.key === expectedKey && playbackTrack.wantPlay) || (el && !el.paused && !el.ended),
-      );
       recovery = { key: expectedKey, lastAttemptAt: now, inFlight: true };
       try {
         const res = await link.contentUrl({ machine: state.machine, path: state.path, signal });
@@ -1042,7 +1034,7 @@ export function createMusicController({
         }
         if (expectedUrl && expectedUrl !== res.url) revokeContentUrlNow(expectedUrl);
         mintedUrl = res.url;
-        pendingResume = { key: expectedKey, url: res.url, time: savedTime, play: savedPlay };
+        pendingResume = { key: expectedKey, url: res.url, time: playbackTrack.time, play: playbackTrack.wantPlay };
         setState({ mediaUrl: res.url, mediaLoading: false, mediaError: null });
         syncAudioElementSrc(res.url);
       } catch (err) {
@@ -1094,16 +1086,26 @@ export function createMusicController({
         // Ignore seek failures.
       }
     }
-    if (resume.play) {
-      const p = el.play();
-      if (p && typeof p.catch === 'function') p.catch(() => {});
-    }
+    if (resume.play) startAudio(el);
     return true;
+  }
+
+  /** A song that the system does not let play shows as paused. */
+  function startAudio(el) {
+    const url = state.mediaUrl;
+    el.play().catch(() => {
+      if (state.mediaUrl === url && !el.error) setState({ playing: false });
+    });
+  }
+
+  /** The song has not arrived, or its stream broke and another one is being asked for. */
+  function isAwaited() {
+    return !audioEl || !state.mediaUrl || audioEl.readyState < 1 || Boolean(audioEl.error);
   }
 
   /** Whether the song plays, or would if it had arrived. */
   function isWanted() {
-    if (state.mediaError) return playbackTrack.wantPlay;
+    if (state.mediaError || audioEl?.error) return playbackTrack.wantPlay;
     return Boolean(
       (state.mediaUrl && audioEl && !audioEl.paused) ||
         (autoPlayTarget?.play && (!autoPlayTarget.path || autoPlayTarget.path === state.path)),
@@ -1142,7 +1144,7 @@ export function createMusicController({
       setState({ playing: true });
       return;
     }
-    if (!a || !state.mediaUrl || a.readyState < 1) {
+    if (isAwaited()) {
       playWhenReady(true);
       if (state.mediaError) retry();
       return;
@@ -1172,7 +1174,7 @@ export function createMusicController({
       return;
     }
     const a = audioEl;
-    if (!a || !state.mediaUrl || a.readyState < 1) playWhenReady(false);
+    if (isAwaited()) playWhenReady(false);
     else autoPlayTarget = null;
     if (a && !a.paused) {
       try {
@@ -1198,8 +1200,7 @@ export function createMusicController({
       setState({ playing: true });
       return;
     }
-    const loadingNext = !a || !state.mediaUrl || a.readyState < 1;
-    if (loadingNext) {
+    if (isAwaited()) {
       playWhenReady(!isWanted());
       return;
     }
@@ -1222,7 +1223,8 @@ export function createMusicController({
       nativeAudio.command('seek', { positionMs: Math.round(clamped * 1000) }).catch(() => {});
       return;
     }
-    if (!audioEl || !state.mediaUrl || audioEl.readyState < 1) {
+    if (isAwaited()) {
+      playbackTrack.time = clamped;
       pendingResume = { key: fileKeyOf(state.machine, state.path), time: clamped, play: state.playing };
       setState({ currentTime: clamped });
       return;
@@ -1515,7 +1517,8 @@ export function createMusicController({
       return;
     }
     clearStallTimer();
-    setState({ playing: false });
+    if (el.currentTime > 0) playbackTrack.time = el.currentTime;
+    setState({ mediaLoading: true, playing: playbackTrack.wantPlay });
     void handleAudioErrorAsync(expectedKey, expectedUrl, el);
   }
 
@@ -1559,9 +1562,7 @@ export function createMusicController({
         if (pendingAuto?.play && matchesTrack) {
           patch.playing = true;
           iosAudio?.activateSession?.();
-          a.play().catch(() => {
-            setState({ playing: false });
-          });
+          startAudio(a);
         } else if (pendingAuto && pendingAuto.play === false && matchesTrack) {
           if (!a.paused) {
             try {
@@ -1603,8 +1604,8 @@ export function createMusicController({
     },
     onPause(e) {
       const a = e.currentTarget;
-      if (!state.mediaUrl || !a.getAttribute('src')) return;
-      if (!a.error && pendingResume?.key !== fileKeyOf(state.machine, state.path)) {
+      if (!state.mediaUrl || !a.getAttribute('src') || a.error) return;
+      if (pendingResume?.key !== fileKeyOf(state.machine, state.path)) {
         playbackTrack.wantPlay = false;
         if (!a.ended && Number.isFinite(a.currentTime)) {
           playbackTrack.time = a.currentTime;
@@ -1671,9 +1672,7 @@ export function createMusicController({
           // Ignore seek errors.
         }
         setState({ currentTime: 0, playing: true });
-        a.play().catch(() => {
-          setState({ playing: false });
-        });
+        startAudio(a);
       } else if (action.action === 'advance' && action.entry) {
         openTrack({
           machine: state.machine,
