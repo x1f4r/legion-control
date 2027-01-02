@@ -830,16 +830,24 @@ export function timeOfDay(ms, locale = undefined) {
 // ── Projects (proj.discover) ────────────────────────────────────────────────────────────────
 
 /**
- * Found git folders under the names their projects already have. A project the fleet knows but this
- * machine has no folder for would otherwise come back as a second one called `name-2`.
+ * Found git folders that are not listed yet, under the names their projects already have. A project
+ * the fleet knows but this machine has no folder for would otherwise come back as a second one called
+ * `name-2`. One whose name stands for another folder by now gets a number, as it would replace that.
  */
 export function nameFoundProjects(found = [], known = []) {
   const free = known.filter((p) => !p.path);
-  return found.map((f) => {
-    const folder = String(f.path || '').split(/[\\/]/).filter(Boolean).pop();
-    const at = free.findIndex((p) => (p.repo && f.repo ? p.repo === f.repo : p.name === folder));
-    return at < 0 ? f : { ...f, name: free.splice(at, 1)[0].name };
-  });
+  const taken = new Set(known.map((p) => p.name));
+  return found
+    .filter((f) => !known.some((p) => p.path === f.path))
+    .map((f) => {
+      const folder = String(f.path || '').split(/[\\/]/).filter(Boolean).pop();
+      const at = free.findIndex((p) => (p.repo && f.repo ? p.repo === f.repo : p.name === folder));
+      if (at >= 0) return { ...f, name: free.splice(at, 1)[0].name };
+      let { name } = f;
+      for (let n = 2; taken.has(name); n += 1) name = `${f.name}-${n}`;
+      taken.add(name);
+      return { ...f, name };
+    });
 }
 
 // ── Custom tools (ext.define) ───────────────────────────────────────────────────────────────

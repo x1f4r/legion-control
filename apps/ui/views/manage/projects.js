@@ -117,11 +117,11 @@ export function AddProjectScreen(props) {
   }
 
   if (!machine) return html`<div class="manage"><${Gaps} machines=${machines} reads=${new Map()} /></div>`;
-  const { value: list, error: unread, isNow } = reads.get(machine) || {};
+  const { value: list, error: unread } = reads.get(machine) || {};
   const known = list?.projects || [];
   const isNew = (found?.found || []).filter((p) => !p.already_listed);
   const open = isNew.filter((p) => !p.error);
-  const fresh = isNow ? nameFoundProjects(open, known) : open;
+  const fresh = nameFoundProjects(open, known);
   const closed = isNew.filter((p) => p.error).map((p) => p.name);
   const listed = known.filter((p) => p.path);
   const mayAdd = mayUse(props, machine, 'proj.add');

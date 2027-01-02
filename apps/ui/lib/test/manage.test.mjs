@@ -328,6 +328,9 @@ test('a found folder keeps the name its project already has', () => {
   ];
   assert.deepEqual(nameFoundProjects(found, known).map((p) => p.name), ['alpha', 'site', 'beta-2']);
   assert.equal(found[0].name, 'alpha-2');
+  // Since the look, someone else gave one name to another folder, and added the other folder.
+  const since = [{ name: 'www', path: '/else/www' }, { name: 'docs', path: '/q/beta' }];
+  assert.deepEqual(nameFoundProjects(found, since).map((p) => p.name), ['alpha-2', 'www-2']);
 });
 
 test('a custom tool is built from plain words and keeps what the form does not show', () => {
