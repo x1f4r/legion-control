@@ -2052,18 +2052,18 @@ function App() {
         sayLate(`Could not wake ${machineName}.`, err);
       },
       async onMachineAwake(machineName) {
-        setSnapshot((prev) => {
-          if (!prev || !Array.isArray(prev.machines)) return prev;
-          return {
-            ...prev,
-            machines: prev.machines.map((m) =>
-              m.name === machineName
-                ? { ...m, reachable: true, status: 'answering', asking: false, error: null, reason: null }
-                : m,
-            ),
-          };
-        });
-        await refreshFleet(nodeInfoRef.current, { forceOffline: true });
+        const prev = snapshotRef.current;
+        const next = prev && {
+          ...prev,
+          machines: (prev.machines || []).map((m) =>
+            m.name === machineName
+              ? { ...m, reachable: true, status: 'answering', asking: false, error: null, reason: null }
+              : m,
+          ),
+        };
+        setSnapshot(next);
+        // Without it the refresh starts from the machine that was off, and says so again.
+        await refreshFleet(nodeInfoRef.current, { forceOffline: true, initialSnapshot: next });
       },
       onBackgroundComplete({ machine, kind }) {
         const noun = kind === 'transfer' ? 'Transfer' : kind === 'command' ? 'Command' : 'Action';
@@ -3558,6 +3558,7 @@ function App() {
       ${wakeUiState?.sheet
         ? html`
             <${WakeSheet}
+              key=${wakeUiState.sheet.machineName}
               sheet=${wakeUiState.sheet}
               onConfirm=${() => wakeController.confirmWake(wakeUiState.sheet.machineName)}
               onRetry=${() => wakeController.retry(wakeUiState.sheet.machineName)}

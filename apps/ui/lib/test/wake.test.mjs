@@ -215,8 +215,8 @@ test('leaving screen forgets opening a screen or files, but keeps transfers and 
 test('only work that started behind another screen is announced', async () => {
   const announced = [];
   const { clock, controller } = makeHarness({ onBackgroundComplete: ({ kind }) => announced.push(kind) });
-  const transfer = controller.ensureAwake('laptop', { kind: 'transfer', onContinue: () => {} });
-  const refused = controller.ensureAwake('laptop', { kind: 'command', onContinue: () => false });
+  const transfer = controller.ensureAwake('laptop', { kind: 'transfer', key: 't', onContinue: () => {} });
+  const refused = controller.ensureAwake('laptop', { kind: 'command', key: 'c', onContinue: () => false });
 
   await controller.confirmWake('laptop');
   controller.leaveScreen();
@@ -335,6 +335,22 @@ test('wake controller pauses polling and tick timers when hidden and resumes wit
   visible = true;
   controller.onVisibilityChange();
   assert.deepEqual(await late, { awake: true, woke: true });
+
+  // The same with a question from before it was hidden that is never answered.
+  laptopReachable = false;
+  const lost = controller.ensureAwake('laptop', { kind: 'action', immediate: true });
+  await Promise.resolve();
+  const { call } = link;
+  link.call = () => new Promise(() => {});
+  await clock.advance(WAKE_POLL_INTERVAL_MS);
+  visible = false;
+  controller.onVisibilityChange();
+  await clock.advance(WAKE_TIMEOUT_MS);
+  link.call = call;
+  laptopReachable = true;
+  visible = true;
+  controller.onVisibilityChange();
+  assert.deepEqual(await lost, { awake: true, woke: true });
   controller.dispose();
 });
 
@@ -414,4 +430,19 @@ test('a wake that fails after its sheet was closed is told', async () => {
   await new Promise(setImmediate);
   assert.deepEqual(failed, ['laptop']);
   assert.equal(controller.getState().sheet.phase, 'prompt');
+});
+
+test('a command does not start on the screen that another one is about to replace', async () => {
+  const { clock, controller } = makeHarness({ wakeAfterPings: 1 });
+  const ran = [];
+  const unwatch = watchWork('c', () => {});
+  const command = controller.ensureAwake('laptop', {
+    kind: 'command', key: 'c', immediate: true, onContinue: ({ inBackground }) => { ran.push(inBackground); },
+  });
+  controller.ensureAwake('laptop', { kind: 'screen', onContinue: () => { ran.push('open'); } });
+  await Promise.resolve();
+  await clock.advance(WAKE_POLL_INTERVAL_MS);
+  await command;
+  assert.deepEqual(ran, [true, 'open']);
+  unwatch();
 });

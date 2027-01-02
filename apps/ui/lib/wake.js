@@ -211,17 +211,17 @@ export function createWakeController({
     return waiter && waiter.entry.phase !== 'prompt' ? waiter : null;
   }
 
-  async function runWaiterOnce(waiter, result, hidden) {
+  async function runWaiterOnce(waiter, leaving) {
     if (waiter.done) return;
     waiter.done = true;
-    const inBackground = waiter.key ? !isWatched(waiter.key) : hidden;
+    const inBackground = Boolean(waiter.key) && (leaving || !isWatched(waiter.key));
     if (waiter.key) works.delete(waiter.key);
     emit();
     try {
       // `false` is work that did not start and has said so itself.
       const started =
         typeof waiter.onContinue !== 'function' ||
-        (await waiter.onContinue({ woke: result.woke, inBackground })) !== false;
+        (await waiter.onContinue({ woke: true, inBackground })) !== false;
       if (started && inBackground && typeof onBackgroundComplete === 'function') {
         onBackgroundComplete({
           machine: waiter.machineName,
@@ -230,13 +230,12 @@ export function createWakeController({
         });
       }
     } finally {
-      waiter.resolve(result);
+      waiter.resolve({ awake: true, woke: true });
     }
   }
 
   async function finishAwake(entry) {
     if (entry.finished) return;
-    const wasBackground = !entry.visible;
     drop(entry);
     answered.add(entry);
     emit();
@@ -250,10 +249,10 @@ export function createWakeController({
     }
 
     answered.delete(entry);
+    // A screen that opens now takes the place of the one that shows the work.
+    const leaving = entry.waiters.some((w) => !w.done && (w.kind === 'screen' || w.kind === 'files'));
     // None waits for another: a command may run for an hour.
-    await Promise.allSettled(
-      entry.waiters.map((waiter) => runWaiterOnce(waiter, { awake: true, woke: true }, wasBackground)),
-    );
+    await Promise.allSettled(entry.waiters.map((waiter) => runWaiterOnce(waiter, leaving)));
   }
 
   async function pollOnce(entry) {
@@ -345,16 +344,13 @@ export function createWakeController({
   function startEntryTimers(entry) {
     if (entry.finished || entry.phase !== 'waking') return;
     if (!isVisible()) {
-      entry.pausedHidden = true;
       stopTimers(entry);
       return;
     }
-    entry.pausedHidden = false;
     if (entry.tickTimer === null) {
       entry.tickTimer = clock.setInterval(() => {
         if (entry.finished || entry.phase !== 'waking') return;
         if (!isVisible()) {
-          entry.pausedHidden = true;
           stopTimers(entry);
           return;
         }
@@ -371,7 +367,6 @@ export function createWakeController({
     if (entry.pollTimer === null) {
       entry.pollTimer = clock.setInterval(() => {
         if (!isVisible()) {
-          entry.pausedHidden = true;
           stopTimers(entry);
           return;
         }
@@ -383,23 +378,20 @@ export function createWakeController({
   function onVisibilityChange() {
     if (!isVisible()) {
       for (const entry of entries.values()) {
-        if (!entry.finished && entry.phase === 'waking') {
-          entry.pausedHidden = true;
-          stopTimers(entry);
-        }
+        if (!entry.finished && entry.phase === 'waking') stopTimers(entry);
       }
       return;
     }
     for (const entry of entries.values()) {
       if (entry.finished || entry.phase !== 'waking') continue;
-      const wasPaused = entry.pausedHidden || entry.pollTimer === null;
-      const elapsedMs = Math.max(0, clock.now() - entry.startedAt);
-      entry.elapsedS = Math.floor(elapsedMs / 1000);
-      if (elapsedMs >= timeoutMs) {
-        // Nobody asked while this was hidden, so it may be on by now.
-        pollOnce(entry);
-        continue;
+      const wasPaused = entry.pollTimer === null;
+      if (wasPaused) {
+        // Nobody asked while this was hidden, so it may be on by now and gets a moment to say so.
+        entry.startedAt = Math.max(entry.startedAt, clock.now() - timeoutMs + 2 * pollIntervalMs);
+        // A question from before may never be answered.
+        entry.pingInFlight = false;
       }
+      entry.elapsedS = Math.floor((clock.now() - entry.startedAt) / 1000);
       startEntryTimers(entry);
       if (wasPaused) {
         emit();
@@ -476,7 +468,6 @@ export function createWakeController({
         visible: true,
         finished: false,
         pingInFlight: false,
-        pausedHidden: false,
         pollTimer: null,
         tickTimer: null,
         waiters: [waiter],
