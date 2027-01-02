@@ -383,17 +383,17 @@ export function createUploads({
     }
   }
 
-  async function sizeOnDisk(job, path, look) {
-    try {
-      return Number((await ask(job, 'fs.stat', { path }, look))?.size ?? 0);
-    } catch (err) {
+  /** What is at `path`, or null. */
+  const stat = (job, path, look) =>
+    ask(job, 'fs.stat', { path }, look).catch((err) => {
       if (err?.code === 'not_found') return null;
       throw err;
-    }
-  }
+    });
+
+  const sizeOnDisk = (job, path, look) => stat(job, path, look).then((found) => found && Number(found.size ?? 0));
 
   /** Undefined for a role that may not look. */
-  const isThere = (job, path) => sizeOnDisk(job, path).then((size) => size !== null, unlessDenied(undefined));
+  const isFolder = (job, path) => stat(job, path).then((found) => found?.kind === 'dir', unlessDenied(undefined));
 
   /**
    * Whether the file at `path` has `size` bytes. A role that may not look may still add nothing to
@@ -766,7 +766,7 @@ export function createUploads({
     const system = await systemOf(job);
     if (system === 'windows' || system === 'macos') return true;
     // Such a disk may be in any machine. Where nobody can tell, the names have to be safe on any.
-    return (await isThere(job, path.replace(/[^/\\]+$/, (name) => name.toUpperCase()))) ?? !system;
+    return (await isFolder(job, path.replace(/[^/\\]+$/, (name) => name.toUpperCase()))) ?? true;
   }
 
   /**
@@ -876,7 +876,7 @@ export function createUploads({
       await attempt(dir.source, async () => {
         checkpoint(job);
         // Made before a pause or a failure, and it may be gone since. Undefined when nobody can tell.
-        const there = root.made.has(dir) && (await isThere(job, dir.parts.reduce(joinFilePath, root.path)));
+        const there = root.made.has(dir) && (await isFolder(job, dir.parts.reduce(joinFilePath, root.path)));
         if (there) return;
         checkpoint(job);
         root.made.delete(dir);
