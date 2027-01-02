@@ -32,7 +32,7 @@ import {
 import { ACTION_TIMEOUT_MS, callWithTimeout, DETAIL_TIMEOUT_MS, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { plainErrorMessage } from '../lib/errors.js';
 import { baseFileName, revealLabel } from '../lib/files.js';
-import { formatBytes, formatElapsed, joinNames } from '../lib/format.js';
+import { formatBytes, formatElapsed, joinNames, shortName } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { routeHref } from '../lib/route.js';
 import { isSourceGone } from '../lib/share.js';
@@ -349,7 +349,7 @@ export function ActivityDetail({
   const notice = !error
     ? null
     : error.code === 'not_found'
-      ? html`<${Empty} title="This is no longer in the history">${machineName} keeps only its latest activity.<//>`
+      ? html`<${Empty} title="This is no longer in the history">${shortName(machineName)} keeps only its latest activity.<//>`
       : html`<${UnreadNotice} error=${error} onRetry=${() => pollRef.current?.()} alone=${!status} />`;
 
   if (!status) return html`<div>${notice || html`<${Loading} label="Loading activity" rows=${2} from=${machineName} />`}</div>`;
@@ -401,7 +401,7 @@ export function ActivityDetail({
 
 // "4:12 on tower" or "4:12, started 13:25" while it runs, "13:27 on tower, took 2 min" after.
 function jobTiming(job, { active, elapsed, technical, machine }) {
-  const where = machine ? ` on ${machine}` : '';
+  const where = machine ? ` on ${shortName(machine)}` : '';
   if (active) {
     const soFar = elapsed == null ? '' : formatElapsed(elapsed);
     if (where || !job.created) return `${soFar}${where}`.trim();
@@ -534,7 +534,7 @@ export function ActivityRow({
   const word = stopping && active ? { label: 'Stopping…', cls: 'running' } : jobWord(job, technical);
   const title = jobTitle(job, technical);
   const reason = isTransfer && job.state === 'failed' && !technical ? job.error_summary : '';
-  const where = includeMachine && job.machine ? (isTransfer ? `From ${job.machine}` : job.machine) : '';
+  const where = includeMachine && job.machine ? `${isTransfer ? 'From ' : ''}${shortName(job.machine)}` : '';
   const sub = active ? where : formatPastLine(job, { includeMachine, technical });
   // Two that run under one name look different by their time, and are told apart by it when heard too.
   const started = hasTwin && formatClock(job.created, true);
@@ -597,7 +597,7 @@ export function DeviceTransferRow({
   const word = friendlyDeviceTransferState(transfer, technical);
   const title = formatDeviceTransferTitle(transfer, technical);
   const problem = deviceTransferProblem(transfer, { deviceNoun, technical });
-  const from = transfer.direction !== 'upload' && transfer.machine ? `From ${transfer.machine}` : '';
+  const from = transfer.direction !== 'upload' && transfer.machine ? `From ${shortName(transfer.machine)}` : '';
   const sub = live ? from : st === 'cancelling' ? '' : formatPastTransferLine(transfer, technical);
   const heading = html`
     <${FittedTitle} title=${title} technical=${technical} before=${beforeTitle} after=${afterTitle} />
@@ -1047,7 +1047,7 @@ export function ActivityView({
         ? html`
             <span class="pane-title-words" data-tauri-drag-region>
               <${PaneName} name=${selected.state ? friendlyJobName(selected) : 'Activity'} />
-              <span class="machine-state" data-tauri-drag-region>${selected.machine}</span>
+              <span class="machine-state" data-tauri-drag-region>${shortName(selected.machine)}</span>
             </span>
           `
         : null}
