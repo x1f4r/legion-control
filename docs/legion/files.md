@@ -757,7 +757,8 @@ across sooner when others are off.
    is not, both are kept. When the counters do not say that it is newer, as after a restore, all the
    changes that the other version names must be among them. Going back to an earlier content is a new
    change, too. If all 16 are in use and do not reach back far enough, the counters decide, except
-   that a member never lets a later count of its own that it does not know replace a file.
+   that a member never lets a later count of its own that it does not know replace a file, and that
+   a member that learns that it was restored no longer trusts them for what it already has.
    Every edit also records the content hash it replaced and every deletion the hash it deleted
    (`base_hash`). They decide when one of the two records has no version, or both have one but not
    one change in common: a deletion whose deleted hash equals the other side's live content wins,
@@ -847,14 +848,15 @@ across sooner when others are off.
   are refused on both sides without losing data or blocking other files, and the folder is set up
   afresh from one healthy member). Per-path ancestry keeps 16 recent hashes, so a file without a
   version that is more than 16 edits behind stays as a conflict copy.
-- **One order after a restore loses an edit to the bin:** a member is restored from a backup, and one
-  file is then saved there in 16 or more sessions, which takes as many restarts of Legion. Only
-  after that it meets a member that has an edit of this file from between the backup and the
-  restore, but got it from a third one, and so cannot tell that there was a restore. Nothing in the
-  two versions then shows that they parted. The one that counts more stays, and the other goes to
-  the bin without a conflict copy. How often the file is saved in one session does not matter. A
-  virtual machine that is set back to a snapshot of its memory goes on in the same session, so there
-  a single save is enough.
+- **One order after a restore loses an edit to the bin:** a member is restored from a backup, and
+  one file is then saved in 16 or more sessions, which takes as many restarts of Legion, while
+  another member is away that has an edit of this file from between the backup and the restore. If
+  that member got the edit from a third one, or gets the new version from a third one before the
+  restored one asks it, nobody notices the restore, and nothing in the two versions shows that they
+  parted. The one that counts more stays, and the other goes to the bin without a conflict copy. If
+  the restored member asks first, as a starting node does, both are kept. How often the file is
+  saved in one session does not matter. A virtual machine that is set back to a snapshot of its
+  memory goes on in the same session, so there a single save is enough.
 - **A conflict copy is on one machine first:** the member that meets two versions of a file makes the
   copy, and the others get it from there. If that folder loses its files before anyone fetched the
   copy, and no one else met both versions, that version is only in the bin of the member that made

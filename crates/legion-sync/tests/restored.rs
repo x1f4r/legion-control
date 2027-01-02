@@ -408,6 +408,50 @@ fn a_lost_edit_of_more_days_than_a_version_remembers_replaces_nothing() {
     everyone_has(root.path(), &["the lost month", "today"]);
 }
 
+/// Studio runs all the time and Tower starts every day, and both save the same file, while Pi is
+/// away with a version of Tower's. After that only the restore tells whether it was replaced: the
+/// changes that the new version names are the same.
+#[test]
+fn only_a_restore_makes_a_version_from_long_ago_a_lost_one() {
+    for restored in [false, true] {
+        for (days, studio_saves) in [(15, false), (20, false), (20, true)] {
+            let root = scratch();
+            let t = root.path();
+            let [mut tower, mut studio, mut pi] = ALL.map(|m| open(t, m));
+            save(t, &mut studio, "x", "begun", 0);
+            meet([&mut tower, &mut studio, &mut pi], 1);
+            drop(tower);
+            back_up(t, "tower");
+            let mut tower = open(t, "tower");
+            save(t, &mut tower, "x", "long ago", 11);
+            pull(&mut pi, &tower, 12);
+            if restored {
+                drop(tower);
+                restore(t, "tower");
+                tower = open(t, "tower");
+            } else {
+                pull(&mut studio, &tower, 12);
+            }
+            for day in 1..=days {
+                let at = 20 + 2 * day;
+                save_day_after_day(t, &mut tower, &format!("day {day}"), 1, at);
+                pull(&mut studio, &tower, at);
+                if studio_saves {
+                    save(t, &mut studio, "x", &format!("evening {day}"), at + 1);
+                    pull(&mut tower, &studio, at + 1);
+                }
+            }
+            meet([&mut tower, &mut studio, &mut pi], 100);
+            for member in ALL {
+                let here = live(t, member);
+                let what = format!("{restored} {days} {studio_saves} {member}: {here:?}");
+                assert_eq!(here.contains("long ago"), restored, "{what}");
+                assert_eq!(here.len(), 1 + usize::from(restored), "{what}");
+            }
+        }
+    }
+}
+
 /// Once all 16 sessions are from after the restore, they do not show any more that the lost version
 /// was never seen here, and it is taken for a replaced one.
 #[test]

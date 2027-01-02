@@ -22,13 +22,13 @@ use crate::model::{
     BinEntry, ConflictChoice, ConflictInfo, DeferredItem, DeletionBrakeConfig,
     DeletionBrakeDecision, FORCED_ROTATION_COOLDOWN_SECS, FetchOptions, FolderConfig, FolderMarker,
     FolderMeta, FolderStatus, HandshakeHello, HeldBackRecord, INDEX_SCHEMA_VERSION,
-    InboundDeletionBrake, InboundDeletionBrakeDecision, IndexRecord, MAX_DEFERRAL_ATTEMPTS,
-    MAX_FORCED_ROTATIONS_BEFORE_CONFIRM, MAX_HELD_BACK_ENTRIES, MAX_PAGE_BYTES, MAX_PAGE_RECORDS,
-    MAX_PEER_PROBLEMS, MIN_MIGRATABLE_SCHEMA_VERSION, MemberId, MemberState, MemberStatus,
-    PageLimit, PeerAckView, PeerCursor, PeerHandshake, PeerRefusalSummary,
-    PeerRollbackClaimDecision, PeerRollbackClaimState, ProblemKind, RecordProvenance, RecordsPage,
-    RestoreStrategy, SYNC_PROTOCOL_VERSION, SyncProblem, SyncProgress, random_incarnation_id,
-    random_instance_token, validate_member_id,
+    InboundDeletionBrake, InboundDeletionBrakeDecision, IndexRecord, MAX_ANCESTRY_HASHES,
+    MAX_DEFERRAL_ATTEMPTS, MAX_FORCED_ROTATIONS_BEFORE_CONFIRM, MAX_HELD_BACK_ENTRIES,
+    MAX_PAGE_BYTES, MAX_PAGE_RECORDS, MAX_PEER_PROBLEMS, MIN_MIGRATABLE_SCHEMA_VERSION, MemberId,
+    MemberState, MemberStatus, PageLimit, PeerAckView, PeerCursor, PeerHandshake,
+    PeerRefusalSummary, PeerRollbackClaimDecision, PeerRollbackClaimState, ProblemKind,
+    RecordProvenance, RecordsPage, RestoreStrategy, SYNC_PROTOCOL_VERSION, SyncProblem,
+    SyncProgress, random_incarnation_id, random_instance_token, validate_member_id,
 };
 use crate::path::{
     IgnoreMatcher, SYNC_INDEX_FILE, is_descendant_of, is_internal_sync_path, path_depth,
@@ -5396,6 +5396,9 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
             meta.bump_version(vv);
             rec.modified_by = meta.local_member.clone();
         }
+        // A full list may hide that we never saw a version, and then the counters decide. They cannot
+        // be trusted now, so what such a list does not name counts as not seen.
+        rec.edits.truncate(MAX_ANCESTRY_HASHES - 1);
         let seq = meta.next_seq();
         meta.record_change_mark(seq, rec.mtime);
         rec.seq = seq;
