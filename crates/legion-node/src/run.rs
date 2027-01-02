@@ -39,7 +39,8 @@ pub async fn run(options: NodeOptions) -> Result<ExitCode, ErrorBody> {
 }
 
 /// What every part does in the background. Comes back when all of them have ended, which they do
-/// with [`NodeCtx::drain`].
+/// with [`NodeCtx::drain`]. Then the connections are closed, and the last thing before [`run`]
+/// comes back is [`NodeCtx::audited`].
 pub(crate) async fn parts(ctx: Arc<NodeCtx>) {
     tokio::join!(
         attach::Holders::run(ctx.clone()),

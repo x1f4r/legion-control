@@ -1,7 +1,9 @@
 //! What every part of the node shares.
 
+use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use jiff::Timestamp;
 use legion_core::audit::{AuditPeer, Outcome};
@@ -12,6 +14,8 @@ use legion_core::{CallPeer, CancellationToken, Node, Paths, PeerBook, Pinned, Ro
 use legion_mesh::{MeshControl, Peer};
 use legion_wire::{Dialer, PeerKey, PeerRef};
 use serde_json::{Value, json};
+use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::{
     attach, children, confirm, devices, exchange, forwards, front, guests, join, lease, listen,
@@ -67,6 +71,8 @@ pub(crate) struct NodeCtx {
     pub devices: devices::Devices,
     /// The programs of this machine.
     pub local: local::Local,
+    /// Counts the lines of the audit log that are still to come: see [`NodeCtx::audited`].
+    lines: TaskTracker,
 }
 
 impl NodeCtx {
@@ -96,6 +102,7 @@ impl NodeCtx {
             guests: guests::Guests::new(&paths),
             devices: devices::Devices::new(&paths),
             local: local::Local::new(&paths),
+            lines: TaskTracker::new(),
             node,
             paths,
             book,
@@ -168,16 +175,10 @@ impl NodeCtx {
         outcome: Outcome,
         args: Value,
     ) {
-        let node = self.node.clone();
-        let peer = peer.map(|peer| AuditPeer::from(&call_peer(peer)));
-        let principal = principal.map(str::to_owned);
+        let line = self.line(tool, peer, principal, outcome, args);
         // The log is locked between processes, so writing it can take a moment. A panic in it has
         // been reported where it happened.
-        let _ = tokio::task::spawn_blocking(move || {
-            node.audit_log()
-                .event(tool, peer, principal.as_deref(), outcome, args);
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(move || drop(line)).await;
     }
 
     /// Writes down that something began, such as `term.open`, and gives what writes down its end, as
@@ -192,11 +193,7 @@ impl NodeCtx {
     ) -> AuditSpan {
         // Made first: a task that is cancelled while the first line is written leaves both.
         let span = AuditSpan {
-            node: self.node.clone(),
-            close,
-            peer: peer.map(|peer| AuditPeer::from(&call_peer(peer))),
-            principal: principal.map(str::to_owned),
-            args: args.clone(),
+            line: Some(self.line(close, peer, principal, Outcome::Ok, args.clone())),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
             end: OnceLock::new(),
@@ -204,16 +201,77 @@ impl NodeCtx {
         self.audit(open, peer, principal, Outcome::Ok, args).await;
         span
     }
+
+    /// Waits until every line of the audit log is written, also the closing ones of what is still
+    /// open, but not longer than `grace`.
+    ///
+    /// The last thing a node does, when its parts have ended and its connections are closed: the
+    /// process ends as soon as [`crate::run()`] comes back, and nobody writes a line after that.
+    pub(crate) async fn audited(&self, grace: Duration) {
+        self.lines.close();
+        let all = tokio::time::timeout(grace, self.lines.wait()).await;
+        if all.is_err() {
+            let missing = self.lines.len();
+            let _ = writeln!(
+                std::io::stderr(),
+                "legion: the node ends without the last lines of its audit log ({missing} missing)"
+            );
+        }
+    }
+
+    fn line(
+        &self,
+        tool: &'static str,
+        peer: Option<&Peer>,
+        principal: Option<&str>,
+        outcome: Outcome,
+        args: Value,
+    ) -> Line {
+        Line {
+            node: self.node.clone(),
+            tool,
+            peer: peer.map(|peer| AuditPeer::from(&call_peer(peer))),
+            principal: principal.map(str::to_owned),
+            outcome,
+            args,
+            _counted: self.lines.token(),
+        }
+    }
+}
+
+/// A line of the audit log that is still to come. It is written when this is dropped and in no
+/// other way, so it is there also if the runtime ends and throws away the work that had it.
+struct Line {
+    node: Node,
+    tool: &'static str,
+    peer: Option<AuditPeer>,
+    principal: Option<String>,
+    outcome: Outcome,
+    args: Value,
+    /// Given back after the line was written, because fields are dropped last.
+    _counted: TaskTrackerToken,
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        let (peer, args) = (self.peer.take(), self.args.take());
+        let log = self.node.audit_log();
+        log.event(
+            self.tool,
+            peer,
+            self.principal.as_deref(),
+            self.outcome,
+            args,
+        );
+    }
 }
 
 /// Something that was written down when it began. The line about its end comes when this is dropped,
-/// so also for a stream that was cut and a task that was cancelled.
+/// so also for a stream that was cut and a task that was cancelled, and at the end of the node if
+/// that waits for [`NodeCtx::audited`].
 pub(crate) struct AuditSpan {
-    node: Node,
-    close: &'static str,
-    peer: Option<AuditPeer>,
-    principal: Option<String>,
-    args: Value,
+    /// There until this is dropped.
+    line: Option<Line>,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
     end: OnceLock<(Outcome, String)>,
@@ -234,26 +292,23 @@ impl AuditSpan {
 
 impl Drop for AuditSpan {
     fn drop(&mut self) {
+        let Some(mut line) = self.line.take() else {
+            return;
+        };
         let (outcome, reason) = self
             .end
             .take()
             .unwrap_or_else(|| (Outcome::Ok, "cut".to_owned()));
-        let mut args = self.args.take();
-        if let Value::Object(args) = &mut args {
+        line.outcome = outcome;
+        if let Value::Object(args) = &mut line.args {
             args.insert("in".to_owned(), json!(*self.bytes_in.get_mut()));
             args.insert("out".to_owned(), json!(*self.bytes_out.get_mut()));
             args.insert("reason".to_owned(), json!(reason));
         }
-        let (node, close) = (self.node.clone(), self.close);
-        let (peer, principal) = (self.peer.take(), self.principal.take());
-        let write = move || {
-            node.audit_log()
-                .event(close, peer, principal.as_deref(), outcome, args);
-        };
-        // As in `audit`, but without anybody who waits for it.
+        // As in `audit`, but without anybody who waits for it here.
         match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(write)),
-            Err(_) => write(),
+            Ok(runtime) => drop(runtime.spawn_blocking(move || drop(line))),
+            Err(_) => drop(line),
         }
     }
 }
@@ -272,8 +327,6 @@ pub(crate) use testing::nowhere;
 
 #[cfg(test)]
 mod testing {
-    use std::time::Duration;
-
     use legion_core::peers::testing::MemoryTrust;
     use legion_core::{Local, Registry};
     use legion_mesh::testing::FakeControl;
@@ -465,5 +518,109 @@ mod tests {
         let said = &lines()[3];
         assert_eq!(said["outcome"], "denied");
         assert!(said["args"].to_string().contains("the right ended"));
+    }
+
+    /// What the log of this machine holds now, without waiting for anything.
+    fn written(ctx: &NodeCtx, tool: &str) -> usize {
+        let text = std::fs::read_to_string(ctx.node.audit_log().path()).unwrap();
+        let lines = text
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        lines.filter(|line| line["tool"] == tool).count()
+    }
+
+    async fn open(ctx: &NodeCtx) -> AuditSpan {
+        ctx.audit_open("term.open", "term.close", None, None, json!({}))
+            .await
+    }
+
+    /// Time enough for a machine that is busy with other tests.
+    const LONG: Duration = Duration::from_secs(60);
+
+    /// As many threads as a small machine gives the node.
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_runtime_that_ends_throws_no_line_away() {
+        for patient in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let ctx = NodeCtx::testing(Paths::under(home.path()), nowhere());
+            let runtime = runtime();
+            runtime.block_on(async {
+                for _ in 0..5 {
+                    let span = open(&ctx).await;
+                    tokio::spawn(async move {
+                        span.moved(1, 1);
+                        std::future::pending::<()>().await;
+                    });
+                }
+            });
+            if patient {
+                runtime.shutdown_timeout(LONG);
+            } else {
+                drop(runtime);
+            }
+            assert_eq!(
+                (written(&ctx, "term.open"), written(&ctx, "term.close")),
+                (5, 5)
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_that_ends_waits_for_its_last_lines() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = NodeCtx::testing(Paths::under(home.path()), nowhere());
+        let runtime = runtime();
+        runtime.block_on(async {
+            let wait = Duration::from_millis(50);
+            // Another program has the log, so the line cannot be written for now.
+            let span = open(&ctx).await;
+            let other = std::fs::File::options()
+                .write(true)
+                .open(ctx.paths.audit_lock())
+                .unwrap();
+            other.lock().unwrap();
+            drop(span);
+            let early = tokio::time::timeout(wait, ctx.audited(LONG)).await;
+            assert!(early.is_err(), "the node did not wait for the log");
+            other.unlock().unwrap();
+            ctx.audited(LONG).await;
+            assert_eq!(written(&ctx, "term.close"), 1);
+
+            // And one whose line comes only when its stream was cut.
+            let span = open(&ctx).await;
+            let task = tokio::spawn(async move {
+                let _span = span;
+                std::future::pending::<()>().await;
+            });
+            let early = tokio::time::timeout(wait, ctx.audited(LONG)).await;
+            assert!(early.is_err(), "the node did not wait for what is open");
+            task.abort();
+            ctx.audited(LONG).await;
+        });
+        // As the program does it: whatever is not written by now never will be.
+        runtime.shutdown_background();
+        assert_eq!(written(&ctx, "term.close"), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_never_ends_does_not_keep_the_node() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = NodeCtx::testing(Paths::under(home.path()), nowhere());
+        let span = open(&ctx).await;
+        let start = tokio::time::Instant::now();
+        ctx.audited(LONG).await;
+        assert!(start.elapsed() >= LONG && start.elapsed() < 2 * LONG);
+        assert_eq!(written(&ctx, "term.close"), 0);
+        drop(span);
+        ctx.audited(LONG).await;
+        assert_eq!(written(&ctx, "term.close"), 1);
     }
 }
