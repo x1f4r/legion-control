@@ -254,6 +254,11 @@ mod sys {
         }
     }
 
+    /// What the kernel is to tell of: `RTMGRP_LINK`, `RTMGRP_IPV4_IFADDR` and `RTMGRP_IPV6_IFADDR`,
+    /// which `libc` does not name for Android.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const TOLD: u32 = 0x1 | 0x10 | 0x100;
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[allow(unsafe_code)]
     fn open() -> io::Result<OwnedFd> {
@@ -268,8 +273,7 @@ mod sys {
         // SAFETY: all zeros is an address of this type, whose padding no program may name.
         let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        address.nl_groups =
-            (libc::RTMGRP_LINK | libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV6_IFADDR) as u32;
+        address.nl_groups = TOLD;
         // SAFETY: `address` lives until the call returns and has the size that is given.
         let done = unsafe {
             libc::bind(
