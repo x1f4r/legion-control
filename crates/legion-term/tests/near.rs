@@ -1678,6 +1678,80 @@ async fn one_who_only_looks_says_nothing_else() {
     drop(owner);
 }
 
+/// Otherwise a command from long ago runs as soon as somebody may type again.
+#[tokio::test(start_paused = true)]
+async fn what_was_given_before_one_may_only_look_never_arrives() {
+    // Before the first answer.
+    let far = Far::new(Program::writes(0));
+    far.rules().watch = true;
+    let viewer = Viewer::start(&far, start(HoldKind::Tty), NearOptions::default());
+    let handle = viewer.handle();
+    assert!(handle.try_input(b"rm -rf build\n") && handle.signal(SignalName::Kill));
+    soon(viewer.hold.opened()).await.unwrap();
+    assert_eq!(viewer.hold.ok().unwrap().mode, Mode::Watch);
+    let session = far.only();
+    let again = async |may: bool| {
+        far.rules().watch = !may;
+        far.dialer.cut_all();
+        sleep(6 * SECOND).await;
+        assert_eq!(handle.try_input(b""), may);
+        assert_eq!(handle.signal(SignalName::Winch), may);
+        sleep(A_MOMENT).await;
+    };
+    assert!(!handle.try_input(b"x") && !handle.signal(SignalName::Int));
+    sleep(HOUR).await;
+    again(true).await;
+    session.viewer(VIEWER, |viewer| {
+        assert_eq!(viewer.input, b"");
+        assert_eq!(viewer.signals, [SignalName::Winch]);
+    });
+    // What is given now arrives, and nobody finds a gap in front of it.
+    assert!(handle.try_input(b"one ") && handle.signal(SignalName::Int));
+    sleep(A_MOMENT).await;
+
+    // While it is away, and the right is taken away meanwhile.
+    far.dialer.refuse(Some(unreachable()));
+    far.dialer.cut_all();
+    sleep(A_MOMENT).await;
+    assert!(handle.try_input(b"two ") && handle.signal(SignalName::Term));
+    far.dialer.refuse(None);
+    again(false).await;
+    again(false).await;
+    again(true).await;
+    assert!(handle.try_input(b"three"));
+    sleep(A_MOMENT).await;
+    session.viewer(VIEWER, |viewer| {
+        assert_eq!(viewer.input, b"one three");
+        let (winch, int) = (SignalName::Winch, SignalName::Int);
+        assert_eq!(viewer.signals, [winch, int, winch]);
+    });
+    far.check();
+
+    // Who leaves hears that it has not arrived, and who wanted to end it that he may not.
+    for close in [false, true] {
+        let far = Far::new(Program::writes(0));
+        far.rules().watch = true;
+        let viewer = Viewer::start(&far, start(HoldKind::Tty), NearOptions::default());
+        // So that the answer comes behind what is asked here.
+        far.dialer.delay(50 * MS);
+        let since = Instant::now();
+        let heard = if close {
+            sleep(A_MOMENT).await;
+            soon(viewer.hold.close()).await
+        } else {
+            assert!(viewer.hold.handle().try_input(b"make\n"));
+            sleep(A_MOMENT).await;
+            soon(viewer.hold.detach()).await
+        };
+        assert!(!heard && since.elapsed() < SECOND, "{:?}", since.elapsed());
+        sleep(SECOND).await;
+        far.only().viewer(VIEWER, |viewer| {
+            assert_eq!((&viewer.input[..], viewer.closes), (&b""[..], 0));
+        });
+        far.check();
+    }
+}
+
 /// One who does not understand this stream says the same each time. But what ends the whole
 /// connection may be about anything on it, and the terminal is still there.
 #[tokio::test(start_paused = true)]

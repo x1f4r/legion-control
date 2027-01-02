@@ -285,6 +285,8 @@ pub struct Rules {
     pub stops: bool,
     /// No INPUT_ACK but the one after HELLO.
     pub mute: bool,
+    /// Whoever comes may only look, whatever he asked for.
+    pub watch: bool,
 }
 
 /// What came from the near side, and when.
@@ -370,6 +372,7 @@ impl Far {
                     deaf: 0,
                     stops: false,
                     mute: false,
+                    watch: false,
                 }),
                 sessions: Mutex::default(),
                 opens: Mutex::default(),
@@ -633,9 +636,9 @@ impl View {
             // For pipes it counts as an acknowledgement, and for the window of all others, too.
             viewer.acked = viewer.acked.max(open.have.unwrap_or(0));
         });
-        let (again, hole) = {
+        let (again, hole, watch) = {
             let rules = far.rules();
-            (rules.again, rules.hole)
+            (rules.again, rules.hole, rules.watch)
         };
         View {
             far: Arc::clone(far),
@@ -643,7 +646,7 @@ impl View {
             number,
             viewer: open.viewer.clone(),
             epoch: open.epoch,
-            control: open.mode == Mode::Control,
+            control: open.mode == Mode::Control && !watch,
             paint: open.have.is_none() && !session.every_byte(),
             from: open.have.unwrap_or(0),
             sent: open.have.unwrap_or(0).saturating_sub(again) + hole,

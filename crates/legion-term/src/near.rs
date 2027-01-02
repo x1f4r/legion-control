@@ -352,7 +352,7 @@ impl NearHold {
 
     /// Leaves the terminal, and the program goes on. Input and signals that are still here are sent
     /// first, and that is waited for: at most 2 s, one new connection included. `false` if it is not
-    /// known whether all of it arrived.
+    /// known whether all of it arrived, or if some was thrown away because this viewer may only look.
     ///
     /// A program on pipes has only this one viewer, and ends without it.
     pub async fn detach(self) -> bool {
@@ -407,6 +407,9 @@ impl NearHandle {
     ///
     /// What is taken leaves `bytes` at its front. So if this is dropped while it waits, `bytes` is
     /// exactly what was not taken. Only one task at a time should call it, or the parts mix.
+    ///
+    /// If the next answer says that this viewer may only look, what was given before it and has not
+    /// arrived is thrown away. It never runs later, when he may do more again.
     pub async fn input(&self, bytes: &mut Bytes) -> bool {
         while !bytes.is_empty() {
             let taken = self.shared.until(|state| state.take_input(bytes)).await;
@@ -423,7 +426,8 @@ impl NearHandle {
     ///
     /// While a terminal is away it takes 4 KiB. After the first keys that were refused it takes none
     /// until it is back, so that no command ever arrives with a hole in it. How many were kept and
-    /// refused stands in [`NearState::Away`].
+    /// refused stands in [`NearState::Away`]. For one who may only look by then, they are thrown away
+    /// as in [`input`](NearHandle::input).
     pub fn try_input(&self, keys: &[u8]) -> bool {
         let taken = self.shared.state().try_input(keys);
         self.shared.out.notify_one();
@@ -438,7 +442,7 @@ impl NearHandle {
     }
 
     /// Sends a signal to the program, once, as soon as the machine is there. `false` if it cannot be
-    /// sent any more.
+    /// sent any more. For one who may only look by then, it is thrown away.
     pub fn signal(&self, name: SignalName) -> bool {
         let taken = self.shared.state().signal(name);
         self.shared.out.notify_one();
@@ -724,8 +728,13 @@ struct State {
     known: bool,
     ok: Option<HoldOk>,
     kind: HoldKind,
-    /// Whether this viewer may do more than look.
+    /// Whether this viewer may do more than look. An answer that takes this away counts at once, and
+    /// one that gives it back from its HELLO on, when nothing from before is left.
     control: bool,
+    /// What the last answer said about that.
+    granted: bool,
+    /// Something that was given was thrown away, because this viewer may only look.
+    lost: bool,
     leaving: Option<Leaving>,
     /// DETACH was sent on the present stream.
     detach_sent: bool,
@@ -779,6 +788,8 @@ impl State {
             ok: None,
             kind,
             control: open.mode == Mode::Control,
+            granted: false,
+            lost: false,
             leaving: None,
             detach_sent: false,
             ended_well: false,
@@ -807,7 +818,12 @@ impl State {
             Link::Live => NearState::Live,
             Link::Away { since } => NearState::Away {
                 since: *since,
-                kept: self.input.since_cut(),
+                // One who may only look by now has given it for nothing.
+                kept: if self.control {
+                    self.input.since_cut()
+                } else {
+                    0
+                },
                 refused: self.input.refused,
             },
             Link::Ended => NearState::Ended,
@@ -904,6 +920,10 @@ impl State {
         if self.orders.done >= number || self.output.exit {
             return Some(true);
         }
+        if self.orders.given < number {
+            // It was thrown away.
+            return Some(false);
+        }
         self.link.is_final().then(|| self.is_over_there())
     }
 
@@ -920,9 +940,8 @@ impl State {
 
     /// Once this side has left: whether all that was typed arrived.
     fn detached(&self) -> Option<bool> {
-        // What somebody typed before he knew that he may only look was never sent.
-        let heard = self.control && self.detached_by_this();
-        self.link.is_final().then(|| heard || self.arrived())
+        let arrived = || !self.lost && self.detached_by_this();
+        self.link.is_final().then(arrived)
     }
 
     /// The caller said goodbye.
@@ -1050,19 +1069,32 @@ impl State {
         }
         self.kind = ok.kind;
         self.every_byte |= ok.kind == HoldKind::Pipes;
-        self.control = ok.mode == Mode::Control;
+        self.granted = ok.mode == Mode::Control;
+        self.control &= self.granted;
         self.stage = Stage::Answered;
         self.ok.get_or_insert(ok);
         Ok(())
     }
 
     fn attached(&mut self, hello: &HoldHello) -> Result<(), Stop> {
-        if hello.input_at.max(hello.signal_at) > FARTHEST {
+        let (input_at, signal_at) = (hello.input_at, hello.signal_at);
+        if input_at.max(signal_at) > FARTHEST {
             return Err(WireError::Bad("a number is too large").into());
         }
         let first = !self.known;
-        self.input.attached(hello.input_at, first)?;
-        self.orders.attached(hello.signal_at, first);
+        self.input.attached(input_at, first)?;
+        self.orders.attached(signal_at, first);
+        if !self.control {
+            // It was given before anybody knew that this viewer may only look. If he may do more
+            // some day, a command from long ago must not run then.
+            self.lost |= !self.arrived();
+            self.input.forget();
+            self.orders.forget();
+            // Once more without it, so that the other side finds no gap in what he gives then.
+            self.input.attached(input_at, false)?;
+            self.orders.attached(signal_at, false);
+        }
+        self.control = self.granted;
         self.output.attached(hello.newest);
         self.known = true;
         self.stage = Stage::Attached;
@@ -1250,6 +1282,14 @@ impl ToProgram {
         Ok(())
     }
 
+    /// Nothing that is here goes out any more.
+    fn forget(&mut self) {
+        let end = self.tape.end();
+        let _ = self.tape.ack(end);
+        self.has = self.has.max(end);
+        self.sent = end;
+    }
+
     fn ack(&mut self, at: u64) -> Result<(), WireError> {
         let (at, end) = (here(at, self.from), self.tape.end());
         if at > end + u64::from(self.finished) {
@@ -1320,6 +1360,13 @@ impl Orders {
             self.from = offset_between(self.done, signal_at);
         }
         self.finished(signal_at);
+        self.sent = self.done;
+    }
+
+    /// Nothing that waits goes out any more, and its numbers are free.
+    fn forget(&mut self) {
+        self.waiting.clear();
+        self.given = self.done;
         self.sent = self.done;
     }
 
@@ -2699,6 +2746,82 @@ mod tests {
         assert_eq!(Close::read(&frames[0]).unwrap().number, 1);
         orders.finished(1);
         assert_eq!(orders.done, 2);
+    }
+
+    #[test]
+    fn what_one_who_may_only_look_gave_before_is_thrown_away() {
+        let now = Instant::now();
+        let answer = |state: &mut State, mode: &str, hello: Option<(u64, u64)>| {
+            state.contact().unwrap();
+            let ok = json!({ "id": "k3f9q2ab", "mode": mode, "kind": "tty" });
+            state.take(&Frame::json(tag::OK, &ok)).unwrap();
+            let Some((input_at, signal_at)) = hello else {
+                return;
+            };
+            let hello = json!({
+                "v": 1, "id": "k3f9q2ab", "kind": "tty", "cols": 80, "rows": 24,
+                "oldest": 0, "newest": 0, "input_at": input_at, "signal_at": signal_at,
+            });
+            state.take(&Frame::json(tag::HOLD_HELLO, &hello)).unwrap();
+            let ack = InputAck {
+                at: input_at,
+                signal: signal_at,
+            };
+            state.take(&ack.frame()).unwrap();
+        };
+        // How much of it the other side has, and whether that is all. The last one remembers nothing
+        // of this viewer.
+        for (has, all) in [((7, 2), false), ((17, 3), true), ((0, 0), false)] {
+            // Also if the stream breaks between the answer and its HELLO.
+            for breaks in [false, true] {
+                let mut state = State::new(open(HoldKind::Tty), false);
+                answer(&mut state, "control", Some((0, 0)));
+                assert!(state.try_input(b"ok") && state.signal(SignalName::Usr1));
+                assert_eq!(state.outgoing(now).frames.len(), 2);
+                let ack = InputAck { at: 2, signal: 1 };
+                state.take(&ack.frame()).unwrap();
+                assert!(state.try_input(b"hello world"));
+                assert!(state.signal(SignalName::Int) && state.signal(SignalName::Term));
+                assert_eq!(state.outgoing(now).frames.len(), 3);
+                state.cut(now);
+                assert!(state.try_input(b"more"));
+                let kept = |state: &State| match state.now() {
+                    NearState::Away { kept, .. } => kept,
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(kept(&state), 4);
+
+                answer(&mut state, "watch", (!breaks).then_some(has));
+                assert!(!state.try_input(b"x") && !state.signal(SignalName::Int));
+                assert!(state.outgoing(now).frames.is_empty());
+                state.cut(now);
+                assert_eq!(kept(&state), 0);
+                assert!(!state.try_input(b"x"));
+
+                // He may type again, and the other side finds no gap in it.
+                answer(&mut state, "control", Some(has));
+                assert!(state.outgoing(now).frames.is_empty());
+                assert!(state.try_input(b"ls") && state.signal(SignalName::Hup));
+                let frames = state.outgoing(now).frames;
+                let hup = Signal::read(&frames[0]).unwrap();
+                assert_eq!((hup.number, hup.name), (has.1 + 1, SignalName::Hup));
+                let ls = Input::read(&frames[1]).unwrap();
+                assert_eq!((ls.at, &ls.bytes[..]), (has.0, &b"ls"[..]));
+                assert!(!state.arrived());
+                let ack = InputAck {
+                    at: has.0 + 2,
+                    signal: has.1 + 1,
+                };
+                state.take(&ack.frame()).unwrap();
+                assert!(state.arrived());
+
+                // Who leaves hears whether all that he ever gave has arrived.
+                state.detach();
+                assert!(state.outgoing(now).last);
+                state.cut(now);
+                assert_eq!(state.detached(), Some(all));
+            }
+        }
     }
 
     #[test]
