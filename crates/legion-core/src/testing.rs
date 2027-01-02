@@ -167,7 +167,16 @@ impl TestFleet {
             Err(_) => json!({"v": 1, "moved": null, "blocked": [], "asked": []}),
         };
         book["signed"] = json!(signed);
+        // The sum is one of the old text. Without it the file is read by its fields alone.
+        if let Some(fields) = book.as_object_mut() {
+            fields.shift_remove("sum");
+        }
         write(&file, book.to_string().as_bytes());
+        // Whoever has a fleet.json has taken this lock once, by which a lost one is noticed.
+        let lock = file.with_file_name("fleet.lock");
+        if !lock.exists() {
+            write(&lock, b"");
+        }
     }
 
     /// Where the files of a machine are.

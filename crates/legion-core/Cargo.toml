@@ -37,6 +37,8 @@ unicode-normalization.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# For tests/, which sees only what other crates see.
+legion-core = { path = ".", features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 
 [lints]

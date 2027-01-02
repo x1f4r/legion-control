@@ -2194,6 +2194,7 @@ dependencies = [
  "gethostname",
  "getrandom 0.4.4",
  "jiff",
+ "legion-core",
  "legion-os",
  "legion-proto",
  "legion-wire",

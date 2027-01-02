@@ -246,7 +246,7 @@ impl fmt::Debug for ConfigStore {
 }
 
 /// Whether [`write_atomically`] waits for the disk: always, but in a test that asked it not to.
-fn must_reach_disk() -> bool {
+pub(crate) fn must_reach_disk() -> bool {
     #[cfg(feature = "testing")]
     let skipping = testing::skipping();
     #[cfg(not(feature = "testing"))]

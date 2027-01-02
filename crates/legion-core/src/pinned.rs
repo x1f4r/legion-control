@@ -29,16 +29,13 @@ enum Who {
 }
 
 impl Pinned {
-    /// A machine of the fleet. Only what answers for the list of machines makes one.
-    #[cfg_attr(
-        not(any(test, feature = "testing")),
-        expect(dead_code, reason = "no list of machines is read yet")
-    )]
-    pub(crate) fn from_machine(key: PeerKey, name: &str, principal: Principal) -> Pinned {
+    /// A machine or a relay of the fleet, without a principal one that is `nobody` here. Only what
+    /// answers for the list of machines makes one.
+    pub(crate) fn from_machine(key: PeerKey, name: &str, principal: Option<Principal>) -> Pinned {
         Pinned {
             key,
             name: name.to_owned(),
-            principal: principal.as_str().to_owned(),
+            principal: principal.map_or(NOBODY.to_owned(), |one| one.as_str().to_owned()),
             who: Who::Machine,
         }
     }
@@ -108,6 +105,11 @@ impl Pinned {
         }
     }
 
+    /// Whether it is a machine or a relay of the list.
+    pub(crate) fn is_machine(&self) -> bool {
+        matches!(self.who, Who::Machine)
+    }
+
     /// For a program of this account, whether it has an administrator's rights on Windows.
     pub fn local(&self) -> Option<bool> {
         match self.who {
@@ -135,7 +137,8 @@ impl Pinned {
         if requested.as_str() == self.principal {
             return Ok(self.principal.clone());
         }
-        if policy.role_of(&self.principal).1.delegate {
+        // Whatever role policy.toml gives to that name, `nobody` acts for nobody.
+        if self.principal != NOBODY && policy.role_of(&self.principal).1.delegate {
             let known = [OWNER, NOBODY].contains(&requested.as_str())
                 || policy.principals.contains_key(&requested);
             return if known {
@@ -199,7 +202,7 @@ mod tests {
     fn what_a_peer_asks_for_runs_as_the_table_says() {
         let policy = policy();
         let key = PeerKey([7; 32]);
-        let machine = |principal: &str| Pinned::from_machine(key, "pi", named(principal));
+        let machine = |principal: &str| Pinned::from_machine(key, "pi", Some(named(principal)));
         let device =
             |principal: &str| Pinned::from_device("phone", &"a".repeat(32), named(principal), key);
         let local = Pinned::from_local(key, "tower", false);
