@@ -129,6 +129,23 @@ fn write_canonical(value: &Value, out: &mut Vec<u8>) {
     }
 }
 
+/// The canonical form of a result of `tools`, without the two fields that speak of the list and are
+/// no part of it, `hash` and `same`. Fields that only a later version knows are in it.
+pub fn canonical_tools(result: &Value) -> Vec<u8> {
+    let mut result = result.clone();
+    if let Value::Object(fields) = &mut result {
+        fields.remove("hash");
+        fields.remove("same");
+    }
+    canonical(&result)
+}
+
+/// The hash that a list of tools goes by: the first 32 hex digits of BLAKE3 over the bytes of
+/// [`canonical_tools`]. Whoever is told one works it out again from the list before he relies on it.
+pub fn tools_hash(canonical: &[u8]) -> String {
+    hex::encode(&blake3::hash(canonical).as_bytes()[..16])
+}
+
 /// Text from a peer without anything that could move a cursor, start an escape sequence or break a
 /// line: control characters are left out. For names, titles, labels and reasons before they reach a
 /// terminal, a file or a command line.
@@ -191,6 +208,26 @@ mod tests {
             &blake3::hash(&canonical(&one)).to_hex()[..32],
             "3a396a4a5a89118c2bfb89e33053babf"
         );
+    }
+
+    #[test]
+    fn the_hash_of_a_list_of_tools_covers_all_but_what_is_said_about_the_list() {
+        let list = json!({"tools": [{"name": "fs.read"}], "later": 1});
+        let hash = |result: &Value| tools_hash(&canonical_tools(result));
+        // Machines of different versions compare it, so it must never change for the same list.
+        assert_eq!(hash(&list), "c268a220ed3b45413ffd118efde19476");
+        let mut told = list.clone();
+        told["hash"] = json!("anything");
+        told["same"] = json!(false);
+        assert_eq!(hash(&told), hash(&list));
+        for (field, value) in [("later", json!(2)), ("tools", json!([])), ("new", json!(1))] {
+            let mut other = list.clone();
+            other[field] = value;
+            assert_ne!(hash(&other), hash(&list), "{field}");
+        }
+        // Inside the list the two are names like any other.
+        let inner = json!({"tools": [{"name": "fs.read", "hash": "x"}], "later": 1});
+        assert_ne!(hash(&inner), hash(&list));
     }
 
     #[test]
