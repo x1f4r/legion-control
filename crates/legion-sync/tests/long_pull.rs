@@ -601,7 +601,7 @@ fn hash_of_bytes(bytes: &[u8]) -> Hash {
 }
 
 /// A page says up to which change it goes. Were that newer than its records, a member would never
-/// ask for the ones in between.
+/// ask for the ones in between, and were it older, it would be told of changes that are not there.
 #[test]
 fn a_page_never_promises_more_than_it_holds() {
     let root = scratch();
@@ -616,14 +616,23 @@ fn a_page_never_promises_more_than_it_holds() {
                 while !done.load(Ordering::Relaxed) {
                     let page = reader.serve_records_since("laptop", 0, 0, 4096).unwrap();
                     let newest = page.records.iter().map(|r| r.seq).max().unwrap_or(0);
-                    assert!(newest >= page.snapshot_seq || page.has_more);
+                    let (snapshot, more) = (page.snapshot_seq, page.has_more);
+                    assert!(
+                        newest == snapshot && !more,
+                        "newest {newest}, snapshot_seq {snapshot}, has_more {more}"
+                    );
+                    // Or this member would look older than what it has just sent.
+                    let now = reader.serve_handshake("laptop", &hello("laptop"));
+                    let now = now.unwrap().snapshot_seq;
+                    assert!(now >= snapshot, "snapshot_seq {snapshot}, then {now}");
                 }
             });
         }
         let template = Link::new(&[("f", 1)]).records.remove(0);
-        for _ in 0..1500 {
+        for n in 0..1500 {
             let mut meta = pi.meta().unwrap();
             let seq = meta.next_seq();
+            assert_eq!(seq, n + 1, "a number was given out twice");
             let mut record = template.clone();
             record.seq = seq;
             record.path = format!("f{}", seq % 50);
