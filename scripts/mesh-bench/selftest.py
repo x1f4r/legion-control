@@ -594,6 +594,12 @@ def all_at_once(*commands):
     return [(process.communicate(timeout=60)[1], process.returncode) for process in processes]
 
 
+def read(path):
+    with contextlib.suppress(OSError):
+        return path.read_text().strip()
+    return ""
+
+
 def supervisors():
     found = []
     for process in Path("/proc").glob("[0-9]*"):
@@ -627,6 +633,25 @@ def check_together():
     need(NET, "down", "wan")
     told = up.communicate(timeout=60)[1]
     check(up.returncode == 1 and "taken down" in told, f"together: who waits for a network that is taken down meanwhile is told: {told.strip()!r}")
+    # At any moment of its beginning, also while its first process is not yet where the rest can be found.
+    # `down` itself takes too long to begin for the first moments, so they get its signal from here.
+    with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="legion-probe-bench-") as directory:
+        # What takes it a millisecond otherwise: the keeper enters its group after that has been cleared.
+        slowly = replaced(directory, "setpriv", "sleep 0.05") and replaced(directory, "rmdir", "sleep 0.2")
+        ended = []
+        for moment in range(0, 60, 10):
+            up = subprocess.Popen([*slowly, NET, "up", "lan"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            while not (number := read(STATE / "lan" / "supervisor")) and up.poll() is None:
+                time.sleep(0.001)
+            time.sleep(moment / 1000)
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(number), signal.SIGTERM)
+            ended.append(run(NET, "down", "lan").returncode)
+            up.wait(60)
+            if ended[-1]:
+                os.kill(int(read(STATE / "lan" / "supervisor")), signal.SIGKILL)
+                run(NET, "down", "lan")
+        check(not any(ended), f"together: a network is taken down at any moment of its beginning: {ended}")
     # Nobody gets a network that is on its way out.
     for _ in range(5):
         all_at_once([NET, "up", "lan"], [NET, "down", "lan"], [NET, "up", "lan"], [NET, "list"])
@@ -636,16 +661,18 @@ def check_together():
     check(not need(NET, "list").split() and wait_until(lambda: not supervisors()) and not leftovers("lan"), "together: up and down at once leave nothing behind in the end")
 
 
+def replaced(directory, name, before):
+    """Words to put before a command, for which this runs first whenever it uses a certain tool."""
+    tool = Path(directory, name)
+    tool.write_text(f'#!/bin/sh\n{before}\nexec {shutil.which(name)} "$@"\n')
+    tool.chmod(0o755)
+    return ["env", f"PATH={directory}:{os.environ['PATH']}"]
+
+
 def check_refused():
     """A network that cannot be built ends soon, says why, and leaves nothing that goes on trying."""
     with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="legion-probe-bench-") as directory:
-        tool = Path(directory, "mkdir")
-        tool.write_text(f"""#!/bin/sh
-case "$*" in *{GROUPS}/*) echo "mkdir: there are too many groups" >&2; exit 1 ;; esac
-exec {shutil.which("mkdir")} "$@"
-""")
-        tool.chmod(0o755)
-        full = ["env", f"PATH={directory}:{os.environ['PATH']}"]
+        full = replaced(directory, "mkdir", f'case "$*" in *{GROUPS}/*) echo "mkdir: there are too many groups" >&2; exit 1 ;; esac')
         # In a view of the system of their own, where a part cannot be written.
         run_only = ["unshare", "--mount", "sh", "-c", 'mount -t tmpfs -o ro legion-probe /run && exec "$@"', "-"]
         groups_only = ["unshare", "--mount", "sh", "-c", f'mount --bind -o ro {GROUPS} {GROUPS} && exec "$@"', "-"]

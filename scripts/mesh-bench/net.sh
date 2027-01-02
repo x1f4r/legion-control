@@ -178,12 +178,14 @@ enter() {
 # With an owner it ends with that process, which may be gone before this line.
 supervise() {
   # Not local: when a command fails, the trap runs after this function has ended.
-  name="$1" profile="$2" machines="$3" owner="${4:-}" directory="$STATE/$1" parent="" told=""
+  name="$1" profile="$2" machines="$3" owner="${4:-}" directory="$STATE/$1" told=""
   clear_up() {
     trap '' TERM INT HUP
     if [[ -z "$told" && ! -s "$directory/ready" ]]; then echo failed >"$directory/failed" || true; fi
+    # The keeper first. It may have begun a moment ago and not be in its group yet, and would be missed
+    # there. By its number as a job, as its process number may already be that of another program.
+    if kill -KILL %1 2>/dev/null; then wait %1 2>/dev/null || true; fi
     remove_groups "$name"
-    if [[ -n "$parent" ]]; then wait "$parent" 2>/dev/null || true; fi
     # A network that failed to build stays readable until somebody has asked why.
     if [[ -s "$directory/failed" ]]; then sleep 2; fi
     rm -rf "${directory:?}"
@@ -204,7 +206,7 @@ supervise() {
     "$$" "$groups/keeper" \
     unshare --net --mount --uts --pid --fork --kill-child=KILL --propagation private \
     bash "$HERE/net.sh" __keep "$groups" "$profile" "$machines" "$outside" 8<&- 7>"$directory/ready" &
-  parent=$!
+  local parent=$!
   until pgrep -P "$parent" -f -- __keep >"$directory/keeper.new"; do
     kill -0 "$parent" 2>/dev/null || break
     sleep 0.01
