@@ -13,6 +13,8 @@ import { connectDesktopShell, createJobWatch, startedJobs } from '../lib/desktop
 import { parseRoute } from '../lib/route.js';
 
 const CAPABILITY_TOOLS = new Set(['meta.version', 'meta.whoami', 'meta.tools']);
+// How long the first machine may take to say who this device is there. All the others wait for it.
+const WHOAMI_TIMEOUT_MS = 6_000;
 
 function tauriCore() {
   const tauri = typeof window !== 'undefined' ? window.__TAURI__ : null;
@@ -68,6 +70,16 @@ function normalizeError(err) {
     machine: null,
     details: null,
   };
+}
+
+/** Stops waiting for `answer` after a while. It still counts for the next call when it comes late. */
+function inTime(answer) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    const error = { code: 'timeout', message: 'The machine did not answer in time.' };
+    timer = setTimeout(reject, WHOAMI_TIMEOUT_MS, error);
+  });
+  return Promise.race([answer, late]).finally(() => clearTimeout(timer));
 }
 
 function randomCallPrefix() {
@@ -1383,8 +1395,8 @@ export function createAppLink() {
 
       try {
         const [whoami, version] = await Promise.all([
-          call('meta.whoami', {}, { on: probeTarget }),
-          call('meta.version', {}, { on: probeTarget }).catch(() => null),
+          inTime(call('meta.whoami', {}, { on: probeTarget })),
+          inTime(call('meta.version', {}, { on: probeTarget })).catch(() => null),
         ]);
         const latestRaw = await stillFirst(base);
         if (!latestRaw) return state();
@@ -1530,101 +1542,42 @@ export function createAppLink() {
     }
   }
 
-  async function pair(inviteText, name, options = {}) {
-    const { signal } = options || {};
-    const cancelledError = () => ({
-      code: 'cancelled',
-      message: 'Pairing was cancelled.',
-      hint: null,
-      machine: null,
-      details: { sent: false },
-    });
-    if (signal?.aborted) {
-      throw cancelledError();
-    }
-    const granted = await ensureLocalNetworkPermission();
-    if (!granted) {
+  async function pairWith(command, args, signal) {
+    const stopIfCancelled = () => {
+      if (!signal?.aborted) return;
+      throw { code: 'cancelled', message: 'Pairing was cancelled.', hint: null, machine: null, details: { sent: false } };
+    };
+    stopIfCancelled();
+    if (!(await ensureLocalNetworkPermission())) {
       throw {
         code: 'denied',
-        message: 'Local network permission was denied.',
-        hint: 'Allow local network access for Legion in Android Settings to connect to machines on your LAN or Tailscale.',
+        message: 'Legion may not use your network yet.',
+        hint: 'Allow it in the settings of Android, under the permissions of Legion.',
         machine: null,
         details: null,
       };
     }
-    if (signal?.aborted) {
-      throw cancelledError();
-    }
+    stopIfCancelled();
     const onAbort = () => {
       invoke('cancel_pair').catch(() => {});
     };
-    if (signal) {
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
+    signal?.addEventListener('abort', onAbort, { once: true });
     try {
-      const paired = await invoke('pair', { invite: inviteText, name: name || null });
+      const paired = await invoke(command, args);
       clearUnsupportedContentMachines();
       const next = await state();
-      return {
-        ...next,
-        last_paired: paired?.last_paired || next?.last_paired || null,
-      };
+      return { ...next, last_paired: paired?.last_paired || next?.last_paired || null };
     } catch (err) {
       throw normalizeError(err);
     } finally {
-      if (signal) signal.removeEventListener('abort', onAbort);
+      signal?.removeEventListener('abort', onAbort);
     }
   }
 
-  async function restorePairing(inviteText, existingPrincipal, name, options = {}) {
-    const { signal } = options || {};
-    const cancelledError = () => ({
-      code: 'cancelled',
-      message: 'Restoring pairing was cancelled.',
-      hint: null,
-      machine: null,
-      details: { sent: false },
-    });
-    if (signal?.aborted) {
-      throw cancelledError();
-    }
-    const granted = await ensureLocalNetworkPermission();
-    if (!granted) {
-      throw {
-        code: 'denied',
-        message: 'Local network permission was denied.',
-        hint: 'Allow local network access for Legion in Android Settings to connect to machines on your LAN or Tailscale.',
-        machine: null,
-        details: null,
-      };
-    }
-    if (signal?.aborted) {
-      throw cancelledError();
-    }
-    const onAbort = () => {
-      invoke('cancel_pair').catch(() => {});
-    };
-    if (signal) {
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-    try {
-      const restored = await invoke('restore_pairing', {
-        invite: inviteText,
-        existingPrincipal,
-        name: name || null,
-      });
-      clearUnsupportedContentMachines();
-      const next = await state();
-      return {
-        ...next,
-        last_paired: restored?.last_paired || next?.last_paired || null,
-      };
-    } catch (err) {
-      throw normalizeError(err);
-    } finally {
-      if (signal) signal.removeEventListener('abort', onAbort);
-    }
-  }
+  const pair = (invite, name, { signal } = {}) => pairWith('pair', { invite, name: name || null }, signal);
+
+  const restorePairing = (invite, existingPrincipal, name, { signal } = {}) =>
+    pairWith('restore_pairing', { invite, existingPrincipal, name: name || null }, signal);
 
   async function learn() {
     try {

@@ -557,6 +557,7 @@ export function formatPastTransferLine(transfer, technical = false) {
  */
 export function friendlyDeviceTransferState(transfer, technical = false) {
   const st = transfer?.state || '';
+  if (transfer?.waiting && transfer.machine) return { label: `Waiting for ${transfer.machine}`, cls: '' };
   if (st === 'running') return { label: transferProgressWord(transfer) || 'Starting', cls: 'running' };
   if (st === 'queued') return { label: 'Waiting', cls: '' };
   if (st === 'paused') return { label: 'Paused', cls: '' };

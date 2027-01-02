@@ -14,6 +14,7 @@ use tauri::window::Color;
 use tauri::{AppHandle, Manager, PhysicalPosition, Theme, WebviewWindow, WindowEvent};
 
 use crate::backend::{AppError, ErrorCode};
+use crate::commands::{DesktopImmersiveState, read_desktop_fullscreen};
 
 /// `--bg` of the dark theme in `apps/ui/styles.css`.
 const DARK_GROUND: (u8, u8, u8) = (0x17, 0x18, 0x1b);
@@ -378,12 +379,17 @@ fn page_size(window: &WebviewWindow) -> Option<(f64, f64)> {
     }
 }
 
+/// Also true when the desktop took the window to full screen, which Linux tells only the app.
+fn is_fullscreen(window: &WebviewWindow) -> Result<bool, AppError> {
+    read_desktop_fullscreen(window, &window.state::<DesktopImmersiveState>())
+}
+
 fn remember(window: &WebviewWindow) {
     let Some(memory) = window.try_state::<WindowMemory>() else {
         return;
     };
     if window.is_minimized().unwrap_or(true)
-        || window.is_fullscreen().unwrap_or(true)
+        || is_fullscreen(window).unwrap_or(true)
         || !window.is_visible().unwrap_or(false)
     {
         return;
@@ -545,9 +551,7 @@ pub(crate) fn window_zoom(
 pub(crate) fn window_action(window: WebviewWindow, action: &str) -> Result<(), AppError> {
     let done = match action {
         "close" => window.close(),
-        "fullscreen" => window
-            .is_fullscreen()
-            .and_then(|full| window.set_fullscreen(!full)),
+        "fullscreen" => window.set_fullscreen(!is_fullscreen(&window)?),
         _ => {
             return Err(AppError::new(
                 ErrorCode::InvalidArgs,

@@ -243,6 +243,7 @@ test('transfer job and device transfer formatting uses plain words by default an
   };
   assert.equal(formatDeviceTransferTitle(runningDl, false), 'Downloading Beach.mp4');
   assert.deepEqual(friendlyDeviceTransferState(runningDl, false), { label: '25%', cls: 'running' });
+  assert.equal(friendlyDeviceTransferState({ ...runningDl, machine: 'tower', waiting: true }).label, 'Waiting for tower');
 
   const cancellingDl = {
     direction: 'download',

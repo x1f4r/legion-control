@@ -39,6 +39,7 @@ function storage() {
 
 /** How long after a press on Send the next one still belongs to it. */
 const DOUBLE_TAP_MS = 600;
+const ROLES_TIMEOUT_MS = 6_000;
 
 /** True when a share hidden while sending has since stopped on a problem the person must see. */
 async function needsPerson(link, summary) {
@@ -185,6 +186,12 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
   const [busy, setBusy] = useState(false);
   const [whoami, setWhoami] = useState({});
   const [announce, setAnnounce] = useState({ text: '', assertive: false });
+  // A machine that does not say what this device may do there holds up the others for a moment only.
+  const [waited, setWaited] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(setWaited, ROLES_TIMEOUT_MS, true);
+    return () => clearTimeout(timer);
+  }, []);
   const recordedRef = useRef(null);
   const capsRev = useCapsRevision(capsStore);
   const transfers = useTransfers(link, Boolean(send));
@@ -200,7 +207,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
 
   // Fix the order once the first status pass ends, or as soon as a row is touched or has the focus,
   // so nothing moves under the finger.
-  const settled = shareOrderSettled(machineList, capsFor);
+  const settled = shareOrderSettled(machineList, waited ? () => ({ status: 'unreachable' }) : capsFor);
   const keepOrder = () => {
     if (!frozenOrder) setFrozenOrder(rows.map((r) => r.name));
   };
@@ -237,6 +244,12 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
       .then((res) => setWhoami((prev) => ({ ...prev, [target]: res || false })))
       .catch(() => setWhoami((prev) => ({ ...prev, [target]: false })));
   }, [link, target, whoami]);
+
+  // A machine that could not say is asked again once it is back.
+  const targetStatus = rows.find((r) => r.name === target)?.status;
+  useEffect(() => {
+    if (targetStatus === 'on') setWhoami((prev) => (prev[target] === false ? { ...prev, [target]: undefined } : prev));
+  }, [targetStatus]);
 
   const targetWhoami = whoami[target] || null;
   const openDir = selected && selected === summary?.shortcutMachine ? summary.shortcutDir : null;

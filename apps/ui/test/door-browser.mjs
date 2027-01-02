@@ -38,14 +38,19 @@ const NEW_BUILD = 'f'.repeat(32);
 
 /**
  * A proxy such as Tailscale Serve in front of the door. `state.requests` lists what reaches it,
- * `state.down` makes it answer as it does when the door is not running, and `state.updated` stands
- * in for an updated Legion: another build id in every ETag, address and worker, and another title.
+ * `state.down` makes it answer as it does when the door is not running, `state.silent` lets it say
+ * nothing, as for a machine that is switched off, and `state.updated` stands in for an updated Legion: another build id in every ETag, address and worker, and another title.
  */
 async function startProxy(target) {
-  const state = { requests: [], down: false, updated: false };
+  const state = { requests: [], down: false, silent: false, updated: false };
+  const held = [];
   const build = (await (await fetch(`${target}/sw.js`)).text()).match(/id: "([0-9a-f]{32})"/)[1];
   const server = http.createServer((req, res) => {
     state.requests.push(req.url);
+    if (state.silent) {
+      held.push(req.socket);
+      return;
+    }
     if (state.down) {
       res.writeHead(502).end();
       return;
@@ -84,7 +89,17 @@ async function startProxy(target) {
     req.pipe(upstream);
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { state, build, url: `http://127.0.0.1:${server.address().port}`, stop: () => closeHttpServer(server) };
+  return {
+    state,
+    build,
+    url: `http://127.0.0.1:${server.address().port}`,
+    stop: () => closeHttpServer(server),
+    /** Ends the silence. What a machine was asked while it was off is lost. */
+    wake() {
+      state.silent = false;
+      for (const socket of held.splice(0)) socket.destroy();
+    },
+  };
 }
 
 function doorTest(name, run, options = {}) {
@@ -212,6 +227,15 @@ doorTest('opens from what it kept, and never shows an old build while the machin
     await page.reload();
     await page.getByText('No machine can be reached right now.').filter({ visible: true }).waitFor();
     assert.equal(await page.getByLabel('Token', { exact: true }).count(), 0, 'It must not ask for a token');
+
+    tracker.setStep('the machine is switched off and says nothing: the interface opens all the same');
+    Object.assign(proxy.state, { down: false, silent: true });
+    const askedAt = Date.now();
+    await page.reload({ waitUntil: 'commit' });
+    await page.locator('a.machine', { hasText: 'tower' }).waitFor({ timeout: 6_000 });
+    await page.getByText('No machine can be reached right now.').filter({ visible: true }).waitFor({ timeout: 20_000 });
+    assert.ok(Date.now() - askedAt < 20_000);
+    proxy.wake();
 
     tracker.setStep('a page left open over an update still gets the files of its own build');
     Object.assign(proxy.state, { down: false, updated: true });

@@ -13,6 +13,8 @@ const { id, files } = self.LEGION_BUILD;
 const PREFIX = 'legion-ui-';
 // Answers of a proxy in front of a door that is not running.
 const DOOR_IS_DOWN = new Set([502, 503, 504]);
+// A machine that is switched off refuses nothing. The browser waits minutes for it.
+const PATIENCE_MS = 3_000;
 
 self.addEventListener('install', (event) => {
   // Calls and file contents then do not even wake this worker, where the browser knows how.
@@ -49,20 +51,19 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+/** What the machine answers, or what is kept here once it is away or silent for too long. */
+async function askedOrKept(asked, kept) {
+  const late = new Promise((resolve) => setTimeout(resolve, PATIENCE_MS));
+  const response = await (kept ? Promise.race([asked, late]) : asked);
+  return response && !DOOR_IS_DOWN.has(response.status) ? response : kept || response || Response.error();
+}
+
 async function openPage(event) {
-  let response = null;
-  try {
-    response = (await event.preloadResponse) || (await fetch(event.request));
-  } catch {
-    // No connection to the machine.
-  }
-  if (response && !DOOR_IS_DOWN.has(response.status)) {
-    // `[serve] ui = false` was set: what is kept here goes as well.
-    if (response.status === 404) event.waitUntil(retire());
-    return response;
-  }
-  const page = await caches.match('/', { cacheName: PREFIX + id });
-  return page || response || Response.error();
+  const asked = Promise.resolve(event.preloadResponse).then((early) => early || fetch(event.request)).catch(() => null);
+  const response = await askedOrKept(asked, await caches.match('/', { cacheName: PREFIX + id }));
+  // `[serve] ui = false` was set: what is kept here goes as well.
+  if (response.status === 404) event.waitUntil(retire());
+  return response;
 }
 
 async function retire() {
@@ -82,7 +83,8 @@ self.addEventListener('fetch', (event) => {
     // The same name always means the same bytes.
     event.respondWith(caches.match(pathname).then((response) => response || fetch(request)));
   } else if (files.includes(pathname)) {
-    event.respondWith(fetch(request).catch(async () => (await caches.match(pathname)) || Response.error()));
+    const asked = fetch(request).catch(() => null);
+    event.respondWith(caches.match(pathname).then((kept) => askedOrKept(asked, kept)));
   }
 });
 

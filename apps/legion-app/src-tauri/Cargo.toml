@@ -27,7 +27,6 @@ base64 = "0.23.1"
 blake3 = "1.8.7"
 getrandom = "0.4.3"
 http = "1.5.0"
-http-body = "1.1.0"
 hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 legion-content = { path = "../../../crates/legion-content" }

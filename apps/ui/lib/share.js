@@ -329,8 +329,9 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
       }, 0);
       return { ...base, kind: 'sending', preparing: true, preparedBytes };
     }
+    const silent = running.length > 0 && running.every((t) => t.waiting);
     const stopping = calledOff || (active.length > 0 && active.every((t) => t.state === 'cancelling'));
-    return { ...base, kind: 'sending', preparing: false, stopping, waiting: targetStatus === 'off' || targetStatus === 'silent' };
+    return { ...base, kind: 'sending', preparing: false, stopping, waiting: targetStatus === 'off' || targetStatus === 'silent' || silent };
   }
 
   if (failed.length > 0 && !calledOff) {

@@ -1293,6 +1293,26 @@ impl UpdateManager {
             *generation = generation.wrapping_add(1);
             next = *generation;
         });
+        // What was stopped leaves no "Checking for updates…" behind, which has no button to go on.
+        if matches!(self.snapshot().phase.as_str(), "checking" | "downloading") {
+            self.update_state(|st| {
+                st.progress = None;
+                let phase = match &st.available {
+                    None => "up_to_date",
+                    Some(avail) => match &st.failed_update {
+                        Some(failed) if failed.sequence == avail.sequence => {
+                            st.last_error = Some(failed.reason.clone());
+                            st.last_error_detail = failed.detail.clone();
+                            "error"
+                        }
+                        _ if st.manual_command.is_some() => "manual",
+                        _ if avail.downloaded && st.can_self_install => "ready",
+                        _ => "available",
+                    },
+                };
+                st.phase = phase.to_owned();
+            });
+        }
         // Mark `next` as seen only if no newer caller has already superseded it; if another
         // caller bumped again before we got here, leave the newer value unseen so our very first
         // `cancel_rx.changed().await` returns immediately.
@@ -1398,7 +1418,8 @@ impl UpdateManager {
             read_floor_value(&floor_path)
         };
 
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let mut held = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut prefs = held.clone();
         let (mut prefs_dirty, saw_rollback, rollback_detail) = reconcile_supervisor_records_at(
             &self.updates_dir,
             self.current_sequence,
@@ -1448,9 +1469,9 @@ impl UpdateManager {
 
         if prefs_dirty {
             let _ = save_prefs(&self.updates_dir.join("prefs.json"), &prefs);
-            let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = prefs.clone();
+            *held = prefs.clone();
         }
+        drop(held);
 
         let mut st = self.snapshot();
         st.sequence_floor = new_floor.max(self.current_sequence);
@@ -1500,15 +1521,23 @@ impl UpdateManager {
         self.publish_state(st);
     }
 
+    /// Changes what is remembered on disk and here, one change after the other. Neither changes
+    /// when it cannot be written.
+    fn change_prefs<T>(
+        &self,
+        change: impl FnOnce(&mut PersistedPrefs) -> T,
+    ) -> Result<T, AppError> {
+        let mut held = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut next = held.clone();
+        let result = change(&mut next);
+        save_prefs(&self.updates_dir.join("prefs.json"), &next)?;
+        *held = next;
+        Ok(result)
+    }
+
     /// Toggles the "Update automatically" setting (default `true`).
     pub fn set_auto_update(&self, enabled: bool) -> Result<UpdateState, AppError> {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        prefs.auto_update = enabled;
-        save_prefs(&self.updates_dir.join("prefs.json"), &prefs)?;
-        {
-            let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = prefs;
-        }
+        self.change_prefs(|prefs| prefs.auto_update = enabled)?;
         Ok(self.update_state(|st| {
             st.auto_update = enabled;
         }))
@@ -1516,15 +1545,11 @@ impl UpdateManager {
 
     /// Dismisses the one-time `just_updated`, `rolled_back`, and/or stale-lock notice.
     pub fn dismiss_notice(&self) -> Result<UpdateState, AppError> {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let cleared_stale = prefs.stale_update_notice.take();
-        prefs.just_updated = None;
-        prefs.rolled_back = None;
-        save_prefs(&self.updates_dir.join("prefs.json"), &prefs)?;
-        {
-            let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = prefs;
-        }
+        let cleared_stale = self.change_prefs(|prefs| {
+            prefs.just_updated = None;
+            prefs.rolled_back = None;
+            prefs.stale_update_notice.take()
+        })?;
         Ok(self.update_state(|st| {
             st.just_updated = None;
             st.rolled_back = None;
@@ -1570,8 +1595,19 @@ impl UpdateManager {
         force_download: bool,
         is_metered: bool,
     ) -> Result<UpdateState, AppError> {
-        self.check_with_client_at(client, nodes, force_download, is_metered, now_unix_secs())
+        match self
+            .check_with_client_at(client, nodes, force_download, is_metered, now_unix_secs())
             .await
+        {
+            Err(err) => Ok(self.update_state(|st| {
+                st.phase = "error".to_owned();
+                st.progress = None;
+                st.last_error =
+                    Some("Could not finish downloading the update right now.".to_owned());
+                st.last_error_detail = Some(err.message);
+            })),
+            done => done,
+        }
     }
 
     /// Deterministic variant of [`Self::check_with_client`] evaluating rollback retry windows at
@@ -3088,21 +3124,18 @@ impl UpdateManager {
     }
 
     fn record_last_checked(&self, checked_at: &str, cached_available: Option<AvailableUpdateInfo>) {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        prefs.last_checked_at = Some(checked_at.to_owned());
-        if let Some(avail) = cached_available {
-            prefs.cached_available = Some(avail);
-        } else if prefs
-            .cached_available
-            .as_ref()
-            .is_some_and(|a| a.sequence <= self.current_sequence)
-        {
-            prefs.cached_available = None;
-        }
-        if save_prefs(&self.updates_dir.join("prefs.json"), &prefs).is_ok() {
-            let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = prefs;
-        }
+        let _ = self.change_prefs(|prefs| {
+            prefs.last_checked_at = Some(checked_at.to_owned());
+            if let Some(avail) = cached_available {
+                prefs.cached_available = Some(avail);
+            } else if prefs
+                .cached_available
+                .as_ref()
+                .is_some_and(|a| a.sequence <= self.current_sequence)
+            {
+                prefs.cached_available = None;
+            }
+        });
     }
 
     #[cfg(any(target_os = "android", test))]
@@ -3120,7 +3153,8 @@ impl UpdateManager {
         stage: &str,
         now_unix: i64,
     ) -> Result<(), AppError> {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let mut held = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut prefs = held.clone();
         prefs.record_started_attempt(avail.sequence, now_unix);
         prefs.pending_install = Some(PendingInstallRecord {
             channel: avail.channel,
@@ -3135,34 +3169,26 @@ impl UpdateManager {
         save_prefs(&self.updates_dir.join("prefs.json"), &prefs)?;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         desktop::write_pending_stage(&self.updates_dir, avail.sequence, stage)?;
-        let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = prefs;
+        *held = prefs;
         Ok(())
     }
 
     fn clear_pending_install(&self) {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        if let Some(pending) = prefs.pending_install.take() {
+        let _ = self.change_prefs(|prefs| {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            desktop::clear_pending_stage(&self.updates_dir, pending.sequence);
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            let _ = pending;
-            if save_prefs(&self.updates_dir.join("prefs.json"), &prefs).is_ok() {
-                let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-                *guard = prefs;
+            if let Some(pending) = &prefs.pending_install {
+                desktop::clear_pending_stage(&self.updates_dir, pending.sequence);
             }
-        }
+            prefs.pending_install = None;
+        });
     }
 
     #[cfg(target_os = "android")]
     fn clear_pending_and_refund_attempt(&self, sequence: u64) {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        prefs.pending_install = None;
-        prefs.decrement_started_attempt(sequence);
-        if save_prefs(&self.updates_dir.join("prefs.json"), &prefs).is_ok() {
-            let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = prefs;
-        }
+        let _ = self.change_prefs(|prefs| {
+            prefs.pending_install = None;
+            prefs.decrement_started_attempt(sequence);
+        });
     }
 
     /// Persists a failed update attempt on any platform so automatic updates never retry it in a
@@ -3174,48 +3200,35 @@ impl UpdateManager {
         sequence: u64,
         reason: &str,
     ) -> FailedUpdateRecord {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let prev_attempts = prefs
-            .failed_updates
-            .iter()
-            .find(|r| r.sequence == sequence)
-            .map_or(0, |r| r.attempts);
-        let record = FailedUpdateRecord {
+        let mut record = FailedUpdateRecord {
             channel,
             version: version.to_owned(),
             sequence,
             reason: reason.to_owned(),
             failed_at: now_rfc3339_utc(),
-            attempts: prev_attempts.saturating_add(1),
+            attempts: 1,
             skipped: true,
             retry_after: None,
             detail: None,
         };
-        prefs.pending_install = None;
-        prefs.record_failure(record.clone());
-        if save_prefs(&self.updates_dir.join("prefs.json"), &prefs).is_ok() {
-            let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = prefs;
-        }
+        let _ = self.change_prefs(|prefs| {
+            let before = prefs.failed_updates.iter().find(|r| r.sequence == sequence);
+            record.attempts += before.map_or(0, |r| r.attempts);
+            prefs.pending_install = None;
+            prefs.record_failure(record.clone());
+        });
         record
     }
 
     /// Clears any recorded failure/skip state for `sequence` (invoked when the user taps "Try
     /// again") and restores `phase = "ready"` if that sequence is already downloaded on disk.
     pub fn clear_failed_sequence(&self, sequence: u64) {
-        let mut prefs = self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let had_entry = prefs.has_failed(sequence)
-            || prefs
-                .rolled_back
-                .as_ref()
-                .is_some_and(|r| r.sequence == sequence);
-        if had_entry {
-            prefs.clear_failure(sequence);
-            if save_prefs(&self.updates_dir.join("prefs.json"), &prefs).is_ok() {
-                let mut guard = self.prefs.lock().unwrap_or_else(|p| p.into_inner());
-                *guard = prefs;
+        let _ = self.change_prefs(|prefs| {
+            let rolled_back = prefs.rolled_back.as_ref().map(|r| r.sequence);
+            if prefs.has_failed(sequence) || rolled_back == Some(sequence) {
+                prefs.clear_failure(sequence);
             }
-        }
+        });
         self.update_state(|st| {
             if st
                 .failed_update
@@ -5638,6 +5651,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_check_that_ends_keeps_a_setting_changed_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, pk) = keypair(0x87);
+        let updates = dir.path().join("updates");
+        let mgr = UpdateManager::with_config(
+            updates.clone(),
+            TrustAnchors::with_keys(pk, None),
+            Os::Android,
+            Arch::Aarch64,
+            PlatformEnv::Android,
+            "0.1.0".to_owned(),
+            "old".to_owned(),
+            202611250200,
+        );
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for _ in 0..50 {
+                    mgr.record_last_checked("2026-11-25T02:00:00Z", None);
+                }
+            });
+            for enabled in [true, false].repeat(25) {
+                mgr.set_auto_update(enabled).unwrap();
+                let held = mgr.prefs.lock().unwrap().auto_update;
+                assert_eq!(held, enabled);
+            }
+        });
+        assert!(!load_prefs(&updates.join("prefs.json")).unwrap().auto_update);
+    }
+
     #[tokio::test]
     async fn sequence_zero_build_disables_self_updates() {
         let dir = tempfile::tempdir().unwrap();
@@ -5905,6 +5948,76 @@ mod tests {
             Duration::ZERO,
             "cancelled background check must finish without advancing virtual time to LIST_NODE_TIMEOUT"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_check_leaves_a_downloaded_update_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rel_sk, rel_pk) = keypair(0x8a);
+        let mut fleet = FakeFleet::new();
+        fleet.set_behavior("slow", NodeBehavior::StallListForever);
+        fleet.add_set(
+            "fast",
+            build_fake_set(
+                Channel::Stable,
+                "0.2.0",
+                202611250210,
+                "Legion.apk",
+                Os::Android,
+                Arch::Universal,
+                InstallKind::Apk,
+                b"fast-apk",
+                &rel_sk,
+            ),
+        );
+        let fleet = Arc::new(fleet);
+        let mgr = Arc::new(UpdateManager::with_config(
+            dir.path().join("updates"),
+            TrustAnchors::with_keys(rel_pk, None),
+            Os::Android,
+            Arch::Aarch64,
+            PlatformEnv::Android,
+            "0.1.0".to_owned(),
+            "old".to_owned(),
+            202611250200,
+        ));
+        let slow = ["slow".to_owned()];
+        let st = mgr
+            .check_with_client(fleet.as_ref(), &["fast".to_owned()], true, false)
+            .await
+            .unwrap();
+        assert_eq!(st.phase, "ready", "{st:?}");
+
+        // A second check takes over from the first, and its machine never answers.
+        let (mgr_bg, fleet_bg) = (Arc::clone(&mgr), Arc::clone(&fleet));
+        let stopped = tokio::spawn(async move {
+            mgr_bg
+                .check_with_client(fleet_bg.as_ref(), &["slow".to_owned()], false, false)
+                .await
+        });
+        fleet.wait_stalled_list_entered().await;
+        assert_eq!(mgr.snapshot().phase, "checking");
+        let st = mgr
+            .check_with_client(fleet.as_ref(), &slow, false, false)
+            .await
+            .unwrap();
+        stopped.await.unwrap().unwrap();
+        assert_eq!(st.phase, "ready", "{st:?}");
+
+        // Starting to install stops a check as well.
+        let (mgr_bg, fleet_bg) = (Arc::clone(&mgr), Arc::clone(&fleet));
+        let stopped = tokio::spawn(async move {
+            mgr_bg
+                .check_with_client(fleet_bg.as_ref(), &["slow".to_owned()], false, false)
+                .await
+        });
+        while mgr.snapshot().phase != "checking" {
+            tokio::task::yield_now().await;
+        }
+        let _ = mgr.bump_generation();
+        assert_eq!(mgr.snapshot().phase, "ready");
+        stopped.await.unwrap().unwrap();
+        assert_eq!(mgr.snapshot().phase, "ready");
     }
 
     #[tokio::test]

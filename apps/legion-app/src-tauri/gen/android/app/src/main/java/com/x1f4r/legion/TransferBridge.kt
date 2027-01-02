@@ -303,7 +303,11 @@ object TransferBridge {
         "skipUriBytes" -> skipUriBytes(params)
         "closeUriRead" -> closeUriRead(params)
         "releaseUriPermission" -> releaseUriPermission(context, params)
-        "takePendingShare" -> ShareInbox.takePending(params.optBoolean("wait", false))
+        "takePendingShare" -> {
+          // The page asks for it as soon as it listens.
+          currentActivity()?.pageIsListening()
+          ShareInbox.takePending(params.optBoolean("wait", false))
+        }
         "openShareRead" -> openShareRead(context, params)
         "releaseShare" -> releaseShare(params)
         "notifyBatch" -> {
@@ -712,9 +716,8 @@ object TransferBridge {
   private fun releaseShare(params: JSONObject): JSONObject {
     val shareId = params.optString("shareId", "")
     val n = if (params.has("n")) params.optInt("n", -1).takeIf { it >= 0 } else null
-    if (shareId.isNotEmpty()) {
-      ShareInbox.release(shareId, n)
-    }
+    // Not waited for: a read that hangs in the other app holds the file until it ends.
+    if (shareId.isNotEmpty()) workerPool.execute { ShareInbox.release(shareId, n) }
     return JSONObject().put("ok", true)
   }
 

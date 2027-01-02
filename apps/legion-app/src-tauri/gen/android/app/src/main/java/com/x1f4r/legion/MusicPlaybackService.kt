@@ -65,6 +65,9 @@ class MusicPlaybackService : MediaSessionService() {
 
   private var loaded: Boolean = false
   private var isLoadingTrack: Boolean = false
+  // What the player does once the song that loads is there. Until then it still holds the last one.
+  private var playWhenLoaded: Boolean = false
+  private var positionWhenLoaded: Long = 0L
   private var activeUrl: String? = null
   private var activeError: JSONObject? = null
   private var currentMetadata: MediaMetadata = MediaMetadata.EMPTY
@@ -156,6 +159,16 @@ class MusicPlaybackService : MediaSessionService() {
 
     override fun getMediaMetadata(): MediaMetadata = currentMetadata
 
+    override fun play() = setWantsPlay(true)
+
+    override fun pause() = setWantsPlay(false)
+
+    override fun setPlayWhenReady(playWhenReady: Boolean) = setWantsPlay(playWhenReady)
+
+    override fun seekTo(positionMs: Long) = seekTrack(positionMs)
+
+    override fun seekToDefaultPosition() = seekTrack(0L)
+
     override fun seekToNext() {
       skipNext()
     }
@@ -186,12 +199,9 @@ class MusicPlaybackService : MediaSessionService() {
           .put("playWhenReady", exoPlayer.playWhenReady)
           .put("positionMs", exoPlayer.currentPosition.coerceAtLeast(0L)),
       )
-      if (playbackState == Player.STATE_ENDED && loaded && !isLoadingTrack) {
+      if (playbackState == Player.STATE_ENDED && loaded && !isLoadingTrack && activeError == null) {
         handleTrackEnded()
         return
-      }
-      if (playbackState == Player.STATE_READY) {
-        isLoadingTrack = false
       }
       syncTimersAndState(includeCover = false)
     }
@@ -245,6 +255,8 @@ class MusicPlaybackService : MediaSessionService() {
     }
 
     override fun onPlayerError(error: PlaybackException) {
+      // Of the last song, whose address was given up for the one that loads.
+      if (isLoadingTrack) return
       val failedUrl = activeUrl.orEmpty()
       val failedMachine = queue.machine
       val failedPath = queue.currentTrack()?.path.orEmpty()
@@ -258,9 +270,9 @@ class MusicPlaybackService : MediaSessionService() {
       )
 
       // Stop immediately; never loop on a broken stream.
+      playWhenLoaded = exoPlayer.playWhenReady
       exoPlayer.playWhenReady = false
       exoPlayer.stop()
-      isLoadingTrack = false
       cancelPositionTicker()
 
       ioPool.execute {
@@ -452,43 +464,12 @@ class MusicPlaybackService : MediaSessionService() {
         "play" -> {
           if (!loaded) return@runOnMainSync
           cancelErrorNotification()
-          if (activeError != null) {
-            activeError = null
-            loadCurrentTrack(autoPlay = true)
-          } else if (exoPlayer.playbackState == Player.STATE_ENDED) {
-            exoPlayer.seekTo(0L)
-            exoPlayer.playWhenReady = true
-            exoPlayer.play()
-          } else {
-            exoPlayer.playWhenReady = true
-            exoPlayer.play()
-          }
+          setWantsPlay(true)
           syncTimersAndState(includeCover = false)
         }
         "pause" -> {
           if (!loaded) return@runOnMainSync
-          exoPlayer.playWhenReady = false
-          exoPlayer.pause()
-          syncTimersAndState(includeCover = false)
-        }
-        "toggle" -> {
-          if (!loaded) return@runOnMainSync
-          if (exoPlayer.playWhenReady && exoPlayer.playbackState != Player.STATE_ENDED) {
-            exoPlayer.playWhenReady = false
-            exoPlayer.pause()
-          } else {
-            cancelErrorNotification()
-            if (activeError != null) {
-              activeError = null
-              loadCurrentTrack(autoPlay = true)
-            } else {
-              if (exoPlayer.playbackState == Player.STATE_ENDED) {
-                exoPlayer.seekTo(0L)
-              }
-              exoPlayer.playWhenReady = true
-              exoPlayer.play()
-            }
-          }
+          setWantsPlay(false)
           syncTimersAndState(includeCover = false)
         }
         "next" -> skipNext()
@@ -496,7 +477,7 @@ class MusicPlaybackService : MediaSessionService() {
         "seek" -> {
           if (!loaded) return@runOnMainSync
           val posMs = params.optLong("positionMs", 0L).coerceAtLeast(0L)
-          exoPlayer.seekTo(posMs)
+          seekTrack(posMs)
           syncTimersAndState(includeCover = false)
         }
         "speed" -> {
@@ -618,10 +599,30 @@ class MusicPlaybackService : MediaSessionService() {
     return out
   }
 
+  private fun wantsPlay(): Boolean =
+    if (isLoadingTrack || activeError != null) playWhenLoaded else exoPlayer.playWhenReady
+
+  private fun seekTrack(positionMs: Long) {
+    if (isLoadingTrack) positionWhenLoaded = positionMs else exoPlayer.seekTo(positionMs)
+  }
+
+  private fun setWantsPlay(play: Boolean) {
+    if (isLoadingTrack) {
+      playWhenLoaded = play
+      return
+    }
+    if (play && activeError != null) {
+      loadCurrentTrack(autoPlay = true)
+      return
+    }
+    if (play && exoPlayer.playbackState == Player.STATE_ENDED) exoPlayer.seekTo(0L)
+    exoPlayer.playWhenReady = play
+  }
+
   private fun skipNext() {
     if (!loaded) return
     val nextIdx = queue.nextIndex() ?: return
-    val continuePlaying = exoPlayer.playWhenReady || exoPlayer.isPlaying
+    val continuePlaying = wantsPlay()
     queue.moveTo(nextIdx)
     recordDebugEvent(
       "skip_next",
@@ -632,14 +633,14 @@ class MusicPlaybackService : MediaSessionService() {
 
   private fun skipPrev() {
     if (!loaded) return
-    val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+    val posMs = if (isLoadingTrack) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
     when (val decision = queue.resolvePrevAction(posMs)) {
       is MusicQueueState.PrevDecision.Restart -> {
-        exoPlayer.seekTo(0L)
+        seekTrack(0L)
         syncTimersAndState(includeCover = false)
       }
       is MusicQueueState.PrevDecision.Previous -> {
-        val continuePlaying = exoPlayer.playWhenReady || exoPlayer.isPlaying
+        val continuePlaying = wantsPlay()
         queue.moveTo(decision.index)
         recordDebugEvent(
           "skip_prev",
@@ -684,6 +685,8 @@ class MusicPlaybackService : MediaSessionService() {
     activeUrl = null
     activeError = null
     isLoadingTrack = true
+    playWhenLoaded = autoPlay
+    positionWhenLoaded = 0L
     cancelPausedDismiss()
 
     currentMetadata = buildMediaMetadata(track, null, null)
@@ -753,8 +756,8 @@ class MusicPlaybackService : MediaSessionService() {
               .setMediaMetadata(currentMetadata)
               .build()
             exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
-            exoPlayer.setMediaItem(mediaItem)
-            exoPlayer.playWhenReady = autoPlay
+            exoPlayer.setMediaItem(mediaItem, positionWhenLoaded)
+            exoPlayer.playWhenReady = playWhenLoaded
             exoPlayer.prepare()
             forwardingPlayer.notifyMetadataAndCommandsChanged()
 
@@ -765,7 +768,7 @@ class MusicPlaybackService : MediaSessionService() {
                 .put("title", currentMetadata.title?.toString().orEmpty())
                 .put("artist", currentMetadata.artist?.toString().orEmpty())
                 .put("hasCover", coverBytes != null && coverBytes.isNotEmpty())
-                .put("autoPlay", autoPlay),
+                .put("autoPlay", playWhenLoaded),
             )
             syncTimersAndState(includeCover = true)
           } finally {
@@ -860,6 +863,7 @@ class MusicPlaybackService : MediaSessionService() {
 
   private fun isEffectivelyPlaying(): Boolean {
     if (!loaded || activeError != null) return false
+    if (isLoadingTrack) return playWhenLoaded
     if (!exoPlayer.playWhenReady) return false
     if (exoPlayer.playbackState == Player.STATE_ENDED || exoPlayer.playbackState == Player.STATE_IDLE) {
       return false
@@ -934,11 +938,12 @@ class MusicPlaybackService : MediaSessionService() {
       state.put("loaded", false)
     } else {
       val track = queue.currentTrack()
-      val durationMs = exoPlayer.duration.let { d ->
-        if (d != C.TIME_UNSET && d > 0L) d else ((track?.durationS ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L)
-      }
-      val positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-      val bufferedMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
+      val playerMs = if (isLoadingTrack) C.TIME_UNSET else exoPlayer.duration
+      val durationMs =
+        if (playerMs > 0L) playerMs else ((track?.durationS ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+      val positionMs =
+        if (isLoadingTrack) positionWhenLoaded else exoPlayer.currentPosition.coerceAtLeast(0L)
+      val bufferedMs = if (isLoadingTrack) 0L else exoPlayer.bufferedPosition.coerceAtLeast(0L)
       val isPlaying = isEffectivelyPlaying()
       val isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING && !isLoadingTrack
 

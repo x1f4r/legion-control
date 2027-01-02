@@ -1512,6 +1512,12 @@ button.row:active {
   font-variant-numeric: tabular-nums;
 }
 
+.act-foot .state {
+  flex: initial;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .act .sub {
   font-variant-numeric: tabular-nums;
 }

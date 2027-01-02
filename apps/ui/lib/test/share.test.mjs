@@ -288,6 +288,11 @@ test('sending: preparing while nothing was sent, then sending with real numbers'
   // The machine is off: waiting for it.
   const waiting = deriveSendState({ summary: s, send: SEND, transfers: [transfer('t0', { state: 'running' })], targetStatus: 'off' });
   assert.equal(waiting.waiting, true);
+  // So it says while nothing of it goes on, and not for one file whose answer was lost.
+  for (const [second, expected] of [[{ state: 'queued', waiting: true }, true], [{ state: 'running' }, false]]) {
+    const ofTwo = [transfer('t0', { state: 'running', waiting: true }), transfer('t1', second)];
+    assert.equal(deriveSendState({ summary: s, send: SEND, transfers: ofTwo }).waiting, expected);
+  }
 });
 
 test('paused states: Wi-Fi, Android, stalled, and by hand', () => {

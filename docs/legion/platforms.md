@@ -348,9 +348,10 @@ and Android, which is the way onto an iPhone or iPad without an Apple developer 
 
 After the first connection a service worker (`apps/ui/sw.js`) keeps the interface's public files, so
 that it also opens while the machine is away and shows what was last known. An interface added to an
-iPhone's home screen would otherwise open to an error page without a button to try again. It cannot
-show an old interface: the page itself comes from the machine whenever the machine answers, and it
-names its files under a folder of its own build. Setting `[serve] ui = false`, or removing the token
+iPhone's home screen would otherwise open to an error page without a button to try again. The page
+itself comes from the machine whenever that answers within three seconds, so an updated interface
+shows at once, or the next time the page is opened where the connection is slower than that. It names
+its files under a folder of its own build. Setting `[serve] ui = false`, or removing the token
 in Settings, removes the worker and what it kept. What it may not touch is in
 [security](security.md) (`TM-3.4`).
 

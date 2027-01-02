@@ -162,7 +162,8 @@ a bounded timeout (15 s on Unix, 20 s on Windows) until the old process, every o
 from the install being replaced, any AppImage runtime wrapper or helper children (including Legion
 WebView2 processes on Windows), and the single-instance lock are gone. If the install is still in
 use when that bound expires, the supervisor defers cleanly (`deferred-<seq>.json`) without modifying
-the install and without counting as a failed update.
+the install and without counting as a failed update. If the person started the update, it opens the
+existing copy again.
 
 Once the swap or NSIS upgrade runs, the supervisor keeps the previous copy until the new build
 starts once and writes its startup marker within 30 seconds. "Did not start" is decided strictly by

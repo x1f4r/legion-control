@@ -64,6 +64,7 @@ class MainActivity : TauriActivity() {
   @Volatile
   private var pendingOpenMusicPlayer = false
   private var pendingOpenFiles: JSONObject? = null
+  private var pageListens = false
   private var pageDrawn = false
   /** Whether the page is dark under the status and navigation bars, once it has said so. */
   private var darkUnderStatusBar: Boolean? = null
@@ -232,11 +233,29 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  /** The page is up, so a tap on a notification that started Legion can lead where it points. */
+  fun pageIsListening() = runOnUiThread {
+    pageListens = true
+    openWhatWasTapped()
+  }
+
+  private fun openWhatWasTapped() {
+    val proxy = bridgeReplyProxy
+    if (!pageListens || proxy == null) return
+    pendingOpenFiles?.let { runCatching { proxy.postMessage(it.toString()) } }
+    pendingOpenFiles = null
+    if (pendingOpenMusicPlayer) {
+      runCatching { proxy.postMessage(JSONObject().put("type", "open_music_player").toString()) }
+    }
+    pendingOpenMusicPlayer = false
+  }
+
   private fun handleBridgeMessage(raw: String, replyProxy: JavaScriptReplyProxy) {
     val msg = runCatching { JSONObject(raw) }.getOrNull() ?: return
     when (msg.optString("type")) {
       "init" -> {
         bridgeReplyProxy = replyProxy
+        pageListens = false
         runOnUiThread {
           resetPlayerWindowState()
         }
@@ -248,15 +267,6 @@ class MainActivity : TauriActivity() {
           put("model", Build.MODEL?.trim().orEmpty())
         }
         runCatching { replyProxy.postMessage(payload.toString()) }
-        if (pendingOpenMusicPlayer) {
-          pendingOpenMusicPlayer = false
-          val openMsg = JSONObject().put("type", "open_music_player").toString()
-          runCatching { replyProxy.postMessage(openMsg) }
-        }
-        pendingOpenFiles?.let { openFiles ->
-          pendingOpenFiles = null
-          runCatching { replyProxy.postMessage(openFiles.toString()) }
-        }
       }
       "shown" -> runOnUiThread { uncoverPage() }
       "look" -> {
@@ -671,25 +681,9 @@ class MainActivity : TauriActivity() {
     ) {
       ShareInbox.accept(this, intent)
     }
-    openFilesMessage(intent)?.let { openFiles ->
-      val proxy = bridgeReplyProxy
-      if (proxy != null) {
-        runOnUiThread { runCatching { proxy.postMessage(openFiles.toString()) } }
-      } else {
-        pendingOpenFiles = openFiles
-      }
-    }
-    if (intent.getBooleanExtra(EXTRA_OPEN_MUSIC_PLAYER, false)) {
-      val proxy = bridgeReplyProxy
-      if (proxy != null) {
-        val openMsg = JSONObject().put("type", "open_music_player").toString()
-        runOnUiThread {
-          runCatching { proxy.postMessage(openMsg) }
-        }
-      } else {
-        pendingOpenMusicPlayer = true
-      }
-    }
+    openFilesMessage(intent)?.let { pendingOpenFiles = it }
+    if (intent.getBooleanExtra(EXTRA_OPEN_MUSIC_PLAYER, false)) pendingOpenMusicPlayer = true
+    openWhatWasTapped()
   }
 
   override fun onUserLeaveHint() {

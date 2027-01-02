@@ -219,83 +219,91 @@ test('createAppLink exposes learn, acceptIdentityChange, and preserves last_pair
   }
 });
 
-test('createAppLink state() keeps selected node unreachable with last known role and never substitutes another node', async () => {
-  const prevWindow = globalThis.window;
-  const seenCalls = [];
-  const checkedAt = '2026-11-24T22:00:00Z';
-  globalThis.window = {
-    __TAURI__: {
-      core: {
-        invoke(command, payload) {
-          seenCalls.push({ command, payload });
-          if (command === 'state') {
-            return Promise.resolve({
-              ready: true,
-              nodes: [
-                {
-                  node: 'tower',
-                  principal: 'device:my-phone',
-                  role: 'operator',
-                  role_checked_at: checkedAt,
-                  via: 'ssh',
-                },
-                {
-                  node: 'pi',
-                  principal: 'device:my-phone',
-                  role: 'observer',
-                  via: 'ssh',
-                },
-              ],
-            });
-          }
-          if (command === 'call' && payload.tool === 'meta.whoami') {
-            assert.equal(payload.on, 'tower');
-            return Promise.reject({
-              code: 'unreachable',
-              message: 'Could not reach tower.',
-              machine: 'tower',
-            });
-          }
-          if (command === 'call' && payload.tool === 'meta.version') {
-            assert.equal(payload.on, 'tower');
-            return Promise.reject({
-              code: 'unreachable',
-              message: 'Could not reach tower.',
-              machine: 'tower',
-            });
-          }
-          return Promise.resolve({});
-        },
-        Channel: class FakeChannel {
-          constructor() {
-            this.onmessage = null;
-          }
+for (const silent of [false, true]) {
+  test(`createAppLink state() keeps a ${silent ? 'silent' : 'dead'} selected node with its last known role and never substitutes another`, async (t) => {
+    if (silent) t.mock.timers.enable({ apis: ['setTimeout'] });
+    const prevWindow = globalThis.window;
+    const seenCalls = [];
+    const checkedAt = '2026-11-24T22:00:00Z';
+    globalThis.window = {
+      __TAURI__: {
+        core: {
+          invoke(command, payload) {
+            seenCalls.push({ command, payload });
+            if (command === 'state') {
+              return Promise.resolve({
+                ready: true,
+                nodes: [
+                  {
+                    node: 'tower',
+                    principal: 'device:my-phone',
+                    role: 'operator',
+                    role_checked_at: checkedAt,
+                    via: 'ssh',
+                  },
+                  {
+                    node: 'pi',
+                    principal: 'device:my-phone',
+                    role: 'observer',
+                    via: 'ssh',
+                  },
+                ],
+              });
+            }
+            if (command === 'call' && payload.tool === 'meta.whoami') {
+              assert.equal(payload.on, 'tower');
+              if (silent) return new Promise(() => {});
+              return Promise.reject({
+                code: 'unreachable',
+                message: 'Could not reach tower.',
+                machine: 'tower',
+              });
+            }
+            if (command === 'call' && payload.tool === 'meta.version') {
+              assert.equal(payload.on, 'tower');
+              if (silent) return new Promise(() => {});
+              return Promise.reject({
+                code: 'unreachable',
+                message: 'Could not reach tower.',
+                machine: 'tower',
+              });
+            }
+            return Promise.resolve({});
+          },
+          Channel: class FakeChannel {
+            constructor() {
+              this.onmessage = null;
+            }
+          },
         },
       },
-    },
-  };
+    };
 
-  try {
-    const link = createAppLink();
-    const st = await link.state();
-    assert.equal(st.ready, true);
-    assert.equal(st.error, undefined);
-    assert.equal(st.nodes[0].node, 'tower');
-    assert.equal(st.nodes[0].reachable, false);
-    assert.equal(st.nodes[0].whoamiStale, true);
-    assert.equal(st.nodes[0].role, 'operator');
-    assert.equal(st.nodes[0].roleCheckedAt, checkedAt);
-    assert.equal(st.nodes[0].whoami?.role, 'operator');
-    assert.equal(st.nodes[0].whoami?.stale, true);
-    assert.equal(st.nodes[1].node, 'pi');
-  } finally {
-    if (prevWindow === undefined) {
-      delete globalThis.window;
-    } else {
-      globalThis.window = prevWindow;
+    try {
+      const link = createAppLink();
+      const asked = link.state();
+      await new Promise(setImmediate);
+      if (silent) t.mock.timers.tick(6_000);
+      const st = await asked;
+      assert.equal(st.ready, true);
+      assert.equal(st.error, undefined);
+      assert.equal(st.nodes[0].node, 'tower');
+      assert.equal(st.nodes[0].reachable, false);
+      assert.equal(st.nodes[0].whoamiStale, true);
+      assert.equal(st.nodes[0].role, 'operator');
+      assert.equal(st.nodes[0].roleCheckedAt, checkedAt);
+      assert.equal(st.nodes[0].whoami?.role, 'operator');
+      assert.equal(st.nodes[0].whoami?.stale, true);
+      assert.equal(st.nodes[1].node, 'pi');
+    } finally {
+      if (prevWindow === undefined) {
+        delete globalThis.window;
+      } else {
+        globalThis.window = prevWindow;
+      }
     }
-  }
-});
+  });
+}
 
 test('createAppLink state() drops the answer about a machine that is no longer first', async () => {
   const prevWindow = globalThis.window;
