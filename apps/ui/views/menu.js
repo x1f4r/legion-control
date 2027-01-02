@@ -20,7 +20,7 @@ export function leaveOverlay(flag, then = null) {
 }
 
 /** Pushes a history entry while mounted, so Back (the system's gesture too) calls `onBack`. */
-export function useBackEntry(flag, onBack) {
+function useBackEntry(flag, onBack) {
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
   useLayoutEffect(() => {

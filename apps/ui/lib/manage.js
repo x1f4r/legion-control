@@ -221,7 +221,7 @@ const DOCUMENT_TITLES = {
   'projects.toml': 'Projects',
 };
 
-export function documentTitle(name) {
+function documentTitle(name) {
   if (DOCUMENT_TITLES[name]) return DOCUMENT_TITLES[name];
   return String(name || '').replace(/^tools\.d\//, '').replace(/\.toml$/, '');
 }

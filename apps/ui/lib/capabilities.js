@@ -3,7 +3,7 @@
 // Rule: the interface asks each machine what it can do, per machine, and never sends a machine
 // something it has not said it understands. Not knowing yet means assuming the least.
 
-export const DEFAULT_CAPS_TIMEOUT_MS = 8_000;
+const DEFAULT_CAPS_TIMEOUT_MS = 8_000;
 const UNREACHABLE_COOLDOWN_MS = 2_000;
 
 /**
