@@ -1,6 +1,7 @@
 import { html, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { readTextWrapPreference, writeTextWrapPreference } from '../lib/files-store.js';
 import { plainErrorMessage } from '../lib/errors.js';
+import { isSilence } from '../lib/fleet.js';
 import { formatBytes } from '../lib/format.js';
 import {
   TEXT_CHUNK_BYTES,
@@ -8,6 +9,7 @@ import {
   readTextRange,
   saveReaderSettings,
 } from '../lib/text-reader.js';
+import { useAskAgain } from './common.js';
 
 export function TextReader({ first, positionKey, read, storage, prose, toolsOpen = false }) {
   const [settings] = useState(() => readReaderSettings(storage));
@@ -17,7 +19,7 @@ export function TextReader({ first, positionKey, read, storage, prose, toolsOpen
   const [wrap, setWrap] = useState(() => readTextWrapPreference(storage, prose));
   const [pages, setPages] = useState([first]);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(null);
   const [seeking, setSeeking] = useState(null);
   const [percent, setPercent] = useState(0);
   // Clear on release too. Native ranges omit change when dragged back to the start.
@@ -28,6 +30,7 @@ export function TextReader({ first, positionKey, read, storage, prose, toolsOpen
   const restoring = useRef(null);
   const pending = useRef(null);
   const request = useRef(null);
+  const wanted = useRef([]);
   const scrolling = useRef(false);
   const [scrollable, setScrollable] = useState(false);
   const start = pages[0].offset;
@@ -50,7 +53,11 @@ export function TextReader({ first, positionKey, read, storage, prose, toolsOpen
     const el = scroller.current;
     const prev = position.current;
     updatePosition();
-    if (error && prev !== position.current) restoring.current = null;
+    if (error && prev !== position.current) {
+      restoring.current = null;
+      // Who reads on here is not taken elsewhere later.
+      if (wanted.current[0] === 'seek') setError(null);
+    }
     if (scrolling.current && hasMore && !error && !request.current && position.current > prev &&
         el.scrollHeight > 2 * el.clientHeight && el.scrollTop + 1.75 * el.clientHeight >= el.scrollHeight) {
       load('after');
@@ -82,7 +89,7 @@ export function TextReader({ first, positionKey, read, storage, prose, toolsOpen
     const ctrl = new AbortController();
     request.current = ctrl;
     setBusy(true);
-    setError('');
+    wanted.current = [direction, target];
     try {
       const readRange = (at, length) => read(at, length, ctrl.signal);
       // A replacement log can have the same size and identical lines at the seam.
@@ -104,6 +111,7 @@ export function TextReader({ first, positionKey, read, storage, prose, toolsOpen
         page = await readTextRange(readRange, tail, page.size, page.size, true);
       }
       if (ctrl.signal.aborted) return;
+      setError(null);
       const el = scroller.current;
       scrolling.current = false;
       if (before || after) {
@@ -119,10 +127,7 @@ export function TextReader({ first, positionKey, read, storage, prose, toolsOpen
         setPages([page]);
       }
     } catch (err) {
-      if (!ctrl.signal.aborted) {
-        setError(err?.code === 'not_found' ? 'This file is no longer available.'
-          : plainErrorMessage(err, 'Could not load more text. Try again.'));
-      }
+      if (!ctrl.signal.aborted) setError(err);
     } finally {
       if (request.current === ctrl) {
         request.current = null;
@@ -131,6 +136,8 @@ export function TextReader({ first, positionKey, read, storage, prose, toolsOpen
       }
     }
   }
+
+  useAskAgain(error?.code && isSilence(error) ? error : null, () => load(...wanted.current));
 
   function seek(value, refreshEnd = false) {
     restoring.current = null;
@@ -143,7 +150,6 @@ export function TextReader({ first, positionKey, read, storage, prose, toolsOpen
     }
     if (!error && !refreshEnd && value * total >= start && value * total <= end) {
       setSeeking(null);
-      setError('');
       scrollToPosition(value);
     } else load('seek', value);
   }
@@ -298,7 +304,8 @@ export function TextReader({ first, positionKey, read, storage, prose, toolsOpen
         </button>
       </div>` : null}
     </div>
-    ${error ? html`<div class="reader-error" role="alert" tabindex="0">${error}</div>` : null}
+    ${error ? html`<div class="reader-error" role="alert" tabindex="0">${error.code === 'not_found' ? 'This file is no longer available.'
+      : plainErrorMessage(error, 'Could not load more text. Try again.')}</div>` : null}
     ${scrollable
       ? html`
           <div class="viewer-text-bar">

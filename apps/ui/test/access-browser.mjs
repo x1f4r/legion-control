@@ -454,6 +454,8 @@ for (const [hash, shape, there] of [
   ['#/settings/custom-tools', PHONE, '.manage .list'],
   ['#/settings/checkup', DESK, '.manage .list'],
   ['#/settings/update', PHONE, '.manage .list'],
+  ['#/actions/copy', PHONE, '.action-form'],
+  ['#/actions/sleep', DESK, '.picker .row'],
 ]) {
   accessTest(`a device that is cut off from the start: ${hash}, ${shape === DESK ? 'wide' : 'phone'}`, shape, async (page, open) => {
     await page.addInitScript(() => {
@@ -474,6 +476,50 @@ for (const [hash, shape, there] of [
     await said.first().waitFor({ state: 'hidden', timeout: 20_000 });
   });
 }
+
+accessTest('a file that did not come opens when its machine is back, and then says nothing of it', PHONE, async (page, open) => {
+  const gate = (kind) =>
+    page.evaluate((how) => {
+      window.__LEGION_MOCK_CALL_GATE__ = async ({ tool }) => {
+        if (how === 'lost') throw { code: 'unreachable', message: 'Could not reach the server.', hint: null, machine: null };
+        if (how === 'slow' && tool === 'fs.read') await new Promise(() => {});
+      };
+    }, kind);
+  const show = (name) =>
+    page.evaluate((file) => {
+      window.location.hash = `#/files/tower/~%2FFormats?view=~%2FFormats%2F${file}`;
+    }, name);
+  const viewer = page.locator('.viewer');
+  await open('#/files/tower/~%2FFormats', 'multi,formats');
+  await page.locator('[data-entry-path]').first().waitFor();
+  await gate('lost');
+  // Without an extension, only its contents tell that it is text.
+  await show('README');
+  await viewer.getByText(/reach(ed)? .*right now/).waitFor();
+  await gate('');
+  await viewer.locator('.viewer-text').waitFor({ timeout: 20_000 });
+  await gate('slow');
+  await show('installer.apk');
+  await viewer.getByText('installer.apk').first().waitFor();
+  await show('README');
+  await viewer.getByText('Loading…').waitFor();
+});
+
+accessTest('sending offers no machine as on while none is heard', DESK, async (page, open) => {
+  await open('#/files/pi/~%2FDocuments', 'multi');
+  await page.locator('[data-entry-path]').first().waitFor();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = async () => {
+      throw { code: 'unreachable', message: 'Could not reach the server.', hint: null, machine: null };
+    };
+  });
+  await page.locator('.cut-bar').waitFor({ timeout: 20_000 });
+  await page.locator('[data-entry-path]').first().click({ button: 'right' });
+  await page.getByText('Send to', { exact: false }).first().click();
+  const sheet = page.locator('.sheet');
+  await sheet.getByText('Not reachable').first().waitFor();
+  assert.equal(await sheet.locator('.dot:not(.off)').count(), 0);
+});
 
 accessTest('a service goes on starting while the person looks elsewhere', DESK, async (page, open) => {
   await open('#/machines/tower/services', 'multi');

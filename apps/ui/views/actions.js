@@ -7,13 +7,14 @@ import { formatMachineStatusPhrase } from '../lib/activity.js';
 import { machineDot } from '../lib/fleet.js';
 import { routeHref } from '../lib/route.js';
 import { mayWake } from '../lib/wake.js';
-import { MachineName, Notice } from './common.js';
+import { CutOff, MachineName, Notice, useCutOff } from './common.js';
 import { JumpPage } from './jump.js';
-import { ToolDetail, ToolsView } from './tools.js';
+import { NoTools, ToolDetail, ToolsView } from './tools.js';
 
 /** The machines an action can run on. `hrefFor` makes a row a link, otherwise it calls `onPick`. */
 function MachinePicker({ machines, hrefFor = null, onPick, emptyText }) {
-  if (machines.length === 0) return html`<div class="empty">${emptyText}</div>`;
+  const cutOff = useCutOff();
+  if (machines.length === 0) return cutOff ? html`<${CutOff} />` : html`<div class="empty">${emptyText}</div>`;
   return html`
     <div class="list picker">
       ${machines.map((m) => {
@@ -102,7 +103,9 @@ function ActionDetail({
     `;
   }
 
-  if (!action.spec) return html`<div class="empty">That action is not available here.</div>`;
+  if (!action.spec) {
+    return html`<${NoTools} machines=${machines} onEnsureAwake=${onEnsureAwake}>That action is not available here.<//>`;
+  }
 
   if (action.pick && !picked) {
     return html`

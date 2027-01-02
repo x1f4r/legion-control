@@ -920,6 +920,7 @@ export function ActivityView({
   const again = silent.filter((name) => canAskAgain(answers[name].error));
   useAskAgain(answers[again[0]]?.error, () => load(again));
   const saidWhy = Boolean(useCutOff());
+  // Said in place of the list, which the line above asks for again.
   const nothingCame = silent.length > 0 && silent.length === targetNames.length && !everything?.length;
   const hasOlder = depth < LIST_LIMITS.length - 1 && targetNames.some((name) => answers[name]?.truncated);
   const filterInput = html`
@@ -958,7 +959,7 @@ export function ActivityView({
       ${actionNotice}
       ${!wide && canFilter ? html`<div class="act-filter">${filterInput}</div>` : null}
       ${nothingCame
-        ? html`<${UnreadNotice} error=${answers[again[0] || silent[0]].error} onRetry=${() => load(again)} alone=${true} />`
+        ? html`<${UnreadNotice} error=${answers[again[0] || silent[0]].error} onRetry=${() => load(again)} onAsk=${() => {}} alone=${true} />`
         : html`
             <${ActivityGroups}
               jobs=${shownJobs}

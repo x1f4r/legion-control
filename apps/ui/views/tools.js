@@ -1,11 +1,12 @@
 // All tools (technical mode) and the form that runs one tool, which Actions and Settings share.
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
-import { callOffWork, CodeText, Notice, ResultView, useWaitingWork } from './common.js';
+import { callOffWork, CodeText, MachineAway, Notice, ResultView, useWaitingWork } from './common.js';
 import { sayLate } from './kept.js';
 import { SplitView } from './split-view.js';
 import { baseFileName, parentFilePath } from '../lib/files.js';
 import { parseTransferTarget } from '../lib/folder-changes.js';
+import { isOn } from '../lib/fleet.js';
 import { splitFirstSentence } from '../lib/format.js';
 import { toolDisplayName } from '../lib/manage.js';
 import { routeHref } from '../lib/route.js';
@@ -174,6 +175,12 @@ function FieldInput({ field, value, onChange, errors, path = field.name, idPrefi
       ${said}
     </div>
   `;
+}
+
+/** Where no tool is known: the machine that would say which there are is not heard, or there is none. */
+export function NoTools({ machines = [], children, ...rest }) {
+  const here = machines.find((m) => m.thisNode);
+  return here && !isOn(here) ? html`<${MachineAway} machine=${here} ...${rest} />` : html`<div class="empty">${children}</div>`;
 }
 
 /** What is added to the name of a machine that is not simply on. */
@@ -724,7 +731,7 @@ export function ToolsView({
         ${!hideFirstLabel ? searchInputEl : null}
 
         ${totalTools === 0
-          ? html`<div class="empty">No tools available.</div>`
+          ? html`<${NoTools} machines=${snapshot?.machines} onEnsureAwake=${onEnsureAwake}>No tools available.<//>`
           : groups.length === 0
             ? html`<div class="empty" role="status">Nothing found.</div>`
             : groups.map(

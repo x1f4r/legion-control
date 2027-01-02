@@ -22,6 +22,7 @@ import {
 import { isAnswerLost } from '../lib/errors.js';
 import { isFileNotFoundError } from '../lib/path-change.js';
 import { sendWithinMachine } from '../lib/files-local.js';
+import { isOn } from '../lib/fleet.js';
 import { formatBytes, formatRelativeTime, primaryDisk } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { mayWake } from '../lib/wake.js';
@@ -565,7 +566,7 @@ export function SendToSheet({
   });
   const destinations = ready.map((m) =>
     destination(m.name, {
-      lead: html`<span class="dot" aria-hidden="true"></span>`,
+      lead: html`<span class=${isOn(m) ? 'dot' : 'dot off'} aria-hidden="true"></span>`,
       title: m.name,
       sub:
         m.name === sourceMachine
@@ -573,7 +574,7 @@ export function SendToSheet({
           : m.isLocalComputer && m.name !== 'This computer'
             ? 'This computer'
             : '',
-      fact: freeDiskPhrase(m),
+      fact: isOn(m) ? freeDiskPhrase(m) : 'Not reachable',
     }),
   );
   if (caps?.hasDownload && files.length > 0 && effectiveMode !== 'move') {

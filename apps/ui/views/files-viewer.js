@@ -305,7 +305,7 @@ export function FilesViewer({
   if (failure) unread = isSilence(failure) && !(managedAudio && mediaError) ? failure : null;
   else if (unreadRef.current?.key === fileKey && (isUnknown || mediaLoading || isTextLoading)) {
     unread = unreadRef.current.error;
-  }
+  } else unreadRef.current = null;
   useAskAgain(unread, () => {
     unreadRef.current = { key: fileKey, error: unread };
     askAnew();
@@ -1195,7 +1195,7 @@ export function FilesViewer({
         })
         .catch((err) => {
           if (ctrl.signal.aborted || activeFileKeyRef.current !== targetKey) return;
-          setTextState(isExtensionlessProbe ? { key: targetKey, binary: true } : { key: targetKey, error: err });
+          setTextState(isExtensionlessProbe && !isSilence(err) ? { key: targetKey, binary: true } : { key: targetKey, error: err });
         });
     } else if (skipMediaPlayer) {
       // Known-unplayable formats (e.g. WMA, MIDI, AVI, WMV, FLV, RM) skip mounting a player

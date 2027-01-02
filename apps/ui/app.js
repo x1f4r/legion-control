@@ -2712,7 +2712,8 @@ function App() {
     return refreshFleet(nodeInfoRef.current, { forceOffline: true });
   }, [refreshFleet, triggerLearnInBackground]);
   const cutOff = isCutOff(fleetError);
-  useAskAgain(cutOff ? fleetError : null, () => refreshFleet(nodeInfoRef.current, { background: true }));
+  // Also with Refresh set to Manual: an answer that was lost is not for the person to ask for again.
+  useAskAgain(cutOff || machines.some((m) => m.unanswered) ? {} : null, () => refreshFleet(nodeInfoRef.current, { background: true }));
 
   const handlePullRefresh = useCallback(async () => {
     if (typeof screenRefreshRef.current === 'function') {
