@@ -12,6 +12,10 @@ import { createUploads, pickFiles } from './uploads.js';
 const TOKEN_KEY = 'legion.token';
 const DOOR_KEY = 'legion.door';
 const DEFAULT_NETWORK_RETRY_DELAY_MS = 150;
+// How long the door may take to say who is signed in: where something is known to show without it,
+// and where nothing is. A machine that is switched off refuses nothing, and the browser waits minutes.
+const KNOWN_TIMEOUT_MS = 6_000;
+const START_TIMEOUT_MS = 20_000;
 // What a proxy such as Tailscale Serve answers while `legion serve` is not running.
 const DOOR_IS_DOWN = new Set([502, 503, 504]);
 
@@ -337,10 +341,11 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
     };
   }
 
-  async function fetchHealth() {
+  async function fetchHealth(signal) {
     try {
       const res = await fetchOnceOrRetry('/v1/health', {
         headers: { Accept: 'application/json' },
+        signal,
       });
       if (!res.ok) return null;
       const health = await res.json();
@@ -525,6 +530,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
           Authorization: `Bearer ${current}`,
           Accept: 'application/json',
         },
+        signal: AbortSignal.timeout(START_TIMEOUT_MS),
       });
     } catch {
       throw {
@@ -599,11 +605,15 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
   /** Who `bearer` is here. Only the token this browser holds may stand on what was known of it. */
   async function connect(bearer) {
     const isHeld = () => bearer === (token || readToken());
-    const asked = fetchHealth();
+    const signal = AbortSignal.timeout(isHeld() && readLastNode() ? KNOWN_TIMEOUT_MS : START_TIMEOUT_MS);
+    const asked = fetchHealth(signal);
     if (!bearer) {
       return { ready: false, nodes: [], needs: 'token', health: await asked };
     }
-    const calls = Promise.all([callAs(bearer, 'meta.whoami'), callAs(bearer, 'meta.version').catch(() => null)]);
+    const calls = Promise.all([
+      callAs(bearer, 'meta.whoami', {}, { signal }),
+      callAs(bearer, 'meta.version', {}, { signal }).catch(() => null),
+    ]);
     calls.catch(() => {});
     const health = await asked;
     try {

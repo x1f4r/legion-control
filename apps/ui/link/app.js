@@ -13,6 +13,8 @@ import { connectDesktopShell, createJobWatch, startedJobs } from '../lib/desktop
 import { parseRoute } from '../lib/route.js';
 
 const CAPABILITY_TOOLS = new Set(['meta.version', 'meta.whoami', 'meta.tools']);
+// How long the first machine may take to say who this device is there. All the others wait for it.
+const WHOAMI_TIMEOUT_MS = 6_000;
 
 function tauriCore() {
   const tauri = typeof window !== 'undefined' ? window.__TAURI__ : null;
@@ -68,6 +70,16 @@ function normalizeError(err) {
     machine: null,
     details: null,
   };
+}
+
+/** Stops waiting for `answer` after a while. It still counts for the next call when it comes late. */
+function inTime(answer) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    const error = { code: 'timeout', message: 'The machine did not answer in time.' };
+    timer = setTimeout(reject, WHOAMI_TIMEOUT_MS, error);
+  });
+  return Promise.race([answer, late]).finally(() => clearTimeout(timer));
 }
 
 function randomCallPrefix() {
@@ -1383,8 +1395,8 @@ export function createAppLink() {
 
       try {
         const [whoami, version] = await Promise.all([
-          call('meta.whoami', {}, { on: probeTarget }),
-          call('meta.version', {}, { on: probeTarget }).catch(() => null),
+          inTime(call('meta.whoami', {}, { on: probeTarget })),
+          inTime(call('meta.version', {}, { on: probeTarget })).catch(() => null),
         ]);
         const latestRaw = await stillFirst(base);
         if (!latestRaw) return state();
