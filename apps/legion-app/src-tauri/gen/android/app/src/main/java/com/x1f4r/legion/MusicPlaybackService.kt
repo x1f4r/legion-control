@@ -165,6 +165,10 @@ class MusicPlaybackService : MediaSessionService() {
 
     override fun setPlayWhenReady(playWhenReady: Boolean) = setWantsPlay(playWhenReady)
 
+    override fun seekTo(positionMs: Long) = seekTrack(positionMs)
+
+    override fun seekToDefaultPosition() = seekTrack(0L)
+
     override fun seekToNext() {
       skipNext()
     }
@@ -195,7 +199,7 @@ class MusicPlaybackService : MediaSessionService() {
           .put("playWhenReady", exoPlayer.playWhenReady)
           .put("positionMs", exoPlayer.currentPosition.coerceAtLeast(0L)),
       )
-      if (playbackState == Player.STATE_ENDED && loaded && !isLoadingTrack) {
+      if (playbackState == Player.STATE_ENDED && loaded && !isLoadingTrack && activeError == null) {
         handleTrackEnded()
         return
       }
@@ -251,6 +255,8 @@ class MusicPlaybackService : MediaSessionService() {
     }
 
     override fun onPlayerError(error: PlaybackException) {
+      // Of the last song, whose address was given up for the one that loads.
+      if (isLoadingTrack) return
       val failedUrl = activeUrl.orEmpty()
       val failedMachine = queue.machine
       val failedPath = queue.currentTrack()?.path.orEmpty()
@@ -264,9 +270,9 @@ class MusicPlaybackService : MediaSessionService() {
       )
 
       // Stop immediately; never loop on a broken stream.
+      playWhenLoaded = exoPlayer.playWhenReady
       exoPlayer.playWhenReady = false
       exoPlayer.stop()
-      isLoadingTrack = false
       cancelPositionTicker()
 
       ioPool.execute {
@@ -471,7 +477,7 @@ class MusicPlaybackService : MediaSessionService() {
         "seek" -> {
           if (!loaded) return@runOnMainSync
           val posMs = params.optLong("positionMs", 0L).coerceAtLeast(0L)
-          if (isLoadingTrack) positionWhenLoaded = posMs else exoPlayer.seekTo(posMs)
+          seekTrack(posMs)
           syncTimersAndState(includeCover = false)
         }
         "speed" -> {
@@ -594,7 +600,11 @@ class MusicPlaybackService : MediaSessionService() {
   }
 
   private fun wantsPlay(): Boolean =
-    if (isLoadingTrack) playWhenLoaded else exoPlayer.playWhenReady
+    if (isLoadingTrack || activeError != null) playWhenLoaded else exoPlayer.playWhenReady
+
+  private fun seekTrack(positionMs: Long) {
+    if (isLoadingTrack) positionWhenLoaded = positionMs else exoPlayer.seekTo(positionMs)
+  }
 
   private fun setWantsPlay(play: Boolean) {
     if (isLoadingTrack) {
@@ -626,7 +636,7 @@ class MusicPlaybackService : MediaSessionService() {
     val posMs = if (isLoadingTrack) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
     when (val decision = queue.resolvePrevAction(posMs)) {
       is MusicQueueState.PrevDecision.Restart -> {
-        exoPlayer.seekTo(0L)
+        seekTrack(0L)
         syncTimersAndState(includeCover = false)
       }
       is MusicQueueState.PrevDecision.Previous -> {
