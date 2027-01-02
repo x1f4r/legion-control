@@ -329,7 +329,8 @@
   font-size: var(--text-sub);
 }
 
-@container shell (max-width: 519px) {
+/* A phone, or a page beside its list in a narrow window. */
+@container shell ((max-width: 519px) or ((min-width: 820px) and (max-width: 999px))) {
   .item-wrap {
     padding-bottom: 6px;
   }
