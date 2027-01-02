@@ -180,6 +180,9 @@ function formatMachineWork(machine) {
  */
 export function formatMachineRowState(machine, nowMs = Date.now(), { wakePending = false, seenAt = null } = {}) {
   if (!machine) return '';
+  if (isAsking(machine) && machine.unanswered) {
+    return machine.lastSeenAt ? `Last seen ${formatRelativeTime(machine.lastSeenAt, nowMs)}` : '';
+  }
   if (isAsking(machine)) return 'Checking…';
   if (!machine.reachable) {
     if (wakePending) return 'Waking…';
@@ -195,7 +198,7 @@ export function formatMachineRowState(machine, nowMs = Date.now(), { wakePending
 /** The state beside a machine's own title: "Busy, on for 11 hours", "Off, last on 14 days ago". */
 export function formatMachineStateLine(machine, nowMs = Date.now(), { wakePending = false } = {}) {
   if (!machine) return '';
-  if (isAsking(machine)) return 'Checking…';
+  if (isAsking(machine)) return machine.unanswered ? 'Not reachable' : 'Checking…';
   if (!machine.reachable) {
     if (wakePending) return 'Waking…';
     if (machineRefused(machine)) return 'No access';

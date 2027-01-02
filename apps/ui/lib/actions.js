@@ -155,7 +155,7 @@ export function jumpIndex({
     go(`m:${m.name}`, m.name, 'machines', { section: 'machines', machine: m.name }, {
       group: 'Machines',
       home: true,
-      detail: m.reachable ? '' : asking ? 'Checking' : machineRefused(m) ? 'No access' : 'Off',
+      detail: m.reachable ? '' : asking ? (m.unanswered ? 'Not reachable' : 'Checking') : machineRefused(m) ? 'No access' : 'Off',
       aliases: 'machine overview',
       dot: m.reachable ? (m.busy ? 'dot busy' : 'dot') : asking ? 'dot asking' : 'dot off',
     });

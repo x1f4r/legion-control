@@ -442,6 +442,20 @@ accessTest('a device that is cut off says so once and calls no machine off', PHO
   assert.equal(await page.locator('.notice').count(), 0);
 });
 
+accessTest('a device that is cut off from the start does not go on checking', PHONE, async (page, open) => {
+  await page.addInitScript(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = async () => {
+      throw { code: 'unreachable', message: 'Could not reach the server.', hint: null, machine: null };
+    };
+  });
+  await open('#/files/pi/~', 'multi');
+  await page.getByText("Can't reach pi right now.").waitFor({ timeout: 20_000 });
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = null;
+  });
+  await page.locator('[data-entry-path]').first().waitFor({ timeout: 20_000 });
+});
+
 accessTest('a service goes on starting while the person looks elsewhere', DESK, async (page, open) => {
   await open('#/machines/tower/services', 'multi');
   const start = page.getByRole('button', { name: 'Start backup-nightly' });

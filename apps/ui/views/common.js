@@ -185,6 +185,7 @@ export function Empty({ title = null, icon = null, children = null, action = nul
 export function MachineAway({ machine, allowedSet, wakePending, technical = false, onEnsureAwake }) {
   const { name, canWake } = machine;
   if (machine.status === 'asking' || machine.asking) {
+    if (machine.unanswered) return html`<${Empty} title=${`Can't reach ${name} right now.`} />`;
     return html`<div class="empty late" role="status">Checking ${name}…</div>`;
   }
   if (wakePending) return html`<${Empty} title=${`${name} is waking up.`}>This can take a few minutes.<//>`;

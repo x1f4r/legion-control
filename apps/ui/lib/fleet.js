@@ -223,6 +223,7 @@ function makeEntry(name, isLocal, listed, prev, { isLocalComputer = false, nodeN
     status: keepLive ? 'answering' : keepOff ? 'offline' : 'asking',
     reachable: keepLive ? true : false,
     asking: !keepLive && !keepOff,
+    unanswered: !keepLive && !keepOff && Boolean(prev?.unanswered),
     fromCache: Boolean(prev?.fromCache && !keepLive),
     reason: keepOff ? prev.reason || null : null,
     error: keepOff ? prev.error || null : null,
@@ -273,7 +274,7 @@ async function runPool(items, concurrency, worker) {
  *    per-machine `sys.info`, `job.list`, and `power.status` calls, each with its own timeout.
  *
  * When no machine answers at all, it is this device that is cut off: every machine keeps its last
- * known state and the refresh fails. In the app, whose calls do not all go through one machine, the
+ * known state, one that never answered is marked `unanswered`, and the refresh fails. In the app, whose calls do not all go through one machine, the
  * others are asked directly when the one that should ask them is silent.
  *
  * `onUpdate` draws the whole interface again, and a refresh has four answers per machine. What a
@@ -468,7 +469,7 @@ export async function refreshFleetProgressive({
       answered();
       return res;
     } catch (err) {
-      if (!isSilence(err) && !isPairingError(err)) answered();
+      if (!isSilence(err)) answered();
       throw err;
     }
   }
@@ -784,6 +785,8 @@ export async function refreshFleetProgressive({
   if (fatalError) throw fatalError;
 
   if (answers === 0) {
+    for (const [name, m] of map) if (m.asking) map.set(name, { ...m, unanswered: true });
+    paint();
     throw {
       code: 'unreachable',
       message: 'No machine can be reached right now.',

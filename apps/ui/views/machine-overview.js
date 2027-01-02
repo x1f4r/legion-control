@@ -1087,7 +1087,7 @@ export function OverviewTab({
 
   const facts = machineFacts(machine, sys, technical);
 
-  if (machine.status === 'asking' || machine.asking) {
+  if ((machine.status === 'asking' || machine.asking) && !machine.unanswered) {
     return html`
       <div class="overview">
         ${wide ? null : html`<p class="ov-status"></p>`}

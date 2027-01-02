@@ -289,6 +289,29 @@ test('in the app, a silent chosen machine does not take the others with it', asy
   assert.deepEqual(states(settled), ['nas offline', 'pi on', 'tower offline']);
 });
 
+test('in the app, a machine that refuses this device has answered', async () => {
+  const refusal = { code: 'denied', message: 'No.', details: { reason: 'device_removed_or_unknown' } };
+  const link = { kind: 'app', call: (tool, args, { on }) => Promise.reject(on === 'pi' ? refusal : silence) };
+  const settled = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines: [known('tower'), known('pi')] });
+  assert.deepEqual(states(settled), ['pi offline', 'tower offline']);
+  assert.equal(settled.machines.find((m) => m.name === 'pi').error, refusal);
+});
+
+test('a machine that never answered is not said to be checked for ever', async () => {
+  const up = new Set();
+  const asked = { name: 'tower', thisNode: true, status: 'asking', reachable: false, asking: true };
+  let last = null;
+  const refresh = () => refreshFleetProgressive({
+    link: partlyUp(up), localNode: 'tower', initialMachines: last?.machines || [asked, { ...asked, name: 'pi', thisNode: false }], onUpdate: (snap) => { last = snap; },
+  });
+  await assert.rejects(refresh());
+  assert.deepEqual(last.machines.map((m) => m.unanswered), [true, true]);
+  await assert.rejects(refresh());
+  assert.deepEqual(last.machines.map((m) => m.unanswered), [true, true]);
+  ['tower', 'pi'].forEach((name) => up.add(name));
+  assert.deepEqual(states(await refresh()), ['nas offline', 'pi on', 'tower on']);
+});
+
 test('a question that gets no answer says nothing about the machine it was about', async () => {
   const link = partlyUp(new Set(['tower', 'pi', 'nas']));
   const call = link.call;

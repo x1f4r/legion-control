@@ -130,6 +130,7 @@ function safeSessionStorage() {
 
 const WAKE_TTL_MS = 120_000;
 const ASK_BEFORE_DRAWING_MS = 30;
+const ONLINE_AGAIN_MS = 60_000;
 const NO_TOOLS = [];
 const PASSIVE_REFRESH_TOOLS = new Set([
   'fleet.list',
@@ -344,6 +345,7 @@ function App() {
   const mainRef = useRef(null);
   const refreshAbortRef = useRef(null);
   const refreshInFlightRef = useRef(false);
+  const onlineAtRef = useRef(0);
   const resumingRef = useRef(false);
   const screenRefreshRef = useRef(null);
   const popStateInterceptorRef = useRef(null);
@@ -1314,7 +1316,8 @@ function App() {
           cachedAt: baseSnap?.cachedAt ?? null,
           forceOffline: Boolean(options.forceOffline),
           checkOffline: settingsRef.current.checkOffline !== false,
-          offlineRecheckMs: options.recheckOffline ? 0 : undefined,
+          // The way to the other machines can come back a little after the network.
+          offlineRecheckMs: Date.now() - onlineAtRef.current < ONLINE_AGAIN_MS ? 0 : undefined,
           signal: ctrl.signal,
           onLocalNodeResolved: handleLocalNodeResolved,
           onUpdate(next) {
@@ -1391,8 +1394,12 @@ function App() {
         cachedSnap = hydrateFleetCache(link.initialFleetCache(), primary.node);
         if (cachedSnap) setSnapshot(cachedSnap);
       } else if (link.kind !== 'mock') {
-        const stored = persistentCache.get('fleet')?.value;
-        cachedSnap = hydrateFleetCache(stored, primary.node);
+        cachedSnap = hydrateFleetCache(persistentCache.get('fleet')?.value, primary.node);
+        // Without it, the machines this device is connected to are all it knows, and all it can ask.
+        if (!cachedSnap && nextState.nodes.length > 1) {
+          const machines = nextState.nodes.map((n) => ({ name: n.node, thisNode: n === primary, isLocalComputer: n.isLocalComputer }));
+          cachedSnap = hydrateFleetCache({ machines }, primary.node);
+        }
         if (cachedSnap) setSnapshot(cachedSnap);
       }
       setBooting(false);
@@ -1860,7 +1867,8 @@ function App() {
     restartPollTimer();
 
     const onOnline = () => {
-      if (checkVisible()) refreshFleet(nodeInfo, { recheckOffline: true });
+      onlineAtRef.current = Date.now();
+      if (checkVisible()) refreshFleet(nodeInfo);
     };
     window.addEventListener('online', onOnline);
     window.addEventListener('focus', onFocus);
@@ -2895,11 +2903,14 @@ function App() {
       const asking = m?.status === 'asking' || m?.asking;
       const cutOff = isCutOff(fleetError);
       const dot = asking ? 'asking' : !m?.reachable || cutOff ? 'off' : m.busy ? 'busy' : '';
-      // Of one that was never asked, the page itself says it.
-      const cutOffWords = asking ? null : 'Not reachable right now';
       return subHeader(route.machine, {
         className: 'with-tabs',
-        fact: m && cutOff ? cutOffWords : m ? formatMachineStateLine(m, Date.now(), { wakePending: wakePendingSet.has(m.name) }) : null,
+        // Of one that never answered, the page itself says it.
+        fact: !m || (cutOff && asking)
+          ? null
+          : cutOff && m.reachable
+            ? 'Not reachable right now'
+            : formatMachineStateLine(m, Date.now(), { wakePending: wakePendingSet.has(m.name) }),
         before: m || !snapshot ? html`<span class=${`dot ${dot}`.trim()} aria-hidden="true"></span>` : null,
         after: html`
           <${PowerButton} machine=${m} />

@@ -13,7 +13,6 @@ import {
 } from '../lib/machine-monitor.js';
 import { machineRefused } from '../lib/activity.js';
 import { isCutOff } from '../lib/errors.js';
-import { formatRelativeTime } from '../lib/format.js';
 import { routeHref } from '../lib/route.js';
 import { formatPairSyncNotice } from '../lib/settings.js';
 import { mayWake } from '../lib/wake.js';
@@ -43,17 +42,13 @@ function byNodeThenName(a, b) {
  * A machine that is on, or being asked. Both have the same shape, so an answer fills the row in
  * and moves nothing.
  */
-function OnRow({ machine, selected, cutOff, showMetrics, samples, windowMs, stepMs, now }) {
+function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now }) {
   const asking = isAskingMachine(machine);
   const figures = asking ? null : machineFigures(machine.sys);
   const look = asking ? null : machineLook(machine.sys, { figures: showMetrics });
   // The words, the dot and the line age together: all three ask how long the last sample counts.
   const newest = samples.length > 0 ? samples[samples.length - 1] : null;
   const old = !asking && newest !== null && !isSampleCurrent(newest, now);
-  const seen = machine.lastSeenAt ? formatRelativeTime(machine.lastSeenAt, now) : '';
-  const words = asking && cutOff
-    ? seen && `Last seen ${seen}`
-    : formatMachineRowState(machine, now, { seenAt: old ? newest.t : null });
   const cls = ['machine', asking ? 'asking' : '', old ? 'old' : '', showMetrics ? '' : 'plain', selected ? 'selected' : '']
     .filter(Boolean)
     .join(' ');
@@ -68,7 +63,7 @@ function OnRow({ machine, selected, cutOff, showMetrics, samples, windowMs, step
         ${look ? html`<span class="machine-look">${look}</span>` : null}
       </span>
       <span class="machine-line">
-        <span class="machine-word">${words}</span>
+        <span class="machine-word">${formatMachineRowState(machine, now, { seenAt: old ? newest.t : null })}</span>
         ${showMetrics && figures
           ? html`
               <span class="machine-figures">
@@ -156,7 +151,6 @@ function FleetRows({
   onLabel,
   offLabel,
   selectedName,
-  cutOff,
   showMetrics,
   refreshMs,
   allowedSet,
@@ -180,7 +174,6 @@ function FleetRows({
                   key=${m.name}
                   machine=${m}
                   selected=${m.name === selectedName}
-                  cutOff=${cutOff}
                   showMetrics=${showMetrics}
                   samples=${series[i]}
                   windowMs=${windowMs}
@@ -371,7 +364,6 @@ export function MachinesView({
                 onLabel=${onLabel}
                 offLabel=${offLabel}
                 selectedName=${wide ? selectedName : null}
-                cutOff=${cutOff}
                 showMetrics=${showMetrics}
                 refreshMs=${(settings?.refreshSeconds || 0) * 1000}
                 allowedSet=${allowedSet}

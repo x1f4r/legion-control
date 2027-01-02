@@ -171,7 +171,8 @@ identical to a working control:
 
 - **Always absent when unavailable (never rendered `disabled`):** all player controls, `.chip-btn`,
   `.seg button`, `.tabs button`, `.filters button`, `.swipe-action`, and `.update-note-dismiss`.
-  Tests fail if a view renders any of these with `disabled`.
+  Tests fail if a view renders any of these with `disabled`. The one exception is Next in the small
+  player: on the last song it stays, disabled, so that Pause does not move under the finger.
 - **Disabled when temporarily unavailable:** standard `.btn` variants and `.bar4 button` (including
   `.viewer-bar .bar4 button`, where `"Open in…"` disables while staging). Every disabled control
   shares the common unavailable look: **45 percent opacity**, `cursor: default`, and no press
