@@ -665,3 +665,25 @@ browserTest('a low window shows what a screen is about', { timeout: 60_000 }, as
     await server.stop();
   }
 });
+
+browserTest('the head of a machine keeps the end of a long name on the smallest phone', async () => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 320, height: 640 } });
+    await page.addInitScript(() => localStorage.setItem('legion.settings.v1', JSON.stringify({ textSize: 'large' })));
+    const name = 'studio-rendering-workstation-north-01';
+    await page.goto(`${server.url}/?mock=longnames#/machines/${name}`);
+    const head = page.locator('.top h1');
+    await head.locator('[data-fn-ready="1"]').waitFor();
+    const lines = await head.locator('.fn-line').allInnerTexts();
+    assert.equal(lines.length, 2);
+    assert.match(lines[0], /^studio-.*…/);
+    assert.match(lines[1], /north-01$/);
+    assert.ok(await head.locator('.fn-line').evaluateAll((els) => els.every((el) => el.scrollWidth <= el.clientWidth)));
+    assert.equal(await head.locator('.fn-slot').getAttribute('title'), name);
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});

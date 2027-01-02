@@ -6,12 +6,14 @@ const open = [];
 // Never the number of an entry an earlier load of the page left behind.
 let lastId = Date.now();
 let leaving = false;
+// The address that took the place of another one while a sheet lay over it, as the next song's does.
+let moved = null;
 
-const shownId = () => window.history.state?.legionDialog || 0;
+const shownId = () => globalThis.window?.history.state?.legionDialog || 0;
 const isOpen = (id) => open.some((d) => d.id === id);
 
 function enter(dialog) {
-  const state = { ...window.history.state, legionDialog: dialog.id };
+  const state = { ...window.history.state, legionDialog: dialog.id, legionBelow: window.location.hash };
   // One sheet straight after another takes over the entry the first one left.
   if (shownId() && !isOpen(shownId())) window.history.replaceState(state, '');
   else window.history.pushState(state, '');
@@ -25,16 +27,33 @@ function leaveStale() {
   window.history.back();
 }
 
+function onHash() {
+  const from = window.history.state?.legionBelow;
+  if (from !== undefined && from !== window.location.hash) moved = { from, to: window.location.hash };
+}
+
+/** What lies below a sheet still has the address from before. */
+function bringDown() {
+  if (moved && window.location.hash === moved.from) {
+    window.history.replaceState(window.history.state, '', moved.to);
+    for (const dialog of open) if (dialog.hash === moved.from) dialog.hash = moved.to;
+  }
+  if (window.history.state?.legionBelow === undefined) moved = null;
+}
+
 function onPop(event) {
+  bringDown();
   const id = shownId();
   const wasLeaving = leaving;
   leaving = false;
+  const above = open.filter((d) => d.id > id && d.hash === window.location.hash);
   if (id && !isOpen(id)) {
     event.stopImmediatePropagation();
+    // Stepped back from a sheet onto what an earlier one left: the sheet closes all the same.
+    if (!wasLeaving) for (const dialog of above.reverse()) dialog.close();
     leaveStale();
     return;
   }
-  const above = open.filter((d) => d.id > id && d.hash === window.location.hash);
   if (above.length === 0) return;
   event.stopImmediatePropagation();
   if (wasLeaving) {
@@ -49,27 +68,54 @@ function onPop(event) {
   }, 50);
 }
 
-/** Gives a sheet its history entry. Returns what to call when it goes. */
-export function openDialog(close) {
-  if (open.length === 0) window.addEventListener('popstate', onPop, true);
-  const dialog = { id: ++lastId, close, hash: '' };
+/**
+ * Gives a sheet its history entry. Returns what to call when it goes. `step`: it is a further page of
+ * something whose own entry someone else keeps, and that one goes with `leaveEntry`.
+ */
+export function openDialog(close, { step = false } = {}) {
+  watchPops();
+  const dialog = { id: ++lastId, close, step, hash: '' };
   enter(dialog);
   open.push(dialog);
   return () => {
-    open.splice(open.indexOf(dialog), 1);
+    if (isOpen(dialog.id)) open.splice(open.indexOf(dialog), 1);
     // What closed the sheet may open the next one, or go to another screen.
     window.setTimeout(leaveStale);
   };
 }
 
+/** The entry of something that lies over a screen and keeps its history itself. */
+export const pushOver = (state) => window.history.pushState({ ...state, legionBelow: window.location.hash }, '');
+
+/** Gives up the entries of the steps on top, and says how many that were. */
+export function dropSteps() {
+  // A step that closed a moment ago may not have left its entry yet.
+  let count = !leaving && shownId() && !isOpen(shownId()) ? 1 : 0;
+  for (let top = open.at(-1); top?.step && (count > 0 || top.id === shownId()); top = open.at(-1)) {
+    open.pop();
+    count += 1;
+  }
+  // The caller goes back over them, in one go with its own entry.
+  if (count > 0) leaving = true;
+  return count;
+}
+
+/** Goes back over `count` entries someone keeps, and over the steps taken on top of them. */
+export const leaveEntry = (count = 1) => window.history.go(-(count + dropSteps()));
+
+function watchPops() {
+  window.addEventListener('popstate', onPop, true);
+  window.addEventListener('hashchange', onHash);
+}
+
 /** Skips entries that sheets left behind. Runs before the app's own listeners. */
 export function watchDialogHistory() {
-  window.addEventListener('popstate', onPop, true);
+  watchPops();
   leaveStale();
 }
 
 /** Goes on once every sheet is closed and its entry is gone, which takes a moment. */
-function afterSheets(go, tries = 40) {
+export function afterSheets(go, tries = 40) {
   if (tries > 0 && (leaving || open.length > 0 || shownId())) window.setTimeout(() => afterSheets(go, tries - 1), 25);
   else go();
 }

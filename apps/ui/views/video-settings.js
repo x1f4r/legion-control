@@ -1,5 +1,6 @@
 import { html, useLayoutEffect } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
+import { leaveEntry, pushOver } from '../lib/history.js';
 import { DOUBLE_TAP_STEPS, formatSpeed, PLAYBACK_SPEEDS } from '../lib/player.js';
 import { Choices, Sheet } from './common.js';
 
@@ -62,29 +63,19 @@ export function VideoSettings({
   page, open, onClose, prefs, update, applyRate, loop, setLoop, sleep, setSleep, dims, tracks,
   pipMode, onTogglePip,
 }) {
-  // Android Back calls WebView.goBack(). Give the entire settings sheet a single
-  // history entry above the viewer (and above full screen, when active).
+  // Android Back calls WebView.goBack(). The sheet has one history entry above the viewer (and above
+  // full screen, when active), and a page of it one more.
   useLayoutEffect(() => {
-    const initialHash = location.hash;
     try {
-      history.pushState({ legionPlaybackSettings: true }, '');
+      pushOver({ legionPlaybackSettings: true });
     } catch {
       return; // Embedded views can disallow pushState. Escape and Close still work.
     }
-    const back = () => onClose();
+    const back = () => history.state?.legionPlaybackSettings || onClose();
     window.addEventListener('popstate', back);
     return () => {
       window.removeEventListener('popstate', back);
-      if (!history.state?.legionPlaybackSettings) return;
-      // Autoplay or media keys can replace the active video while the sheet
-      // is open. Carry that change down to the viewer entry before routing.
-      const hash = location.hash;
-      if (hash !== initialHash) {
-        window.addEventListener('popstate', () => {
-          if (location.hash === initialHash) history.replaceState(history.state, '', hash);
-        }, { capture: true, once: true });
-      }
-      history.back();
+      if (history.state?.legionPlaybackSettings) leaveEntry();
     };
   }, []);
 
@@ -98,7 +89,7 @@ export function VideoSettings({
   `;
   return html`
     <${Sheet} title=${titles[page]} className=${page === 'settings' ? 'video-settings' : 'video-settings subpage'} entry=${false}
-      step=${page === 'settings' ? '' : page} onClose=${onClose}>
+      step=${page === 'settings' ? '' : page} onBack=${() => open('settings')} onClose=${onClose}>
       <div>
         ${page !== 'settings' && html`
           <button type="button" class="btn icon video-settings-close back" aria-label="Back to playback settings"

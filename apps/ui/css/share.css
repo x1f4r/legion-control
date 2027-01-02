@@ -266,7 +266,7 @@
   width: 20px;
   height: 20px;
   box-sizing: border-box;
-  border: 1.5px solid var(--line-strong);
+  border: 1.5px solid var(--control);
   border-radius: 50%;
   transition: border-width var(--quick) ease, border-color var(--quick) ease;
 }

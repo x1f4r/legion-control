@@ -352,7 +352,7 @@
   width: 20px;
   height: 20px;
   margin: 0;
-  border: 1.5px solid var(--line-strong);
+  border: 1.5px solid var(--control);
   border-radius: 50%;
   outline: none;
   cursor: pointer;

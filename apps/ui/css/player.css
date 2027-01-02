@@ -688,7 +688,7 @@ button.video-setting {
   height: 26px;
   padding: 3px;
   border-radius: 13px;
-  background: var(--line-strong);
+  background: var(--control);
   transition: background-color var(--quick) ease;
 }
 

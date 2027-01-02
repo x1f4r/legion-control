@@ -741,7 +741,7 @@ export function Choices({ options, value, onChange, onPick = onChange, ...group 
 
 // Keep the distinguishing suffix visible when a host name needs an ellipsis.
 /** A name as it is read: one written from the right is cut at its own end, on the left. */
-export function readable(name) {
+function readable(name) {
   return /[\u0590-\u08ff\ufb1d-\ufefc]/.test(name) ? html`<bdi class="rtl-name" title=${name}>${name}</bdi>` : name;
 }
 
@@ -760,10 +760,10 @@ let sheetSequence = 0;
 
 /**
  * `entry`: whether Back closes it. False where who opens it keeps the history itself. `step`: the name
- * of what it shows in place of its first page. The button that opens a step has it as `data-step`, and
- * gets the focus back after it.
+ * of what it shows in place of its first page, which Escape and Back leave with `onBack`. The button that
+ * opens a step has it as `data-step`, and gets the focus back after it.
  */
-export function Sheet({ title, onClose, children, className = '', entry = true, step = '' }) {
+export function Sheet({ title, onClose, children, className = '', entry = true, step = '', onBack = null }) {
   const sheetRef = useRef(null);
   const [titleId] = useState(() => `sheet-title-${++sheetSequence}`);
   // The latest onClose, so a parent that re-renders (a screen refreshing underneath) never moves
@@ -771,7 +771,12 @@ export function Sheet({ title, onClose, children, className = '', entry = true, 
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
+  const onBackRef = useRef(null);
+  onBackRef.current = step ? onBack : null;
+  const deep = Boolean(onBackRef.current);
+
   useLayoutEffect(() => (entry ? openDialog(() => onCloseRef.current()) : undefined), []);
+  useLayoutEffect(() => (deep ? openDialog(() => onBackRef.current?.(), { step: !entry }) : undefined), [deep]);
 
   useLayoutEffect(() => {
     const prev = document.activeElement;
@@ -801,7 +806,7 @@ export function Sheet({ title, onClose, children, className = '', entry = true, 
         }
       } else if (e.key === 'Escape') {
         e.preventDefault();
-        onCloseRef.current();
+        (onBackRef.current || onCloseRef.current)();
       }
     };
     window.addEventListener('keydown', onKey);

@@ -86,11 +86,12 @@ import { createWakeController, mayWake, setDefaultWakeController } from './lib/w
 import { ActionsView, FilesDock, FilesView, FilesViewer, loadOtherViews, ManageScreen, SettingsView } from './lazy.js';
 import { createLink } from './link/index.js';
 import { ActivityView } from './views/activity.js';
-import { CutOff, CutOffContext, MachineName, Notice, readable, Sheet, useAskAgain, WakeSheet } from './views/common.js';
+import { CutOff, CutOffContext, MachineName, Notice, Sheet, useAskAgain, WakeSheet } from './views/common.js';
+import { FileNameSingle } from './views/file-name.js';
 import { sayLate } from './views/kept.js';
 import { CommandComposer, mayCommand } from './views/command.js';
 import { MachineTabs, openTab } from './views/machine.js';
-import { goUp, watchDialogHistory } from './lib/history.js';
+import { goUp, leaveEntry, pushOver, watchDialogHistory } from './lib/history.js';
 import { MachinesView } from './views/machines.js';
 import { leaveOverlay } from './views/menu.js';
 import { MiniPlayer } from './views/music-mini.js';
@@ -360,7 +361,7 @@ function App() {
   const closingOverlay = useRef(false);
   function popOverlay() {
     closingOverlay.current = true;
-    window.history.back();
+    leaveEntry();
   }
   const filesSheetHistoryRef = useRef(false);
   const filesSelectHistoryRef = useRef(false);
@@ -1073,7 +1074,7 @@ function App() {
     if (typeof link.installUpdate !== 'function') return null;
     const promptConfirm = () => {
       if (!sheetHistoryRef.current) {
-        window.history.pushState({ legionSheet: true }, '');
+        pushOver({ legionSheet: true });
         sheetHistoryRef.current = true;
       }
       setConfirmRequest({
@@ -1910,7 +1911,7 @@ function App() {
         window.history.back();
       }
     } else if (!sheetHistoryRef.current) {
-      window.history.pushState({ legionSheet: true }, '');
+      pushOver({ legionSheet: true });
       sheetHistoryRef.current = true;
     }
     setConfirmRequest(req);
@@ -2264,11 +2265,7 @@ function App() {
         }
         if (viewerHistoryPushedRef.current) {
           viewerHistoryPushedRef.current = false;
-          if (hadSheet) {
-            window.history.go(-2);
-          } else {
-            window.history.back();
-          }
+          leaveEntry(hadSheet ? 2 : 1);
           return;
         }
         if (hadSheet) {
@@ -2283,7 +2280,7 @@ function App() {
       },
       openSheet(nextSheet) {
         if (!filesSheetHistoryRef.current) {
-          window.history.pushState({ legionFilesSheet: true, legionFolder: history.state?.legionFolder }, '');
+          pushOver({ legionFilesSheet: true, legionFolder: history.state?.legionFolder });
           filesSheetHistoryRef.current = true;
         }
         setFilesSheet(nextSheet);
@@ -2335,7 +2332,7 @@ function App() {
           pops += 1;
         }
         if (pops > 0) {
-          window.history.go(-pops);
+          leaveEntry(pops);
         }
       },
       toggleSelect(path) {
@@ -2860,15 +2857,18 @@ function App() {
     `;
   }
 
-  /** The header of a screen inside a place: back, its name, and what belongs beside it. */
-  function subHeader(title, { fact = null, before = null, after = null, back = goBack, backLabel = 'Back', className = '' } = {}) {
+  /**
+   * The header of a screen inside a place: back, its title, and what belongs beside it. `isName`: the
+   * title is a name that someone gave, so where it is cut its end stays.
+   */
+  function subHeader(title, { isName = false, fact = null, before = null, after = null, back = goBack, backLabel = 'Back', className = '' } = {}) {
     return html`
       <header class=${`top sub ${className}`.trim()} data-tauri-drag-region>
         <button type="button" class="btn icon back" aria-label=${backLabel} onClick=${back}>
           <${Icon} name="back" />
         </button>
         ${before}
-        <h1 data-tauri-drag-region><span data-tauri-drag-region>${typeof title === 'string' ? readable(title) : title}</span>${fact ? html`<small>${fact}</small>` : null}</h1>
+        <h1 aria-label=${isName ? [title, fact].filter(Boolean).join(', ') : undefined} data-tauri-drag-region><span data-tauri-drag-region>${isName ? html`<${FileNameSingle} name=${title} lines=${inFolderTitle && banner ? 1 : 2} data-tauri-drag-region />` : title}</span>${fact ? html`<small>${fact}</small>` : null}</h1>
         ${after}
       </header>
     `;
@@ -2898,7 +2898,7 @@ function App() {
         technical: Boolean(settings.technical),
         homePath: folderChanges.getHome(route.machine),
       });
-      return subHeader(title, { after: inFolderTitle ? banner : null });
+      return subHeader(title, { isName: true, after: inFolderTitle ? banner : null });
     }
     if (route.view === 'search') {
       const { count, machineCount, more } = filesSearchSummary;
@@ -2913,6 +2913,7 @@ function App() {
       const folder = (filesMeta.syncFolders || []).find((f) => f.id === route.syncId);
       const members = folder?.members?.length || 0;
       return subHeader(folder?.name || 'Synced folder', {
+        isName: true,
         fact: members > 0 ? `Kept in sync on ${members} machines` : null,
       });
     }
@@ -2928,6 +2929,7 @@ function App() {
     if (inMachinePhone) {
       const m = selectedMachine;
       return subHeader(route.machine, {
+        isName: true,
         className: 'with-tabs',
         fact: !m || cutOff ? null : formatMachineStateLine(m, Date.now(), { wakePending: wakePendingSet.has(m.name) }),
         before: m || !snapshot ? html`<span class=${machineDot(m)} aria-hidden="true"></span>` : null,
@@ -2952,7 +2954,7 @@ function App() {
       return subHeader('Jump to');
     }
 
-    if (route.section === 'settings') return subHeader(settingsPageTitle(route));
+    if (route.section === 'settings') return subHeader(settingsPageTitle(route), { isName: Boolean(route.item) });
 
     if (route.section === 'activity') {
       if (route.jobId) return subHeader('Activity');
@@ -3055,7 +3057,7 @@ function App() {
     setMusicTransitionFromRect(null);
     if (musicOverlayHistoryRef.current) {
       musicOverlayHistoryRef.current = false;
-      window.history.back();
+      leaveEntry();
     }
   }, []);
 

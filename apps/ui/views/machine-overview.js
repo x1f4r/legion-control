@@ -220,6 +220,14 @@ function ProgramSheet({
   const unverified = !protection && canKill && liveTargets.length === 0;
   const stoppable = !protection && canKill && (asked ? asked.targets.length > 0 : liveTargets.length > 0);
 
+  // Asked straight from the list, there is nothing below the question.
+  const leaveQuestion = () => {
+    if (sending) return;
+    if (startAt === 'confirm') return onClose();
+    setAsked(null);
+    setStep('detail');
+  };
+
   function askToStop() {
     setAsked(stopSnapshot(program));
     setStep('confirm');
@@ -300,7 +308,7 @@ function ProgramSheet({
   if (step === 'confirm' && stoppable && asked) {
     const confirm = stopConfirmText(asked, machine.name);
     return html`
-      <${Sheet} step="confirm" title=${title} onClose=${sending ? () => {} : onClose}>
+      <${Sheet} step="confirm" title=${title} onBack=${startAt === 'confirm' ? null : leaveQuestion} onClose=${sending ? () => {} : onClose}>
         <p>${confirm.question}</p>
         ${error ? html`<${Notice} error=${error} />` : null}
         <div class="actions">
@@ -308,10 +316,7 @@ function ProgramSheet({
             type="button"
             class="btn"
             disabled=${sending}
-            onClick=${() => {
-              setAsked(null);
-              setStep('detail');
-            }}
+            onClick=${leaveQuestion}
           >
             Cancel
           </button>
@@ -525,7 +530,7 @@ function AllProgramsSheet({ procs, sys, sort, sorts, onSort, onOpen, onClose }) 
                     <span class="row-pair">
                       <span class="body">
                         <span class="title proc-title">
-                          <span class="proc-name">${prog.name}</span>
+                          <span class="proc-name" title=${prog.name}>${prog.name}</span>
                           ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
                         </span>
                       </span>
@@ -712,7 +717,7 @@ function ProgramRow({ prog, cols, sort, canSwipeStop, leaving, onOpen }) {
       <span class="row-pair">
         <span class="body">
           <span class="title proc-title">
-            <span class="proc-name">${prog.name}</span>
+            <span class="proc-name" title=${prog.name}>${prog.name}</span>
             ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
           </span>
         </span>

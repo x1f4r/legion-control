@@ -543,6 +543,8 @@ browserTest(
     await page.getByLabel('Playback settings', { exact: true }).click();
     await page.locator('.video-setting', { hasText: 'Speed' }).click();
     await page.evaluate(() => window.history.back());
+    await page.locator('.video-setting[data-step="speed"]').waitFor();
+    await page.evaluate(() => window.history.back());
     await page.locator('.video-settings').waitFor({ state: 'detached' });
     await page.locator('.viewer button[aria-label="Exit full screen"]').waitFor();
 
@@ -3309,6 +3311,8 @@ browserTest('Player: playback settings, timer, keyboard focus and opt-in autopla
     const rate = page.locator('.video-rate input');
     await rate.press('ArrowRight');
     assert.equal(await video.evaluate((v) => v.playbackRate), 1.05);
+    await page.keyboard.press('Escape');
+    await page.locator('.video-setting[data-step="speed"]:focus').waitFor();
     await page.keyboard.press('Escape');
     await gear.waitFor();
     assert.ok(await gear.evaluate((el) => el === document.activeElement));

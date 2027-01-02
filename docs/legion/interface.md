@@ -29,6 +29,10 @@ It is quiet: a screen shows the thing it is about, and the chrome stays out of t
   change use tabular digits. Commit Mono is for what a terminal would print: commands, output and
   code. Machine names, sizes and temperatures are not code.
 - **Separate facts with space or a comma,** not with middle dots. Prefer one fact to three.
+- **A control shows its edge.** The outline of a field, radio, checkbox or switch that is not chosen is
+  `--control`, 3:1 on every ground. Lines that only decorate stay quieter.
+- **A name that is cut keeps its end,** because that is where machines and files differ, and has its
+  full text as `title`.
 - **Radii step with size:** 8 for controls and rows, 12 for groups, 20 for sheets.
 - **Motion answers the person.** Presses answer at once, sheets and menus take 220 ms or less, and
   nothing moves on its own except a live value. Under reduced motion nothing moves.
@@ -59,6 +63,10 @@ the tokens; a colour, size or duration written by hand is a mistake.
   Only what this device may do is listed. `#/actions` shows the same index as a page.
 - **Menus** come from `views/menu.js`: a popover beside its button, a sheet on a phone. Back closes
   them, and what was chosen runs after the menu's own history entry has gone.
+- **A step inside a sheet** (`step` and `onBack` of `Sheet`) has a history entry of its own: Escape,
+  Back and the arrow return to the first page with everything as chosen. Who keeps the entry of such a
+  sheet itself makes it with `pushOver` and leaves it with `leaveEntry`, both from `lib/history.js`:
+  the step goes along, and the next song below the sheet stays.
 - **Scroll** is remembered per place (`scrollPlace` in `lib/route.js`).
 - **The title bar** of a window that draws its own (`data-titlebar="overlay"`) keeps the top
   `--titlebar` clear at the left for the system's buttons. Headers and the rail carry
