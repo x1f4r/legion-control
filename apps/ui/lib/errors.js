@@ -172,21 +172,27 @@ export function isAnswerLost(error) {
 /** How long a screen waits for what it reads. */
 export const READ_MS = 45_000;
 
+/** Said of a change whose answer never came. */
+export const outcomeUnknown = (machine) => `${machine || 'The machine'} stopped answering, so it is not known whether that worked.`;
+
 /** Ends the wait for `machine` after `ms`. The error is `silent`: the machine itself said nothing about time. */
 export async function within(ms, machine, work, signal = null) {
   const abort = new AbortController();
-  signal?.addEventListener('abort', () => abort.abort(), { once: true });
+  const stop = () => abort.abort();
+  if (signal?.aborted) stop();
+  signal?.addEventListener('abort', stop, { once: true });
   let timer = null;
   const end = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      reject({ code: 'timeout', message: `${machine} did not answer in time.`, hint: null, machine, silent: true });
-      abort.abort();
+      reject({ code: 'timeout', message: `${machine || 'The machine'} did not answer in time.`, hint: null, machine: machine || null, silent: true });
+      stop();
     }, ms);
   });
   try {
     return await Promise.race([work(abort.signal), end]);
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
   }
 }
 
@@ -283,6 +289,8 @@ export function formatErrorForDisplay({
   technical = false,
   deviceNoun = 'device',
 } = {}) {
+  // When nobody knows whether it was done, nothing says that it was not.
+  if (error?.unsure) return { heading: error.message, detail: null, machinePrefix: '', canRepair: false };
   const reason = error?.details?.reason;
   const code = String(error?.code || '').toLowerCase();
   const canRepair =

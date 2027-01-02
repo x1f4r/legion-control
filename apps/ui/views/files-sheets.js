@@ -375,7 +375,7 @@ export function SendToSheet({
       failed > 0 && `${which(failed)} ${failed === 1 ? 'was' : 'were'} not ${happened}.`,
     ];
     // A machine that stopped in the middle says only that it did.
-    sayLate(said.filter(Boolean).join(' '), error.code === 'cancelled' ? null : error);
+    sayLate(said.filter(Boolean).join(' '), error.code === 'cancelled' || error.unsure ? null : error);
   }
 
   const isDeviceDest = dest === '__device__';

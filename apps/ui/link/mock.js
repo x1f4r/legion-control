@@ -2136,7 +2136,7 @@ export function createMockLink(mode = '') {
   ]);
 
   async function call(tool, args = {}, options = {}) {
-    const { on, onEvent } = options || {};
+    const { on, onEvent, signal } = options || {};
     if (typeof window !== 'undefined') {
       window.__LEGION_MOCK_LAST_CALL__ = { tool, args, on: on ?? null };
       // Tests that must not depend on what the screen calls next read the recent calls instead.
@@ -2145,7 +2145,12 @@ export function createMockLink(mode = '') {
       if (recent.length > 200) recent.splice(0, recent.length - 200);
       // Tests that must see the screen before a machine answers hold the answer here.
       if (typeof window.__LEGION_MOCK_CALL_GATE__ === 'function') {
-        await window.__LEGION_MOCK_CALL_GATE__({ tool, args, on: on ?? null });
+        const givenUp = new Promise((_, reject) => {
+          const giveUp = () => reject({ code: 'cancelled', message: 'The call was cancelled.', hint: null, machine: null });
+          if (signal?.aborted) giveUp();
+          signal?.addEventListener('abort', giveUp, { once: true });
+        });
+        await Promise.race([window.__LEGION_MOCK_CALL_GATE__({ tool, args, on: on ?? null }), givenUp]);
       }
     }
     if (kind === 'app' && !on && !MOCK_ANY_NODE_TOOLS.has(tool)) {
