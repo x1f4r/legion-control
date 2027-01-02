@@ -587,6 +587,7 @@ export function DeviceTransferRow({
   canControl = false,
   beforeTitle = null,
   afterTitle = null,
+  hasTwin = false,
   onControl,
   onOpen,
   onShowInFolder = null,
@@ -599,6 +600,8 @@ export function DeviceTransferRow({
   const title = formatDeviceTransferTitle(transfer, technical);
   const problem = deviceTransferProblem(transfer, { deviceNoun, technical });
   const from = transfer.direction !== 'upload' && transfer.machine ? `From ${shortName(transfer.machine)}` : '';
+  // Two of one name are told apart by their machine when heard.
+  const spoken = hasTwin && from ? `${title} from ${transfer.machine}` : title;
   const sub = live ? from : st === 'cancelling' ? '' : formatPastTransferLine(transfer, technical);
   const heading = html`
     <${FittedTitle} title=${title} technical=${technical} before=${beforeTitle} after=${afterTitle} />
@@ -609,7 +612,7 @@ export function DeviceTransferRow({
     const label = reveal ? revealLabel() : '';
     return html`
       <div class="act">
-        <button type="button" class="row" aria-label=${title} title=${title} onClick=${() => onOpen(transfer)}>
+        <button type="button" class="row" aria-label=${`${title}, ${sub}`} title=${title} onClick=${() => onOpen(transfer)}>
           <span class="body">${heading}<span class="sub">${sub}</span></span>
         </button>
         ${reveal
@@ -618,7 +621,7 @@ export function DeviceTransferRow({
                 <button
                   type="button"
                   class="btn icon"
-                  aria-label=${label}
+                  aria-label=${`${label}, ${spoken}`}
                   title=${label}
                   onClick=${() => onShowInFolder(transfer)}
                 >
@@ -636,7 +639,7 @@ export function DeviceTransferRow({
     <div
       class=${live ? 'act live' : controls ? 'act over' : 'act'}
       role="group"
-      aria-label=${title}
+      aria-label=${spoken}
       title=${title}
     >
       <div class="row">
@@ -655,13 +658,13 @@ export function DeviceTransferRow({
               <button
                 type="button"
                 class="btn icon"
-                aria-label=${`${moving ? 'Pause' : 'Resume'} ${title}`}
+                aria-label=${`${moving ? 'Pause' : 'Resume'} ${spoken}`}
                 title=${moving ? 'Pause' : 'Resume'}
                 onClick=${() => onControl(transfer.id, moving ? 'pause' : 'resume')}
               >
                 <${Icon} name=${moving ? 'pause' : st === 'failed' ? 'refresh' : 'play'} />
               </button>
-              <${ConfirmButton} icon="close" label="Cancel" of=${title} onConfirm=${() => onControl(transfer.id, 'cancel')} />
+              <${ConfirmButton} icon="close" label="Cancel" of=${spoken} onConfirm=${() => onControl(transfer.id, 'cancel')} />
             </span>
           `
         : null}
@@ -712,6 +715,7 @@ export function ActivityGroups({
               ${group.items.map((item, i) => {
                 const beforeTitle = nameOf(group.items[i - 1]);
                 const afterTitle = nameOf(group.items[i + 1]);
+                const hasTwin = group.items.some((other) => other !== item && nameOf(other) === nameOf(item));
                 if (item._transfer) {
                   return html`
                     <${DeviceTransferRow}
@@ -722,6 +726,7 @@ export function ActivityGroups({
                       canControl=${canControlTransfers}
                       beforeTitle=${beforeTitle}
                       afterTitle=${afterTitle}
+                      hasTwin=${hasTwin}
                       onControl=${onControlTransfer}
                       onOpen=${onOpenTransfer}
                       onShowInFolder=${onShowTransferInFolder}
@@ -740,7 +745,7 @@ export function ActivityGroups({
                     canCancel=${canStop(item)}
                     beforeTitle=${beforeTitle}
                     afterTitle=${afterTitle}
-                    hasTwin=${isActiveJob(item) && group.items.some((other) => other !== item && nameOf(other) === nameOf(item))}
+                    hasTwin=${isActiveJob(item) && hasTwin}
                     onStop=${onStopJob}
                   />
                 `;

@@ -1609,7 +1609,7 @@ browserTest(
       await page.locator(doneRow).waitFor();
       const showCalls = () => page.evaluate(() => window.__LEGION_MOCK_SHOW_IN_FOLDER_CALLS__ || []);
       // A visible button at the end of the row.
-      const inlineReveal = page.locator(doneRow).getByRole('button', { name: 'Show in folder', exact: true });
+      const inlineReveal = page.locator(doneRow).getByRole('button', { name: 'Show in folder, Downloaded Tickets.pdf', exact: true });
       await inlineReveal.waitFor();
       assert.equal(await inlineReveal.locator('use').getAttribute('href'), '#i-files');
       const geometry = await inlineReveal.evaluate((btn) => {

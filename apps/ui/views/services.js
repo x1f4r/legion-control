@@ -200,6 +200,9 @@ export function ServicesTab({ machine, away = null, link, allowedSet, technical,
   const shown = !needle
     ? all
     : hits?.services || all.filter(matches);
+  const hasTwin = (svc) => all.some((s) => s !== svc && s.name === svc.name);
+  /** One that exists for the user and for the system says which it is. */
+  const spokenName = (svc) => `${nameOf(svc, technical)}${hasTwin(svc) ? `, ${svc.scope}` : ''}`;
 
   const loadError = listError || hits?.error;
   const failureNotice = (title) =>
@@ -254,7 +257,7 @@ export function ServicesTab({ machine, away = null, link, allowedSet, technical,
                   const state = working
                     ? ACTIONS[busy.tool].doing
                     : STATE_WORDS[svc.state] || svc.state || 'Unknown';
-                  const facts = [state, svc.description, technical || all.some((s) => s !== svc && s.name === svc.name) ? svc.scope : null].filter(Boolean);
+                  const facts = [state, svc.description, technical || hasTwin(svc) ? svc.scope : null].filter(Boolean);
                   return html`
                     <div class="item" key=${key}>
                       <div class="row item-row">
@@ -278,7 +281,7 @@ export function ServicesTab({ machine, away = null, link, allowedSet, technical,
                                       <button
                                         type="button"
                                         class=${svc.state === 'running' ? 'btn small quiet' : 'btn small'}
-                                        aria-label=${`${ACTIONS[main].label} ${nameOf(svc, technical)}`}
+                                        aria-label=${`${ACTIONS[main].label} ${spokenName(svc)}`}
                                         disabled=${Boolean(busy) && !working}
                                         aria-busy=${working ? 'true' : undefined}
                                         onClick=${() => act({ link, on, technical, tool: main, svc })}
@@ -288,7 +291,7 @@ export function ServicesTab({ machine, away = null, link, allowedSet, technical,
                                     `
                                   : null}
                                 <${MoreButton}
-                                  label=${`More for ${nameOf(svc, technical)}`}
+                                  label=${`More for ${spokenName(svc)}`}
                                   onOpen=${(anchor) => setMenu({ anchor, svc, rest })}
                                 />
                               </span>
@@ -315,7 +318,7 @@ export function ServicesTab({ machine, away = null, link, allowedSet, technical,
       ${menu
         ? html`
             <${Menu}
-              title=${nameOf(menu.svc, technical)}
+              title=${spokenName(menu.svc)}
               anchor=${menu.anchor}
               items=${[
                 {
