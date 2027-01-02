@@ -460,7 +460,7 @@ struct Shared(Mutex<State>);
 struct State {
     /// Gone once all was read, or the sender was dropped before its time.
     reader: Option<BoxRead>,
-    /// The sender was shut down.
+    /// Nothing more comes from here: the shutdown of the sender has begun.
     finished: bool,
     /// The node takes nothing any more, whatever is still to be read.
     broke: Option<Ended>,
@@ -558,7 +558,12 @@ impl Future for Broken {
             }
         }
         ready!(self.gone.as_mut().poll(cx));
-        Poll::Ready(self.shared.lock().broke())
+        // Another task may have shut the sender down since, and the node closed the socket for that.
+        let mut state = self.shared.lock();
+        if state.finished && state.broke.is_none() {
+            return Poll::Pending;
+        }
+        Poll::Ready(state.broke())
     }
 }
 
@@ -664,10 +669,12 @@ impl AsyncWrite for Sender {
     /// Only flushes: the end of a direction is a frame, and the node reads on until the socket is
     /// closed.
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // First of all, for the node may close the socket before this task hears that the last bytes
+        // are through.
+        self.shared.lock().finished = true;
         ready!(self.as_mut().poll_flush(cx))?;
         self.over = true;
         self.writer = None;
-        self.shared.lock().finished = true;
         Poll::Ready(Ok(()))
     }
 }
@@ -1243,6 +1250,69 @@ mod tests {
         assert!(early.is_err(), "{early:?}");
         read_the_end(&mut io.recv).await;
         soon(io.broken).await;
+    }
+
+    /// A stream whose node has sent `the end`, and is gone when `gone` comes back.
+    fn with_the_end(writer: BoxWrite, gone: BoxFuture<'static, ()>) -> StreamIo {
+        stream(Box::new(&b"the end"[..]), Bytes::new(), writer, gone)
+    }
+
+    /// The node may have closed the socket because all is well, so nothing is told before the rest
+    /// was read.
+    async fn told_once_all_was_read(mut recv: BoxRead, mut broken: BoxFuture<'static, Ended>) {
+        let early = timeout(Duration::from_millis(50), &mut broken).await;
+        assert!(early.is_err(), "{early:?}");
+        read_the_end(&mut recv).await;
+        assert_eq!(soon(broken).await, Ended::stream(Code::Cut));
+    }
+
+    #[tokio::test]
+    async fn an_own_end_just_before_the_look_at_the_socket_counts() {
+        // All of this happens after the question whether the sender was shut down, and before the
+        // answer that the node is gone.
+        let (hand_over, sender) = oneshot::channel::<BoxWrite>();
+        let gone = Box::pin(async move { sender.await.unwrap().shutdown().await.unwrap() });
+        let io = with_the_end(Box::new(tokio::io::sink()), gone);
+        assert!(hand_over.send(io.send).is_ok());
+        told_once_all_was_read(io.recv, io.broken).await;
+    }
+
+    /// Has its last bytes on the way until it is let go, as a full pipe of Windows.
+    struct Holding(Arc<AtomicBool>);
+
+    impl AsyncWrite for Holding {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.0.load(Ordering::Relaxed) {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_own_end_counts_before_the_last_bytes_are_known_to_be_through() {
+        let let_go = Arc::new(AtomicBool::new(false));
+        let writer = Box::new(Holding(Arc::clone(&let_go)));
+        let mut io = with_the_end(writer, Box::pin(async {}));
+        let mut shutdown = Box::pin(io.send.shutdown());
+        assert!(timeout(Duration::ZERO, &mut shutdown).await.is_err());
+        // The node has them and closed the socket, and the task that writes has yet to hear of it.
+        told_once_all_was_read(io.recv, io.broken).await;
+        let_go.store(true, Ordering::Relaxed);
+        shutdown.await.unwrap();
     }
 
     #[tokio::test]
