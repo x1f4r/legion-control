@@ -175,9 +175,10 @@ test('a row says one plain thing about its machine', () => {
   assert.equal(say({ isLocalComputer: true, name: 'This computer' }), 'Idle');
   assert.equal(say({}, { seenAt: now - 180_000 }), 'Updated 3 min ago');
   const silent = { unanswered: true, lastSeenAt: now - 90_000 };
-  assert.equal(say(silent, { seenAt: now - 38_000 }), 'Updated 38 s ago', 'as the head beside it says');
-  assert.equal(say(silent), 'Updated 2 min ago');
-  assert.equal(say({ unanswered: true }), '');
+  assert.equal(say(silent, { seenAt: now - 38_000 }), 'Not reachable', 'as its head says');
+  assert.equal(say(silent, { seenAt: now - 38_000, saidWhy: true }), 'Updated 38 s ago');
+  assert.equal(say(silent, { saidWhy: true }), 'Updated 2 min ago');
+  assert.equal(say({ unanswered: true }, { saidWhy: true }), '');
   assert.equal(say({ reachable: false, asking: true }), 'Checking…');
   const off = { reachable: false, lastSeenAt: '2026-12-06T12:00:00Z' };
   assert.equal(say(off), '14 days ago');

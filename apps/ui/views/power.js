@@ -4,6 +4,7 @@ import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import { powerChoices } from '../lib/actions.js';
 import { machineRefused } from '../lib/activity.js';
+import { ACTION_TIMEOUT_MS, callWithTimeout } from '../lib/fleet.js';
 import { formatBusyReasonLines } from '../lib/format.js';
 import { formatPendingPower } from '../lib/machine-monitor.js';
 import { describePowerConfirm } from '../lib/schema.js';
@@ -42,7 +43,7 @@ export function powerRequest({ machine, choice, link, onDone }) {
   const { tool, args } = choice;
   const jobs = Array.isArray(machine.jobs) ? machine.jobs : [];
   const copy = describePowerConfirm(tool, machine.name, args, jobs, machine.busyReasons || []);
-  const call = (dry) => link.call(tool, { ...args, dry_run: dry }, { on: machine.name });
+  const call = (more) => callWithTimeout(link, tool, { ...args, ...more }, { on: machine.name }, ACTION_TIMEOUT_MS);
   return {
     title: copy.title,
     summary: copy.summary,
@@ -54,13 +55,13 @@ export function powerRequest({ machine, choice, link, onDone }) {
     effect: 'power',
     confirmLabel: copy.confirmLabel,
     canDryRun: true,
-    onDryRun: () => call(true),
+    onDryRun: () => call({ dry_run: true }),
     async onConfirm() {
-      onDone(await call(false));
+      onDone(await call({ dry_run: false }));
     },
     forceLabel: describePowerConfirm(tool, machine.name, { ...args, into: undefined, force: true }).confirmLabel,
     async onForce() {
-      onDone(await link.call(tool, { ...args, force: true }, { on: machine.name }));
+      onDone(await call({ force: true }));
     },
   };
 }

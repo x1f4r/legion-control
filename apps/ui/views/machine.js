@@ -90,8 +90,9 @@ function MachineActivityTab({
   onRefreshFleet,
 }) {
   const [jobs, setJobs] = useState(null);
+  const [truncated, setTruncated] = useState(false);
   const [error, setError] = useState(null);
-  const [act, actionNotice] = useAction();
+  const [act, actionNotice] = useAction(technical);
   const flightRef = useRef(null);
   const on = machine.name;
   const canCancel = allowedSet ? allowedSet.has('job.cancel') : true;
@@ -114,6 +115,7 @@ function MachineActivityTab({
         ? res.jobs.map((j) => ({ ...j, machine: machine.name }))
         : [];
       setJobs(list);
+      setTruncated(Boolean(res?.truncated));
       setError(null);
       if (onObserveTransferJobs && list.length > 0) {
         onObserveTransferJobs(list);
@@ -188,6 +190,7 @@ function MachineActivityTab({
         onStopJob=${handleStop}
         emptyText=${`Nothing has run on ${machine.name} yet.`}
       />`}
+      ${truncated ? html`<p class="section-note">The latest ${jobs.length}. Older ones are under Activity.</p>` : null}
     </div>
   `;
 }

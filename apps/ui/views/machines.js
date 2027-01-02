@@ -2,7 +2,7 @@
 // floor of its row; a machine that is off has no line.
 
 import { html } from '../vendor/preact-htm.js';
-import { Empty, MachineName, Notice, PassingNote, Trace } from './common.js';
+import { Empty, MachineName, Notice, PassingNote, Trace, useCutOff } from './common.js';
 import {
   formatMachineRowState,
   loadHistory,
@@ -46,6 +46,7 @@ function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now,
   const figures = asking ? null : machineFigures(machine.sys);
   const look = asking ? null : machineLook(machine.sys, { figures: showMetrics });
   const { old, heardAt } = useMachineAge(machine, link);
+  const cutOff = Boolean(useCutOff());
   const cls = ['machine', asking ? 'asking' : '', old ? 'old' : '', showMetrics ? '' : 'plain', selected ? 'selected' : '']
     .filter(Boolean)
     .join(' ');
@@ -60,7 +61,7 @@ function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now,
         ${look ? html`<span class="machine-look">${look}</span>` : null}
       </span>
       <span class="machine-line">
-        <span class="machine-word">${formatMachineRowState(machine, Date.now(), { seenAt: heardAt })}</span>
+        <span class="machine-word">${formatMachineRowState(machine, Date.now(), { seenAt: heardAt, saidWhy: cutOff })}</span>
         ${showMetrics && figures
           ? html`
               <span class="machine-figures">
@@ -185,7 +186,7 @@ function FleetRows({
       : null}
     ${[
       [offLabel, off],
-      [html`<p class="label">No access</p>`, refused],
+      [html`<h2 class="label">No access</h2>`, refused],
     ].map(([label, rows], i) =>
       rows.length > 0
         ? html`
@@ -288,16 +289,16 @@ export function MachinesView({
 
   const onWords = answering > 0 ? `${answering} on` : onMachines.some((m) => !m.unanswered) ? 'Checking' : '';
   const offWords = `${away.length} off`;
-  const legend = showMetrics && onMachines.length > 0 ? html`<${FiguresLegend} />` : null;
+  const legend = showMetrics && onMachines.some((m) => m.sys || !m.unanswered) ? html`<${FiguresLegend} />` : null;
   // In the split view the first section's label sits in the pane's own label row.
   const labelInPane = wide && !hasTopBanner;
   const onLabel = labelInPane
     ? null
     : (wide && onWords) || legend
-      ? html`<p class="label label-row">${wide ? html`<span>${onWords}</span>` : html`<span></span>`}${legend}</p>`
+      ? html`<${wide && onWords ? 'h2' : 'p'} class="label label-row"><span>${wide && onWords}</span>${legend}<//>`
       : null;
   const offLabel =
-    labelInPane && onMachines.length === 0 ? null : html`<p class="label">${wide ? offWords : 'Off'}</p>`;
+    labelInPane && onMachines.length === 0 ? null : html`<h2 class="label">${wide ? offWords : 'Off'}</h2>`;
 
   const listColumn = html`
     <section class="machine-list">
@@ -338,7 +339,7 @@ export function MachinesView({
       ${machines.length === 0
         ? loading
           ? html`<${FleetPlaceholder} />`
-          : html`
+          : error ? null : html`
               <${Empty}
                 action=${{ label: 'Add a machine', href: routeHref({ section: 'settings', page: 'connections' }) }}
               >

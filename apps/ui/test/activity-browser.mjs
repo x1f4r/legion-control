@@ -55,6 +55,7 @@ const link = {
     const job = list.find((j) => j.id === args.id);
     if (tool === 'job.list') return { jobs: list.slice(0, args.limit).map((j) => ({ ...j })), truncated: list.length > args.limit };
     if (!job) throw { code: 'not_found', message: 'No job.', machine: on };
+    if (fx.holdsOn && tool === 'job.cancel') return { id: job.id, state: 'running' };
     if (tool === 'job.cancel') { job.state = 'cancelled'; job.finished = new Date().toISOString(); return { id: job.id }; }
     if (tool === 'job.status') return { ...job, cmd: 'make all' };
     const text = fx.logs[job.id] || '';
@@ -68,8 +69,10 @@ const link = {
     return { content, offset: args.offset, next_offset: next, eof: next >= text.length, truncated: next < text.length };
   },
 };
-const snapshot = { machines: [{ name: 'tower', reachable: true }, { name: 'studio', reachable: true }] };
 function App() {
+  const [machines, setMachines] = useState(fx.machines || [{ name: 'tower', reachable: true }, { name: 'studio', reachable: true }]);
+  fx.setMachines = setMachines;
+  const snapshot = { machines };
   const params = new URLSearchParams(location.search);
   const [sheet, setSheet] = useState(false);
   const [done, setDone] = useState('');
@@ -175,6 +178,43 @@ browserTest('Stop on a row asks once, and only the second press stops it', async
   await build.locator('.state', { hasText: 'Stopped' }).waitFor();
   const cancels = await callsOf(page, 'job.cancel');
   assert.deepEqual(cancels.map((c) => [c.on, c.args.id]), [['tower', 'run']]);
+});
+
+browserTest('two long commands that differ in the middle are told apart, also when one cannot be stopped', async (t) => {
+  const page = await openFixture(t, PHONE, '', () => {
+    window.setup = (fx) => {
+      fx.holdsOn = true;
+      fx.jobs.studio = [];
+      fx.jobs.tower = ['2024', '2025'].map((year) => ({
+        id: year,
+        name: 'rsync',
+        command: `rsync -a --exclude node_modules /home/me/photos/${year}/holiday /mnt/backup-a/photos`,
+        state: 'running',
+        created: new Date().toISOString(),
+      }));
+    };
+  });
+  for (const year of ['2024', '2025']) await page.locator('.act .title', { hasText: year }).waitFor();
+  await page.getByRole('button', { name: /^Stop rsync .*2025/ }).click();
+  await page.waitForTimeout(320);
+  await page.getByRole('button', { name: /2025.*press again/ }).click();
+  const notice = page.locator('.notice');
+  await notice.getByText('It is still running.').waitFor();
+  assert.match(await notice.textContent(), /Could not stop rsync .*2025.* on tower\./);
+});
+
+browserTest('that nothing ran is not said while a machine is still looked for', async (t) => {
+  const page = await openFixture(t, PHONE, '', () => {
+    window.setup = (fx) => {
+      fx.jobs = { tower: [], studio: [] };
+      fx.machines = [{ name: 'tower', reachable: true }, { name: 'studio', reachable: false, asking: true }];
+    };
+  });
+  await page.getByText('Loading activity').waitFor();
+  await page.waitForTimeout(400);
+  assert.equal(await page.getByText('Nothing has run yet').count(), 0);
+  await page.evaluate(() => window.fx.setMachines([{ name: 'tower', reachable: true }, { name: 'studio', reachable: false }]));
+  await page.getByText('Nothing has run yet').waitFor();
 });
 
 browserTest('a machine that does not answer is named, and the rest of the list stays', async (t) => {

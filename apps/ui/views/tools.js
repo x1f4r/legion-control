@@ -516,6 +516,7 @@ export function ToolDetail({
                   setTargetMode(e.target.value);
                   setError(null);
                   setResult(null);
+                  setEvents([]);
                 }}
               >
                 <option value="local">
@@ -668,7 +669,7 @@ export function ToolDetail({
 
       ${events.length > 0
         ? html`
-            <p class="label">Events</p>
+            <h2 class="label">Events</h2>
             <pre class="out wrap">
 ${events.map(
               (evt, i) =>
@@ -737,7 +738,7 @@ export function ToolsView({
             : groups.map(
                 (group, idx) => html`
                   <div key=${group.family}>
-                    ${!(hideFirstLabel && idx === 0) ? html`<p class="label">${group.family}</p>` : null}
+                    ${!(hideFirstLabel && idx === 0) ? html`<h2 class="label">${group.family}</h2>` : null}
                     <div class="list">
                       ${group.tools.map((tool) => {
                         const selected = wide && tool.name === selectedName;

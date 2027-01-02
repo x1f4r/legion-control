@@ -12,6 +12,8 @@ import { createCache } from './lib/cache.js';
 import { createCapabilitiesStore } from './lib/capabilities.js';
 import { isAnswerLost, isCutOff, plainErrorMessage } from './lib/errors.js';
 import {
+  ACTION_TIMEOUT_MS,
+  callWithTimeout,
   hydrateFleetCache,
   machineDot,
   pickShown,
@@ -266,7 +268,7 @@ function ConfirmSheet({ request, technical, onClose, onLateError }) {
                 : null}
               ${commands.length > 0
                 ? html`
-                    <p class="label">Dry run commands</p>
+                    <h3 class="label">Dry run commands</h3>
                     <pre class="out wrap">${commands.join('\n')}</pre>
                   `
                 : !dryResult.would_refuse
@@ -566,12 +568,15 @@ function App() {
     if (clean.length === 0) return;
     let added = false;
     let started = false;
+    // What one toast spoke of, to say once all of it has arrived.
+    const batch = toastSeq === null ? null : { jobs: clean, arrived: 0 };
     for (const job of clean) {
       const key = `${job.machine || ''}:${job.id}`;
       if (!activeTransferJobsRef.current.has(key)) started = true;
       activeTransferJobsRef.current.set(key, {
         ...job,
         toastSeq,
+        batch,
         startedAt: Date.now(),
       });
       if (!seenTransferJobsRef.current.has(key)) {
@@ -758,8 +763,7 @@ function App() {
 
       const statuses = await Promise.all(
         entries.map(([key, job]) =>
-          link
-            .call('job.status', { id: job.id }, { on: job.machine || nodeInfoRef.current?.node })
+          callWithTimeout(link, 'job.status', { id: job.id }, { on: job.machine || nodeInfoRef.current?.node })
             .then((st) => ({ key, job, status: st }))
             // Asking again would not change that answer.
             .catch((err) => ({ key, job, status: ['not_found', 'denied'].includes(err?.code) ? { state: 'unknown' } : null })),
@@ -768,6 +772,7 @@ function App() {
       if (!alive) return;
 
       const failed = [];
+      let arrived = null;
       const completedToastSeqs = new Set();
 
       for (const { key, job, status } of statuses) {
@@ -807,6 +812,7 @@ function App() {
         if (isTerminalJob(status.state)) {
           activeTransferJobsRef.current.delete(key);
           if (job.toastSeq != null) completedToastSeqs.add(job.toastSeq);
+          if (status.state === 'succeeded' && job.batch && ++job.batch.arrived === job.batch.jobs.length) arrived = job.batch.jobs;
           if (!['succeeded', 'cancelled'].includes(status.state)) failed.push({ ...job, state: status.state });
         }
       }
@@ -837,6 +843,10 @@ function App() {
           suppressOnActivity: false,
           ...(onActivity ? {} : { actionLabel: 'Activity', actionHref: '#/activity' }),
         });
+      } else if (arrived && !toastRef.current?.actionLabel && toastRef.current?.tone !== 'error') {
+        const [{ move, label, destMachine }] = arrived;
+        const what = arrived.length > 1 ? `${arrived.length} items` : label || '1 item';
+        showToast(`${move ? 'Moved' : 'Copied'} ${what} to ${destMachine}`, { suppressOnActivity: true });
       }
 
       if (activeTransferJobsRef.current.size > 0 && alive) {
@@ -1747,7 +1757,7 @@ function App() {
           if (alive) await hydrate(next);
           return;
         } catch (err) {
-          const fallback = await link.state();
+          const fallback = await link.state().catch(() => ({ ready: false, nodes: [] }));
           if (alive) {
             setLinkState({ ...fallback, error: err });
             setBooting(false);
@@ -2147,7 +2157,7 @@ function App() {
   const cancelPower = useCallback(
     async (machine) => {
       try {
-        const res = await link.call('power.cancel', {}, { on: machine.name });
+        const res = await callWithTimeout(link, 'power.cancel', {}, { on: machine.name }, ACTION_TIMEOUT_MS);
         if (res?.cancelled === false) {
           showToast(`There was nothing left to cancel on ${machine.name}.`, { tone: 'error' });
         } else {
@@ -2430,6 +2440,7 @@ function App() {
                 technical: Boolean(settingsRef.current?.technical),
                 deviceNoun,
               }),
+          { tone: 'error' },
         );
       }
     },
@@ -2463,6 +2474,7 @@ function App() {
                   technical: Boolean(settingsRef.current?.technical),
                   deviceNoun,
                 }),
+            { tone: 'error' },
           );
           return;
         }
@@ -2860,11 +2872,36 @@ function App() {
     return () => window.removeEventListener('keydown', shortcut);
   }, [canJump, openJump]);
 
+  /** What the screen is called: in its heading, in the title of the window and for who cannot see it. */
+  function namePage() {
+    if (route.section === 'files') {
+      if (route.view === 'folder') {
+        return folderDisplayName(filesMeta.resolvedPath || route.path, {
+          technical: Boolean(settings.technical),
+          homePath: folderChanges.getHome(route.machine),
+        });
+      }
+      if (route.view === 'sync') return syncedFolder?.name || 'Synced folder';
+      return { search: 'Search', favourites: 'Favourites', recent: 'Recent' }[route.view] || 'Files';
+    }
+    if (route.section === 'machines') return route.machine || 'Machines';
+    if (route.section === 'activity') return 'Activity';
+    if (route.section === 'settings') return settingsPageTitle(route);
+    if (route.allTools) return route.tool || 'All tools';
+    return route.action ? findActionById(route.action, tools, allowedSet, nodeInfo?.whoami)?.title || 'Action' : 'Jump to';
+  }
+  const syncedFolder = route.view === 'sync' ? (filesMeta.syncFolders || []).find((f) => f.id === route.syncId) : null;
+  const pageName = namePage();
+  const windowTitle = !booting && linkState?.ready && !pairingOpen ? `${pageName}, Legion` : 'Legion';
+  useLayoutEffect(() => {
+    document.title = windowTitle;
+  }, [windowTitle]);
+
   /** The header of a place: its name, one fact when there is one worth saying, search and settings. */
-  function rootHeader(title, fact = null) {
+  function rootHeader(fact = null) {
     return html`
       <header class="top" data-tauri-drag-region>
-        <h1 data-tauri-drag-region>${title}${fact ? html`<small>${fact}</small>` : null}</h1>
+        <h1 data-tauri-drag-region>${pageName}${fact ? html`<small>${fact}</small>` : null}</h1>
         ${wide
           ? null
           : html`
@@ -2913,13 +2950,7 @@ function App() {
         `,
       });
     }
-    if (route.view === 'folder') {
-      const title = folderDisplayName(filesMeta.resolvedPath || route.path, {
-        technical: Boolean(settings.technical),
-        homePath: folderChanges.getHome(route.machine),
-      });
-      return subHeader(title, { isName: true, after: inFolderTitle ? banner : null });
-    }
+    if (route.view === 'folder') return subHeader(pageName, { isName: true, after: inFolderTitle ? banner : null });
     if (route.view === 'search') {
       const { count, machineCount, more } = filesSearchSummary;
       const where = route.machine
@@ -2927,19 +2958,16 @@ function App() {
         : machineCount > 0
           ? `on ${machineCount} ${machineCount === 1 ? 'machine' : 'machines'}`
           : null;
-      return subHeader('Search', { fact: where && count > 0 ? `${count}${more ? '+' : ''} found ${where}` : null });
+      return subHeader(pageName, { fact: where && count > 0 ? `${count}${more ? '+' : ''} found ${where}` : null });
     }
     if (route.view === 'sync') {
-      const folder = (filesMeta.syncFolders || []).find((f) => f.id === route.syncId);
-      const members = folder?.members?.length || 0;
-      return subHeader(folder?.name || 'Synced folder', {
+      const members = syncedFolder?.members?.length || 0;
+      return subHeader(pageName, {
         isName: true,
         fact: members > 0 ? `Kept in sync on ${members === 1 ? '1 machine' : `${members} machines`}` : null,
       });
     }
-    if (route.view === 'favourites') return subHeader('Favourites');
-    if (route.view === 'recent') return subHeader('Recent');
-    return rootHeader('Files');
+    return route.view === 'home' ? rootHeader() : subHeader(pageName);
   }
 
   function renderHeader() {
@@ -2948,10 +2976,12 @@ function App() {
 
     if (inMachinePhone) {
       const m = selectedMachine;
-      return subHeader(route.machine, {
+      // What is wrong with a machine that is off is what its page is about.
+      const isChecked = !m?.unanswered && (m?.asking || m?.status === 'asking');
+      return subHeader(pageName, {
         isName: true,
         className: 'with-tabs',
-        fact: !m || cutOff ? null : formatMachineStateLine(m, Date.now(), { wakePending: wakePendingSet.has(m.name) }),
+        fact: !cutOff && (m?.reachable || (isChecked && route.tab === 'overview')) ? formatMachineStateLine(m) : null,
         before: m || !snapshot ? html`<span class=${machineDot(m)} aria-hidden="true"></span>` : null,
         after: html`
           <${PowerButton} machine=${m} />
@@ -2963,25 +2993,16 @@ function App() {
     if (route.section === 'actions') {
       if (route.allTools) {
         const spec = route.tool ? (tools || []).find((t) => t.name === route.tool) : null;
-        return subHeader(route.tool || 'All tools', {
+        return subHeader(pageName, {
           after: spec ? html`<span class=${`chip fx ${spec.effect}`}>${spec.effect}</span>` : null,
         });
       }
-      if (route.action) {
-        const act = findActionById(route.action, tools, allowedSet, nodeInfo?.whoami);
-        return subHeader(act ? act.title : 'Action');
-      }
-      return subHeader('Jump to');
+      return subHeader(pageName);
     }
 
-    if (route.section === 'settings') return subHeader(settingsPageTitle(route), { isName: Boolean(route.item) });
-
-    if (route.section === 'activity') {
-      if (route.jobId) return subHeader('Activity');
-      return rootHeader('Activity');
-    }
-
-    return rootHeader('Machines', cutOff ? null : formatMachinesHeaderSubtitle(machines, { cachedAt: snapshot?.cachedAt ?? null }));
+    if (route.section === 'settings') return subHeader(pageName, { isName: Boolean(route.item) });
+    if (route.section === 'activity') return route.jobId ? subHeader(pageName) : rootHeader();
+    return rootHeader(cutOff ? null : formatMachinesHeaderSubtitle(machines, { cachedAt: snapshot?.cachedAt ?? null }));
   }
 
   function renderDock() {
@@ -3304,6 +3325,7 @@ function App() {
                 ${!inFolderTitle && banner}
                 <${ScrollContainer}
                   as="main"
+                  aria-label=${pageName}
                   containerRef=${mainRef}
                   place=${isWideSplitHost ? null : scrollPlace(route)}
                   className=${isPhoneCommand ? 'main command-stream' : isWideSplitHost ? 'main split-host' : 'main'}

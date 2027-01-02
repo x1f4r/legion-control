@@ -116,7 +116,8 @@ function isEmphasisBoundary(graphemes, index, digitRuns) {
 export function splitNameEnding(graphemes) {
   const n = graphemes.length;
   let dotIndex = -1;
-  for (let i = n - 1; i > 0; i -= 1) {
+  // What follows a space is words, or the rest of a command, and no ending.
+  for (let i = n - 1; i > 0 && !RE_SPACE.test(graphemes[i]); i -= 1) {
     if (graphemes[i] === '.') {
       if (i < n - 1) dotIndex = i;
       break;

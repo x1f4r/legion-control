@@ -11,6 +11,9 @@ import {
 export const PING_TIMEOUT_S = 4;
 export const PING_CLIENT_TIMEOUT_MS = 6_000;
 export const DETAIL_TIMEOUT_MS = 5_000;
+/** How long a screen waits for what it reads, and for something it has a machine do. */
+export const READ_TIMEOUT_MS = 15_000;
+export const ACTION_TIMEOUT_MS = 30_000;
 export const MAX_CONCURRENT_PINGS = 8;
 export const OFFLINE_RECHECK_MS = 2 * 60 * 1000;
 /** One heard this lately may only have lost its network for a moment, and is asked every time. */
@@ -732,15 +735,18 @@ export async function refreshFleetProgressive({
     let pingErr = null;
     // Where the list got no answer, this question to the same machine would get none either.
     let silent = asksDirectly && listSilent;
+    const ping = async () => {
+      const res = await ask(
+        'fleet.ping',
+        { machines: [name], timeout_s: pingTimeoutS },
+        { timeoutMs: pingClientTimeoutMs },
+      );
+      const list = Array.isArray(res?.results) ? res.results : [];
+      return list.find((r) => r.machine === name) || list[0] || null;
+    };
     if (!silent) {
       try {
-        const res = await ask(
-          'fleet.ping',
-          { machines: [name], timeout_s: pingTimeoutS },
-          { timeoutMs: pingClientTimeoutMs },
-        );
-        const list = Array.isArray(res?.results) ? res.results : [];
-        pingEntry = list.find((r) => r.machine === name) || list[0] || null;
+        pingEntry = await ping();
       } catch (err) {
         pingErr = err;
         silent = isSilence(err);
@@ -748,10 +754,11 @@ export async function refreshFleetProgressive({
     }
     if (signal?.aborted) return;
     if (silent) {
-      if (!asksDirectly) return;
       const before = listSilent ? answersByThen : answers;
       try {
-        pingEntry = { ...(await ask('meta.version', {}, { on: name })), reachable: true };
+        // One answer can get lost. Where nothing is heard at all, asking twice only takes longer.
+        if (!asksDirectly && answers === 0) throw pingErr;
+        pingEntry = asksDirectly ? { ...(await ask('meta.version', {}, { on: name })), reachable: true } : await ping();
       } catch (err) {
         if (isSilence(err)) {
           unsure.push({ name, before, error: err });
@@ -816,9 +823,11 @@ export async function refreshFleetProgressive({
       details: { reason: 'cut_off' },
     };
   }
-  // Silence says that a machine is off only while another one is heard.
+  // Silence says that a machine is off only where it was asked itself and another one is heard.
+  const lost = new Set();
   for (const { name, before, error } of unsure) {
-    if (answers > before) switchOff(name, error);
+    if (asksDirectly && answers > before) switchOff(name, error);
+    else lost.add(name);
   }
   const hereEntry = here ? map.get(here) : null;
   // This computer itself is never off.
@@ -826,7 +835,7 @@ export async function refreshFleetProgressive({
     ? !hereAnswered && !hereEntry.isLocalComputer
     : hereEntry?.status === 'asking' || hereEntry?.asking;
   if (hereIsOff) switchOff(here, null);
-  markSilent((m) => m.asking);
+  markSilent((m) => m.asking || (m.reachable && lost.has(m.name)));
 
   activeCachedAt = null;
   if (paintTimer !== null) clearTimeout(paintTimer);

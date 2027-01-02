@@ -24,17 +24,20 @@ import {
   transferProgressPct,
 } from '../activity.js';
 
-test('friendlyJobName hides raw commands and preserves meaningful names', () => {
+test('friendlyJobName keeps the name someone gave and else says the command', () => {
   assert.equal(friendlyJobName({ name: 'Photo backup', command: 'rsync -a photos/ nas:' }), 'Photo backup');
   assert.equal(friendlyJobName({ name: 'Build', command: 'cargo build --release' }), 'Build');
   assert.equal(friendlyJobName({ name: 'proj:website:tests', command: 'npm test' }), 'Tests for website');
   assert.equal(friendlyJobName({ project: 'website', task: 'tests' }), 'Tests for website');
   assert.equal(friendlyJobName({ tool: 'power.restart' }), 'Restart');
-  // Auto-generated shell/program names fall back to "Command".
-  assert.equal(friendlyJobName({ name: 'sh', command: 'sh -c "sleep 30"' }), 'Command');
-  assert.equal(friendlyJobName({ name: 'sleep', command: 'sleep 600' }), 'Command');
-  assert.equal(friendlyJobName({ name: 'for', command: 'for i in 1 2 3; do echo tick; done' }), 'Command');
-  assert.equal(friendlyJobName({ command: 'echo hi' }), 'Command');
+  // One without a name of its own is called like its command line, cut where that says least.
+  assert.equal(friendlyJobName({ name: 'sleep', command: 'sleep 600' }), 'sleep 600');
+  assert.equal(friendlyJobName({ command: 'make \\\n  all' }), 'make \\ all');
+  const long = friendlyJobName({ name: 'rsync', command: `rsync -a ${'photos/'.repeat(20)} nas:/volume1/photos/2024` });
+  assert.match(long, /^rsync -a photos.*….*photos\/2024$/);
+  assert.ok(long.length <= 60);
+  assert.equal(friendlyJobName({ name: 'sh' }), 'sh');
+  assert.equal(friendlyJobName({}), 'Command');
 });
 
 test('friendlyJobState uses plain words by default and exit codes in technical mode', () => {

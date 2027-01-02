@@ -542,7 +542,7 @@ for (const [label, viewport] of mockViewports) {
     await p.goto(`${server.url}/?mock`, { waitUntil: 'domcontentloaded' });
     if (label === 'wide') {
       await p.locator('.split-left .split-label-text', { hasText: /^3 on$/ }).waitFor();
-      await p.locator('.split-left p.label', { hasText: /^2 off$/ }).waitFor();
+      await p.locator('.split-left h2.label', { hasText: /^2 off$/ }).waitFor();
     } else {
       await p.getByText('3 are on, 2 are off').waitFor();
     }

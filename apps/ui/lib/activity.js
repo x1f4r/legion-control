@@ -74,10 +74,17 @@ function capitalize(word) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-/**
- * Turns a job or activity record into a plain human title without exposing raw shell commands.
- */
-export function friendlyJobName(job) {
+/** What a command line is called, on one line. What tells two of them apart is often at the end. */
+function shortCommand(text, max) {
+  const line = String(text || '').trim().replace(/\s+/g, ' ');
+  const chars = Array.from(line);
+  if (chars.length <= max) return line;
+  const end = Math.floor(max / 3);
+  return `${chars.slice(0, max - end - 1).join('').trimEnd()}…${chars.slice(-end).join('').trimStart()}`;
+}
+
+/** What a job is called: the name it was given, or else its command line, cut in the middle past `max`. */
+export function friendlyJobName(job, max = 60) {
   if (!job || typeof job !== 'object') return 'Command';
 
   if (job.kind === 'transfer' && typeof job.title === 'string' && job.title.trim()) {
@@ -117,7 +124,7 @@ export function friendlyJobName(job) {
     }
   }
 
-  return 'Command';
+  return shortCommand(job.command, max) || rawName || 'Command';
 }
 
 /**

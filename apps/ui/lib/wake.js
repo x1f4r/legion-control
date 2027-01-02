@@ -7,6 +7,7 @@
 // Work with a `key` (a command line, a tool form) waits at most once and shows where it was started.
 
 import { machineRefused } from './activity.js';
+import { ACTION_TIMEOUT_MS, callWithTimeout } from './fleet.js';
 
 export const WAKE_POLL_INTERVAL_MS = 3_000;
 export const WAKE_TIMEOUT_MS = 180_000;
@@ -199,7 +200,6 @@ export function createWakeController({
         onBackgroundComplete({
           machine: waiter.machineName,
           kind: waiter.kind,
-          label: waiter.label || null,
         });
       }
     } finally {
@@ -223,7 +223,8 @@ export function createWakeController({
     if (entry.finished || entry.phase !== 'waking' || entry.pingInFlight) return;
     entry.pingInFlight = true;
     try {
-      const res = await link.call(
+      const res = await callWithTimeout(
+        link,
         'fleet.ping',
         { machines: [entry.machineName], timeout_s: 3 },
         { on: pickWakeRunner(entry.machineName) },
@@ -273,12 +274,15 @@ export function createWakeController({
     entry.visible = true;
     activeSheetMachine = entry.machineName;
     emit();
+    startEntryTimers(entry);
 
     try {
-      await link.call(
+      await callWithTimeout(
+        link,
         'power.wake',
         { machine: entry.machineName },
         { on: pickWakeRunner(entry.machineName) },
+        ACTION_TIMEOUT_MS,
       );
       if (typeof onWakeSent === 'function') {
         try {
@@ -292,17 +296,13 @@ export function createWakeController({
         if (entry.left) onWakeFailed?.(entry.machineName, err);
         return;
       }
+      stopTimers(entry);
       entry.phase = 'error';
       entry.error = err;
       entry.visible = true;
       showNext();
       emit();
-      return;
     }
-
-    if (entry.finished || entry.phase !== 'waking') return;
-
-    startEntryTimers(entry);
   }
 
   function startEntryTimers(entry) {
@@ -510,7 +510,6 @@ export function createWakeController({
             elapsedS: active.elapsedS,
             error: active.error,
             continueText: then ? `Then: ${then}` : null,
-            waiterCount: active.waiters.length,
           }
         : null,
       wakingMachines,

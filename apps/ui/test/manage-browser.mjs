@@ -427,7 +427,7 @@ manageTest('a clone goes on in the Projects of its machine, with a way to stop i
     window.__LEGION_MOCK_FAIL_TOOLS__ = ['proj.clone'];
   });
   await letAnswer(page);
-  await page.locator('.toast-banner.error', { hasText: 'Cloning atlas-maps did not work.' }).waitFor();
+  await page.locator('.toast-banner.error', { hasText: 'Cloning atlas-maps on tower did not work.' }).waitFor();
   // A wrong address can be put right under the same name.
   await go(page, '#/actions/add-project/tower');
   await button('Clone from an address').click();

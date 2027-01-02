@@ -319,11 +319,10 @@ accessTest('a list with nothing above it stays under its title', DESK, async (pa
 });
 
 accessTest('a machine that refuses this device is never called off', PHONE, async (page, open) => {
-  await open('#/machines/pi', 'none');
-  await page.locator('.top small', { hasText: 'No access' }).waitFor();
-  for (const hash of ['#/machines/pi/services', '#/machines/pi/files', '#/files/pi/~']) {
+  for (const hash of ['#/machines/pi', '#/machines/pi/services', '#/machines/pi/files', '#/files/pi/~']) {
     await open(hash, 'none');
     await page.getByText('pi refused this device.').waitFor();
+    assert.equal(await page.locator('.top small').count(), 0, `${hash} says it once`);
     assert.equal(await page.getByText(/ is off/).count(), 0, hash);
     assert.equal(await page.locator('.power-button, .dock').count(), 0, hash);
   }
@@ -845,6 +844,24 @@ accessTest('a command says only what it will do while it starts and runs', DESK,
   assert.equal(await page.getByRole('button', { name: 'Stop', exact: true }).count(), 0, 'nothing to stop yet');
   await letAnswer(page, 'job.start');
   await page.getByRole('button', { name: /^Follow output of / }).waitFor();
+});
+
+accessTest('a background command whose answer was lost is asked for again, and starts once', DESK, async (page, open) => {
+  await open('#/machines/tower/command');
+  await page.evaluate(() => {
+    window.starts = [];
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool, args, on }) => {
+      if (tool !== 'job.start') return;
+      window.starts.push(args.key);
+      if (window.starts.length === 1) throw { code: 'unreachable', message: 'connection reset', hint: null, machine: on };
+    };
+  });
+  await page.getByLabel('Keep running after I leave').check();
+  await page.getByLabel('Command', { exact: true }).fill('make');
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  await page.getByRole('button', { name: /^Follow output of / }).waitFor();
+  const [first, second, ...more] = await page.evaluate(() => window.starts);
+  assert.ok(first && first === second && more.length === 0, 'one key for both');
 });
 
 accessTest('a tool starts from its fields only, and nothing in it changes while it runs', DESK, async (page, open) => {

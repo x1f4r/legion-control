@@ -7,7 +7,7 @@ import { machineRefused } from '../lib/activity.js';
 import { formatErrorForDisplay } from '../lib/errors.js';
 import { isSilence } from '../lib/fleet.js';
 import { openDialog } from '../lib/history.js';
-import { clampPct, cleanOutput, formatElapsed, meterLevel, tokenizeCode } from '../lib/format.js';
+import { clampPct, cleanOutput, formatElapsed, formatRelativeTime, meterLevel, tokenizeCode } from '../lib/format.js';
 import { classifyRowSwipe } from '../lib/gestures.js';
 import { qrSvgData } from '../lib/qr.js';
 import { buildTraceGeometry, TRACE_WINDOW_MS } from '../lib/machine-monitor.js';
@@ -272,15 +272,17 @@ export function MachineAway({ machine, allowedSet, wakePending, technical = fals
     `;
   }
   const title = `${name} is off.`;
+  const ago = machine.lastSeenAt ? formatRelativeTime(machine.lastSeenAt) : '';
+  const last = ago && ago !== 'just now' ? `Last on ${ago}.` : null;
   if (!canWake) {
     const setUp = { label: 'Set up waking', href: routeHref({ section: 'actions', action: 'add-machine', item: name }) };
-    return html`<${Empty} title=${title} action=${allowedSet?.has('fleet.add') && setUp}>Waking it from here is not set up.<//>`;
+    return html`<${Empty} title=${title} action=${allowedSet?.has('fleet.add') && setUp}>${last} Waking it from here is not set up.<//>`;
   }
   if (allowedSet && !allowedSet.has('power.wake')) {
-    return html`<${Empty} title=${title}>This device is not allowed to wake machines.<//>`;
+    return html`<${Empty} title=${title}>${last} This device is not allowed to wake machines.<//>`;
   }
   const wake = () => onEnsureAwake?.(machine, { kind: 'wake', immediate: true, forgettable: true });
-  return html`<${Empty} title=${title} action=${{ label: `Wake ${name}`, primary: true, onClick: wake }} />`;
+  return html`<${Empty} title=${title} action=${{ label: `Wake ${name}`, primary: true, onClick: wake }}>${last}<//>`;
 }
 
 /**
