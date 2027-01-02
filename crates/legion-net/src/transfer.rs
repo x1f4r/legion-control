@@ -33,12 +33,13 @@ use legion_os::detach::{DetachHandle, DetachOptions, spawn_detached};
 use legion_os::shell::CommandSpec;
 use legion_proto::{Effect, ErrorBody, ErrorCode, EventKind, ToolSpec};
 use legion_tools::job::{self as transfer_job, JobProgress, TransferJobSpec};
+use legion_tools::xfer::error as xfer_error;
 use legion_xfer::blocks::{
     ByteRange, block_len, changed_ranges, hashes_cover, ranges_from, ranges_len,
 };
 use legion_xfer::{
-    CaseCollision, Entry, EntryKind, Hash, IfExists, Manifest, Plan, PlanConflict, PlanOptions,
-    RenamedEntry, SkippedEntry, Timestamp,
+    CaseCollision, Entry, EntryKind, ExcludeMatcher, Hash, IfExists, Manifest, Plan, PlanConflict,
+    PlanOptions, RenamedEntry, SkippedEntry, Timestamp, fold_names,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -2926,6 +2927,8 @@ impl Transfer<'_> {
                 }
             }
             check_not_same_or_subtree(from, to, source_stat, &there, true)?;
+            self.check_not_into_itself(from, to, source_stat, &there)
+                .await?;
         }
         let missing = match there.kind.as_str() {
             "missing" => true,
@@ -3029,6 +3032,62 @@ impl Transfer<'_> {
         if caseless {
             conflicts.extend(hold_back_case_collisions(&mut plan, &listed, &to.machine));
         }
+        let from_tree = Tree {
+            end: from,
+            stat: source_stat,
+            listing: &source,
+        };
+        let to_tree = Tree {
+            end: to,
+            stat: &there,
+            listing: &dest,
+        };
+        self.check_source_is_kept(&from_tree, &to_tree, &plan, args)
+            .await?;
+        // The ways the caller named may lead through a link that gives way to an entry of its name
+        // at the destination, or that a move takes from the source, and then lead to another folder.
+        // So where there may be one, also one that is not listed, both folders are gone by where they
+        // really are.
+        let has_link = |listing: &Manifest| {
+            let mut entries = listing.entries.iter();
+            entries.any(|entry| entry.kind == EntryKind::Symlink)
+        };
+        let ways_may_change = has_link(&dest)
+            || !dest.skipped.is_empty()
+            || (!missing && !args.exclude.is_empty())
+            || (args.move_source && has_link(&source));
+        let really = |end: &End, stat: &StatReply| {
+            let real = stat.resolved_path.as_ref().filter(|_| ways_may_change);
+            let real = real.filter(|path| !path.contains(char::REPLACEMENT_CHARACTER));
+            real.map(|path| end.with_path(path.clone()))
+        };
+        let (real_from, real_to) = (really(from, source_stat), really(to, &there));
+        // What a copy deletes at the destination, or a link it replaces there, may be on a way.
+        let takes = !plan.delete.is_empty()
+            || (if_exists == IfExists::Replace
+                && may_replace_link(&from_tree, &to_tree, &plan, &args.exclude));
+        // A node from before the releases does not say where a folder is. Copies go on with it.
+        let unknown = |real: &Option<End>, stat: &StatReply| {
+            real.is_none() && (args.move_source || (takes && stat.resolved_path.is_some()))
+        };
+        if ways_may_change
+            && let Some((end, ..)) = [(from, &real_from, source_stat), (to, &real_to, &there)]
+                .iter()
+                .find(|(_, real, stat)| unknown(real, stat))
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::InvalidArgs,
+                format!(
+                    "Cannot {} {} to {}: where {} really is cannot be written as text, and a link on the way there may be replaced.",
+                    if args.move_source { "move" } else { "copy" },
+                    from.named(),
+                    to.named(),
+                    end.path
+                ),
+            )
+            .with_hint("Nothing was changed. Rename that folder, or choose another one.")
+            .with_machine(end.machine.clone()));
+        }
         let mut report = TransferReport {
             from: from.named(),
             to: to.named(),
@@ -3091,6 +3150,21 @@ impl Transfer<'_> {
             report.skipped = report.list(skipped);
             return Ok(report);
         }
+        // Of a source named by a link, a move removes the link and leaves the emptied folder.
+        let named = from;
+        let from = real_from.as_ref().unwrap_or(from);
+        let by_link = real_from.is_some() && args.move_source && source_stat.is_symlink;
+        let link = if by_link {
+            let arriving = match if_exists {
+                IfExists::Replace => &source.entries[..],
+                _ => &[],
+            };
+            self.link_to_remove(named, from, to, &there, arriving)
+                .await?
+        } else {
+            None
+        };
+        let to = real_to.as_ref().unwrap_or(to);
         // Removals that make room for an entry about to be sent as another kind go first; what
         // the destination has and the source does not goes only once everything new has arrived,
         // so a transfer that fails half way never leaves a destination with less than it had.
@@ -3384,11 +3458,16 @@ impl Transfer<'_> {
                         from,
                         &dirs,
                         &HashMap::new(),
-                        remove_root,
+                        remove_root && !by_link,
                         None,
                         &mut dir_skipped,
                     )
                     .await?;
+                if remove_root && let Some(link) = &link {
+                    report.source_removed += self
+                        .remove_link(named, link, source_stat, &mut dir_skipped)
+                        .await?;
+                }
                 // Leaving a directory that still holds excluded/skipped entries is expected; only
                 // surface unexpected directory errors when nothing was intentionally left behind.
                 if remove_root {
@@ -3400,6 +3479,204 @@ impl Transfer<'_> {
         report.skipped = report.list(skipped);
         report.renamed = report.list(renamed);
         Ok(report)
+    }
+
+    /// Refuses a plan that would remove or replace a part of its own source, which it can where one
+    /// of the two folders is inside the other. What only adds to the source is let through.
+    async fn check_source_is_kept(
+        &self,
+        from: &Tree<'_>,
+        to: &Tree<'_>,
+        plan: &Plan,
+        args: &TransferArgs,
+    ) -> Result<(), ErrorBody> {
+        let replaces = IfExists::from(args.if_exists) == IfExists::Replace;
+        let found = lost_from_source(from, to, plan, replaces, &args.exclude);
+        let Some(lost) = found.map_err(xfer_error)? else {
+            return Ok(());
+        };
+        let (because, unseen) = (lost.because, lost.unseen);
+        let lost = lost.paths;
+        // Without delete, a file or a link still gives way to what is sent in its place.
+        let folders: HashSet<&str> = to.folders().collect();
+        let replaced = lost
+            .iter()
+            .filter(|path| {
+                plan.send.binary_search(path).is_ok() && !folders.contains(path.as_str())
+            })
+            .count();
+        let (from, to) = (from.end, to.end);
+        let Some(one_machine) = self.one_machine(from, to).await? else {
+            return Ok(());
+        };
+        let instead = if replaced == 0 {
+            ", leave out delete"
+        } else if replaced == lost.len() {
+            ", keep what is there with if_exists=\"skip\" (fs.transfer has it, legion cp does not)"
+        } else {
+            ""
+        };
+        Err(ErrorBody::new(
+            ErrorCode::InvalidArgs,
+            format!(
+                "{} {} to {} would delete or overwrite a part of the source itself: {one_machine}{because}. At the destination that is {}{}{}.",
+                if args.move_source { "Moving" } else { "Copying" },
+                from.named(),
+                to.named(),
+                lost[0],
+                match lost.len() {
+                    1 => String::new(),
+                    count => format!(" and {} more", count - 1),
+                },
+                if unseen {
+                    ", as far as can be told: not all that is there is listed"
+                } else {
+                    ""
+                },
+            ),
+        )
+        .with_hint(format!(
+            "Nothing was changed. Choose another destination{instead}, or exclude the whole folder that lies in the other. A pattern that is only a name leaves out everything of that name, however deep."
+        ))
+        .with_details(json!({
+            "source_entries": lost.iter().take(MOST_LISTED).collect::<Vec<_>>(),
+            "count": lost.len(),
+        }))
+        .with_machine(to.machine.clone()))
+    }
+
+    /// Refuses moving a folder onto or into itself under another name of its machine, whatever is
+    /// excluded: [`check_not_same_or_subtree`] does so for one name.
+    async fn check_not_into_itself(
+        &self,
+        from: &End,
+        to: &End,
+        source: &StatReply,
+        there: &StatReply,
+    ) -> Result<(), ErrorBody> {
+        if from.machine == to.machine || way_down((from, source), (to, there)).is_none() {
+            return Ok(());
+        }
+        let Some(one_machine) = self.one_machine(from, to).await? else {
+            return Ok(());
+        };
+        Err(ErrorBody::new(
+            ErrorCode::InvalidArgs,
+            format!(
+                "Cannot move {} to {}: {one_machine}the destination is the source or inside it.",
+                from.named(),
+                to.named()
+            ),
+        )
+        .with_hint("Choose a destination outside the source directory.")
+        .with_machine(from.machine.clone()))
+    }
+
+    /// Where the link `named` really is, as the folder it is in, that folder's identity and its name,
+    /// asked before anything changes the way to it. None when it is at the destination where one of
+    /// `arriving` has its place, so it is not the caller's any more. Without an identity where a `\`
+    /// may be a letter of a name, as it is on Unix: then another link may be meant.
+    async fn link_to_remove(
+        &self,
+        named: &End,
+        real: &End,
+        to: &End,
+        there: &StatReply,
+        arriving: &[Entry],
+    ) -> Result<Option<(End, Option<FileIdentity>, String)>, ErrorBody> {
+        let unclear = |path: &str| path.contains('\\') && real.path.starts_with('/');
+        if unclear(&named.path) {
+            return Ok(Some((named.clone(), None, String::new())));
+        }
+        let path = named.path.trim_end_matches(['/', '\\']);
+        let name = file_name(path);
+        let above = named.with_path(path[..path.len() - name.len()].to_owned());
+        let stat: StatReply = self
+            .request(&above, json!({"op": "stat", "path": above.path}))
+            .await?;
+        let place = match way_down((to, there), (&above, &stat)) {
+            None => None,
+            Some(None) => return Ok(None),
+            Some(Some(way)) if way.is_empty() => Some(name.to_owned()),
+            Some(Some(way)) => Some(format!("{way}/{name}")),
+        };
+        let names = names_at([stat.case_insensitive], [stat.unicode_normalizing]);
+        let place = place.map(|place| fold_names(&place, names));
+        if arriving
+            .iter()
+            .any(|entry| place.as_ref() == Some(&fold_names(&entry.path, names)))
+        {
+            return Ok(None);
+        }
+        let above = stat.resolved_path.unwrap_or(above.path);
+        let id = stat.file_id.filter(|_| !unclear(&above));
+        Ok(Some((named.with_path(above), id, name.to_owned())))
+    }
+
+    /// Removes the link by which the caller named a source that has been moved, and says how many
+    /// went. What may be another one by now, or does not lead to the source any more, is kept.
+    async fn remove_link(
+        &self,
+        named: &End,
+        (above, id, name): &(End, Option<FileIdentity>, String),
+        source: &StatReply,
+        skipped: &mut Vec<SkippedEntry>,
+    ) -> Result<u64, ErrorBody> {
+        let look = |end: End| async move {
+            let stat = json!({"op": "stat", "path": end.path});
+            self.request::<StatReply>(&end, stat).await
+        };
+        if let Some(id) = id
+            && !above.path.contains(char::REPLACEMENT_CHARACTER)
+        {
+            let folder = look(above.clone()).await?;
+            let link = above.with_path(join(&above.path, name));
+            let now = look(link.clone()).await?;
+            let same_folder = folder.file_id.is_some_and(|now| now.same_file(id));
+            if same_folder && now.kind == "missing" {
+                return Ok(0);
+            }
+            if same_folder && now.is_symlink && now.resolved_path == source.resolved_path {
+                return self
+                    .delete_verified(&link, &[], &HashMap::new(), true, None, skipped)
+                    .await;
+            }
+        }
+        skipped.extend(on(
+            &named.machine,
+            vec![SkippedEntry {
+                path: named.path.clone(),
+                reason: "not removed: it could not be made sure that this is still the link to the source, which was moved".to_owned(),
+            }],
+        ));
+        Ok(0)
+    }
+
+    /// What to say of two names that may lead to one running system: nothing of one and the same
+    /// name, and `None` of two machines. Only asked where the folders' identities already say that
+    /// it is one, which those of two machines can by chance. Every release that reports identities
+    /// reports its boot, too, so one that does not know it is not taken for another machine.
+    async fn one_machine(&self, a: &End, b: &End) -> Result<Option<String>, ErrorBody> {
+        if a.machine == b.machine {
+            return Ok(Some(String::new()));
+        }
+        let mut boots = Vec::new();
+        for end in [a, b] {
+            boots.push(if end.remote {
+                let session = self.fleet.session(self.ctx, &end.machine).await?;
+                session.info().hello.boot_id.clone()
+            } else {
+                self.ctx.boot_id()
+            });
+        }
+        let (a, b) = (&a.machine, &b.machine);
+        Ok(match &boots[..] {
+            [Some(one), Some(other)] if !legion_os::procid::same_boot(one, other) => None,
+            [Some(_), Some(_)] => Some(format!("{a} and {b} are one machine, and ")),
+            _ => Some(format!(
+                "it cannot be told whether {a} and {b} are one machine, and if so "
+            )),
+        })
     }
 
     /// Removes `names` under the destination's root, in batches; says how many went.
@@ -3763,6 +4040,286 @@ struct Round<'a> {
     if_exists: IfExists,
 }
 
+/// The path under which a listing says that it skipped more than it names: the root of it all.
+const NOT_ALL_NAMED: &str = ".";
+
+/// One side of a tree's transfer: where it is, what its root is, and what is in it.
+struct Tree<'a> {
+    end: &'a End,
+    stat: &'a StatReply,
+    listing: &'a Manifest,
+}
+
+impl Tree<'_> {
+    /// Every path the listing names, also what it could not take in, such as a pipe.
+    fn holds(&self, names: FsNameBehavior) -> HashSet<String> {
+        let entries = self.listing.entries.iter().map(|entry| entry.path.as_str());
+        let all = entries.chain(self.skipped());
+        all.map(|path| fold_names(path, names)).collect()
+    }
+
+    fn skipped(&self) -> impl Iterator<Item = &str> {
+        self.listing.skipped.iter().map(|entry| entry.path.as_str())
+    }
+
+    fn folders(&self) -> impl Iterator<Item = &str> {
+        let entries = self.listing.entries.iter();
+        let folders = entries.filter(|entry| entry.kind == EntryKind::Dir);
+        folders.map(|entry| entry.path.as_str())
+    }
+}
+
+/// The root of `path` and the names below it, by the rules of the system it is from.
+fn split_root(path: &str) -> (Vec<&str>, Vec<&str>) {
+    let windows = !path.starts_with('/');
+    let mut root: Vec<&str> = path
+        .split(|c| c == '/' || (windows && c == '\\'))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let names_of_root = if !windows {
+        0
+    } else if path.starts_with(r"\\?\UNC\") {
+        4
+    } else if path.starts_with(r"\\") {
+        // A share, or a drive written as `\\?\C:`.
+        2
+    } else {
+        // A drive, or the `~` of a node that does not say where that is.
+        1
+    };
+    let below = root.split_off(names_of_root.min(root.len()));
+    (root, below)
+}
+
+/// The names that lead from the folder `outer` down to `inner`, none when they are one folder.
+/// `Some(None)` when it is inside, but where cannot be told.
+///
+/// Within one machine the resolved paths tell. Else the identities of the folders above `inner` do,
+/// which also hold for a folder mounted twice and for two names of one machine. Only where a node
+/// does not say them all are paths compared as a system that ignores case does.
+fn way_down(
+    (outer_end, outer): (&End, &StatReply),
+    (inner_end, inner): (&End, &StatReply),
+) -> Option<Option<String>> {
+    let path_of = |end: &End, stat: &StatReply| -> String {
+        stat.resolved_path.as_ref().unwrap_or(&end.path).clone()
+    };
+    let (outer_path, path) = (path_of(outer_end, outer), path_of(inner_end, inner));
+    let (outer_root, outer_names) = split_root(&outer_path);
+    let (root, names) = split_root(&path);
+    let way = |levels: usize| Some(names[names.len() - levels..].join("/"));
+    let by_path = |same: fn(&str, &str) -> bool| {
+        let all = |a: &[&str], b: &[&str]| a.iter().zip(b).all(|(a, b)| same(a, b));
+        (outer_end.machine == inner_end.machine
+            && outer_root.len() == root.len()
+            && outer_names.len() <= names.len()
+            && all(&outer_root, &root)
+            && all(&outer_names, &names))
+        .then(|| way(names.len() - outer_names.len()))
+    };
+    if let Some(way) = by_path(|a, b| a == b) {
+        return Some(way);
+    }
+    // One that could not be looked at is missing from the list, and then the count is off.
+    let complete = inner.ancestor_ids.len() == names.len();
+    if let Some(id) = outer.file_id {
+        if inner.file_id.is_some_and(|inner| inner.same_file(&id)) {
+            return Some(way(0));
+        }
+        if let Some(at) = inner.ancestor_ids.iter().position(|a| a.same_file(&id)) {
+            return Some(if complete { way(at + 1) } else { None });
+        }
+        if complete && inner.file_id.is_some() {
+            return None;
+        }
+    }
+    let caseless = outer.case_insensitive == Some(true)
+        || is_windows_drive_path(&path)
+        || path.starts_with(r"\\");
+    caseless
+        .then(|| by_path(str::eq_ignore_ascii_case))
+        .flatten()
+}
+
+/// The part of its own source that a plan would remove or replace.
+#[derive(Debug)]
+struct Lost {
+    /// Where that is at the destination, sorted.
+    paths: Vec<String>,
+    /// Whether one of them was not seen there, and only may be there.
+    unseen: bool,
+    /// How it can be a part of the source.
+    because: &'static str,
+}
+
+/// What the plan removes or replaces at the destination that is a part of the source.
+///
+/// A listing does not name everything: a folder that cannot be read, a name that is not UTF-8,
+/// what is excluded in other letters. What may be there without being listed counts as there.
+fn lost_from_source(
+    from: &Tree<'_>,
+    to: &Tree<'_>,
+    plan: &Plan,
+    replaces: bool,
+    exclude: &[String],
+) -> Result<Option<Lost>, legion_xfer::Error> {
+    // In a folder that is not there yet is nothing to lose.
+    if to.stat.kind == "missing" {
+        return Ok(None);
+    }
+    let (from_root, to_root) = ((from.end, from.stat), (to.end, to.stat));
+    let (way, because) = if let Some(way) = way_down(to_root, from_root) {
+        let because = if way.as_deref() == Some("") {
+            "both are the same folder"
+        } else {
+            "the source is inside the destination"
+        };
+        (way, because)
+    } else if let Some(way) = way_down(from_root, to_root) {
+        // A destination that is excluded as a whole holds nothing but the copy. Of any other,
+        // everything is a part of the source, also what a pattern leaves out of the copy.
+        if let Some(way) = way {
+            let excluded = ExcludeMatcher::compile(exclude)?.leaves_out(&way, true);
+            let names = names_at(
+                [to.stat.parent_case_insensitive],
+                [to.stat.parent_unicode_normalizing],
+            );
+            if excluded && !from.holds(names).contains(&fold_names(&way, names)) {
+                return Ok(None);
+            }
+        }
+        (Some(String::new()), "the destination is inside the source")
+    } else {
+        return Ok(None);
+    };
+    // A path may be written in other letters than the listing has, and an entry of the source may
+    // name the source's own folder in others again.
+    let names = names_at(
+        [from.stat.parent_case_insensitive],
+        [from.stat.parent_unicode_normalizing],
+    );
+    let way = way.map(|way| fold_names(&way, names));
+    let is_own = |path: &String| {
+        // Where the source is cannot be told, or it is all of it.
+        let Some(way) = way.as_deref().filter(|way| !way.is_empty()) else {
+            return true;
+        };
+        fold_names(path, names)
+            .strip_prefix(way)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+
+    // Nothing is known of what is in the source there when its folder is not even listed.
+    let blind = !way.as_ref().is_some_and(|way| {
+        let mut folders = to.folders();
+        way.is_empty() || folders.any(|folder| fold_names(folder, names) == *way)
+    });
+    let names = names_in_both(from, to);
+    let there = to.holds(names);
+    let unlisted = Unlisted::of(to, exclude, names);
+    let may_hide = |path: &str| blind || unlisted.may_hold(path);
+    // A folder only adds to what is there, unless the plan removes something for it.
+    let folders: HashSet<&str> = from.folders().collect();
+    let sent = plan
+        .send
+        .iter()
+        .filter(|path| replaces && !folders.contains(path.as_str()) && is_own(path));
+    let mut paths: Vec<String> = plan
+        .delete
+        .iter()
+        .filter(|path| is_own(path))
+        .cloned()
+        .collect();
+    let mut unseen = false;
+    for path in sent {
+        let folded = fold_names(path, names);
+        let seen = there.contains(&folded);
+        if seen || may_hide(&folded) {
+            unseen |= !seen;
+            paths.push(path.clone());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok((!paths.is_empty()).then_some(Lost {
+        paths,
+        unseen,
+        because,
+    }))
+}
+
+/// Whether the plan may replace a link at the destination: one that is listed, or one that may be
+/// there without being listed.
+fn may_replace_link(from: &Tree<'_>, to: &Tree<'_>, plan: &Plan, exclude: &[String]) -> bool {
+    let names = names_in_both(from, to);
+    let unlisted = Unlisted::of(to, exclude, names);
+    let entries = || to.listing.entries.iter();
+    let listed: HashSet<&str> = entries().map(|entry| entry.path.as_str()).collect();
+    let links: HashSet<String> = entries()
+        .filter(|entry| entry.kind == EntryKind::Symlink)
+        .map(|entry| fold_names(&entry.path, names))
+        .collect();
+    plan.send.iter().any(|path| {
+        let folded = fold_names(path, names);
+        links.contains(&folded) || (!listed.contains(path.as_str()) && unlisted.may_hold(&folded))
+    })
+}
+
+/// What may be in a tree although its listing does not name it.
+struct Unlisted {
+    skipped: HashSet<String>,
+    /// None when what is left out cannot be told.
+    excluded: Option<ExcludeMatcher>,
+}
+
+impl Unlisted {
+    fn of(tree: &Tree<'_>, exclude: &[String], names: FsNameBehavior) -> Self {
+        let folded: Vec<String> = exclude
+            .iter()
+            .map(|pattern| fold_names(pattern, names))
+            .collect();
+        Self {
+            skipped: tree.skipped().map(|path| fold_names(path, names)).collect(),
+            // A pattern such as `[Z-a]` is none any more when it is folded, and may hide anything.
+            excluded: ExcludeMatcher::compile(&folded).ok(),
+        }
+    }
+
+    /// Whether `path`, in folded names, may be there: skipped itself or in a folder that was, not
+    /// named by a list that was cut short, or left out in silence.
+    fn may_hold(&self, path: &str) -> bool {
+        self.skipped.contains(NOT_ALL_NAMED)
+            || self.skipped.contains(path)
+            || path
+                .match_indices('/')
+                .any(|(at, _)| self.skipped.contains(&path[..at]))
+            || self
+                .excluded
+                .as_ref()
+                .is_none_or(|excluded| excluded.leaves_out(path, false))
+            || path.split('/').any(legion_xfer::is_legion_internal_name)
+    }
+}
+
+/// Which names may be one in either tree. A folder without a letter in its names does not tell, and
+/// then the one it is in does.
+fn names_in_both(from: &Tree<'_>, to: &Tree<'_>) -> FsNameBehavior {
+    let case = |stat: &StatReply| stat.case_insensitive.or(stat.parent_case_insensitive);
+    names_at(
+        [case(from.stat), case(to.stat)],
+        [from.stat.unicode_normalizing, to.stat.unicode_normalizing],
+    )
+}
+
+/// Which names may be one, by what each folder asked says of letter case and of Unicode forms. One
+/// that does not say may ignore both.
+fn names_at<const N: usize>(case: [Option<bool>; N], unicode: [Option<bool>; N]) -> FsNameBehavior {
+    FsNameBehavior {
+        case_insensitive: case.iter().any(|ignored| *ignored != Some(false)),
+        unicode_normalizing: unicode.iter().any(|ignored| *ignored != Some(false)),
+    }
+}
+
 /// Refuses moving a path onto itself or moving a directory into its own subtree on the same machine.
 fn check_not_same_or_subtree(
     from: &End,
@@ -4091,12 +4648,17 @@ fn replace_path_filename(path: &str, new_name: &str) -> String {
     }
 }
 
-/// `dir` and `name` joined with the separator `dir` already uses.
+/// `dir` and `name`, which may be a path below it, joined with the separator `dir` already uses:
+/// Windows takes no other in a path that begins with `\\?\`.
 fn join(dir: &str, name: &str) -> String {
-    if ends_in_separator(dir) {
+    if dir.contains('\\') && !dir.contains('/') {
+        format!(
+            "{}\\{}",
+            dir.trim_end_matches('\\'),
+            name.replace('/', "\\")
+        )
+    } else if ends_in_separator(dir) {
         format!("{dir}{name}")
-    } else if dir.contains('\\') && !dir.contains('/') {
-        format!("{dir}\\{name}")
     } else {
         format!("{dir}/{name}")
     }
@@ -4609,7 +5171,15 @@ impl Conn {
                         )
                         .with_machine(self.machine.clone()));
                     }
+                    let more = (done.skipped_total)
+                        .map_or(0, |total| total.saturating_sub(done.skipped.len() as u64));
                     manifest.skipped = done.skipped;
+                    if more > 0 {
+                        manifest.skipped.push(SkippedEntry {
+                            path: NOT_ALL_NAMED.to_owned(),
+                            reason: format!("{more} more entries could not be read"),
+                        });
+                    }
                     return Ok(manifest);
                 }
             }
@@ -5577,6 +6147,12 @@ mod tests {
         assert_eq!(join("/home/me/inbox/", "a.txt"), "/home/me/inbox/a.txt");
         assert_eq!(join(r"C:\Users\me", "a.txt"), r"C:\Users\me\a.txt");
         assert_eq!(join("~", "a.txt"), "~/a.txt");
+        assert_eq!(join(r"\\?\C:\me", "a/b.txt"), r"\\?\C:\me\a\b.txt");
+        assert_eq!(join(r"\\?\C:\", "a/b.txt"), r"\\?\C:\a\b.txt");
+        // A name from Unix may hold a `\`, and must not lead out of the folder there.
+        for from in [r"~/dl/..\evil.txt", r"/home/me/dl/..\evil.txt"] {
+            assert_eq!(join(r"C:\in", file_name(from)), r"C:\in\evil.txt");
+        }
     }
 
     /// A listing's usual bounds, with at most `entries` entries.
@@ -5958,6 +6534,24 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Unsupported, "{error:?}");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_that_names_only_some_of_what_it_skipped_says_so() {
+        let (mut listing, mut out, _in) = conn("pi");
+        out.write_all(HELLO).await.unwrap();
+        let done = json!({
+            "done": true, "entries": 0, "skipped": [{"path": "a", "reason": "closed"}],
+            "skipped_total": 3,
+        });
+        out.write_all(format!("{done}\n").as_bytes()).await.unwrap();
+        let listed = listing.manifest_within(bounded(10)).await.unwrap();
+        let skipped = listed.skipped.iter();
+        let skipped: Vec<_> = skipped
+            .map(|e| (e.path.as_str(), e.reason.as_str()))
+            .collect();
+        let rest = (NOT_ALL_NAMED, "2 more entries could not be read");
+        assert_eq!(skipped, [("a", "closed"), rest]);
+    }
+
     #[test]
     fn only_what_is_replaced_by_another_kind_makes_room() {
         let sending: HashSet<&str> = ["x", "new.txt"].into_iter().collect();
@@ -5965,6 +6559,334 @@ mod tests {
         assert!(makes_room("x/inside/deep.txt", &sending));
         assert!(!makes_room("extra.txt", &sending));
         assert!(!makes_room("xy/z", &sending));
+    }
+
+    /// The first entry of the source that a mirror with `delete` of `from` to `to` would lose, where
+    /// each end is its path, its identity and those of the folders above it. The destination holds
+    /// `there` and the source one file.
+    fn first_lost(
+        from: (&str, &str, &[u64]),
+        to: (&str, &str, &[u64]),
+        caseless: Option<bool>,
+        there: &[&str],
+    ) -> Option<String> {
+        let id = |ino: &u64| legion_os::atomic::FileIdentity {
+            dev: 1,
+            ino: *ino,
+            nlink: 1,
+        };
+        let listing = |paths: &[&str]| Manifest {
+            entries: paths
+                .iter()
+                .map(|path| Entry {
+                    path: (*path).to_owned(),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                    mtime: Timestamp::new(0, 0),
+                    mode: None,
+                    link_target: None,
+                    hash: None,
+                })
+                .collect(),
+            ..Manifest::default()
+        };
+        let end = |machine: &str, path: &str| End {
+            machine: machine.to_owned(),
+            path: path.to_owned(),
+            remote: true,
+        };
+        let stat = |ids: &[u64]| StatReply {
+            file_id: ids.first().map(id),
+            ancestor_ids: ids.iter().skip(1).map(id).collect(),
+            parent_case_insensitive: caseless,
+            ..StatReply::default()
+        };
+        let (source, dest) = (listing(&["new"]), listing(there));
+        let plan = legion_xfer::plan::plan(
+            &source,
+            &dest,
+            &PlanOptions {
+                delete: true,
+                ..PlanOptions::default()
+            },
+        );
+        let (from_end, to_end) = (end(from.0, from.1), end(to.0, to.1));
+        let (from_stat, to_stat) = (stat(from.2), stat(to.2));
+        let from = Tree {
+            end: &from_end,
+            stat: &from_stat,
+            listing: &source,
+        };
+        let to = Tree {
+            end: &to_end,
+            stat: &to_stat,
+            listing: &dest,
+        };
+        let lost = lost_from_source(&from, &to, &plan, true, &[]).unwrap();
+        lost.map(|lost| lost.paths[0].clone())
+    }
+
+    #[test]
+    fn a_source_inside_the_destination_is_found_by_identity_and_else_by_path() {
+        let there = ["Other", "src", "src/a"];
+        let src = Some("src".to_owned());
+        let sensitive = Some(false);
+        // By identity, whatever the path: a folder mounted twice, or a machine with two names.
+        let source = ("pi", "/mnt/src", &[4, 3, 1][..]);
+        let lost = |to, caseless| first_lost(source, to, caseless, &there);
+        assert_eq!(lost(("pi", "/data/p", &[3, 2, 1]), sensitive), src);
+        assert_eq!(lost(("tower", "/data/p", &[3, 2, 1]), sensitive), src);
+        assert_eq!(lost(("pi", "/mnt/other", &[5, 3, 1]), sensitive), None);
+        // One it cannot name the way to is not let go: all that is there may be the source.
+        assert_eq!(
+            first_lost(
+                ("pi", "/mnt/src", &[4, 3]),
+                ("tower", "/p", &[3]),
+                sensitive,
+                &there
+            ),
+            Some("Other".to_owned())
+        );
+        // Shares and drives, in every way Windows writes them.
+        for (from, to) in [
+            (r"\\nas\share\p\src", r"\\nas\share\p"),
+            (r"\\?\UNC\nas\share\p\src", r"C:\p"),
+            (r"\\localhost\C$\p\src", r"C:\p"),
+            (r"\\?\C:\p\src", r"C:\p"),
+            (r"C:\p\src", r"\\localhost\C$\p"),
+        ] {
+            for machine in ["pi", "tower"] {
+                let lost = first_lost(
+                    ("pi", from, &[3, 2, 1]),
+                    (machine, to, &[2, 1]),
+                    sensitive,
+                    &there,
+                );
+                assert_eq!(lost, src, "{from} to {machine}:{to}");
+            }
+        }
+        // A backslash is a part of a name where paths begin with a slash.
+        assert_eq!(
+            first_lost(
+                ("pi", r"/h/p\q/src", &[4, 3, 2, 1]),
+                ("pi", "/h/p/q", &[6, 5, 2, 1]),
+                None,
+                &there
+            ),
+            None
+        );
+        // A node that says no identities is gone by its paths, unless it is another machine.
+        let old = |from, to| first_lost(("pi", from, &[]), to, sensitive, &there);
+        assert_eq!(old("~/p/src", ("pi", "~/p", &[])), src);
+        assert_eq!(old("~/p/src/", ("pi", "~/p/", &[])), src);
+        assert_eq!(old("/src", ("pi", "/", &[])), src);
+        assert_eq!(old(r"C:\P\src", ("pi", r"c:\p", &[])), src);
+        assert_eq!(old("~/p/src", ("tower", "~/p", &[])), None);
+        assert_eq!(old("~/p2/src", ("pi", "~/p", &[])), None);
+    }
+
+    #[test]
+    fn a_source_written_in_other_letters_is_found_where_case_is_ignored() {
+        let lost = |caseless, there: &[&str]| {
+            first_lost(
+                ("pi", "/p/SRC", &[3, 2, 1]),
+                ("pi", "/P", &[2, 1]),
+                caseless,
+                there,
+            )
+        };
+        assert_eq!(lost(Some(true), &["Src", "Src/a"]), Some("Src".to_owned()));
+        assert_eq!(lost(None, &["Src", "Src/a"]), Some("Src".to_owned()));
+        // Where case counts, a name in other letters is another folder's.
+        assert_eq!(lost(Some(false), &["Src", "Src/a"]), None);
+        assert_eq!(lost(None, &["SRC", "Src"]), Some("SRC".to_owned()));
+    }
+
+    /// What a copy of `/p/src`, which holds `sent` (a folder when it ends in `/`), to `/p` would
+    /// overwrite. The listing of `/p` names the folders `there` and says it skipped `skipped`.
+    fn overwritten(
+        sent: &str,
+        there: &[&str],
+        skipped: &[&str],
+        exclude: &[&str],
+        folds: Option<bool>,
+    ) -> Option<(Vec<String>, bool)> {
+        overwritten_from("/p/src", sent, there, skipped, exclude, folds)
+    }
+
+    /// The same of a source at `from`.
+    fn overwritten_from(
+        from: &str,
+        sent: &str,
+        there: &[&str],
+        skipped: &[&str],
+        exclude: &[&str],
+        folds: Option<bool>,
+    ) -> Option<(Vec<String>, bool)> {
+        let lost = |from: &Tree<'_>, to: &Tree<'_>, plan: &Plan, exclude: &[String]| {
+            lost_from_source(from, to, plan, true, exclude).unwrap()
+        };
+        planned(from, sent, there, skipped, exclude, folds, lost)
+            .map(|lost| (lost.paths, lost.unseen))
+    }
+
+    /// What `say` says of that copy. Of the names `there`, one that ends in `@` is a link.
+    fn planned<T>(
+        from: &str,
+        sent: &str,
+        there: &[&str],
+        skipped: &[&str],
+        exclude: &[&str],
+        folds: Option<bool>,
+        say: impl Fn(&Tree<'_>, &Tree<'_>, &Plan, &[String]) -> T,
+    ) -> T {
+        let entry = |path: &str, kind| Entry {
+            path: path.to_owned(),
+            kind,
+            size: 0,
+            mtime: Timestamp::new(0, 0),
+            mode: None,
+            link_target: None,
+            hash: None,
+        };
+        let source = Manifest {
+            entries: vec![match sent.strip_suffix('/') {
+                Some(folder) => entry(folder, EntryKind::Dir),
+                None => entry(sent, EntryKind::File),
+            }],
+            ..Manifest::default()
+        };
+        let skip = |path: &&str| SkippedEntry {
+            path: (*path).to_owned(),
+            reason: "closed".to_owned(),
+        };
+        let dest = Manifest {
+            entries: there
+                .iter()
+                .map(|path| match path.strip_suffix('@') {
+                    Some(link) => entry(link, EntryKind::Symlink),
+                    None => entry(path, EntryKind::Dir),
+                })
+                .collect(),
+            skipped: skipped.iter().map(skip).collect(),
+            ..Manifest::default()
+        };
+        let end = |path: &str| End {
+            machine: "pi".to_owned(),
+            path: path.to_owned(),
+            remote: true,
+        };
+        let stat = StatReply {
+            case_insensitive: folds,
+            unicode_normalizing: folds,
+            parent_case_insensitive: folds,
+            parent_unicode_normalizing: folds,
+            ..StatReply::default()
+        };
+        let plan = legion_xfer::plan::plan(&source, &dest, &PlanOptions::default());
+        let (from, to) = (end(from), end("/p"));
+        let side = |end, listing| Tree {
+            end,
+            stat: &stat,
+            listing,
+        };
+        let exclude: Vec<String> = exclude.iter().map(|text| (*text).to_owned()).collect();
+        say(&side(&from, &source), &side(&to, &dest), &plan, &exclude)
+    }
+
+    #[test]
+    fn a_link_that_may_give_way_is_found_also_where_it_is_not_listed() {
+        let exact = Some(false);
+        let replaced = |sent, there: &[&str], skipped: &[&str], exclude: &[&str], folds| {
+            planned("/s", sent, there, skipped, exclude, folds, may_replace_link)
+        };
+        assert!(replaced("z", &["z@"], &[], &[], exact));
+        assert!(replaced("z/", &["z@"], &[], &[], exact));
+        assert!(!replaced("z", &["y@"], &[], &[], exact));
+        assert!(!replaced("z", &[], &[], &["y"], exact));
+        // Skipped itself, in a folder that was, or in a list that does not name them all.
+        assert!(replaced("z", &[], &["z"], &[], exact));
+        assert!(replaced("d/z", &["d"], &["d"], &[], exact));
+        assert!(replaced("z", &[], &["a", NOT_ALL_NAMED], &[], exact));
+        assert!(!replaced("z", &[], &["a"], &[], exact));
+        // What is listed as something else is no link, whatever else was skipped.
+        assert!(!replaced("z", &["z"], &[NOT_ALL_NAMED], &[], exact));
+        // Listed or left out in other letters, where those do not count.
+        for folds in [None, Some(true)] {
+            assert!(replaced("z", &["Z@"], &[], &[], folds), "{folds:?}");
+            assert!(replaced("z", &[], &[], &["Z"], folds), "{folds:?}");
+            assert!(
+                replaced("caf\u{e9}", &[], &[], &["cafe\u{301}"], folds),
+                "{folds:?}"
+            );
+            assert!(!replaced("z", &[], &[], &["y"], folds), "{folds:?}");
+        }
+        assert!(!replaced("z", &["Z@"], &[], &[], exact));
+        assert!(!replaced("z", &[], &[], &["Z"], exact));
+    }
+
+    #[test]
+    fn the_name_of_the_source_in_it_is_its_own_in_any_form_that_may_be_one() {
+        let lost = |own: &str, sent: &str, folds| {
+            let path = format!("/p/{own}");
+            overwritten_from(&path, sent, &[own, &format!("{own}/a")], &[], &[], folds).is_some()
+        };
+        for folds in [None, Some(true)] {
+            assert!(lost("caf\u{e9}", "cafe\u{301}/a", folds), "{folds:?}");
+            assert!(lost("cafe\u{301}", "caf\u{e9}/a", folds), "{folds:?}");
+            assert!(lost("Src", "sRC/a", folds), "{folds:?}");
+            assert!(!lost("src", "other/a", folds), "{folds:?}");
+        }
+        assert!(!lost("caf\u{e9}", "cafe\u{301}/a", Some(false)));
+        assert!(!lost("Src", "sRC/a", Some(false)));
+    }
+
+    #[test]
+    fn what_may_be_there_and_is_not_listed_counts_as_there() {
+        let exact = Some(false);
+        let src: &[&str] = &["src"];
+        let hit = |path: &str| Some((vec![path.to_owned()], true));
+        assert_eq!(overwritten("src/d/new", src, &[], &[], exact), None);
+        // Skipped itself, in a folder that was, or in a list that does not name them all.
+        let itself = overwritten("src/pipe", src, &["src/pipe"], &[], exact);
+        assert_eq!(itself, Some((vec!["src/pipe".to_owned()], false)));
+        assert_eq!(
+            overwritten("src/d/a", src, &["src/d"], &[], exact),
+            hit("src/d/a")
+        );
+        assert_eq!(
+            overwritten("src/d/a", src, &["."], &[], exact),
+            hit("src/d/a")
+        );
+        assert_eq!(overwritten("src/d/a", src, &["src/e"], &[], exact), None);
+        assert_eq!(overwritten("d/a", src, &["d"], &[], exact), None);
+        // A folder only adds to what is there.
+        assert_eq!(overwritten("src/d/e/", src, &["src/d"], &[], exact), None);
+        // The folder of the source itself was never named.
+        assert_eq!(overwritten("src/a", &[], &[], &[], exact), hit("src/a"));
+        // Left out in silence, but for the letters, where those do not count.
+        for folds in [None, Some(true)] {
+            let lost = |sent, exclude| overwritten(sent, src, &[], exclude, folds);
+            assert_eq!(lost("src/deep/a", &["Deep/"]), hit("src/deep/a"));
+            assert_eq!(lost("src/x.db", &["*.DB"]), hit("src/x.db"));
+            assert_eq!(
+                lost("src/caf\u{e9}/a", &["cafe\u{301}"]),
+                hit("src/caf\u{e9}/a")
+            );
+            assert_eq!(lost("src/x.LEGION-PART/a", &[]), hit("src/x.LEGION-PART/a"));
+            assert_eq!(lost("src/other/a", &["Deep/"]), None);
+        }
+        assert_eq!(overwritten("src/deep/a", src, &[], &["Deep/"], exact), None);
+        // A pattern for folders says nothing of a file.
+        assert_eq!(overwritten("src/deep", src, &[], &["deep/"], exact), None);
+        // One that says nothing when it is folded may hide anything, and a class of letters that
+        // can be written in two forms only what it names.
+        let class = |sent, pattern| overwritten(sent, src, &[], &[pattern], None);
+        assert_eq!(class("src/b", "[Z-a]*"), hit("src/b"));
+        assert_eq!(class("src/a", "[\u{e0}-\u{fc}]*"), None);
+        let written_apart = "src/e\u{301}t";
+        assert_eq!(class(written_apart, "[\u{e0}-\u{fc}]*"), hit(written_apart));
+        assert_eq!(overwritten("src/b", src, &[], &["[Z-a]*"], exact), None);
     }
 
     #[test]
