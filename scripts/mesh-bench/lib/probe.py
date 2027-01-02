@@ -7,7 +7,8 @@ probe.py connect <host> <port>         can a TCP connection be opened? And its r
 probe.py hold <host> <port> <seconds>  does the other side end a TCP connection within that time?
 probe.py ask <host> <port>             does a UDP server answer? And the address it sees
 probe.py tcp <up|down> <host> <port> <seconds> <skip> [connections]
-probe.py udp <up|down> <host> <port> <Mbit/s> <packets> <payload>
+probe.py udp <up|down> <host> <port> <Mbit/s> <packets> <payload> [ms]
+                                       the sender stands still for so long on the way
 probe.py punch <relay> <port> <other port> <name> <peer>
                                        try to reach the peer by UDP through the routers of both
 probe.py tick <host> <port> <label>    send a UDP packet every 20 ms until killed
@@ -32,6 +33,8 @@ from concurrent import futures
 UDP_AROUND = 14 + 20 + 8
 LABEL = 8
 BUFFER = 8 * 1024 * 1024
+# So many packets at once are well within the queue before any line, which holds 166 or more.
+AT_ONCE = 50
 SO_RCVBUFFORCE, SO_SNDBUFFORCE = 33, 32
 
 
@@ -61,16 +64,30 @@ def label_bytes(label):
     return label.encode().ljust(LABEL)[:LABEL]
 
 
-def send_paced(send, mbits, packets, payload, label):
-    """Send numbered packets at a steady rate, in groups too small to fill a queue."""
-    interval = (payload + UDP_AROUND) * 8 / (mbits * 1e6)
-    filler = bytes(payload - LABEL - 4)
-    head = label_bytes(label)
+def paced(packets, interval):
+    """The number of each packet of a steady stream, once it is its turn.
+
+    A program stands still for some milliseconds now and then. To send at once all that has become due
+    would overflow a queue, which counts packets and not their bytes, and look like a line that loses them.
+    So what is more than it may catch up with makes the rest of the stream later.
+    """
     start = time.perf_counter()
     for number in range(packets):
         ahead = start + number * interval - time.perf_counter()
-        if ahead > 0.0005:
+        if ahead > 0.0002:
             time.sleep(ahead)
+        start += max(0, -ahead - AT_ONCE * interval)
+        yield number
+
+
+def send_paced(send, mbits, packets, payload, label, pause=0):
+    """Send numbered packets at a steady rate, and stand still for some milliseconds after a third of them."""
+    interval = (payload + UDP_AROUND) * 8 / (mbits * 1e6)
+    filler = bytes(payload - LABEL - 4)
+    head = label_bytes(label)
+    for number in paced(packets, interval):
+        if number == packets // 3:
+            time.sleep(pause / 1000)
         with contextlib.suppress(OSError):
             send(head + number.to_bytes(4, "big") + filler)
 
@@ -192,7 +209,7 @@ class Server:
                 caller = self.wait_for(self.callers, asked["label"])
                 if caller is None:
                     return {"error": "no packet from the caller"}
-                send_paced(lambda data: udp.sendto(data, caller), asked["mbits"], asked["packets"], asked["payload"], asked["label"])
+                send_paced(lambda data: udp.sendto(data, caller), asked["mbits"], asked["packets"], asked["payload"], asked["label"], asked["pause"])
                 return {"sent": asked["packets"]}
             case "meet":
                 with self.changed:
@@ -307,18 +324,18 @@ def one_tcp(direction, host, port, seconds, skip):
         return answer
 
 
-def udp(direction, host, port, mbits, packets, payload):
-    mbits, packets, payload = float(mbits), int(packets), int(payload)
+def udp(direction, host, port, mbits, packets, payload, pause=0):
+    mbits, packets, payload, pause = float(mbits), int(packets), int(payload), float(pause)
     address = (socket.gethostbyname(host), int(port))
     label = f"{time.monotonic_ns() % 10**8:08}"
-    asked = {"do": f"udp-{direction}", "label": label, "mbits": mbits, "packets": packets, "payload": payload}
+    asked = {"do": f"udp-{direction}", "label": label, "mbits": mbits, "packets": packets, "payload": payload, "pause": pause}
     sock = udp_socket()
     control, lines = request(host, int(port), asked)
     with control, sock:
         if direction == "up":
             lines.readline()
             sock.connect(address)
-            send_paced(sock.send, mbits, packets, payload, label)
+            send_paced(sock.send, mbits, packets, payload, label, pause)
             time.sleep(1)
             control.sendall(b"stop\n")
             return json.loads(lines.readline()) | {"sent": packets}

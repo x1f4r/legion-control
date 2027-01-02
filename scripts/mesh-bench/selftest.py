@@ -218,9 +218,10 @@ def line_checks(network, name, wanted, client, server, part, port=WEB):
         packets = int(wanted["rate"] * 1.5e6 * 3 / 8 / 1242)
         found = network.probe(client, "udp", direction, server, port, str(wanted["rate"] * 1.5), str(packets), "1200")
         near(found.get("mbits"), wanted["rate"] * (1 - loss / 100), f"{way}, UDP {direction} with more than fits", "Mbit/s")
-        # Enough packets that chance alone stays well inside the 10 %.
-        packets = 100_000 if loss else 15_000
-        found = network.probe(client, "udp", direction, server, port, str(wanted["rate"] / 2), str(packets), "60")
+        # Where some are lost, enough small ones that chance alone stays well inside the 10 %. Where none is, full
+        # ones: of those the queues hold as many milliseconds as profiles.conf says, should a processor stand still.
+        packets, payload = (100_000, 60) if loss else (3_000, 1200)
+        found = network.probe(client, "udp", direction, server, port, str(wanted["rate"] / 2), str(packets), str(payload))
         lost = 100 * (1 - found["received"] / packets) if "received" in found else None
         if loss:
             near(lost, loss, f"{way}, UDP {direction} lost", "%")
@@ -642,6 +643,12 @@ def check_udp():
             check(middle and middle <= most < middle + 10, f"udp: {name}, {way}, 99 % of the packets take at most {most} ms")
     result = run(RUN, "dsl", "udp")
     check(result.returncode == 3, "udp: it does not run where 20 Mbit/s do not fit")
+    # As every program on a busy machine does now and then. Small packets and this line, as they fill its queue first.
+    with Network("lan") as network:
+        network.serve("tower", WEB)
+        for way in ("down", "up"):
+            lost = [3000 - network.probe("laptop", "udp", way, "tower", WEB, "20", "3000", "60", pause).get("received", 0) for pause in ("10", "20")]
+            check(lost == [0, 0], f"udp: lan, {way}: of 3,000 packets are lost if the sender stands still for 10 and for 20 ms: {lost}, wanted none")
 
 
 def check_wakeups():

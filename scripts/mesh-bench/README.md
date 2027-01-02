@@ -38,11 +38,13 @@ between all of them. All but `lan` put each machine behind a router of its own.
 | `move` | 50 | 21 ms | `tower` is public, `laptop` has two networks to change between |
 | `sleep` | 50 | 21 ms | public addresses; for cases that freeze a machine |
 
-`profiles.conf` has the numbers. A new line in it is a new profile. A line holds back 100 ms of traffic
-before it drops packets, 200 ms in `dsl` and 20 ms in `lan`, as the queue of a router does. In `home`,
-`nat` and `move`, TCP port 22 of a router leads to the machine behind it, as people set it up for ssh.
-Names such as `tower` and `relay.example.net` are in `/etc/hosts`, and lead to where the machine was when
-the network came up, also after a move. There is no name server.
+`profiles.conf` has the numbers. A new line in it is a new profile. A line holds back 100 ms of full packets
+before it drops some, 200 ms in `dsl` and 20 ms in `lan`. Like the queue of many routers, it counts packets
+and not their bytes: it holds 413 of them, and 166 in `dsl` and `lan`. Small ones fill it much sooner: in
+`lan`, 166 with 60 bytes of content are 1.4 ms of traffic. In `home`, `nat` and `move`, TCP port 22 of a
+router leads to the machine behind it, as people set it up for ssh. Names such as `tower` and
+`relay.example.net` are in `/etc/hosts`, and lead to where the machine was when the network came up, also
+after a move. There is no name server.
 
 What a network is not: there is no IPv6 in it, so nothing can take a way the profile does not know. And
 a machine that sleeps is silent and its programs stand still, but its clocks go on. On a real laptop

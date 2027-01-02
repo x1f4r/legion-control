@@ -114,6 +114,62 @@ class Measure(unittest.TestCase):
         self.assertIn("at least 2 seconds", result.stderr)
 
 
+class Clock:
+    """The time for a program that sends, which goes on only when that sleeps or sends."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def perf_counter(self):
+        return self.now
+
+    def monotonic_ns(self):
+        return round(self.now * 1e9)
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class Sending(unittest.TestCase):
+    PACKETS, INTERVAL, SIZE = 5000, 20e-6, 60
+
+    def sent(self, stream, pause):
+        """When each packet was sent by a program that stands still for a moment in the middle."""
+        clock, sent = Clock(), []
+
+        def send(_):
+            clock.sleep(5e-6 + (pause if len(sent) == self.PACKETS // 2 else 0))
+            sent.append(clock.now)
+
+        with unittest.mock.patch.object(probe, "time", clock), unittest.mock.patch.object(udp, "time", clock):
+            stream(send)
+        return sent
+
+    def longest_queue(self, sent):
+        """The most packets that wait before a line that takes twice as many as are sent."""
+        each, free, most = self.INTERVAL / 2, 0.0, 0.0
+        for at in sent:
+            free = max(free, at) + each
+            most = max(most, (free - at) / each)
+        return most
+
+    def test_who_was_held_up_does_not_overflow_the_queue_of_a_line(self):
+        # It counts packets, so many small ones fill it in a moment.
+        lines = [line.split() for line in PROFILES.splitlines() if line and not line.startswith("#")]
+        room = min(1 + float(rate) * float(queue) * 1000 / 8 / 1514 for _, rate, _, _, queue, _ in lines)
+        mbits = (self.SIZE + probe.UDP_AROUND) * 8 / self.INTERVAL / 1e6
+        for name, stream in (
+            ("the self-test", lambda send: probe.send_paced(send, mbits, self.PACKETS, self.SIZE, "label")),
+            ("the case udp", lambda send: udp.send_stream(send, b"8 bytes ", self.PACKETS, self.INTERVAL, self.SIZE)),
+        ):
+            for pause in (0, 0.005, 0.02, 0.5):
+                with self.subTest(name, pause=pause):
+                    sent = self.sent(stream, pause)
+                    self.assertEqual(len(sent), self.PACKETS)
+                    self.assertLess(self.longest_queue(sent), room / 2)
+                    self.assertAlmostEqual(sent[-1], self.PACKETS * self.INTERVAL + pause, delta=0.002)
+
+
 class Probe(unittest.TestCase):
     def test_the_question_for_any_quic_server_has_the_form_all_versions_share(self):
         question = probe.quic_question()

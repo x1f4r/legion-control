@@ -27,7 +27,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from probe import quic_versions, udp_socket  # noqa: E402
+from probe import paced, quic_versions, udp_socket  # noqa: E402
 from report import percentile  # noqa: E402
 
 # A packet of the stream: what it is, which stream, its number, and when it was sent in ns.
@@ -68,11 +68,7 @@ class Arrivals:
 
 def send_stream(send, stream, packets, interval, size):
     filler = bytes(size - PACKET.size)
-    start = time.perf_counter()
-    for number in range(packets):
-        ahead = start + number * interval - time.perf_counter()
-        if ahead > 0.0002:
-            time.sleep(ahead)
+    for number in paced(packets, interval):
         try:
             send(PACKET.pack(DATA, stream, number, time.monotonic_ns()) + filler)
         except OSError:
