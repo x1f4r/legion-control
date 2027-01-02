@@ -73,10 +73,11 @@ async function shot(page, name) {
   await setTheme(page, 'dark');
 }
 
-async function openShare(browser, tracker, errors, { width = 412, height = 915, flags = 'share', largeText = false, clock = false } = {}) {
+async function openShare(browser, tracker, errors, { width = 412, height = 915, flags = 'share', largeText = false, clock = false, before = null } = {}) {
   const ctx = await browser.newContext({ viewport: { width, height }, colorScheme: 'dark', reducedMotion: 'reduce' });
   const page = tracker.attach(await ctx.newPage(), { collectConsole: errors.console, collectPage: errors.page });
   if (clock) await page.clock.install();
+  if (before) await page.addInitScript(before);
   await page.goto(`${tracker.serverUrl}/?mock=${flags}#/machines`, { waitUntil: 'domcontentloaded' });
   await page.locator('.share').waitFor({ timeout: 10_000 });
   if (largeText) {
@@ -224,7 +225,8 @@ for (const size of SIZES) {
         await page.locator('.share-card-title', { hasText: title }).waitFor({ timeout: 5_000 });
         await waitForLayoutSettled(page, 2);
         // At double text size two buttons that do not fit stack, which grows the bar by design.
-        assertSameBoxes(await regionBoxes(page), base, `${label} ${name}`, largeText ? ['head', 'summary'] : undefined);
+        // Where only closing is left, the arrow does it and there is no bar.
+        assertSameBoxes(await regionBoxes(page), base, `${label} ${name}`, largeText || name === 'gone' ? ['head', 'summary'] : undefined);
         const h = (await page.locator('.share-card').boundingBox()).height;
         assert.ok(h >= 132, `${label} ${name}: the status card is at least 132 high (${h})`);
         if (!largeText && size.width >= 412) {
@@ -351,6 +353,46 @@ shareTest('radio keys, unavailable rows, press feedback, and focus', async ({ br
   await ctx.close();
 });
 
+/** Holds back what pi lets this device do until `window.__answer()`. */
+function holdRoleOfPi() {
+  const held = new Promise((resolve) => {
+    window.__answer = resolve;
+  });
+  window.__LEGION_MOCK_CALL_GATE__ = ({ tool, on }) => (tool === 'meta.whoami' && on === 'pi' ? held : null);
+}
+
+shareTest('a machine that turns out to take no files is never swapped for another', async ({ browser, tracker, errors }) => {
+  for (const chosen of [true, false]) {
+    tracker.setStep(chosen ? 'chosen by hand' : 'the last one sent to');
+    const { ctx, page } = await openShare(browser, tracker, errors, {
+      flags: 'share,shareviewonly',
+      before: `(${holdRoleOfPi})();${chosen ? '' : `localStorage.setItem('legion.share.v1', '{"machine":"pi"}');`}`,
+    });
+    if (chosen) await page.locator('.share-machine[data-machine="pi"]').click();
+    const send = page.locator('.share-bar .btn.primary');
+    await send.filter({ hasText: 'Send to pi' }).waitFor();
+    const { x, y, width, height } = await send.boundingBox();
+    await page.mouse.move(x + width / 2, y + height / 2);
+    await page.mouse.down();
+    if (!chosen) await page.locator('.share-machine[data-machine="pi"]').focus();
+    await page.evaluate(() => window.__answer());
+    await page.locator('.share-machine[data-machine="pi"][aria-disabled="true"]', { hasText: 'View only from this phone' }).waitFor();
+    if (!chosen) assert.equal(await page.evaluate(() => document.activeElement?.dataset.machine), 'pi', 'Its row keeps its place and the focus');
+    await page.mouse.up();
+    await page.keyboard.press('Enter');
+    assert.equal(await page.locator('.share-machine[aria-checked="true"]').count(), 0);
+    assert.equal((await send.innerText()).trim(), 'Send');
+    assert.equal(await send.isDisabled(), true);
+    assert.equal(await page.evaluate(() => window.__LEGION_MOCK_SHARE__.sends.length), 0, 'Nothing was sent');
+    await shot(page, `phone-cannot-take-files-${chosen ? 'chosen' : 'last'}`);
+
+    await page.locator('.share-machine[data-machine="tower"]').click();
+    await send.click();
+    assert.deepEqual(await page.evaluate(() => window.__LEGION_MOCK_SHARE__.sends.map((each) => each.machine)), ['tower']);
+    await ctx.close();
+  }
+});
+
 shareTest('a double tap or a held Enter on Send does not cancel what it started', async ({ browser, tracker, errors }) => {
   for (const held of [false, true]) {
     const { ctx, page } = await openShare(browser, tracker, errors);
@@ -412,6 +454,63 @@ shareTest('Back while sending hides, and the send carries on', async ({ browser,
   await page.locator('.share').waitFor({ state: 'detached' });
   const calls = await page.evaluate(() => ({ leave: window.__LEGION_MOCK_SHARE__.leaveCalls.length, discards: window.__LEGION_MOCK_SHARE__.discards.length }));
   assert.deepEqual(calls, { leave: 1, discards: 0 }, 'Hide leaves without dropping the share');
+  await ctx.close();
+});
+
+shareTest('a cancelled folder says what has arrived, here and in Activity', async ({ browser, tracker, errors }) => {
+  const { ctx, page } = await openShare(browser, tracker, errors, { flags: 'shareempty' });
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_SHARE__.manual(true);
+    window.__LEGION_MOCK_SHARE__.deliver({ kind: 'files', items: [{ name: 'Trip', size: 8_000_000, folder: true }] });
+  });
+  await waitForRows(page);
+  await page.locator('.share-bar .btn.primary').click();
+  await page.evaluate(() =>
+    window.__LEGION_MOCK_SHARE__.patch(0, { state: 'running', phase: 'sending', bytes_done: 4_200_000, missing: { names: [], count: 19, total: 40 } }),
+  );
+  await page.waitForTimeout(700);
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await page.locator('.share-card-title', { hasText: 'Stopped' }).waitFor();
+  assert.equal(await page.locator('.share-card-line').innerText(), '21 of 40 were already sent and stay on pi.');
+  await page.getByRole('button', { name: 'Done' }).click();
+  await page.locator('.share').waitFor({ state: 'detached' });
+  await page.evaluate(() => {
+    window.location.hash = '#/activity';
+  });
+  await page.locator('.act', { hasText: 'Upload Trip to pi' }).getByText('21 of 40 sent').waitFor();
+  await shot(page, 'phone-activity-in-part');
+  await ctx.close();
+});
+
+shareTest('a cancel while the machine is away says what was already sent', async ({ browser, tracker, errors }) => {
+  const { ctx, page } = await openShare(browser, tracker, errors);
+  await waitForRows(page);
+  await page.evaluate(() => window.__LEGION_MOCK_SHARE__.manual(true));
+  await page.locator('.share-bar .btn.primary').click();
+  await page.locator('.share-card').waitFor();
+  const away = { state: 'paused', pausedReason: 'stalled' };
+  await applyState(page, [FIRST_DONE, away, away]);
+  await page.locator('.share-card-title', { hasText: "Couldn't reach pi" }).waitFor();
+  await page.locator('.share-bar').getByRole('button', { name: 'Cancel' }).click();
+  await page.locator('.share-card-title', { hasText: 'Stopped' }).waitFor();
+  assert.equal(await page.locator('.share-card-line').innerText(), '1 of 3 were already sent and stay on pi.');
+  await ctx.close();
+});
+
+shareTest('Change machine does not offer the one that just refused', async ({ browser, tracker, errors }) => {
+  const { ctx, page } = await openShare(browser, tracker, errors, { clock: true });
+  await waitForRows(page);
+  await page.evaluate(() => window.__LEGION_MOCK_SHARE__.outcome('pi', 'denied'));
+  await page.locator('.share-bar .btn.primary').click();
+  await runSend(page);
+  await page.getByRole('button', { name: 'Change machine' }).click();
+  await waitForRows(page);
+  assert.equal(await page.locator('.share-machine[aria-checked="true"]').count(), 0);
+  assert.equal(await page.locator('.share-bar .btn').isDisabled(), true);
+  await page.locator('.share-machine[data-machine="tower"]').click();
+  await page.locator('.share-bar .btn.primary', { hasText: 'Send to tower' }).click();
+  await runSend(page);
+  await page.locator('.share-card-title', { hasText: 'Sent to tower' }).waitFor();
   await ctx.close();
 });
 
@@ -483,6 +582,7 @@ shareTest('nothing to send, and no machines', async ({ browser, tracker, errors 
     const { ctx, page } = await openShare(browser, tracker, errors, { flags });
     await page.locator('.share-card-title', { hasText: title }).waitFor({ timeout: 10_000 });
     assert.equal(await page.locator('.share-head .btn').getAttribute('aria-label'), 'Close');
+    assert.equal(await page.getByRole('button', { name: 'Close' }).count(), 1);
     await shot(page, `phone-${name}`);
     await ctx.close();
   }

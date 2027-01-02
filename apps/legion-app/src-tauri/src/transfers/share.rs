@@ -712,9 +712,8 @@ impl TransferManager {
                     .collect(),
             }
         };
-        for tid in unfinished {
-            let _ = self.control(&tid, TransferControlAction::Cancel).await;
-        }
+        self.control_all(unfinished, TransferControlAction::Cancel)
+            .await;
         self.platform.release_share(id).await;
         Ok(())
     }

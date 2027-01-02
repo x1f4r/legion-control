@@ -186,6 +186,10 @@ test('default machine: direct-share machine, else last sent to, else first reach
   assert.equal(defaultShareMachine({ rows }), 'pi');
   assert.equal(defaultShareMachine({ rows: [rows[2], rows[3]] }), 'laptop');
   assert.equal(defaultShareMachine({ rows: [rows[3]] }), null);
+  // Until all have answered, the first of several may still change.
+  assert.equal(defaultShareMachine({ rows, settled: false }), null);
+  assert.equal(defaultShareMachine({ rows, settled: false, memory: { machine: 'tower' } }), 'tower');
+  assert.equal(defaultShareMachine({ rows: [rows[0]], settled: false }), 'pi');
 });
 
 test('machine sub lines', () => {
@@ -354,6 +358,8 @@ test('finished states: done, renamed, unreachable, denied, view only, failed, go
     transfers: [transfer('t0', { state: 'cancelled', unsent: { names: [], count: 2, total: 5 } })],
   });
   assert.deepEqual([folder.kind, folder.k, folder.n], ['stopped', 3, 5]);
+  const inPart = finished([{ state: 'cancelled', unsent: { names: [], count: 2, total: 5 } }, { state: 'cancelled' }, { state: 'cancelled' }]);
+  assert.equal(shareView(inPart, { machine: 'tower' }).sentence, 'What was already sent stays on tower.');
 });
 
 // ── Every string ────────────────────────────────────────────────────────────────────────────────
@@ -372,14 +378,14 @@ test('choose, reading, and empty states', () => {
   const e1 = shareView({ kind: 'empty' });
   assert.equal(e1.title, 'Nothing to send');
   assert.equal(e1.sentence, "The app you shared from didn't give Legion access to that.");
-  assert.deepEqual(e1.bar.map((b) => b.label), ['Close']);
+  assert.deepEqual(e1.bar, [], 'the arrow closes it already');
   assert.equal(e1.back, 'close');
   assert.equal(shareView({ kind: 'empty', words: true }).sentence, 'Legion can send files, not text or links.');
 
   const e2 = shareView({ kind: 'no_machines' });
   assert.equal(e2.title, 'No machines yet');
   assert.equal(e2.sentence, 'Pair a machine, then share again.');
-  assert.deepEqual(e2.bar.map((b) => b.label), ['Close', 'Pair a machine']);
+  assert.deepEqual(e2.bar.map((b) => b.label), ['Pair a machine']);
 
   const e3 = shareView({ kind: 'no_writable' }, { deviceNoun: 'tablet' });
   assert.equal(e3.title, 'No machine can take files from this tablet');
@@ -416,7 +422,10 @@ test('sending strings: preparing, sending, waiting, notifications off', () => {
   assert.equal(waiting.title, 'Waiting for laptop');
 
   const quiet = shareView({ ...base, kind: 'sending' }, { machine: 'tower', notifications: false });
-  assert.equal(quiet.detail, 'Notifications are off, so progress shows only here.');
+  assert.equal(quiet.detail, 'You can leave. Progress is in Activity.');
+
+  const stopping = shareView({ ...base, kind: 'sending', stopping: true }, { machine: 'tower' });
+  assert.deepEqual([stopping.title, stopping.detail, stopping.bar[0].disabled], ['Stopping', '', true]);
 });
 
 test('done strings: count, size, folder, one item, renamed', () => {
@@ -509,7 +518,7 @@ test('problem strings and the one way forward each offers', () => {
   const p5 = shareView({ kind: 'gone' }, ctx);
   assert.equal(p5.title, 'These files can no longer be read');
   assert.equal(p5.sentence, 'Share them again from the app you were in.');
-  assert.deepEqual(p5.bar.map((b) => b.label), ['Close']);
+  assert.deepEqual(p5.bar, []);
   assert.equal(p5.back, 'close');
 
   const p6 = shareView({ kind: 'partial', n: 6, k: 1, failedNames: ['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg', 'e.jpg'] }, ctx);

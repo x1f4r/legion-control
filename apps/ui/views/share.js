@@ -22,6 +22,7 @@ import {
   shareSummaryNotes,
   shareView,
 } from '../lib/share.js';
+import { followTransfers } from '../lib/transfers.js';
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Choices } from './common.js';
 import { FileNameSingle } from './file-name.js';
@@ -154,22 +155,7 @@ function ShareIntake({ link, machines = null, capsStore = null, technical = fals
 
 function useTransfers(link, active) {
   const [list, setList] = useState([]);
-  useEffect(() => {
-    if (!active) return undefined;
-    let live = true;
-    if (typeof link.transfers === 'function') {
-      Promise.resolve(link.transfers())
-        .then((items) => {
-          if (live && Array.isArray(items)) setList(items);
-        })
-        .catch(() => {});
-    }
-    const off = typeof link.onTransferEvent === 'function' ? link.onTransferEvent((items) => live && setList(items)) : () => {};
-    return () => {
-      live = false;
-      off();
-    };
-  }, [link, active]);
+  useEffect(() => (active ? followTransfers(link, setList).stop : undefined), [link, active]);
   return list;
 }
 
@@ -190,6 +176,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
   const closingRef = useRef(false);
   const backRef = useRef(null);
   const [memory] = useState(() => readShareMemory(storage()));
+  // Null while nothing is chosen, and '' once the chosen machine turned out not to take these files.
   const [picked, setPicked] = useState(null);
   const [frozenOrder, setFrozenOrder] = useState(null);
   const [send, setSend] = useState(() => (summary?.sent ? { ...summary.sent, notifications: true } : null));
@@ -211,12 +198,15 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     [machineList, capsFor, frozenOrder, capsRev],
   );
 
-  // Fix the order once the first status pass ends, so nothing moves under the finger.
+  // Fix the order once the first status pass ends, or as soon as a row is touched or has the focus,
+  // so nothing moves under the finger.
+  const settled = shareOrderSettled(machineList, capsFor);
+  const keepOrder = () => {
+    if (!frozenOrder) setFrozenOrder(rows.map((r) => r.name));
+  };
   useEffect(() => {
-    if (!frozenOrder && machineList && shareOrderSettled(machineList, capsFor)) {
-      setFrozenOrder(shareMachineRows(machineList, capsFor).map((r) => r.name));
-    }
-  }, [frozenOrder, machineList, rows, capsFor]);
+    if (settled) keepOrder();
+  }, [settled]);
 
   // Learn each machine's role (fs.write or not) for the rows.
   useEffect(() => {
@@ -226,8 +216,16 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     }
   }, [capsStore, machineList]);
 
-  const fallback = defaultShareMachine({ rows, memory, shortcutMachine: summary?.shortcutMachine || null });
-  const selected = picked && rows.some((r) => r.name === picked && r.available) ? picked : fallback;
+  const wanted =
+    picked ?? defaultShareMachine({ rows, memory, shortcutMachine: summary?.shortcutMachine || null, settled });
+  const wantedRow = rows.find((r) => r.name === wanted) || null;
+  const selected = wantedRow?.available ? wanted : null;
+  // From here on Send names this machine, so only the person may put another one in its place.
+  useLayoutEffect(() => {
+    if (!wantedRow || selected === picked) return;
+    setPicked(selected || '');
+    if (!selected) setAnnounce({ text: `${wanted}: ${machineSubLine('unable', { deviceNoun })}`, assertive: true });
+  }, [wanted, wantedRow, selected, picked, deviceNoun]);
   const target = send && !choosing ? send.machine : selected;
 
   // Role and allowed roots of the selected machine, for the default folder and refusal wording.
@@ -388,10 +386,13 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
           doSend(selected, dir);
           return;
         case 'cancel': {
-          const stays = isSendingKind(screen.kind) && screen.k > 0;
+          // What has arrived stays there, and is said. How much of a folder that is, shows at its end.
+          const begun = screen.k > 0 || (screen.sentBytes > 0 && summary.items.some((item) => item.folder));
+          const unfinished = isSendingKind(screen.kind) || screen.resumable;
+          const stays = unfinished && begun;
           // Otherwise files still go to the machine while the person believes they do not.
           discard((err) => {
-            if (!busy && !isSendingKind(screen.kind)) return;
+            if (!busy && !unfinished) return;
             // The message would lie behind this screen, if it is still there.
             if (stays && rootRef.current) finish({ hiddenAs: 'sending' });
             sayLate(`Sending to ${target} was not cancelled.`, err);
@@ -428,7 +429,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
         case 'choose_machine':
           setChoosing(true);
           setSendError(null);
-          setPicked(null);
+          setPicked('');
           return;
         case 'pair':
           discard();
@@ -437,7 +438,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
         default:
       }
     },
-    [doSend, selected, target, dir, screen, discard, send, busy, finish, resumePaused],
+    [doSend, selected, target, dir, screen, summary, discard, send, busy, finish, resumePaused],
   );
 
   backRef.current = () => runAction(view.back);
@@ -542,32 +543,34 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
                   selected=${selected}
                   loading=${!machineList}
                   deviceNoun=${deviceNoun}
-                  onPick=${(name) => {
-                    setPicked(name);
-                    if (!frozenOrder) setFrozenOrder(shareMachineRows(machineList, capsFor).map((r) => r.name));
-                  }}
+                  onPick=${setPicked}
+                  onTouch=${keepOrder}
                 />
                 <${FolderRow} dir=${dir} technical=${technical} />
               `}
         </div>
-        <footer class="share-bar">
-          ${view.bar.map(
-            (b) => html`
-              <button
-                type="button"
-                key=${b.action}
-                class=${['btn', b.primary ? 'primary' : ''].filter(Boolean).join(' ')}
-                disabled=${Boolean(b.disabled || (busy && (b.action === 'send' || b.action === 'retry')))}
-                onClick=${() => {
-                  if (b.action === 'cancel' && sending && performance.now() - sendingSince.current < DOUBLE_TAP_MS) return;
-                  runAction(b.action);
-                }}
-              >
-                ${b.label}
-              </button>
-            `,
-          )}
-        </footer>
+        ${view.bar.length > 0
+          ? html`
+              <footer class="share-bar">
+                ${view.bar.map(
+                  (b) => html`
+                    <button
+                      type="button"
+                      key=${b.action}
+                      class=${['btn', b.primary ? 'primary' : ''].filter(Boolean).join(' ')}
+                      disabled=${Boolean(b.disabled || (busy && (b.action === 'send' || b.action === 'retry')))}
+                      onClick=${() => {
+                        if (b.action === 'cancel' && sending && performance.now() - sendingSince.current < DOUBLE_TAP_MS) return;
+                        runAction(b.action);
+                      }}
+                    >
+                      ${b.label}
+                    </button>
+                  `,
+                )}
+              </footer>
+            `
+          : null}
         <div class="share-live" role=${announce.assertive ? 'alert' : 'status'} aria-live=${announce.assertive ? 'assertive' : 'polite'}>
           ${announce.text}
         </div>
@@ -622,7 +625,7 @@ function ShareSummary({ lines }) {
   `;
 }
 
-function MachinePicker({ rows, selected, settled, loading, deviceNoun, onPick }) {
+function MachinePicker({ rows, selected, settled, loading, deviceNoun, onPick, onTouch }) {
   return html`
     <h2 class="label share-label" id="share-to">To</h2>
     ${loading && rows.length === 0
@@ -638,6 +641,8 @@ function MachinePicker({ rows, selected, settled, loading, deviceNoun, onPick })
             data-settled=${settled ? '1' : undefined}
             value=${selected}
             onChange=${onPick}
+            onPointerDown=${onTouch}
+            onFocusCapture=${onTouch}
             options=${rows.map((row) => {
               const sub = machineSubLine(row.status, { deviceNoun });
               const dot = row.dot === 'on' ? 'dot' : row.dot === 'checking' ? 'dot asking' : 'dot off';

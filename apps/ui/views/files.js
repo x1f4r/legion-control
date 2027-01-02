@@ -4070,6 +4070,7 @@ function RecentView({
   recentFiles,
   machines,
   missingRecents = null,
+  asItIsNow,
   deviceNoun,
   technical,
   onOpenFile,
@@ -4088,16 +4089,17 @@ function RecentView({
   const recentMenu = useCallback(
     (item) => {
       if (!onOpenItemSheet || !item) return;
+      const { size, mtime } = asItIsNow(item);
       onOpenItemSheet(item.machine, {
         name: item.name || baseFileName(item.path),
         path: item.path,
         kind: item.kind || 'file',
         category: item.category,
-        size: item.size,
-        mtime: item.mtime,
+        size,
+        mtime,
       });
     },
-    [onOpenItemSheet],
+    [onOpenItemSheet, asItIsNow],
   );
   const recentLongPress = useItemLongPress(recentMenu);
   if (!recentFiles || recentFiles.length === 0) {
@@ -4135,7 +4137,7 @@ function RecentView({
                 onOpenMissing(item);
                 return;
               }
-              onOpenFile(item.machine, item);
+              onOpenFile(item.machine, asItIsNow(item));
             }}
           >
             <${EntryThumb} entry=${{ ...item, name: label }} />
@@ -4858,12 +4860,9 @@ export function FilesView({
         runWithConcurrency(list, RECENT_STAT_CONCURRENCY_PER_MACHINE, async (item) => {
           const key = `${item.machine}\0${item.path}`;
           try {
-            if (capsStore) {
-              await capsStore.call('fs.stat', { path: item.path }, { on: mName });
-            } else {
-              await link.call('fs.stat', { path: item.path }, { on: mName });
-            }
-            recentStatCacheRef.current.set(key, { missing: false, at: Date.now() });
+            const asked = (capsStore || link).call('fs.stat', { path: item.path }, { on: mName });
+            const stat = capsStore ? (await asked).value : await asked;
+            recentStatCacheRef.current.set(key, { missing: false, at: Date.now(), size: stat?.size, mtime: stat?.mtime });
             setMissingRecents((prev) => {
               if (!prev.has(key)) return prev;
               const next = new Set(prev);
@@ -4887,6 +4886,13 @@ export function FilesView({
     },
     [capsStore, link],
   );
+
+  /** A recent file as its machine last described it here. What was noted when it was opened may be long past. */
+  const asItIsNow = useCallback((item) => {
+    const seen = recentStatCacheRef.current.get(`${item.machine}\0${item.path}`);
+    const fresh = seen && Date.now() - seen.at < RECENT_STAT_CACHE_TTL_MS ? seen : null;
+    return { ...item, size: fresh?.size ?? null, mtime: fresh?.mtime ?? null };
+  }, []);
 
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function') return undefined;
@@ -4934,6 +4940,8 @@ export function FilesView({
         size: entry.size,
         mtime: entry.mtime,
       });
+      // Its folder may know more by now, and it may change while it is open.
+      recentStatCacheRef.current.delete(`${machine}\0${entry.path}`);
       setRecentFiles(nextRecent);
       setViewerEntryCache({ machine, entry, siblings: siblings || folderEntries, moreSiblings });
       navigateHref(routeHref({ ...route, viewer: { machine, path: entry.path } }));
@@ -5578,6 +5586,7 @@ export function FilesView({
           recentFiles=${recentFiles}
           machines=${machines}
           missingRecents=${missingRecents}
+          asItIsNow=${asItIsNow}
           deviceNoun=${deviceNoun}
           technical=${technical}
           onOpenFile=${openFile}

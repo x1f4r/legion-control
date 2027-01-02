@@ -48,6 +48,7 @@ import {
 import { keepFocus } from './lib/focus.js';
 import { useWide } from './lib/layout.js';
 import { createThumbCache } from './lib/thumb-cache.js';
+import { followTransfers } from './lib/transfers.js';
 import {
   classifyHorizontalSwipe,
   EDGE_BACK_ZONE_PX,
@@ -696,9 +697,7 @@ function App() {
       setDeviceTransfers([]);
       return undefined;
     }
-    let alive = true;
     const applyTransfers = (list) => {
-      if (!alive || !Array.isArray(list)) return;
       const prevStates = prevTransferStatesRef.current;
       const nextStates = new Map(list.map((t) => [t.id, t.state]));
       const newlyFailed = [];
@@ -732,18 +731,7 @@ function App() {
         });
       }
     };
-    link
-      .transfers()
-      .then(applyTransfers)
-      .catch(() => {});
-    const unsub =
-      typeof link.onTransferEvent === 'function'
-        ? link.onTransferEvent(applyTransfers)
-        : null;
-    return () => {
-      alive = false;
-      if (typeof unsub === 'function') unsub();
-    };
+    return followTransfers(link, applyTransfers).stop;
   }, [link, linkState?.ready, clearToast, showToast, folderChanges]);
 
   // Track background fs.transfer jobs until they finish — even minutes after the toast closes —
