@@ -13,6 +13,8 @@ export const PING_CLIENT_TIMEOUT_MS = 6_000;
 export const DETAIL_TIMEOUT_MS = 5_000;
 export const MAX_CONCURRENT_PINGS = 8;
 export const OFFLINE_RECHECK_MS = 2 * 60 * 1000;
+/** One heard this lately may only have lost its network for a moment, and is asked every time. */
+export const LATELY_MS = 10 * 60 * 1000;
 /** How long fresher figures of machines already on screen wait for each other. */
 export const PAINT_TOGETHER_MS = 100;
 
@@ -37,7 +39,16 @@ function isPairingError(err) {
 }
 
 /** Whether a call ended without any word from a machine. Any other error is an answer. */
-const isSilence = (err) => !err?.code || ['unreachable', 'timeout', 'cancelled'].includes(err.code);
+export const isSilence = (err) => !err?.code || ['unreachable', 'timeout', 'cancelled'].includes(err.code);
+
+/** Whether a machine is on as far as anyone heard: one that was on and is not heard any more is not. */
+export const isOn = (m) => Boolean(m?.reachable) && !m.unanswered;
+
+/** The class of the dot that stands for a machine. */
+export function machineDot(m) {
+  if (isOn(m)) return m.busy ? 'dot busy' : 'dot';
+  return (m?.asking || m?.status === 'asking') && !m.unanswered ? 'dot asking' : 'dot off';
+}
 
 /**
  * Calls a tool with an independent client-side timeout while respecting a parent AbortSignal.
@@ -223,7 +234,7 @@ function makeEntry(name, isLocal, listed, prev, { isLocalComputer = false, nodeN
     status: keepLive ? 'answering' : keepOff ? 'offline' : 'asking',
     reachable: keepLive ? true : false,
     asking: !keepLive && !keepOff,
-    unanswered: !keepLive && !keepOff && Boolean(prev?.unanswered),
+    unanswered: !keepOff && Boolean(prev?.unanswered),
     fromCache: Boolean(prev?.fromCache && !keepLive),
     reason: keepOff ? prev.reason || null : null,
     error: keepOff ? prev.error || null : null,
@@ -273,8 +284,9 @@ async function runPool(items, concurrency, worker) {
  * 3. Sends one `fleet.ping` per remote machine in parallel; only answering machines receive
  *    per-machine `sys.info`, `job.list`, and `power.status` calls, each with its own timeout.
  *
- * When no machine answers at all, it is this device that is cut off: every machine keeps its last
- * known state, one that never answered is marked `unanswered`, and the refresh fails. In the app,
+ * A machine that may be on and was not heard is `unanswered` until it answers. When no machine
+ * answers at all, it is this device that is cut off: every machine keeps its last known state, and
+ * the refresh fails. In the app,
  * whose calls do not all go through one machine, the others are asked directly when the one that
  * should ask them is silent.
  *
@@ -447,6 +459,7 @@ export async function refreshFleetProgressive({
       status: 'offline',
       reachable: false,
       asking: false,
+      unanswered: false,
       fromCache: false,
       lastCheckedAt: now(),
       error,
@@ -498,6 +511,7 @@ export async function refreshFleetProgressive({
             status: 'answering',
             reachable: true,
             asking: false,
+            unanswered: false,
             fromCache: false,
             error: null,
             reason: null,
@@ -557,6 +571,7 @@ export async function refreshFleetProgressive({
               status: 'answering',
               reachable: true,
               asking: false,
+              unanswered: false,
               fromCache: false,
               lastSeenAt: now(),
               os: prev.os || ver.os || null,
@@ -700,16 +715,16 @@ export async function refreshFleetProgressive({
     : Promise.resolve();
 
   // Probe each remote machine once; machines known to be off are checked quietly at most every
-  // `offlineRecheckMs` (or when `forceOffline` is set) without flipping back to `asking`.
+  // `offlineRecheckMs` (always when `forceOffline` is set, or when they were heard lately) without
+  // flipping back to `asking`.
   const unsure = [];
   const remotesPromise = runPool(remoteNames, maxConcurrentPings, async (name) => {
     if (signal?.aborted) return;
     const current = map.get(name);
     if (current?.status === 'offline' && !forceOffline) {
       if (!checkOffline) return;
-      if (current.lastCheckedAt && now() - current.lastCheckedAt < offlineRecheckMs) {
-        return;
-      }
+      const isLate = now() - (current.lastSeenAt || 0) > LATELY_MS;
+      if (isLate && current.lastCheckedAt && now() - current.lastCheckedAt < offlineRecheckMs) return;
     }
 
     let pingEntry = null;
@@ -765,6 +780,7 @@ export async function refreshFleetProgressive({
       status: 'answering',
       reachable: true,
       asking: false,
+      unanswered: false,
       fromCache: false,
       error: null,
       reason: null,
@@ -785,8 +801,11 @@ export async function refreshFleetProgressive({
   if (signal?.aborted) return null;
   if (fatalError) throw fatalError;
 
+  const markSilent = (isSilent) => {
+    for (const [name, m] of map) if (isSilent(m)) map.set(name, { ...m, unanswered: true });
+  };
   if (answers === 0) {
-    for (const [name, m] of map) if (m.asking) map.set(name, { ...m, unanswered: true });
+    markSilent((m) => m.asking || m.reachable);
     paint();
     throw {
       code: 'unreachable',
@@ -806,6 +825,7 @@ export async function refreshFleetProgressive({
     ? !hereAnswered && !hereEntry.isLocalComputer
     : hereEntry?.status === 'asking' || hereEntry?.asking;
   if (hereIsOff) switchOff(here, null);
+  markSilent((m) => m.asking);
 
   activeCachedAt = null;
   if (paintTimer !== null) clearTimeout(paintTimer);

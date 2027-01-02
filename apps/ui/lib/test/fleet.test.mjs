@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   callWithTimeout,
   hydrateFleetCache,
+  isOn,
   pickShown,
   refreshFleetProgressive,
   serializeFleetCache,
@@ -272,12 +273,15 @@ test('a device that reaches nothing keeps what it knew, says so, and sees every 
     await new Promise((r) => setTimeout(r, 120));
     assert.deepEqual(states(last), ['nas on', 'pi on', 'tower on']);
     assert.equal(last.heard, false);
+    // They were on, and nobody hears them now.
+    assert.ok(last.machines.every((m) => m.unanswered && !isOn(m)));
     assert.equal(last.machines.find((m) => m.name === 'pi').canWake, true);
 
     ['tower', 'pi'].forEach((name) => up.add(name));
     const back = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines: last.machines });
     assert.deepEqual(states(back), ['nas offline', 'pi on', 'tower on']);
     assert.equal(back.heard, true);
+    assert.ok(back.machines.every((m) => !m.unanswered));
   }
 });
 
@@ -351,6 +355,32 @@ test('refreshFleetProgressive shows a new machine at once and passes newer figur
   const second = await refresh(first.last.machines);
   assert.ok(second.shown.length <= 2, `a refresh of known machines drew ${second.shown.length} times`);
   assert.ok(second.last.machines.every((m) => m.sys.cpu.usage_pct === 90));
+});
+
+test('one lost answer about a new machine does not leave it checking, and the next one shows it', async () => {
+  let isLost = true;
+  const link = partlyUp(new Set(['tower', 'pi']));
+  const { call } = link;
+  link.call = async (tool, args, options) => {
+    if (isLost && tool === 'fleet.ping' && args.machines[0] === 'pi') throw silence;
+    return call(tool, args, options);
+  };
+  const first = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines: [known('tower')] });
+  const pi = first.machines.find((m) => m.name === 'pi');
+  assert.ok(pi.asking && pi.unanswered);
+  isLost = false;
+  const next = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines: first.machines });
+  assert.ok(isOn(next.machines.find((m) => m.name === 'pi')));
+});
+
+test('a machine that was heard a moment ago is asked again at every refresh', async () => {
+  const up = new Set(['tower']);
+  const now = () => 1_700_000_000_000;
+  const refresh = (initialMachines) => refreshFleetProgressive({ link: partlyUp(up), localNode: 'tower', initialMachines, now });
+  const first = await refresh([known('tower'), known('pi', { lastSeenAt: now() - 60_000 }), known('nas', { lastSeenAt: now() - 3_600_000 })]);
+  assert.deepEqual(states(first), ['nas offline', 'pi offline', 'tower on']);
+  ['pi', 'nas'].forEach((name) => up.add(name));
+  assert.deepEqual(states(await refresh(first.machines)), ['nas offline', 'pi on', 'tower on']);
 });
 
 test('the machine shown beside the list stays until it leaves the list', () => {

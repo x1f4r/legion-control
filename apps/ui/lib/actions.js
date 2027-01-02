@@ -2,6 +2,7 @@
 // power choices, and the index "Jump to" searches.
 
 import { machineRefused } from './activity.js';
+import { machineDot } from './fleet.js';
 import { osLabel } from './format.js';
 import { FLEET_PAGES, routeHref } from './route.js';
 import { unavailableReason } from './schema.js';
@@ -92,7 +93,7 @@ export function powerChoices(machine, { allowedSet = null, whoami = null, techni
     reason: may(tool) ? null : deny(tool),
   });
 
-  if (!machine || machine.status === 'asking' || machine.asking) {
+  if (!machine || machine.status === 'asking' || machine.asking || machine.unanswered) {
     return { state: 'asking', items: [], pending: null };
   }
   // It answered, so it is on, and it takes nothing from this device.
@@ -151,13 +152,12 @@ export function jumpIndex({
   const listed = machines.filter((m) => showOffline || m.reachable || m.asking || m.status === 'asking');
 
   for (const m of listed) {
-    const asking = m.asking || m.status === 'asking';
     go(`m:${m.name}`, m.name, 'machines', { section: 'machines', machine: m.name }, {
       group: 'Machines',
       home: true,
-      detail: m.reachable ? '' : asking ? (m.unanswered ? 'Not reachable' : 'Checking') : machineRefused(m) ? 'No access' : 'Off',
+      detail: m.unanswered ? 'Not reachable' : m.reachable ? '' : m.asking || m.status === 'asking' ? 'Checking' : machineRefused(m) ? 'No access' : 'Off',
       aliases: 'machine overview',
-      dot: m.reachable ? (m.busy ? 'dot busy' : 'dot') : asking ? 'dot asking' : 'dot off',
+      dot: machineDot(m),
     });
   }
 

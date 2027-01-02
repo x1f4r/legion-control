@@ -149,7 +149,7 @@ export function createWakeController({
 
   function pickWakeRunner(targetName) {
     const list = getMachines() || [];
-    const online = list.find((m) => m.reachable && m.name !== targetName);
+    const online = list.find((m) => m.reachable && !m.unanswered && m.name !== targetName);
     return online?.name || getLocalNode() || undefined;
   }
 

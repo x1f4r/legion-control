@@ -180,7 +180,7 @@ function formatMachineWork(machine) {
  */
 export function formatMachineRowState(machine, nowMs = Date.now(), { wakePending = false, seenAt = null } = {}) {
   if (!machine) return '';
-  if (isAsking(machine) && machine.unanswered) {
+  if (machine.unanswered) {
     return machine.lastSeenAt ? `Last seen ${formatRelativeTime(machine.lastSeenAt, nowMs)}` : '';
   }
   if (isAsking(machine)) return 'Checking…';
@@ -198,7 +198,8 @@ export function formatMachineRowState(machine, nowMs = Date.now(), { wakePending
 /** The state beside a machine's own title: "Busy, on for 11 hours", "Off, last on 14 days ago". */
 export function formatMachineStateLine(machine, nowMs = Date.now(), { wakePending = false } = {}) {
   if (!machine) return '';
-  if (isAsking(machine)) return machine.unanswered ? 'Not reachable' : 'Checking…';
+  if (machine.unanswered) return 'Not reachable';
+  if (isAsking(machine)) return 'Checking…';
   if (!machine.reachable) {
     if (wakePending) return 'Waking…';
     if (machineRefused(machine)) return 'No access';
@@ -259,9 +260,10 @@ export function formatAge(ms) {
   return `${formatDuration(s)} ago`;
 }
 
-export function formatStaleLine(lastFreshAt, nowMs = Date.now()) {
-  if (!Number.isFinite(lastFreshAt) || lastFreshAt <= 0) return 'Not answering';
-  return `Not answering, last update ${formatAge(nowMs - lastFreshAt)}`;
+export function formatStaleLine(lastFreshAt, nowMs = Date.now(), { saidWhy = false } = {}) {
+  const age = Number.isFinite(lastFreshAt) && lastFreshAt > 0 ? formatAge(nowMs - lastFreshAt) : null;
+  if (saidWhy) return age ? `Last update ${age}` : '';
+  return age ? `Not answering, last update ${age}` : 'Not answering';
 }
 
 /** The hottest reported part, processor or a graphics card, or null. */
