@@ -3268,12 +3268,15 @@ impl Transfer<'_> {
         };
         let (real_from, real_to) = (really(from, source_stat), really(to, &there));
         // What a copy deletes at the destination, or a link it replaces there, may be on a way.
-        let takes = !plan.delete.is_empty()
-            || (if_exists == IfExists::Replace
-                && may_replace_link(&from_tree, &to_tree, &plan, &args.exclude));
+        // That takes a look at every entry, so it is only asked where the answer counts.
+        let takes = || {
+            !plan.delete.is_empty()
+                || (if_exists == IfExists::Replace
+                    && may_replace_link(&from_tree, &to_tree, &plan, &args.exclude))
+        };
         // A node from before the releases does not say where a folder is. Copies go on with it.
         let unknown = |real: &Option<End>, stat: &StatReply| {
-            real.is_none() && (args.move_source || (takes && stat.resolved_path.is_some()))
+            real.is_none() && (args.move_source || (stat.resolved_path.is_some() && takes()))
         };
         if ways_may_change
             && let Some((end, ..)) = [(from, &real_from, source_stat), (to, &real_to, &there)]
@@ -7074,7 +7077,8 @@ mod tests {
             .map(|lost| (lost.paths, lost.unseen))
     }
 
-    /// What `say` says of that copy. Of the names `there`, one that ends in `@` is a link.
+    /// What `say` says of that copy. Of the names `there`, one that ends in `@` is a link, and one
+    /// that ends in `=` a file with something in it.
     fn planned<T>(
         from: &str,
         sent: &str,
@@ -7107,9 +7111,17 @@ mod tests {
         let dest = Manifest {
             entries: there
                 .iter()
-                .map(|path| match path.strip_suffix('@') {
-                    Some(link) => entry(link, EntryKind::Symlink),
-                    None => entry(path, EntryKind::Dir),
+                .map(|path| {
+                    if let Some(link) = path.strip_suffix('@') {
+                        entry(link, EntryKind::Symlink)
+                    } else if let Some(file) = path.strip_suffix('=') {
+                        Entry {
+                            size: 1,
+                            ..entry(file, EntryKind::File)
+                        }
+                    } else {
+                        entry(path, EntryKind::Dir)
+                    }
                 })
                 .collect(),
             skipped: skipped.iter().map(skip).collect(),
@@ -7143,7 +7155,11 @@ mod tests {
     fn a_link_that_may_give_way_is_found_also_where_it_is_not_listed() {
         let exact = Some(false);
         let replaced = |sent, there: &[&str], skipped: &[&str], exclude: &[&str], folds| {
-            planned("/s", sent, there, skipped, exclude, folds, may_replace_link)
+            let say = |from: &Tree<'_>, to: &Tree<'_>, plan: &Plan, exclude: &[String]| {
+                assert!(!plan.send.is_empty(), "{sent}");
+                may_replace_link(from, to, plan, exclude)
+            };
+            planned("/s", sent, there, skipped, exclude, folds, say)
         };
         assert!(replaced("z", &["z@"], &[], &[], exact));
         assert!(replaced("z/", &["z@"], &[], &[], exact));
@@ -7155,7 +7171,7 @@ mod tests {
         assert!(replaced("z", &[], &["a", NOT_ALL_NAMED], &[], exact));
         assert!(!replaced("z", &[], &["a"], &[], exact));
         // What is listed as something else is no link, whatever else was skipped.
-        assert!(!replaced("z", &["z"], &[NOT_ALL_NAMED], &[], exact));
+        assert!(!replaced("z", &["z="], &[NOT_ALL_NAMED], &[], exact));
         // Listed or left out in other letters, where those do not count.
         for folds in [None, Some(true)] {
             assert!(replaced("z", &["Z@"], &[], &[], folds), "{folds:?}");
