@@ -59,6 +59,8 @@ export function VersionsScreen(props) {
   const ready = rows.filter((r) => r.state === 'new' && mayUse(props, r.machine, 'meta.update') && r.run?.state !== 'done');
   const newest = rows.find((r) => r.next)?.next;
   const checking = rows.some((r) => r.state === 'checking');
+  // Until every machine has said whether there is something for it, "all" would leave some out.
+  const asking = versions.pending.length > 0 || rows.some((r) => checks.reads.get(r.machine)?.busy !== false);
 
   // One after the other, and last the machine every other one is reached through.
   async function updateAll() {
@@ -77,7 +79,7 @@ export function VersionsScreen(props) {
               busy=${checking}
               action=${ready.length > 1 || all
                 ? html`
-                    <button type="button" class="btn primary" disabled=${updating}
+                    <button type="button" class="btn primary" disabled=${updating || asking}
                       aria-busy=${all ? 'true' : undefined} onClick=${updateAll}>
                       Update all
                     </button>
@@ -90,7 +92,7 @@ export function VersionsScreen(props) {
         : null}
       <div class="list">
         ${rows.map((row) => html`<${VersionRow} key=${row.machine} row=${row} technical=${technical}
-          can=${mayUse(props, row.machine, 'meta.update')} locked=${updating} only=${ready.length === 1}
+          can=${mayUse(props, row.machine, 'meta.update')} locked=${updating} only=${ready.length === 1} told=${ready.length === 0}
           onUpdate=${async () => {
             await update(props, row.machine, row.next);
             onRefreshFleet?.();
@@ -101,7 +103,8 @@ export function VersionsScreen(props) {
   `;
 }
 
-function VersionRow({ row, can, locked, only, technical, onUpdate }) {
+/** `told`: the headline says already that machines are still checked. */
+function VersionRow({ row, can, locked, only, told, technical, onUpdate }) {
   const { machine, state, current, next, run } = row;
   const line =
     run?.state === 'done'
@@ -110,7 +113,9 @@ function VersionRow({ row, can, locked, only, technical, onUpdate }) {
         ? next ? `Updating to ${next}…` : 'Updating…'
         : state === 'package'
             ? `${current}, updated by ${row.manager}`
-            : current;
+            : state === 'checking' && !told
+              ? `${current}, checking…`
+              : current;
   return html`
     <div class="row">
       <span class="body">
@@ -124,7 +129,7 @@ function VersionRow({ row, can, locked, only, technical, onUpdate }) {
         ? html`
             <button type="button" class=${only ? 'btn small primary' : 'btn small'} disabled=${locked}
               aria-busy=${run?.state === 'busy' ? 'true' : undefined}
-              aria-label=${`Update ${machine}`} onClick=${onUpdate}>
+              aria-label=${run?.state === 'failed' ? `Try again to update ${machine}` : `Update ${machine}`} onClick=${onUpdate}>
               ${run?.state === 'failed' ? 'Try again' : 'Update'}
             </button>
           `
