@@ -5384,6 +5384,9 @@ async fn relay_with_timeout(
                 }
             }
         }
+        // Before the flush: once it has it all, `dest` may answer sooner than the flush comes back.
+        copied += read as u64;
+        meter.add(&buf[..read]);
         {
             let idle = tokio::time::sleep(idle_timeout);
             tokio::pin!(idle);
@@ -5424,8 +5427,6 @@ async fn relay_with_timeout(
                 }
             }
         }
-        copied += read as u64;
-        meter.add(&buf[..read]);
     }
     if let Amount::Exactly(_) | Amount::Patch(_) = amount {
         // All that was announced has passed; a source that has more is not behaving.
@@ -6858,6 +6859,54 @@ mod tests {
         );
         assert_eq!(started.elapsed(), Duration::from_secs(4));
         hb_task.abort();
+    }
+
+    /// Takes all it is given and answers that with an error at once, before it says that a flush went
+    /// through, which on Windows is the order in which a pipe to another process can tell.
+    struct AnswersBeforeFlush(tokio::io::DuplexStream);
+
+    impl AsyncWrite for AnswersBeforeFlush {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let answer = b"{\"error\":{\"code\":\"timeout\",\"message\":\"It took too long.\"}}\n";
+            let answered = std::pin::Pin::new(&mut self.0).poll_write(cx, answer);
+            assert!(answered.is_ready());
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_destination_took_counts_as_sent_however_fast_it_answers() {
+        let (dest_ctrl_in, dest_ctrl_out) = tokio::io::duplex(4096);
+        let (_src_sink, src_writer) = tokio::io::duplex(64);
+        let payload = make_payload(5, 96);
+        let source_reader = Box::new(std::io::Cursor::new(payload));
+        let mut source = custom_conn("src", source_reader, Box::new(src_writer));
+        let writer = Box::new(AnswersBeforeFlush(dest_ctrl_out));
+        let mut dest = custom_conn("dst", Box::new(dest_ctrl_in), writer);
+        let sent = Sent::default();
+        let mut meter = Meter::quiet(&sent);
+        let amount = Amount::Patch(96);
+        let relayed = relay(&mut source, &mut dest, amount, &mut meter).await;
+        assert!(matches!(relayed, Err(Broken::Destination(_))));
+        assert_eq!(sent.bytes.load(Ordering::Relaxed), 96);
     }
 
     /// A destination that puts a file together from its own old one takes nothing for as long as it
