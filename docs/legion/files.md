@@ -496,7 +496,8 @@ The interface's content security policy grows by exactly what this needs: `img-s
 
 - **Download to this device** (app): a native command streams the file into a private `.part` file
   with bounded 64 KiB memory, resumes from the partial file's byte offset across network drops,
-  pauses, or restarts, verifies the completed file against `fs.hash` (BLAKE3), sanitizes the file
+  pauses, or restarts, verifies the completed file against `fs.hash` (BLAKE3; the
+  size alone where the role does not include it), sanitizes the file
   name against the union of Windows, POSIX and Unicode control/format rules (stripping separators,
   drive prefixes, NTFS streams, BiDi overrides and reserved Windows device names), and places it
   without overwriting existing files (atomic `hard_link` / exclusive create with `name (2).ext`
@@ -527,7 +528,9 @@ The interface's content security policy grows by exactly what this needs: `img-s
   over the bulk pipe's `put` through `Link::open_put` with `"if_exists": "fail"` (stepping to a
   numbered `name (2).ext` sibling on `exists` when the node advertises `if_exists`, and keeping an
   `fs.stat` pre-check for older nodes that do not), remote `.legion-part` resume and BLAKE3
-  verification.
+  verification. When the last answer is lost, `fs.hash` says whether the file is there, for as long
+  as the machine reads it. If nobody can tell, the upload ends as one that may have arrived and is
+  not sent again under another name.
 - **Add from this device** (browser, `apps/ui/link/uploads.js`): the browser's picker, or files and
   folders dropped on the page or pasted into it, which go through the share screen with the open
   folder as its first choice. A page has no bulk pipe, so files go through ordinary calls, each
@@ -537,7 +540,8 @@ The interface's content security policy grows by exactly what this needs: `img-s
   `fs.move` gives it its name when every byte is there. A taken name becomes `name (2).ext`, and
   a backslash in a name becomes `_` unless the machine says it does not run Windows, with a number
   where that name is taken beside it. Names in a folder that differ only in case, or in how they spell
-  a letter, get a number too where the disk would take them for one. When an answer is lost,
+  a letter, get a number too where the disk would take them for one, or where the role may not
+  look. When an answer is lost,
   `fs.stat` says how much arrived before anything is sent again. The size is checked after every piece and at the end; unlike the app there
   is no BLAKE3 comparison. A folder is one row in Activity, and never merges into one of the same
   name. Going on after a pause or a failure, `fs.stat` checks each file already sent, and what is
@@ -565,7 +569,9 @@ The interface's content security policy grows by exactly what this needs: `img-s
   the folder in Legion), "Not sent to tower" with "Try again" when the machine could not be reached, or
   "2 of 3 sent to tower". "Try again" resends only what did not arrive, to the same folder, while
   Legion's process holds the share. On Android, a button pressed after that process ended changes
-  its notification to "Open Legion to go on.", also for Pause, Resume and Cancel.
+  its notification to "Open Legion to go on.", also for Pause, Resume and Cancel, and what was
+  pressed is done when Legion opens (a pause is over by then). A transfer that belongs to no batch posts such a notification when
+  it fails, on desktops too: "a.bin not sent to tower" or "Couldn't download a.bin".
 
 Nothing here makes a person wait. Starting a download, an upload or a transfer returns at once;
 the interface stays free to browse, play something else or leave Files, and the work shows in
@@ -580,18 +586,20 @@ so they do not depend on a screen being open:
   switches apps, locks the screen or swipes Legion away from Recents. While all transfers are
   paused, the service detaches from foreground state so paused jobs do not consume Android 15+'s
   6-hour rolling `dataSync` quota while keeping Resume and Cancel buttons live. If Android's
-  `dataSync` time limit fires (`onTimeout`), active transfers pause cleanly with a tap-to-resume
-  notification and the service stops within Android's grace window. The queue is persisted to disk;
+  `dataSync` time limit fires (`onTimeout`), active transfers pause cleanly with a notification and
+  the service stops within Android's grace window. They go on when Legion is open
+  again. The queue is persisted to disk;
   after process death (`force-stop`, OOM) or reboot (Android 15+ forbids `BOOT_COMPLETED` receivers
   from starting `dataSync` foreground services), unfinished transfers resume from their partial
   files the next time Legion opens, and finished downloads post a notification that opens the file.
 - **Desktop (Linux, macOS, Windows)**: the same queue. Closing the window while it is working
-  hides the window, sends a system notification, and exits automatically once the queue drains;
+  hides the window, sends a system notification, and exits automatically once the queue drains, or once
+  nothing but a silent machine is waited for, which a last notification says;
   quitting outright asks for confirmation first. Unfinished transfers resume on the next start.
 - **iPhone and iPad**: the same queue. When the person leaves Legion, transfers go on for as long as
   iOS lets an app run (about half a minute), then pause, and resume when Legion returns. What ended
-  meanwhile is said in a notification. iOS asks about those with the first transfer a person starts,
-  and the transfer does not wait for the answer. `state()` reports `transfer_capabilities:
+  meanwhile, and that the rest is paused, is said in a notification. iOS asks about those
+  with the first transfer a person starts, and the transfer does not wait for the answer. `state()` reports `transfer_capabilities:
   { background: false, pauses_in_background: true, can_upload: true, can_open_externally: true,
   can_open_downloads: true }`. "Add from this device" offers the photo library and Files. "Open in
   another app" shows iOS's share sheet. Downloads land in `Documents/Downloads`, and "Show in
@@ -613,8 +621,8 @@ more try.
 
 Such waiting keeps neither a closed app nor Android's foreground service running, and on an iPhone
 or iPad Legion gives back the time iOS lends it off the screen. Android's notification about
-transfers says "Open Legion to go on." then. An iPhone or iPad posts one with these words when it
-happens off the screen, and takes it away when Legion returns.
+transfers says "Open Legion to go on." then. An iPhone or iPad posts one with these words when Legion
+leaves the screen or is off it already, and takes it away when Legion returns.
 
 ## The interface
 
