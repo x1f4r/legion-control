@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -177,6 +178,24 @@ class Probe(unittest.TestCase):
         self.assertEqual(question[0] & 0x80, 0x80, "a long header")
         self.assertEqual([byte & 0x0F for byte in question[1:5]], [0x0A] * 4, "a version no server has")
         self.assertEqual(probe.quic_versions(question)[:23], b"\x80\0\0\0\0\x08our-side\x08far-side")
+
+    def test_the_round_trip_by_tcp_is_that_of_the_line(self):
+        def slowly(look_up):
+            def look_up_slowly(*arguments, **options):
+                time.sleep(0.03)
+                return look_up(*arguments, **options)
+
+            return look_up_slowly
+
+        with socket.create_server(("127.0.0.1", 0), backlog=50) as server:
+            slow = {name: slowly(getattr(socket, name)) for name in ("getaddrinfo", "gethostbyname")}
+            start = time.monotonic()
+            with unittest.mock.patch.multiple(socket, **slow):
+                found = probe.connect("localhost", server.getsockname()[1])
+            took = time.monotonic() - start
+        self.assertTrue(found["open"])
+        self.assertLess(found["rtt"], 25, "without the time it takes to look up a name")
+        self.assertGreater(took, 0.9, "one busy moment of this machine does not decide")
 
 
 class Udp(unittest.TestCase):

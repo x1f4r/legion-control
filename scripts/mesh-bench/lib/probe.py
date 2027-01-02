@@ -275,14 +275,18 @@ def hold(host, port, seconds):
 
 
 def connect(host, port):
-    times = []
+    """Connect 20 times within a second. Looking up the name is no part of the round trip."""
+    address, times = (socket.gethostbyname(host), int(port)), []
     for _ in range(20):
-        start = time.perf_counter()
-        try:
-            socket.create_connection((host, int(port)), timeout=1.5).close()
-        except OSError:
-            break
-        times.append((time.perf_counter() - start) * 1000)
+        with socket.socket() as sock:
+            sock.settimeout(1.5)
+            start = time.perf_counter()
+            try:
+                sock.connect(address)
+            except OSError:
+                break
+            times.append((time.perf_counter() - start) * 1000)
+        time.sleep(0.05)
     return {"open": bool(times), "rtt": sorted(times)[len(times) // 2] if times else None}
 
 
