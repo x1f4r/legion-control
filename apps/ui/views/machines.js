@@ -392,7 +392,7 @@ export function MachinesView({
     const dotClass = selectedMachine
       ? isAskingMachine(selectedMachine)
         ? 'dot asking'
-        : !selectedMachine.reachable
+        : !selectedMachine.reachable || cutOff
           ? 'dot off'
           : 'dot'
       : 'dot off';
@@ -418,7 +418,7 @@ export function MachinesView({
               <span class=${dotClass} aria-hidden="true"></span>
               <span class="pane-title-words" data-tauri-drag-region>
                 <span class="pane-title-text" data-tauri-drag-region><${MachineName} name=${selectedMachine.name} /></span>
-                ${selectedMachine.reachable
+                ${selectedMachine.reachable && !cutOff
                   ? html`<${MachineState} key=${selectedMachine.name} machine=${selectedMachine} link=${link} />`
                   : null}
               </span>
