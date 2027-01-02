@@ -1,7 +1,7 @@
 // The Projects section: the repositories a machine works on, pulling them and running their tasks.
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { Notice } from './common.js';
+import { Loading, Notice, UnreadNotice } from './common.js';
 import { keepState, sayLate } from './kept.js';
 import { Menu, MoreButton } from './menu.js';
 import { routeHref } from '../lib/route.js';
@@ -181,11 +181,11 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
 
   return html`
     <div class="section">
-      ${loadError ? html`<${Notice} error=${loadError} onRetry=${() => load(link, on)} />` : null}
+      ${loadError ? html`<${UnreadNotice} error=${loadError} onRetry=${() => load(link, on)} />` : null}
       ${projects === null
         ? loadError
           ? null
-          : html`<div class="empty late" role="status">Loading projects</div>`
+          : html`<${Loading} label="Loading projects" />`
         : projects.length === 0
           ? html`<div class="empty">${machine.name} has no projects.</div>`
           : html`

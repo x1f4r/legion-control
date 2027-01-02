@@ -501,3 +501,27 @@ test('cancelling one view during reconnect leaves the shared catalogue available
   assert.equal(calls, 2);
   store.dispose();
 });
+
+test('a tool list that fails once says nothing about the machine and is asked for again', async () => {
+  let broken = true;
+  const store = createCapabilitiesStore({
+    async tools() {
+      if (broken) throw { code: 'internal', message: 'Something went wrong' };
+      return NEW_TOOLS;
+    },
+    async call(tool) {
+      return tool === 'meta.whoami' ? { role: 'owner', tools: NEW_TOOLS.map((t) => t.name) } : {};
+    },
+  });
+  await assert.rejects(store.ensure('tower'), { code: 'internal' });
+  assert.deepEqual(store.missingFeatures('tower'), []);
+
+  broken = false;
+  await store.ensure('tower');
+  assert.equal(store.hasTool('tower', 'fs.thumb'), true);
+
+  // Only names are known, as of a machine with another build that is asked through this one.
+  store.seed('pi', { tools: [{ name: 'fs.list' }], schemaComplete: false });
+  assert.deepEqual(store.missingFeatures('pi'), []);
+  store.dispose();
+});

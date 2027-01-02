@@ -4,7 +4,7 @@ import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { escapeRegExp, groupMatches, splitHits, trimLine } from '../../lib/manage.js';
 import { parentFilePath } from '../../lib/files.js';
 import { routeHref } from '../../lib/route.js';
-import { Icon } from '../../icons.js';
+import { Empty } from '../common.js';
 import { Gaps, MachineSelect } from './parts.js';
 
 const MATCHES = 200;
@@ -151,9 +151,9 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
       )}
       ${busy ? html`<p class="manage-gaps" role="status">Searching…</p>` : null}
       ${results && !busy && groups.length === 0 && [...reads.values()].some((r) => r.value)
-        ? html`<div class="empty">No file there says “${results.needle}”. Hidden files and files that Git ignores were not searched.</div>`
+        ? html`<${Empty}>Nothing found. Hidden files and files that Git ignores were not searched.<//>`
         : null}
-      ${!results ? html`<div class="empty manage-empty"><${Icon} name="search" />Looks inside text files, not at their names.</div>` : null}
+      ${!results ? html`<${Empty} icon="search">Looks inside text files, not at their names.<//>` : null}
       ${results ? html`<${Gaps} machines=${results.machine ? machines.filter((m) => m.name === results.machine) : machines} reads=${reads}
             onRetry=${(names) => ask(results, [...new Set([...last.left, ...names])])} />` : null}
     </div>

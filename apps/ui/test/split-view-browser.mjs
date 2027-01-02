@@ -420,13 +420,7 @@ const TABS = [
       await page.locator('.split-right .pane-title', { hasText: 'Home' }).waitFor();
       await page.locator('.split-right .split-fact', { hasText: /items/ }).waitFor();
       await page.locator('.split-right .split-body .list .row').first().waitFor();
-      // When Pinned is first, its label has no machines fact; "3 on" sits on the Machines label.
       assert.equal(await page.locator('.split-left .label').first().innerText(), 'Pinned');
-      assert.equal(await page.locator('.split-left .label').first().locator('.label-fact').count(), 0);
-      assert.equal(
-        await page.locator('.split-left .label-row', { hasText: 'Machines' }).locator('.label-fact').innerText(),
-        '3 on',
-      );
     },
     expectRightFactAlignedWithList: true,
   },
@@ -630,29 +624,32 @@ edgeCaseTest(
     assertNear(emptyMidX, bodyMidX, 24, 'empty right pane sentence horizontally centred');
     await maybeShot(edgePage, 'files-empty-right');
 
-    // Activity shows its first item by itself, so its right pane is empty only when nothing has run.
+    // Nothing has run, so there is nothing to choose either: the list says it alone.
     tracker.setStep('activity empty right @ 1440x900');
     await edgePage.goto(`${server.url}/?mock=empty#/activity`, { waitUntil: 'domcontentloaded' });
     await tracker.waitForLocator(
-      edgePage.locator('.split-right .split-empty', { hasText: 'Choose an item on the left.' }),
-      'activity empty right message',
+      edgePage.locator('.split-left .empty', { hasText: 'Nothing has run yet' }),
+      'activity empty list message',
     );
+    assert.equal(await edgePage.locator('.split-right').innerText(), '');
+    assert.equal(await edgePage.getByLabel('Filter activity').count(), 0);
     await waitForLayoutSettled(edgePage, 2);
     const actEmptyMetrics = await measureSplitGeometry(edgePage);
     assertSplitAligned(actEmptyMetrics, 'activity empty right @ 1440x900', {
       expectRightContent: false,
+      expectRightLabel: false,
+      detailFromTop: true,
     });
   },
 );
 
-// 3b-ii. Files when nothing is pinned or synced (?mock=old): MACHINES is first and carries "3 ON".
+// 3b-ii. Files when nothing is pinned or synced (?mock=old): MACHINES is first.
 edgeCaseTest(
   'MACHINES comes first when nothing is pinned',
   async ({ server, tracker, edgePage }) => {
     tracker.setStep('files machines-first @ 1440x900');
     await edgePage.goto(`${server.url}/?mock=old#/files`, { waitUntil: 'domcontentloaded' });
     await tracker.waitForLocator(edgePage.locator('.split-left .files-home .label', { hasText: /^\s*Machines/i }).first(), 'MACHINES label');
-    await tracker.waitForLocator(edgePage.locator('.split-left .label-fact', { hasText: /^3 ON$/i }), '3 ON label fact');
     await tracker.waitForLocator(edgePage.locator('.split-right .pane-title', { hasText: 'Home' }), 'Home pane title');
     await waitForLayoutSettled(edgePage, 2);
     const oldFilesMetrics = await measureSplitGeometry(edgePage);

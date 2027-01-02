@@ -29,8 +29,13 @@ export function SplitView({
 }) {
   const isEmptyRight = Boolean(rightEmpty);
   const route = parseRoute(window.location.hash);
-  // Folders keep their own position; every other list and detail comes back to where it was.
-  const listPlace = route.section === 'files' ? null : `list:${route.section}`;
+  // The list is the screen a phone shows alone, so both keep one position. Beside it stands the first
+  // of its items until one is chosen. Folders keep their own.
+  const listPlace = scrollPlace(
+    route.allTools ? { section: 'actions', allTools: true } : { section: route.section === 'actions' ? 'machines' : route.section },
+  );
+  const place = scrollPlace(route);
+  const detailPlace = place !== listPlace ? place : route.section === 'files' ? null : `first:${place}`;
 
   return html`
     <div class="split">
@@ -111,7 +116,7 @@ export function SplitView({
                 as="div"
                 className="split-row split-body"
                 containerRef=${rightBodyRef}
-                place=${listPlace && scrollPlace(route)}
+                place=${detailPlace}
                 onRefresh=${onRightRefresh}
               >
                 ${rightBody}

@@ -314,21 +314,6 @@
   color: inherit;
 }
 
-.manage-empty {
-  display: grid;
-  justify-items: center;
-  gap: 12px;
-}
-
-.manage-empty svg {
-  width: 22px;
-  height: 22px;
-  stroke: currentColor;
-  fill: none;
-  stroke-width: 2;
-  stroke-linecap: round;
-}
-
 /* ── Sheets with a form ─────────────────────────────────────────────────────────────────────── */
 
 .manage-sheet .choices {

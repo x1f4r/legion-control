@@ -7,7 +7,6 @@ import {
   categoryFromName,
   changedPresetCutoff,
   computeVirtualGridWindow,
-  computeVirtualWindow,
   createThumbQueue,
   createVirtualListLayout,
   detectFileCapabilities,
@@ -1359,22 +1358,7 @@ test('createVirtualListLayout handles mixed variable heights, estimate correctio
   assert.equal(layout.getTotalHeight(), 5500 * 58);
 });
 
-test('computeVirtualWindow and computeVirtualGridWindow bound rendered slices and preserve geometry', () => {
-  assert.deepEqual(
-    computeVirtualWindow({ total: 0, rowHeight: 56, scrollOffset: 0, viewportHeight: 720 }),
-    { start: 0, end: 0, topPad: 0, bottomPad: 0 },
-  );
-
-  const mid = computeVirtualWindow({
-    total: 5000,
-    rowHeight: 56,
-    scrollOffset: 140_000,
-    viewportHeight: 720,
-    overscan: 20,
-  });
-  assert.equal(mid.start, 2480);
-  assert.equal(mid.topPad + (mid.end - mid.start) * 56 + mid.bottomPad, 5000 * 56);
-
+test('computeVirtualGridWindow bounds rendered slices and preserves geometry', () => {
   // Grid: 5,000 square cells in 4 columns, 124px cells + 3px gap.
   const gridTop = computeVirtualGridWindow({
     total: 5000,

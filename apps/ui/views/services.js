@@ -1,8 +1,8 @@
 // The Services section: what runs in the background on a machine, and its log.
 
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { Notice } from './common.js';
-import { sayLate } from './kept.js';
+import { Loading, Notice, UnreadNotice } from './common.js';
+import { keepState, sayLate } from './kept.js';
 import { Menu, MoreButton } from './menu.js';
 
 const FILTER_FROM = 9;
@@ -26,6 +26,8 @@ const FOR_OTHER = ['svc.restart', 'svc.start', 'svc.stop'];
 
 /** The last list of each machine, so coming back to it shows something at once. */
 const seen = new Map();
+/** The filter and the open log: a phone that is turned builds this screen anew. */
+const view = keepState();
 
 const keyOf = (svc) => `${svc.scope}:${svc.name}`;
 
@@ -79,8 +81,8 @@ function ServiceLog({ machine, service, link, reloadRef }) {
 export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRefresh = null }) {
   const [list, setList] = useState(() => seen.get(machine.name) || null);
   const [answer, setAnswer] = useState(null); // what a search brought: { needle, services } or { needle, error }
-  const [filter, setFilter] = useState('');
-  const [openKey, setOpenKey] = useState(null);
+  const { filter = '', openKey = null } = view.use(machine.name);
+  const setOpenKey = (key) => view.patch(machine.name, { openKey: key });
   const [busy, setBusy] = useState(null);
   // Apart from each other: a list that loaded says nothing about the action that failed on a row.
   const [failure, setFailure] = useState(null);
@@ -182,28 +184,27 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
         ? html`
             <input
               class="input plain section-filter"
-              data-typed
               type="search"
               value=${filter}
-              onInput=${(e) => setFilter(e.target.value)}
+              onInput=${(e) => view.patch(machine.name, { filter: e.target.value })}
               placeholder="Filter services"
               aria-label="Filter services"
             />
           `
         : null}
-      ${loadError ? html`<${Notice} error=${loadError} onRetry=${load} />` : null}
+      ${loadError ? html`<${UnreadNotice} error=${loadError} onRetry=${load} />` : null}
       ${list === null
         ? loadError
           ? null
-          : html`<div class="empty late" role="status">Loading services</div>`
+          : html`<${Loading} label="Loading services" />`
         : shown.length === 0
           ? asked && !hits?.services
             ? loadError
               ? null
-              : html`<div class="empty late" role="status">Searching ${machine.name}</div>`
+              : html`<${Loading} label=${`Searching ${machine.name}`} />`
             : html`
               <div class="empty" role="status">
-                ${needle ? 'No service has that name.' : `${machine.name} has no services to show.`}
+                ${needle ? 'Nothing found.' : `${machine.name} has no services to show.`}
               </div>
             `
           : html`

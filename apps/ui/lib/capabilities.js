@@ -274,10 +274,11 @@ export function computeFileCapabilities({
 
 /**
  * Lists notable features missing from a machine's binary catalog (independent of role policy).
- * Returns an empty array when capabilities are unknown or the machine supports the current set.
+ * Returns an empty array when the machine supports the current set, or when what it can do is not
+ * known for certain.
  */
 export function describeMissingFeatures(entry) {
-  if (!entry || entry.status !== 'known' || !(entry.toolMap instanceof Map) || entry.toolMap.size === 0) {
+  if (entry?.status !== 'known' || !entry.schemaComplete || !(entry.toolMap instanceof Map) || entry.toolMap.size === 0) {
     return [];
   }
   const map = entry.toolMap;
@@ -651,13 +652,15 @@ export function createCapabilitiesStore(link, options = {}) {
           if (res.schemaComplete === false) schemaComplete = false;
         }
       } catch (err) {
+        // Only a machine that cannot list its tools is described by their names alone. One whose
+        // list failed this time is asked again.
+        if (!isUnsupportedOrUnknown(err) && err?.code !== 'denied') throw err;
         toolsErr = err;
-        if (isUnreachableError(err)) throw err;
       }
     }
 
     // 2. Fallback: `meta.tools` tool if link.tools was absent or unsupported.
-    if ((!toolsList || toolsList.length === 0) && typeof link?.call === 'function' && (!toolsErr || isUnsupportedOrUnknown(toolsErr))) {
+    if ((!toolsList || toolsList.length === 0) && typeof link?.call === 'function' && toolsErr?.code !== 'denied') {
       try {
         const res = await link.call('meta.tools', {}, { on: machine });
         if (Array.isArray(res?.tools)) {
@@ -743,6 +746,7 @@ export function createCapabilitiesStore(link, options = {}) {
         entries.set(k, {
           ...makeUnknownEntry(k),
           status: 'loading',
+          error: existing?.error || null,
           version: existing?.version || prevMeta?.version || null,
           build: existing?.build || prevMeta?.build || null,
           generation: gen,

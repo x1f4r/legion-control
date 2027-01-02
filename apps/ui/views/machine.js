@@ -1,8 +1,7 @@
 // One machine's screen: its sections, and the strip that switches between them.
 
-import { machineRefused } from '../lib/activity.js';
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { Notice } from './common.js';
+import { MachineAway, UnreadNotice } from './common.js';
 import { ActivityDetail, ActivityGroups, notStopped, stopJob, useAction, useLiveTransferPolling } from './activity.js';
 import { leaveOverlay } from './menu.js';
 import { CommandComposer, CommandStream } from './command.js';
@@ -11,6 +10,7 @@ import { ProjectsTab } from './projects.js';
 import { ServicesTab } from './services.js';
 import { callWithTimeout, DETAIL_TIMEOUT_MS } from '../lib/fleet.js';
 import { MACHINE_TABS, routeHref } from '../lib/route.js';
+import { mayWake } from '../lib/wake.js';
 
 const TAB_LABELS = {
   overview: 'Overview',
@@ -73,26 +73,6 @@ export function openTab(machine, tab) {
     nextTab = null;
     window.location.replace(to);
   });
-}
-
-function OffState({ machine, canWake, wakePending, onEnsureAwake }) {
-  if (machineRefused(machine)) return html`<div class="empty">${machine.name} refused this device.</div>`;
-  return html`
-    <div class="empty">
-      <span>${wakePending ? `${machine.name} is waking up.` : `${machine.name} is off.`}</span>
-      ${canWake && !wakePending
-        ? html`
-            <button
-              type="button"
-              class="btn"
-              onClick=${() => onEnsureAwake?.(machine, { kind: 'wake', immediate: true, forgettable: true })}
-            >
-              Wake
-            </button>
-          `
-        : null}
-    </div>
-  `;
 }
 
 // ── Activity on this machine ─────────────────────────────────────────────────────────────────
@@ -197,7 +177,7 @@ function MachineActivityTab({
   return html`
     <div>
       ${actionNotice}
-      ${error ? html`<${Notice} error=${error} onRetry=${load} />` : null}
+      ${error ? html`<${UnreadNotice} error=${error} onRetry=${load} />` : null}
       ${error && !jobs ? null : html`<${ActivityGroups}
         jobs=${jobs}
         includeMachine=${false}
@@ -238,8 +218,17 @@ export function MachineDetail({
 }) {
   const technical = Boolean(settings?.technical);
   const current = MACHINE_TABS.includes(tab) ? tab : 'overview';
-  const canWake = Boolean(machine.canWake) && (!allowedSet || allowedSet.has('power.wake'));
-  const asking = machine.status === 'asking' || machine.asking;
+  const away = machine.reachable
+    ? null
+    : html`
+        <${MachineAway}
+          machine=${machine}
+          allowedSet=${allowedSet}
+          wakePending=${wakePending}
+          technical=${technical}
+          onEnsureAwake=${onEnsureAwake}
+        />
+      `;
 
   function openJob(id) {
     window.location.hash = routeHref({
@@ -265,10 +254,9 @@ export function MachineDetail({
         allowedSet=${allowedSet}
         technical=${technical}
         wide=${wide}
-        wakePending=${wakePending}
+        away=${away}
         capsStore=${capsStore}
         onRegisterRefresh=${onRegisterRefresh}
-        onEnsureAwake=${onEnsureAwake}
         onStopJob=${handleStopJob}
         onRefreshFleet=${onRefreshFleet}
         onUpdateMachineSys=${onUpdateMachineSys}
@@ -281,15 +269,19 @@ export function MachineDetail({
   if (current === 'command') {
     const runs = commandRuns?.byMachine?.[machine.name] || [];
     const stream = html`
-      <${CommandStream}
-        machine=${machine}
-        runs=${runs}
-        canWake=${canWake}
-        technical=${technical}
-        allowedSet=${allowedSet}
-        nodeInfo=${nodeInfo}
-        onOpenJob=${openJob}
-      />
+      ${away && runs.length === 0
+        ? null
+        : html`
+            <${CommandStream}
+              machine=${machine}
+              runs=${runs}
+              technical=${technical}
+              allowedSet=${allowedSet}
+              nodeInfo=${nodeInfo}
+              onOpenJob=${openJob}
+            />
+          `}
+      ${away}
     `;
     // On a phone the line is docked above the navigation (see `app.js`).
     if (!wide) return stream;
@@ -304,7 +296,7 @@ export function MachineDetail({
         }}
       >
         ${stream}
-        ${machine.reachable || canWake
+        ${machine.reachable || mayWake(machine, allowedSet)
           ? html`
               <${CommandComposer}
                 machine=${machine}
@@ -325,18 +317,7 @@ export function MachineDetail({
     `;
   }
 
-  if (!machine.reachable && !jobId) {
-    return asking
-      ? html`<div class="empty late" role="status">Checking ${machine.name}</div>`
-      : html`
-          <${OffState}
-            machine=${machine}
-            canWake=${canWake}
-            wakePending=${wakePending}
-            onEnsureAwake=${onEnsureAwake}
-          />
-        `;
-  }
+  if (away && !jobId) return away;
 
   if (current === 'services') {
     return html`

@@ -11,7 +11,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { findDigitRuns, isNaturalBreak, toGraphemes } from '../lib/file-name.js';
+import { findDigitRuns, toGraphemes } from '../lib/file-name.js';
 import {
   browserTest,
   DEFAULT_WAIT_MS,
@@ -203,7 +203,7 @@ function assertFontIndependentLayout(row, { maxLines, label }) {
       `${label}: digit run split across lines: ${JSON.stringify(row.lineTexts)}`,
     );
     assert.ok(
-      drawnG[offset - 1] === '…' || isNaturalBreak(drawnG, offset),
+      /^[…\s_.-]|^(\p{L}\d|\d\p{L}|\p{Ll}\p{Lu})$/u.test(drawnG[offset - 1] + drawnG[offset]),
       `${label}: line ${i + 2} did not start at a natural break: ${JSON.stringify(row.lineTexts)}`,
     );
   }

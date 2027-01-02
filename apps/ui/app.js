@@ -79,7 +79,7 @@ import {
   isSafeForAutoInstall,
   shouldCheckOnResume,
 } from './lib/updates.js';
-import { createWakeController, setDefaultWakeController } from './lib/wake.js';
+import { createWakeController, mayWake, setDefaultWakeController } from './lib/wake.js';
 import { ActionsView, FilesDock, FilesView, FilesViewer, loadOtherViews, ManageScreen, SettingsView } from './lazy.js';
 import { createLink } from './link/index.js';
 import { ActivityView } from './views/activity.js';
@@ -968,6 +968,8 @@ function App() {
     watchDialogHistory();
     window.addEventListener('hashchange', syncRoute);
     window.addEventListener('popstate', onPopState);
+    // A link followed while this was starting.
+    if (window.location.hash !== lastHashRef.current) syncRoute();
     return () => {
       window.removeEventListener('hashchange', syncRoute);
       window.removeEventListener('popstate', onPopState);
@@ -2199,8 +2201,7 @@ function App() {
             const targetMachine = (snapshotRef.current?.machines || []).find(
               (m) => m.name === parsed.machine,
             );
-            const canWake = allowedSetRef.current ? allowedSetRef.current.has('power.wake') : false;
-            if (targetMachine && !targetMachine.reachable && targetMachine.canWake && canWake) {
+            if (targetMachine && !targetMachine.reachable && mayWake(targetMachine, allowedSetRef.current)) {
               wakeControllerRef.current?.ensureAwake(targetMachine, {
                 kind: 'files',
                 label: 'open its files',
@@ -2447,7 +2448,7 @@ function App() {
     inMachinePhone &&
     route.tab === 'command' &&
     mayCommand(allowedSet) &&
-    Boolean(selectedMachine?.reachable || (selectedMachine?.canWake && allowedSet?.has('power.wake')));
+    Boolean(selectedMachine?.reachable || mayWake(selectedMachine, allowedSet));
   const filesRoute = useMemo(() => filesRouteOf(route), [route]);
   const isPhoneMachineFiles =
     inMachinePhone && route.tab === 'files' && Boolean(selectedMachine?.reachable);
@@ -2468,9 +2469,7 @@ function App() {
   const folderMachine = isFilesFolder ? machines.find((m) => m.name === route.machine) : null;
   const folderAway =
     isFilesFolder &&
-    (folderMachine
-      ? !folderMachine.reachable && !folderMachine.asking && folderMachine.status !== 'asking'
-      : machines.length > 0 && route.machine !== PENDING_LOCAL_MACHINE_NAME);
+    (folderMachine ? !folderMachine.reachable : machines.length > 0 && route.machine !== PENDING_LOCAL_MACHINE_NAME);
   const hasFilesDock =
     (route.section === 'files' && !folderAway &&
       !wide && (filesSelecting || isFilesRoot || isFilesFolder || isFilesSearch)) ||
@@ -2871,7 +2870,7 @@ function App() {
       });
     }
     if (route.view === 'favourites') return subHeader('Favourites');
-    if (route.view === 'recent') return subHeader('Recent', { fact: `Opened on this ${deviceNoun}` });
+    if (route.view === 'recent') return subHeader('Recent');
     return rootHeader('Files');
   }
 

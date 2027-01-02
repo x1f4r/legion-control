@@ -797,41 +797,6 @@ a[data-entry-path] {
 .sync-folder .row > .dot { margin-inline: calc((var(--lead) - 8px) / 2); }
 .files-shortcuts { margin-top: 20px; }
 
-/* ── Nothing to list ── */
-
-.files-blank {
-  max-width: 380px;
-  margin: 24px auto;
-  gap: 0;
-  overflow-wrap: anywhere;
-}
-
-.files-blank-icon {
-  display: grid;
-  place-items: center;
-  margin-bottom: 14px;
-  color: var(--faint);
-}
-
-.files-blank-icon svg {
-  width: 32px;
-  height: 32px;
-  stroke: currentColor;
-  fill: none;
-  stroke-width: 1.5;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.files-blank strong {
-  color: var(--text);
-  font-weight: 600;
-}
-
-.files-blank p { margin: 4px 0 0; }
-.files-blank .empty-actions { margin-top: 20px; }
-.files-blank a.btn { color: var(--text); }
-
 /* A short wait says nothing. */
 .search-note,
 .sheet-note,

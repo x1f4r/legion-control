@@ -169,7 +169,7 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
 
     tracker.setStep('A missing folder on another machine cannot select the previous listing');
     await page.evaluate(() => { location.hash = '#/files/pi//home/me/missing'; });
-    await page.locator('.folder-not-found').waitFor();
+    await page.getByText('It may have been moved, renamed or deleted.').waitFor();
     assert.equal(await page.locator('a[data-entry-path], .folder-select, .folder-pager').count(), 0);
     await page.getByRole('button', { name: 'More', exact: true }).last().click();
     await sheet.waitFor();

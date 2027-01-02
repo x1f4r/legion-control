@@ -3,9 +3,9 @@
 
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { ConfirmButton, Empty, Loading, Notice, Output, ProgressBar } from './common.js';
+import { canAskAgain, ConfirmButton, Empty, Loading, Notice, Output, ProgressBar, useAskAgain } from './common.js';
 import { FileName, FileNameList } from './file-name.js';
-import { sayLate } from './kept.js';
+import { keepState, sayLate } from './kept.js';
 import { SplitView } from './split-view.js';
 import {
   combineActivity,
@@ -35,7 +35,7 @@ import { routeHref } from '../lib/route.js';
 
 // How many past jobs each machine is asked for, and for how many more with each "Show older".
 const LIST_LIMITS = [50, 200, 500];
-// A phone offers the filter only for a list too long to read at a glance.
+// The filter is there only for a list too long to read at a glance.
 const FILTER_FROM = 12;
 const TRANSFER_POLL_MS = 1000;
 const COMMAND_POLL_MS = 4000;
@@ -47,6 +47,8 @@ const LOG_PAGE_BYTES = 65_536;
 const LOG_PAGES_PER_POLL = 16;
 /** How long a slower machine may still change which item a wide window opens with. */
 const SETTLE_MS = 700;
+/** The filter, and how far back the list goes. */
+const view = keepState();
 
 const jobKey = (job) => `${job.machine || ''}:${job.id}`;
 
@@ -760,11 +762,10 @@ export function ActivityView({
   const [answers, setAnswers] = useState({});
   const [settled, setSettled] = useState(false);
   const [act, actionNotice] = useAction();
-  const [depth, setDepth] = useState(0);
   const [deepening, setDeepening] = useState(false);
-  const [filter, setFilter] = useState('');
+  const { filter = '', depth = 0 } = view.use('list');
   const flights = useRef(new Map());
-  const depthRef = useRef(0);
+  const depthRef = useRef(depth);
   const openedRef = useRef('');
   const firstShownRef = useRef(0);
   const localNode = nodeInfo?.node || 'this node';
@@ -862,7 +863,7 @@ export function ActivityView({
 
   async function showOlder() {
     depthRef.current = Math.min(depth + 1, LIST_LIMITS.length - 1);
-    setDepth(depthRef.current);
+    view.patch('list', { depth: depthRef.current });
     setDeepening(true);
     await load(targetNames.filter((name) => answers[name]?.truncated));
     setDeepening(false);
@@ -886,7 +887,7 @@ export function ActivityView({
     () => (jobs === null ? null : combineActivity(jobs, deviceTransfers)),
     [jobs, deviceTransfers],
   );
-  const canFilter = wide || Boolean(filter) || (everything?.length || 0) > FILTER_FROM;
+  const canFilter = Boolean(filter) || (everything?.length || 0) > FILTER_FROM;
   const needle = canFilter ? filter.trim().toLowerCase() : '';
   const matches = (item) => !needle || searchText(item, technical).includes(needle);
   const shownJobs = useMemo(() => jobs && jobs.filter(matches), [jobs, technical, needle]);
@@ -914,6 +915,8 @@ export function ActivityView({
   }, [onRegisterRefresh, wide, hasSelected, targetKey, localNode]);
 
   const silent = settled ? targetNames.filter((name) => answers[name]?.error) : [];
+  const again = silent.filter((name) => canAskAgain(answers[name].error));
+  useAskAgain(answers[again[0]]?.error, () => load(again));
   const nothingCame = silent.length > 0 && silent.length === targetNames.length && !everything?.length;
   const hasOlder = depth < LIST_LIMITS.length - 1 && targetNames.some((name) => answers[name]?.truncated);
   const filterInput = html`
@@ -923,7 +926,7 @@ export function ActivityView({
       placeholder="Filter"
       aria-label="Filter activity"
       value=${filter}
-      onInput=${(e) => setFilter(e.currentTarget.value)}
+      onInput=${(e) => view.patch('list', { filter: e.currentTarget.value })}
     />
   `;
   const detail = (showTitle) => html`
@@ -950,15 +953,15 @@ export function ActivityView({
   const listPane = html`
     <section>
       ${actionNotice}
-      ${!wide && canFilter && everything ? html`<div class="act-filter">${filterInput}</div>` : null}
+      ${!wide && canFilter ? html`<div class="act-filter">${filterInput}</div>` : null}
       ${nothingCame
-        ? html`<${Notice} error=${answers[silent[0]].error} onRetry=${() => load(targetNames)} />`
+        ? html`<${Notice} error=${answers[again[0] || silent[0]].error} onRetry=${again.length > 0 ? () => load(again) : null} />`
         : html`
             <${ActivityGroups}
               jobs=${shownJobs}
               deviceTransfers=${shownTransfers}
-              emptyText=${needle ? 'Nothing matches' : 'Nothing has run yet'}
-              emptyHint=${needle ? null : 'Commands, transfers and power actions show up here.'}
+              emptyText=${needle ? null : 'Nothing has run yet'}
+              emptyHint=${needle ? 'Nothing found.' : 'Commands, transfers and power actions show up here.'}
               includeMachine=${targetNames.length > 1}
               technical=${technical}
               deviceNoun=${deviceNoun}
@@ -973,7 +976,7 @@ export function ActivityView({
               onShowTransferInFolder=${onShowTransferInFolder}
             />
             ${silent.length > 0
-              ? html`<p class="act-silent" role="status">No answer from ${listNames(silent)}, so this may be out of date.</p>`
+              ? html`<p class="act-silent" role="status">Could not read ${listNames(silent)}, so this may be out of date.</p>`
               : null}
             ${hasOlder
               ? html`
@@ -993,8 +996,8 @@ export function ActivityView({
   return html`
     <${SplitView}
       leftTitle="Activity"
-      leftTools=${filterInput}
-      leftLabel=${firstGroup?.label || 'Recent'}
+      leftTools=${canFilter ? filterInput : null}
+      leftLabel=${firstGroup?.label}
       leftLabelFact=${firstGroup?.key === 'running' ? String(firstGroup.items.length) : null}
       leftBody=${listPane}
       onLeftRefresh=${refreshActivityList}
@@ -1007,7 +1010,6 @@ export function ActivityView({
           `
         : null}
       onRightRefresh=${onScreenRefresh}
-      rightEmpty=${jobs && !selected ? 'Choose an item on the left.' : null}
       rightBody=${selected ? detail(false) : null}
     />
   `;

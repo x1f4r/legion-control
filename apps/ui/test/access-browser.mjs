@@ -255,6 +255,145 @@ accessTest('a machine that refuses this device is never called off', PHONE, asyn
   await page.getByText('There is no machine called ghost.').waitFor();
 });
 
+accessTest('a machine that is off says the same in every section, and wakes from each', PHONE, async (page, open) => {
+  const said = [];
+  for (const tab of ['', '/files', '/command', '/services', '/projects', '/activity']) {
+    await open(`#/machines/laptop${tab}`, 'multi');
+    await page.getByRole('button', { name: 'Wake laptop' }).waitFor();
+    said.push(await page.locator('main .empty').innerText());
+  }
+  assert.deepEqual(new Set(said), new Set([said[0]]));
+  // A search of its files says it too, and goes on once it is awake.
+  await open('#/files/@search?m=laptop&p=~&q=a', 'multi');
+  await page.getByRole('button', { name: 'Wake laptop' }).click();
+  await page.getByText('laptop is waking up.').waitFor();
+  await page.locator('.search-group .row').first().waitFor();
+
+  // With the own machine off, what this device may do is not known. That is not "not allowed".
+  await open('#/machines/laptop/files', 'multi,aoff');
+  await page.getByRole('button', { name: 'Wake laptop' }).waitFor();
+});
+
+accessTest('files are searched as they are typed in a wide window, and the field keeps the focus', DESK, async (page, open) => {
+  for (const [hash, label] of [
+    ['#/files', 'Search all machines'],
+    ['#/files/tower/~', 'Search in Home'],
+    ['#/machines/tower/files', 'Search in Home'],
+  ]) {
+    await open(hash, 'multi');
+    await page.getByLabel(label).click();
+    await page.keyboard.type('beach', { delay: 20 });
+    await page.getByRole('link', { name: /Beach\.mp4/ }).first().waitFor();
+    await page.keyboard.press('Home');
+    await page.keyboard.type('x');
+    await page.waitForFunction(() => window.location.hash.endsWith('q=xbeach'));
+    assert.deepEqual(
+      await page.evaluate(() => [document.activeElement.ariaLabel, document.activeElement.value, document.activeElement.selectionStart]),
+      [label, 'xbeach', 1],
+      hash,
+    );
+    await page.goBack();
+    await page.waitForFunction((h) => decodeURIComponent(window.location.hash) === h, hash);
+  }
+
+  // A word that the keyboard is still putting together goes on in the results.
+  const keyboard = await page.context().newCDPSession(page);
+  for (const hash of ['#/files/tower/~', '#/machines/tower/files']) {
+    await open(hash, 'multi');
+    await page.getByLabel('Search in Home').click();
+    for (const text of ['b', 'be', 'beach']) {
+      await keyboard.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+    }
+    await keyboard.send('Input.insertText', { text: 'beach' });
+    await page.getByRole('link', { name: /Beach\.mp4/ }).first().waitFor();
+    assert.match(page.url(), /q=beach$/, hash);
+  }
+});
+
+accessTest('a phone that is turned keeps the search, the place in a list and the open log', PHONE, async (page, open) => {
+  const turn = async () => {
+    const { width, height } = page.viewportSize();
+    await page.setViewportSize({ width: height, height: width });
+    await page.locator(height > width ? '.split' : '.top').waitFor();
+  };
+  await open('#/files', 'multi');
+  await page.getByLabel('Search all machines').pressSequentially('beach');
+  await page.getByRole('link', { name: /Beach\.mp4/ }).first().waitFor();
+  await turn();
+  assert.equal(await page.getByLabel('Search all machines').inputValue(), 'beach');
+  await turn();
+
+  await open('#/machines', 'multi,longlist');
+  await page.locator('.machine').nth(9).waitFor();
+  await page.locator('main.scroll-container').evaluate((el) => el.scrollTo(0, 300));
+  await page.waitForTimeout(100);
+  await turn();
+  await page.waitForFunction(() => document.querySelector('.split-left .split-body').scrollTop === 300);
+  assert.equal(await page.locator('.split-right .split-body').evaluate((el) => el.scrollTop), 0);
+  await turn();
+
+  await open('#/machines/tower/services', 'multi');
+  await page.locator('.item-open').nth(1).click();
+  await page.locator('.item-more').waitFor();
+  await turn();
+  await page.locator('.item-more').waitFor();
+
+  await open('#/machines/tower/projects', 'multi');
+  await page.getByRole('button', { name: /^Pull/ }).first().click();
+  await page.getByText('Already up to date.').waitFor();
+  await turn();
+  await page.getByText('Already up to date.').waitFor();
+
+  await open('#/activity', 'multi');
+  await page.locator('.act').first().waitFor();
+  await page.evaluate(() => {
+    for (let i = 0; i < 12; i += 1) window.__LEGION_MOCK_START_JOB__('tower', `step ${i}`);
+  });
+  await page.getByLabel('Filter activity').fill('step 11');
+  await turn();
+  assert.equal(await page.getByLabel('Filter activity').inputValue(), 'step 11');
+});
+
+accessTest('what could not be read comes by itself once it can', PHONE, async (page, open) => {
+  await open('#/settings', 'multi');
+  for (const hash of ['#/machines/tower/services', '#/files/tower/~']) {
+    await page.evaluate(() => {
+      window.__LEGION_MOCK_FAIL_TOOLS__ = ['svc.list', 'fs.list'];
+    });
+    await open(hash, 'multi');
+    await page.getByRole('button', { name: 'Try again' }).waitFor();
+    await page.evaluate(() => {
+      window.__LEGION_MOCK_FAIL_TOOLS__ = [];
+    });
+    await page.locator('main .list').waitFor();
+    assert.equal(await page.locator('.notice').count(), 0);
+  }
+
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = ['pi:fs.find'];
+  });
+  await open('#/files/@search?q=beach', 'multi');
+  await page.getByText('Could not search pi.').waitFor();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = [];
+  });
+  await page.getByText('Could not search pi.').waitFor({ state: 'detached', timeout: 9000 });
+
+  // One that refuses is not asked again, and does not keep the others from it.
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool, on }) => {
+      if (tool === 'job.list' && on === 'pi') throw { code: 'denied', message: 'No', machine: on };
+    };
+    window.__LEGION_MOCK_FAIL_TOOLS__ = ['tower:job.list'];
+  });
+  await open('#/activity', 'multi');
+  await page.getByText('Could not read pi and tower').waitFor();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = [];
+  });
+  await page.getByText('Could not read pi, so').waitFor({ timeout: 9000 });
+});
+
 accessTest('a pull goes on while the person looks elsewhere', DESK, async (page, open) => {
   await open('#/machines/tower/projects', 'multi');
   await page.getByRole('button', { name: /^Pull/ }).first().waitFor();

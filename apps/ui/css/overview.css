@@ -513,24 +513,6 @@
   padding-inline: 0;
 }
 
-/* ── A machine that is off ── */
-
-.ov-away .empty {
-  gap: 4px;
-  padding-block: 56px 40px;
-}
-
-.ov-away .empty strong {
-  max-width: 100%;
-  color: var(--text);
-  font-weight: 500;
-  overflow-wrap: anywhere;
-}
-
-.ov-away .empty .btn {
-  max-width: 100%;
-}
-
 /* Nothing in these sheets opens, so their rows need no room for a surface. */
 .sheet .ov-rows,
 .sheet .ov-unreported-item {

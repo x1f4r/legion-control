@@ -4,13 +4,12 @@
 // after three quiet minutes, and nothing after fifteen until the next click, key or touch.
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { Choices, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace } from './common.js';
+import { canAskAgain, Choices, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace } from './common.js';
 import { ActivityRow, notStopped, useAction } from './activity.js';
 import { sayLate } from './kept.js';
 import { formatFriendlyRelativeTime } from '../lib/activity.js';
 import { createAttentionTracker } from '../lib/attention.js';
 import { isSealRefusal } from '../lib/errors.js';
-import { machineRefused } from '../lib/activity.js';
 import { busyReasonLabel, formatBusyReasonLine, formatBytes, osLabel } from '../lib/format.js';
 import {
   ALL_PROGRAMS_LIMIT,
@@ -805,9 +804,8 @@ export function OverviewTab({
   allowedSet,
   technical,
   wide,
-  wakePending,
+  away,
   onRegisterRefresh = null,
-  onEnsureAwake,
   onStopJob,
   onRefreshFleet,
   onUpdateMachineSys,
@@ -1098,42 +1096,10 @@ export function OverviewTab({
     `;
   }
 
-  if (!machine.reachable) {
-    const refused = machineRefused(machine);
-    const canWake = !refused && !wakePending && machine.canWake && allowedSet?.has('power.wake');
-    const why = wakePending
-      ? 'This can take a few minutes.'
-      : canWake || refused
-        ? null
-        : machine.canWake
-          ? 'This device is not allowed to wake machines.'
-          : 'Waking it from here is not set up.';
+  if (away) {
     return html`
-      <div class="overview ov-away">
-        <div class="empty">
-          <strong>
-            ${wakePending
-              ? `${machine.name} is waking up.`
-              : refused
-                ? `${machine.name} refused this device.`
-                : `${machine.name} is off.`}
-          </strong>
-          ${why ? html`<span>${why}</span>` : null}
-          ${canWake
-            ? html`
-                <button
-                  type="button"
-                  class="btn primary"
-                  onClick=${() => onEnsureAwake?.(machine, { kind: 'wake', immediate: true, forgettable: true })}
-                >
-                  Wake ${machine.name}
-                </button>
-              `
-            : !wakePending && !refused && !machine.canWake && allowedSet?.has('fleet.add')
-              ? html`<a class="btn" href=${routeHref({ section: 'actions', action: 'add-machine', item: machine.name })}>Set up waking</a>`
-              : null}
-        </div>
-        ${refused && technical ? html`<${Notice} error=${machine.error} technical=${true} />` : null}
+      <div class="overview">
+        ${away}
         <${AboutSection} facts=${facts} technical=${technical} />
       </div>
     `;
@@ -1142,8 +1108,8 @@ export function OverviewTab({
   const capsEntry = capsStore && machine?.name ? capsStore.get(machine.name) : null;
   const missingFeatures = capsStore && machine?.name ? capsStore.missingFeatures(machine.name) : [];
   const canKill = access.kill && access.killTargets;
-  const showPrograms = access.procsDenied || (access.procs && access.groupProcs);
   const procRows = procsState?.rows || null;
+  const showPrograms = access.procsDenied || (access.procs && access.groupProcs && Boolean(sys || procRows));
   const tableOrder = twoCol;
   let busyPrograms = selectBusyPrograms(procRows || [], sys, { order: 'figure' });
   if (tableOrder) {
@@ -1256,7 +1222,7 @@ export function OverviewTab({
         : sys
           ? null
           : infoError || capsError
-            ? html`<${Notice} error=${infoError || capsError} technical=${technical} onRetry=${() => pollerRef.current?.refreshNow({ full: true })} />`
+            ? html`<${Notice} error=${infoError || capsError} technical=${technical} onRetry=${canAskAgain(infoError || capsError) ? () => pollerRef.current?.refreshNow({ full: true }) : null} />`
             : html`<${ReadingsPlaceholder} machineName=${machine.name} />`}
   `;
 
@@ -1292,7 +1258,7 @@ export function OverviewTab({
                     `
                   : null}
                 ${procRows === null
-                  ? html`<p class="ov-nothing late">Checking…</p>`
+                  ? html`<p class="ov-nothing late">${procsFailed ? 'This could not be read.' : 'Checking…'}</p>`
                   : busyPrograms.length === 0
                     ? html`<p class="ov-nothing">Nothing much is running.</p>`
                     : busyPrograms.map(

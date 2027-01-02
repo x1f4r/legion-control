@@ -1,8 +1,8 @@
 // Machines screen: every machine is one calm row. A machine that is on draws its recent load as the
 // floor of its row; a machine that is off has no line.
 
-import { html, useState } from '../vendor/preact-htm.js';
-import { MachineName, Notice, PassingNote, Trace } from './common.js';
+import { html } from '../vendor/preact-htm.js';
+import { Empty, MachineName, Notice, PassingNote, Trace } from './common.js';
 import {
   formatMachineRowState,
   isSampleCurrent,
@@ -14,6 +14,8 @@ import {
 import { machineRefused } from '../lib/activity.js';
 import { routeHref } from '../lib/route.js';
 import { formatPairSyncNotice } from '../lib/settings.js';
+import { mayWake } from '../lib/wake.js';
+import { keepState } from './kept.js';
 import { MachineDetail, MachineTabs } from './machine.js';
 import { MachineState, useNow } from './machine-overview.js';
 import { PowerButton } from './power.js';
@@ -23,6 +25,8 @@ import { SplitView } from './split-view.js';
 const ROW_CLOCK_MS = 10_000;
 /** As many machines are found faster by looking than by typing. */
 const SEEN_AT_A_GLANCE = 6;
+/** What is typed into the filter. */
+const view = keepState();
 
 function isAskingMachine(m) {
   return !m.reachable && (m.status === 'asking' || Boolean(m.asking));
@@ -88,17 +92,17 @@ function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now 
   `;
 }
 
-function OffRow({ machine, selected, canWake, wakePending, now, onEnsureAwake }) {
+function OffRow({ machine, selected, allowedSet, wakePending, now, onEnsureAwake }) {
   const href = routeHref({ section: 'machines', machine: machine.name, tab: 'overview' });
   const refused = machineRefused(machine);
-  const mayWake = machine.canWake && canWake && !refused;
+  const wakeable = mayWake(machine, allowedSet);
   // An open machine offers it in its own pane.
-  const showWake = mayWake && !wakePending && !selected;
+  const showWake = wakeable && !wakePending && !selected;
   // The group says "No access" for all of them.
   const state = refused && !wakePending ? null : formatMachineRowState(machine, now, { wakePending });
 
   function handleOpen(e) {
-    if (mayWake && onEnsureAwake) {
+    if (wakeable && onEnsureAwake) {
       e.preventDefault();
       onEnsureAwake(machine, {
         kind: 'screen',
@@ -148,7 +152,7 @@ function FleetRows({
   selectedName,
   showMetrics,
   refreshMs,
-  canWake,
+  allowedSet,
   wakePendingSet,
   onEnsureAwake,
   link,
@@ -194,7 +198,7 @@ function FleetRows({
                     key=${m.name}
                     machine=${m}
                     selected=${m.name === selectedName}
-                    canWake=${canWake}
+                    allowedSet=${allowedSet}
                     wakePending=${Boolean(wakePendingSet?.has(m.name))}
                     now=${now}
                     onEnsureAwake=${onEnsureAwake}
@@ -256,14 +260,13 @@ export function MachinesView({
   onCommandRunsChange,
 }) {
   const machines = snapshot?.machines || [];
-  const canWake = allowedSet ? allowedSet.has('power.wake') : false;
   const showMetrics = settings?.showMetrics !== false;
   const showOffline = settings?.showOffline !== false;
   const syncBanner = formatPairSyncNotice(pairNotice, Boolean(settings?.technical));
   const justUpdated = updateState?.just_updated || null;
   const rolledBack = updateState?.rolled_back || null;
 
-  const [filter, setFilter] = useState('');
+  const { filter = '' } = view.use('list');
   const canFilter = wide && machines.length > SEEN_AT_A_GLANCE;
   const needle = canFilter ? filter.trim().toLowerCase() : '';
   const shown = needle ? machines.filter((m) => m.name.toLowerCase().includes(needle)) : machines;
@@ -279,6 +282,10 @@ export function MachinesView({
     ? route.machine || machines.find((m) => m.reachable)?.name || machines[0]?.name || null
     : route.machine || null;
   const selectedMachine = machines.find((m) => m.name === selectedName) || null;
+  const unknown =
+    route.machine && !selectedMachine && machines.length > 0
+      ? html`<${Empty}>There is no machine called ${route.machine}.<//>`
+      : null;
   const hasTopBanner = Boolean(error || rolledBack || justUpdated || syncBanner);
 
   const onWords = answering > 0 ? `${answering} on` : 'Checking';
@@ -334,13 +341,14 @@ export function MachinesView({
         ? loading
           ? html`<${FleetPlaceholder} />`
           : html`
-              <div class="empty">
-                <span>No machines yet.</span>
-                <a class="btn" href=${routeHref({ section: 'settings', page: 'connections' })}>Add a machine</a>
-              </div>
+              <${Empty}
+                action=${{ label: 'Add a machine', href: routeHref({ section: 'settings', page: 'connections' }) }}
+              >
+                No machines yet.
+              <//>
             `
         : onMachines.length + shownOff.length + refused.length === 0
-          ? html`<div class="empty" role="status">${needle ? 'No machine has that name.' : 'Every machine is off.'}</div>`
+          ? html`<div class="empty" role="status">${needle ? 'Nothing found.' : 'Every machine is off.'}</div>`
           : html`
               <${FleetRows}
                 on=${onMachines}
@@ -351,7 +359,7 @@ export function MachinesView({
                 selectedName=${wide ? selectedName : null}
                 showMetrics=${showMetrics}
                 refreshMs=${(settings?.refreshSeconds || 0) * 1000}
-                canWake=${canWake}
+                allowedSet=${allowedSet}
                 wakePendingSet=${wakePendingSet}
                 onEnsureAwake=${onEnsureAwake}
                 link=${link}
@@ -379,7 +387,7 @@ export function MachinesView({
         leftTitle="Machines"
         leftTools=${canFilter ? html`
           <input type="search" class="input plain" placeholder="Filter machines" aria-label="Filter machines"
-            value=${filter} onInput=${(e) => setFilter(e.currentTarget.value)}
+            value=${filter} onInput=${(e) => view.patch('list', { filter: e.currentTarget.value })}
             onKeyDown=${(e) => {
               if (e.key !== 'Enter' || e.isComposing || !filter.trim()) return;
               const first = onMachines[0] || shownOff[0];
@@ -407,11 +415,6 @@ export function MachinesView({
           : null}
         rightLabel=${selectedMachine && projects ? html`<h3 class="split-label-text over-rows">Add a project</h3>` : null}
         onRightRefresh=${onScreenRefresh}
-        rightEmpty=${selectedMachine
-          ? null
-          : route.machine && !loading && machines.length > 0
-            ? `There is no machine called ${route.machine}.`
-            : 'Choose a machine on the left.'}
         rightBody=${selectedMachine
           ? html`
               <${MachineDetail}
@@ -437,7 +440,7 @@ export function MachinesView({
                 onCommandRunsChange=${onCommandRunsChange}
               />
             `
-          : null}
+          : unknown}
       />
     `;
   }
@@ -468,14 +471,5 @@ export function MachinesView({
     `;
   }
 
-  if (route.machine && !loading && machines.length > 0) {
-    return html`
-      <div class="empty" role="status">
-        <span>There is no machine called ${route.machine}.</span>
-        <a class="btn" href="#/machines">All machines</a>
-      </div>
-    `;
-  }
-
-  return listColumn;
+  return unknown || listColumn;
 }

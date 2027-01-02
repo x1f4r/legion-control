@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  mayWake,
   createWakeController,
   formatWakeContinueLine,
   WAKE_POLL_INTERVAL_MS,
@@ -106,6 +107,11 @@ test('ensureAwake runs immediately when machine is already on, and declines when
   const noWol = makeHarness({ canWake: false });
   const unconfigured = await noWol.controller.ensureAwake('laptop', { kind: 'screen' });
   assert.deepEqual(unconfigured, { awake: false, canWake: false });
+
+  // One that refuses this device is on already.
+  const refusing = { name: 'laptop', reachable: false, canWake: true, error: { code: 'denied' } };
+  assert.equal(mayWake(refusing, null), false);
+  assert.equal(mayWake({ ...refusing, error: null }, null), true);
   assert.equal(noWol.controller.getState().sheet, null);
 });
 
