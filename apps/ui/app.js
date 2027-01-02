@@ -2065,7 +2065,7 @@ function App() {
       onWakeFailed(machineName, err) {
         sayLate(`Could not wake ${machineName}.`, err);
       },
-      async onMachineAwake(machineName) {
+      onMachineAwake(machineName) {
         const prev = snapshotRef.current;
         const next = prev && {
           ...prev,
@@ -2075,9 +2075,10 @@ function App() {
               : m,
           ),
         };
+        // What waited runs right after this, and the refresh starts from here: neither may still find it off.
+        snapshotRef.current = next;
         setSnapshot(next);
-        // Without it the refresh starts from the machine that was off, and says so again.
-        await refreshFleet(nodeInfoRef.current, { forceOffline: true, initialSnapshot: next });
+        refreshFleet(nodeInfoRef.current, { forceOffline: true });
       },
       onBackgroundComplete({ machine, kind }) {
         const noun = kind === 'transfer' ? 'Transfer' : kind === 'command' ? 'Command' : 'Action';
@@ -2227,10 +2228,11 @@ function App() {
             const targetMachine = (snapshotRef.current?.machines || []).find(
               (m) => m.name === parsed.machine,
             );
+            const target = parsed.viewer?.path || parsed.path;
             if (targetMachine && !targetMachine.reachable && mayWake(targetMachine, allowedSetRef.current)) {
               wakeControllerRef.current?.ensureAwake(targetMachine, {
                 kind: 'files',
-                label: 'open its files',
+                label: target && target !== '~' ? `open ${folderDisplayName(target)}` : 'open its files',
                 onContinue: () => pushDirect(href),
               });
               return;

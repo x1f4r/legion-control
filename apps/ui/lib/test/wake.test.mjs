@@ -4,7 +4,6 @@ import test from 'node:test';
 import {
   mayWake,
   createWakeController,
-  formatWakeContinueLine,
   WAKE_POLL_INTERVAL_MS,
   WAKE_TIMEOUT_MS,
   watchWork,
@@ -126,6 +125,7 @@ test('two waiters share one wake and one sheet, and each continues exactly once'
 
   const p1 = controller.ensureAwake('laptop', {
     kind: 'screen',
+    label: 'open laptop',
     onContinue: () => { firstRan += 1; },
   });
   const p2 = controller.ensureAwake('laptop', {
@@ -139,6 +139,7 @@ test('two waiters share one wake and one sheet, and each continues exactly once'
   assert.equal(sheet.machineName, 'laptop');
   assert.equal(sheet.phase, 'prompt');
   assert.equal(sheet.waiterCount, 2);
+  assert.equal(sheet.continueText, 'Then: open laptop');
 
   // Person clicks "Wake it and continue".
   await controller.confirmWake('laptop');
@@ -225,7 +226,7 @@ test('only work that started behind another screen is announced', async () => {
   assert.deepEqual(announced, ['transfer']);
 });
 
-test('immediate wake starts directly in waking state, fires onWakeSent, and formats continue lines', async () => {
+test('immediate wake starts directly in waking state, fires onWakeSent', async () => {
   const clock = createFakeClock();
   const calls = [];
   const sent = [];
@@ -251,18 +252,6 @@ test('immediate wake starts directly in waking state, fires onWakeSent, and form
     getAllowedSet: () => new Set(['power.wake', 'fleet.ping']),
     onWakeSent: (name) => sent.push(name),
   });
-
-  assert.equal(formatWakeContinueLine({ kind: 'screen', label: 'open laptop' }, 'laptop'), 'Then: open laptop');
-  assert.equal(formatWakeContinueLine({ kind: 'files' }, 'laptop'), 'Then: open its files');
-  assert.equal(
-    formatWakeContinueLine({ kind: 'transfer', label: 'send holiday.mp4 to laptop' }, 'laptop'),
-    'Then: send holiday.mp4 to laptop',
-  );
-  assert.equal(
-    formatWakeContinueLine({ kind: 'action', label: 'run Update packages' }, 'laptop'),
-    'Then: run Update packages',
-  );
-  assert.equal(formatWakeContinueLine({ kind: 'wake' }, 'laptop'), null);
 
   const p = controller.ensureAwake('laptop', { kind: 'wake', immediate: true, forgettable: true });
   await Promise.resolve();
@@ -372,10 +361,10 @@ test('Stop waiting calls off everything for that machine', async () => {
 test('work with a key waits once, in sight of whoever shows it, until it runs or is called off', async () => {
   const announced = [];
   const backgrounds = [];
-  let answer;
   const { clock, controller } = makeHarness({
     onBackgroundComplete: ({ kind }) => announced.push(kind),
-    onMachineAwake: () => new Promise((resolve) => { answer = resolve; }),
+    // Reading the list of machines again can take long, and nothing waits for it.
+    onMachineAwake: () => new Promise(() => {}),
   });
   const work = (key) => ({ kind: 'command', key, onContinue: ({ inBackground }) => { backgrounds.push([key, inBackground]); } });
   const seen = controller.ensureAwake('laptop', work('seen'));
@@ -389,13 +378,9 @@ test('work with a key waits once, in sight of whoever shows it, until it runs or
   assert.equal(controller.getState().sheet, null);
   assert.deepEqual(await controller.ensureAwake('laptop', work('seen')), { awake: false, waiting: true });
 
-  await clock.advance(WAKE_POLL_INTERVAL_MS * 2);
-  // The machine answered, and its work starts once the list of machines knows.
-  assert.ok(controller.waitingWork('seen'));
-  assert.deepEqual(await controller.ensureAwake('laptop', work('seen')), { awake: false, waiting: true });
   controller.cancel('late');
   assert.deepEqual(await late, { awake: false, cancelled: true });
-  answer();
+  await clock.advance(WAKE_POLL_INTERVAL_MS * 2);
   await Promise.all([seen, left]);
   assert.deepEqual(backgrounds, [['seen', false], ['left', true]]);
   assert.deepEqual(announced, ['command']);

@@ -328,7 +328,7 @@ browserTest(
         await sheet.getByRole('button', { name: 'Wake it and continue' }).click();
         await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
       };
-      const waits = page.getByText('Runs when laptop is on');
+      const waits = page.getByText('Runs when laptop is on, even if you leave this screen');
       const escape = async () => {
         await page.keyboard.press('Escape');
         await sheet.waitFor({ state: 'hidden' });

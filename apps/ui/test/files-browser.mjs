@@ -339,11 +339,11 @@ filesTabTest(
     await maybeFilesShot(page, '07-sheet-send-to', { alsoLight: true });
 
     // Wake an off machine (`laptop`) right inside Send to via the shared wake sheet: shows
-    // "Then: send 2 items to laptop", keeps Send to open underneath, and selects laptop once awake.
+    // "Then: choose laptop", keeps Send to open underneath, and selects laptop once awake.
     await sendSheet.locator('.row', { hasText: 'laptop' }).getByRole('button', { name: 'Wake' }).click();
     const wakePrompt = page.locator('.sheet', { hasText: 'laptop is off' });
     await wakePrompt.waitFor();
-    await wakePrompt.getByText('Then: send 2 items to laptop').waitFor();
+    await wakePrompt.getByText('Then: choose laptop', { exact: true }).waitFor();
     await wakePrompt.getByRole('button', { name: 'Wake it and continue' }).click();
     const wakingSheet = page.locator('.sheet', { hasText: 'Waking laptop…' });
     await tracker.waitForLocator(wakingSheet, 'Waking laptop sheet visible');
