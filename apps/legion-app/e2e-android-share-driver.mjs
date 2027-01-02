@@ -173,21 +173,29 @@ function readPidFile(pidFile) {
 
 function sessionPids(node) {
   const sshdPid = readPidFile(node.pidFile);
-  const pids = [];
+  const parents = new Map();
+  const found = new Set();
   for (const entry of fs.readdirSync('/proc')) {
     if (!/^\d+$/.test(entry)) continue;
     const pid = Number(entry);
     if (pid === process.pid || pid === sshdPid) continue;
     try {
       const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-      const parent = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
-      const environ = fs.readFileSync(`/proc/${pid}/environ`, 'utf8');
-      if (parent === sshdPid || environ.includes(`LEGION_HOME=${node.home}\0`)) pids.push(pid);
+      parents.set(pid, Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]));
+      if (fs.readFileSync(`/proc/${pid}/environ`, 'utf8').includes(`LEGION_HOME=${node.home}\0`)) found.add(pid);
     } catch {
       // Exited, or not ours.
     }
   }
-  return pids;
+  // sshd starts a process for a connection, and that one another: all below it belong to the machine.
+  for (const pid of parents.keys()) {
+    for (let up = parents.get(pid); up > 1; up = parents.get(up)) {
+      if (up !== sshdPid) continue;
+      found.add(pid);
+      break;
+    }
+  }
+  return [...found];
 }
 
 async function waitForPort(port, open, timeoutMs = 8000) {
@@ -923,14 +931,14 @@ async function cancelMidway(page) {
 
 const active = (t) => ['queued', 'running', 'paused', 'cancelling'].includes(t.state);
 
-/** Uploads `names`, all the same made-up file of `size` bytes, into `dir` on tower; gives the ids. */
-async function uploadMadeUp(page, dir, names, size) {
+/** Uploads `names`, all the same made-up file of `size` bytes, into `dir`; gives the ids. */
+async function uploadMadeUp(page, dir, names, size, { machine = 'tower', kind = 'file' } = {}) {
   const files = names.map((name) => ({
     name,
-    uri: `content://com.x1f4r.sharetest.files/file/0/${size}/${encodeURIComponent(name)}`,
+    uri: `content://com.x1f4r.sharetest.files/${kind}/0/${size}/${encodeURIComponent(name)}`,
     size,
   }));
-  const { ids } = await invoke(page, 'transfer_upload_test_files', { machine: 'tower', dir, files });
+  const { ids } = await invoke(page, 'transfer_upload_test_files', { machine, dir, files });
   assert.equal(ids.length, names.length);
   return ids;
 }
@@ -988,6 +996,26 @@ function servingPids(name) {
   });
 }
 
+/** Holds processes still, so that they neither answer nor hang up, until the returned function is called. */
+function hold(pids) {
+  const held = [...pids];
+  for (const pid of held) process.kill(pid, 'SIGSTOP');
+  return () => {
+    for (const pid of held.splice(0)) {
+      try {
+        process.kill(pid, 'SIGCONT');
+      } catch {
+        // Gone already.
+      }
+    }
+  };
+}
+
+/** A machine that takes connections and says nothing: what it serves, and its door. */
+function holdMachine(name) {
+  return hold([readPidFile(NODES[name].pidFile), ...sessionPids(NODES[name])]);
+}
+
 /**
  * Uploads `size` bytes to `file` on tower and holds tower still just before the end, so that the
  * phone has sent everything and only the answer is missing. `go` lets tower continue.
@@ -1002,17 +1030,7 @@ async function heldAtTheEnd(page, file, size) {
     if (there && there.size >= size - MB) break;
     assert.ok(Date.now() < until, `${part} never grew: ${there?.size}`);
   }
-  const held = servingPids('tower');
-  for (const pid of held) process.kill(pid, 'SIGSTOP');
-  const go = () => {
-    for (const pid of held.splice(0)) {
-      try {
-        process.kill(pid, 'SIGCONT');
-      } catch {
-        // Gone already.
-      }
-    }
-  };
+  const go = hold(servingPids('tower'));
   try {
     assert.ok(!fs.existsSync(file), 'tower was held too late');
     await waitTransfer(page, path.basename(file), (t) => t.id === id && t.bytes_done >= size, 20000, 'not all was sent');
@@ -1210,13 +1228,11 @@ async function buttonsAfterAndroidEndedLegion(page) {
   page = await opensToContinue(first.title, 'asks-to-open-try-again');
   await startNode('tower');
   await shareOpen(page, 30000);
-  log(`reopened: "${await cardTitle(page)}", ${JSON.stringify(await barLabels(page))}`);
+  // The permission to read the file went with the process, so trying again would lead nowhere.
+  await waitCard(page, /^This file can no longer be read$/, 15000);
+  assert.deepEqual(await barLabels(page), []);
+  assert.ok(!/Nothing was lost/.test(await page.locator('.share').innerText()), 'says that nothing was lost');
   await shots(page, 'reopened-after-try-again');
-  if ((await barLabels(page)).includes('Try again')) {
-    await press(page, 'Try again');
-    await waitCard(page, /^(Sent to tower|These files can no longer be read|This file can no longer be read)$/, 180000);
-    log(`then: "${await cardTitle(page)}"`);
-  }
   await close(page);
   await shareClosed(page);
   // Closing a share goes back to where it came from, here the home screen.
@@ -1664,12 +1680,283 @@ async function rolesConfinedAndViewOnly(page) {
   assert.ok(!(await barLabels(page)).includes('Send to tower'), 'Send to a view-only machine is offered');
   await page.locator('.share-head button').click();
   await shareClosed(page);
-  setDeviceRole('tower', 'owner');
-  // An open app keeps the answer to what it may do until it starts again.
+
+  log('The open app follows a role that changes, without a restart');
   launchApp();
-  await page.reload();
-  await page.locator('#root > *').waitFor({ timeout: 20000 });
-  gaps.push('A change of this phone\'s access shows only after Legion starts again');
+  await page.evaluate(() => { window.location.hash = '#/machines/tower/files'; });
+  const sheet = page.locator(':is([role="dialog"], dialog[open])');
+  const offersNewFolder = async () => {
+    await page.getByRole('button', { name: 'More', exact: true }).first().click();
+    await sheet.first().waitFor({ timeout: 8000 });
+    await sleep(500);
+    const there = (await sheet.getByText('New folder', { exact: true }).count()) > 0;
+    shell('input keyevent KEYCODE_BACK');
+    await sheet.first().waitFor({ state: 'hidden', timeout: 8000 });
+    return there;
+  };
+  for (const [role, may] of [['observer', false], ['owner', true], ['observer', false], ['owner', true]]) {
+    setDeviceRole('tower', role);
+    const from = Date.now();
+    while ((await offersNewFolder()) !== may) {
+      assert.ok(Date.now() - from < 45000, `${role}: New folder is ${may ? 'missing' : 'still offered'}`);
+      await sleep(1000);
+    }
+    log(`${role}: New folder ${may ? 'offered' : 'gone'} after ${Date.now() - from} ms`);
+  }
+}
+
+async function silentMachineHoldsNobodyUp(page) {
+  log('pi goes silent in the middle of its uploads: tower still gets its file, and pi goes on later');
+  launchApp();
+  for (const name of ['pi', 'tower']) fs.mkdirSync(landed(name, 'both'), { recursive: true });
+  const list = async (ids) => (await invoke(page, 'transfers')).filter((t) => ids.includes(t.id));
+  const until = async (ids, test, timeoutMs, what) => {
+    const from = Date.now();
+    for (;;) {
+      const mine = await list(ids);
+      if (test(mine)) return Date.now() - from;
+      assert.ok(Date.now() - from < timeoutMs, `${what}: ${JSON.stringify(mine)}`);
+      await sleep(200);
+    }
+  };
+  const size = 80 * MB;
+  const names = ['a.bin', 'b.bin', 'c.bin', 'd.bin'];
+  const toPi = await uploadMadeUp(page, landed('pi', 'both'), names, size, { machine: 'pi' });
+  await until(toPi, (all) => all.some((t) => t.phase === 'sending' && t.bytes_done > MB), 120000, 'pi got nothing');
+  const go = holdMachine('pi');
+  let toTower;
+  try {
+    toTower = await uploadMadeUp(page, landed('tower', 'both'), ['t.bin'], 20 * MB);
+    const took = await until(toTower, ([t]) => t.state === 'done', 180000, 'tower waited for pi');
+    log(`tower had its file after ${took} ms`);
+    await until(toPi, (all) => all.every((t) => t.waiting), 60000, 'not all for pi say that they wait');
+    await page.evaluate(() => { window.location.hash = '#/activity'; });
+    await page.getByText('Waiting for pi').first().waitFor({ timeout: 10000 });
+    await sleep(500);
+    await shots(page, 'waiting-for-pi');
+    // One of them is given up while nobody answers.
+    await invoke(page, 'transfer_control', { id: toPi[3], action: 'cancel' });
+    const gone = await until([toPi[3]], ([t]) => t.state === 'cancelled', 15000, 'could not be cancelled');
+    log(`cancelled one for pi after ${gone} ms`);
+  } finally {
+    go();
+  }
+  const rest = toPi.slice(0, 3);
+  const took = await until(rest, (all) => all.every((t) => !active(t)), 300000, 'pi was not gone on with');
+  log(`pi had the others ${took} ms after it was back`);
+  const ends = await list(rest);
+  assert.ok(ends.every((t) => t.state === 'done'), JSON.stringify(ends));
+  assertHelperItem('tower', 'both/t.bin', 0, 20 * MB);
+  for (const name of names.slice(0, 3)) assertHelperItem('pi', `both/${name}`, 0, size);
+  assert.ok(!listNames('pi', 'both').includes('d.bin'), 'the cancelled file arrived');
+}
+
+async function cancelWhileAStreamIsSkipped(page) {
+  log('Cancel while a resumed upload reads past what the machine has already');
+  launchApp();
+  const dir = landed('tower', 'stream');
+  fs.mkdirSync(dir);
+  const size = 900 * MB;
+  const [id] = await uploadMadeUp(page, dir, ['stream.bin'], size, { kind: 'pipe' });
+  const state = async () => (await invoke(page, 'transfers')).find((t) => t.id === id);
+  const until = async (test, timeoutMs, what) => {
+    const from = Date.now();
+    for (;;) {
+      const t = await state();
+      if (test(t)) return Date.now() - from;
+      assert.ok(Date.now() - from < timeoutMs, `${what}: ${JSON.stringify(t)}`);
+      await sleep(50);
+    }
+  };
+  await until((t) => t.phase === 'sending' && t.bytes_done > size * 0.6, 400000, 'never sent that much');
+  await invoke(page, 'transfer_control', { id, action: 'pause' });
+  await until((t) => t.state === 'paused', 15000, 'never paused');
+  const part = path.join(dir, 'stream.bin.legion-part');
+  const there = () => fs.statSync(part, { throwIfNoEntry: false })?.size;
+  // What was on its way still arrives.
+  await sleep(1500);
+  const had = there();
+  await invoke(page, 'transfer_control', { id, action: 'resume' });
+  await until((t) => t.state === 'running', 15000, 'never went on');
+  await sleep(700);
+  log(`skipping: ${JSON.stringify(await state())}; the machine has ${had}, then ${there()}`);
+  assert.equal(there(), had, 'it had read past that part already, so this did not test it');
+  await invoke(page, 'transfer_control', { id, action: 'cancel' });
+  const took = await until((t) => t.state === 'cancelled', 20000, 'never cancelled');
+  log(`cancelled after ${took} ms`);
+  assert.ok(took < 6000, `took ${took} ms`);
+  assert.ok(!fs.existsSync(path.join(dir, 'stream.bin')), 'a cancelled file is there');
+}
+
+/** What Android's own controls know of Legion's music. */
+function music() {
+  const out = shell('dumpsys media_session');
+  const mine = out.split(/\n(?= {4}\S)/).find((part) => part.includes(`package=${APP_ID}`)) || '';
+  const st = mine.match(/state=PlaybackState \{state=(?:[A-Z_]+\()?(\d+)\)?, position=(-?\d+)/) || [];
+  return {
+    state: { 1: 'stopped', 2: 'paused', 3: 'playing', 6: 'loading', 7: 'error' }[st[1]] || st[1] || 'none',
+    position: Number(st[2] ?? -1),
+    title: (mine.match(/description=([^,\n]*)/) || [])[1] || '',
+  };
+}
+
+async function musicFromOutside(page) {
+  log('Music from the lock screen and the notification: Next, Pause and a place in the song, also while it loads');
+  const dir = landed('tower', 'Songs');
+  fs.mkdirSync(dir);
+  try {
+    for (const n of [1, 2, 4, 5]) {
+      execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', `sine=frequency=${200 * n}`, '-t', '180', '-b:a', '128k', path.join(dir, `song-${n}.mp3`)]);
+    }
+  } catch (err) {
+    skipped.push(`music from outside (no songs: ${err.message})`);
+    return;
+  }
+  // Nothing in it is sound.
+  fs.writeFileSync(path.join(dir, 'song-3.mp3'), Buffer.alloc(300_000, 'no song '));
+  const until = async (test, timeoutMs, what) => {
+    const from = Date.now();
+    for (;;) {
+      const now = music();
+      if (test(now)) {
+        log(`${what}: ${JSON.stringify(now)} after ${Date.now() - from} ms`);
+        return now;
+      }
+      assert.ok(Date.now() - from < timeoutMs, `${what}: ${JSON.stringify(now)}`);
+      await sleep(250);
+    }
+  };
+  const key = (name) => shell(`cmd media_session dispatch ${name}`);
+  launchApp();
+  await page.evaluate((d) => { window.location.hash = `#/files/tower/${d}`; }, dir);
+  await page.locator('a.file-row[data-entry-path$="/song-1.mp3"]').click();
+  await until((m) => m.state === 'paused' && /song-1/.test(m.title), 30000, 'opened');
+  await page.getByRole('button', { name: 'Play', exact: true }).first().click();
+  await until((m) => m.state === 'playing' && /song-1/.test(m.title), 30000, 'plays');
+  await sleep(1500);
+  await shots(page, 'music');
+
+  // Locked, as in a pocket.
+  shell('input keyevent KEYCODE_SLEEP');
+  await sleep(1500);
+  key('next');
+  await until((m) => m.state === 'playing' && /song-2/.test(m.title), 20000, 'next while locked');
+  key('pause');
+  await until((m) => m.state === 'paused', 5000, 'pause while locked');
+  wake();
+  shell('wm dismiss-keyguard');
+  await sleep(1000);
+
+  // The bar in the notification; it stands still only while the song is paused.
+  shell('cmd statusbar expand-notifications');
+  await sleep(2000);
+  adbShot('music-notification');
+  const xml = (() => {
+    shell('uiautomator dump /sdcard/legion-ui.xml');
+    return shell('cat /sdcard/legion-ui.xml');
+  })();
+  const barTag = (xml.match(/<node [^>]*media_progress_bar[^>]*>/) || [])[0] || '';
+  const [x1, y1, x2, y2] = (barTag.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/) || []).slice(1).map(Number);
+  const seekTo = (share) => shell(`input tap ${Math.round(x1 + (x2 - x1) * share)} ${Math.round((y1 + y2) / 2)}`);
+  if (x1 === undefined) {
+    skipped.push('a place in the song from the notification (no bar found)');
+  } else {
+    seekTo(0.5);
+    await until((m) => m.position > 70000 && m.position < 110000, 8000, 'half way, from the notification');
+  }
+  key('play');
+  await until((m) => m.state === 'playing', 8000, 'plays on');
+
+  // The next song is asked for, and its machine says nothing for a while.
+  let go = holdMachine('tower');
+  try {
+    key('next');
+    await sleep(300);
+    key('pause');
+    log(`paused while song 3 loads: ${JSON.stringify(music())}`);
+    await sleep(3000);
+    log(`3 s later: ${JSON.stringify(music())}`);
+  } finally {
+    go();
+  }
+  await sleep(4000);
+  log(`song 3 is broken: ${JSON.stringify(music())}`);
+  assert.notEqual(music().state, 'playing', 'plays although it was paused while it loaded');
+  shell('cmd statusbar collapse');
+  await sleep(700);
+  await shots(page, 'music-broken-song');
+  key('next');
+  await until((m) => /song-4/.test(m.title) && ['playing', 'paused'].includes(m.state), 20000, 'next after the broken one');
+  key('play');
+  await until((m) => m.state === 'playing' && /song-4/.test(m.title), 10000, 'song 4 plays');
+
+  if (x1 !== undefined) {
+    shell('cmd statusbar expand-notifications');
+    await sleep(1500);
+  }
+  go = holdMachine('tower');
+  try {
+    key('next');
+    await sleep(300);
+    if (x1 !== undefined) seekTo(0.5);
+    log(`half way while song 5 loads: ${JSON.stringify(music())}`);
+    adbShot('music-loads');
+    await sleep(3000);
+    log(`3 s later: ${JSON.stringify(music())}`);
+    adbShot('music-waits');
+  } finally {
+    go();
+  }
+  const five = await until((m) => m.state === 'playing' && /song-5/.test(m.title), 30000, 'song 5 plays');
+  log(`song 5 starts at ${five.position} ms`);
+  key('pause');
+  await until((m) => m.state === 'paused', 5000, 'paused again');
+
+  log('Legion was swiped away: a tap on its music opens the song');
+  await page.evaluate(() => { window.location.hash = '#/machines'; });
+  shell('cmd statusbar collapse');
+  shell('input keyevent KEYCODE_HOME');
+  await sleep(1000);
+  shell('cmd statusbar expand-notifications');
+  await sleep(1500);
+  await tapOutside(music().title, 20000);
+  page = await reconnect();
+  await sleep(2500);
+  adbShot('music-opened-from-notification');
+  const shown = await page.evaluate(() => `${location.hash} ${document.body.innerText.slice(0, 300)}`);
+  log(`opened: ${shown.replaceAll('\n', ' | ')}`);
+  assert.match(shown, /song-5/, 'the song is not what opened');
+  // Paused music keeps Legion running for ten minutes; the next steps want it gone.
+  key('stop');
+  await until((m) => !/song/.test(m.title), 8000, 'stopped');
+  return page;
+}
+
+async function notificationOpensItsPlace(page) {
+  log('Legion is not running: a tap on "Sent to tower" opens the folder it was sent to');
+  launchApp();
+  shell('service call notification 1');
+  await page.evaluate(() => { window.location.hash = '#/settings'; });
+  shareFiles({ count: 2, size: 60000, prefix: 'place' });
+  await waitChoose(page);
+  await sendTo(page, 'tower');
+  await waitCard(page, /^Sent to tower$/, 60000);
+  await press(page, 'Done');
+  await shareClosed(page);
+  await waitNotification((n) => n.title === 'Sent to tower', 15000, 'no notification');
+  await endInTheBackground();
+  await pressInDrawer('Sent to tower', 'Sent to tower');
+  page = await reconnect();
+  await page.locator('a.file-row[data-entry-path$="/place-1.bin"]').waitFor({ timeout: 30000 });
+  log(`opened ${await page.evaluate(() => location.hash)}`);
+  await shots(page, 'opened-from-notification');
+  // Back leads to Legion's own pages and not straight out of a page with nothing behind it.
+  shell('input keyevent KEYCODE_BACK');
+  await sleep(1500);
+  log(`Back: in front ${appInFront()}, ${await page.evaluate(() => location.hash)}`);
+  launchApp();
+  await sleep(1000);
+  return page;
 }
 
 async function runPhoneSuite() {
@@ -1702,6 +1989,10 @@ async function runPhoneSuite() {
     stoppedWithoutAnAnswer,
     sidewaysMenusAndCutout,
     keyboardCoversNoField,
+    cancelWhileAStreamIsSkipped,
+    musicFromOutside,
+    notificationOpensItsPlace,
+    silentMachineHoldsNobodyUp,
   ];
   // E2E_ONLY="airplaneMode,cancelNearTheEnd" runs only these, after pairing.
   const only = (process.env.E2E_ONLY || '').split(',').filter(Boolean);
@@ -1746,11 +2037,16 @@ async function main() {
 
 main().catch(async (err) => {
   console.error(`[share:${MODE}] FAILED:`, err);
+  try {
+    fs.writeFileSync(path.join(SHOTS_DIR, `${MODE}-logcat.txt`), adb(['logcat', '-d']));
+    console.error(`[share:${MODE}] crashes:\n${adb(['logcat', '-d', '-b', 'crash', '-t', '80']).trim()}`);
+  } catch (diagErr) {
+    console.error(`[share:${MODE}] no log: ${diagErr.message}`);
+  }
   if (activePage) {
     try {
       console.error(`[share:${MODE}] page text:\n${await activePage.locator('body').innerText()}`);
       await shot(activePage, 'failure');
-      console.error(`[share:${MODE}] logcat tail:\n${adb(['logcat', '-d', '-t', '60']).trim()}`);
     } catch (diagErr) {
       console.error(`[share:${MODE}] no diagnostics: ${diagErr.message}`);
     }
