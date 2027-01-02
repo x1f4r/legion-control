@@ -1,17 +1,21 @@
 //! Changes the size, and brings rows back from the history.
 
 use std::cmp::Ordering;
+use std::mem::{replace, take};
 
-use alacritty_terminal::grid::{Cursor, Dimensions, Grid, Row};
+use alacritty_terminal::grid::{Cursor, Dimensions, Grid, GridCell, Row};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::vte::ansi::Color;
 
-use super::canvas::{Canvas, TAB, bounded, close, halve, line, row_of};
+use super::canvas::{Canvas, TAB, bounded, close, halve, line, most_rows, row_of};
 use super::history::{self, History};
-use super::paint::Keeper;
+use super::paint::{Keeper, runs_on};
 use super::pen::pen_of;
 use super::scan::Scan;
+
+/// The mark of a last cell that was left empty because the wide character below did not fit.
+const MARK: Flags = Flags::LEADING_WIDE_CHAR_SPACER;
 
 impl Canvas {
     /// Changes the size. Of the main screen, long lines break anew, and what no longer fits goes
@@ -42,21 +46,9 @@ impl Canvas {
 /// Changes the size of the main screen.
 fn resize_main(grid: &mut Grid<Cell>, history: &mut History, columns: usize, rows: usize) {
     if columns != grid.columns() {
-        // What is left of it in the history breaks elsewhere from now on.
-        history.close();
-        mend(grid);
-        let height = grid.screen_lines();
-        // Every row may become several ones. They are taken out at once.
-        grid.update_history(height * grid.columns());
-        grid.resize::<Color>(true, height, columns);
-        mend(grid);
-        let mut keeper = Keeper::default();
-        for above in (1..=grid.history_size()).rev() {
-            let row = Line(-(above as i32));
-            keeper.store(&grid[row], Some(&grid[row + 1i32]), history);
-        }
-        grid.update_history(0);
-        grid.truncate();
+        // The height changes afterwards. Until then there is no more than the largest screen has.
+        let most = grid.screen_lines().min(most_rows(columns)).max(rows);
+        break_anew(grid, history, columns, most);
     }
     let missing = rows.saturating_sub(grid.screen_lines());
     let above = take_back(history, &grid[Line(0)], missing);
@@ -64,7 +56,130 @@ fn resize_main(grid: &mut Grid<Cell>, history: &mut History, columns: usize, row
     set_rows(grid, above, rows, |cells, next| {
         keeper.store(cells, Some(next), history);
     });
-    grid.saved_cursor.input_needs_wrap = false;
+}
+
+/// Breaks the lines of the main screen anew for another width, which can make more rows of them. At
+/// most `most` rows stay: empty ones below the cursor go first, and then those at the top go into
+/// the history. A cursor that was in one of them comes to stand in the first row that stays.
+///
+/// The library can do this, too. But it loses count of the cells before the cursor where a wide
+/// character does not fit into a row, and then the next text is written over the last one.
+fn break_anew(grid: &mut Grid<Cell>, history: &mut History, columns: usize, most: usize) {
+    // What is left of it in the history breaks elsewhere from now on.
+    history.close();
+    let height = grid.screen_lines();
+    let mut stands = [&mut grid.cursor, &mut grid.saved_cursor].map(|cursor| Stand {
+        row: row_of(cursor.point.line),
+        cursor: take(cursor),
+        before: None,
+    });
+    // Only as long as what is in them, until each gets its place: there can be far more cells in so
+    // many rows of the new width than on any screen.
+    let mut rows = Vec::with_capacity(height);
+    // The cells of a line that may take several rows.
+    let mut cells = Vec::new();
+    for row in 0..height {
+        for stand in &mut stands {
+            if stand.row == row {
+                let waits = usize::from(stand.cursor.input_needs_wrap);
+                stand.before = Some(cells.len() + stand.cursor.point.column.0 + waits);
+            }
+        }
+        let old = &mut grid[line(row)];
+        let goes_on = runs_on(old) && row + 1 < height;
+        let mut end = old.len();
+        if old[Column(end - 1)].flags.contains(MARK) {
+            // It is no part of the line, unless the next text comes there.
+            let last = cells.len() + end - 1;
+            end -= usize::from(stands[0].before != Some(last));
+        }
+        close(old);
+        cells.extend(old[..Column(end)].iter_mut().map(take));
+        if goes_on {
+            continue;
+        }
+        let used = cells.iter().rposition(|cell: &Cell| !cell.is_empty());
+        // Blanks before the cursor count, as if the program had printed them.
+        let used = used.map_or(0, |at| at + 1);
+        cells.truncate(used.max(stands[0].before.unwrap_or(0)));
+        lay(&mut cells, columns, &mut rows, &mut stands);
+    }
+
+    let [cursor, saved] = stands.map(|stand| stand.cursor);
+    let shown = row_of(cursor.point.line);
+    let is_empty = |cells: &Vec<Cell>| cells.iter().all(GridCell::is_empty);
+    while rows.len() > most.max(shown + 1) && rows.last().is_some_and(is_empty) {
+        rows.pop();
+    }
+    let gone = rows.len().saturating_sub(most);
+    let count = rows.len().max(height).min(most);
+    let all = rows.into_iter().map(|mut cells| {
+        let used = cells.len();
+        cells.reserve_exact(columns - used);
+        let mut row = Row::from_vec(cells, used);
+        row.grow(columns);
+        row
+    });
+    let mut all = all.peekable();
+    let mut keeper = Keeper::default();
+    for _ in 0..gone {
+        if let Some(cells) = all.next() {
+            keeper.store(&cells, all.peek(), history);
+        }
+    }
+    *grid = grid_of(all, (columns, count), [cursor, saved], (0, gone));
+}
+
+/// A cursor that gets a new place.
+struct Stand {
+    cursor: Cursor<Cell>,
+    /// The row that it was in.
+    row: usize,
+    /// How many cells of the line stand before it, as soon as its row has come.
+    before: Option<usize>,
+}
+
+impl Stand {
+    /// Puts the cursor there. Behind the last column it waits.
+    fn put(&mut self, row: usize, column: usize, columns: usize) {
+        self.cursor.point.line = line(row);
+        self.cursor.point.column = Column(column.min(columns - 1));
+        self.cursor.input_needs_wrap = column == columns;
+    }
+}
+
+/// Lays the cells of one line out in rows, and the cursors with them.
+fn lay(cells: &mut Vec<Cell>, columns: usize, rows: &mut Vec<Vec<Cell>>, stands: &mut [Stand]) {
+    let count = cells.len();
+    let mut row = Vec::with_capacity(count.min(columns));
+    for (at, cell) in cells.drain(..).enumerate() {
+        let width = 1 + usize::from(cell.flags.contains(Flags::WIDE_CHAR));
+        if row.len() + width > columns {
+            if row.len() < columns {
+                // Left empty, with the looks of the character, as a terminal does it.
+                let mut skipped = pen_of(&cell);
+                skipped.flags.insert(MARK);
+                row.push(skipped);
+            }
+            row[columns - 1].flags.insert(Flags::WRAPLINE);
+            let next = Vec::with_capacity((count - at).min(columns));
+            rows.push(replace(&mut row, next));
+        }
+        for stand in &mut *stands {
+            if stand.before == Some(at) {
+                stand.put(rows.len(), row.len(), columns);
+            }
+        }
+        row.push(cell);
+    }
+    for stand in stands {
+        if let Some(before) = stand.before.take()
+            && before >= count
+        {
+            stand.put(rows.len(), row.len() + before - count, columns);
+        }
+    }
+    rows.push(row);
 }
 
 /// Takes the last rows of the history, at most this many, which come back above the row `below`.
@@ -112,12 +227,16 @@ fn take_back(history: &mut History, below: &Row<Cell>, most: usize) -> Vec<Row<C
 
 /// Changes the size of the second screen.
 fn resize_second(grid: &mut Grid<Cell>, columns: usize, rows: usize) {
+    if rows < grid.screen_lines() {
+        // First, or else there could be far too many cells in between.
+        set_rows(grid, Vec::new(), rows, |_, _| {});
+    }
     if columns != grid.columns() {
         let wider = columns > grid.columns();
         let height = grid.screen_lines();
         grid.resize::<Color>(false, height, columns);
         mend(grid);
-        if std::mem::take(&mut grid.cursor.input_needs_wrap) && wider {
+        if take(&mut grid.cursor.input_needs_wrap) && wider {
             grid.cursor.point.column += 1;
         }
     }
@@ -127,8 +246,6 @@ fn resize_second(grid: &mut Grid<Cell>, columns: usize, rows: usize) {
 
 /// Changes the number of rows. `above` come in at the top. If there are too many, those above the
 /// cursor go to `leave`, and then those at the bottom are dropped.
-///
-/// A new grid is made for it, because the old one would put aside room for a thousand rows.
 fn set_rows(
     grid: &mut Grid<Cell>,
     above: Vec<Row<Cell>>,
@@ -143,34 +260,47 @@ fn set_rows(
     for row in 0..gone {
         leave(&grid[line(row)], &grid[line(row + 1)]);
     }
-    let mut fresh = Grid::new(rows, columns, 0);
     let come = above.len();
-    for (row, cells) in above.into_iter().enumerate() {
-        fresh[line(row)] = cells;
+    let cursors = [take(&mut grid.cursor), take(&mut grid.saved_cursor)];
+    let old = (gone..height).map(|row| take(&mut grid[line(row)]));
+    let all = above.into_iter().chain(old);
+    *grid = grid_of(all, (columns, rows), cursors, (come, gone));
+}
+
+/// A grid of this size with as many of these rows as it has room for. `come` rows are new above those
+/// that the cursors were in, and `gone` have left.
+///
+/// A new one is made for it, because the old one would put aside room for a thousand rows.
+fn grid_of(
+    rows: impl Iterator<Item = Row<Cell>>,
+    (columns, count): (usize, usize),
+    cursors: [Cursor<Cell>; 2],
+    (come, gone): (usize, usize),
+) -> Grid<Cell> {
+    let mut grid = Grid::new(count, columns, 0);
+    for (row, cells) in rows.take(count).enumerate() {
+        grid[line(row)] = cells;
     }
-    for row in gone..height.min(rows + gone - come) {
-        std::mem::swap(&mut fresh[line(row - gone + come)], &mut grid[line(row)]);
-    }
-    close(&mut fresh[line(rows - 1)]);
-    let moved = |mut cursor: Cursor<Cell>| {
-        let row = (row_of(cursor.point.line) + come).saturating_sub(gone);
-        cursor.point.line = line(row.min(rows - 1));
+    close(&mut grid[line(count - 1)]);
+    [grid.cursor, grid.saved_cursor] = cursors.map(|mut cursor| {
+        let row = row_of(cursor.point.line) + come;
+        let kept = row.clamp(gone, gone + count - 1);
+        cursor.point.line = line(kept - gone);
+        // It is in another row now, where it waits for nothing.
+        cursor.input_needs_wrap &= kept == row;
         cursor
-    };
-    fresh.cursor = moved(std::mem::take(&mut grid.cursor));
-    fresh.saved_cursor = moved(std::mem::take(&mut grid.saved_cursor));
-    *grid = fresh;
+    });
+    grid
 }
 
 /// Brings the flags of all rows in order, which depend on the cells beside them: a new width can
 /// cut a wide character in half, or leave a flag behind in the middle of a row.
 fn mend(grid: &mut Grid<Cell>) {
     let last = grid.columns() - 1;
-    let first = -(grid.history_size() as i32);
-    let end = grid.screen_lines() as i32;
-    for row in first..end {
-        let next = (row + 1 < end).then(|| grid[Line(row + 1)][Column(0)].clone());
-        let cells = &mut grid[Line(row)];
+    let end = grid.screen_lines();
+    for row in 0..end {
+        let next = (row + 1 < end).then(|| grid[line(row + 1)][Column(0)].clone());
+        let cells = &mut grid[line(row)];
         let mut wide = false;
         for column in 0..=last {
             let flags = cells[Column(column)].flags;
@@ -204,7 +334,6 @@ fn mend(grid: &mut Grid<Cell>) {
 /// A last cell that is marked as left empty for a wide character below gets the looks of that
 /// character, as a terminal gives them. If there is none, it loses the mark.
 fn make_room(cells: &mut Row<Cell>, next: &Cell) {
-    const MARK: Flags = Flags::LEADING_WIDE_CHAR_SPACER;
     let last = Column(cells.len() - 1);
     let last = &mut cells[last];
     if last.flags.contains(MARK) {
@@ -248,7 +377,7 @@ impl Replay {
         let full = self.0.pending();
         self.0.go(0, 0);
         let mut rows: Vec<Row<Cell>> = (0..=row)
-            .map(|row| std::mem::replace(self.0.cells(row), Row::new(columns)))
+            .map(|row| replace(self.0.cells(row), Row::new(columns)))
             .collect();
         // On a screen of another width it ends elsewhere.
         if line.runs_on

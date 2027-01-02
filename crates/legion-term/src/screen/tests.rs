@@ -538,6 +538,206 @@ fn any_change_of_the_size_leaves_a_screen_that_a_snapshot_can_paint() {
     }
 }
 
+/// Where these characters stand on a screen of this width, and where the cursor is behind the last
+/// one: its row and column, and whether it waits behind the last column.
+fn places(text: &str, columns: usize) -> Vec<(usize, usize, bool)> {
+    let (mut row, mut column) = (0, 0);
+    let mut all = Vec::new();
+    for c in text.chars() {
+        let width = if c.is_ascii() { 1 } else { 2 };
+        if column + width > columns {
+            (row, column) = (row + 1, 0);
+        }
+        all.push((row, column, false));
+        column += width;
+    }
+    all.push((row, column.min(columns - 1), column == columns));
+    all
+}
+
+/// Every text of so many characters that take one cell or two. No two of them are the same.
+fn texts(length: usize) -> impl Iterator<Item = String> {
+    (0..1u32 << length).map(move |which| {
+        let one = |at: usize| match which >> at & 1 {
+            0 => char::from(b'a' + at as u8),
+            _ => "世界漢字仮名交文".chars().nth(at).unwrap(),
+        };
+        (0..length).map(one).collect()
+    })
+}
+
+fn stands(screen: &Screen) -> (usize, usize, bool) {
+    let (row, column) = screen.canvas.place();
+    (row, column, screen.canvas.pending())
+}
+
+/// All that can be read, in one line and without the blanks.
+fn letters(screen: &Screen) -> String {
+    let all = screen.text(u32::MAX);
+    all.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// A program that goes on printing after a change of the size prints behind its text, whatever does
+/// not fit into the last column.
+#[test]
+fn text_goes_on_behind_the_last_character_after_any_change_of_the_size() {
+    for text in (1..=6).flat_map(texts) {
+        for (from, to) in (2..=8).flat_map(|from| (2..=8).map(move |to| (from, to))) {
+            for rows in 1..=3 {
+                let mut screen = Screen::new(from, rows, 1 << 16);
+                screen.feed(text.as_bytes());
+                let (mut all, mut whole) = (text.clone(), true);
+                // And once more, with what the first change has made of it.
+                let changes = [
+                    (to, 4 - rows, "Y"),
+                    (9 - to.min(7), 4 - rows, "Z"),
+                    (from, rows, "末"),
+                ];
+                for (cols, rows, more) in changes {
+                    // What was above the screen once does not break with the rest.
+                    whole &= screen.canvas.history.len() == 0;
+                    screen.resize(cols, rows);
+                    check(&screen);
+                    let (_, column, waits) = stands(&screen);
+                    let wanted = *places(&all, usize::from(cols)).last().unwrap();
+                    let what = format!("{text} from {from} to {to}: {all} at {cols}x{rows}");
+                    if whole {
+                        assert_eq!((column, waits), (wanted.1, wanted.2), "{what}");
+                    }
+                    screen.feed(more.as_bytes());
+                    all += more;
+                    assert_eq!(letters(&screen), all, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// So does one that had moved the cursor, or saved it, and nothing leaves the screen as long as
+/// there is room below.
+#[test]
+fn cursors_stay_at_their_character_after_any_change_of_the_size() {
+    for text in (1..=5).flat_map(texts) {
+        let count = text.chars().count();
+        let sizes = (2..=7).flat_map(|from| (2..=7).map(move |to| (from, to)));
+        for (from, to) in sizes.filter(|(from, to)| from != to) {
+            let before = places(&text, from);
+            let after = places(&text, to);
+            for at in 0..=count {
+                // What is printed there takes the place of one character.
+                let over = |text: &str| -> String {
+                    let all = text.chars().enumerate();
+                    all.map(|(one, c)| if one == at { 'X' } else { c })
+                        .collect()
+                };
+                let what = format!("{text}, {from} to {to}, at {at}");
+                let (row, column, _) = before[at];
+
+                let mut moved = Screen::new(from as u16, 12, 1 << 16);
+                moved.feed(format!("{text}\x1b[{};{}H", row + 1, column + 1).as_bytes());
+                if at < count {
+                    moved.resize(to as u16, 12);
+                    check(&moved);
+                    assert_eq!(stands(&moved), after[at], "{what}");
+                    moved.feed(b"X");
+                    assert_eq!(letters(&moved), over(&text), "{what}");
+                }
+
+                let (front, rest): (String, String) = (
+                    text.chars().take(at).collect(),
+                    text.chars().skip(at).collect(),
+                );
+                // Once while the program that saved it is shown, and once while an editor is.
+                let waits = places(&front, from).last().unwrap().2;
+                for editor in [false, true] {
+                    if editor && waits && at < count {
+                        // What it waits behind ends its line then, so the rest is another one.
+                        continue;
+                    }
+                    let mut saved = Screen::new(from as u16, 12, 1 << 16);
+                    saved.feed(format!("{front}\x1b7{rest}").as_bytes());
+                    if editor {
+                        saved.feed(b"\x1b[?47hvim");
+                    }
+                    saved.resize(to as u16, 12);
+                    check(&saved);
+                    if editor {
+                        saved.feed(b"\x1b[?47l");
+                    } else {
+                        assert_eq!(stands(&saved), after[count], "{what}");
+                        saved.feed(b"Z");
+                        assert_eq!(letters(&saved), format!("{text}Z"), "{what}");
+                    }
+                    saved.feed(b"\x1b8");
+                    // It may wait in front of what was printed since, which is the same place.
+                    if editor || at < count {
+                        assert_eq!(stands(&saved), after[at], "{what}, {editor}");
+                    }
+                    saved.feed(b"X");
+                    let all = if editor || at == count {
+                        over(&format!("{text} "))
+                    } else {
+                        over(&format!("{text}Z"))
+                    };
+                    assert_eq!(letters(&saved), all.trim_end(), "{what}, {editor}");
+                    assert_eq!(saved.canvas.history.len(), 0, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// As long as all of it has room, a change of the size can be taken back. Only blanks at the end of
+/// a line may not come back, if there were so many that they had a row of their own.
+#[test]
+fn a_change_of_the_size_and_back_leaves_everything_in_its_place() {
+    const TEXT: [&str; 7] = ["a", "bc", "0123456", "é", "\r\n", "\r\n", "\n"];
+    // A skipped cell keeps its looks when the character below it gets others, and here both get the
+    // same. So it is either new looks or going back.
+    const KINDS: [&[&str]; 2] = [
+        &["\x1b[m", "\x1b[31m", "\x1b[44m", "\x1b[7C"],
+        &["\r", "\x08", "\x1b[2D", "\x1b[7C"],
+    ];
+    for seed in 0..1500 {
+        let mut chance = Chance::new(seed + 6_000_000);
+        let (cols, other) = (2 + chance.below(12) as u16, 2 + chance.below(12) as u16);
+        let bytes = output(
+            &mut chance,
+            25,
+            &[&TEXT, &TEXT, &WIDE, KINDS[seed as usize % 2]],
+        );
+        let mut screen = Screen::new(cols, 120, 1 << 16);
+        screen.feed(&bytes);
+        let all = state(&screen, true);
+        screen.resize(other, 120);
+        check(&screen);
+        assert_eq!(screen.canvas.history.len(), 0);
+        screen.resize(cols, 120);
+        check(&screen);
+        let back = state(&screen, true);
+        let what = format!("seed {seed}, {cols} and {other}: {}", bytes.escape_ascii());
+        for (one, other) in all.iter().zip(&back) {
+            // The last character can no longer be repeated, nor do the tab stops matter here.
+            if !one.starts_with("last") {
+                assert_eq!(one, other, "{what}");
+            }
+        }
+    }
+}
+
+/// A cell that was left empty for a wide character is a place like any other for the cursor.
+#[test]
+fn text_in_a_skipped_cell_leaves_the_wide_character_alone() {
+    for to in 2..=9 {
+        let mut screen = Screen::new(5, 4, 1 << 16);
+        screen.feed("abcd世e\x1b[1;5H".as_bytes());
+        screen.resize(to, 4);
+        check(&screen);
+        screen.feed(b"X");
+        assert_eq!(letters(&screen), "abcdX世e", "{to}");
+    }
+}
+
 struct Size(usize, usize);
 
 impl Dimensions for Size {

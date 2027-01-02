@@ -1,9 +1,9 @@
 //! Paints what a program prints, as a terminal does.
 //!
-//! The cells, their widths and how lines break anew when the size changes come from
-//! `alacritty_terminal`. Its `Term` is not used for the rest: it keeps to itself what a snapshot
-//! needs, such as the margins, the tab stops and the screen that is not shown, and it holds on to
-//! texts of any length. So a program could fill the memory of the holder.
+//! The cells, their widths and how rows scroll come from `alacritty_terminal`. Its `Term` is not
+//! used for the rest: it keeps to itself what a snapshot needs, such as the margins, the tab stops
+//! and the screen that is not shown, and it holds on to texts of any length. So a program could fill
+//! the memory of the holder.
 
 use std::collections::BTreeMap;
 
@@ -20,6 +20,7 @@ use super::width::Ruler;
 /// The largest size. Larger ones cost too much time for a single sequence, such as one that clears
 /// the screen, and a terminal on the largest monitors has about as many cells.
 const MOST_COLUMNS: usize = 4096;
+const MOST_ROWS: usize = 4096;
 const MOST_CELLS: usize = 1 << 18;
 
 /// Marks that one character can carry. Terminals differ here, and people need two or three.
@@ -594,7 +595,12 @@ pub(super) fn row_of(line: Line) -> usize {
 
 pub(super) fn bounded(columns: usize, rows: usize) -> (usize, usize) {
     let columns = columns.clamp(2, MOST_COLUMNS);
-    (columns, rows.clamp(1, MOST_CELLS / columns))
+    (columns, rows.clamp(1, most_rows(columns)))
+}
+
+/// How many rows a screen of this width can have.
+pub(super) fn most_rows(columns: usize) -> usize {
+    (MOST_CELLS / columns).min(MOST_ROWS)
 }
 
 /// Nothing of a row says any more that the next one belongs to it.

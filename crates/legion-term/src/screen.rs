@@ -50,7 +50,7 @@ impl Screen {
     /// An empty screen of this size that keeps at most `scrollback_bytes` of lines above it.
     ///
     /// A size that no terminal has is brought into bounds: at least 2 columns and 1 row, at most
-    /// 4,096 columns and 262,144 cells. [`Screen::size`] says what came of it, and that is the size
+    /// 4,096 of each and 262,144 cells. [`Screen::size`] says what came of it, and that is the size
     /// to give to the program.
     pub fn new(cols: u16, rows: u16, scrollback_bytes: usize) -> Screen {
         Screen {
@@ -85,8 +85,8 @@ impl Screen {
     }
 
     /// Changes the size, within the bounds of [`Screen::new`]. On the main screen, lines that are
-    /// too long break anew. Rows that no longer fit go to the lines above, and come back from there
-    /// when there is room.
+    /// too long break anew, and the cursor and the saved one stay behind the same character. Rows
+    /// that no longer fit go to the lines above, and come back from there when there is room.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.canvas.resize(usize::from(cols), usize::from(rows));
     }

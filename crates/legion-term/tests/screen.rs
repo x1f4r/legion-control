@@ -535,6 +535,49 @@ fn nothing_that_a_program_prints_fills_the_memory() {
     }
 }
 
+/// Whoever looks may change the size, and can name any numbers, again and again.
+#[test]
+fn no_change_of_the_size_fills_the_memory() {
+    let _turn = alone();
+    let sizes = [
+        (2, 65_535),
+        (65_535, 65_535),
+        (3, 65_535),
+        (65_535, 1),
+        (64, 65_535),
+    ];
+    for (what, text) in [
+        ("nothing", String::new()),
+        ("the cursor far below", "\x1b[9999;9999H".to_string()),
+        ("short lines", "a\r\n".repeat(5000)),
+        ("one long line", "x".repeat(1 << 19)),
+        ("wide characters", "\u{4e16}".repeat(1 << 18)),
+    ] {
+        for editor in ["", "\x1b[?1049h"] {
+            set_memory_cap(256 << 20);
+            let before = live_bytes();
+            let mut screen = Screen::new(80, 24, SCROLLBACK);
+            let mut longest = Duration::ZERO;
+            for size in sizes {
+                screen.feed(text.as_bytes());
+                screen.feed(editor.as_bytes());
+                let start = Instant::now();
+                screen.resize(size.0, size.1);
+                longest = longest.max(start.elapsed());
+                let (cols, rows) = screen.size();
+                assert!(usize::from(cols) * usize::from(rows) <= 1 << 18);
+                screen.feed(b"\x1b[?1049l");
+            }
+            let most = peak_bytes() - before;
+            set_memory_cap(0);
+            println!("{what}: {} KiB, {longest:?}", most / 1024);
+            // Besides the lines above the screen, the largest one a few times: as it was, as it is
+            // going to be, and the second one.
+            assert!(most < SCROLLBACK + (40 << 20), "{what} took {most} bytes");
+        }
+    }
+}
+
 /// Output that no program would print, made from output that programs did.
 #[test]
 fn output_that_means_harm_is_taken_for_what_it_is() {
