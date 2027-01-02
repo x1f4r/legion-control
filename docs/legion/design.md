@@ -389,6 +389,27 @@ lives under `state/jobs/<id>/`.
 - `job.start` accepts a caller-chosen `key`. Starting again with the same key and the same
   command returns the existing job instead of a second one, so a retry after a dropped link is
   safe.
+- An error of the launcher does not say whether the job runs: the supervisor may exist all the same,
+  or come late. The job's folder does. The supervisor holds the lock for its whole life, writes the
+  file `started` before it runs anything, and runs nothing once `exit.json` or `started` is there.
+  `started` appears only once the file itself is safe on the disk, and is never taken back. If its
+  folder cannot be synced, which some file systems never can, the job runs all the same, and a power
+  cut at that moment could lose the mark. A supervisor that has not written it within 20 seconds of
+  its launch is stopped, so on a disk that takes longer no job runs. So after an error `job.start`
+  and a background `fs.transfer` take the lock and look: with `started`, or an exit record of a run,
+  the job was started, and the error becomes a warning. Without, they write an exit record that says
+  it never ran, still under the lock, and only then report that it did not start. If the lock is in
+  use or cannot be taken, or the record cannot be written, the answer is an error with the job's id
+  and `started: null`, which means unknown. Such a job is `starting` and not `interrupted`, however
+  long ago that was, and `job.wait` goes on waiting, because its supervisor can still come.
+  `job.cancel` settles it, and a reboot ends it. Once the launch is overdue, so does any `job.start`
+  and, if the job is `exclusive`, a power action: it takes the lock and writes that record before it
+  asks whether the machine is busy. Until then, and if that fails, the job keeps the machine busy.
+  The lock alone proves nothing, except for jobs of versions that did not write `started`. They keep
+  the rule they were made with: once its launch is overdue without a lock file, such a job is
+  `interrupted` and frees its key and the machine, although its supervisor could still come and run
+  it. A supervisor of such a version refuses the flag `--marks-start`, which every launch carries,
+  so it never runs a job whose start nobody could see.
 
 ### Busy
 

@@ -36,17 +36,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub use store::{ExclusiveJob, JobKind, JobProgress, JobState};
-pub use supervise::try_supervise_cli;
+pub use supervise::{MARKS_START_FLAG, try_supervise_cli};
 
 use logs::{DEFAULT_LOG_LIMIT, DEFAULT_TAIL_LINES, MAX_LOG_LIMIT, MAX_TAIL_LINES};
 use store::{
-    CANCEL_FILE, EXIT_FILE, ExitOutcome, ExitRecord, JobRecord, LOCK_FILE, LOG_FILE,
-    LaunchingState, ProgressFile, command_summary, compare_newest_first, create_exit_reserve,
-    default_job_name, derive_status_async, find_by_key, generate_job_id, job_dir, jobs_dir,
-    jobs_lock_path, load_all_records, not_found_job, now_rfc3339, probe_lock, prune_retention,
-    read_exit_record, read_job_record, read_progress_file, remove_env_file, remove_exit_reserve,
-    validate_job_id, write_cancel_request, write_env_file, write_exit_record, write_job_record,
-    write_progress_file,
+    ExitOutcome, ExitRecord, JobRecord, LOCK_FILE, LOG_FILE, LaunchingState, ProgressFile,
+    STARTED_FILE, StartOutcome, cancel_requested, command_summary, compare_newest_first,
+    create_exit_reserve, default_job_name, derive_status_async, find_by_key, generate_job_id,
+    is_decided, job_dir, jobs_dir, jobs_lock_path, load_all_records, mark_started, not_found_job,
+    now_rfc3339, probe_lock, prune_retention, read_exit_record, read_job_record,
+    read_progress_file, remove_exit_reserve, settle_start, start_unknown, validate_job_id,
+    write_cancel_request, write_env_file, write_exit_record, write_job_record, write_progress_file,
 };
 
 /// Default and maximum `limit` for `job.list`.
@@ -72,6 +72,8 @@ const CANCEL_GRACE: Duration = Duration::from_secs(6);
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// Settle window waiting for the kernel to release `lock` after `stop_detached`.
 const LOCK_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long settling a start waits for whoever holds the job's lock to mark the job or let go.
+const MARK_TIMEOUT: Duration = Duration::from_secs(1);
 /// Initial and maximum poll interval for `job.wait`.
 const WAIT_INITIAL_POLL: Duration = Duration::from_millis(25);
 const WAIT_MAX_POLL: Duration = Duration::from_millis(100);
@@ -81,7 +83,7 @@ pub fn register(registry: &mut Registry) {
     registry.add_fn(
         "job.start",
         Effect::Exec,
-        "Start a command as a detached background job that outlives this call, this legion process, and any ssh session. Give `argv` to run a program with exact arguments or `cmd` for the platform shell (sh on Linux and macOS, PowerShell on Windows). Returns as soon as the job supervisor holds its lock; afterwards poll `job.logs` with `next_offset` to read output as it arrives, call `job.wait` to wait for completion, or inspect `job.status`. Pass `key` to make retries after a dropped connection idempotent: a key matches an active job or one whose supervisor took the lock and ran (succeeded, failed, cancelled, or interrupted mid-run); a failed start whose supervisor never took the lock does not match and is replaced. Set `exclusive: true` when the job should mark this machine busy.",
+        "Start a command as a detached background job that outlives this call, this legion process, and any ssh session. Give `argv` to run a program with exact arguments or `cmd` for the platform shell (sh on Linux and macOS, PowerShell on Windows). Returns as soon as the job supervisor has the job; afterwards poll `job.logs` with `next_offset` to read output as it arrives, call `job.wait` to wait for completion, or inspect `job.status`. Pass `key` to make retries after a dropped connection idempotent: a key matches an active job or one that ran (succeeded, failed, cancelled, or interrupted mid-run); a failed start whose supervisor never took the lock, or never got to run the command, does not match and is replaced. When the launch goes wrong, `details.started` of the error is false if the job never ran and never will, and null if that is unknown: look at the job `details.id` before you start it again. Set `exclusive: true` when the job should mark this machine busy.",
         start,
     );
     registry.add_fn(
@@ -197,6 +199,12 @@ pub(crate) fn exclusive_running_jobs_in(
     state_dir: &std::path::Path,
 ) -> Result<Vec<ExclusiveJob>, ErrorBody> {
     store::exclusive_running_jobs_in(state_dir)
+}
+
+/// Settles the overdue launches of `exclusive` jobs. A power action calls this right before it
+/// asks whether the machine is busy, unless it is a dry run.
+pub(crate) fn settle_exclusive_launches(state_dir: &std::path::Path) {
+    store::settle_exclusive_launches(state_dir);
 }
 
 /// Returns the IDs of currently starting or running background jobs attributed to paired device
@@ -583,6 +591,7 @@ pub struct CreatedTransferJob {
     pub dir: PathBuf,
     /// RFC 3339 UTC creation timestamp.
     pub created: String,
+    record: JobRecord,
 }
 
 /// Allocates a new `kind: "transfer"` job under `<state_dir>/jobs/<id>/`, writing `job.json`
@@ -670,13 +679,19 @@ pub async fn create_transfer_job(
             created: created.clone(),
             boot_id,
             exclusive: spec.exclusive,
+            marks_start: true,
             launching: Some(LaunchingState {
                 deadline: store::format_timestamp(launch_deadline),
             }),
             detach: None,
         };
         write_job_record(&dir, &record)?;
-        Ok(CreatedTransferJob { id, dir, created })
+        Ok(CreatedTransferJob {
+            id,
+            dir,
+            created,
+            record,
+        })
     })
     .await;
 
@@ -684,47 +699,20 @@ pub async fn create_transfer_job(
     created
 }
 
-/// Records the detached supervisor handle on a transfer job's `job.json`.
-pub async fn attach_transfer_detach(
-    state_dir: &Path,
-    id: &str,
-    handle: DetachHandle,
-) -> Result<(), ErrorBody> {
-    validate_job_id(id)?;
-    let dir = job_dir(state_dir, id);
-    let id = id.to_owned();
-    blocking("fs.transfer", move || {
-        let mut record = read_job_record(&dir, &id)?;
-        record.detach = Some(handle);
-        if let Ok(wait_deadline) = jiff::Timestamp::now().checked_add(
-            jiff::SignedDuration::try_from(STARTUP_TIMEOUT + Duration::from_secs(5))
-                .unwrap_or_default(),
-        ) {
-            record.launching = Some(LaunchingState {
-                deadline: store::format_timestamp(wait_deadline),
-            });
-        }
-        write_job_record(&dir, &record)
-    })
-    .await
+/// Ends the start of a transfer job once its launcher has returned. Returns the launch's warnings,
+/// or an error that says whether the transfer can still run.
+pub async fn finish_transfer_start(
+    created: &CreatedTransferJob,
+    launched: Result<DetachHandle, OsError>,
+) -> Result<Vec<String>, ErrorBody> {
+    let (_, warnings) = finish_start(&created.dir, created.record.clone(), launched).await?;
+    Ok(warnings)
 }
 
-/// Waits until a transfer job's detached supervisor holds its lock or writes `exit.json`.
-pub async fn wait_transfer_supervisor_ready(
-    state_dir: &Path,
-    id: &str,
-    handle: &DetachHandle,
-) -> Result<JobState, ErrorBody> {
-    validate_job_id(id)?;
-    let dir = job_dir(state_dir, id);
-    wait_for_supervisor_ready(&dir, id, handle).await
-}
-
-/// Records a startup failure on a transfer job if the supervisor never took its lock.
+/// Records why a transfer job whose supervisor was never launched did not start.
 pub async fn record_transfer_start_failure(state_dir: &Path, id: &str, detail: &str) {
     if validate_job_id(id).is_ok() {
-        let dir = job_dir(state_dir, id);
-        record_start_failure(&dir, detail).await;
+        settle(&job_dir(state_dir, id), detail).await;
     }
 }
 
@@ -759,14 +747,20 @@ pub async fn acquire_transfer_supervisor_lock(dir: &Path) -> Result<Option<FileL
     }
 }
 
-/// Whether `<dir>/exit.json` already exists.
-pub fn transfer_exit_exists(dir: &Path) -> bool {
-    dir.join(EXIT_FILE).exists()
+/// Whether a supervisor that has taken the lock must leave the transfer alone, because it has an
+/// exit record or another supervisor ran it.
+pub fn transfer_is_decided(dir: &Path) -> Result<bool, String> {
+    is_decided(dir)
+}
+
+/// Marks the transfer as run; if that fails, the supervisor must not run it.
+pub fn mark_transfer_started(dir: &Path) -> Result<(), String> {
+    mark_started(dir).map_err(|err| err.message)
 }
 
 /// Whether `<dir>/cancel` has been requested by `job.cancel`.
-pub fn transfer_cancel_requested(dir: &Path) -> bool {
-    dir.join(CANCEL_FILE).exists()
+pub fn transfer_cancel_requested(dir: &Path) -> Result<bool, String> {
+    cancel_requested(dir)
 }
 
 /// Reserves space for `exit.json` on disk so a full filesystem cannot lose completion state.
@@ -872,11 +866,11 @@ pub(crate) struct StartArgs {
     /// Short human-readable name for the job; defaults to the command's program name.
     #[serde(default)]
     name: Option<String>,
-    /// Caller-chosen idempotency key. Matches an active job or one whose supervisor took the lock
-    /// and ran (succeeded, failed, cancelled, or interrupted mid-run): re-calling with the same
-    /// key and identical command, `cwd`, and environment variable names returns that job instead
-    /// of starting a second one, while differing arguments fail with `conflict`. A failed start
-    /// whose supervisor never took the lock does not match and is replaced.
+    /// Caller-chosen idempotency key. Matches an active job or one that ran (succeeded, failed,
+    /// cancelled, or interrupted mid-run): re-calling with the same key and identical command,
+    /// `cwd`, and environment variable names returns that job instead of starting a second one,
+    /// while differing arguments fail with `conflict`. A failed start that never ran the command
+    /// does not match and is replaced.
     #[serde(default)]
     key: Option<String>,
     /// Mark this machine busy while the job runs (blocks unattended `power.*` operations).
@@ -1269,6 +1263,7 @@ where
             created: store::format_timestamp(now),
             boot_id,
             exclusive: args.exclusive,
+            marks_start: true,
             launching: Some(LaunchingState {
                 deadline: store::format_timestamp(launch_deadline),
             }),
@@ -1288,7 +1283,7 @@ where
 
     let _ = jobs_lock.unlock();
 
-    let (dir, mut record) = match create_outcome? {
+    let (dir, record) = match create_outcome? {
         CreateOutcome::Existing(started) => return Ok(started),
         CreateOutcome::Created { dir, record } => (dir, *record),
     };
@@ -1296,7 +1291,7 @@ where
     let exe = match legion_core::current_exe() {
         Ok(exe) => exe,
         Err(err) => {
-            record_start_failure(&dir, &err.message).await;
+            settle(&dir, &err.message).await;
             return Err(err);
         }
     };
@@ -1308,37 +1303,12 @@ where
             record.id.clone(),
             supervise::STATE_DIR_FLAG.to_owned(),
             state_dir.to_string_lossy().into_owned(),
+            MARKS_START_FLAG.to_owned(),
         ],
     );
 
-    let handle = match launch(DetachOptions::new(supervisor_cmd).name(&record.id)).await {
-        Ok(handle) => handle,
-        Err(err) => {
-            let message = format!("Could not launch the detached job supervisor: {err}.");
-            record_start_failure(&dir, &message).await;
-            return Err(ErrorBody::new(ErrorCode::Failed, message)
-                .with_hint("Check `job.status` for the recorded failure details."));
-        }
-    };
-
-    let warnings = handle.warnings.clone();
-    record.detach = Some(handle.clone());
-    if let Ok(wait_deadline) = jiff::Timestamp::now().checked_add(
-        jiff::SignedDuration::try_from(STARTUP_TIMEOUT + Duration::from_secs(5))
-            .unwrap_or_default(),
-    ) {
-        record.launching = Some(LaunchingState {
-            deadline: store::format_timestamp(wait_deadline),
-        });
-    }
-    let dir_for_update = dir.clone();
-    let record_for_update = record.clone();
-    blocking("job.start", move || {
-        write_job_record(&dir_for_update, &record_for_update)
-    })
-    .await?;
-
-    let state = wait_for_supervisor_ready(&dir, &record.id, &handle).await?;
+    let launched = launch(DetachOptions::new(supervisor_cmd).name(&record.id)).await;
+    let (state, warnings) = finish_start(&dir, record.clone(), launched).await?;
 
     Ok(Started {
         id: record.id,
@@ -1348,6 +1318,92 @@ where
         existing: false,
         warnings,
     })
+}
+
+/// What went wrong with a start. By itself it does not say whether the job runs.
+struct Trouble {
+    code: ErrorCode,
+    problem: String,
+    /// Processes that were left when the supervisor was stopped for taking too long.
+    survivors: Vec<u32>,
+}
+
+/// Ends a start once the launcher has returned: the job's state and warnings if it started, or an
+/// error that says whether it can still run.
+async fn finish_start(
+    dir: &Path,
+    mut record: JobRecord,
+    launched: Result<DetachHandle, OsError>,
+) -> Result<(JobState, Vec<String>), ErrorBody> {
+    let mut warnings = Vec::new();
+    let trouble = match launched {
+        Ok(handle) => {
+            warnings.extend(handle.warnings.iter().cloned());
+            record.detach = Some(handle.clone());
+            // The supervisor is there whether or not this can be written.
+            if let Err(err) = write_launched(dir, &mut record).await {
+                // Nobody else will know of it.
+                record.detach = None;
+                warnings.push(format!(
+                    "`job.cancel` can only ask this job to stop, because its process was not recorded: {}",
+                    err.message
+                ));
+            }
+            wait_for_supervisor(dir, &handle, STARTUP_TIMEOUT).await
+        }
+        Err(err) => Some(Trouble {
+            code: ErrorCode::Failed,
+            problem: format!("Could not launch the detached job supervisor: {err}."),
+            survivors: Vec::new(),
+        }),
+    };
+    if let Some(trouble) = trouble {
+        warnings.push(after_trouble(dir, &record.id, trouble).await?);
+    }
+    // What `job.status` says, so that the two never differ.
+    let status = derive_status_async(dir, &record, None, jiff::Timestamp::now()).await;
+    Ok((status.state, warnings))
+}
+
+/// Settles a start that `trouble` came up in: a warning if the job started all the same, otherwise
+/// the error, whose `started` is `false` or, when that cannot be told, `null`.
+async fn after_trouble(dir: &Path, id: &str, trouble: Trouble) -> Result<String, ErrorBody> {
+    let (mut error, started) = match settle(dir, &trouble.problem).await {
+        StartOutcome::Started => {
+            return Ok(format!(
+                "The job started, but not cleanly: {}",
+                trouble.problem
+            ));
+        }
+        StartOutcome::NotStarted(reason) => (
+            ErrorBody::new(trouble.code, reason).with_hint(
+                "The job did not run and never will, so it can be started again. `meta.doctor` checks the state directory and `sys.info` shows the load.",
+            ),
+            Some(false),
+        ),
+        StartOutcome::Unknown(why) => (start_unknown(id, &trouble.problem, &why), None),
+    };
+    error.code = trouble.code;
+    Err(error.with_details(json!({
+        "id": id,
+        "started": started,
+        "survivors": trouble.survivors,
+    })))
+}
+
+/// Writes `job.json` again once the supervisor's handle is known.
+async fn write_launched(dir: &Path, record: &mut JobRecord) -> Result<(), ErrorBody> {
+    if let Ok(wait_deadline) = jiff::Timestamp::now().checked_add(
+        jiff::SignedDuration::try_from(STARTUP_TIMEOUT + Duration::from_secs(5))
+            .unwrap_or_default(),
+    ) {
+        record.launching = Some(LaunchingState {
+            deadline: store::format_timestamp(wait_deadline),
+        });
+    }
+    let dir = dir.to_path_buf();
+    let record = record.clone();
+    blocking("job.start", move || write_job_record(&dir, &record)).await
 }
 
 enum CreateOutcome {
@@ -1379,187 +1435,98 @@ fn allocate_job_dir(state_dir: &Path) -> Result<(String, PathBuf), ErrorBody> {
     ))
 }
 
-async fn record_start_failure(dir: &Path, detail: &str) {
+/// Settles whether a job whose start went wrong has run; see [`settle_start`].
+async fn settle(dir: &Path, detail: &str) -> StartOutcome {
+    // Waiting a moment lets a reader's short probe of the lock pass, and a supervisor that has just
+    // taken it mark the job.
+    let lock =
+        FileLock::acquire_async(dir.join(LOCK_FILE), LockMode::Exclusive, Some(MARK_TIMEOUT)).await;
     let dir = dir.to_path_buf();
-    let exit = ExitRecord {
-        outcome: ExitOutcome::Failed,
-        exit_code: None,
-        signal: None,
-        finished: now_rfc3339(),
-        forced: false,
-        startup_failed: true,
-        detail: Some(detail.to_owned()),
-        result: None,
-        error: None,
-    };
-    let _ = tokio::task::spawn_blocking(move || {
-        // Never overwrite an existing exit record or write one while the supervisor holds `lock`.
-        if read_exit_record(&dir).is_some() || probe_lock(&dir).1 {
-            return Ok(());
-        }
-        remove_env_file(&dir);
-        write_exit_record(&dir, &exit)
-    })
-    .await;
+    let detail = detail.to_owned();
+    tokio::task::spawn_blocking(move || settle_start(&dir, lock, &detail))
+        .await
+        .unwrap_or_else(|err| StartOutcome::Unknown(err.to_string()))
 }
 
-/// Waits until the newly detached supervisor holds the job lock or has already written `exit.json`.
-async fn wait_for_supervisor_ready(
+/// Waits until the newly detached supervisor has the job or is done with it. Returns what went
+/// wrong if that does not happen.
+async fn wait_for_supervisor(
     dir: &Path,
-    id: &str,
     handle: &DetachHandle,
-) -> Result<JobState, ErrorBody> {
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    patience: Duration,
+) -> Option<Trouble> {
+    let deadline = Instant::now() + patience;
     loop {
-        let probe_dir = dir.to_path_buf();
-        let proc_id = handle.process;
-        let check = blocking("job.start", move || {
-            if let Some(exit) = read_exit_record(&probe_dir) {
-                return Ok(ReadyProbe::Finished(JobState::from(exit.outcome)));
+        match probe_start(dir, handle.process).await {
+            StartProbe::Ready => return None,
+            StartProbe::Gone => {
+                return Some(Trouble {
+                    code: ErrorCode::Failed,
+                    problem: "The detached job supervisor exited early.".to_owned(),
+                    survivors: Vec::new(),
+                });
             }
-            if probe_lock(&probe_dir).1 {
-                return Ok(ReadyProbe::Running);
+            StartProbe::Pending if Instant::now() >= deadline => {
+                let stopped = stop_detached(handle, Duration::from_secs(1)).await;
+                return Some(startup_timeout(stopped));
             }
-            if let Some(exit) = read_exit_record(&probe_dir) {
-                return Ok(ReadyProbe::Finished(JobState::from(exit.outcome)));
-            }
-            if !procid::is_alive(&proc_id) {
-                // Re-check once after seeing the process exit in case `exit.json` landed last.
-                if let Some(exit) = read_exit_record(&probe_dir) {
-                    return Ok(ReadyProbe::Finished(JobState::from(exit.outcome)));
-                }
-                return Ok(ReadyProbe::SupervisorExited);
-            }
-            Ok(ReadyProbe::Pending)
-        })
-        .await?;
+            StartProbe::Pending => {}
+        }
+        tokio::time::sleep(STARTUP_POLL).await;
+    }
+}
 
-        match check {
-            ReadyProbe::Running => return Ok(JobState::Running),
-            ReadyProbe::Finished(state) => return Ok(state),
-            ReadyProbe::SupervisorExited => {
-                if detached_active(handle).await.unwrap_or(false) {
-                    return Ok(JobState::Running);
-                }
-                let message =
-                    "The detached job supervisor exited before taking the job lock.".to_owned();
-                record_start_failure(dir, &message).await;
-                return Err(ErrorBody::new(ErrorCode::Failed, message).with_hint(
-                    "Check `job.status` and `meta.doctor` for state directory permissions.",
-                ));
-            }
-            ReadyProbe::Pending => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let stop_result = stop_detached(handle, Duration::from_secs(1)).await;
-                    return finish_startup_timeout(
-                        dir,
-                        id,
-                        handle,
-                        stop_result,
-                        LOCK_SETTLE_TIMEOUT,
-                    )
-                    .await;
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                tokio::time::sleep(STARTUP_POLL.min(remaining)).await;
+enum StartProbe {
+    /// The supervisor has marked the job or written its exit record.
+    Ready,
+    /// The supervisor is gone, or has refused the job.
+    Gone,
+    /// Neither. It may hold the lock already, which by itself is no start.
+    Pending,
+}
+
+async fn probe_start(dir: &Path, supervisor: procid::ProcessId) -> StartProbe {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        // In the opposite order of what a supervisor does, so that nothing it did is missed.
+        let alive = procid::is_alive(&supervisor);
+        let marked = dir.join(STARTED_FILE).exists();
+        match read_exit_record(&dir) {
+            Some(exit) if exit.startup_failed => StartProbe::Gone,
+            Some(_) => StartProbe::Ready,
+            None if marked => StartProbe::Ready,
+            None if alive => StartProbe::Pending,
+            None => StartProbe::Gone,
+        }
+    })
+    .await
+    .unwrap_or(StartProbe::Gone)
+}
+
+/// The trouble with a supervisor that took too long, after the attempt to stop it.
+fn startup_timeout(stopped: Result<procid::KillTreeReport, OsError>) -> Trouble {
+    let (end, survivors) = match stopped {
+        Ok(report) => {
+            let survivors: Vec<u32> = report.survivors.iter().map(|process| process.pid).collect();
+            if survivors.is_empty() {
+                ("was stopped".to_owned(), survivors)
+            } else {
+                (
+                    format!("left processes that could not be stopped: {survivors:?}"),
+                    survivors,
+                )
             }
         }
-    }
-}
-
-/// Finalizes a `job.start` startup timeout after attempting `stop_detached`.
-///
-/// Writes `exit.json` only once the stop succeeded with no survivors, the lock is free, and
-/// `detached_active` is false; otherwise leaves `exit.json` unwritten and reports that the job is
-/// still running along with any surviving process ids.
-async fn finish_startup_timeout(
-    dir: &Path,
-    id: &str,
-    handle: &DetachHandle,
-    stop_result: Result<procid::KillTreeReport, OsError>,
-    lock_settle: Duration,
-) -> Result<JobState, ErrorBody> {
-    let (stop_err, survivors) = match stop_result {
-        Ok(report) => (
-            None,
-            report
-                .survivors
-                .into_iter()
-                .map(|p| p.pid)
-                .collect::<Vec<_>>(),
-        ),
-        Err(err) => (Some(err.to_string()), Vec::new()),
+        Err(err) => (format!("could not be stopped: {err}"), Vec::new()),
     };
-
-    if stop_err.is_none() && survivors.is_empty() {
-        wait_for_lock_release(dir, lock_settle).await;
-    }
-
-    let tree_active = if stop_err.is_some() || !survivors.is_empty() {
-        true
-    } else {
-        detached_active(handle).await.unwrap_or(true)
-    };
-
-    let dir_check = dir.to_path_buf();
-    let (existing_exit, lock_held) = blocking("job.start", move || {
-        let exit = read_exit_record(&dir_check);
-        let lock_held = probe_lock(&dir_check).1;
-        let exit = exit.or_else(|| read_exit_record(&dir_check));
-        Ok((exit, lock_held))
-    })
-    .await?;
-
-    if let Some(exit) = existing_exit
-        && !tree_active
-        && !lock_held
-    {
-        return Ok(JobState::from(exit.outcome));
-    }
-
-    let timeout_secs = STARTUP_TIMEOUT.as_secs();
-    if stop_err.is_none() && survivors.is_empty() && !tree_active && !lock_held {
-        let message = format!(
-            "The detached job supervisor did not become ready within {timeout_secs} seconds and was stopped."
-        );
-        record_start_failure(dir, &message).await;
-        return Err(ErrorBody::new(ErrorCode::Timeout, message)
-            .with_hint("Retry `job.start` or check system load with `sys.info`.")
-            .with_details(json!({
-                "id": id,
-                "state": JobState::Failed,
-                "survivors": [],
-            })));
-    }
-
-    let detail = match stop_err {
-        Some(err) => format!(
-            "The detached job supervisor for {id} did not become ready within {timeout_secs} seconds and stopping it failed ({err}); the job is still running."
+    Trouble {
+        code: ErrorCode::Timeout,
+        problem: format!(
+            "The detached job supervisor did not become ready within {} seconds and {end}.",
+            STARTUP_TIMEOUT.as_secs()
         ),
-        None if !survivors.is_empty() => format!(
-            "The detached job supervisor for {id} did not become ready within {timeout_secs} seconds and could not be stopped; the job is still running (surviving pids: {survivors:?})."
-        ),
-        None => format!(
-            "The detached job supervisor for {id} did not become ready within {timeout_secs} seconds and is still running."
-        ),
-    };
-    Err(ErrorBody::new(ErrorCode::Timeout, detail)
-        .with_hint(
-            "Inspect the job with `job.status` or stop it with `job.cancel` (`force: true`).",
-        )
-        .with_details(json!({
-            "id": id,
-            "state": JobState::Running,
-            "survivors": survivors,
-        })))
-}
-
-enum ReadyProbe {
-    Running,
-    Finished(JobState),
-    SupervisorExited,
-    Pending,
+        survivors,
+    }
 }
 
 async fn list(ctx: &Ctx, args: ListArgs) -> Result<JobList, ToolError> {
@@ -2015,9 +1982,15 @@ async fn cancel_job_internal(
         }
     }
 
+    // Something of it is left. That is a run, unless its supervisor has not marked it yet.
+    let now = jiff::Timestamp::now();
+    let left = derive_status_async(&dir, &record, current_boot.as_deref(), now).await;
     Ok(CancelledJob {
         id: record.id,
-        state: JobState::Running,
+        state: match left.state {
+            JobState::Starting => JobState::Starting,
+            _ => JobState::Running,
+        },
         survivors,
     })
 }
@@ -2259,99 +2232,95 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_timeout_refuses_exit_record_when_survivors_or_lock_remain() {
-        let dead_handle = DetachHandle {
-            process: procid::ProcessId {
-                pid: u32::MAX,
-                start_time: 1,
-            },
-            root_start_key: None,
-            systemd_unit: None,
-            windows_job: None,
-            marker: None,
-            warnings: Vec::new(),
+    async fn after_a_startup_timeout_the_answer_follows_the_job_and_not_the_stop() {
+        type Stop = fn() -> Result<procid::KillTreeReport, OsError>;
+        let stopped: Stop = || {
+            Ok(procid::KillTreeReport {
+                all_gone: true,
+                survivors: Vec::new(),
+                unverified_survivors: Vec::new(),
+            })
         };
-
-        // 1. Survivors reported by `stop_detached`: never write `exit.json`, report `running`.
-        let tmp1 = tempfile::tempdir().unwrap();
-        let current = procid::current().unwrap();
-        let err = finish_startup_timeout(
-            tmp1.path(),
-            "job-surv",
-            &dead_handle,
+        let left_over: Stop = || {
             Ok(procid::KillTreeReport {
                 all_gone: false,
-                survivors: vec![current],
+                survivors: vec![procid::current().unwrap()],
                 unverified_survivors: Vec::new(),
-            }),
-            Duration::from_millis(50),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Timeout);
-        assert!(!tmp1.path().join(store::EXIT_FILE).exists());
-        let details = err.details.unwrap();
-        assert_eq!(details["state"], json!("running"));
-        assert_eq!(details["survivors"], json!([current.pid]));
-
-        // 2. Empty `stop_detached` report while the supervisor still holds `lock`: never write
-        //    `exit.json`, report `running`.
-        let tmp2 = tempfile::tempdir().unwrap();
-        let guard = FileLock::try_lock_exclusive(tmp2.path().join(store::LOCK_FILE)).unwrap();
-        let err = finish_startup_timeout(
-            tmp2.path(),
-            "job-locked",
-            &dead_handle,
-            Ok(procid::KillTreeReport {
-                all_gone: true,
-                survivors: Vec::new(),
-                unverified_survivors: Vec::new(),
-            }),
-            Duration::from_millis(50),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Timeout);
-        assert!(!tmp2.path().join(store::EXIT_FILE).exists());
-        assert_eq!(err.details.unwrap()["state"], json!("running"));
-        drop(guard);
-
-        // 3. `stop_detached` returned an error: never write `exit.json`, report `running`.
-        let tmp3 = tempfile::tempdir().unwrap();
-        let err = finish_startup_timeout(
-            tmp3.path(),
-            "job-stop-err",
-            &dead_handle,
+            })
+        };
+        let not_stopped: Stop = || {
             Err(OsError::Platform {
                 detail: "simulated stop failure".into(),
-            }),
-            Duration::from_millis(50),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Timeout);
-        assert!(!tmp3.path().join(store::EXIT_FILE).exists());
-        assert_eq!(err.details.unwrap()["state"], json!("running"));
+            })
+        };
+        for (stop, reason) in [
+            (stopped, "was stopped"),
+            (left_over, "left processes"),
+            (not_stopped, "simulated stop failure"),
+        ] {
+            let survivors = stop().map_or(0, |report| report.survivors.len());
+            let details = |err: ErrorBody| {
+                assert_eq!(err.code, ErrorCode::Timeout);
+                assert!(err.message.contains(reason), "{err:?}");
+                let details = err.details.unwrap();
+                assert_eq!(details["id"], json!("job-1"));
+                assert_eq!(details["survivors"].as_array().unwrap().len(), survivors);
+                details["started"].clone()
+            };
 
-        // 4. Clean stop, free lock, inactive tree: writes `exit.json` as failed.
-        let tmp4 = tempfile::tempdir().unwrap();
-        let err = finish_startup_timeout(
-            tmp4.path(),
-            "job-clean",
-            &dead_handle,
-            Ok(procid::KillTreeReport {
-                all_gone: true,
-                survivors: Vec::new(),
-                unverified_survivors: Vec::new(),
-            }),
-            Duration::from_millis(50),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Timeout);
-        let exit = read_exit_record(tmp4.path()).expect("exit.json should be written");
-        assert_eq!(exit.outcome, ExitOutcome::Failed);
-        assert_eq!(err.details.unwrap()["state"], json!("failed"));
+            // Never marked: the record keeps whatever is left of the supervisor from running it.
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let answer = after_trouble(dir, "job-1", startup_timeout(stop())).await;
+            assert_eq!(details(answer.unwrap_err()), json!(false));
+            assert!(read_exit_record(dir).unwrap().startup_failed);
+
+            // The lock is held, and nobody can tell by whom.
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let lock = FileLock::try_lock_exclusive(dir.join(LOCK_FILE)).unwrap();
+            let answer = after_trouble(dir, "job-1", startup_timeout(stop())).await;
+            assert_eq!(details(answer.unwrap_err()), Value::Null);
+            assert!(!dir.join(store::EXIT_FILE).exists());
+
+            // Marked just before it was stopped, or still running. Both are starts with a reason.
+            mark_started(dir).unwrap();
+            for lock in [Some(lock), None] {
+                let answer = after_trouble(dir, "job-1", startup_timeout(stop())).await;
+                assert!(answer.unwrap().contains(reason));
+                drop(lock);
+            }
+            assert!(!dir.join(store::EXIT_FILE).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_supervisor_that_never_gets_ready_is_given_up_and_kept_from_running_the_job() {
+        let sleep = if cfg!(windows) {
+            "Start-Sleep 30"
+        } else {
+            "sleep 30"
+        };
+        // A lock that is held but not followed by the mark is no start, however long it is held.
+        for held in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let lock = held.then(|| FileLock::try_lock_exclusive(dir.join(LOCK_FILE)).unwrap());
+            let handle =
+                spawn_detached(DetachOptions::new(CommandSpec::shell(sleep)).name("never-ready"))
+                    .await
+                    .unwrap();
+            let patience = MARK_TIMEOUT + Duration::from_millis(500);
+            let begun = Instant::now();
+            let trouble = wait_for_supervisor(dir, &handle, patience).await.unwrap();
+            assert!(begun.elapsed() >= patience);
+            assert_eq!(trouble.code, ErrorCode::Timeout);
+            let err = after_trouble(dir, "job-1", trouble).await.unwrap_err();
+            let started = if held { Value::Null } else { json!(false) };
+            assert_eq!(err.details.unwrap()["started"], started);
+            assert_eq!(read_exit_record(dir).is_some(), !held);
+            drop(lock);
+        }
     }
 
     #[tokio::test]
@@ -2498,5 +2467,492 @@ mod tests {
             1,
             "exactly one supervisor should have been launched"
         );
+    }
+
+    type Launch = dyn Fn(&Path) -> Result<DetachHandle, OsError> + Send + Sync;
+
+    /// `job.start` with `launch`, which gets the job's folder, in place of the launcher.
+    struct LaunchedBy {
+        spec: ToolSpec,
+        launch: std::sync::Arc<Launch>,
+    }
+
+    impl legion_core::Tool for LaunchedBy {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+
+        fn call<'a>(
+            &'a self,
+            ctx: &'a Ctx,
+            args: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                let args: StartArgs = legion_core::parse_args("job.start_test", args)?;
+                let state_dir = ctx.paths().state_dir().to_path_buf();
+                let launch = std::sync::Arc::clone(&self.launch);
+                let started = start_with_launcher(ctx, args, move |options| {
+                    let id = options.name.unwrap();
+                    let CommandSpec::Argv { args, .. } = options.command else {
+                        panic!("the supervisor is not started through a shell");
+                    };
+                    assert_eq!(supervise::parse_args(&args[1..]).unwrap().0, id);
+                    assert!(args.contains(&MARKS_START_FLAG.into()), "{args:?}");
+                    let dir = job_dir(&state_dir, &id);
+                    Box::pin(async move { launch(&dir) })
+                })
+                .await?;
+                Ok(serde_json::to_value(started).unwrap())
+            })
+        }
+    }
+
+    fn node_launching(
+        root: &Path,
+        launch: impl Fn(&Path) -> Result<DetachHandle, OsError> + Send + Sync + 'static,
+    ) -> legion_core::Node {
+        let mut registry = Registry::new();
+        register(&mut registry);
+        registry.add(LaunchedBy {
+            spec: ToolSpec {
+                name: "job.start_test".to_owned(),
+                description: "job.start with a launcher of the test".to_owned(),
+                effect: Effect::Exec,
+                input_schema: legion_core::input_schema::<StartArgs>(),
+            },
+            launch: std::sync::Arc::new(launch),
+        });
+        legion_core::Node::new(Paths::under(root), registry)
+    }
+
+    async fn start_once(node: &legion_core::Node) -> Result<Value, ErrorBody> {
+        let args = json!({"cmd": "echo hello", "key": "once"});
+        node.call(legion_core::Call::new(
+            legion_core::Door::Cli,
+            "job.start_test",
+            args,
+        ))
+        .await
+    }
+
+    fn lost_track() -> OsError {
+        OsError::Platform {
+            detail: "the launcher lost track of it".to_owned(),
+        }
+    }
+
+    fn dead_process() -> DetachHandle {
+        DetachHandle {
+            process: procid::ProcessId {
+                pid: u32::MAX,
+                start_time: 1,
+            },
+            root_start_key: None,
+            systemd_unit: None,
+            windows_job: None,
+            marker: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn finished(dir: &Path) {
+        let exit = ExitRecord {
+            outcome: ExitOutcome::Failed,
+            exit_code: Some(7),
+            signal: None,
+            finished: now_rfc3339(),
+            forced: false,
+            startup_failed: false,
+            detail: None,
+            result: None,
+            error: None,
+        };
+        write_exit_record(dir, &exit).unwrap();
+    }
+
+    /// Makes a file of the job impossible to write, also for root.
+    fn block(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        std::fs::create_dir(path).unwrap();
+        std::fs::write(path.join("in-the-way"), b"").unwrap();
+    }
+
+    /// Lets the launch of the only job lie so far back that nobody waits for it any more.
+    fn expire_launch(state_dir: &Path) -> PathBuf {
+        let (dir, mut record) = load_all_records(state_dir).unwrap().remove(0);
+        record.launching.as_mut().unwrap().deadline = "2026-01-01T00:00:00.000Z".to_owned();
+        write_job_record(&dir, &record).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_failed_launch_says_what_became_of_the_job() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        enum Answer {
+            Started(&'static str),
+            NotStarted,
+            Unknown,
+        }
+        // What the launcher leaves in the job's folder, and a lock that stays held.
+        type Leave = fn(&Path) -> Option<FileLock>;
+        let cases: [(&str, Leave, Answer); 7] = [
+            (
+                "a running supervisor",
+                |dir| {
+                    let lock = FileLock::try_lock_exclusive(dir.join(LOCK_FILE)).unwrap();
+                    mark_started(dir).unwrap();
+                    Some(lock)
+                },
+                Answer::Started("running"),
+            ),
+            (
+                "a finished job",
+                |dir| {
+                    finished(dir);
+                    None
+                },
+                Answer::Started("failed"),
+            ),
+            (
+                "a supervisor that died while the job ran",
+                |dir| {
+                    drop(FileLock::try_lock_exclusive(dir.join(LOCK_FILE)).unwrap());
+                    mark_started(dir).unwrap();
+                    None
+                },
+                Answer::Started("interrupted"),
+            ),
+            ("nothing", |_| None, Answer::NotStarted),
+            (
+                "a reader that holds the lock",
+                |dir| Some(FileLock::try_lock_shared(dir.join(LOCK_FILE)).unwrap()),
+                Answer::Unknown,
+            ),
+            (
+                "a lock that cannot be taken",
+                |dir| {
+                    block(&dir.join(LOCK_FILE));
+                    None
+                },
+                Answer::Unknown,
+            ),
+            (
+                "no way to write the record",
+                |dir| {
+                    block(&dir.join(store::EXIT_FILE));
+                    None
+                },
+                Answer::Unknown,
+            ),
+        ];
+        for (left, leave, answer) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let state_dir = Paths::under(tmp.path()).state_dir().to_path_buf();
+            let launches = Arc::new(AtomicUsize::new(0));
+            let held = Mutex::new(Vec::new());
+            let count = Arc::clone(&launches);
+            let node = node_launching(tmp.path(), move |dir| {
+                count.fetch_add(1, Ordering::SeqCst);
+                held.lock().unwrap().push(leave(dir));
+                Err(lost_track())
+            });
+
+            let first = start_once(&node).await;
+            let again = start_once(&node).await;
+            let launches = launches.load(Ordering::SeqCst);
+            match answer {
+                Answer::Started(state) => {
+                    let first = first.unwrap();
+                    assert_eq!(first["state"], json!(state), "{left}: {first:#}");
+                    let warning = first["warnings"][0].as_str().unwrap();
+                    assert!(warning.contains("lost track of it"), "{left}: {first:#}");
+                    let again = again.unwrap();
+                    assert_eq!(again["id"], first["id"], "{left}");
+                    assert_eq!(again["state"], first["state"], "{left}");
+                    assert_eq!(launches, 1, "{left}: the job was started twice");
+                }
+                Answer::NotStarted => {
+                    for err in [first.unwrap_err(), again.unwrap_err()] {
+                        let details = err.details.unwrap();
+                        assert_eq!(details["started"], json!(false), "{left}: {details:#}");
+                        let dir = job_dir(&state_dir, details["id"].as_str().unwrap());
+                        // What keeps a supervisor that comes late from running the command.
+                        assert!(read_exit_record(&dir).unwrap().startup_failed);
+                        assert!(!probe_lock(&dir).1, "the lock was not given back");
+                    }
+                    assert_eq!(launches, 2, "a job that never ran may be started again");
+                }
+                Answer::Unknown => {
+                    let err = first.unwrap_err();
+                    assert!(err.message.contains("lost track of it"), "{left}: {err:?}");
+                    let details = err.details.unwrap();
+                    assert_eq!(details["started"], Value::Null, "{left}: {details:#}");
+                    let again = again.unwrap();
+                    assert_eq!(again["id"], details["id"], "{left}");
+                    assert_eq!(again["state"], json!("starting"), "{left}");
+                    assert_eq!(launches, 1, "{left}: the job was started twice");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_is_free_again_only_once_its_job_can_no_longer_run() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = Paths::under(tmp.path()).state_dir().to_path_buf();
+        let launches = AtomicUsize::new(0);
+        let node = node_launching(tmp.path(), move |dir| {
+            if launches.fetch_add(1, Ordering::SeqCst) == 0 {
+                block(&dir.join(store::EXIT_FILE));
+                return Err(lost_track());
+            }
+            finished(dir);
+            Ok(dead_process())
+        });
+        let unknown = start_once(&node).await.unwrap_err().details.unwrap();
+        let dir = expire_launch(&state_dir);
+
+        // The launcher took the lock, which is no sign that the job ran; nor is it settled yet.
+        let still = start_once(&node).await.unwrap_err().details.unwrap();
+        assert_eq!(still["id"], unknown["id"]);
+        assert_eq!(still["started"], Value::Null);
+
+        std::fs::remove_dir_all(dir.join(store::EXIT_FILE)).unwrap();
+        let replaced = start_once(&node).await.unwrap();
+        assert_eq!(replaced["existing"], json!(false), "{replaced:#}");
+        assert_ne!(replaced["id"], unknown["id"]);
+        assert!(read_exit_record(&dir).unwrap().startup_failed);
+    }
+
+    #[tokio::test]
+    async fn a_launch_without_an_error_says_what_became_of_the_job() {
+        // The handle cannot be recorded, which does not undo the start.
+        let tmp = tempfile::tempdir().unwrap();
+        let node = node_launching(tmp.path(), |dir| {
+            finished(dir);
+            block(&dir.join(store::JOB_FILE));
+            Ok(dead_process())
+        });
+        let started = start_once(&node).await.unwrap();
+        assert_eq!(started["state"], json!("failed"), "{started:#}");
+        let warning = started["warnings"][0].as_str().unwrap();
+        assert!(warning.contains("not recorded"), "{started:#}");
+
+        // Nor can anybody else tell then that something of the job is left without its supervisor.
+        let tmp = tempfile::tempdir().unwrap();
+        let node = node_launching(tmp.path(), |dir| {
+            mark_started(dir).unwrap();
+            block(&dir.join(store::JOB_FILE));
+            Ok(current_process())
+        });
+        let started = start_once(&node).await.unwrap();
+        assert_eq!(started["state"], json!("interrupted"), "{started:#}");
+
+        // The supervisor ran the job and died before anybody looked.
+        let tmp = tempfile::tempdir().unwrap();
+        let node = node_launching(tmp.path(), |dir| {
+            mark_started(dir).unwrap();
+            Ok(dead_process())
+        });
+        let started = start_once(&node).await.unwrap();
+        assert_eq!(started["state"], json!("interrupted"), "{started:#}");
+
+        // It died before it ran the job.
+        let tmp = tempfile::tempdir().unwrap();
+        let node = node_launching(tmp.path(), |_| Ok(dead_process()));
+        let details = start_once(&node).await.unwrap_err().details.unwrap();
+        assert_eq!(details["started"], json!(false), "{details:#}");
+
+        // It could not mark the job, said so in the record and ran nothing.
+        let tmp = tempfile::tempdir().unwrap();
+        let node = node_launching(tmp.path(), |dir| {
+            block(&dir.join(STARTED_FILE));
+            mark_started(dir).unwrap_err();
+            Ok(current_process())
+        });
+        let err = start_once(&node).await.unwrap_err();
+        assert!(err.message.contains("was not run"), "{err:?}");
+        assert_eq!(err.details.unwrap()["started"], json!(false));
+    }
+
+    /// The real supervisor comes at different times around the launcher's error. Whatever
+    /// `job.start` then says has to be true.
+    #[tokio::test]
+    async fn what_is_said_after_a_launch_error_is_what_happens() {
+        use std::sync::{Arc, Mutex, mpsc};
+
+        // PowerShell takes long to start.
+        const STEPS: u64 = if cfg!(windows) { 16 } else { 80 };
+        const SPREAD: Duration = Duration::from_millis(40);
+        const LAUNCH: Duration = Duration::from_millis(15);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let supervisors = Arc::new(Mutex::new(Vec::new()));
+        let (delays, next_delay) = mpsc::channel::<Option<Duration>>();
+        let next_delay = Mutex::new(next_delay);
+        let running = Arc::clone(&supervisors);
+        let node = node_launching(tmp.path(), move |dir| {
+            let id = dir.file_name().unwrap().to_str().unwrap().to_owned();
+            let state_dir = dir.parent().unwrap().parent().unwrap().to_path_buf();
+            let delay = next_delay.lock().unwrap().recv().unwrap();
+            let supervisor = std::thread::spawn(move || {
+                std::thread::sleep(delay.unwrap_or_default());
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime
+                    .block_on(supervise::supervise(&state_dir, &id))
+                    .unwrap();
+            });
+            if delay.is_some() {
+                std::thread::sleep(LAUNCH);
+                running.lock().unwrap().push(supervisor);
+            } else {
+                supervisor.join().unwrap();
+            }
+            Err(lost_track())
+        });
+
+        let (mut started, mut refused) = (0, 0);
+        // First one that is done before the error, last one that comes long after the answer.
+        let spread = (0..STEPS).map(|step| Some(SPREAD * step as u32 / STEPS as u32));
+        let all = [None]
+            .into_iter()
+            .chain(spread)
+            .chain([Some(Duration::from_secs(1))]);
+        for (step, delay) in all.enumerate() {
+            let ran = tmp.path().join(format!("ran-{step}"));
+            let cmd = if cfg!(windows) {
+                format!("Set-Content -LiteralPath '{}' -Value ran", ran.display())
+            } else {
+                format!("printf ran > '{}'", ran.display())
+            };
+            delays.send(delay).unwrap();
+            let answer = node
+                .call(legion_core::Call::new(
+                    legion_core::Door::Cli,
+                    "job.start_test",
+                    json!({"cmd": cmd}),
+                ))
+                .await;
+            for supervisor in supervisors.lock().unwrap().drain(..) {
+                supervisor.join().unwrap();
+            }
+            match answer {
+                Ok(answer) => {
+                    assert!(ran.exists(), "{delay:?}: did not run: {answer:#}");
+                    started += 1;
+                }
+                Err(err) => {
+                    let details = err.details.unwrap();
+                    // On a slow machine the supervisor may need more than a second to mark it.
+                    if details["started"] == json!(false) {
+                        assert!(!ran.exists(), "{delay:?}: ran all the same");
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            started > 0 && refused > 0,
+            "{started} started, {refused} refused"
+        );
+    }
+
+    fn current_process() -> DetachHandle {
+        DetachHandle {
+            process: procid::current().unwrap(),
+            ..dead_process()
+        }
+    }
+
+    /// A supervisor has the job only once it has marked it: until then it can still give up.
+    #[tokio::test]
+    async fn a_held_lock_alone_is_not_yet_a_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let node = node_launching(tmp.path(), |dir| {
+            let lock = FileLock::try_lock_exclusive(dir.join(LOCK_FILE)).unwrap();
+            let dir = dir.to_path_buf();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                // As another call does that settles the job, or a supervisor that cannot mark it.
+                settle_start(&dir, Ok(lock), "It was not run.");
+            });
+            Ok(current_process())
+        });
+        let err = start_once(&node).await.unwrap_err();
+        assert!(err.message.contains("was not run"), "{err:?}");
+        assert_eq!(err.details.unwrap()["started"], json!(false));
+    }
+
+    /// A job of which nobody knows whether it started has not ended, however long ago that was,
+    /// and reading it does not end it.
+    #[tokio::test]
+    async fn an_unknown_start_ends_only_when_it_is_settled() {
+        #[derive(Debug, PartialEq)]
+        enum Then {
+            Nothing,
+            Cancel { force: bool },
+        }
+        for then in [
+            Then::Nothing,
+            Then::Cancel { force: false },
+            Then::Cancel { force: true },
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state_dir = Paths::under(tmp.path()).state_dir().to_path_buf();
+            let reader = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let held = std::sync::Arc::clone(&reader);
+            let node = node_launching(tmp.path(), move |dir| {
+                let lock = FileLock::try_lock_shared(dir.join(LOCK_FILE)).unwrap();
+                *held.lock().unwrap() = Some(lock);
+                Err(lost_track())
+            });
+            let call = async |tool: &str, args: Value| {
+                node.call(legion_core::Call::new(legion_core::Door::Cli, tool, args))
+                    .await
+                    .unwrap()
+            };
+            let unknown = start_once(&node).await.unwrap_err().details.unwrap();
+            assert_eq!(unknown["started"], Value::Null);
+            reader.lock().unwrap().take();
+            let dir = expire_launch(&state_dir);
+            let id = unknown["id"].clone();
+
+            let status = call("job.status", json!({"id": id})).await;
+            assert_eq!(status["state"], json!("starting"), "{status:#}");
+            let detail = status["detail"].as_str().unwrap();
+            assert!(detail.contains("may still run"), "{status:#}");
+            let list = call("job.list", json!({})).await;
+            assert_eq!(list["jobs"][0]["state"], json!("starting"), "{list:#}");
+            let wait = call("job.wait", json!({"id": id, "timeout_s": 0.2})).await;
+            assert_eq!(wait["timed_out"], json!(true), "{wait:#}");
+            assert!(
+                !dir.join(store::EXIT_FILE).exists(),
+                "reading wrote a record"
+            );
+
+            let end = match then {
+                Then::Nothing => "succeeded",
+                Then::Cancel { force } => {
+                    let args = json!({"id": id, "force": force});
+                    let cancelled = call("job.cancel", args).await;
+                    assert_eq!(cancelled["state"], json!("cancelled"), "{cancelled:#}");
+                    "cancelled"
+                }
+            };
+            // The supervisor comes after all.
+            supervise::supervise(&state_dir, id.as_str().unwrap())
+                .await
+                .unwrap();
+            let status = call("job.status", json!({"id": id})).await;
+            assert_eq!(status["state"], json!(end), "{then:?}: {status:#}");
+            assert_eq!(dir.join(STARTED_FILE).exists(), then == Then::Nothing);
+        }
     }
 }

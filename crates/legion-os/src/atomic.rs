@@ -144,6 +144,7 @@ pub fn write_sync_state(path: impl AsRef<Path>, bytes: &[u8], durable: bool) -> 
         &mut io::Cursor::new(bytes),
         WriteOptions::with_mode(0o600).no_sync(!durable),
         |_| Ok(()),
+        File::sync_all,
         commit,
     )?;
     Ok(())
@@ -165,7 +166,14 @@ where
     F: FnOnce(&Path) -> Result<()>,
 {
     let mut cursor = io::Cursor::new(bytes);
-    write_atomic_from_reader_prepared(path, &mut cursor, options, prepare, replace_file_impl)?;
+    write_atomic_from_reader_prepared(
+        path,
+        &mut cursor,
+        options,
+        prepare,
+        File::sync_all,
+        replace_file_impl,
+    )?;
     Ok(())
 }
 
@@ -178,7 +186,14 @@ pub fn write_atomic_from_reader<R: Read>(
     reader: &mut R,
     options: WriteOptions,
 ) -> Result<u64> {
-    write_atomic_from_reader_prepared(path, reader, options, |_| Ok(()), replace_file_impl)
+    write_atomic_from_reader_prepared(
+        path,
+        reader,
+        options,
+        |_| Ok(()),
+        File::sync_all,
+        replace_file_impl,
+    )
 }
 
 fn write_atomic_from_reader_prepared<R: Read, F>(
@@ -186,6 +201,7 @@ fn write_atomic_from_reader_prepared<R: Read, F>(
     reader: &mut R,
     options: WriteOptions,
     prepare: F,
+    sync: fn(&File) -> io::Result<()>,
     commit: fn(&Path, &Path) -> Result<()>,
 ) -> Result<u64>
 where
@@ -209,7 +225,7 @@ where
         )
     })?;
     if !options.no_sync {
-        file.sync_all().map_err(|err| {
+        sync(&file).map_err(|err| {
             OsError::from_io(
                 format!("failed syncing temporary file for {}", target.display()),
                 err,
@@ -1473,6 +1489,23 @@ mod tests {
         reader.read_to_end(&mut previous).unwrap();
         assert_eq!(previous, b"before");
         assert_eq!(fs::read(&path).unwrap(), b"after");
+    }
+
+    #[test]
+    fn nothing_is_published_when_the_file_cannot_be_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark");
+        let err = write_atomic_from_reader_prepared(
+            &path,
+            &mut io::Cursor::new(b""),
+            WriteOptions::default(),
+            |_| Ok(()),
+            |_| Err(io::Error::other("simulated sync failure")),
+            |_, _| panic!("published before it was synced"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated sync failure"), "{err}");
+        assert!(list_dir_names(dir.path()).is_empty());
     }
 
     #[test]

@@ -91,10 +91,17 @@ pub async fn evaluate(
         Ok(jobs) => reasons.extend(jobs.into_iter().map(|job| Reason {
             source: Source::Job,
             name: job.name,
-            detail: format!(
-                "exclusive job {} has been running since {}",
-                job.id, job.since
-            ),
+            detail: if job.overdue {
+                format!(
+                    "the launch of exclusive job {} at {} did not finish in time, so it may still run; sleep, restart and shutdown first try to make sure that it does not, and so does job.cancel",
+                    job.id, job.since
+                )
+            } else {
+                format!(
+                    "exclusive job {} has been running since {}",
+                    job.id, job.since
+                )
+            },
         })),
         Err(error) => reasons.push(Reason {
             source: Source::Job,
@@ -253,6 +260,7 @@ mod tests {
             id: "j-1".to_owned(),
             name: "render-frames".to_owned(),
             since: "2026-11-24T10:00:00.000Z".to_owned(),
+            overdue: false,
         }
     }
 
