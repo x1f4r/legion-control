@@ -693,7 +693,11 @@ export function createCapabilitiesStore(link, options = {}) {
     const [whoami, ver] =
       typeof link?.call === 'function'
         ? await Promise.all([
-            link.call('meta.whoami', {}, { on: machine }).catch(() => null),
+            // Without this answer everything would look allowed, so one that was lost is asked for again.
+            link.call('meta.whoami', {}, { on: machine }).catch((err) => {
+              if (isUnreachableError(err)) throw err;
+              return null;
+            }),
             !meta?.build || !meta?.version
               ? link.call('meta.version', {}, { on: machine }).catch(() => null)
               : Promise.resolve(null),

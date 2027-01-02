@@ -541,6 +541,24 @@ test('a tool list whose answer was lost does not hold up the next one that asks'
   store.dispose();
 });
 
+test('a lost answer about what this device may do never makes everything look allowed', async () => {
+  const lost = [];
+  const store = createCapabilitiesStore({
+    tools: async () => NEW_TOOLS,
+    call: (tool) =>
+      tool !== 'meta.whoami' ? Promise.resolve({ version: '1', build: 'b' })
+        : lost.length === 0 ? new Promise((_, fail) => lost.push(fail))
+          : Promise.resolve({ role: 'viewer', tools: ['fs.list'] }),
+  });
+  await assert.rejects(store.ensure('tower', { timeoutMs: 20 }), { code: 'unreachable' });
+  await store.ensure('tower', { timeoutMs: 20 });
+  assert.equal(store.hasTool('tower', 'fs.thumb'), false);
+  lost[0]({ code: 'timeout', message: 'tower did not answer in time.' });
+  await new Promise((next) => setTimeout(next));
+  assert.equal(store.hasTool('tower', 'fs.thumb'), false);
+  store.dispose();
+});
+
 test('checkAccess takes over access that changed, and asks for the list again only for a tool that is new to it', async () => {
   let allowed = ['fs.list', 'fs.read'];
   let listed = 0;
