@@ -2632,6 +2632,7 @@ dependencies = [
 name = "legion-os"
 version = "0.2.1"
 dependencies = [
+ "blake3",
  "getrandom 0.4.3",
  "libc",
  "nix 0.32.0",
