@@ -526,8 +526,9 @@ impl FileUploadSource {
     /// Opens `path` as a streaming read-only upload source.
     pub async fn open(path: &Path) -> Result<Self, AppError> {
         let refused = |err: std::io::Error| {
+            // Anything else, as a missing permission, may be over when it is tried again.
             let code = match err.kind() {
-                ErrorKind::NotFound | ErrorKind::PermissionDenied => ErrorCode::NotFound,
+                ErrorKind::NotFound => ErrorCode::NotFound,
                 _ => ErrorCode::Failed,
             };
             AppError::new(
