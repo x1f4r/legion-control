@@ -364,8 +364,7 @@
   height: 100%;
   max-height: none;
   margin: 0;
-  padding: 0;
-  padding-bottom: var(--ime-inset-bottom, 0px);
+  padding: 0 var(--safe-right) var(--ime-inset-bottom, 0px) var(--safe-left);
   border: 0;
   background: var(--scrim);
   color: var(--text);
@@ -468,7 +467,8 @@
   .menu-box {
     position: absolute;
     left: var(--x, 0);
-    top: var(--y, 0);
+    top: max(var(--y, 0px), var(--safe-top) + 8px);
+    max-height: calc(100% - var(--safe-top) - 16px);
     width: max-content;
     min-width: 200px;
     max-width: 320px;

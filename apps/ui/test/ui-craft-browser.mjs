@@ -687,3 +687,40 @@ browserTest('the head of a machine keeps the end of a long name on the smallest 
     await server.stop();
   }
 });
+
+browserTest('a phone on its side keeps titles, menus and sheets clear of its bar and its cutout', async () => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  const inset = { top: 28, right: 48, bottom: 16, left: 40 };
+  try {
+    for (const viewport of [{ width: 915, height: 412 }, { width: 732, height: 360 }]) {
+      const page = await browser.newPage({ viewport, hasTouch: true, isMobile: true });
+      const clear = async (selector) => {
+        await page.locator(selector).first().waitFor();
+        await waitForLayoutSettled(page);
+        const box = await page.locator(selector).first().boundingBox();
+        const where = `${selector} at ${viewport.width}: ${JSON.stringify(box)}`;
+        assert.ok(box.y >= inset.top, where);
+        assert.ok(box.x >= inset.left, where);
+        assert.ok(box.x + box.width <= viewport.width - inset.right, where);
+      };
+      await page.goto(`${server.url}/?mock=multi#/machines/tower`);
+      await page.evaluate((sides) => {
+        for (const [side, px] of Object.entries(sides)) {
+          document.documentElement.style.setProperty(`--safe-area-inset-${side}`, `${px}px`);
+        }
+      }, inset);
+      await clear('[aria-label="Power, tower"]');
+      await page.locator('[aria-label="Power, tower"]').first().click();
+      await clear('.menu-box');
+      await page.goBack();
+      await page.evaluate(() => { location.hash = '#/files/tower/~'; });
+      await page.locator('button[aria-label*="notes.txt"]').last().click();
+      await clear('.sheet');
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});

@@ -66,8 +66,7 @@
   height: 100%;
   max-height: none;
   margin: 0;
-  padding: 0;
-  padding-bottom: var(--ime-inset-bottom, 0px);
+  padding: 0 var(--safe-right) var(--ime-inset-bottom, 0px) var(--safe-left);
   border: 0;
   background: var(--bg);
   color: var(--text);
