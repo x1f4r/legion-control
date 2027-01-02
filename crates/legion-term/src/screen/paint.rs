@@ -96,11 +96,17 @@ pub(super) fn row(
             ground = Some(last.bg);
         }
     }
-    for cell in &cells[..end] {
+    let mut cells = &cells[..end];
+    while let Some((cell, rest)) = cells.split_first() {
         character(cell, brush, out);
+        // Most cells look like the one before them and hold a plain character.
+        let like = rest.iter().take_while(|next| goes_with(cell, next)).count();
+        let (run, rest) = rest.split_at(like);
+        out.extend(run.iter().map(|cell| cell.c as u8));
         if out.len() > most {
             return false;
         }
+        cells = rest;
     }
     if let Some(ground) = ground {
         brush.dip(&Cell::from(ground), out);
@@ -119,6 +125,16 @@ pub(super) fn character(cell: &Cell, brush: &mut Brush, out: &mut Vec<u8>) {
     for &mark in cell.zerowidth().unwrap_or_default() {
         push(mark, out);
     }
+}
+
+/// Whether a cell takes one byte behind another, and nothing else.
+fn goes_with(cell: &Cell, next: &Cell) -> bool {
+    next.c.is_ascii()
+        && next.flags == cell.flags
+        && next.fg == cell.fg
+        && next.bg == cell.bg
+        && next.extra.is_none()
+        && cell.extra.is_none()
 }
 
 /// Writes only the characters of a row, for the few whose looks take too much room.

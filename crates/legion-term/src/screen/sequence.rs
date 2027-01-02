@@ -105,6 +105,11 @@ impl Csi {
 /// text they pass them over, and everywhere others like 0x7F. What is left is still the same
 /// sequence to them.
 pub(crate) fn apart(kind: Kind, raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if let (Kind::Csi, [0x1b, b'[', body @ ..]) = (kind, raw)
+        && body.iter().all(|byte| (b' '..0x7f).contains(byte))
+    {
+        return None;
+    }
     let opens: &[u8] = match kind {
         Kind::Escape => b"",
         Kind::Csi => b"[",

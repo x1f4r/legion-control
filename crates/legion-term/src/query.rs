@@ -728,8 +728,11 @@ fn is_open(raw: &[u8]) -> bool {
 }
 
 fn is_clipboard(kind: Kind, raw: &[u8]) -> bool {
+    if kind != Kind::Osc {
+        return false;
+    }
     let (number, _) = sequence::first_part(sequence::text(raw).0);
-    kind == Kind::Osc && sequence::decimal(number) == Some(52)
+    sequence::decimal(number) == Some(52)
 }
 
 #[cfg(test)]

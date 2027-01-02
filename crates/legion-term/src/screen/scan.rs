@@ -123,6 +123,11 @@ impl Scan {
                 *input = rest;
                 return Some(Piece::Plain(text));
             }
+            if let Some(length) = simple(bytes) {
+                let (sequence, rest) = bytes.split_at(length);
+                *input = rest;
+                return Some(Piece::Whole(Kind::Csi, sequence));
+            }
         }
         let kind = self.kind();
         let room = if self.long {
@@ -318,6 +323,15 @@ fn plain(bytes: &[u8]) -> usize {
     whole(bytes)
 }
 
+/// How long the sequence at the start is if it is one like nearly all: `ESC [`, numbers, and the
+/// character that ends it. This only saves the way byte by byte.
+fn simple(bytes: &[u8]) -> Option<usize> {
+    let body = bytes.strip_prefix(b"\x1b[")?;
+    let body = &body[..body.len().min(LONGEST - 2)];
+    let end = body.iter().position(|byte| !(b' '..=b'?').contains(byte))?;
+    (b'@'..=b'~').contains(&body[end]).then_some(end + 3)
+}
+
 /// How many bytes there are up to the last character, if the end of that is missing. Otherwise all.
 pub(crate) fn whole(bytes: &[u8]) -> usize {
     for (behind, &byte) in bytes.iter().rev().take(3).enumerate() {
@@ -336,10 +350,14 @@ pub(crate) fn whole(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
-/// The first byte that may open a sequence. Most of any output is text, so the long way through it
-/// is taken in steps the compiler turns into single instructions.
+/// The first byte that may open a sequence. Between two sequences there is often only a word. The
+/// long way through other text is taken in steps the compiler turns into single instructions.
 fn opening(bytes: &[u8]) -> Option<usize> {
     let opens = |byte: u8| byte == 0x1b || byte == 0xc2;
+    let near = &bytes[..bytes.len().min(16)];
+    if let Some(at) = near.iter().position(|&byte| opens(byte)) {
+        return Some(at);
+    }
     let (chunks, _) = bytes.as_chunks::<32>();
     let clear = chunks
         .iter()
@@ -475,6 +493,20 @@ mod tests {
         }
         let single: Vec<&[u8]> = bytes.chunks(1).collect();
         assert_eq!(pieces(&single), whole);
+    }
+
+    #[test]
+    fn the_short_way_ends_where_the_long_one_does() {
+        for length in LONGEST - 2..=LONGEST + 2 {
+            let mut bytes = b"\x1b[".to_vec();
+            bytes.resize(length - 1, b'1');
+            bytes.extend_from_slice(b"mafter");
+            let single: Vec<&[u8]> = bytes.chunks(1).collect();
+            let whole = pieces(&[&bytes]);
+            assert_eq!(whole, pieces(&single), "{length}");
+            let first = ('c', bytes[..length].to_vec());
+            assert_eq!(whole[0] == first, length <= LONGEST, "{length}");
+        }
     }
 
     #[test]
