@@ -421,23 +421,14 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                             let avoid_inc = existing_marker.as_ref().map(|m| m.incarnation);
                             let inc =
                                 choose_fresh_incarnation(config.initial_incarnation, avoid_inc)?;
-                            let token = random_instance_token()?;
-                            fs.ensure_internal_dirs()?;
-                            let marker = FolderMarker::new(
-                                config.id.clone(),
-                                config.local_member.clone(),
-                                inc,
-                            );
-                            fs.write_marker(&marker)?;
-                            token_store.write_token(&config.id, &token)?;
-
-                            let mut meta = FolderMeta::new(&config, inc, token);
+                            let mut meta = FolderMeta::new(&config, inc, random_instance_token()?);
                             meta.join_mode = has_live_entries;
-                            let batch = StoreBatch {
-                                folder_meta: Some(meta),
+                            meta.setting_up = true;
+                            store.apply_batch(StoreBatch {
+                                folder_meta: Some(meta.clone()),
                                 ..StoreBatch::default()
-                            };
-                            store.apply_batch(batch)?;
+                            })?;
+                            finish_setting_up(&fs, &mut store, &*token_store, meta)?;
                         }
                     }
                     Some(mut existing) => {
@@ -452,6 +443,24 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                                         .to_string(),
                                 ),
                             });
+                        }
+
+                        // Interrupted the first time. Nothing was done with the folder since, and
+                        // a marker is there only if it was the next step.
+                        if existing.setting_up {
+                            let ours = |m: FolderMarker| m == marker_of(&existing);
+                            if fs.read_marker()?.is_none_or(ours) {
+                                finish_setting_up(&fs, &mut store, &*token_store, existing)?;
+                            } else {
+                                index_damaged = true;
+                                folder_problem = Some(index_damaged_problem());
+                            }
+                            return Ok((
+                                folder_problem,
+                                !index_damaged,
+                                index_damaged,
+                                BTreeSet::new(),
+                            ));
                         }
 
                         // Pre-token migrated index on the same install: bind a fresh token in
@@ -480,10 +489,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                                         || (m.member_id != existing.local_member
                                             && store.load_pending_op()?.is_some())
                                 }
-                                None => {
-                                    store.load_pending_op()?.is_some()
-                                        || fs.walk(&IgnoreMatcher::default())?.entries.is_empty()
-                                }
+                                None => true,
                             };
                             if unavailable {
                                 folder_problem = Some(SyncProblem {
@@ -520,8 +526,6 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                             }
 
                             match fs.read_marker()? {
-                                // It is written before the index, so an index without it has lost
-                                // its folder, whether or not it ever held a file.
                                 None => {
                                     folder_problem = Some(SyncProblem {
                                         path: String::new(),
@@ -5247,6 +5251,32 @@ fn uninitialized_store_err() -> SyncError {
     }
 }
 
+fn marker_of(meta: &FolderMeta) -> FolderMarker {
+    FolderMarker::new(
+        meta.folder_id.clone(),
+        meta.local_member.clone(),
+        meta.incarnation,
+    )
+}
+
+/// Gives a new folder its marker and this install its token. The index comes first and says so
+/// until both are there, so an index that does not say it and has no marker has lost its folder.
+fn finish_setting_up<F: SyncFs, S: IndexStore>(
+    fs: &F,
+    store: &mut S,
+    token_store: &dyn InstanceTokenStore,
+    mut meta: FolderMeta,
+) -> Result<()> {
+    fs.ensure_internal_dirs()?;
+    fs.write_marker(&marker_of(&meta))?;
+    token_store.write_token(&meta.folder_id, &meta.instance_token)?;
+    meta.setting_up = false;
+    store.apply_batch(StoreBatch {
+        folder_meta: Some(meta),
+        ..StoreBatch::default()
+    })
+}
+
 /// Decision 2 rotation: mints a fresh incarnation and machine-local instance token while keeping
 /// every record, every deletion, every version vector, and every bin entry intact. Never enters
 /// join mode and never discards history.
@@ -5265,6 +5295,13 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
     rekey_unacked_fork: bool,
     rollback_claim_update: Option<(MemberId, crate::model::PeerRollbackClaimState)>,
 ) -> Result<RecoveryReport> {
+    // Without it this can be an empty place where a drive was, and everything would seem deleted.
+    if fs.read_marker()?.is_none() {
+        return Err(SyncError::FolderUnavailable {
+            folder_id: config.id.clone(),
+            sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
+        });
+    }
     // Resolve the old incarnation's journal before touching either identity.
     // Recovery can commit records and advance the clock, so read the snapshot afterwards.
     let report = recover_pending(fs, store)?;

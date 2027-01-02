@@ -632,6 +632,9 @@ pub struct FolderMeta {
     /// next change would seem to know versions that are not back yet, and replace them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_incarnation: Option<u64>,
+    /// Set until the folder has its marker for the first time. Only then may opening it make one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub setting_up: bool,
     /// Whether syncing is currently paused on this member.
     pub paused: bool,
     /// Active mass-deletion brake state awaiting user confirmation, if tripped.
@@ -690,6 +693,7 @@ impl FolderMeta {
             local_seq: 0,
             local_clock: 0,
             version_incarnation: None,
+            setting_up: false,
             paused: false,
             pending_brake: None,
             join_mode: true,

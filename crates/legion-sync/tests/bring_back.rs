@@ -8,12 +8,14 @@ use std::sync::atomic::AtomicBool;
 
 use legion_sync::DeletionBrakeDecision::{BringBack, ConfirmDeleted};
 use legion_sync::{
-    FetchOptions, HandshakeHello, InboundDeletionBrakeDecision, IndexStore, MemberState, PageLimit,
-    Peer, PeerHandshake, ProblemKind, PullReport, RealFs, RecordProvenance, RecordsPage,
-    RedbIndexStore, Result, SyncEngine, SyncError, SyncFs, VersionKey,
+    FetchOptions, FileInstanceTokenStore, FsErrorKind, HandshakeHello,
+    InboundDeletionBrakeDecision, IndexStore, InstanceTokenStore, MemberState, PageLimit, Peer,
+    PeerHandshake, ProblemKind, PullReport, RealFs, RecordProvenance, RecordsPage, RedbIndexStore,
+    Result, SyncEngine, SyncError, SyncFs, VersionKey,
 };
 use legion_xfer::Hash;
 
+use crate::histories::{back_up, restore};
 use crate::safety_common::*;
 
 const ALL: [&str; 3] = ["tower", "studio", "pi"];
@@ -701,6 +703,172 @@ fn no_folder_without_its_marker_is_taken_for_a_new_one() {
         pull(&mut tower, &pi, 15).unwrap();
         assert_eq!(read(t, "tower/1").unwrap(), "file 1");
     }
+}
+
+/// Nor is one where something else was put in the meantime. All that it had would seem deleted.
+#[test]
+fn another_file_in_the_place_of_a_folder_deletes_nothing() {
+    for (files, token_lost) in [(3, true), (12, true), (12, false)] {
+        let root = scratch();
+        let t = root.path();
+        let [tower, _, mut pi] = three_with(t, files);
+        drop(tower);
+        taken_away(t, "tower");
+        write(t, "tower/notes.txt", "notes");
+        if token_lost {
+            fs::remove_dir_all(token_store_dir(&t.join("tower"), "tower")).unwrap();
+        }
+        for at in [10, 60, 110] {
+            let mut tower = open(t, "tower");
+            let refused = tower.scan(ts(at));
+            let gone = matches!(refused, Err(SyncError::FolderUnavailable { .. }));
+            assert!(gone, "{files} {token_lost}: {refused:?}");
+            let _ = pull(&mut pi, &tower, at + 1);
+            let there = fs::read_dir(t.join("tower")).unwrap().count();
+            assert_eq!(there, 1, "{}", dump(&t.join("tower")));
+        }
+        assert_eq!(deletions(&pi), 0);
+        fs::remove_dir_all(t.join("tower")).unwrap();
+        fs::rename(t.join("the drive"), t.join("tower")).unwrap();
+        let mut tower = open(t, "tower");
+        pull(&mut tower, &pi, 120).unwrap();
+        assert_eq!(tower.scan(ts(121)).unwrap().deleted, 0);
+    }
+}
+
+/// The drive is taken out just when another member shows that this one was restored from a backup,
+/// and so counts anew. That makes no marker either.
+#[test]
+fn a_folder_that_goes_away_while_it_counts_anew_gets_no_marker() {
+    struct TakesAway<'a>(EnginePeer<'a, RealFs, RedbIndexStore>, &'a Path);
+    impl Peer for TakesAway<'_> {
+        fn member_id(&self) -> &str {
+            self.0.member_id()
+        }
+        fn handshake(&self, hello: &HandshakeHello) -> Result<PeerHandshake> {
+            taken_away(self.1, "tower");
+            write(self.1, "tower/notes.txt", "notes");
+            self.0.handshake(hello)
+        }
+        fn records_since(
+            &self,
+            incarnation: u64,
+            seq: u64,
+            limit: PageLimit,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<RecordsPage> {
+            self.0.records_since(incarnation, seq, limit, cancel)
+        }
+        fn fetch_file(
+            &self,
+            path: &str,
+            hash: Hash,
+            options: &FetchOptions,
+        ) -> Result<Box<dyn Read + Send>> {
+            self.0.fetch_file(path, hash, options)
+        }
+    }
+
+    let root = scratch();
+    let t = root.path();
+    let [tower, mut studio, _pi] = three_with(t, 5);
+    drop(tower);
+    back_up(t, "tower");
+    let mut tower = open(t, "tower");
+    write(t, "tower/lost", "lost");
+    tower.scan(ts(10)).unwrap();
+    pull(&mut studio, &tower, 11).unwrap();
+    drop(tower);
+    restore(t, "tower");
+    let mut tower = open(t, "tower");
+    let studio = TakesAway(EnginePeer::new(&studio, "tower"), t);
+    let refused = tower.pull_from_peer(&studio, ts(12));
+    let gone = matches!(refused, Err(SyncError::FolderUnavailable { .. }));
+    assert!(gone, "{refused:?}");
+    let there = fs::read_dir(t.join("tower")).unwrap().count();
+    assert_eq!(there, 1, "{}", dump(&t.join("tower")));
+}
+
+/// Fails as if the computer stopped before the token is written, or right after.
+struct StopsAtToken {
+    store: FileInstanceTokenStore,
+    after: bool,
+}
+
+impl InstanceTokenStore for StopsAtToken {
+    fn read_token(&self, folder_id: &str) -> Result<Option<String>> {
+        self.store.read_token(folder_id)
+    }
+    fn write_token(&self, folder_id: &str, token: &str) -> Result<()> {
+        if self.after {
+            self.store.write_token(folder_id, token)?;
+        }
+        Err(SyncError::Fs {
+            path: None,
+            detail: "stopped".into(),
+            kind: FsErrorKind::Crash,
+        })
+    }
+    fn remove_token(&self, folder_id: &str) -> Result<()> {
+        self.store.remove_token(folder_id)
+    }
+}
+
+/// The index, the marker and the token of a new folder are written one after the other.
+#[test]
+fn a_first_start_that_was_interrupted_goes_on() {
+    for stops in ["before the marker", "before the token", "after the token"] {
+        let root = scratch();
+        let t = root.path();
+        write(t, "tower/here", "here");
+        let fs = HookFs::new(&t.join("tower"));
+        if stops == "before the marker" {
+            fs.add("write_marker", When::Before, 1, || Act::Crash);
+        }
+        let token_store = StopsAtToken {
+            store: token_store_for(&t.join("tower"), "tower"),
+            after: stops == "after the token",
+        };
+        let index = RedbIndexStore::open(t.join("tower.redb")).unwrap();
+        assert!(SyncEngine::open(cfg("tower", &ALL), fs, index, token_store).is_err());
+
+        let mut tower = open(t, "tower");
+        assert!(tower.store().list_problems().unwrap().is_empty(), "{stops}");
+        tower.scan(ts(1)).unwrap();
+        let mut pi = open(t, "pi");
+        pull(&mut pi, &tower, 2).unwrap();
+        assert_eq!(read(t, "pi/here").unwrap(), "here", "{stops}");
+
+        // From here on it is a folder like any other.
+        drop(tower);
+        taken_away(t, "tower");
+        let mut tower = open(t, "tower");
+        assert!(tower.scan(ts(3)).is_err(), "{stops}");
+    }
+}
+
+/// A marker that is not the one of the interrupted start belongs to an index that is gone.
+#[test]
+fn an_interrupted_first_start_does_not_take_the_folder_of_another_index() {
+    let root = scratch();
+    let t = root.path();
+    write(t, "tower/here", "here");
+    let hooked = HookFs::new(&t.join("tower"));
+    hooked.add("write_marker", When::Before, 1, || Act::Crash);
+    let token_store = token_store_for(&t.join("tower"), "tower");
+    let index = RedbIndexStore::open(t.join("tower.redb")).unwrap();
+    assert!(SyncEngine::open(cfg("tower", &ALL), hooked, index, token_store).is_err());
+    drop(open_real(
+        &t.join("tower"),
+        &t.join("other.redb"),
+        "tower",
+        &ALL,
+    ));
+    let marker = fs::read(t.join("tower/.legion-sync/marker.json")).unwrap();
+    let mut tower = open(t, "tower");
+    assert!(tower.scan(ts(1)).is_err());
+    let now = fs::read(t.join("tower/.legion-sync/marker.json")).unwrap();
+    assert_eq!(marker, now);
 }
 
 /// What comes back was acknowledged long ago. Taking that back would look like a restored backup.

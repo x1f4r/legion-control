@@ -763,7 +763,10 @@ across sooner when others are off.
 
 - **Scanning and deletion brakes.** Before every scan and apply, the engine checks
   `.legion-sync/marker.json` (folder id, member id, incarnation); a missing or mismatched marker
-  stops without deleting or writing anything, and a missing one is never made again by itself.
+  stops without deleting or writing anything, whatever else is in the folder, and a missing one is
+  never made again by itself: only rebuilding from disk does that, when a person asks for it. The
+  index is written before the first marker and says so until the marker is there, so a first start
+  that was interrupted goes on.
   Changes are found by watching the folder (inotify, FSEvents, `ReadDirectoryChangesW`, incremental
   subtree scans) plus periodic full scans
   (with optional checksum verification) and bin late-write checks. Still-changing files wait;
