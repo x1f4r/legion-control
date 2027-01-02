@@ -161,7 +161,7 @@ export function SendToSheet({
   const takesFiles = (m) => shareMachineStatus(m, capsStore?.get(m.name)) !== 'unable';
   const ready = machines
     .filter((m) => m.reachable)
-    .sort((a, b) => Number(takesFiles(b)) - Number(takesFiles(a)) || Number(a.name === sourceMachine) - Number(b.name === sourceMachine));
+    .sort((a, b) => Number(a.name === sourceMachine) - Number(b.name === sourceMachine));
   const off = machines.filter((m) => !m.reachable);
 
   // Only files can be downloaded.
