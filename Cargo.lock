@@ -1366,7 +1366,6 @@ dependencies = [
  "blake3",
  "globset",
  "legion-os",
- "same-file",
  "serde",
  "serde_json",
  "tar",

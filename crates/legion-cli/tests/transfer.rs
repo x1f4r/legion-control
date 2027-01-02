@@ -40,6 +40,18 @@ fn main() -> ExitCode {
             "delete_checksum_and_exclude_decide_what_changes",
             delete_checksum_and_exclude_decide_what_changes,
         ),
+        (
+            "a_copy_never_removes_or_replaces_a_part_of_its_own_source",
+            a_copy_never_removes_or_replaces_a_part_of_its_own_source,
+        ),
+        (
+            "a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost",
+            a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost,
+        ),
+        (
+            "a_second_name_of_the_machine_does_not_hide_that_a_copy_hits_its_source",
+            a_second_name_of_the_machine_does_not_hide_that_a_copy_hits_its_source,
+        ),
         ("a_dry_run_changes_nothing", a_dry_run_changes_nothing),
         (
             "an_interrupted_file_resumes_where_it_stopped",
@@ -209,6 +221,21 @@ fn main() -> ExitCode {
             "older_v1_peer_copies_work_and_new_features_are_refused",
             older_v1_peer_copies_work_and_new_features_are_refused,
         ),
+        #[cfg(unix)]
+        (
+            "what_a_listing_does_not_name_is_not_taken_for_absent",
+            what_a_listing_does_not_name_is_not_taken_for_absent,
+        ),
+        #[cfg(all(unix, feature = "move-between-places"))]
+        (
+            "a_move_by_a_link_that_gives_way_takes_only_its_source",
+            a_move_by_a_link_that_gives_way_takes_only_its_source,
+        ),
+        #[cfg(feature = "move-between-places")]
+        (
+            "a_move_into_its_source_under_a_second_name_is_refused_whatever_is_excluded",
+            a_move_into_its_source_under_a_second_name_is_refused_whatever_is_excluded,
+        ),
         #[cfg(feature = "move-between-places")]
         (
             "a_background_move_needs_the_right_to_delete_the_source",
@@ -291,6 +318,10 @@ fn main() -> ExitCode {
     legion_testkit::main(tests, |test| test())
 }
 
+/// Before any mode of [`helper`]: the machine reports another boot than this one, so it counts as
+/// another machine, although it has the same files.
+const OTHER_BOOT: &str = "other-boot:";
+
 /// The connector the nodes' `fleet.toml` names: `<mode> <legion> <legion_home> <home> [extra…]
 /// <subcommand>`, the last word being `rpc` or, for a stream pipe, `stream`.
 fn helper(args: &[String]) -> ExitCode {
@@ -306,8 +337,25 @@ fn helper(args: &[String]) -> ExitCode {
         .env("USERPROFILE", home)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME");
-    match mode.as_str() {
+    let mode = match mode.strip_prefix(OTHER_BOOT) {
+        Some(mode) => {
+            if subcommand == "rpc" {
+                let boot = Path::new(home).join("other-boot");
+                command.env("LEGION_TEST_BOOT_ID_FILE", boot);
+            }
+            mode
+        }
+        None => mode,
+    };
+    match mode {
         "node" => exit_of(command.status().unwrap()),
+        // A node that reads its boot id from this file, and knows none when there is no such file.
+        "boot" => exit_of(
+            command
+                .env("LEGION_TEST_BOOT_ID_FILE", &extra[0])
+                .status()
+                .unwrap(),
+        ),
         // Prints what a login script might before the real thing starts.
         "noise" => {
             let mut stdout = std::io::stdout().lock();
@@ -772,7 +820,8 @@ fn helper(args: &[String]) -> ExitCode {
             common::stream_before_blocks(command)
         }
         // Simulates an older v1 peer (before stream capabilities) by stripping `capabilities` from
-        // the greeting line while forwarding everything else unchanged.
+        // the greeting line, and the real path from the answer after it, while forwarding everything
+        // else unchanged.
         "legacy-v1" if subcommand == "stream" => {
             let mut child = command
                 .stdin(Stdio::piped())
@@ -800,6 +849,16 @@ fn helper(args: &[String]) -> ExitCode {
                 }
                 stdout.flush().unwrap();
             }
+            let mut answer = Vec::new();
+            child_out.read_until(b'\n', &mut answer).unwrap();
+            if let Ok(mut stat) = serde_json::from_slice::<Value>(&answer)
+                && let Some(obj) = stat.as_object_mut()
+                && obj.remove("resolved_path").is_some()
+            {
+                answer = format!("{stat}\n").into_bytes();
+            }
+            stdout.write_all(&answer).unwrap();
+            stdout.flush().unwrap();
             let _ = std::io::copy(&mut child_out, &mut stdout);
             stdout.flush().unwrap();
             exit_of(child.wait().unwrap())
@@ -1322,6 +1381,9 @@ fn config_of(home: &Home) -> PathBuf {
 fn fleet(from: &Home, machines: &[(&str, &Home, &str, Vec<String>)]) {
     let mut text = String::new();
     for (name, target, mode, extra) in machines {
+        if mode.starts_with(OTHER_BOOT) {
+            fs::write(target.home().join("other-boot"), "another boot").unwrap();
+        }
         let mut argv = vec![
             std::env::current_exe()
                 .unwrap()
@@ -1736,6 +1798,992 @@ fn delete_checksum_and_exclude_decide_what_changes() {
     assert_eq!(fs::read(dst.join("index.html")).unwrap(), b"<h1>two</h1>");
 }
 
+/// Writes each of `files` under `root` with these bytes, and the folders they need.
+fn write_all(root: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+/// Asserts that this copy is refused, naming `first` as what it would take from the source, that
+/// a dry run says exactly the same, and that neither changes anything under `~/p`.
+fn assert_source_is_kept(home: &Home, args: &Value, first: &str) {
+    let before = tree_of(&home.home().join("p"));
+    let mut dry = args.clone();
+    dry["dry_run"] = json!(true);
+    let planned = refused(&transfer(home, dry, &[]));
+    let error = refused(&transfer(home, args.clone(), &[]));
+    assert_eq!(tree_of(&home.home().join("p")), before, "{args}");
+    assert_eq!(planned, error, "{args}");
+    assert_eq!(error["code"], "invalid_args", "{args}: {error}");
+    assert_eq!(
+        error["details"]["source_entries"][0], first,
+        "{args}: {error}"
+    );
+    let message = error["message"].as_str().unwrap();
+    for end in ["from", "to"] {
+        assert!(message.contains(args[end].as_str().unwrap()), "{error}");
+    }
+    // Each way out is offered only where it is one.
+    let hint = error["hint"].as_str().unwrap();
+    assert!(hint.contains("Nothing was changed"), "{error}");
+    for (words, change) in [
+        ("leave out delete", ("delete", json!(false))),
+        ("if_exists", ("if_exists", json!("skip"))),
+    ] {
+        let mut instead = args.clone();
+        instead[change.0] = change.1;
+        instead["dry_run"] = json!(true);
+        let works = transfer(home, instead, &[]).code == 0;
+        assert!(works || !hint.contains(words), "{args}: {error}");
+    }
+}
+
+fn a_copy_never_removes_or_replaces_a_part_of_its_own_source() {
+    let plain: &[(&str, &str)] = &[("src/a", "one"), ("src/b", "two")];
+    // What is there, the two ends, whether with delete, and the first entry that would be lost.
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str, bool, &'a str);
+    let cases: &[Case] = &[
+        // The folder would make room for the file of its name, and then be gone when it is packed.
+        (
+            &[("src/precious", "one"), ("src/src", "two")],
+            "~/p/src",
+            "~/p",
+            true,
+            "src",
+        ),
+        (plain, "~/p/src", "~/p", true, "src"),
+        (plain, "~/p/src", "{home}/p", true, "src"),
+        (plain, "{home}/p/src", "~/p/", true, "src"),
+        (
+            &[("a/src/f", "one"), ("a/other", "two")],
+            "~/p/a/src",
+            "~/p",
+            true,
+            "a/src",
+        ),
+        // Without delete, a folder still makes room where a file is, and a file replaces a file.
+        (
+            &[("src/a", "one"), ("src/src/a/x", "in")],
+            "~/p/src",
+            "~/p",
+            false,
+            "src/a",
+        ),
+        (
+            &[("src/a", "one"), ("src/src/a", "another")],
+            "~/p/src",
+            "~/p",
+            false,
+            "src/a",
+        ),
+        // Leaving out delete would not keep that one.
+        (
+            &[("src/a", "one"), ("src/src/a", "another")],
+            "~/p/src",
+            "~/p",
+            true,
+            "src/a",
+        ),
+        // The destination lies inside the source.
+        (
+            &[("src/a", "one"), ("src/back/old", "old")],
+            "~/p/src",
+            "~/p/src/back",
+            true,
+            "old",
+        ),
+        (
+            &[("src/a", "one"), ("src/back/a", "older")],
+            "~/p/src",
+            "~/p/src/back",
+            false,
+            "a",
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (files, from, to, delete, first) in cases {
+            scope.spawn(move || {
+                let tower = node("tower");
+                write_all(&tower.home().join("p"), files);
+                let home = tower.home().to_string_lossy().into_owned();
+                let args = json!({
+                    "from": from.replace("{home}", &home),
+                    "to": to.replace("{home}", &home),
+                    "delete": delete,
+                });
+                assert_source_is_kept(&tower, &args, first);
+            });
+        }
+    });
+
+    let tower = node("tower");
+    let p = tower.home().join("p");
+    write_all(&p, &[("src/a", "one"), ("src/deep/keep", "two")]);
+    // What is left out of the copy is a part of the folder all the same.
+    let args =
+        json!({"from": "~/p/src", "to": "~/p", "delete": true, "exclude": ["a", "deep/keep"]});
+    assert_source_is_kept(&tower, &args, "src");
+    // So is what is left out of a destination inside the source, if not all of it is.
+    write_all(
+        &p,
+        &[
+            ("src/back/keep.db", "three"),
+            ("src/back/a", "older"),
+            ("src/back/in/x", "four"),
+        ],
+    );
+    for (exclude, delete, first) in [
+        ("back/*.db", true, "in"),
+        ("back/a", false, "a"),
+        ("back/in/", true, "in"),
+        ("back/in/x", true, "in"),
+    ] {
+        let args = json!({
+            "from": "~/p/src", "to": "~/p/src/back", "delete": delete, "exclude": [exclude]
+        });
+        let error = refused(&transfer(&tower, args.clone(), &[]));
+        let lost = error["details"]["source_entries"].as_array().unwrap();
+        assert!(lost.contains(&json!(first)), "{args}: {error}");
+        assert_source_is_kept(&tower, &args, lost[0].as_str().unwrap());
+    }
+    // Written in other letters, where that is the same folder.
+    if tower.home().join("P").exists() {
+        for (from, to) in [("~/P/SRC", "~/p"), ("~/p/src", "~/P")] {
+            let args = json!({"from": from, "to": to, "delete": true});
+            assert_source_is_kept(&tower, &args, "src");
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("p/src", tower.home().join("to-src")).unwrap();
+        std::os::unix::fs::symlink("p", tower.home().join("to-p")).unwrap();
+        for (from, to) in [
+            ("~/to-src", "~/p"),
+            ("~/p/src", "~/to-p"),
+            ("~/to-src", "~/to-p"),
+        ] {
+            let args = json!({"from": from, "to": to, "delete": true});
+            assert_source_is_kept(&tower, &args, "src");
+        }
+        // A pipe is not copied, but a file sent to its place would replace it.
+        write_all(&p, &[("src/src/pipe", "a file")]);
+        let pipe = p.join("src/pipe");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let args = json!({"from": "~/p/src", "to": "~/p"});
+        let error = refused(&transfer(&tower, args, &[]));
+        assert_eq!(
+            error["details"]["source_entries"],
+            json!(["src/pipe"]),
+            "{error}"
+        );
+        assert!(!fs::symlink_metadata(&pipe).unwrap().is_file());
+    }
+}
+
+fn a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost() {
+    let tower = node("tower");
+    let mut rpc = tower.caller();
+    let p = tower.home().join("p");
+    let src = p.join("src");
+    // `src/src` is a file where the destination has the source: it is held back as before.
+    write_all(
+        &p,
+        &[("src/a", "one"), ("src/b/c", "two"), ("src/src", "three")],
+    );
+    let before = tree_of(&src);
+    let up = json!({"from": "~/p/src", "to": "~/p"});
+    let first = ok(&rpc.transfer(up.clone()));
+    assert_eq!(first["files_sent"], 2, "{first}");
+    assert_eq!(first["conflicts"][0]["path"], "src", "{first}");
+    assert_eq!(fs::read(p.join("b/c")).unwrap(), b"two");
+    assert_eq!(tree_of(&src), before);
+    let second = ok(&rpc.transfer(up));
+    assert_eq!(second["files_sent"], 0, "{second}");
+
+    // With the source excluded, the rest of its parent is made the same as it.
+    fs::write(p.join("extra"), b"x").unwrap();
+    let mirrored =
+        ok(&rpc
+            .transfer(json!({"from": "~/p/src", "to": "~/p", "delete": true, "exclude": ["src"]})));
+    assert_eq!(mirrored["deleted"], 1, "{mirrored}");
+    assert!(!p.join("extra").exists());
+    assert_eq!(tree_of(&src), before);
+
+    // Onto itself there is nothing to do.
+    let same = ok(&rpc.transfer(json!({"from": "~/p/src", "to": "~/p/src", "delete": true})));
+    assert_eq!(
+        (&same["files_sent"], &same["deleted"]),
+        (&json!(0), &json!(0))
+    );
+    assert_eq!(tree_of(&src), before);
+
+    #[cfg(unix)]
+    {
+        // A backslash in a name does not make one folder lie in another.
+        write_all(
+            &tower.home(),
+            &[(r"s\t/src/a", "one"), ("s/t/src/b", "two")],
+        );
+        let apart = json!({"from": r"~/s\t/src", "to": "~/s/t", "delete": true});
+        assert_eq!(ok(&rpc.transfer(apart))["deleted"], 2);
+
+        // A link on the way to the source makes room, and the source still arrives.
+        let links = tower.home().join("links");
+        write_all(
+            &tower.home(),
+            &[
+                ("data/link", "file"),
+                ("data/b", "b"),
+                ("deep/src/d/x", "x"),
+            ],
+        );
+        for (link, target, from, arrived) in [
+            ("link", "../data", "~/links/link", "link"),
+            ("d", "../deep", "~/links/d/src", "d/x"),
+        ] {
+            fs::create_dir_all(&links).unwrap();
+            std::os::unix::fs::symlink(target, links.join(link)).unwrap();
+            let before = (
+                tree_of(&tower.home().join("data")),
+                tree_of(&tower.home().join("deep")),
+            );
+            let done = ok(&rpc.transfer(json!({"from": from, "to": "~/links", "delete": true})));
+            assert_eq!(done["skipped"], json!([]), "{done}");
+            assert!(links.join(arrived).is_file(), "{done}");
+            let after = (
+                tree_of(&tower.home().join("data")),
+                tree_of(&tower.home().join("deep")),
+            );
+            assert_eq!(after, before);
+            fs::remove_dir_all(&links).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        // The destination is named by a link that gives way to one that leads to another folder.
+        write_all(
+            &tower.home(),
+            &[
+                ("self/other/extra", "only here"),
+                ("self/p/extra", "extra"),
+                ("self/s/new", "new"),
+            ],
+        );
+        let root = tower.home().join("self");
+        std::os::unix::fs::symlink(".", root.join("p/self")).unwrap();
+        std::os::unix::fs::symlink("../other", root.join("s/self")).unwrap();
+        let args = json!({"from": "~/self/s", "to": "~/self/p/self", "delete": true});
+        let done = ok(&rpc.transfer(args));
+        assert!(root.join("other/extra").exists(), "{done}");
+        assert_eq!(names_in(&root.join("p")), ["new", "self"], "{done}");
+
+        // Where a folder with such a name really is cannot be said, be it the destination or the
+        // source.
+        fs::remove_dir_all(&root).unwrap();
+        write_all(
+            &root,
+            &[
+                ("d/old", "old"),
+                ("other/extra", "only here"),
+                ("p\u{fffd}/extra", "extra"),
+                ("s/new", "new"),
+            ],
+        );
+        for (target, link) in [
+            ("p\u{fffd}", "alias"),
+            ("../p\u{fffd}", "d/self"),
+            (".", "p\u{fffd}/self"),
+            ("../other", "s/self"),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+        }
+        let names = || ["d", "other", "p\u{fffd}"].map(|dir| names_in(&root.join(dir)));
+        let before = names();
+        for (from, to) in [("s", "alias/self"), ("d/self", "d")] {
+            for (delete, dry_run) in [(true, true), (true, false), (false, true), (false, false)] {
+                let args = json!({
+                    "from": format!("~/self/{from}"), "to": format!("~/self/{to}"),
+                    "delete": delete, "dry_run": dry_run,
+                });
+                let error = refused(&rpc.transfer(args));
+                let message = error["message"].as_str().unwrap();
+                assert!(message.contains("cannot be written as text"), "{error}");
+                assert_eq!(names(), before, "{error}");
+            }
+        }
+        // What deletes nothing there and replaces no link changes no way.
+        for more in [
+            json!({"if_exists": "skip"}),
+            json!({"if_exists": "rename"}),
+            json!({"if_exists": "replace", "exclude": ["self"]}),
+        ] {
+            fs::write(root.join("s/new"), more.to_string()).unwrap();
+            let mut args = json!({"from": "~/self/s", "to": "~/self/alias/self"});
+            let all = args.as_object_mut().unwrap();
+            all.extend(more.as_object().unwrap().clone());
+            let done = ok(&rpc.transfer(args));
+            assert_eq!(names()[1], before[1], "{done}");
+        }
+        let arrived = fs::read_to_string(root.join("p\u{fffd}/new")).unwrap();
+        assert!(arrived.contains("exclude"), "{arrived}");
+        // A link that cannot be listed gives way like any other.
+        use std::os::unix::ffi::OsStrExt;
+        fs::remove_file(root.join("p\u{fffd}/self")).unwrap();
+        let itself = std::ffi::OsStr::from_bytes(b"odd\xff/..");
+        std::os::unix::fs::symlink(itself, root.join("p\u{fffd}/self")).unwrap();
+        // Also when so many cannot be that the listing does not name it.
+        for others in [0, 2000] {
+            for n in 0..others {
+                let name = format!("p\u{fffd}/a{n:0200}");
+                std::os::unix::fs::symlink(itself, root.join(name)).unwrap();
+            }
+            let args = json!({"from": "~/self/s", "to": "~/self/alias"});
+            let error = refused(&rpc.transfer(args));
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("cannot be written as text"), "{error}");
+        }
+    }
+
+    // Into a new folder inside itself, where nothing is that a pattern in other letters could hide,
+    // and into one that is excluded from the source.
+    ok(&rpc.transfer(
+        json!({"from": "~/p/src", "to": "~/p/src/back", "delete": true, "exclude": ["A"]}),
+    ));
+    assert_eq!(tree_of(&src.join("back")), before);
+    write_all(&src, &[("a", "newer"), ("back/old", "old")]);
+    let kept = ok(&rpc.transfer(
+        json!({"from": "~/p/src", "to": "~/p/src/back", "delete": true, "exclude": ["back/"]}),
+    ));
+    assert_eq!(kept["deleted"], 1, "{kept}");
+    assert_eq!(fs::read(src.join("back/a")).unwrap(), b"newer");
+
+    // A folder without letters in it does not tell whether case counts. The one above it does.
+    write_all(&tower.home(), &[("1/Build/3", "three")]);
+    if !tower.home().join("P").exists() {
+        fs::create_dir(tower.home().join("1/9")).unwrap();
+        ok(&rpc.transfer(json!({"from": "~/1", "to": "~/1/9", "exclude": ["build/"]})));
+        assert!(tower.home().join("1/9/Build/3").exists());
+    }
+
+    // What is there is left alone by skip and rename, and new files only add to the source.
+    write_all(
+        &tower.home().join("q"),
+        &[
+            ("src/a", "one"),
+            ("src/src/a", "another"),
+            ("src/src/new", "n"),
+        ],
+    );
+    for mode in ["skip", "rename"] {
+        ok(&rpc.transfer(json!({"from": "~/q/src", "to": "~/q", "if_exists": mode})));
+        let q = tower.home().join("q/src");
+        assert_eq!(fs::read(q.join("a")).unwrap(), b"one", "{mode}");
+        assert_eq!(fs::read(q.join("new")).unwrap(), b"n", "{mode}");
+    }
+}
+
+fn a_second_name_of_the_machine_does_not_hide_that_a_copy_hits_its_source() {
+    let tower = node("tower");
+    let pi = node("pi");
+    let boot = tower.home().join("boot");
+    fs::write(&boot, "another boot").unwrap();
+    let file = |path: &Path| vec![path.to_string_lossy().into_owned()];
+    fleet(
+        &tower,
+        &[
+            ("twin", &tower, "node", vec![]),
+            ("other", &tower, "boot", file(&boot)),
+            ("unsure", &tower, "boot", file(&tower.home().join("none"))),
+            ("pi", &pi, "node", vec![]),
+        ],
+    );
+    let files = [("src/precious", "one"), ("src/src", "two")];
+    write_all(&tower.home().join("p"), &files);
+    for (from, to) in [
+        ("~/p/src", "twin:~/p"),
+        ("twin:~/p/src", "~/p"),
+        ("twin:~/p/src", "twin:~/p"),
+        ("~/p/src", "unsure:~/p"),
+    ] {
+        let args = json!({"from": from, "to": to, "delete": true});
+        assert_source_is_kept(&tower, &args, "src");
+    }
+    // Folders of two machines can have the same identities by chance. Another boot tells.
+    let apart = ok(&transfer(
+        &tower,
+        json!({"from": "~/p/src", "to": "other:~/p", "delete": true, "dry_run": true}),
+        &[],
+    ));
+    assert_eq!(apart["deleted"], 3, "{apart}");
+
+    // The same paths on another machine have nothing to do with the source.
+    write_all(&pi.home().join("p"), &files);
+    let done = ok(&transfer(
+        &tower,
+        json!({"from": "~/p/src", "to": "pi:~/p", "delete": true}),
+        &[],
+    ));
+    assert_eq!(done["files_sent"], 2, "{done}");
+    assert_eq!(fs::read(pi.home().join("p/src")).unwrap(), b"two");
+}
+
+/// The folders with these modes can be entered and not listed, unless the test runs as root. What
+/// is refused then is refused here too, as the same files are in the listing.
+#[cfg(unix)]
+fn what_a_listing_does_not_name_is_not_taken_for_absent() {
+    use std::os::unix::fs::PermissionsExt;
+    let tower = node("tower");
+    fleet(&tower, &[("twin", &tower, "node", vec![])]);
+    let p = tower.home().join("p");
+    // What is there, a folder and its mode, the two ends below `~/p`, and what would be lost.
+    type Case<'a> = (
+        &'a [(&'a str, &'a str)],
+        Option<(&'a str, u32)>,
+        &'a str,
+        &'a str,
+        &'a str,
+    );
+    let cases: &[Case] = &[
+        (
+            &[
+                ("src/a", "one"),
+                ("src/stuff.legion-part/a", "older"),
+                ("src/stuff.legion-part/only", "copy"),
+            ],
+            None,
+            "/src",
+            "/src/stuff.legion-part",
+            "a",
+        ),
+        (
+            &[
+                ("src/a", "one"),
+                ("src/locked/back/a", "older"),
+                ("src/locked/back/only", "copy"),
+            ],
+            Some(("src/locked", 0o111)),
+            "/src",
+            "/src/locked/back",
+            "a",
+        ),
+        (
+            &[("src/a", "one"), ("src/hidden/sub/a", "older")],
+            Some(("src/hidden", 0o311)),
+            "/src",
+            "/src/hidden/sub",
+            "a",
+        ),
+        // The other way round, with the closed folder above the source and in it.
+        (
+            &[("locked/src/a", "one"), ("locked/src/locked/src/a", "in")],
+            Some(("locked", 0o111)),
+            "/locked/src",
+            "",
+            "locked/src/a",
+        ),
+        (
+            &[("src/locked/a", "one"), ("src/src/locked/a", "in")],
+            Some(("src/locked", 0o111)),
+            "/src",
+            "",
+            "src/locked/a",
+        ),
+    ];
+    for (files, closed, from, to, lost) in cases {
+        let _ = fs::remove_dir_all(&p);
+        write_all(&p, files);
+        let set = |mode: u32| {
+            if let Some((dir, _)) = closed {
+                fs::set_permissions(p.join(dir), fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        let close = || set(closed.map_or(0, |(_, mode)| mode));
+        let before = tree_of(&p);
+        for (one, other) in [("", ""), ("twin:", ""), ("", "twin:")] {
+            for (delete, dry_run) in [(false, true), (false, false), (true, true), (true, false)] {
+                let args = json!({
+                    "from": format!("{one}~/p{from}"), "to": format!("{other}~/p{to}"),
+                    "delete": delete, "dry_run": dry_run,
+                });
+                close();
+                let error = refused(&transfer(&tower, args.clone(), &[]));
+                set(0o755);
+                assert_eq!(tree_of(&p), before, "{args}: {error}");
+                assert_eq!(error["code"], "invalid_args", "{args}: {error}");
+                let entries = error["details"]["source_entries"].as_array().unwrap();
+                assert!(entries.contains(&json!(lost)), "{args}: {error}");
+            }
+        }
+        // Excluded as a whole it is free, as the hint says, listed or not.
+        let inner = if from.len() > to.len() { from } else { to };
+        let inner = inner.trim_start_matches("/src/").trim_start_matches('/');
+        close();
+        let done = ok(&transfer(
+            &tower,
+            json!({
+                "from": format!("~/p{from}"), "to": format!("~/p{to}"),
+                "delete": true, "exclude": [format!("{inner}/")],
+            }),
+            &[],
+        ));
+        set(0o755);
+        for (path, text) in *files {
+            if p.join(path).starts_with(p.join(&from[1..])) && !path.contains(inner) {
+                assert_eq!(fs::read(p.join(path)).unwrap(), text.as_bytes(), "{done}");
+            }
+        }
+    }
+
+    // A closed folder beside the source has none of it, so the rest is copied.
+    let _ = fs::remove_dir_all(&p);
+    write_all(
+        &p,
+        &[("src/a", "one"), ("src/b/c", "two"), ("closed/x", "x")],
+    );
+    fs::set_permissions(p.join("closed"), fs::Permissions::from_mode(0o111)).unwrap();
+    let done = ok(&transfer(
+        &tower,
+        json!({"from": "~/p/src", "to": "~/p"}),
+        &[],
+    ));
+    fs::set_permissions(p.join("closed"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(done["files_sent"], 2, "{done}");
+
+    // A name that is not UTF-8, which only Linux takes, is skipped with all that is in it.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = p
+            .join("src")
+            .join(std::ffi::OsStr::from_bytes(b"b\xff/back"));
+        fs::create_dir_all(&odd).unwrap();
+        fs::write(odd.join("a"), "older").unwrap();
+        std::os::unix::fs::symlink(&odd, tower.home().join("odd")).unwrap();
+        for dry_run in [true, false] {
+            let args = json!({"from": "~/p/src", "to": "~/odd", "dry_run": dry_run});
+            let error = refused(&transfer(&tower, args, &[]));
+            assert_eq!(error["details"]["source_entries"], json!(["a"]), "{error}");
+            assert_eq!(fs::read(odd.join("a")).unwrap(), b"older");
+        }
+    }
+
+    // A pattern in other letters hides a folder that a file is sent to where case is ignored.
+    let _ = fs::remove_dir_all(&p);
+    write_all(&p, &[("src/Deep/a", "one"), ("src/src/deep/a", "in")]);
+    if p.join("SRC").exists() {
+        let args = json!({"from": "~/p/src", "to": "~/p", "exclude": ["Deep"]});
+        let error = refused(&transfer(&tower, args, &[]));
+        let lost = &error["details"]["source_entries"];
+        assert_eq!(lost, &json!(["src/deep/a"]), "{error}");
+        assert_eq!(fs::read(p.join("src/Deep/a")).unwrap(), b"one");
+    }
+
+    // The source holds a folder of its own name, written in the other form of the same letter.
+    let (own, inner) = ("caf\u{e9}", "cafe\u{301}/a");
+    write_all(
+        &p,
+        &[("caf\u{e9}/a", "one"), ("caf\u{e9}/cafe\u{301}/a", "in")],
+    );
+    if p.join(inner).exists() {
+        let args = json!({"from": format!("~/p/{own}"), "to": "~/p"});
+        let error = refused(&transfer(&tower, args, &[]));
+        let lost = &error["details"]["source_entries"];
+        assert_eq!(lost, &json!([inner]), "{error}");
+        assert_eq!(fs::read(p.join("caf\u{e9}/a")).unwrap(), b"one");
+    }
+}
+
+/// Each place is a path in `~/t` with what is there: the text of a file, or `-> ` and where a link
+/// leads. A folder ends in `/`, and only an empty one is named.
+#[cfg(all(unix, feature = "move-between-places"))]
+fn a_move_by_a_link_that_gives_way_takes_only_its_source() {
+    fn places(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in &entries {
+            let (path, kind) = (entry.path(), entry.file_type().unwrap());
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            if kind.is_symlink() {
+                let target = fs::read_link(&path).unwrap();
+                out.push((rel, format!("-> {}", target.display())));
+            } else if !kind.is_dir() {
+                out.push((rel, fs::read_to_string(&path).unwrap()));
+            } else if fs::read_dir(&path).unwrap().next().is_none() {
+                out.push((format!("{rel}/"), String::new()));
+            } else {
+                places(root, &path, out);
+            }
+        }
+    }
+    type Places<'a> = &'a [(&'a str, &'a str)];
+    let cases: &[(Places, &str, &str, bool, Places)] = &[
+        // Nothing is in the way: the link goes, and the folder it led to is left empty.
+        (
+            &[("data/b", "b"), ("p/link", "-> ../data")],
+            "p/link",
+            "p",
+            false,
+            &[("data/", ""), ("p/b", "b")],
+        ),
+        (
+            &[("data/b", "b"), ("p/link", "-> ../data"), ("p/x", "-> b")],
+            "p/link",
+            "p",
+            false,
+            &[("data/", ""), ("p/b", "b"), ("p/x", "-> b")],
+        ),
+        // A file takes the place of the link.
+        (
+            &[
+                ("data/b", "b"),
+                ("data/link", "file"),
+                ("p/link", "-> ../data"),
+            ],
+            "p/link",
+            "p",
+            false,
+            &[("data/", ""), ("p/b", "b"), ("p/link", "file")],
+        ),
+        // The source holds the very same link, so the one at the destination has arrived.
+        (
+            &[
+                ("data/b", "b"),
+                ("data/link", "-> ../data"),
+                ("p/link", "-> ../data"),
+            ],
+            "p/link",
+            "p",
+            false,
+            &[("data/", ""), ("p/b", "b"), ("p/link", "-> ../data")],
+        ),
+        // The link is further up, or is deleted as what the source does not have.
+        (
+            &[("deep/src/d/x", "x"), ("p/d", "-> ../deep")],
+            "p/d/src",
+            "p",
+            false,
+            &[("deep/", ""), ("p/d/x", "x")],
+        ),
+        (
+            &[("data/b", "b"), ("p/link", "-> ../data")],
+            "p/link",
+            "p",
+            true,
+            &[("data/", ""), ("p/b", "b")],
+        ),
+        // What takes the place leads to a folder that holds the same file.
+        (
+            &[
+                ("L", "-> p/link"),
+                ("data/a", "same"),
+                ("data/link", "-> ../other"),
+                ("other/a", "same"),
+                ("p/link", "-> ../data"),
+            ],
+            "L",
+            "p",
+            false,
+            &[
+                ("L", "-> p/link"),
+                ("data/", ""),
+                ("other/a", "same"),
+                ("p/a", "same"),
+                ("p/link", "-> ../other"),
+            ],
+        ),
+        // The way to the link leads to another folder by then, which has one of its name.
+        (
+            &[
+                ("data/a", "a"),
+                ("data/d", "-> ../other"),
+                ("deep/link", "-> ../data"),
+                ("other/link", "only here"),
+                ("p/d", "-> ../deep"),
+            ],
+            "p/d/link",
+            "p",
+            false,
+            &[
+                ("data/", ""),
+                ("deep/", ""),
+                ("other/link", "only here"),
+                ("p/a", "a"),
+                ("p/d", "-> ../other"),
+            ],
+        ),
+        (
+            &[
+                ("data/a", "a"),
+                ("data/d", "-> ../other"),
+                ("deep/link", "-> ../data"),
+                ("other/link", "-> ../elsewhere"),
+                ("p/d", "-> ../deep"),
+                ("p/extra", "extra"),
+            ],
+            "p/d/link",
+            "p",
+            true,
+            &[
+                ("data/", ""),
+                ("deep/", ""),
+                ("other/link", "-> ../elsewhere"),
+                ("p/a", "a"),
+                ("p/d", "-> ../other"),
+            ],
+        ),
+        // Or to none, as a file is in the way.
+        (
+            &[
+                ("data/a", "a"),
+                ("data/d", "file"),
+                ("deep/link", "-> ../data"),
+                ("p/d", "-> ../deep"),
+            ],
+            "p/d/link",
+            "p",
+            false,
+            &[("data/", ""), ("deep/", ""), ("p/a", "a"), ("p/d", "file")],
+        ),
+        // To another link to the same folder.
+        (
+            &[
+                ("data/a", "a"),
+                ("data/x", "-> ../other"),
+                ("other/link", "-> ../data"),
+                ("p/x/link", "-> ../../data"),
+            ],
+            "p/x/link",
+            "p",
+            true,
+            &[
+                ("data/", ""),
+                ("other/link", "-> ../data"),
+                ("p/a", "a"),
+                ("p/x", "-> ../other"),
+            ],
+        ),
+        // A backslash may be a letter of the name, and then `L` is another link.
+        (
+            &[
+                ("L", "-> data"),
+                ("L\\", "-> data"),
+                ("data/a", "a"),
+                ("data/in/b", "b"),
+                ("p/x", "-> a"),
+            ],
+            "L\\",
+            "p",
+            false,
+            &[
+                ("L", "-> data"),
+                ("L\\", "-> data"),
+                ("data/", ""),
+                ("p/a", "a"),
+                ("p/in/b", "b"),
+                ("p/x", "-> a"),
+            ],
+        ),
+        // The destination is named by a link that is replaced there, or moved with the source.
+        (
+            &[
+                ("other/extra", "only here"),
+                ("p/extra", "extra"),
+                ("p/self", "-> ."),
+                ("s/a", "a"),
+                ("s/self", "-> ../other"),
+            ],
+            "s",
+            "p/self",
+            true,
+            &[
+                ("other/extra", "only here"),
+                ("p/a", "a"),
+                ("p/self", "-> ../other"),
+            ],
+        ),
+        (
+            &[("out/b", "b"), ("s/a", "a"), ("s/out", "-> ../out")],
+            "s",
+            "s/out",
+            true,
+            &[("out/a", "a"), ("out/out", "-> ../out")],
+        ),
+    ];
+    let tower = node("tower");
+    fleet(&tower, &[("twin", &tower, "node", vec![])]);
+    let t = tower.home().join("t");
+    let owned = |places: Places| -> Vec<(String, String)> {
+        let places = places.iter();
+        places
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect()
+    };
+    let there = || {
+        let mut out = Vec::new();
+        places(&t, &t, &mut out);
+        out
+    };
+    let put = |places: Places| {
+        let _ = fs::remove_dir_all(&t);
+        for (path, what) in places {
+            let path = t.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            match what.strip_prefix("-> ") {
+                Some(target) => std::os::unix::fs::symlink(target, path).unwrap(),
+                None => fs::write(path, what).unwrap(),
+            }
+        }
+    };
+    for (before, from_name, to, delete, after) in cases {
+        for from in [
+            format!("~/t/{from_name}"),
+            format!("twin:{}/{from_name}", t.display()),
+        ] {
+            put(before);
+            for dry_run in [true, false] {
+                let args = json!({
+                    "from": from, "to": format!("~/t/{to}"), "move": true, "delete": delete,
+                    "dry_run": dry_run,
+                });
+                let moved = ok(&transfer(&tower, args, &[]));
+                let want = owned(if dry_run { before } else { after });
+                assert_eq!(there(), want, "{from}: {moved}");
+                // A link that is kept since it may be another one now is named.
+                let kept = !dry_run
+                    && (["L\\", "p/x/link"].contains(from_name)
+                        || (*from_name == "L" && after.iter().any(|(path, _)| *path == "L")));
+                let said = moved["skipped"].to_string().contains("not removed: ");
+                assert_eq!(said, kept, "{from}: {moved}");
+            }
+        }
+    }
+
+    // What arrives beside the link under another name does not take its place.
+    put(&[
+        ("data/b", "b"),
+        ("data/link", "file"),
+        ("p/link", "-> ../data"),
+    ]);
+    let args = json!({"from": "~/t/p/link", "to": "~/t/p", "move": true, "if_exists": "rename"});
+    let moved = ok(&transfer(&tower, args, &[]));
+    let want = owned(&[("data/", ""), ("p/b", "b"), ("p/link (2)", "file")]);
+    assert_eq!(there(), want, "{moved}");
+
+    // A link that a pattern in other letters hides from the listing, where case is ignored.
+    let _ = fs::remove_dir_all(&t);
+    write_all(&t, &[("data/a", "same"), ("other/a", "same"), ("p/b", "b")]);
+    if t.join("DATA").exists() {
+        for (target, link) in [
+            ("../data", "p/Link"),
+            ("p/Link", "L"),
+            ("../other", "data/link"),
+        ] {
+            std::os::unix::fs::symlink(target, t.join(link)).unwrap();
+        }
+        let args = json!({"from": "~/t/L", "to": "~/t/p", "move": true, "exclude": ["Link"]});
+        let moved = ok(&transfer(&tower, args, &[]));
+        let left = ["p/a", "other/a", "data/a"].map(|path| t.join(path).is_file());
+        assert_eq!(left, [true, true, false], "{moved}");
+    }
+
+    // A link that the listing only skips, as its target is not UTF-8, which only Linux takes.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let _ = fs::remove_dir_all(&t);
+        write_all(&t, &[("data/a", "same"), ("other/a", "same"), ("p/b", "b")]);
+        fs::create_dir(t.join(std::ffi::OsStr::from_bytes(b"odd\xff"))).unwrap();
+        let target = std::ffi::OsStr::from_bytes(b"../odd\xff/../data");
+        for (target, link) in [
+            (target, "p/link"),
+            ("p/link".as_ref(), "L"),
+            ("../other".as_ref(), "data/link"),
+        ] {
+            std::os::unix::fs::symlink(target, t.join(link)).unwrap();
+        }
+        let args = json!({"from": "~/t/L", "to": "~/t/p", "move": true});
+        let moved = ok(&transfer(&tower, args, &[]));
+        let left = ["p/a", "other/a", "data/a"].map(|path| t.join(path).is_file());
+        assert_eq!(left, [true, true, false], "{moved}");
+
+        // Of a source whose real path is no text, that cannot be made sure, so nothing is done.
+        let real = t.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+        fs::write(real.join("a"), "same").unwrap();
+        std::os::unix::fs::symlink(&real, t.join("p/odd")).unwrap();
+        for dry_run in [true, false] {
+            let args =
+                json!({"from": "~/t/p/odd", "to": "~/t/p", "move": true, "dry_run": dry_run});
+            let error = refused(&transfer(&tower, args, &[]));
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("cannot be written as text"), "{error}");
+            assert_eq!(fs::read(real.join("a")).unwrap(), b"same", "{error}");
+        }
+    }
+}
+
+#[cfg(feature = "move-between-places")]
+fn a_move_into_its_source_under_a_second_name_is_refused_whatever_is_excluded() {
+    let tower = node("tower");
+    let none = tower.home().join("none").to_string_lossy().into_owned();
+    fleet(
+        &tower,
+        &[
+            ("twin", &tower, "node", vec![]),
+            ("unsure", &tower, "boot", vec![none]),
+        ],
+    );
+    let src = tower.home().join("src");
+    // Names the listing leaves out, or that cannot be asked about.
+    let mut dirs = vec!["sub", "stuff.legion-part"];
+    if cfg!(unix) {
+        dirs.push("local:sub");
+    }
+    for dir in dirs {
+        write_all(&src, &[("a/file", "one"), (&format!("{dir}/a"), "two")]);
+        let before = tree_of(&src);
+        for (from, to) in [
+            ("twin:~/src", format!("~/src/{dir}")),
+            ("~/src", format!("twin:~/src/{dir}")),
+            ("twin:~/src", format!("~/src/{dir}/new/one")),
+            ("unsure:~/src", format!("~/src/{dir}")),
+            ("twin:~/src", "~/src".to_owned()),
+        ] {
+            for dry_run in [true, false] {
+                let error = refused(&transfer(
+                    &tower,
+                    json!({
+                        "from": from, "to": to, "move": true, "dry_run": dry_run,
+                        "exclude": [format!("{dir}/")],
+                    }),
+                    &[],
+                ));
+                assert_eq!(error["code"], "invalid_args", "{error}");
+                assert!(
+                    error["message"].as_str().unwrap().contains("one machine"),
+                    "{error}"
+                );
+                assert_eq!(tree_of(&src), before, "{from} to {to}");
+            }
+        }
+        fs::remove_dir_all(&src).unwrap();
+    }
+}
+
 fn a_dry_run_changes_nothing() {
     let laptop = node("laptop");
     let pi = node("pi");
@@ -2113,12 +3161,14 @@ fn only_the_changed_blocks_of_big_files_in_a_tree_are_sent() {
         assert_eq!(again["files_sent"], 0, "{again}");
         assert_eq!(again["files_unchanged"], 6, "{again}");
     }
-    // Both ends say which file was asked about, and by whom.
+    // Both ends say which file was asked about, and by whom. With `exclude` the tree goes by where it
+    // really is.
     let audit = stream_lines(&pi);
+    let is_d = |path: &Value| Path::new(path.as_str().unwrap_or_default()).ends_with("d");
     for tool in ["stream.stat", "stream.get_ranges", "stream.patch"] {
         assert!(
             audit.iter().any(|line| line["tool"] == tool
-                && line["args"]["path"] == "~/d"
+                && is_d(&line["args"]["path"])
                 && line["args"]["name"] == "a/edited.bin"),
             "{tool}: {audit:?}"
         );
@@ -5308,6 +6358,19 @@ fn older_v1_peer_copies_work_and_new_features_are_refused() {
         b"tree-a"
     );
 
+    // Also where a link goes, though the peer does not say where its folders really are.
+    #[cfg(unix)]
+    for (from, to, target) in [
+        ("~/plain_dir", "old_pi:~/with_link", &old_pi),
+        ("old_pi:~/plain_dir", "~/with_link", &laptop),
+    ] {
+        let there = target.home().join("with_link");
+        fs::create_dir(&there).unwrap();
+        std::os::unix::fs::symlink("nowhere", there.join("link")).unwrap();
+        ok(&laptop_rpc.transfer(json!({"from": from, "to": to, "delete": true})));
+        assert_eq!(names_in(&there), ["a.txt"], "{to}");
+    }
+
     // 2. Every `if_exists` mode other than `replace` is refused with `unsupported`, naming `old_pi`.
     fs::write(laptop.home().join("updated.txt"), b"new-body").unwrap();
     for mode in ["fail", "skip", "rename"] {
@@ -6115,18 +7178,31 @@ fn a_move_into_its_own_source_under_another_name_changes_nothing() {
     let (named, twin) = ("~/src", "twin:~/src");
     let same = "refer to the same";
     let unknown = "could not be checked whether the destination is a part of the source";
+    let one = "are one machine, and the destination is the source or inside it";
     for (mode, extra, folders, from, to, said) in [
-        ("node", None, 1, twin, named, same),
-        ("node", None, 1, named, twin, same),
+        // The boot they report tells, and no marker is needed.
+        ("node", None, 1, twin, named, one),
+        ("node", None, 1, named, twin, one),
+        ("few-probed", Some(0), 1, twin, named, one),
+        // Without that, as where a folder is shared, the marker does.
+        ("other-boot:node", None, 1, twin, named, same),
+        ("other-boot:node", None, 1, named, twin, same),
         // It could not be asked, or was no answer.
-        ("few-probed", Some(0), 1, twin, named, unknown),
-        ("inconclusive-probe", None, 1, named, twin, unknown),
+        ("other-boot:few-probed", Some(0), 1, twin, named, unknown),
+        (
+            "other-boot:inconclusive-probe",
+            None,
+            1,
+            named,
+            twin,
+            unknown,
+        ),
         // It was seen, which is an answer wherever it was.
-        ("network-fs-peer", None, 1, named, twin, same),
-        ("unknown-fs-peer", None, 1, named, twin, same),
+        ("other-boot:network-fs-peer", None, 1, named, twin, same),
+        ("other-boot:unknown-fs-peer", None, 1, named, twin, same),
         // It is gone by the time it is looked for, or just not yet.
         (
-            "unconfirmed-probe-peer",
+            "other-boot:unconfirmed-probe-peer",
             None,
             1,
             named,
@@ -6134,7 +7210,14 @@ fn a_move_into_its_own_source_under_another_name_changes_nothing() {
             "Cannot move",
         ),
         // It is in the last of more folders than are asked about at once.
-        ("few-probed", Some(20_000), 20_001, twin, named, same),
+        (
+            "other-boot:few-probed",
+            Some(20_000),
+            20_001,
+            twin,
+            named,
+            same,
+        ),
     ] {
         let extra = extra.iter().map(i32::to_string).collect();
         fleet(&laptop, &[("twin", &laptop, mode, extra)]);
@@ -6163,7 +7246,7 @@ fn a_move_into_its_own_source_under_another_name_changes_nothing() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fleet(&laptop, &[("twin", &laptop, "node", vec![])]);
+        fleet(&laptop, &[("twin", &laptop, "other-boot:node", vec![])]);
         let src = laptop.home().join("closed");
         fs::create_dir_all(src.join("a")).unwrap();
         fs::write(src.join("a/file"), b"x").unwrap();
@@ -6199,7 +7282,12 @@ fn a_move_that_cannot_be_told_from_its_source_keeps_all_of_it() {
     let laptop = node("laptop");
     fleet(
         &laptop,
-        &[("twin", &laptop, "few-probed", vec!["0".to_owned()])],
+        &[(
+            "twin",
+            &laptop,
+            "other-boot:few-probed",
+            vec!["0".to_owned()],
+        )],
     );
     let src = laptop.home().join("src");
     fs::create_dir_all(src.join("a")).unwrap();
