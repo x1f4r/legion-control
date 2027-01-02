@@ -165,9 +165,9 @@ function asOf(entry) {
   return at ? `, as of ${formatRelativeTime(at)}` : ', last known';
 }
 
-/** What this device may do there. Until the list of tools is there, nobody can tell. */
+/** What this device may do there. Names of tools say nothing until the list of tools is there. */
 function accessValue(whoami, tools, entry) {
-  return tools.length > 0 ? `${describePlainPermissions(whoami, tools)}${asOf(entry)}` : null;
+  return tools.length > 0 || !whoami?.tools ? `${describePlainPermissions(whoami, tools)}${asOf(entry)}` : null;
 }
 
 function MachinePage({
