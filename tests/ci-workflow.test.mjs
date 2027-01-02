@@ -99,7 +99,7 @@ test('scripts, formatting, lints and Rust tests run on every system, and UI brow
   const released = [...read('.github/workflows/legion-release.yml').matchAll(/- target: (\S+)/g)].map(match => match[1]);
   assert.deepEqual(released.filter(target => !shipped.includes(target)).sort(), ['aarch64-apple-darwin', 'x86_64-unknown-linux-musl']);
   // And what the phone apps take from this workspace, with the features they take it with.
-  const phones = targets("'--package legion-link --package legion-content --package legion-update --package legion-wire --package legion-mesh --lib --features legion-link/ssh,legion-link/mesh'");
+  const phones = targets("'--package legion-link --package legion-content --package legion-update --package legion-wire --package legion-mesh --package legion-os --lib --features legion-link/ssh,legion-link/mesh'");
   assert.deepEqual(phones, ['aarch64-apple-ios', 'aarch64-linux-android']);
   const installed = /rustup target add (.+)\n/.exec(job('lint'))[1].split(' ');
   assert.deepEqual([...new Set([...tested, ...shipped, ...phones])].filter(target => !installed.includes(target)), []);

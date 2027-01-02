@@ -131,6 +131,10 @@ pub struct StreamIo {
     /// Comes back once the stream broke: the other side reset what it sends or stopped what it gets,
     /// or the connection is gone. It tells so however much is still unread, and stays silent after a
     /// clean end. Only the task that reads may wait for it, since a QUIC stream wakes no other.
+    ///
+    /// One exception: the socket of this machine's node closes in the same way after a clean end and
+    /// after a break. So once the sender of such a stream was shut down, this tells of a break only
+    /// when all that came before it was read.
     pub broken: BoxFuture<'static, Ended>,
 }
 

@@ -22,7 +22,9 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::run::{RunOptions, run, run_with_survivor};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use crate::run::run_with_survivor;
+use crate::run::{RunOptions, run};
 use crate::shell::CommandSpec;
 
 pub use linux::{

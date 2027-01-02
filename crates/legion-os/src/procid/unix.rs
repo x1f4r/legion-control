@@ -20,6 +20,7 @@ use super::{
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ANCESTOR_HOPS: usize = 256;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_SSHD_ANCESTOR_HOPS: usize = 4;
 
 /// Backward clock-step tolerance for exact `ProcessId.start_time` parent-before-child checks:

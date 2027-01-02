@@ -116,6 +116,7 @@ mod exclusive_rename {
 
     use super::ExclusiveRenameError;
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     fn path_to_cstring(path: &Path) -> std::result::Result<CString, ExclusiveRenameError> {
         CString::new(path.as_os_str().as_bytes()).map_err(|_| {
             ExclusiveRenameError::Io(io::Error::new(

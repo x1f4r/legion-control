@@ -1054,7 +1054,9 @@ fn inspect_target(target: &Path, no_replace: bool) -> Result<(&Path, Option<Meta
     Ok((parent, existing_meta))
 }
 
-/// Outcome of the platform's kernel exclusive-rename primitive.
+/// Outcome of the platform's kernel exclusive-rename primitive. It is not used on iOS, where the
+/// fallback always runs.
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 pub(crate) enum ExclusiveRenameError {
     /// Target path already exists.
     AlreadyExists,

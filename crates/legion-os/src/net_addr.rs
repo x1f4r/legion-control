@@ -7,7 +7,15 @@
 //! tailnet's TUN device), which a filter on hardware addresses would drop. An interface that is
 //! down keeps its addresses configured but reaches nothing with them, so they are left out.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
+
+/// How long the table has to settle after a change. An interface that comes up gets its addresses
+/// one after the other.
+const SETTLE: Duration = Duration::from_millis(100);
+/// How often the table is read where the system does not tell of changes.
+const POLL: Duration = Duration::from_secs(5);
 
 /// One address an interface holds, with the prefix length of its network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -30,24 +38,68 @@ pub fn assigned_addresses() -> Vec<InterfaceAddr> {
     held_now(table)
 }
 
-/// The name of the interface that holds `addr`. Not known yet.
+/// The name of the interface that is up and holds `addr`, as the system shows it to people: `eth0`,
+/// `en0`, or on Windows `Ethernet 2`. `None` if this machine does not hold the address.
 pub fn interface_of(addr: IpAddr) -> Option<String> {
-    let _ = addr;
-    None
+    name_in(sys::read_interface_table()?, addr)
 }
 
 /// Comes back when the interfaces or their addresses are not what they were when `last` was written,
-/// and writes what they are now. `last` starts as 0. Never yet.
+/// and writes what they are now. `last` starts as 0, which nothing is, so the first call comes back
+/// at once.
+///
+/// The system says when to look, so waiting costs nothing. Only where it does not, as for an app on
+/// Android, the table is read every few seconds. May be dropped at any time: the next call sees what
+/// changed in between.
 pub async fn interfaces_changed(last: &mut u64) {
-    let _ = last;
-    std::future::pending().await
+    // First the watch and then the look, so that no change falls between them.
+    let mut changes = sys::Changes::watch();
+    loop {
+        let now = fingerprint(sys::read_interface_table().unwrap_or_default());
+        if now != *last {
+            *last = now;
+            return;
+        }
+        let told = match &mut changes {
+            Some(changes) => changes.next().await,
+            None => false,
+        };
+        if told {
+            tokio::time::sleep(SETTLE).await;
+        } else {
+            changes = None;
+            tokio::time::sleep(POLL).await;
+        }
+    }
 }
 
-/// One address the interface table lists, with whether its interface is up.
-#[derive(Clone, Copy, Debug)]
+/// One address the interface table lists, with its interface and whether that is up.
+#[derive(Clone, Debug)]
 struct TableEntry {
     held: InterfaceAddr,
+    name: String,
     up: bool,
+}
+
+fn name_in(table: Vec<TableEntry>, addr: IpAddr) -> Option<String> {
+    let addr = addr.to_canonical();
+    table
+        .into_iter()
+        .find(|entry| entry.up && entry.held.addr == addr)
+        .map(|entry| entry.name)
+}
+
+/// A number for what the table holds right now, whatever its order, and never 0.
+fn fingerprint(table: Vec<TableEntry>) -> u64 {
+    let mut held: Vec<(InterfaceAddr, String)> = table
+        .into_iter()
+        .filter(|entry| entry.up)
+        .map(|entry| (entry.held, entry.name))
+        .collect();
+    held.sort_unstable();
+    let mut hasher = DefaultHasher::new();
+    held.hash(&mut hasher);
+    hasher.finish().max(1)
 }
 
 /// The addresses in `table` this machine holds now: on an interface that is up, and neither
@@ -128,12 +180,147 @@ fn without_embedded_scope(addr: Ipv6Addr) -> Ipv6Addr {
 
 #[cfg(unix)]
 mod sys {
+    use std::ffi::CStr;
+    use std::io;
     use std::net::IpAddr;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    use tokio::io::Interest;
+    use tokio::io::unix::AsyncFd;
 
     use super::{
         InterfaceAddr, SOCKADDR_LEN, SockaddrBytes, TableEntry, host_prefix, prefix_of, v4_in,
         v6_in,
     };
+
+    /// A socket on which the kernel tells that an interface or an address changed.
+    pub(super) struct Changes(AsyncFd<OwnedFd>);
+
+    impl Changes {
+        /// `None` where a program may not have such a socket.
+        #[allow(unsafe_code)]
+        pub(super) fn watch() -> Option<Changes> {
+            let socket = open().ok()?;
+            // SAFETY: an OwnedFd is an open socket, stays the same one for as long as it lives, and
+            // the AsyncFd owns it from here on.
+            let socket = unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE) };
+            socket.ok().map(Changes)
+        }
+
+        /// Waits for the next change. `false` if the socket says no more.
+        pub(super) async fn next(&mut self) -> bool {
+            loop {
+                let Ok(mut ready) = self.0.readable().await else {
+                    return false;
+                };
+                match empty(ready.get_inner()) {
+                    Ok(0) => ready.clear_ready(),
+                    Ok(_) => return true,
+                    Err(_) => return false,
+                }
+            }
+        }
+    }
+
+    /// Takes everything out of the socket and says how many messages there were. What they say is
+    /// left to the table, which is read anyway.
+    #[allow(unsafe_code)]
+    fn empty(socket: &OwnedFd) -> io::Result<usize> {
+        let mut buffer = [0u8; 4096];
+        let mut count = 0;
+        loop {
+            // SAFETY: the buffer has the size that is given, and the socket is open.
+            let got = unsafe {
+                libc::recv(
+                    socket.as_raw_fd(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if got > 0 {
+                count += 1;
+                continue;
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                _ if got == 0 => return Ok(count),
+                Some(libc::EINTR) => {}
+                // There were too many to keep, so something did change.
+                Some(libc::ENOBUFS) => count += 1,
+                _ if error.kind() == io::ErrorKind::WouldBlock => return Ok(count),
+                _ => return Err(error),
+            }
+        }
+    }
+
+    /// What the kernel is to tell of: `RTMGRP_LINK`, `RTMGRP_IPV4_IFADDR` and `RTMGRP_IPV6_IFADDR`,
+    /// which `libc` does not name for Android.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const TOLD: u32 = 0x1 | 0x10 | 0x100;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[allow(unsafe_code)]
+    fn open() -> io::Result<OwnedFd> {
+        // SAFETY: takes numbers only, and a socket that is made belongs to nobody else.
+        let socket = unsafe {
+            owned(libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                libc::NETLINK_ROUTE,
+            ))?
+        };
+        // SAFETY: all zeros is an address of this type, whose padding no program may name.
+        let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        address.nl_groups = TOLD;
+        // SAFETY: `address` lives until the call returns and has the size that is given.
+        let done = unsafe {
+            libc::bind(
+                socket.as_raw_fd(),
+                (&raw const address).cast(),
+                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if done == 0 {
+            Ok(socket)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(unsafe_code)]
+    fn open() -> io::Result<OwnedFd> {
+        // SAFETY: takes numbers only, and a socket that is made belongs to nobody else.
+        let socket = unsafe { owned(libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0))? };
+        for (get, set, flag) in [
+            (libc::F_GETFD, libc::F_SETFD, libc::FD_CLOEXEC),
+            (libc::F_GETFL, libc::F_SETFL, libc::O_NONBLOCK),
+        ] {
+            // SAFETY: both calls take numbers only, and the socket is open.
+            let done = unsafe {
+                let flags = libc::fcntl(socket.as_raw_fd(), get);
+                flags >= 0 && libc::fcntl(socket.as_raw_fd(), set, flags | flag) >= 0
+            };
+            if !done {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(socket)
+    }
+
+    /// # Safety
+    ///
+    /// `socket` must be what the system gave for a new one, or its -1.
+    #[allow(unsafe_code)]
+    unsafe fn owned(socket: libc::c_int) -> io::Result<OwnedFd> {
+        if socket < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: open, and of nobody else, by the contract of this function.
+        Ok(unsafe { OwnedFd::from_raw_fd(socket) })
+    }
 
     /// The list `getifaddrs` returned, freed exactly once when this goes out of scope, however the
     /// walk over it ends.
@@ -167,8 +354,17 @@ mod sys {
             // SAFETY: `ifa_addr` and `ifa_netmask` are null or point at socket addresses in that
             // list.
             if let Some(held) = unsafe { interface_addr(entry.ifa_addr, entry.ifa_netmask) } {
+                let name = if entry.ifa_name.is_null() {
+                    String::new()
+                } else {
+                    // SAFETY: the list holds a name that ends with a zero.
+                    unsafe { CStr::from_ptr(entry.ifa_name) }
+                        .to_string_lossy()
+                        .into_owned()
+                };
                 out.push(TableEntry {
                     held,
+                    name,
                     up: is_up(entry.ifa_flags),
                 });
             }
@@ -298,13 +494,17 @@ mod sys {
 
 #[cfg(windows)]
 mod sys {
+    use std::ffi::c_void;
     use std::net::IpAddr;
+    use std::sync::Arc;
 
-    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, NO_ERROR};
+    use tokio::sync::Notify;
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, HANDLE, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{
-        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_FRIENDLY_NAME,
+        CancelMibChangeNotify2, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
         GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
-        IP_ADAPTER_UNICAST_ADDRESS_LH,
+        IP_ADAPTER_UNICAST_ADDRESS_LH, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
+        MIB_UNICASTIPADDRESS_ROW, NotifyIpInterfaceChange, NotifyUnicastIpAddressChange,
     };
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows::Win32::Networking::WinSock::{
@@ -314,6 +514,116 @@ mod sys {
     use super::{
         InterfaceAddr, SOCKADDR_LEN, SockaddrBytes, TableEntry, host_prefix, v4_in, v6_in,
     };
+
+    /// Windows calls back when an interface or an address changed.
+    pub(super) struct Changes {
+        told: Arc<Notify>,
+        calls: Vec<Call>,
+    }
+
+    /// One of the two calls, until it is cancelled.
+    struct Call(HANDLE);
+
+    // SAFETY: a number by which the system knows the call, from any thread.
+    #[allow(unsafe_code)]
+    unsafe impl Send for Call {}
+    // SAFETY: as above, and nothing is done with it but to cancel it once.
+    #[allow(unsafe_code)]
+    unsafe impl Sync for Call {}
+
+    impl Drop for Call {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // SAFETY: made by `watch` and cancelled only here. Comes back when no call is running any
+            // more, and there is none after that. It may not be made by the callback itself, which
+            // drops nothing.
+            let _ = unsafe { CancelMibChangeNotify2(self.0) };
+        }
+    }
+
+    impl Drop for Changes {
+        fn drop(&mut self) {
+            // Before `told`, which they use.
+            self.calls.clear();
+        }
+    }
+
+    impl Changes {
+        #[allow(unsafe_code)]
+        pub(super) fn watch() -> Option<Changes> {
+            let told = Arc::new(Notify::new());
+            let context: *const c_void = Arc::as_ptr(&told).cast();
+            let mut changes = Changes {
+                told,
+                calls: Vec::new(),
+            };
+            let mut call = HANDLE::default();
+            // SAFETY: `context` points to the `Notify` that `changes` holds, and `changes` cancels
+            // the call before it lets go of it. `call` is a valid place for the answer.
+            let status = unsafe {
+                NotifyIpInterfaceChange(
+                    AF_UNSPEC,
+                    Some(interface_changed),
+                    Some(context),
+                    0,
+                    &raw mut call,
+                )
+            };
+            if status != NO_ERROR {
+                return None;
+            }
+            changes.calls.push(Call(call));
+            // SAFETY: as above.
+            let status = unsafe {
+                NotifyUnicastIpAddressChange(
+                    AF_UNSPEC,
+                    Some(address_changed),
+                    Some(context),
+                    0,
+                    &raw mut call,
+                )
+            };
+            if status != NO_ERROR {
+                return None;
+            }
+            changes.calls.push(Call(call));
+            Some(changes)
+        }
+
+        pub(super) async fn next(&mut self) -> bool {
+            self.told.notified().await;
+            true
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `context` must point to a `Notify` that is still there.
+    #[allow(unsafe_code)]
+    unsafe fn tell(context: *const c_void) {
+        // SAFETY: by the contract of this function.
+        unsafe { &*context.cast::<Notify>() }.notify_one();
+    }
+
+    #[allow(unsafe_code)]
+    unsafe extern "system" fn interface_changed(
+        context: *const c_void,
+        _: *const MIB_IPINTERFACE_ROW,
+        _: MIB_NOTIFICATION_TYPE,
+    ) {
+        // SAFETY: the context that `watch` gave, which outlives the call.
+        unsafe { tell(context) };
+    }
+
+    #[allow(unsafe_code)]
+    unsafe extern "system" fn address_changed(
+        context: *const c_void,
+        _: *const MIB_UNICASTIPADDRESS_ROW,
+        _: MIB_NOTIFICATION_TYPE,
+    ) {
+        // SAFETY: the context that `watch` gave, which outlives the call.
+        unsafe { tell(context) };
+    }
 
     /// How many times to grow the buffer when adapters appear between the size query and the read.
     const ATTEMPTS: usize = 4;
@@ -326,10 +636,7 @@ mod sys {
     /// (`DadState` other than preferred or deprecated), is left out: this machine does not hold it.
     #[allow(unsafe_code)]
     pub(super) fn read_interface_table() -> Option<Vec<TableEntry>> {
-        let flags = GAA_FLAG_SKIP_ANYCAST
-            | GAA_FLAG_SKIP_MULTICAST
-            | GAA_FLAG_SKIP_DNS_SERVER
-            | GAA_FLAG_SKIP_FRIENDLY_NAME;
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         let mut size: u32 = 16 * 1024;
         for _ in 0..ATTEMPTS {
             // A size of zero would hand the call a buffer it cannot write to.
@@ -365,13 +672,23 @@ mod sys {
                 // SAFETY: the adapter list lives in `buf`, which outlives this loop.
                 let entry = unsafe { &*adapter };
                 let up = entry.OperStatus == IfOperStatusUp;
+                let name = if entry.FriendlyName.is_null() {
+                    String::new()
+                } else {
+                    // SAFETY: a text that ends with a zero, which also lives in `buf`.
+                    String::from_utf16_lossy(unsafe { entry.FriendlyName.as_wide() })
+                };
                 let mut unicast = entry.FirstUnicastAddress.cast_const();
                 while !unicast.is_null() {
                     // SAFETY: as above; the unicast list also lives in `buf`.
                     let held = unsafe { &*unicast };
                     // SAFETY: `held` is in the list `GetAdaptersAddresses` just wrote into `buf`.
                     if let Some(addr) = unsafe { unicast_addr(held) } {
-                        out.push(TableEntry { held: addr, up });
+                        out.push(TableEntry {
+                            held: addr,
+                            name: name.clone(),
+                            up,
+                        });
                     }
                     unicast = held.Next.cast_const();
                 }
@@ -457,15 +774,250 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_address_on_an_interface_that_is_down_is_not_held() {
-        let at = |addr: &str, prefix: u8, up: bool| TableEntry {
+    fn at(addr: &str, prefix: u8, up: bool) -> TableEntry {
+        TableEntry {
             held: InterfaceAddr {
                 addr: addr.parse().unwrap(),
                 prefix,
             },
+            name: "eth0".to_owned(),
             up,
+        }
+    }
+
+    #[test]
+    fn an_interface_is_found_by_an_address_it_holds() {
+        let name = interface_of(IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
+        assert!(!name.is_empty());
+        #[cfg(target_os = "linux")]
+        assert_eq!(name, "lo");
+        #[cfg(target_os = "macos")]
+        assert_eq!(name, "lo0");
+        // The same address as a socket for both families shows it.
+        let mapped = "::ffff:127.0.0.1".parse().unwrap();
+        assert_eq!(interface_of(mapped), Some(name));
+        assert_eq!(interface_of("192.0.2.77".parse().unwrap()), None);
+
+        let mut tunnel = at("100.64.0.9", 32, true);
+        tunnel.name = "wg0".to_owned();
+        let table = || vec![at("192.0.2.7", 24, true), tunnel.clone()];
+        let name = |addr: &str| name_in(table(), addr.parse().unwrap());
+        assert_eq!(name("100.64.0.9").as_deref(), Some("wg0"));
+        assert_eq!(name("192.0.2.7").as_deref(), Some("eth0"));
+        assert_eq!(
+            name_in(
+                vec![at("192.0.2.7", 24, false)],
+                "192.0.2.7".parse().unwrap()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_fingerprint_changes_with_what_is_held_and_not_with_its_order() {
+        let (wired, wireless) = (at("192.0.2.7", 24, true), at("198.51.100.4", 24, true));
+        let both = fingerprint(vec![wired.clone(), wireless.clone()]);
+        assert_eq!(both, fingerprint(vec![wireless.clone(), wired.clone()]));
+        let mut down = wireless.clone();
+        down.up = false;
+        let one = fingerprint(vec![wired.clone()]);
+        assert_eq!(one, fingerprint(vec![wired.clone(), down]));
+        let mut moved = wireless;
+        moved.name = "wlan0".to_owned();
+        let other = fingerprint(vec![wired, moved]);
+        let none = fingerprint(Vec::new());
+        let all = [both, one, other, none, 0];
+        for (index, value) in all.iter().enumerate() {
+            assert!(!all[..index].contains(value), "{all:?}");
+        }
+    }
+
+    /// Held by a test that changes the network of this machine, or that wants it to stay as it is.
+    static NETWORK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn a_change_is_told_once() {
+        let _network = NETWORK.lock().await;
+        let mut last = 0;
+        interfaces_changed(&mut last).await;
+        assert_ne!(last, 0);
+        // Something may change on this machine just now, but not time after time.
+        let mut quiet = false;
+        for _ in 0..20 {
+            let wait = Duration::from_millis(300);
+            if tokio::time::timeout(wait, interfaces_changed(&mut last))
+                .await
+                .is_err()
+            {
+                quiet = true;
+                break;
+            }
+        }
+        assert!(quiet);
+        let now = last;
+        last ^= 1;
+        interfaces_changed(&mut last).await;
+        assert_eq!(last, now);
+    }
+
+    /// Waits for what the system says, and looks nowhere in between.
+    #[cfg(any(target_os = "macos", windows))]
+    async fn told_until(changes: &mut sys::Changes, what: &str, done: impl Fn() -> bool) {
+        let told = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                assert!(changes.next().await, "the system says no more");
+                if done() {
+                    break;
+                }
+            }
+        });
+        told.await
+            .unwrap_or_else(|_| panic!("the system did not tell of {what}"));
+    }
+
+    /// Every program with such a socket hears what any of them asks the kernel, and everybody may ask.
+    /// So this needs no change of the network.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_kernel_is_heard() {
+        let mut changes = sys::Changes::watch().unwrap();
+        let asked = std::process::Command::new("/sbin/route")
+            .args(["-n", "get", "127.0.0.1"])
+            .output()
+            .unwrap();
+        assert!(asked.status.success());
+        told_until(&mut changes, "a question", || true).await;
+    }
+
+    /// Adds an address to loopback and takes it away again, which only a throwaway machine may see:
+    /// a runner of GitHub, or one on which `LEGION_TEST_NETWORK=change` says so.
+    #[cfg(any(target_os = "macos", windows))]
+    #[tokio::test]
+    async fn a_new_address_of_loopback_is_noticed_at_once() {
+        let is = |name: &str, value: &str| std::env::var_os(name).is_some_and(|it| it == value);
+        if !is("RUNNER_ENVIRONMENT", "github-hosted") && !is("LEGION_TEST_NETWORK", "change") {
+            eprintln!("not tested: this would change the network of this machine");
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let commands = [
+            "sudo -n /sbin/ifconfig lo0 alias 198.51.100.233 netmask 255.255.255.255",
+            "sudo -n /sbin/ifconfig lo0 -alias 198.51.100.233",
+        ];
+        // The first interface is always loopback.
+        #[cfg(windows)]
+        let commands = [
+            "netsh interface ipv4 add address name=1 address=198.51.100.233 mask=255.255.255.255 store=active",
+            "netsh interface ipv4 delete address name=1 address=198.51.100.233 store=active",
+        ];
+        let _network = NETWORK.lock().await;
+        let held = || interface_of("198.51.100.233".parse().unwrap()).is_some();
+        assert!(!held());
+        let mut last = 0;
+        interfaces_changed(&mut last).await;
+        for (command, there) in commands.into_iter().zip([true, false]) {
+            let mut changes = sys::Changes::watch().unwrap();
+            let before = last;
+            let told = tokio::spawn(async move {
+                let mut last = before;
+                // Something else may change as well.
+                while held() != there {
+                    interfaces_changed(&mut last).await;
+                }
+                last
+            });
+            tokio::task::yield_now().await;
+            let words: Vec<&str> = command.split(' ').collect();
+            let done = tokio::process::Command::new(words[0])
+                .args(&words[1..])
+                .output()
+                .await
+                .unwrap();
+            assert!(done.status.success(), "{command}: {done:?}");
+            told_until(&mut changes, command, || held() == there).await;
+            let most = Duration::from_secs(30);
+            last = tokio::time::timeout(most, told).await.unwrap().unwrap();
+            assert_ne!(last, before);
+        }
+        println!("noticed");
+    }
+
+    /// The system itself says so, and nothing is read in between. Needs a network of its own, in
+    /// which an address can be added: `unshare --user --map-root-user --net`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_address_is_noticed_at_once() {
+        use std::process::Command;
+
+        const INSIDE: &str = "LEGION_TEST_NETWORK";
+        if std::env::var_os(INSIDE).is_none() {
+            let space = |program: &std::ffi::OsStr| {
+                let mut command = Command::new("unshare");
+                command
+                    .args(["--user", "--map-root-user", "--net"])
+                    .arg(program);
+                command
+            };
+            let works = space("ip".as_ref())
+                .args(["link", "set", "lo", "up"])
+                .output()
+                .is_ok_and(|out| out.status.success());
+            if !works {
+                eprintln!("not tested: no network of its own can be made here");
+                return;
+            }
+            let out = space(std::env::current_exe().unwrap().as_os_str())
+                .args([
+                    "--exact",
+                    "net_addr::tests::a_new_address_is_noticed_at_once",
+                ])
+                .arg("--nocapture")
+                .env(INSIDE, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            let errors = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{text}{errors}");
+            assert!(text.contains("noticed"), "{text}");
+            return;
+        }
+        let ip = |words: &str| {
+            let done = Command::new("ip").args(words.split(' ')).status();
+            assert!(done.unwrap().success(), "ip {words}");
         };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            ip("link set lo up");
+            let mut last = 0;
+            interfaces_changed(&mut last).await;
+            // The addresses of loopback may come a moment later.
+            while tokio::time::timeout(Duration::from_millis(500), interfaces_changed(&mut last))
+                .await
+                .is_ok()
+            {}
+            for words in [
+                "address add 192.0.2.7/24 dev lo",
+                "address del 192.0.2.7/24 dev lo",
+            ] {
+                let before = last;
+                let waiting = tokio::time::timeout(POLL / 2, interfaces_changed(&mut last));
+                let change = async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    ip(words);
+                };
+                let (told, ()) = tokio::join!(waiting, change);
+                told.expect("the kernel told of it");
+                assert_ne!(last, before);
+            }
+        });
+        println!("noticed");
+    }
+
+    #[test]
+    fn an_address_on_an_interface_that_is_down_is_not_held() {
         let table = vec![
             at("192.0.2.7", 24, false),
             at("127.0.0.1", 8, true),
