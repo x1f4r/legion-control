@@ -181,7 +181,7 @@ test('groupUploads makes one row per loose file and per folder, and refuses path
     Object.assign(fileOf('a\\b.txt', bytesOf(1)), { webkitRelativePath: 'trip/day 2/a/b.txt' }),
   ]);
   assert.deepEqual(
-    groups.map((g) => [g.name, g.folder, g.files.map((f) => f.parts.join('/')), g.dirs?.map((d) => d.join('/'))]),
+    groups.map((g) => [g.name, g.folder, g.files.map((f) => f.parts.join('/')), g.dirs?.map((d) => d.parts.join('/'))]),
     [
       ['a.txt', false, [''], undefined],
       ['trip', true, ['day 1/a.txt', 'b.txt', 'day 2/a\\b.txt'], ['empty']],
@@ -389,6 +389,24 @@ test('trying a folder again sends what has gone from the machine since', async (
   }
 });
 
+test('a folder refused once more says what has gone from the machine since', async () => {
+  let refuse = (c) => c.args.path.startsWith('~/trip/new/');
+  const machine = fakeMachine({
+    before(c) {
+      if (c.tool === 'fs.write' && refuse(c)) throw { code: 'failed', message: 'No space left.' };
+    },
+  });
+  const { uploads, settled } = start(machine);
+  const paths = ['a', 'b', ...Array.from({ length: 30 }, (_, i) => `new/${i}`)];
+  const files = paths.map((path) => ({ file: fileOf(path, bytesOf(1)), path: `trip/${path}` }));
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
+  assert.equal((await settled(id)).unsent.count, 30);
+  machine.files.delete('~/trip/a');
+  refuse = () => true;
+  await uploads.transferControl(id, 'resume');
+  assert.equal((await settled(id)).unsent.count, 31);
+});
+
 test('trying a folder again counts only the empty folders that are still there', async () => {
   let refused = /b$/;
   let blind = false;
@@ -588,12 +606,14 @@ test('Cancel ends soon at whichever step a machine falls silent, and says what m
   const cancelAt = async (files, tool, back) => {
     let hit = false;
     let silent = false;
+    const asked = [];
     const machine = fakeMachine();
     const call = (name, args, { signal, ...options }) => {
       if (!hit && name === tool) hit = silent = true;
       if (!silent) return machine.call(name, args, options);
       return new Promise((_, reject) => {
         const stop = () => reject({ code: 'cancelled' });
+        asked.push(stop);
         if (signal.aborted) stop();
         signal.addEventListener('abort', stop);
       });
@@ -606,6 +626,7 @@ test('Cancel ends soon at whichever step a machine falls silent, and says what m
     silent = !back;
     const item = await settled(id);
     uploads.clear();
+    for (const stop of asked) stop();
     assert.equal(item.state, 'cancelled');
     assert.ok(Date.now() - from < 6_000, `${tool} ended after ${Date.now() - from} ms`);
     return item.unsure;
@@ -772,6 +793,13 @@ test('names that differ only in case stay apart on a disk that merges them, and 
     assert.deepEqual([found, item.renamed], [paths, undefined]);
     assert.ok(dirs.has('~/trip/C') && dirs.has('~/trip/c'));
   }
+  // One that is refused is named as the person knows it.
+  const before = (c) => {
+    if (c.tool === 'fs.mkdir' && c.args.path.endsWith('c (2)')) throw { code: 'failed', message: 'No.' };
+  };
+  const { uploads, settled } = start(fakeMachine({ merges: true, before }, 'macos'));
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [{ path: 'trip/C/' }, { path: 'trip/c/' }] });
+  assert.deepEqual((await settled(id)).unsent.names, ['trip/c']);
 });
 
 test('a name keeps every backslash on Unix, also one in front that hides a parent', async () => {
@@ -818,6 +846,31 @@ test('trying again after the file took its name does not send it a second time',
     assert.deepEqual([...machine.files.keys()], ['~/x'], what);
     assert.ok(machine.files.get('~/x').equals(Buffer.from(bytes)), what);
   }
+});
+
+test('a file that may have arrived is still said to be so when a second try is cancelled', async () => {
+  let refuse = false;
+  let second = false;
+  const machine = fakeMachine({
+    before(c) {
+      if (refuse) throw { code: 'denied', message: 'No.' };
+      if (second) throw { code: 'failed', message: 'No.' };
+    },
+    after(c) {
+      if (c.tool !== 'fs.move') return;
+      refuse = true;
+      throw offline;
+    },
+  });
+  const { uploads, settled } = start(machine);
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('film.mkv', bytesOf(2 * MIB))] });
+  assert.equal((await settled(id)).unsure, true);
+  refuse = false;
+  second = true;
+  await uploads.transferControl(id, 'resume');
+  assert.equal((await settled(id)).unsure, true);
+  await uploads.transferControl(id, 'cancel');
+  assert.deepEqual([(await settled(id, ['cancelled'])).unsure, machine.files.has('~/film.mkv')], [true, true]);
 });
 
 test('trying again while the machine is still away keeps to the name that may have arrived', async () => {
@@ -1074,20 +1127,22 @@ test('a folder whose every file is refused stops soon, with the machine\'s own r
 
 test('a disk in a format of Windows gets names it takes, whatever the machine runs', async () => {
   const machine = fakeMachine({
+    merges: true,
     before(c) {
       if (/[:?]/.test(c.args.to || (c.tool === 'fs.write' && c.args.path) || '')) throw { code: 'failed', message: 'Invalid argument.' };
       if (c.tool === 'fs.mkdir' && /[:?]/.test(c.args.path)) throw { code: 'failed', message: 'Invalid argument.' };
     },
   });
   const { uploads, settled } = start(machine);
-  const names = ['a.txt', 'CON', 'end./c', 'day?/b.txt', ...Array.from({ length: 30 }, (_, i) => `Scan 10:${i}.pdf`)];
+  const names = ['a.txt', 'CON', 'end./c', 'day?/b.txt', 'Day?/c.txt', ...Array.from({ length: 30 }, (_, i) => `Scan 10:${i}.pdf`)];
   const files = names.map((name) => ({ file: fileOf(name, bytesOf(1)), path: `trip/${name}` }));
   const loose = { file: fileOf('c:d.txt', bytesOf(1)) };
   const { ids } = await uploads.upload({ machine: 'tower', dir: '~', files: [...files, loose, { file: fileOf('x', bytesOf(1)), path: 'e:f/x' }] });
   const items = await Promise.all(ids.map((id) => settled(id)));
   assert.deepEqual(items.map((item) => [item.name, item.state]), [['trip', 'done'], ['c_d.txt', 'done'], ['e_f', 'done']]);
-  assert.equal(items[0].renamed.length, 31);
-  assert.equal(machine.files.size, 36);
+  assert.deepEqual(items[0].renamed.slice(0, 2), [{ original: 'day?', saved: 'day_' }, { original: 'Day?', saved: 'Day_ (2)' }]);
+  assert.equal(items[0].renamed.length, 32);
+  assert.equal(machine.files.size, 37);
   assert.ok(machine.files.has('~/trip/CON') && machine.files.has('~/trip/end./c'));
   assert.ok(machine.files.has('~/trip/day_/b.txt') && machine.files.has('~/trip/Scan 10_29.pdf'));
 });

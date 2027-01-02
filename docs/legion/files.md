@@ -537,8 +537,8 @@ The interface's content security policy grows by exactly what this needs: `img-s
   `fs.move` gives it its name when every byte is there. A taken name becomes `name (2).ext`, and
   a backslash in a name becomes `_` unless the machine says it does not run Windows, with a number
   where that name is taken beside it. Names in a folder that differ only in case, or in how they spell
-  a letter, get a number too where the disk would take them for one. When an answer is lost, `fs.stat` says how much arrived before
-  anything is sent again. The size is checked after every piece and at the end; unlike the app there
+  a letter, get a number too where the disk would take them for one. When an answer is lost,
+  `fs.stat` says how much arrived before anything is sent again. The size is checked after every piece and at the end; unlike the app there
   is no BLAKE3 comparison. A folder is one row in Activity, and never merges into one of the same
   name. Going on after a pause or a failure, `fs.stat` checks each file already sent, and what is
   gone is sent again. What the browser cannot read of a drop is named on the share screen, and the

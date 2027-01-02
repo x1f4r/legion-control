@@ -128,7 +128,7 @@ export function groupUploads(files) {
       groups.push(group);
     }
     if (file) group.files.push(entryOf(file, parts.slice(1)));
-    else if (parts.length > 1) group.dirs.push(parts.slice(1));
+    else if (parts.length > 1) group.dirs.push({ parts: parts.slice(1), source: parts.slice(1) });
   }
   return groups;
 }
@@ -169,7 +169,18 @@ const unlessDenied = (otherwise) => (err) => {
   return otherwise;
 };
 
-const pathsOf = ({ files, dirs = [] }) => [...files.map((entry) => entry.parts), ...dirs];
+/** What became of the names in a folder: of the folders in it, and then of its files. */
+function renamedIn({ files, dirs }) {
+  const folders = new Map();
+  const note = (parts, source) =>
+    parts.forEach((saved, i) => {
+      if (saved !== source[i]) folders.set(source.slice(0, i + 1).join('/'), { original: source[i], saved });
+    });
+  for (const { parts, source } of files) note(parts.slice(0, -1), source);
+  for (const { parts, source } of dirs) note(parts, source);
+  const changed = files.filter(({ name, source }) => name !== source.at(-1));
+  return [...folders.values(), ...changed.map(({ name, source }) => ({ original: source.at(-1), saved: name }))];
+}
 
 const CANCELLED = Symbol('cancelled');
 const PAUSED = Symbol('paused');
@@ -446,11 +457,6 @@ export function createUploads({
     }
   }
 
-  const renamedFiles = (job) =>
-    job.group.files
-      .filter((entry) => entry.name !== entry.source.at(-1))
-      .map((entry) => ({ original: entry.source.at(-1), saved: entry.name }));
-
   const bytesSent = (job) => job.group.files.reduce((sum, file) => sum + file.sent, 0);
 
   function progress(job, entry, sent) {
@@ -577,7 +583,8 @@ export function createUploads({
       offset = await resumeAt(job, entry, dir);
       progress(job, entry, offset);
     } else {
-      Object.assign(entry, { part: partIn(dir), unsure: false, maybe: null });
+      // An earlier try that failed may have arrived all the same.
+      Object.assign(entry, { part: partIn(dir), unsure: false, twice: entry.twice || Boolean(entry.maybe), maybe: null });
     }
     // An empty file still has to be made.
     let begun = file.size > 0;
@@ -706,7 +713,8 @@ export function createUploads({
    */
   async function makeNamesSafe(job) {
     const { group } = job;
-    if (!job.allowed && [group.name, ...pathsOf(group).flat()].some((name) => windowsName(name) !== name)) {
+    const names = [...group.files, ...(group.dirs || [])].flatMap(({ parts }) => parts);
+    if (!job.allowed && [group.name, ...names].some((name) => windowsName(name) !== name)) {
       // A role may hide which system it is. Then the names have to be safe on any.
       if (['windows', undefined].includes(await systemOf(job))) job.allowed = windowsName;
       checkpoint(job);
@@ -721,8 +729,9 @@ export function createUploads({
    * `alike` says whether there are such names.
    */
   function nameInside(job) {
-    const { group, allowed, merges } = job;
-    const paths = pathsOf(group);
+    const { files, dirs = [] } = job.group;
+    const { allowed, merges } = job;
+    const paths = [...files, ...dirs].map(({ parts }) => parts);
     const pathTo = (parts, i, name = parts[i]) => [...parts.slice(0, i), name].join('/');
     const key = (parts, i, name = parts[i]) => pathTo(parts, i, name.toLowerCase().toUpperCase().normalize('NFC'));
     const taken = new Map();
@@ -737,7 +746,7 @@ export function createUploads({
     paths.forEach((parts, at) => {
       const source = [...parts];
       source.forEach((part, i) => {
-        const inner = { folder: i < source.length - 1 || at >= group.files.length };
+        const inner = { folder: i < source.length - 1 || at >= files.length };
         const safe = allowed ? allowed(part) : part;
         const from = pathTo(source, i);
         if (numberedName(safe, 1, inner) === part && !(merges && taken.get(key(source, i)) !== from)) return;
@@ -746,7 +755,6 @@ export function createUploads({
           if (taken.has(key(source, i, name))) continue;
           taken.set(key(source, i, name), from);
           names.set(from, name);
-          if (inner.folder) job.renamed.push({ original: part, saved: name });
         }
         parts[i] = names.get(from);
       });
@@ -864,19 +872,19 @@ export function createUploads({
           await send(job, entry, await folderFor(entry.parts.slice(0, -1)), entry.parts.at(-1));
         }),
       );
-    for (const parts of dirs) {
-      await attempt(parts, async () => {
+    for (const dir of dirs) {
+      await attempt(dir.source, async () => {
         checkpoint(job);
         // Made before a pause or a failure, and it may be gone since. Undefined when nobody can tell.
-        const there = root.made.has(parts) && (await isThere(job, parts.reduce(joinFilePath, root.path)));
+        const there = root.made.has(dir) && (await isThere(job, dir.parts.reduce(joinFilePath, root.path)));
         if (there) return;
         checkpoint(job);
-        root.made.delete(parts);
-        await folderFor(parts).catch((err) => {
+        root.made.delete(dir);
+        await folderFor(dir.parts).catch((err) => {
           root.unsure ||= err.unsure || stopsAll(err) || there === undefined;
           throw err;
         });
-        root.made.add(parts);
+        root.made.add(dir);
       });
       if (stopped) throw stopped;
     }
@@ -1000,7 +1008,7 @@ export function createUploads({
     }
     const [{ name } = {}] = group.files;
     if (!group.folder) Object.assign(item, { name, path: joinFilePath(job.dir, name) });
-    const renamed = group.folder ? [...job.renamed, ...renamedFiles(job)] : [];
+    const renamed = group.folder ? renamedIn(group) : [];
     setState(job, 'done', { bytes_done: item.bytes_total, ...(renamed.length > 0 && { renamed }) });
   }
 
@@ -1046,7 +1054,6 @@ export function createUploads({
         merges: false,
         alike: false,
         unsentNames: [],
-        renamed: [],
         item: {
           id,
           batch,
