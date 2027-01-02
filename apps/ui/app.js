@@ -9,7 +9,7 @@ import {
   friendlyJobName,
 } from './lib/activity.js';
 import { createCache } from './lib/cache.js';
-import { createCapabilitiesStore } from './lib/capabilities.js';
+import { createCapabilitiesStore, isSameAccess } from './lib/capabilities.js';
 import { isAnswerLost, isCutOff, plainErrorMessage } from './lib/errors.js';
 import {
   ACTION_TIMEOUT_MS,
@@ -1574,6 +1574,23 @@ function App() {
     const here = snapshot?.machines?.find((m) => m.thisNode);
     if (here?.reachable && !capsStore.isKnown(here.name)) capsStore.ensure(here.name).catch(() => {});
   }, [capsStore, snapshot, refreshing]);
+
+  // What this device may do can be changed on a machine while the app is open. The machine used first and
+  // the one on screen are asked with each refresh; their screens follow only where something changed.
+  useEffect(() => {
+    if (refreshing) return;
+    const answering = (snapshotRef.current?.machines || []).filter((m) => m.reachable);
+    const here = answering.find((m) => m.thisNode);
+    const shown = answering.find((m) => m !== here && m.name === routeRef.current?.machine);
+    if (shown) capsStore.checkAccess(shown.name);
+    if (here) {
+      capsStore.checkAccess(here.name).then((whoami) => {
+        const known = nodeInfoRef.current;
+        if (!whoami || known?.node !== here.name || !known.whoami || isSameAccess(whoami, known.whoami)) return;
+        link.state().then(mergeBackendState, () => {});
+      });
+    }
+  }, [link, capsStore, refreshing, mergeBackendState]);
 
   // Who this device is there is read at the start. A machine that was silent then is asked once it answers.
   const isFirstBack = nodeInfo?.reachable === false && Boolean(snapshot?.machines?.some((m) => m.thisNode && m.reachable));

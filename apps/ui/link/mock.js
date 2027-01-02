@@ -39,7 +39,8 @@ import {
 // carried out but whose answer never comes, "pi:policy.toml" for one document of a copy), and call
 // window.__LEGION_MOCK_RESPAWN__(machine, name) to replace a program's processes with new ones, or
 // window.__LEGION_MOCK_START_JOB__(machine, name) to start something there from elsewhere, or
-// window.__LEGION_MOCK_DEFINE_TOOL__(machine, definition) to save a tool there from elsewhere.
+// window.__LEGION_MOCK_DEFINE_TOOL__(machine, definition) to save a tool there from elsewhere, or
+// window.__LEGION_MOCK_ROLES__ to { tower: 'observer' } to change what this device may do there.
 
 const isoAgo = (sec) => new Date(Date.now() - sec * 1000).toISOString();
 
@@ -791,7 +792,10 @@ export function createMockLink(mode = '') {
 
   let manage = null;
   const role = isNone ? 'guest' : isLimited ? 'observer' : 'owner';
-  const roleFor = (machineName) => (isPerRole && machineName === 'tower' ? 'observer' : role);
+  const roleFor = (machineName) => {
+    const changed = typeof window !== 'undefined' ? window.__LEGION_MOCK_ROLES__?.[machineName] : null;
+    return changed || (isPerRole && machineName === 'tower' ? 'observer' : role);
+  };
   const toolsForMachine = (machineName) =>
     isMachineOld(machineName)
       ? OLD_FIXTURE_TOOLS
@@ -801,7 +805,7 @@ export function createMockLink(mode = '') {
     if (isNone) {
       return ['meta.whoami', 'meta.version', 'fleet.list', 'sys.info', 'power.status'];
     }
-    if (isLimited || roleFor(machineName) === 'observer') {
+    if (roleFor(machineName) === 'observer') {
       return list.filter((t) => t.effect === 'read').map((t) => t.name);
     }
     return list.map((t) => t.name);

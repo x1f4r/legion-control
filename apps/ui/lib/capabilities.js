@@ -78,6 +78,17 @@ function isUnsupportedOrUnknown(err) {
   return code === 'unknown_tool' || code === 'unsupported';
 }
 
+function sameNames(a, b) {
+  return a.size === b.size && [...a].every((name) => b.has(name));
+}
+
+/** Whether two answers about who this device is on a machine give it the same access. */
+export function isSameAccess(a, b) {
+  return a?.role === b?.role
+    && JSON.stringify(a?.paths ?? null) === JSON.stringify(b?.paths ?? null)
+    && sameNames(new Set(a?.tools || []), new Set(b?.tools || []));
+}
+
 function withBoundedWait(promise, { signal, timeoutMs, machine, onTimeout }) {
   if (signal?.aborted) {
     return Promise.reject({
@@ -820,6 +831,31 @@ export function createCapabilitiesStore(link, options = {}) {
   }
 
   /**
+   * Asks `machine` what this device may do there now, and takes it over where it changed while the
+   * app was open. Returns the answer, or null where there was none.
+   */
+  async function checkAccess(machine, { signal, timeoutMs = defaultTimeoutMs } = {}) {
+    const k = keyOf(machine);
+    if (!k || typeof link?.call !== 'function') return null;
+    const gen = generationOf(k);
+    const asked = link.call('meta.whoami', {}, { on: k, signal });
+    const whoami = await withBoundedWait(asked, { signal, timeoutMs, machine: k, onTimeout() {} }).catch(() => null);
+    const entry = entries.get(k);
+    if (!Array.isArray(whoami?.tools) || entry?.status !== 'known' || gen !== generationOf(k)) return whoami;
+    const allowedSet = new Set(whoami.tools);
+    if (entry.allowedSet && sameNames(entry.allowedSet, allowedSet)) return whoami;
+    if (whoami.tools.every((name) => entry.toolMap.has(name))) {
+      entries.set(k, { ...entry, allowedSet });
+      notify();
+    } else {
+      // A tool it did not list before: only its own list says what that one takes.
+      invalidate(k);
+      await ensure(k, { signal, timeoutMs }).catch(() => {});
+    }
+    return whoami;
+  }
+
+  /**
    * Computes Files capabilities strictly for `machine` from its cached tool catalogue.
    */
   function fileCapabilities(machine, { fallbackAllowedSet = null } = {}) {
@@ -983,6 +1019,7 @@ export function createCapabilitiesStore(link, options = {}) {
     markArgUnsupported,
     markToolAbsent,
     ensure,
+    checkAccess,
     fileCapabilities,
     missingFeatures,
     call,

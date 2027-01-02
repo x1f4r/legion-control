@@ -540,3 +540,39 @@ test('a tool list whose answer was lost does not hold up the next one that asks'
   assert.equal(store.hasTool('tower', 'fs.thumb'), true);
   store.dispose();
 });
+
+test('checkAccess takes over access that changed, and asks for the list again only for a tool that is new to it', async () => {
+  let allowed = ['fs.list', 'fs.read'];
+  let listed = 0;
+  const link = {
+    tools: async () => {
+      listed += 1;
+      return NEW_TOOLS.filter((t) => t.name !== 'fs.find' || allowed.includes('fs.find'));
+    },
+    call: async (tool) => (tool === 'meta.whoami' ? { role: 'member', tools: allowed } : { version: '1', build: 'b' }),
+  };
+  const store = createCapabilitiesStore(link);
+  await store.checkAccess('pi');
+  assert.equal(store.isKnown('pi'), false, 'a machine nobody opened is not read');
+  await store.ensure('pi');
+  let told = 0;
+  store.subscribe(() => (told += 1));
+  await store.checkAccess('pi');
+  assert.deepEqual([listed, told], [1, 0], 'nothing changed');
+
+  allowed = ['fs.list'];
+  await store.checkAccess('pi');
+  assert.equal(store.hasTool('pi', 'fs.read'), false);
+  assert.deepEqual([listed, told], [1, 1]);
+
+  allowed = ['fs.list', 'fs.find'];
+  await store.checkAccess('pi');
+  assert.equal(store.hasTool('pi', 'fs.find'), true);
+  assert.equal(listed, 2);
+
+  link.call = async () => {
+    throw { code: 'unreachable' };
+  };
+  assert.equal(await store.checkAccess('pi'), null);
+  assert.equal(store.hasTool('pi', 'fs.find'), true, 'silence takes nothing away');
+});
