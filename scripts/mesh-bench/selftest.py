@@ -138,9 +138,9 @@ def leftovers(name):
 
 def wait_until(true, seconds=5.0):
     end = time.monotonic() + seconds
-    while not true() and time.monotonic() < end:
+    while not (found := true()) and time.monotonic() < end:
         time.sleep(0.05)
-    return true()
+    return found
 
 
 class Network:

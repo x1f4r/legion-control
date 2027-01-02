@@ -24,6 +24,7 @@ import data  # noqa: E402
 import measure  # noqa: E402
 import probe  # noqa: E402
 import report  # noqa: E402
+import selftest  # noqa: E402
 import udp  # noqa: E402
 import wakeups  # noqa: E402
 
@@ -302,6 +303,13 @@ class Networks(unittest.TestCase):
             play = 'source "$1"; numbers "$2"'
             result = subprocess.run(["bash", "-c", play, "-", str(HERE / "net.sh"), text], capture_output=True, text=True, check=False)
             self.assertEqual((result.stdout.split(), result.stderr), (wanted.split(), ""))
+
+
+class SelfTest(unittest.TestCase):
+    def test_what_was_there_for_a_moment_has_been_there(self):
+        """A program that runs at one look may have ended, and the next one not begun, at another."""
+        looks = iter([[], ["ssh"], []])
+        self.assertEqual(selftest.wait_until(lambda: next(looks)), ["ssh"])
 
 
 class Settings(unittest.TestCase):
