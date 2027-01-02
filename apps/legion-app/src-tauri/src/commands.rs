@@ -780,9 +780,6 @@ pub async fn transfer_download(
     mime: Option<String>,
 ) -> Result<TransferIdResult, AppError> {
     validate_label_size("Machine name", &machine)?;
-    if let Some(ref raw_name) = name {
-        validate_label_size("File name", raw_name)?;
-    }
     let id = transfers
         .0
         .enqueue_download(machine, path, name, size, mime, false)
@@ -887,9 +884,6 @@ pub async fn transfer_open_externally(
     mime: Option<String>,
 ) -> Result<OpenExternallyResult, AppError> {
     validate_label_size("Machine name", &machine)?;
-    if let Some(ref raw_name) = name {
-        validate_label_size("File name", raw_name)?;
-    }
     transfers
         .0
         .open_externally(machine, path, name, size, mime)
