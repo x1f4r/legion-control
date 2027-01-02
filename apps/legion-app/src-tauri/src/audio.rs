@@ -176,6 +176,15 @@ pub fn classify_audio_failure(
         };
     }
 
+    // The file arrived and the machine answers, so it is the player that cannot use it.
+    if matches!(status.status, Some(200 | 206)) && !status.stream_failed && whoami_err.is_none() {
+        return AudioFailure {
+            code: "decode".to_owned(),
+            message: "This kind of audio can't be played here.".to_owned(),
+            revoked: false,
+        };
+    }
+
     let trimmed_machine = machine.trim();
     let fallback = if trimmed_machine.is_empty() {
         "Playback stopped because the machine could not be reached.".to_owned()
@@ -1474,6 +1483,16 @@ mod tests {
         assert_eq!(o.code, "unreachable");
         assert!(!o.revoked);
         assert_eq!(o.message, "Could not reach tower to keep playing.");
+
+        let odd = ContentUrlStatus {
+            request_count: 1,
+            status: Some(206),
+            ..ContentUrlStatus::default()
+        };
+        assert_eq!(classify_audio_failure(&odd, None, "tower").code, "decode");
+        let silent = AppError::new(ErrorCode::Timeout, "Timed out.");
+        let d = classify_audio_failure(&odd, Some(&silent), "tower");
+        assert_eq!(d.code, "unreachable");
     }
 
     #[test]
