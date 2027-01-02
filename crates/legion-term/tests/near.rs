@@ -1657,6 +1657,90 @@ async fn only_a_stream_that_was_not_understood_is_given_up() {
     far.check();
 }
 
+/// Only a plain `"ran": false` says that nothing runs there.
+#[tokio::test(start_paused = true)]
+async fn what_may_run_there_is_waited_for_and_told() {
+    let text = "The holder did not answer in time.";
+    let fail = |code, ran| {
+        let error = ErrorBody::new(code, text);
+        Some(FailMsg { error, ran }.frame())
+    };
+    let open = |far: &Far, options| {
+        let open = start(HoldKind::Pipes);
+        NearHold::open(far.dialer.clone(), tower(), open, options)
+    };
+    let told = |error: &ErrorBody| {
+        let sentence = "What was to be started there may run.";
+        let hint = error.hint.as_deref().unwrap_or_default();
+        let told = error.message.contains(sentence);
+        assert_eq!(told, hint.contains("term.list"), "{error:?}");
+        assert_eq!(error.machine.as_deref(), Some("tower"));
+        told
+    };
+
+    // It takes its time, and is there in the end.
+    let far = Far::new(Program::writes(0));
+    far.rules().answer = fail(ErrorCode::Timeout, true);
+    let wait = async {
+        sleep(20 * SECOND).await;
+        far.rules().answer = None;
+    };
+    let (hold, ()) = tokio::join!(open(&far, NearOptions::default()), wait);
+    assert_eq!(hold.unwrap().handle().state(), NearState::Live);
+    far.only();
+    far.check();
+
+    // It never is. Nobody waits longer than for a machine that says nothing.
+    let far = Far::new(Program::writes(0));
+    far.rules().answer = fail(ErrorCode::Timeout, true);
+    let since = Instant::now();
+    let error = open(&far, NearOptions::default()).await.unwrap_err();
+    let took = since.elapsed();
+    assert!(
+        took >= 30 * SECOND && took < 36 * SECOND && far.opens().len() > 5,
+        "{took:?}"
+    );
+    assert!(error.code == ErrorCode::Timeout && error.message.starts_with(text));
+    assert!(told(&error), "{error:?}");
+    let opens = far.opens();
+    assert!(opens.is_sorted_by(|one, next| one.epoch < next.epoch));
+    assert!(opens.iter().all(|open| open.viewer == VIEWER));
+
+    // It goes away after that, and then it is waited for as one that did.
+    let far = Far::new(Program::writes(0));
+    far.rules().answer = fail(ErrorCode::Timeout, true);
+    let since = Instant::now();
+    let goes = async {
+        sleep(SECOND).await;
+        far.dialer.refuse(Some(unreachable()));
+    };
+    let options = away(AwayLimit::Awake(10 * MINUTE));
+    let (error, ()) = tokio::join!(open(&far, options), goes);
+    let (error, took) = (error.unwrap_err(), since.elapsed());
+    assert!(
+        took >= 10 * MINUTE && took < 11 * MINUTE,
+        "{took:?} {error:?}"
+    );
+    assert!(error.code == ErrorCode::Unreachable && told(&error));
+
+    // A reason that does not pass is told at once, and the same beside it.
+    for ran in [false, true] {
+        let far = Far::new(Program::writes(0));
+        far.rules().answer = fail(ErrorCode::Failed, ran);
+        let error = open(&far, NearOptions::default()).await.unwrap_err();
+        assert_eq!((far.opens().len(), error.code), (1, ErrorCode::Failed));
+        assert_eq!(told(&error), ran, "{error:?}");
+    }
+    // Who only looks has started nothing.
+    let far = Far::new(Program::writes(0));
+    far.rules().answer = fail(ErrorCode::Timeout, true);
+    let look = attach("k3f9q2a0");
+    let error = NearHold::open(far.dialer.clone(), tower(), look, NearOptions::default())
+        .await
+        .unwrap_err();
+    assert!(far.opens().len() == 4 && !told(&error), "{error:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_machine_that_does_not_answer_is_not_waited_for_for_ever() {
     let open = |far: &Far, options| {

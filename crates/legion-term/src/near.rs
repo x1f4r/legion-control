@@ -521,7 +521,7 @@ impl Shared {
                 // A stream that ends without having said so was cut, unless this side left.
                 Ok(None) => {
                     self.state().ended_well = true;
-                    return Stop::cut();
+                    return Stop::cut(false);
                 }
                 Err(error) => return Stop::from(error),
             };
@@ -582,13 +582,19 @@ struct Batch {
 enum Stop {
     /// It broke, or the other side has no time: dial again.
     Cut {
-        /// What the other side gave as a reason. Then nothing ran.
+        /// What the other side gave as a reason.
         why: Option<ErrorBody>,
+        /// Whether something may run there. Only the other side can say that nothing does.
+        ran: bool,
         /// It is starting anew.
         restart: bool,
     },
     /// The other side does not want it.
-    Refused(ErrorBody),
+    Refused {
+        error: ErrorBody,
+        /// As for a cut.
+        ran: bool,
+    },
     /// The other side does not keep to the rules.
     Fault(String),
     /// Output that had to come is not there.
@@ -600,21 +606,25 @@ enum Stop {
 }
 
 impl Stop {
-    fn cut() -> Stop {
+    /// It broke without a word.
+    fn cut(restart: bool) -> Stop {
         Stop::Cut {
             why: None,
-            restart: false,
+            ran: true,
+            restart,
         }
     }
 
     /// What a reason for not going on means. Some of them pass.
-    fn refused(error: ErrorBody, restart: bool) -> Stop {
+    fn refused(fail: FailMsg, restart: bool) -> Stop {
+        let FailMsg { error, ran } = fail;
         match error.code {
             ErrorCode::Busy | ErrorCode::Timeout | ErrorCode::Unreachable => Stop::Cut {
                 why: Some(error),
+                ran,
                 restart,
             },
-            _ => Stop::Refused(error),
+            _ => Stop::Refused { error, ran },
         }
     }
 
@@ -624,7 +634,7 @@ impl Stop {
             Stop::Cut { .. } => Code::Cut,
             Stop::Fault(_) => Code::Protocol,
             // Nobody comes back for it.
-            Stop::Refused(_) | Stop::Missing | Stop::TooLate | Stop::Left => Code::Cancelled,
+            Stop::Refused { .. } | Stop::Missing | Stop::TooLate | Stop::Left => Code::Cancelled,
         }
     }
 }
@@ -632,17 +642,17 @@ impl Stop {
 impl From<WireError> for Stop {
     fn from(error: WireError) -> Stop {
         match error {
-            WireError::Io(_) => Stop::cut(),
+            WireError::Io(_) => Stop::cut(false),
             WireError::End(ended) => {
                 let restart = ended.code == Code::Restart;
                 match FailMsg::of_reset(&ended) {
-                    Some(fail) => Stop::refused(fail.error, restart),
+                    Some(fail) => Stop::refused(fail, restart),
                     // It would say the same each time. But if the whole connection ended that way,
                     // it was about something else on it.
                     None if ended.code == Code::Protocol && !ended.whole_connection => {
                         Stop::Fault("it did not understand this side".to_owned())
                     }
-                    None => Stop::Cut { why: None, restart },
+                    None => Stop::cut(restart),
                 }
             }
             other => Stop::Fault(other.to_string()),
@@ -650,11 +660,13 @@ impl From<WireError> for Stop {
     }
 }
 
-/// The error in REFUSED, without control characters.
-fn refusal(frame: &Frame) -> Result<ErrorBody, WireError> {
+/// What REFUSED says, without control characters. Whatever was refused does not run.
+fn refusal(frame: &Frame) -> Result<FailMsg, WireError> {
     let error: Value = frame.parse()?;
-    let fail = Frame::json(tag::FAIL, &json!({ "error": error }));
-    Ok(FailMsg::read(&fail)?.error)
+    FailMsg::read(&Frame::json(
+        tag::FAIL,
+        &json!({ "error": error, "ran": false }),
+    ))
 }
 
 /// How it is with the link.
@@ -985,7 +997,7 @@ impl State {
             return Ok(());
         }
         match (self.stage, frame.tag) {
-            (_, tag::FAIL) => Err(Stop::refused(FailMsg::read(frame)?.error, false)),
+            (_, tag::FAIL) => Err(Stop::refused(FailMsg::read(frame)?, false)),
             (_, tag::REFUSED) => Err(Stop::refused(refusal(frame)?, false)),
             (Stage::Asked, tag::OK) => self.answered(frame.parse()?),
             (Stage::Answered, tag::HOLD_HELLO) => self.attached(&frame.parse()?),
@@ -1758,8 +1770,8 @@ struct Driver {
     since: Instant,
     /// Whether an OPEN ever went out.
     contacted: bool,
-    /// A stream broke or stayed silent after an OPEN, and there was no answer yet. So something may
-    /// run there that nobody has heard of.
+    /// A stream broke or stayed silent after an OPEN, or the other side says that something may run,
+    /// and there was no answer yet. So something may run there that nobody has heard of.
     unheard: bool,
     /// How often the machine said that it has no time, without having started anything.
     refused: u32,
@@ -1819,33 +1831,36 @@ impl Driver {
             if over {
                 return Ok(());
             }
-            let (why, restart) = match stop {
+            let (why, ran, restart) = match stop {
                 Stop::Left => return Ok(()),
                 Stop::TooLate => {
                     self.unheard = !known;
                     self.why = None;
                     return Err(self.too_late());
                 }
-                Stop::Refused(error) => return Err(self.refused(error)),
+                Stop::Refused { error, ran } => {
+                    // This is the answer to every OPEN before it, too.
+                    self.unheard = !known && ran;
+                    return Err(self.refused(error));
+                }
                 Stop::Missing => return Err(self.missing()),
                 Stop::Fault(what) => return Err(self.fault(&what)),
-                Stop::Cut { why, restart } => (why, restart),
+                Stop::Cut { why, ran, restart } => (why, ran, restart),
             };
-            self.unheard = !known && (self.unheard || why.is_none());
-            let opening = matches!(self.patience, Patience::Opening { .. });
-            let first = opening && self.unheard;
+            self.unheard = !known && (self.unheard || ran);
+            let opening = self.is_opening();
+            let first = opening && why.is_none();
             let good = attached_at.is_some_and(|at| self.since - at >= LIVED) || after != before;
             if first || good {
                 self.row = Row::usual();
             }
             if first || attached_at.is_some() {
-                // It was there, and is away only since now.
-                let clock = AwayClock::new(self.limit, self.since, SystemTime::now());
-                self.patience = Patience::Away(clock);
+                self.went_away();
             } else if opening && let Some(why) = &why {
-                self.refused += u32::from(!restart);
+                // What may run there is asked for as long as an answer may take.
+                self.refused += u32::from(!restart && !(ran && self.starts()));
                 if self.refused > ASK_AGAIN {
-                    return Err(self.named(why.clone()));
+                    return Err(self.may_run(why.clone()));
                 }
             }
             self.why = why;
@@ -1937,11 +1952,16 @@ impl Driver {
                 DialError::NoNode | DialError::Cancelled => !self.contacted,
                 DialError::Unreachable { .. } | DialError::Busy | DialError::Io { .. } => false,
             };
+            // Whoever has no room is there.
+            let gone = !matches!(error, DialError::Busy);
             let error = error.into_error(&self.to.machine);
             if for_good {
                 return Err(error);
             }
             self.why = Some(error);
+            if gone && self.unheard && self.is_opening() {
+                self.went_away();
+            }
             if self.patience.is_over() {
                 return Err(self.too_late());
             }
@@ -1988,7 +2008,7 @@ impl Driver {
                     let silent_at = heard.max(at) + SILENCE;
                     let wait = silent_at.saturating_duration_since(Instant::now());
                     if wait.is_zero() {
-                        break Stop::Cut { why: None, restart };
+                        break Stop::cut(restart);
                     }
                     Some(wait)
                 } else if stage != Stage::Attached {
@@ -2007,8 +2027,9 @@ impl Driver {
                 };
                 tokio::select! {
                     stop = &mut read => break match stop {
-                        Stop::Cut { why, restart: again } => Stop::Cut {
+                        Stop::Cut { why, ran, restart: again } => Stop::Cut {
                             why,
+                            ran,
                             restart: restart || again,
                         },
                         other => other,
@@ -2020,10 +2041,11 @@ impl Driver {
                             Ok(()) | Err(WireError::Io(_)) => {}
                             Err(WireError::End(ended)) => restart = ended.code == Code::Restart,
                             Err(WireError::TooBig { .. }) => {
-                                break Stop::Refused(ErrorBody::new(
+                                let error = ErrorBody::new(
                                     ErrorCode::InvalidArgs,
                                     "The command line and its environment are too long.",
-                                ));
+                                );
+                                break Stop::Refused { error, ran: false };
                             }
                             Err(other) => break Stop::Fault(other.to_string()),
                         }
@@ -2046,6 +2068,16 @@ impl Driver {
         stop
     }
 
+    fn is_opening(&self) -> bool {
+        matches!(self.patience, Patience::Opening { .. })
+    }
+
+    /// From now on it is waited for as one that was there.
+    fn went_away(&mut self) {
+        let clock = AwayClock::new(self.limit, self.since, SystemTime::now());
+        self.patience = Patience::Away(clock);
+    }
+
     fn machine(&self) -> &str {
         &self.to.machine
     }
@@ -2054,7 +2086,7 @@ impl Driver {
     fn too_late(&mut self) -> ErrorBody {
         let machine = self.machine().to_owned();
         let why = self.why.take();
-        let (code, mut text) = match &self.patience {
+        let (code, text) = match &self.patience {
             Patience::Away(clock) => {
                 let time = match clock.limit {
                     AwayLimit::Awake(time) | AwayLimit::Wall(time) => spell(time),
@@ -2068,23 +2100,36 @@ impl Driver {
             Patience::Opening { .. } => {
                 // Nobody knows more about a machine that was never there.
                 if let Some(why) = why {
-                    return self.named(why);
+                    return self.may_run(why);
                 }
                 let text = format!("{machine} was reached and has not answered.");
                 (ErrorCode::Timeout, text)
             }
         };
-        let hint = if self.unheard && self.starts() {
-            text.push_str(" What was to be started there may run.");
-            format!("`legion --on {machine} term.list` shows what runs there.")
-        } else {
-            "Try again in a moment.".to_owned()
-        };
-        let error = self.named(ErrorBody::new(code, text).with_hint(hint));
+        let error = ErrorBody::new(code, text).with_hint("Try again in a moment.");
+        let error = self.may_run(error);
         match why {
             Some(why) => error.with_details(json!({ "last": why })),
             None => error,
         }
+    }
+
+    /// The error, and beside it what nobody has heard of. Otherwise whoever reads it would start the
+    /// same once more.
+    fn may_run(&self, mut error: ErrorBody) -> ErrorBody {
+        if self.unheard && self.starts() {
+            let machine = self.machine();
+            if !error.message.ends_with(['.', '!', '?']) {
+                error.message.push('.');
+            }
+            error
+                .message
+                .push_str(" What was to be started there may run.");
+            error.hint = Some(format!(
+                "`legion --on {machine} term.list` shows what runs there."
+            ));
+        }
+        self.named(error)
     }
 
     /// Whether this was to start something, and not to look at what runs.
@@ -2112,7 +2157,7 @@ impl Driver {
             .with_machine(machine)
             .with_details(json!({ "said": error }));
         }
-        self.named(error)
+        self.may_run(error)
     }
 
     fn missing(&self) -> ErrorBody {
