@@ -1242,11 +1242,6 @@ function safeStorage() {
   }
 }
 
-/** A favourite that is to go and was taken away elsewhere is gone, and that is no failure. */
-function ifGone(error) {
-  if (error?.code !== 'not_found') throw error;
-}
-
 /** Whether the row of `path` in the open folder can be seen. */
 function isInView(path) {
   const box = document.querySelector(`main a[data-entry-path="${CSS.escape(path)}"]`)?.getBoundingClientRect();
@@ -5065,6 +5060,25 @@ export function FilesView({
     });
   }, [setFavourites]);
 
+  /**
+   * Calls `tool` on a favourite that is to go. One that is not found may be there under a new id, if it
+   * was taken away and added again elsewhere. Only one that is not listed any more is gone: null.
+   */
+  const takeAway = useCallback(
+    async (tool, { id, machine, path }, args = {}) => {
+      const call = (now) => link.call(tool, { id: now, ...args }, { on: localNode });
+      try {
+        return await call(id);
+      } catch (error) {
+        if (error?.code !== 'not_found') throw error;
+        const listed = await link.call('fav.list', {}, { on: localNode });
+        const now = normalizeFavouritesMachine(listed?.entries || [], localNode).find((f) => f.machine === machine && f.path === path);
+        return now ? call(now.id) : null;
+      }
+    },
+    [link, localNode],
+  );
+
   /** One change at a time for each file. `change` gives the words for it, and the favourite as it is now or null. */
   const changeFavourite = useCallback(
     async (machine, entry, fallback, change) => {
@@ -5092,13 +5106,13 @@ export function FilesView({
       changeFavourite(machine, entry, 'Could not update favourite.', async (existing) => {
         const name = entry.name || baseFileName(entry.path);
         if (existing) {
-          await link.call('fav.remove', { id: existing.id }, { on: localNode }).catch(ifGone);
+          await takeAway('fav.remove', existing);
           return [`Removed ${name} from Favourites.`, null];
         }
         const { entry: now } = await link.call('fav.add', { machine, path: entry.path, kind: favouriteKind(entry), pinned: false }, { on: localNode });
         return [`Starred ${name}.`, now];
       }),
-    [changeFavourite, link, localNode],
+    [changeFavourite, takeAway, link, localNode],
   );
 
   const togglePin = useCallback(
@@ -5106,13 +5120,13 @@ export function FilesView({
       changeFavourite(machine, entry, 'Could not update pin.', async (existing) => {
         const label = existing?.label || entry.name || folderDisplayName(entry.path);
         if (existing?.pinned) {
-          const res = await link.call('fav.set', { id: existing.id, pinned: false }, { on: localNode }).catch(ifGone);
+          const res = await takeAway('fav.set', existing, { pinned: false });
           return [`Unpinned ${label}.`, res?.entry || null];
         }
         const { entry: now } = await link.call('fav.add', { machine, path: entry.path, kind: favouriteKind(entry), pinned: true }, { on: localNode });
         return [`Pinned ${label} to Files.`, now];
       }),
-    [changeFavourite, link, localNode],
+    [changeFavourite, takeAway, link, localNode],
   );
 
   /**

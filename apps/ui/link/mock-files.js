@@ -2238,6 +2238,9 @@ export function createMockFilesState({
         if (isOld) {
           throw { code: 'unknown_tool', message: 'Unknown tool: fav.remove', hint: null, machine: machineName };
         }
+        if (!favourites.some((f) => f.id === args?.id)) {
+          throw { code: 'not_found', message: `Favourite ${args?.id} not found.`, hint: null, machine: machineName };
+        }
         favourites = favourites.filter((f) => f.id !== args?.id);
         return { removed: true, id: args?.id };
       }
