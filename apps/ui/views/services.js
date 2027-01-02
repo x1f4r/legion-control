@@ -254,7 +254,9 @@ export function ServicesTab({ machine, away = null, link, allowedSet, technical,
                   const state = working
                     ? ACTIONS[busy.tool].doing
                     : STATE_WORDS[svc.state] || svc.state || 'Unknown';
-                  const facts = [state, svc.description, technical || all.some((s) => s !== svc && s.name === svc.name) ? svc.scope : null].filter(Boolean);
+                  // A service that describes nothing is described by its own name.
+                  const description = svc.description?.replace(/\.service$/, '') === nameOf(svc) ? null : svc.description;
+                  const facts = [state, description, technical || all.some((s) => s !== svc && s.name === svc.name) ? svc.scope : null].filter(Boolean);
                   return html`
                     <div class="item" key=${key}>
                       <div class="row item-row">
