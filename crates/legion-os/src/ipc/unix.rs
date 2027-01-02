@@ -25,7 +25,7 @@ const MAX_PATH: usize = 100;
 const ANSWER: Duration = Duration::from_millis(500);
 
 pub(super) struct Listener {
-    socket: UnixListener,
+    pub(super) socket: UnixListener,
 }
 
 impl Listener {
@@ -95,6 +95,17 @@ impl Listener {
                 return Ok((Stream::new(stream), peer));
             }
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl Drop for Listener {
+    /// A program that is being started has a copy of every socket until it runs, and whoever
+    /// connected to that one would wait for nobody. macOS has no way to end the copies.
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: takes numbers only, and the socket is open until this returns.
+        unsafe { libc::shutdown(self.socket.as_raw_fd(), libc::SHUT_RDWR) };
     }
 }
 

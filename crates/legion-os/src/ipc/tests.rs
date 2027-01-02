@@ -319,9 +319,18 @@ async fn a_dead_socket_is_replaced_and_a_living_one_is_not() {
     server.abort();
     let _ = server.await;
 
-    // Its program died: refused, which is not the same as never there.
+    // Its program died: refused, which is not the same as never there. With macOS a program that
+    // another test is starting may still have a copy of the socket.
     assert!(!somebody_listens(&place));
-    let error = ask(&place).await.unwrap_err();
+    let error = soon("the end of the socket", async {
+        loop {
+            match ask(&place).await {
+                Ok(_) => sleep(Duration::from_millis(5)).await,
+                Err(error) => break error,
+            }
+        }
+    })
+    .await;
     assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused, "{error}");
     let second = LocalListener::bind(&place).unwrap();
     let server = echo(second);
@@ -428,10 +437,27 @@ async fn an_open_and_an_answer_take_less_than_half_a_millisecond() {
 #[cfg(unix)]
 mod unix {
     use std::fs;
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsFd;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixListener as Plain;
 
     use super::*;
+
+    /// A program that is being started has a copy of every socket until it runs.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_copy_of_a_closed_socket_takes_nobody() {
+        let home = tempfile::tempdir().unwrap();
+        let place = home.path().join("sock");
+        let listener = LocalListener::bind(&place).unwrap();
+        let copy = listener.inner.socket.as_fd().try_clone_to_owned().unwrap();
+        ask(&place).await.unwrap();
+        drop(listener);
+        let error = ask(&place).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused, "{error}");
+        drop(copy);
+    }
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
