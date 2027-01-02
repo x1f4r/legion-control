@@ -3,14 +3,15 @@
 
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { canAskAgain, ConfirmButton, Empty, Loading, MachineName, Notice, Output, ProgressBar, UnreadNotice, useAskAgain, useCutOff } from './common.js';
-import { FileName, FileNameList } from './file-name.js';
+import { canAskAgain, ConfirmButton, Empty, Loading, Notice, Output, ProgressBar, UnreadNotice, useAskAgain, useCutOff } from './common.js';
+import { FileName, FileNameList, FileNameSingle, PaneName } from './file-name.js';
 import { keepState, sayLate } from './kept.js';
 import { SplitView } from './split-view.js';
 import {
   combineActivity,
   deviceTransferProblem,
   formatActivityDuration,
+  formatClock,
   formatDeviceTransferTitle,
   formatMoment,
   formatPastLine,
@@ -31,7 +32,7 @@ import {
 import { ACTION_TIMEOUT_MS, callWithTimeout, DETAIL_TIMEOUT_MS, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { plainErrorMessage } from '../lib/errors.js';
 import { baseFileName, revealLabel } from '../lib/files.js';
-import { formatBytes, formatElapsed } from '../lib/format.js';
+import { formatBytes, formatElapsed, joinNames } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { routeHref } from '../lib/route.js';
 import { isSourceGone } from '../lib/share.js';
@@ -349,7 +350,7 @@ export function ActivityDetail({
       ? html`<${Empty} title="This is no longer in the history">${machineName} keeps only its latest activity.<//>`
       : html`<${UnreadNotice} error=${error} onRetry=${() => pollRef.current?.()} alone=${!status} />`;
 
-  if (!status) return html`<div>${notice || html`<${Loading} label="Loading activity" rows=${2} />`}</div>`;
+  if (!status) return html`<div>${notice || html`<${Loading} label="Loading activity" rows=${2} from=${machineName} />`}</div>`;
 
   const job = withCommand(status);
   const isTransfer = status.kind === 'transfer';
@@ -431,7 +432,7 @@ function TransferProgress({ job, active, technical }) {
       ${active ? html`<span>${formatTransferEta(progress.bytes_done, progress.bytes_total, progress.rate)}</span>` : null}
     </p>
     ${active && progress.files_total > 1 && progress.current
-      ? html`<p class="job-current" title=${progress.current}>${technical ? progress.current : baseFileName(progress.current)}</p>`
+      ? html`<${FileNameSingle} as="p" className="job-current" name=${technical ? progress.current : baseFileName(progress.current)} />`
       : null}
   `;
 }
@@ -521,6 +522,7 @@ export function ActivityRow({
   canCancel = false,
   beforeTitle = null,
   afterTitle = null,
+  hasTwin = false,
   onStop,
 }) {
   const active = isActiveJob(job);
@@ -532,6 +534,9 @@ export function ActivityRow({
   const reason = isTransfer && job.state === 'failed' && !technical ? job.error_summary : '';
   const where = includeMachine && job.machine ? (isTransfer ? `From ${job.machine}` : job.machine) : '';
   const sub = active ? where : formatPastLine(job, { includeMachine, technical });
+  // Two that run under one name look different by their time, and are told apart by it when heard too.
+  const started = hasTwin && formatClock(job.created, true);
+  const spoken = started ? `${title}, started ${started}` : title;
 
   async function stop() {
     setStopping(true);
@@ -545,7 +550,7 @@ export function ActivityRow({
         class=${selected ? 'row selected' : 'row'}
         href=${href}
         aria-current=${selected ? 'true' : undefined}
-        aria-label=${[title, live ? '' : word.label, sub, reason].filter(Boolean).join(', ')}
+        aria-label=${[spoken, live ? '' : word.label, sub, reason].filter(Boolean).join(', ')}
         title=${title}
       >
         <span class="body">
@@ -565,7 +570,7 @@ export function ActivityRow({
         ? html`
             <span class="act-ctl">${/* The pane beside it has its Stop. */ selected
               ? null
-              : html`<${ConfirmButton} icon="stop" label="Stop" of=${title} onConfirm=${stop} />`}</span>
+              : html`<${ConfirmButton} icon="stop" label="Stop" of=${spoken} onConfirm=${stop} />`}</span>
           `
         : null}
     </div>
@@ -679,14 +684,13 @@ export function ActivityGroups({
   emptyText = 'Nothing has run yet',
   emptyHint = null,
   emptyAction = null,
+  from = '',
 }) {
-  const groups = useMemo(
-    () => (jobs === null ? null : groupActivity(combineActivity(jobs, deviceTransfers))),
-    [jobs, deviceTransfers],
-  );
+  const groups = useMemo(() => groupActivity(combineActivity(jobs, deviceTransfers)), [jobs, deviceTransfers]);
 
-  if (groups === null) return html`<${Loading} label="Loading activity" />`;
-  if (groups.length === 0) return html`<${Empty} title=${emptyText} action=${emptyAction}>${emptyHint}<//>`;
+  // What this device does itself is known before any machine answers.
+  const waiting = jobs === null ? html`<${Loading} label="Loading activity" from=${from} />` : null;
+  if (groups.length === 0) return waiting || html`<${Empty} title=${emptyText} action=${emptyAction}>${emptyHint}<//>`;
 
   // Names are fitted against their neighbours, so the part that differs stays in sight.
   const nameOf = (item) => {
@@ -733,6 +737,7 @@ export function ActivityGroups({
                     canCancel=${canCancel}
                     beforeTitle=${beforeTitle}
                     afterTitle=${afterTitle}
+                    hasTwin=${isActiveJob(item) && group.items.some((other) => other !== item && nameOf(other) === nameOf(item))}
                     onStop=${onStopJob}
                   />
                 `;
@@ -741,6 +746,7 @@ export function ActivityGroups({
           </div>
         `,
       )}
+      ${waiting}
     </div>
   `;
 }
@@ -758,10 +764,6 @@ function searchText(item, technical) {
     : [friendlyJobName(item), item.machine, jobWord(item, technical).label, technical && item.command];
   const state = isActiveJob(item) ? 'Running' : item.state === 'succeeded' ? 'Finished' : '';
   return [...words, state].filter(Boolean).join(' ').toLowerCase();
-}
-
-function listNames(names) {
-  return names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
 }
 
 export function ActivityView({
@@ -852,7 +854,8 @@ export function ActivityView({
   }, [targetKey, localNode, route.jobId, transferStartSeq]);
 
   // A machine that is still being looked for may have something to add.
-  const isAsking = (snapshot?.machines || []).some((m) => m.asking && !m.unanswered);
+  const asking = (snapshot?.machines || []).filter((m) => m.asking && !m.unanswered).map((m) => m.name);
+  const isAsking = asking.length > 0;
   useEffect(() => {
     if (answered === targetKey && !isAsking) setSettled(true);
   }, [answered, targetKey, isAsking]);
@@ -919,11 +922,8 @@ export function ActivityView({
     selected = (stays && listed.find((job) => jobKey(job) === openedRef.current)) || listed[0] || null;
     openedRef.current = selected ? jobKey(selected) : '';
   }
-  const everything = useMemo(
-    () => (jobs === null ? null : combineActivity(jobs, deviceTransfers)),
-    [jobs, deviceTransfers],
-  );
-  const canFilter = Boolean(filter) || (everything?.length || 0) > FILTER_FROM;
+  const count = (jobs?.length || 0) + deviceTransfers.length;
+  const canFilter = Boolean(filter) || count > FILTER_FROM;
   const needle = canFilter ? filter.trim().toLowerCase() : '';
   const matches = (item) => !needle || searchText(item, technical).includes(needle);
   const shownJobs = useMemo(() => jobs && jobs.filter(matches), [jobs, technical, needle]);
@@ -955,7 +955,7 @@ export function ActivityView({
   useAskAgain(answers[again[0]]?.error, () => load(again));
   const saidWhy = Boolean(useCutOff());
   // Said in place of the list, which the line above asks for again.
-  const nothingCame = silent.length > 0 && silent.length === targetNames.length && !everything?.length;
+  const nothingCame = silent.length > 0 && silent.length === targetNames.length && count === 0;
   const hasOlder = depth < LIST_LIMITS.length - 1 && targetNames.some((name) => answers[name]?.truncated);
   const filterInput = html`
     <input
@@ -1012,9 +1012,10 @@ export function ActivityView({
               onControlTransfer=${handleControlTransfer}
               onOpenTransfer=${onOpenTransfer}
               onShowTransferInFolder=${onShowTransferInFolder}
+              from=${joinNames([...new Set([...targetNames.filter((name) => !answers[name]), ...asking])])}
             />
             ${silent.length > 0 && !saidWhy
-              ? html`<p class="act-silent" role="status">Could not read ${listNames(silent)}, so this may be out of date.</p>`
+              ? html`<p class="act-silent" role="status">Could not read ${joinNames(silent)}, so this may be out of date.</p>`
               : null}
             ${hasOlder
               ? html`
@@ -1042,7 +1043,7 @@ export function ActivityView({
       rightTitle=${selected
         ? html`
             <span class="pane-title-words" data-tauri-drag-region>
-              <span class="pane-title-text" data-tauri-drag-region>${selected.state ? html`<${MachineName} name=${friendlyJobName(selected)} />` : 'Activity'}</span>
+              <${PaneName} name=${selected.state ? friendlyJobName(selected) : 'Activity'} />
               <span class="machine-state" data-tauri-drag-region>${selected.machine}</span>
             </span>
           `

@@ -233,9 +233,8 @@ function ConfirmSheet({ request, technical, onClose, onLateError }) {
                 (j) => html`
                   <div class="row" key=${`${j.machine}:${j.id}`}>
                     <span class="body">
-                      <span class=${technical ? 'title mono' : 'title'}>
-                        ${technical ? j.command || j.name || j.id : friendlyJobName(j)}
-                      </span>
+                      <${FileNameSingle} className=${technical ? 'title mono fn-title' : 'title fn-title'} lines=${technical ? 1 : 2}
+                        name=${technical ? j.command || j.name || j.id : friendlyJobName(j)} />
                       <span class="sub">
                         ${j.created ? `Started ${formatRelativeTime(j.created)}` : 'Running'}
                       </span>

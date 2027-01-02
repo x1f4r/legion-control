@@ -4,6 +4,7 @@
 
 import { html } from '../vendor/preact-htm.js';
 import { parseRoute, scrollPlace } from '../lib/route.js';
+import { PaneName } from './file-name.js';
 import { ScrollContainer } from './scroll-container.js';
 
 export function SplitView({
@@ -78,7 +79,7 @@ export function SplitView({
             ? html`
                 <h2 class="pane-title" data-tauri-drag-region>
                   ${typeof rightTitle === 'string'
-                    ? html`<span class="pane-title-text" title=${rightTitle} data-tauri-drag-region>${rightTitle}</span>`
+                    ? html`<${PaneName} name=${rightTitle} lines=${rightFact ? 1 : 2} />`
                     : rightTitle}
                 </h2>
               `

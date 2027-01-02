@@ -583,17 +583,17 @@ edgeCaseTest(
     const longTitleTruncated = await edgePage.evaluate(() => {
       const el = document.querySelector('.split-right .pane-title-text');
       const fact = document.querySelector('.split-right .split-fact');
-      if (!el || !fact) return null;
+      const lines = [...el.querySelectorAll('.fn-line')];
       return {
-        scrollWidth: el.scrollWidth,
-        clientWidth: el.clientWidth,
+        drawn: lines.map((line) => line.textContent),
+        over: Math.max(...lines.map((line) => line.scrollWidth - line.clientWidth)),
         titleRight: el.getBoundingClientRect().right,
         factLeft: fact.getBoundingClientRect().left,
       };
     });
     assert.ok(
-      longTitleTruncated && longTitleTruncated.scrollWidth > longTitleTruncated.clientWidth,
-      `Expected long folder title to truncate cleanly: ${JSON.stringify(longTitleTruncated)}`,
+      longTitleTruncated.drawn.length === 1 && /^2026.*….*release$/.test(longTitleTruncated.drawn[0]) && longTitleTruncated.over <= 0,
+      `A long folder title keeps to one line and keeps its end: ${JSON.stringify(longTitleTruncated)}`,
     );
     assert.ok(
       longTitleTruncated.titleRight <= longTitleTruncated.factLeft + 0.5,

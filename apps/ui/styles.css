@@ -1050,11 +1050,18 @@ textarea {
   text-wrap: balance;
 }
 
-/* A folder's name keeps to one line, so that no folder and no note moves the list. */
-.split-title:has(> .split-fact, > .file-note) .pane-title-text {
+.pane-title-text:has(> .fn-slot) {
   display: block;
-  text-overflow: ellipsis;
+}
+
+/* A fitted name asks for the width of the whole one: what it is cut to depends on what it gets. */
+.pane-title-text > .fn-slot::before {
+  content: attr(title);
+  display: block;
+  height: 0;
+  padding-inline-end: 2px;
   white-space: nowrap;
+  visibility: hidden;
 }
 
 .pane-title .dot,
@@ -1610,9 +1617,6 @@ button.row:active {
 
 .job-head .job-current {
   font-size: var(--text-sub);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* A row that slides aside for its actions. The actions wait past its edge and move with it. */
@@ -3103,7 +3107,7 @@ input[type="search"]::-webkit-search-cancel-button {
   height: 1px;
   clip-path: inset(50%);
 }
-:is(.file-note, .pane-title) .host-name {
+.file-note .host-name {
   display: inline;
   white-space: normal;
 }
