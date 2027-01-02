@@ -536,7 +536,7 @@ impl Filter {
             return Vec::new();
         };
         let mut kept = Vec::new();
-        if !has_question(rest) {
+        if !rest.contains(&b'?') {
             return kept;
         }
         // The answer ends as the question does.
@@ -556,7 +556,7 @@ impl Filter {
                     let Some(index) = sequence::decimal(index).filter(|index| *index < 256) else {
                         continue;
                     };
-                    if !color.starts_with(b"?") {
+                    if !color.contains(&b'?') {
                         others.push(pair.join(&b';'));
                     } else if number == 4 && *color == b"?" {
                         let color = text_of(self.palette(index as u16, screen));
@@ -574,14 +574,14 @@ impl Filter {
                         if let Some(color) = self.color(number as u16, screen) {
                             put(&format!("\x1b]{number};{}{close}", text_of(color)), answers);
                         }
-                    } else if !part.is_empty() && !part.starts_with(b"?") {
+                    } else if !part.is_empty() && !part.contains(&b'?') {
                         keep(&[format!("{number};").as_bytes(), part].concat());
                     }
                 }
             }
             // What is on a viewer's clipboard is none of the program's business. An empty answer
             // says so at once; without one it would wait.
-            52 => {
+            52 if has_question(rest) => {
                 let which: String = sequence::first_part(rest)
                     .0
                     .iter()
@@ -933,8 +933,9 @@ fn osc_sense(body: &[u8], text: &[u8], open: Sense) -> Sense {
         83 | 5379..=5383 => Sense::Asks,
         52 if has_question(rest) || !body.is_ascii() => Sense::Asks,
         52 => Sense::Clipboard,
-        // Kitty reads the numbers of those that set a colour back in the same way.
-        4 | 5 | 10..=19 | 104..=119 | 7704 if strange || has_question(rest) => Sense::Asks,
+        // Kitty reads the numbers of those that set a colour back in the same way. PuTTY does not
+        // look at the character before the question mark, and no colour has one in it.
+        4 | 5 | 10..=19 | 104..=119 | 7704 if strange || rest.contains(&b'?') => Sense::Asks,
         4 | 5 | 10..=19 | 104..=119 | 7704 => open,
         // Kitty answers a name that it does not know, too.
         21 if rest.split(|&byte| byte == b';').any(|one| !sets_color(one)) => Sense::Asks,
@@ -1147,7 +1148,7 @@ mod tests {
     const FRONT: &[u8] = b"\x1b[3;5Hab";
     const BEHIND: &[u8] = b"cd\x1b[1m";
 
-    const QUESTIONS: [(&str, &str); 180] = [
+    const QUESTIONS: [(&str, &str); 185] = [
         // Where the cursor is, and whether all is well.
         ("\x1b[6n", "\x1b[3;7R"),
         ("\u{9b}6n", "\x1b[3;7R"),
@@ -1309,6 +1310,12 @@ mod tests {
         ("\x1b[*x", ""),
         ("\x1b]110;#111;?\x1b\\", ""),
         ("\x1b]117;?\x07", ""),
+        // PuTTY does not look at the character in front of the question mark.
+        ("\x1b]4;a?\x07", ""),
+        ("\x1b]4; ?\x1b\\", ""),
+        ("\x1b]4;1;#?\x07", ""),
+        ("\x1b]11; ?\x1b\\", ""),
+        ("\x1b]104;a?\x07", ""),
         ("\x1b[>6n", ""),
         ("\x1b[!c", ""),
         ("\x1b[>4$p", ""),
@@ -1643,6 +1650,8 @@ mod tests {
             ("\x1b]4;1;#111;2;?;3;#333\x07", "\x1b]4;1;#111;3;#333\x07"),
             ("\x1b]10;#111;?\x1b\\", "\x1b]10;#111\x1b\\"),
             ("\x1b]10;?;#222\x1b\\", "\x1b]11;#222\x1b\\"),
+            ("\x1b]4;1;#111;2;a?\x07", "\x1b]4;1;#111\x07"),
+            ("\x1b]10;#111; ?\x07", "\x1b]10;#111\x07"),
             ("\x1b[?2048;2004h", "\x1b[?2004h"),
             ("\x1b[?25;2048;7l", "\x1b[?25;7l"),
             ("\x1b[\n6n", "\n"),

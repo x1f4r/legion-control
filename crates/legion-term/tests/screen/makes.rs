@@ -33,7 +33,7 @@ const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
 
 pub type Reader = fn(&[u8]) -> Vec<Read>;
-pub const MAKES: [(&str, Reader); 7] = [
+pub const MAKES: [(&str, Reader); 8] = [
     ("kitty", kitty),
     ("xterm", xterm),
     ("xterm.js", xterm_js),
@@ -41,6 +41,7 @@ pub const MAKES: [(&str, Reader); 7] = [
     ("urxvt", urxvt),
     ("ghostty", ghostty),
     ("mlterm", mlterm),
+    ("putty", putty),
 ];
 
 pub fn does(reader: Reader, bytes: &[u8]) -> Vec<Does> {
@@ -345,6 +346,155 @@ fn ghostty(bytes: &[u8]) -> Vec<Read> {
         }
     }
     all
+}
+
+/// Where PuTTY is.
+#[derive(Clone, Copy)]
+enum Spot {
+    Ground,
+    Escape,
+    Between,
+    Csi,
+    /// In the numbers in front of a text.
+    Numbers,
+    /// In the seven digits of a colour, of which so many have come.
+    Palette(u8),
+    Text,
+    /// In a text, behind a byte that may begin its end.
+    Lead,
+    TextEscape,
+}
+
+/// Nothing cancels a sequence in PuTTY. Before a text begins it obeys all control characters, also
+/// those of the second set as single bytes. And it forgets the character that ends the numbers in
+/// front of a text, whatever that is.
+fn putty(bytes: &[u8]) -> Vec<Read> {
+    let (mut all, mut spot) = (Vec::new(), Spot::Ground);
+    let (mut numbers, mut text, mut is_osc) = (vec![0u32], Vec::new(), true);
+    for &byte in bytes {
+        let mut byte = byte;
+        let obeys = matches!(
+            spot,
+            Spot::Escape | Spot::Between | Spot::Csi | Spot::Numbers
+        );
+        if obeys && (0x80..0xa0).contains(&byte) {
+            if byte == 0x9a {
+                continue;
+            }
+            (spot, byte) = (Spot::Escape, byte - 0x40);
+        }
+        let ends = matches!(
+            (spot, byte),
+            (Spot::Numbers | Spot::Text, BEL) | (Spot::TextEscape, b'\\') | (Spot::Lead, 0x9c)
+        );
+        if ends {
+            let text = text.split(|&byte| byte == 0).next();
+            // It has 262 colours, and answers for no other number.
+            if is_osc
+                && numbers[0] == 4
+                && text == Some(b"?")
+                && numbers.get(1).is_none_or(|&color| color < 262)
+            {
+                all.push(Read::Osc(4, "?".to_string()));
+            }
+            spot = Spot::Ground;
+            continue;
+        }
+        spot = match (spot, byte) {
+            (Spot::Numbers | Spot::Text, ESC) => Spot::TextEscape,
+            (Spot::Ground | Spot::Escape | Spot::Between | Spot::Csi, ESC) => Spot::Escape,
+            (
+                Spot::Ground | Spot::Escape | Spot::Between | Spot::Csi | Spot::Numbers,
+                0..=0x1f | 0x7f,
+            )
+            | (Spot::Ground, _) => spot,
+            (Spot::TextEscape, b' '..=b'/') => spot,
+            (Spot::Escape, b' '..=b'/') => Spot::Between,
+            (Spot::Escape | Spot::TextEscape, b'[') => {
+                text.clear();
+                Spot::Csi
+            }
+            (Spot::Escape | Spot::TextEscape, b']' | b'X' | b'^' | b'_') => {
+                (numbers, is_osc) = (vec![0], byte == b']');
+                text.clear();
+                Spot::Numbers
+            }
+            (Spot::Escape | Spot::TextEscape, b'Z') => {
+                all.push(Read::Who);
+                Spot::Ground
+            }
+            (Spot::Csi, b' '..=b'?') => {
+                text.push(byte);
+                spot
+            }
+            (Spot::Csi, _) => {
+                all.extend(putty_csi(&text, byte));
+                Spot::Ground
+            }
+            (Spot::Numbers, b'P') => Spot::Palette(0),
+            (Spot::Numbers, b'0'..=b'9') => {
+                let number = numbers.last_mut().unwrap();
+                *number = number
+                    .saturating_mul(10)
+                    .saturating_add(u32::from(byte - b'0'));
+                spot
+            }
+            (Spot::Numbers, b';') if numbers == [4] => {
+                numbers.push(0);
+                spot
+            }
+            (Spot::Numbers, b'L') if numbers == [2] => {
+                numbers = vec![1];
+                spot
+            }
+            // The first one counts up to 21, which is the name of the colour.
+            (Spot::Palette(0), b'0'..=b'9' | b'A'..=b'L' | b'a'..=b'l') => Spot::Palette(1),
+            (Spot::Palette(count @ 1..6), _) if byte.is_ascii_hexdigit() => {
+                Spot::Palette(count + 1)
+            }
+            (Spot::Numbers | Spot::Text, 0xc2) => Spot::Lead,
+            (Spot::Numbers, _) if byte != b'R' => Spot::Text,
+            (Spot::Text, _) if !b"\r\n".contains(&byte) => {
+                text.push(byte);
+                spot
+            }
+            (Spot::Lead, _) => {
+                text.extend([0xc2, byte]);
+                Spot::Text
+            }
+            _ => Spot::Ground,
+        };
+    }
+    all
+}
+
+/// Not more than one character may stand beside the numbers.
+fn putty_csi(body: &[u8], last: u8) -> Option<Read> {
+    let (numbers, others): (Vec<u8>, Vec<u8>) = body
+        .iter()
+        .partition(|byte| byte.is_ascii_digit() || **byte == b';');
+    let (mark, between) = match others[..] {
+        [] => (0, vec![]),
+        [mark @ b'<'..=b'?'] => (mark, vec![]),
+        [one @ b' '..=b'/'] => (0, vec![one]),
+        _ => return None,
+    };
+    let numbers = numbers.split(|&byte| byte == b';').map(|digits| {
+        digits.iter().fold(0u64, |number, digit| {
+            (number * 10 + u64::from(digit - b'0')).min(u32::MAX.into())
+        })
+    });
+    Some(Read::Csi {
+        mark,
+        between,
+        last,
+        // Who it is, it says to every number.
+        numbers: if last == b'c' && mark != b'?' {
+            vec![0]
+        } else {
+            numbers.collect()
+        },
+    })
 }
 
 /// It reads on through whatever does not belong, and a sequence inside of another one first.

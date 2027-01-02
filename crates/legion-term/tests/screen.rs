@@ -665,7 +665,7 @@ fn output_that_means_harm_is_taken_for_what_it_is() {
 /// question in what passes, nor a text for the clipboard that was not named.
 #[test]
 fn no_terminal_of_another_make_answers_what_passes() {
-    const BITS: [&[u8]; 130] = [
+    const BITS: [&[u8]; 133] = [
         b"\x1b",
         b"[",
         b"]",
@@ -797,6 +797,9 @@ fn no_terminal_of_another_make_answers_what_passes() {
         b"a=T,",
         b",",
         b"\x18B00",
+        b"4;a?",
+        b"4; ",
+        b"]P0000000",
     ];
     let _turn = alone();
     let mut chance = Chance(4_711);
@@ -866,20 +869,23 @@ fn terminals_of_other_makes_read_in_their_own_ways() {
         (b"\xc2\x9b6n", "xterm.js st"),
         (b"\x1b[?:2048h", "kitty urxvt ghostty"),
         (b"\x1b[\n>18t", "urxvt"),
-        (b"\x1b[6$n", "kitty xterm xterm.js st urxvt ghostty mlterm"),
-        (b"\x1b[1$8t", "urxvt"),
-        (b"\x1b[\x186n", "st urxvt mlterm"),
-        (b"\x1b[6\x18n", "urxvt mlterm"),
+        (
+            b"\x1b[6$n",
+            "kitty xterm xterm.js st urxvt ghostty mlterm putty",
+        ),
+        (b"\x1b[1$8t", "urxvt putty"),
+        (b"\x1b[\x186n", "st urxvt mlterm putty"),
+        (b"\x1b[6\x18n", "urxvt mlterm putty"),
         (b"\x1b[6 $n", "xterm xterm.js st urxvt mlterm"),
         (b"\x1b[6\x1b7n", "urxvt"),
-        (b"\x1b\x18[6n", "st mlterm"),
+        (b"\x1b\x18[6n", "st mlterm putty"),
         (
             b"\x1b[?2048;1h",
-            "kitty xterm xterm.js st urxvt ghostty mlterm",
+            "kitty xterm xterm.js st urxvt ghostty mlterm putty",
         ),
         (
             b"\x1b[65536h",
-            "kitty xterm xterm.js st urxvt ghostty mlterm",
+            "kitty xterm xterm.js st urxvt ghostty mlterm putty",
         ),
         (b"\x1bP$qm\x07", "kitty"),
         (b"\x1bP1$qm\x1b\\", "xterm xterm.js st ghostty mlterm"),
@@ -894,7 +900,7 @@ fn terminals_of_other_makes_read_in_their_own_ways() {
         // Single bytes of the second set, by themselves and inside of letters.
         (b"\x1bPz\x9b6n\x1b\\", "ghostty"),
         (b"\x1b_z\xe4\xb8\x9b6n\x1b\\", "ghostty"),
-        (b"\x1b[1\x9b6n", "ghostty"),
+        (b"\x1b[1\x9b6n", "ghostty putty"),
         (b"\x90$qm\x1b\\", "mlterm"),
         (b"\x9b6n", ""),
         (b"\x1b]2;\xe4\xb8\x9b6n\x07", ""),
@@ -914,8 +920,24 @@ fn terminals_of_other_makes_read_in_their_own_ways() {
             "kitty xterm xterm.js st ghostty mlterm",
         ),
         (b"\x1b_Gi=1,q=2;AAAA\x1b\\", ""),
-        (b"\x1b[<0c", "kitty xterm xterm.js st urxvt ghostty mlterm"),
-        (b"\x1b[?6p", "kitty xterm xterm.js st urxvt ghostty mlterm"),
+        (
+            b"\x1b[<0c",
+            "kitty xterm xterm.js st urxvt ghostty mlterm putty",
+        ),
+        (
+            b"\x1b[?6p",
+            "kitty xterm xterm.js st urxvt ghostty mlterm putty",
+        ),
+        // The character before the question mark is lost, but only behind the first number.
+        (b"\x1b]4;a?\x07", "putty"),
+        (b"\x1b]4; ?\x1b\\", "putty"),
+        (b"\x1b]4;1;a?\x07", ""),
+        (b"\x1b]5;a?\x07", ""),
+        (b"\x1b]4;1\x1a;?\x1b(\\", "putty"),
+        (
+            b"\x1b]P000000\x1b[5n\x07",
+            "xterm xterm.js st urxvt ghostty mlterm",
+        ),
         (
             b"\x1b]2;?\x07\x1b]99;;p=?\x07\x1b[31mtext\x1b_Ga=T,q=2;AA\x1b\\",
             "",
