@@ -273,6 +273,7 @@ export function FileNameList({
       if (!item || !item.el || !item.el.isConnected) continue;
       const rawWidth = item.el.getBoundingClientRect().width;
       if (!(rawWidth > 1)) continue;
+      item.width = rawWidth;
       // Leave a 1px safety cushion so subpixel rounding between canvas and DOM never triggers an
       // extra wrap.
       const width = Math.max(1, Math.floor(rawWidth) - 1);
