@@ -139,6 +139,43 @@ async fn a_refusal_says_that_nothing_ran() {
 }
 
 #[tokio::test]
+async fn a_clean_end_in_place_of_an_answer_says_that_nothing_ran() {
+    // A program that ends by itself has answered everything it took, so the rest it never saw.
+    for before in [vec![], vec![Frame::new(tag::DATA, &b"{}\n"[..])]] {
+        for (gather, code, nothing) in [
+            (Gather::Line, 0, true),
+            (Gather::Line, 1, false),
+            (Gather::Line, -1, false),
+            (Gather::Block, 0, false),
+            (Gather::Block, 1, false),
+        ] {
+            let ((mut reader, mut writer, end_of), mut far) = pair(gather);
+            writer.write_all(b"{\"id\":1}\n").await.unwrap();
+            writer.flush().await.unwrap();
+            let mut frames = before.clone();
+            frames.push(end(code));
+            far.out.send_all(frames).await.unwrap();
+            far.out.finish().await.unwrap();
+            let mut all = Vec::new();
+            reader.read_to_end(&mut all).await.unwrap();
+            // Whoever sees the end of the data knows it already.
+            let said = end_of.nothing_ran();
+            assert_eq!(said.is_some(), nothing, "{gather:?} {code}");
+            assert_eq!(end_of.finished().await, End::Clean { code });
+            if let Some(error) = said {
+                assert_eq!(error.code, ErrorCode::Unreachable);
+                assert!(error.hint.is_some());
+            }
+        }
+    }
+    // An end that only broke off is none, whatever came before it.
+    let ((_reader, _writer, end_of), far) = pair(Gather::Line);
+    drop(far);
+    assert!(matches!(end_of.finished().await, End::Cut(_)));
+    assert_eq!(end_of.nothing_ran(), None);
+}
+
+#[tokio::test]
 async fn a_refusal_is_heard_while_a_long_request_is_still_written() {
     let ((mut reader, mut writer, end_of), far) = pair_with(Gather::Line, Zip::Off);
     let writing = tokio::spawn(async move {
