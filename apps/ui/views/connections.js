@@ -3,7 +3,7 @@
 // machine, a device or an invite is on its own page.
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
-import { CodeText, CutOff, Loading, MachineName, Notice, PassingNote, SwipeRow, UnreadNotice, useCutOff } from './common.js';
+import { CodeText, CutOff, Loading, Notice, PassingNote, SwipeRow, UnreadNotice, useCutOff } from './common.js';
 import { FileNameSingle } from './file-name.js';
 import {
   Facts,
@@ -685,7 +685,7 @@ function MachineRow({ entry, first, reach, disagreement, technical, busy, onForg
   const row = html`
     <${ValueRow}
       href=${subHref('node', entry.node)}
-      title=${html`<${MachineName} name=${entry.node} />`}
+      title=${html`<bdi>${entry.node}</bdi>`}
       value=${technical && !warn ? `${value}, ${entry.role || 'unknown role'}` : value}
       warn=${warn}
       lead=${html`

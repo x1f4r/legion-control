@@ -70,7 +70,7 @@ import {
 import { routeHref } from '../lib/route.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { thumbCacheKey } from '../lib/thumb-cache.js';
-import { canAskAgain, Empty, Loading, MachineAway, MachineName, Notice, OlderMachineNote, ProgressBar, SwipeRow, UnreadNotice, useAskAgain } from './common.js';
+import { canAskAgain, Empty, Loading, MachineAway, Notice, OlderMachineNote, ProgressBar, SwipeRow, UnreadNotice, useAskAgain } from './common.js';
 import {
   FolderMoreSheet,
   GoToFolderSheet,
@@ -2075,15 +2075,10 @@ export function FilesHome({
                     }}
                   >
                     <${EntryThumb} entry=${{ ...item, name: label }} thumbUrl=${thumbUrl} />
-                    <${FileName}
-                      as="strong"
-                      name=${label}
-                      before=${prevLabel}
-                      after=${nextLabel}
-                      lines=${2}
-                      titleOnHover=${false}
-                    />
-                    <span class="tile-where">${shortName(where)}</span>
+                    <span class="row-pair">
+                      <strong><${FileName} name=${label} before=${prevLabel} after=${nextLabel} lines=${2} /></strong>
+                      <span><${FileName} className="tile-where" name=${where} lines=${2} dim=${false} /></span>
+                    </span>
                   </a>
                 `;
               })}
@@ -2157,7 +2152,7 @@ export function FilesHome({
               <span class=${machineDot({ ...m, busy: false })} aria-hidden="true"></span>
               <span class="row-pair">
                 <span>
-                  <span class="title"><${MachineName} name=${m.name} /></span>
+                  <span class="title"><bdi>${m.name}</bdi></span>
                   ${m.isLocalComputer && m.name !== PENDING_LOCAL_MACHINE_NAME
                     ? html`<span class="sub">This computer</span>`
                     : null}

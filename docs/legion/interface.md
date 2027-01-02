@@ -32,7 +32,9 @@ It is quiet: a screen shows the thing it is about, and the chrome stays out of t
 - **A control shows its edge.** The outline of a field, radio, checkbox or switch that is not chosen is
   `--control`, 3:1 on every ground. Lines that only decorate stay quieter.
 - **A name that is cut keeps its end,** because that is where machines and files differ, and has its
-  full text as `title`.
+  full text as `title`. The name of a machine, token or project has at most 64 characters: in lists,
+  sentences and buttons it is never cut and takes the lines it needs. What a row is about comes
+  before where it is, and the second goes below when both do not fit.
 - **Radii step with size:** 8 for controls and rows, 12 for groups, 20 for sheets.
 - **Motion answers the person.** Presses answer at once, sheets and menus take 220 ms or less, and
   nothing moves on its own except a live value. Under reduced motion nothing moves.

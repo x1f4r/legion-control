@@ -7,7 +7,7 @@ import { formatMachineStatusPhrase } from '../lib/activity.js';
 import { machineDot } from '../lib/fleet.js';
 import { routeHref } from '../lib/route.js';
 import { mayWake } from '../lib/wake.js';
-import { CutOff, MachineName, Notice, useCutOff } from './common.js';
+import { CutOff, Notice, useCutOff } from './common.js';
 import { JumpPage } from './jump.js';
 import { TAB_LABELS } from './machine.js';
 import { NoTools, ToolDetail, ToolsView } from './tools.js';
@@ -25,7 +25,7 @@ function MachinePicker({ machines, hrefFor = null, onPick, emptyText }) {
             aria-hidden="true"
           ></span>
           <span class="body">
-            <span class="title"><${MachineName} name=${m.name} /></span>
+            <span class="title"><bdi>${m.name}</bdi></span>
             <span class="sub">${formatMachineStatusPhrase(m)}</span>
           </span>
         `;

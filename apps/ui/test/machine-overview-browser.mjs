@@ -779,7 +779,7 @@ for (const viewport of [DESKTOP, PHONE]) {
 }
 
 for (const viewport of [DESKTOP, PHONE]) {
-  overviewTest(`a long program name gives way to its count at ${viewport.width}`, async ({ url, browser, tracker, errors }) => {
+  overviewTest(`a long program name is read whole, with its count, at ${viewport.width}`, async ({ url, browser, tracker, errors }) => {
     const { ctx, page } = await openPage(browser, tracker, errors, { viewport });
     await page.goto(`${url}/?mock=longnames#/machines/studio-rendering-workstation-north-01`, {
       waitUntil: 'domcontentloaded',
@@ -787,22 +787,17 @@ for (const viewport of [DESKTOP, PHONE]) {
     const row = page.locator('button.ov-prog', { hasText: 'cycles-render-worker' });
     await tracker.waitForLocator(row, 'long program row');
     const fit = await row.evaluate((el) => {
-      const name = el.querySelector('.proc-name .host-name');
-      const start = name.firstElementChild;
-      const count = el.querySelector('.proc-count');
-      const title = el.querySelector('.proc-title').getBoundingClientRect();
-      const box = count.getBoundingClientRect();
+      const title = el.querySelector('.title');
+      const box = title.getBoundingClientRect();
+      const count = el.querySelector('.proc-count').getBoundingClientRect();
       return {
-        cut: start.scrollWidth > start.clientWidth,
-        endInside: name.getBoundingClientRect().right <= box.left,
-        countText: count.textContent,
-        countWidth: box.width,
-        countInside: box.left >= title.left - 0.5 && box.right <= title.right + 0.5,
+        text: title.textContent,
+        hidden: [title.scrollWidth - title.clientWidth, title.scrollHeight - title.clientHeight],
+        countInside: count.width > 10 && count.right <= box.right + 0.5 && count.bottom <= box.bottom + 2,
       };
     });
-    assert.ok(fit.cut && fit.endInside, `the long name is cut before its end: ${JSON.stringify(fit)}`);
-    assert.equal(fit.countText, '× 12');
-    assert.ok(fit.countWidth > 10 && fit.countInside, `the count stays whole and visible: ${JSON.stringify(fit)}`);
+    assert.equal(fit.text, 'cycles-render-worker-for-the-north-studio-scene × 12');
+    assert.ok(Math.max(...fit.hidden) <= 1 && fit.countInside, `nothing of it is cut: ${JSON.stringify(fit)}`);
 
     await row.click();
     const heading = page.locator('.sheet h2');

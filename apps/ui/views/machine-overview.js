@@ -4,7 +4,7 @@
 // after three quiet minutes, and nothing after fifteen until the next click, key or touch.
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { Choices, MachineName, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace, UnreadNotice, useCutOff } from './common.js';
+import { Choices, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace, UnreadNotice, useCutOff } from './common.js';
 import { ActivityRow, jobTitle, stoppingJob, useAction } from './activity.js';
 import { useLastSaid, useSending } from './kept.js';
 import { formatFriendlyRelativeTime } from '../lib/activity.js';
@@ -534,9 +534,9 @@ function AllProgramsSheet({ procs, limit, sys, sort, sorts, onSort, onOpen, onCl
                   <button type="button" class="row" key=${programKey(prog)} onClick=${() => onOpen(prog)}>
                     <span class="row-pair">
                       <span class="body">
-                        <span class="title proc-title">
-                          <span class="proc-name" title=${prog.name}><${MachineName} name=${prog.name} /></span>
-                          ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
+                        <span class="title">
+                          <bdi>${prog.name}</bdi>
+                          ${prog.count > 1 ? html` <span class="proc-count">× ${prog.count}</span>` : null}
                         </span>
                       </span>
                       <span class="ov-figure">${programFigure(prog, sort)}</span>
@@ -722,18 +722,20 @@ function ProgramRow({ prog, cols, sort, canSwipeStop, leaving, onOpen }) {
     >
       <span class="row-pair">
         <span class="body">
-          <span class="title proc-title">
-            <span class="proc-name" title=${prog.name}><${MachineName} name=${prog.name} /></span>
-            ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
+          <span class="title">
+            <bdi>${prog.name}</bdi>
+            ${prog.count > 1 ? html` <span class="proc-count">× ${prog.count}</span>` : null}
           </span>
         </span>
         <span class="ov-figure">${prog.primaryText}</span>
       </span>
-      ${cols.map(
-        (col) => html`
-          <span class=${col === sort ? 'ov-cell sorted' : 'ov-cell'} key=${col} data-col=${col}>${cells[col] ?? ''}</span>
-        `,
-      )}
+      <span class="ov-cells">
+        ${cols.map(
+          (col) => html`
+            <span class=${col === sort ? 'ov-cell sorted' : 'ov-cell'} key=${col} data-col=${col}>${cells[col] ?? ''}</span>
+          `,
+        )}
+      </span>
       <span class="chev" aria-hidden="true">›</span>
     </button>
   `;

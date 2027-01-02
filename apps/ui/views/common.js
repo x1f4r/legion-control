@@ -770,24 +770,23 @@ export function Choices({ options, value, onChange, onPick = onChange, ...group 
   `;
 }
 
-// ── Menu ─────────────────────────────────────────────────────────────────────────────────────
-
-// Keep the distinguishing suffix visible when a host name needs an ellipsis.
-/** A name as it is read: one written from the right is cut at its own end, on the left. */
-function readable(name) {
-  return /[\u0590-\u08ff\ufb1d-\ufefc]/.test(name) ? html`<bdi class="rtl-name" title=${name}>${name}</bdi>` : name;
-}
-
-export function MachineName({ name }) {
-  const chars = Array.from(name);
-  // Letters that join cannot be split in two boxes.
-  const whole = readable(name);
-  if (whole !== name) return whole;
-  if (chars.length <= 10) return name;
+/**
+ * One of several names, in a field. `options`: `{ value, label }`. A browser cuts the end of the one that
+ * is chosen, where names differ. So it is drawn over the field, and cut in its middle.
+ */
+export function Select({ options, value, onChange, ...field }) {
+  const chosen = (options.find((o) => o.value === value) || options[0])?.label;
   return html`
-    <bdi class="host-name" title=${name}><span>${chars.slice(0, -5).join('')}</span>${chars.slice(-5).join('')}</bdi>
+    <div class="select" title=${chosen}>
+      <select ...${field} value=${value} onChange=${(e) => onChange(e.currentTarget.value)}>
+        ${options.map((o) => html`<option key=${o.value} value=${o.value}>${o.label}</option>`)}
+      </select>
+      <span aria-hidden="true"><${FileNameSingle} name=${chosen} peers=${options.map((o) => o.label)} titleOnHover=${false} /></span>
+    </div>
   `;
 }
+
+// ── Menu ─────────────────────────────────────────────────────────────────────────────────────
 
 let sheetSequence = 0;
 

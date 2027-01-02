@@ -170,8 +170,8 @@ test('cleanOutput shows what a terminal would have been left showing', () => {
 test('shortName keeps both ends of a name that is too long for a sentence', () => {
   assert.equal(shortName(null), '');
   assert.equal(shortName('tower'), 'tower');
-  assert.equal(shortName('a'.repeat(48)), 'a'.repeat(48));
+  assert.equal(shortName('a'.repeat(64)), 'a'.repeat(64));
   const cut = shortName(`${'a'.repeat(190)}north-tower`);
-  assert.equal(Array.from(cut).length, 48);
+  assert.equal(Array.from(cut).length, 64);
   assert.match(cut, /^a+…a+north-tower$/);
 });

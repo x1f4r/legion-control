@@ -540,10 +540,12 @@ export function FileNameList({
 
 // ── FileName (list item name) & FileNameSingle (standalone header/viewer title) ──────────────
 
+/** `peers`: outside a list, the names this one must not be taken for. */
 export function FileName({
   name,
   before = null,
   after = null,
+  peers = null,
   lines = undefined,
   dim = undefined,
   highlight = '',
@@ -615,6 +617,7 @@ export function FileName({
       const measure = createFontMeasurer(spec.font, spec.letterSpacing);
       const { result: next } = cachedFitName(fullName, before, after, measure, width, lines ?? 2, {
         dim: dim ?? true,
+        peers,
         fontKey: `${spec.font}|${spec.letterSpacing}`,
       });
       setResult(next);
@@ -642,7 +645,7 @@ export function FileName({
       if (ro) ro.disconnect();
       unsubFont();
     };
-  }, [listApi, fullName, before, after, lines, dim, className]);
+  }, [listApi, fullName, before, after, peers?.join('\n'), lines, dim, className]);
 
   const cls = ['fn-slot', className].filter(Boolean).join(' ');
   return html`

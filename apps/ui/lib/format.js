@@ -260,10 +260,11 @@ export function cleanOutput(text) {
 }
 
 /**
- * A name as part of a sentence, a line of facts or a button. One of 200 characters would be all there
- * is to see, so a longer one than `most` is cut in its middle: its end is what tells it from others.
+ * A name as part of a sentence, a line of facts or a button. No machine, token or project has one of
+ * more than 64 characters, and two of them never read the same. A longer one of something else would be
+ * all there is to see, so it is cut in its middle: its end is what tells it from others.
  */
-export function shortName(name, most = 48) {
+export function shortName(name, most = 64) {
   const letters = Array.from(String(name ?? ''));
   if (letters.length <= most) return letters.join('');
   const end = Math.floor(most * 0.45);

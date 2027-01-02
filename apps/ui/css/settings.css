@@ -227,10 +227,11 @@
   color: var(--dim);
 }
 
-/* A machine's name fills the width and never asks for more. */
-.facts dt > .fn-slot {
-  width: 0;
-  min-width: 100%;
+/* A machine's name takes the width it needs. */
+.facts dt:has(> bdi) {
+  width: auto;
+  min-width: max(92px, 34% - 4px);
+  overflow-wrap: anywhere;
 }
 
 /* Beside its name, or below it where large text leaves too little room there. */

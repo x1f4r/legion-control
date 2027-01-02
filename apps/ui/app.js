@@ -89,7 +89,7 @@ import { createWakeController, mayWake, setDefaultWakeController } from './lib/w
 import { ActionsView, FilesDock, FilesView, FilesViewer, loadOtherViews, ManageScreen, SettingsView } from './lazy.js';
 import { createLink } from './link/index.js';
 import { ActivityView } from './views/activity.js';
-import { CutOff, CutOffContext, MachineName, Notice, Sheet, useAskAgain, WakeSheet } from './views/common.js';
+import { CutOff, CutOffContext, Notice, Sheet, useAskAgain, WakeSheet } from './views/common.js';
 import { FileNameSingle } from './views/file-name.js';
 import { sayLate, useSending } from './views/kept.js';
 import { CommandComposer, hasCommandLine, mayCommand } from './views/command.js';
@@ -3212,7 +3212,7 @@ function App() {
                     title=${transferSummary ? visibleToast.message : undefined}
                     onClick=${clearToast}
                   >
-                    ${transferSummary && html`<b aria-hidden="true"><${MachineName} name=${transferSummary} /></b>`}
+                    ${transferSummary && html`<b aria-hidden="true">${transferSummary}</b>`}
                     ${visibleToast.actionLabel}
                   </a>
                 `
