@@ -132,7 +132,7 @@ export function PowerMenu({ machine, link, allowedSet, whoami, technical, wakePe
     { allowedSet, whoami, technical, wakePending },
   );
   const refused = items.filter((c) => c.reason);
-  const reasons = [...new Set(refused.map((c) => c.reason))];
+  const reasons = [...new Set(refused.map((c) => c.reason.replace(/\.$/, '')))];
   const pendingText = pending
     ? formatPendingPower(pending, { fetchedAt: power?.at, nowMs: Date.now() })
     : null;
