@@ -1090,7 +1090,8 @@ export function stopSnapshot(program) {
 
 /** The confirm step's sentence and button for stopping one program or a group of them. */
 export function stopConfirmText(program, machineName) {
-  const [name, machine] = [program.name, machineName].map((each) => shortName(each));
+  const name = shortName(program.name);
+  const machine = shortName(machineName);
   const count = Number.isFinite(program?.count) && program.count > 1 ? program.count : 1;
   const targeted = Array.isArray(program?.targets) ? program.targets.length : count;
   if (targeted < count) {

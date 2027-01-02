@@ -230,7 +230,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                       <div class=${working || front.length > 0 ? 'row item-row item-wrap' : 'row item-row'}>
                         <span class="body">
                           <${FileNameSingle} className="title fn-title" name=${p.name} lines=${2} />
-                          <span class="sub">${working ? busy.doing : projectFacts(p)}</span>
+                          <span class="sub" title=${p.path}>${working ? busy.doing : projectFacts(p)}</span>
                         </span>
                         <span class="item-actions">
                           ${working

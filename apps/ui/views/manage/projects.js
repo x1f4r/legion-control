@@ -148,7 +148,7 @@ export function AddProjectScreen(props) {
                     <div key=${p.path} class="row">
                       <span class="body">
                         <${FileNameSingle} className="title fn-title" name=${p.name} lines=${2} />
-                        <span class="sub"><bdi>${shortName(p.path, LONG_LINE)}</bdi></span>
+                        <span class="sub"><bdi title=${p.path}>${shortName(p.path, LONG_LINE)}</bdi></span>
                       </span>
                       ${mayAdd
                         ? html`<button type="button" class="btn small" disabled=${looking || adding !== null || !list} aria-busy=${adding === p.path ? 'true' : undefined} aria-label=${`Add ${p.name}`} onClick=${() => add([p])}>
@@ -181,7 +181,7 @@ export function AddProjectScreen(props) {
                   <div key=${p.name} class="row">
                     <span class="body">
                       <${FileNameSingle} className="title fn-title" name=${p.name} lines=${2} />
-                      <span class="sub"><bdi>${shortName(p.path, LONG_LINE)}</bdi></span>
+                      <span class="sub"><bdi title=${p.path}>${shortName(p.path, LONG_LINE)}</bdi></span>
                     </span>
                     ${mayUse(props, machine, 'proj.remove')
                       ? html`<button type="button" class="btn small" disabled=${Boolean(changing(machine, `project ${p.name}`))} aria-label=${`Forget ${p.name}`} onClick=${() => remove(p)}>Forget</button>`

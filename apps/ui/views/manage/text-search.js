@@ -120,7 +120,7 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
         ({ name, files, truncated }) => html`
           <section key=${name}>
             <h2 class="label label-row">
-              <span>${name}</span>
+              <span>${shortName(name)}</span>
               <span class="label-fact">${truncated ? 'The first ' : ''}${files.length === 1 ? (truncated ? 'file' : '1 file') : `${files.length} files`}</span>
             </h2>
             <div class="list">
@@ -131,7 +131,7 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
                     href=${routeHref({ section: 'files', view: 'folder', machine: name, path: parent, viewer: { machine: name, path } })}>
                     <span class="body">
                       <${FileNameSingle} className="title fn-title" name=${path.split(/[\\/]/).pop()} lines=${2} />
-                      <span class="sub"><bdi>${shortName(parent, LONG_LINE)}</bdi></span>
+                      <span class="sub"><bdi title=${parent}>${shortName(parent, LONG_LINE)}</bdi></span>
                       <span class="manage-lines mono">
                         ${matches.slice(0, LINES).map(
                           (m) => html`<span key=${m.line}><i>${m.line}</i><span>${splitHits(trimLine(m.text, results.needle), results.needle).map(

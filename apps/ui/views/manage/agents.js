@@ -64,7 +64,7 @@ export function AgentsScreen(props) {
                     <span class="body">
                       <span class="title">${agentTitle(a.agent)}</span>
                       <span class="sub wrap">${connected ? 'Uses Legion' : a.registered === 'no' ? 'Not connected' : 'Could not be asked'}</span>
-                      ${technical && (a.detail || a.path) ? html`<span class="sub wrap mono">${shortName(a.detail || a.path, LONG_LINE)}</span>` : null}
+                      ${technical && (a.detail || a.path) ? html`<span class="sub wrap mono" title=${a.path}>${a.detail || shortName(a.path, LONG_LINE)}</span>` : null}
                     </span>
                     ${mayUse(props, machine, action)
                       ? html`
