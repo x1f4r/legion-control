@@ -1015,6 +1015,7 @@ impl State {
             (Stage::Attached, tag::EXIT) => {
                 let mut exit: HoldExit = frame.parse()?;
                 exit.signal = exit.signal.as_deref().map(clean);
+                exit.ended = clean(&exit.ended);
                 exit.lost |= self.every_byte && self.output.is_short();
                 self.output.exited(exit);
                 self.link = Link::Ended;

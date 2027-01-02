@@ -1078,6 +1078,47 @@ async fn output_that_the_holder_lost_is_told() {
     far.check();
 }
 
+/// A text of the other machine may end up in a terminal or in a file.
+#[tokio::test(start_paused = true)]
+async fn no_text_of_an_end_or_a_reason_steers_a_terminal() {
+    let evil = "TE\u{1b}]0;x\u{7}\r\nRM\u{9b}";
+    let far = Far::new(Program::writes(10));
+    let mut viewer = Viewer::open(&far, start(HoldKind::Pipes), NearOptions::default()).await;
+    viewer.reach(10).await;
+    far.only().set(|inside| {
+        inside.end = Some(HoldExit {
+            v: 1,
+            code: 143,
+            signal: Some(evil.to_owned()),
+            native: 143,
+            ended: evil.to_owned(),
+            lost: false,
+        });
+    });
+    let exit = viewer.exit().await;
+    let signal = exit.signal.unwrap();
+    assert_eq!((&signal[..], &exit.ended[..]), ("TE]0;xRM", "TE]0;xRM"));
+    far.check();
+
+    let reason = ErrorBody::new(ErrorCode::Denied, evil).with_hint(evil);
+    for answer in [
+        far::refused(&reason),
+        FailMsg {
+            error: reason.clone(),
+            ran: false,
+        }
+        .frame(),
+    ] {
+        let far = Far::new(Program::writes(0));
+        far.rules().answer = Some(answer);
+        let mut viewer = Viewer::start(&far, start(HoldKind::Tty), NearOptions::default());
+        let error = viewer.gone().await;
+        assert_eq!(error.message, "TE]0;xRM");
+        assert_eq!(error.hint.as_deref(), Some("TE]0;xRM"));
+        far.check();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_machine_that_forgot_it_ends_it_with_a_clear_error() {
     let not_found = ErrorBody::new(ErrorCode::NotFound, "There is no such one.");
