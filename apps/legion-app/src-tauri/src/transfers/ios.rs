@@ -8,7 +8,7 @@
 //!   restart.
 //! - Transfers go on for as long as iOS lets an app run after it left the screen, then pause, and
 //!   resume when the app returns. When all that is left waits for a silent machine, that time ends
-//!   early and a notification says so.
+//!   early. A notification says what did not arrive.
 
 use std::collections::HashSet;
 use std::fs;
@@ -30,12 +30,12 @@ use crate::transfers::share::{
     NativeShare, is_share_path, parse_share_path, share_source_gone_error,
 };
 use crate::transfers::{
-    BatchNotice, DeviceTransfer, FileUploadSource, PauseReason, PickedUploadFile,
+    BatchNotice, DeviceTransfer, FileUploadSource, OPEN_TO_GO_ON, PauseReason, PickedUploadFile,
     QueueNotificationSummary, TransferDirection, TransferManager, TransferPlatform,
     UploadByteSource,
 };
 
-/// The notification about transfers that wait for a silent machine.
+/// The notification about transfers that wait until the app is on screen again.
 const WAITING_NOTICE: &str = "waiting";
 
 /// iOS and iPadOS implementation of [`TransferPlatform`].
@@ -144,9 +144,15 @@ impl IosTransferPlatform {
 
     /// The app is leaving the screen. Transfers that are moving go on while iOS allows it.
     pub fn entered_background(&self) {
-        let busy = self.manager().is_some_and(|m| m.has_active_work());
-        if busy && !self.in_background.swap(true, Ordering::AcqRel) {
-            ios_bridge::tell("beginBackground", json!({}));
+        let Some(manager) = self.manager() else {
+            return;
+        };
+        if manager.has_active_work() {
+            if !self.in_background.swap(true, Ordering::AcqRel) {
+                ios_bridge::tell("beginBackground", json!({}));
+            }
+        } else if manager.has_unfinished_work() {
+            say_it_waits(&manager.notification_summary());
         }
     }
 
@@ -175,7 +181,11 @@ impl IosTransferPlatform {
                 // iOS suspends the app as soon as this returns.
                 self.in_background.store(false, Ordering::Release);
                 if let Some(manager) = self.manager() {
+                    let unfinished = manager.notification_summary().can_pause;
                     manager.pause_all_active(PauseReason::Background);
+                    if unfinished {
+                        say_it_waits(&manager.notification_summary());
+                    }
                 }
             }
             "network_changed" => {
@@ -210,6 +220,14 @@ impl IosTransferPlatform {
     fn share_item(&self, share_id: &str, n: u32) -> PathBuf {
         self.shares_dir.join(share_id).join(n.to_string())
     }
+}
+
+/// Without borrowed time iOS stops the app, and with it all that is not done.
+fn say_it_waits(summary: &QueueNotificationSummary) {
+    ios_bridge::tell(
+        "notify",
+        json!({ "tag": WAITING_NOTICE, "title": summary.title, "text": OPEN_TO_GO_ON }),
+    );
 }
 
 impl TransferPlatform for IosTransferPlatform {
@@ -397,12 +415,8 @@ impl TransferPlatform for IosTransferPlatform {
         if summary.active_count > 0 || summary.cancelling_count > 0 {
             return;
         }
-        // Without borrowed time iOS stops the app, and what waits for a silent machine with it.
         if summary.can_pause && self.in_background.load(Ordering::Acquire) {
-            ios_bridge::tell(
-                "notify",
-                json!({ "tag": WAITING_NOTICE, "title": summary.title, "text": summary.detail }),
-            );
+            say_it_waits(&summary);
         }
         self.end_background();
     }
