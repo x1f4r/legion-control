@@ -91,6 +91,7 @@ function ActionDetail({
           onEnsureAwake(m, {
             kind: action.tab === 'files' || action.tab === 'command' ? action.tab : 'action',
             label: action.tab === 'files' ? 'open its files' : `open ${action.tab} on ${m.name}`,
+            forgettable: true,
             onContinue: () => {
               window.location.hash = hrefFor(m);
             },
@@ -112,6 +113,7 @@ function ActionDetail({
             onEnsureAwake(m, {
               kind: 'action',
               label: `run ${action.title}`,
+              forgettable: true,
               onContinue: () => setPicked(m.name),
             });
           }

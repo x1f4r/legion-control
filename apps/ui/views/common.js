@@ -12,6 +12,8 @@ import { qrSvgData } from '../lib/qr.js';
 import { buildTraceGeometry, TRACE_WINDOW_MS } from '../lib/machine-monitor.js';
 import { classifyResult, fanOutEntries, isFanOut } from '../lib/result.js';
 import { routeHref } from '../lib/route.js';
+import { cancelWork, waitingWork, watchWork } from '../lib/wake.js';
+import { sayLate } from './kept.js';
 
 // Renders text with single-backtick spans turned into inline <code> elements (text nodes only).
 export function CodeText({ text }) {
@@ -836,10 +838,28 @@ export function Sheet({ title, onClose, children, className = '', entry = true, 
   `;
 }
 
+/** The work of `key` that waits for a machine, or null. The screen that asks is the one that shows it. */
+export function useWaitingWork(key) {
+  const [, setShown] = useState(null);
+  useLayoutEffect(() => {
+    const redraw = () => setShown(waitingWork(key));
+    redraw();
+    return watchWork(key, redraw);
+  }, [key]);
+  return waitingWork(key);
+}
+
+/** Calls off what `form` waits with. Run is a button of its own, so that a double press misses it. */
+export function callOffWork(key, form) {
+  cancelWork(key);
+  window.setTimeout(() => form.querySelector('[type="submit"]')?.focus({ preventScroll: true }));
+}
+
 /**
- * Shared "Wake it and continue" sheet across every starting point.
+ * Shared "Wake it and continue" sheet across every starting point. Closing it leaves the work
+ * waiting, "Stop waiting" calls it off.
  */
-export function WakeSheet({ sheet, onConfirm, onRetry, onDismiss }) {
+export function WakeSheet({ sheet, onConfirm, onRetry, onStop, onDismiss }) {
   if (!sheet) return null;
   const { machineName, phase, elapsedS, error, continueText } = sheet;
 
@@ -848,7 +868,7 @@ export function WakeSheet({ sheet, onConfirm, onRetry, onDismiss }) {
       <${Sheet} title=${`Waking ${machineName}…`} onClose=${onDismiss}>
         <p class="wake-elapsed">${formatElapsed(elapsedS || 0)}</p>
         <div class="actions">
-          <button type="button" class="btn full" onClick=${onDismiss}>Stop waiting</button>
+          <button type="button" class="btn full" onClick=${onStop}>Stop waiting</button>
         </div>
       <//>
     `;

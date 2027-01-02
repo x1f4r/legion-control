@@ -84,6 +84,7 @@ import { ActionsView, FilesDock, FilesView, FilesViewer, loadOtherViews, ManageS
 import { createLink } from './link/index.js';
 import { ActivityView } from './views/activity.js';
 import { MachineName, Notice, readable, Sheet, WakeSheet } from './views/common.js';
+import { sayLate } from './views/kept.js';
 import { CommandComposer, mayCommand } from './views/command.js';
 import { MachineTabs, openTab } from './views/machine.js';
 import { goUp, watchDialogHistory } from './lib/history.js';
@@ -441,7 +442,8 @@ function App() {
   const filesSheetRef = useRef(filesSheet);
   filesSheetRef.current = filesSheet;
   const wakeSheetOpenRef = useRef(false);
-  wakeSheetOpenRef.current = Boolean(wakeUiState?.sheet);
+  // Work that waits for a machine is lost in a restart.
+  wakeSheetOpenRef.current = Boolean(wakeUiState?.sheet || wakeUiState?.hasWork);
   const activeTransfersCountRef = useRef(0);
   activeTransfersCountRef.current = countActiveTransfers(deviceTransfers);
 
@@ -1095,6 +1097,7 @@ function App() {
       anyDraft((d) => d.running) ||
       activeCallsRef.current > 0 ||
       activeTransfersCountRef.current > 0 ||
+      wakeControllerRef.current?.getState().hasWork ||
       resumingRef.current
     ) {
       promptConfirm();
@@ -2044,6 +2047,9 @@ function App() {
           delete next[machineName];
           return next;
         });
+      },
+      onWakeFailed(machineName, err) {
+        sayLate(`Could not wake ${machineName}.`, err);
       },
       async onMachineAwake(machineName) {
         setSnapshot((prev) => {
@@ -3555,6 +3561,7 @@ function App() {
               sheet=${wakeUiState.sheet}
               onConfirm=${() => wakeController.confirmWake(wakeUiState.sheet.machineName)}
               onRetry=${() => wakeController.retry(wakeUiState.sheet.machineName)}
+              onStop=${() => wakeController.stop(wakeUiState.sheet.machineName)}
               onDismiss=${() => wakeController.dismiss(wakeUiState.sheet.machineName)}
             />
           `

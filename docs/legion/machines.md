@@ -217,8 +217,14 @@ thing the person started happens, exactly once.
 
 - What counts as started: opening the machine's screen or its files, sending or moving a file to
   or from it, running an action or a command on it.
-- If the person leaves the screen while waiting, opening a screen is forgotten. A transfer, an
-  action or a command they started still runs when the machine answers, and reports in Activity.
+- While it waits, a command or a tool form says "Runs when tower is on" with Cancel, in the place
+  of Run, also after leaving and coming back. The same command line or form never waits twice.
+- "Stop waiting" calls off everything that waits for that machine: nothing runs when it answers.
+  Escape, Back and the grip only close the sheet.
+- If the person closes the sheet or leaves the screen while waiting, opening a screen is
+  forgotten. A transfer, an action or a command they started still runs when the machine answers,
+  and reports in Activity. If it fails and its screen is closed, one sentence says so and why.
+- If the wake itself fails, the sheet comes back with the reason and Try again.
 - If it does not answer in time: "tower did not answer after 3 minutes. It may need longer to
   start, or waking it may not be working." with Try again.
 - Two things waiting for the same machine share one wake and one sheet.
