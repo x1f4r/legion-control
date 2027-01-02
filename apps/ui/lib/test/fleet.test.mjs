@@ -131,6 +131,21 @@ test('refreshFleetProgressive keeps previously-off machines offline without aski
   });
   assert.deepEqual(pinged, ['laptop']);
   assert.ok(seenStatuses.every((s) => s === 'offline'));
+
+  // One that is waking is looked for each time, also where machines that are off are not.
+  for (const checkOffline of [true, false]) {
+    pinged.length = 0;
+    await refreshFleetProgressive({
+      link,
+      localNode: 'tower',
+      initialMachines: hydrated.machines,
+      checkOffline,
+      waking: new Set(['laptop']),
+      now: () => t0 + 30_000,
+      onUpdate() {},
+    });
+    assert.deepEqual(pinged, ['laptop']);
+  }
 });
 
 test('refreshFleetProgressive shows local node first, pings once per remote, and skips detail calls for offline machines', async () => {

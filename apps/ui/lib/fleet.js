@@ -313,6 +313,7 @@ export async function refreshFleetProgressive({
   forceOffline = false,
   checkOffline = true,
   offlineRecheckMs = OFFLINE_RECHECK_MS,
+  waking = null,
 }) {
   const map = new Map();
   for (const m of initialMachines || []) {
@@ -715,13 +716,13 @@ export async function refreshFleetProgressive({
     : Promise.resolve();
 
   // Probe each remote machine once; machines known to be off are checked quietly at most every
-  // `offlineRecheckMs` (always when `forceOffline` is set, or when they were heard lately) without
+  // `offlineRecheckMs` (always when `forceOffline` is set, or when they are `waking` or were heard lately) without
   // flipping back to `asking`.
   const unsure = [];
   const remotesPromise = runPool(remoteNames, maxConcurrentPings, async (name) => {
     if (signal?.aborted) return;
     const current = map.get(name);
-    if (current?.status === 'offline' && !forceOffline) {
+    if (current?.status === 'offline' && !forceOffline && !waking?.has(name)) {
       if (!checkOffline) return;
       const isLate = now() - (current.lastSeenAt || 0) > LATELY_MS;
       if (isLate && current.lastCheckedAt && now() - current.lastCheckedAt < offlineRecheckMs) return;
