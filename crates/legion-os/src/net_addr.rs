@@ -828,8 +828,12 @@ mod tests {
         }
     }
 
+    /// Held by a test that changes the network of this machine, or that wants it to stay as it is.
+    static NETWORK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn a_change_is_told_once() {
+        let _network = NETWORK.lock().await;
         let mut last = 0;
         interfaces_changed(&mut last).await;
         assert_ne!(last, 0);
@@ -850,6 +854,88 @@ mod tests {
         last ^= 1;
         interfaces_changed(&mut last).await;
         assert_eq!(last, now);
+    }
+
+    /// Waits for what the system says, and looks nowhere in between.
+    #[cfg(any(target_os = "macos", windows))]
+    async fn told_until(changes: &mut sys::Changes, what: &str, done: impl Fn() -> bool) {
+        let told = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                assert!(changes.next().await, "the system says no more");
+                if done() {
+                    break;
+                }
+            }
+        });
+        told.await
+            .unwrap_or_else(|_| panic!("the system did not tell of {what}"));
+    }
+
+    /// Every program with such a socket hears what any of them asks the kernel, and everybody may ask.
+    /// So this needs no change of the network.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_kernel_is_heard() {
+        let mut changes = sys::Changes::watch().unwrap();
+        let asked = std::process::Command::new("/sbin/route")
+            .args(["-n", "get", "127.0.0.1"])
+            .output()
+            .unwrap();
+        assert!(asked.status.success());
+        told_until(&mut changes, "a question", || true).await;
+    }
+
+    /// Adds an address to loopback and takes it away again, which only a throwaway machine may see:
+    /// a runner of GitHub, or one on which `LEGION_TEST_NETWORK=change` says so.
+    #[cfg(any(target_os = "macos", windows))]
+    #[tokio::test]
+    async fn a_new_address_of_loopback_is_noticed_at_once() {
+        let is = |name: &str, value: &str| std::env::var_os(name).is_some_and(|it| it == value);
+        if !is("RUNNER_ENVIRONMENT", "github-hosted") && !is("LEGION_TEST_NETWORK", "change") {
+            eprintln!("not tested: this would change the network of this machine");
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let commands = [
+            "sudo -n /sbin/ifconfig lo0 alias 198.51.100.233 netmask 255.255.255.255",
+            "sudo -n /sbin/ifconfig lo0 -alias 198.51.100.233",
+        ];
+        // The first interface is always loopback.
+        #[cfg(windows)]
+        let commands = [
+            "netsh interface ipv4 add address name=1 address=198.51.100.233 mask=255.255.255.255 store=active",
+            "netsh interface ipv4 delete address name=1 address=198.51.100.233 store=active",
+        ];
+        let _network = NETWORK.lock().await;
+        let held = || interface_of("198.51.100.233".parse().unwrap()).is_some();
+        assert!(!held());
+        let mut last = 0;
+        interfaces_changed(&mut last).await;
+        for (command, there) in commands.into_iter().zip([true, false]) {
+            let mut changes = sys::Changes::watch().unwrap();
+            let before = last;
+            let told = tokio::spawn(async move {
+                let mut last = before;
+                // Something else may change as well.
+                while held() != there {
+                    interfaces_changed(&mut last).await;
+                }
+                last
+            });
+            tokio::task::yield_now().await;
+            let words: Vec<&str> = command.split(' ').collect();
+            let done = tokio::process::Command::new(words[0])
+                .args(&words[1..])
+                .output()
+                .await
+                .unwrap();
+            assert!(done.status.success(), "{command}: {done:?}");
+            told_until(&mut changes, command, || held() == there).await;
+            let most = Duration::from_secs(30);
+            last = tokio::time::timeout(most, told).await.unwrap().unwrap();
+            assert_ne!(last, before);
+        }
+        println!("noticed");
     }
 
     /// The system itself says so, and nothing is read in between. Needs a network of its own, in
