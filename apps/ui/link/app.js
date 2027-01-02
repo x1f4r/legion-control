@@ -2375,6 +2375,8 @@ export function createAppLink() {
     onTransferEvent,
     transferSettings,
     setTransferSettings,
+    // A computer is never on a network that is paid for by size.
+    canWaitForWifi: iosPlatform || androidPlatform,
     immersive,
     canImmersive,
     onImmersiveChange,

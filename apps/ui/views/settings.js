@@ -7,7 +7,7 @@ import { Choices, CopyButton, Notice } from './common.js';
 import { Facts, ValueRow } from './connection-parts.js';
 import { ConnectionsPage } from './connections.js';
 import { FileNameSingle, PaneName } from './file-name.js';
-import { sayLate } from './kept.js';
+import { say, sayLate } from './kept.js';
 import { ManageScreen } from '../lazy.js';
 import { SplitView } from './split-view.js';
 import { shortName } from '../lib/format.js';
@@ -133,6 +133,31 @@ function MachineListSettings({ settings, onUpdateSettings }) {
         name="Keep checking machines that are off"
         checked=${settings.checkOffline}
         onChange=${(checkOffline) => onUpdateSettings({ checkOffline })}
+      />
+    </div>
+  `;
+}
+
+/** The device keeps this one itself, as transfers go on without the interface. */
+function TransferSettings({ link }) {
+  const [waits, setWaits] = useState(null);
+  const take = (settings) => setWaits(Boolean(settings?.wifi_only_large));
+  useEffect(() => {
+    link.transferSettings().then(take, () => {});
+  }, [link]);
+  return html`
+    <div class="list">
+      <${SwitchRow}
+        name="Large transfers only on Wi-Fi"
+        checked=${waits}
+        disabled=${waits === null}
+        onChange=${(on) => {
+          setWaits(on);
+          link.setTransferSettings({ wifi_only_large: on }).then(take, (err) => {
+            setWaits(!on);
+            say('This setting was not changed.', err);
+          });
+        }}
       />
     </div>
   `;
@@ -351,6 +376,7 @@ export function SettingsView(props) {
     if (which === 'refreshing') {
       return html`<${MachineListSettings} settings=${settings} onUpdateSettings=${onUpdateSettings} />`;
     }
+    if (which === 'transfers') return link?.canWaitForWifi ? html`<${TransferSettings} link=${link} />` : null;
     if (which === 'about') {
       return html`
         <${UpdateSettings}
@@ -407,6 +433,7 @@ export function SettingsView(props) {
           <nav class="settings-index list" aria-label="Settings">
             ${row('connections', connections.value, connections.warn)} ${row('appearance')}
             ${row('refreshing', describeRefreshing(settings))}
+            ${link?.canWaitForWifi ? row('transfers') : null}
             ${row('about', updatesValue(link, updateState))}
             ${fleetPages.length > 0
               ? html`<h2 class="label">All machines</h2>${indexPages.map((id) => row(id))}`
@@ -446,6 +473,14 @@ export function SettingsView(props) {
         <h2 class="label">Machine list</h2>
         ${renderPage('refreshing')}
       </section>
+      ${link?.canWaitForWifi
+        ? html`
+            <section>
+              <h2 class="label">Transfers</h2>
+              ${renderPage('transfers')}
+            </section>
+          `
+        : null}
       <section>
         <h2 class="label">Updates</h2>
         ${renderPage('about')}

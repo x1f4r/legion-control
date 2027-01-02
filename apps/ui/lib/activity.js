@@ -537,7 +537,7 @@ export function friendlyDeviceTransferState(transfer, technical = false) {
   if (transfer?.waiting && transfer.machine) return { label: `Waiting for ${shortName(transfer.machine)}`, cls: '' };
   if (st === 'running') return { label: transferProgressWord(transfer) || 'Starting', cls: 'running' };
   if (st === 'queued') return { label: 'Waiting', cls: '' };
-  if (st === 'paused') return { label: 'Paused', cls: '' };
+  if (st === 'paused') return { label: transfer.pausedReason === 'wifi_only' ? 'Waiting for Wi-Fi' : 'Paused', cls: '' };
   if (st === 'cancelling') return { label: 'Cancelling', cls: transfer?.error ? 'failed' : '' };
   if (st === 'failed') return { label: 'Failed', cls: 'failed' };
   if (st === 'cancelled') return { label: 'Cancelled', cls: '' };
