@@ -438,7 +438,7 @@ function App() {
   const [filesSheet, setFilesSheet] = useState(null);
   const [filesViewModeOverride, setFilesViewModeOverride] = useState(null);
   const [filesResolvedViewMode, setFilesResolvedViewMode] = useState('list');
-  const [filesMeta, setFilesMeta] = useState({ caps: null, resolvedPath: '~', entries: [], syncFolders: [] });
+  const [filesMeta, setFilesMeta] = useState({ caps: null, resolvedPath: null, entries: [], syncFolders: [] });
   const [filesSearchSummary, setFilesSearchSummary] = useState({ count: 0, machineCount: 0 });
   const sheetHistoryRef = useRef(false);
   const learnInFlightRef = useRef(false);

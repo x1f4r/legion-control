@@ -114,10 +114,9 @@ const RECENT_STAT_CONCURRENCY_PER_MACHINE = 4;
 
 const withFavourites = (caps, kept) => (kept || !caps?.hasFavWrite ? caps : { ...caps, hasFavWrite: false });
 
-function missingReasonSubtitle(item) {
-  if (item?.gone === 'bin') return `In the bin on ${item.machine}`;
-  if (item?.gone === 'volume') return 'Drive not connected';
-  return 'Moved or deleted';
+function missingReasonSubtitle({ gone, machine }) {
+  const why = { bin: 'In the bin', volume: 'Drive not connected' }[gone] || 'Moved or deleted';
+  return `${why} on ${shortName(machine)}`;
 }
 
 function isFavouriteMissing(item, reachableMap) {
@@ -4170,7 +4169,7 @@ function RecentView({
           Boolean(missingRecents?.has(`${item.machine}\0${item.path}`)) &&
           (!reachableMap.has(item.machine) || reachableMap.get(item.machine));
         const sub = missing
-          ? 'Moved or deleted'
+          ? missingReasonSubtitle({ machine: item.machine })
           : `${shortName(item.machine)}, ${formatPathForDisplay(parentFilePath(item.path) || item.path, { technical })}`;
         return html`
           <div class="entry-line" key=${`${item.machine}:${item.path}`}>
@@ -5192,7 +5191,7 @@ export function FilesView({
       filesActions.openSheet({
         kind: 'missing',
         title: label,
-        subtitle: 'Moved or deleted',
+        subtitle: missingReasonSubtitle({ machine: item.machine }),
         showFindIt: true,
         removeLabel: 'Remove from Recent',
         onFindIt: () => openFindItForMissing(item.machine, item.path),
