@@ -206,6 +206,18 @@ codegen-units = 1
 opt-level = 2
 codegen-units = 1
 
+# Signatures. A signed list costs four of them each time it is made and opened, and unoptimised one
+# takes several milliseconds.
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+codegen-units = 1
+[profile.dev.package.sha2]
+opt-level = 2
+codegen-units = 1
+[profile.dev.package.subtle]
+opt-level = 2
+codegen-units = 1
+
 # Large device and favorites registries stress TOML parsing under real sync
 # deadlines. Keep debug assertions and overflow checks in the test profile. Set for `dev`, which
 # `test` inherits, so that the program and its tests share these crates.
