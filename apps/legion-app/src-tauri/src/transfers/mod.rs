@@ -26,7 +26,7 @@ pub mod share;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{SeekFrom, Write};
+use std::io::{ErrorKind, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -525,13 +525,17 @@ pub struct FileUploadSource {
 impl FileUploadSource {
     /// Opens `path` as a streaming read-only upload source.
     pub async fn open(path: &Path) -> Result<Self, AppError> {
-        let meta = tokio::fs::metadata(path).await.map_err(|err| {
+        let refused = |err: std::io::Error| {
+            let code = match err.kind() {
+                ErrorKind::NotFound | ErrorKind::PermissionDenied => ErrorCode::NotFound,
+                _ => ErrorCode::Failed,
+            };
             AppError::new(
-                ErrorCode::NotFound,
+                code,
                 format!("Could not read local file {}: {err}.", path.display()),
             )
-            .with_hint("Check that the selected file still exists and is readable.")
-        })?;
+        };
+        let meta = tokio::fs::metadata(path).await.map_err(refused)?;
         if !meta.is_file() {
             return Err(AppError::new(
                 ErrorCode::InvalidArgs,
@@ -539,12 +543,7 @@ impl FileUploadSource {
             )
             .with_hint("Pick a regular file to upload."));
         }
-        let file = AsyncFile::open(path).await.map_err(|err| {
-            AppError::new(
-                ErrorCode::Failed,
-                format!("Could not open local file {}: {err}.", path.display()),
-            )
-        })?;
+        let file = AsyncFile::open(path).await.map_err(refused)?;
         Ok(Self {
             file,
             size: meta.len(),
@@ -729,7 +728,8 @@ pub trait TransferPlatform: Send + Sync + 'static {
     /// called for members of a batch; [`Self::on_batch_finished`] covers those.
     fn on_transfer_completed(&self, _transfer: &DeviceTransfer) {}
 
-    /// Called once when every member of a batch has ended (drives the one batch notification).
+    /// Called once when every member of a batch has ended (drives the one batch notification), and
+    /// when a transfer that belongs to none has failed.
     fn on_batch_finished(&self, _notice: &BatchNotice) {}
 
     /// Hands over the share another app sent to Legion, if one is waiting (Android and iOS). With
@@ -3278,7 +3278,7 @@ impl TransferManager {
                 let mut delete_part = false;
                 let mut delete_saved_path: Option<String> = None;
                 let mut pruned = Vec::new();
-                let mut should_mark_failed = false;
+                let mut failed: Option<DeviceTransfer> = None;
                 let mut is_cancelling = false;
 
                 {
@@ -3293,7 +3293,6 @@ impl TransferManager {
                         } else if !self.shutdown_token.is_cancelled()
                             && rec.transfer.state == TransferState::Running
                         {
-                            should_mark_failed = true;
                             rec.transfer.state = TransferState::Failed;
                             rec.transfer.paused_reason = None;
                             rec.transfer.rate = None;
@@ -3311,6 +3310,7 @@ impl TransferManager {
                             rec.finalized_in_cache = false;
                             // An upload's source stays held, as the upload can be retried. It
                             // goes when that is done or cancelled or leaves the history.
+                            failed = Some(rec.transfer.clone());
                             guard.failed_since_start += 1;
                             pruned = self.prune_finished_locked(&mut guard.items);
                         }
@@ -3323,7 +3323,7 @@ impl TransferManager {
                     self.schedule_notify.notify_one();
                     return;
                 }
-                if should_mark_failed {
+                if failed.is_some() {
                     if delete_part {
                         let _ = self.platform.delete_part_file(&self.part_path(id)).await;
                     }
@@ -3334,6 +3334,10 @@ impl TransferManager {
                 }
                 self.persist_locked_snapshot();
                 self.broadcast_state_change();
+                if let Some(alone) = failed.filter(|t| t.batch.is_none()) {
+                    let notice = share::failed_notice(&alone, &self.platform.device_noun());
+                    self.platform.on_batch_finished(&notice);
+                }
                 self.schedule_notify.notify_one();
             }
         }
@@ -4663,7 +4667,15 @@ impl TransferManager {
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(WorkerStop::Interrupted),
-            source = opening => source.map_err(WorkerStop::Failed),
+            source = opening => source.map_err(|err: AppError| {
+                // It is this device that says so, not the machine.
+                let gone = matches!(err.code, ErrorCode::NotFound | ErrorCode::Denied);
+                WorkerStop::Failed(if gone && err.details.is_none() {
+                    share::source_gone_error(local_path)
+                } else {
+                    err
+                })
+            }),
         }
     }
 
@@ -6490,6 +6502,7 @@ mod tests {
         open_error_once: Arc<Mutex<Option<AppError>>>,
         /// How many upload sources open before one hangs.
         sources_before_hang: AtomicUsize,
+        notices: Mutex<Vec<BatchNotice>>,
         supports_open_externally: bool,
         supports_open_downloads: bool,
         supports_show_in_folder: bool,
@@ -6522,6 +6535,7 @@ mod tests {
                 live_content_uris: Arc::new(Mutex::new(HashMap::new())),
                 open_error_once: Arc::new(Mutex::new(None)),
                 sources_before_hang: AtomicUsize::new(usize::MAX),
+                notices: Mutex::default(),
                 supports_open_externally: true,
                 supports_open_downloads: true,
                 supports_show_in_folder: true,
@@ -6726,6 +6740,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(transfer.id.clone());
+        }
+
+        fn on_batch_finished(&self, notice: &BatchNotice) {
+            self.notices.lock().unwrap().push(notice.clone());
         }
     }
 
