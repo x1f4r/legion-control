@@ -17,8 +17,10 @@ const MIN_CHUNK_BYTES = 64 * 1024;
 // stays well inside the 30 seconds the door waits for a request.
 const CHUNK_TARGET_MS = 1_500;
 const CALL_TIMEOUT_MS = 90_000;
-// How long the look at what came of a lost answer may take once an upload goes no further, as in the apps.
+// How long the look at what came of a lost answer may take once an upload goes no further, as in the
+// apps. After Cancel, a small file on its way has some of that to arrive.
 const LOOK_TIMEOUT_MS = 5_000;
+const ARRIVE_TIMEOUT_MS = 2_500;
 const PARALLEL = 3;
 const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 const KEEP_FINISHED = 50;
@@ -126,7 +128,7 @@ export function groupUploads(files) {
       groups.push(group);
     }
     if (file) group.files.push(entryOf(file, parts.slice(1)));
-    else if (parts.length > 1) group.dirs.push(parts.slice(1));
+    else if (parts.length > 1) group.dirs.push({ parts: parts.slice(1), source: parts.slice(1) });
   }
   return groups;
 }
@@ -167,6 +169,19 @@ const unlessDenied = (otherwise) => (err) => {
   return otherwise;
 };
 
+/** What became of the names in a folder: of the folders in it, and then of its files. */
+function renamedIn({ files, dirs }) {
+  const folders = new Map();
+  const note = (parts, source) =>
+    parts.forEach((saved, i) => {
+      if (saved !== source[i]) folders.set(source.slice(0, i + 1).join('/'), { original: source[i], saved });
+    });
+  for (const { parts, source } of files) note(parts.slice(0, -1), source);
+  for (const { parts, source } of dirs) note(parts, source);
+  const changed = files.filter(({ name, source }) => name !== source.at(-1));
+  return [...folders.values(), ...changed.map(({ name, source }) => ({ original: source.at(-1), saved: name }))];
+}
+
 const CANCELLED = Symbol('cancelled');
 const PAUSED = Symbol('paused');
 
@@ -204,6 +219,8 @@ export function createUploads({
   let clears = 0;
   /** The files on their way and their uploads, and who waits to be one of them. */
   const places = new Map();
+  /** Those of them with bytes on their way right now. */
+  const sending = new Set();
   const line = [];
   let chunkBytes = FIRST_CHUNK_BYTES;
   let notifyTimer = null;
@@ -260,9 +277,14 @@ export function createUploads({
     moveUp();
   }
 
-  /** Ends the waits and the calls of a `job` that was cancelled. */
+  /** Ends the waits and the calls of a `job` that was cancelled, and gives the look at it its time. */
   function stopNow(job) {
-    for (const call of job.calls) call.abort();
+    job.look = AbortSignal.timeout(LOOK_TIMEOUT_MS);
+    job.stop.abort();
+    for (const [call, creates] of job.calls) {
+      if (creates) setTimeout(() => call.abort(), ARRIVE_TIMEOUT_MS);
+      else call.abort();
+    }
     wakeUp(job);
   }
 
@@ -289,6 +311,25 @@ export function createUploads({
     if (job.paused) throw PAUSED;
   }
 
+  /** Waits for a place to send bytes to `path`. Whether a silent machine answers again is asked before that. */
+  async function readyToSend(job, entry, path) {
+    if (job.item.waiting) {
+      await ask(job, 'fs.stat', { path }).catch((err) => {
+        if (stopsAll(err)) throw err;
+      });
+    }
+    await takePlace(job, entry, { again: true });
+  }
+
+  async function sendBytes(job, entry, args) {
+    sending.add(entry);
+    try {
+      return await tool(job, 'fs.write', { ...args, encoding: 'base64' });
+    } finally {
+      sending.delete(entry);
+    }
+  }
+
   /**
    * Waits before asking a machine again that did not answer, or gives up with its error. What goes
    * to other machines moves up meanwhile.
@@ -298,17 +339,17 @@ export function createUploads({
     if (attempt >= RETRY_DELAYS_MS.length) throw err;
     job.item.waiting = true;
     notify();
-    for (const [entry, of] of places) if (of === job) leavePlace(entry);
+    for (const [entry, of] of places) if (of === job && !sending.has(entry)) leavePlace(entry);
     pump();
     await Promise.race([wait(RETRY_DELAYS_MS[attempt]), woken(job)]);
     checkpoint(job);
   }
 
   async function tool(job, name, args, look) {
+    if (job.cancelled && !look) throw CANCELLED;
     const limit = new AbortController();
     const late = setTimeout(() => limit.abort(new DOMException('No answer in time.', 'TimeoutError')), CALL_TIMEOUT_MS);
-    // What may have made the finished file by now is waited for, also after Cancel.
-    if (!look && name !== 'fs.move' && args.mode !== 'create') job.calls.add(limit);
+    if (!look) job.calls.set(limit, args.mode === 'create');
     try {
       const answer = await job.call(name, args, { on: job.item.machine, signal: look || limit.signal });
       answered(job);
@@ -351,6 +392,9 @@ export function createUploads({
     }
   }
 
+  /** Undefined for a role that may not look. */
+  const isThere = (job, path) => sizeOnDisk(job, path).then((size) => size !== null, unlessDenied(undefined));
+
   /**
    * Whether the file at `path` has `size` bytes. A role that may not look may still add nothing to
    * it, which the machine refuses when the file has another size. Undefined when a machine from
@@ -392,10 +436,15 @@ export function createUploads({
   }
 
   /** `file` is the whole of `blob`. In a folder of many, its name says which one to look at. */
-  async function read(file, blob = file) {
+  async function read(job, file, blob = file, signal = job.stop.signal) {
+    let stop;
+    const stopped = new Promise((_, reject) => (stop = () => reject(CANCELLED)));
+    signal.addEventListener('abort', stop);
+    if (signal.aborted) stop();
     try {
-      return await toBase64(blob);
-    } catch {
+      return await Promise.race([toBase64(blob), stopped]);
+    } catch (err) {
+      if (err === CANCELLED) throw err;
       throw {
         code: 'failed',
         message: `${file.name || 'This file'} can no longer be read. It was moved, changed or removed.`,
@@ -403,13 +452,10 @@ export function createUploads({
         named: true,
         reason: 'share_source_gone',
       };
+    } finally {
+      signal.removeEventListener('abort', stop);
     }
   }
-
-  const renamedFiles = (job) =>
-    job.group.files
-      .filter((entry) => entry.name !== entry.source.at(-1))
-      .map((entry) => ({ original: entry.source.at(-1), saved: entry.name }));
 
   const bytesSent = (job) => job.group.files.reduce((sum, file) => sum + file.sent, 0);
 
@@ -442,13 +488,14 @@ export function createUploads({
 
   async function sendSmall(job, entry, dir, name) {
     const { file } = entry;
-    const content = await read(file);
+    const content = await read(job, file);
     return withFreeName(entry, name, {}, async (candidate) => {
       const path = joinFilePath(dir, candidate);
       for (let attempt = 0; ; attempt += 1) {
+        await readyToSend(job, entry, path);
         checkpoint(job);
         try {
-          const written = await tool(job, 'fs.write', { path, content, encoding: 'base64', mode: 'create' });
+          const written = await sendBytes(job, entry, { path, content, mode: 'create' });
           if (written?.size !== file.size) throw notWhole();
           return candidate;
         } catch (err) {
@@ -463,6 +510,8 @@ export function createUploads({
           if (err?.code === 'invalid_args' && (await sizeOnDisk(job, path).catch(unlessDenied(null))) !== null) throw { ...err, code: 'exists' };
           if (!isLost(err)) throw err;
           entry.maybe = candidate;
+          // Cancel did not wait for it, so it may still come after a look finds nothing.
+          if (job.cancelled) entry.twice = true;
           await backOff(job, attempt, err);
         }
       }
@@ -489,10 +538,10 @@ export function createUploads({
 
   /** Adds a piece to the partial file, which has `offset` bytes, and returns how many it has then. */
   async function append(job, entry, offset, content) {
-    const args = { path: entry.part, content, encoding: 'base64', mode: 'append' };
+    const args = { path: entry.part, content, mode: 'append' };
     if (!job.startsOver) {
       try {
-        return (await tool(job, 'fs.write', { ...args, expect_size: offset }))?.size;
+        return (await sendBytes(job, entry, { ...args, expect_size: offset }))?.size;
       } catch (err) {
         // A machine from before `expect_size` refuses what it does not know, and writes nothing.
         if (err?.code !== 'invalid_args') throw err;
@@ -500,7 +549,7 @@ export function createUploads({
         checkpoint(job);
       }
     }
-    return (await tool(job, 'fs.write', args))?.size;
+    return (await sendBytes(job, entry, args))?.size;
   }
 
   /**
@@ -534,16 +583,16 @@ export function createUploads({
       offset = await resumeAt(job, entry, dir);
       progress(job, entry, offset);
     } else {
-      Object.assign(entry, { part: partIn(dir), unsure: false, maybe: null });
+      // An earlier try that failed may have arrived all the same.
+      Object.assign(entry, { part: partIn(dir), unsure: false, twice: entry.twice || Boolean(entry.maybe), maybe: null });
     }
     // An empty file still has to be made.
     let begun = file.size > 0;
     for (let attempt = 0; !begun || offset < file.size; ) {
       const length = Math.min(chunkBytes, file.size - offset);
-      const content = await read(file, file.slice(offset, offset + length));
+      const content = await read(job, file, file.slice(offset, offset + length));
+      await readyToSend(job, entry, entry.part);
       checkpoint(job);
-      // Whether the machine answers again is asked without a place.
-      if (!job.item.waiting) await takePlace(job, entry, { again: true });
       const startedAt = now();
       try {
         if ((await append(job, entry, offset, content)) !== offset + length) throw notWhole();
@@ -607,7 +656,7 @@ export function createUploads({
   async function settle(job, entry) {
     const { part, maybe, file } = entry;
     if (entry.done || !(part || isUnsure(entry))) return;
-    const look = AbortSignal.timeout(LOOK_TIMEOUT_MS);
+    const look = job.look ?? AbortSignal.timeout(LOOK_TIMEOUT_MS);
     entry.part = null;
     let there = Boolean(entry.name);
     try {
@@ -615,7 +664,7 @@ export function createUploads({
         there = (await takeAway(job, entry, part, look)) && Boolean(maybe);
       } else if (!there && maybe && jobs.includes(job)) {
         // Of a folder without its partial one, nobody can tell whose it is.
-        there = file ? await holds(job, joinFilePath(entry.dir, maybe), await read(file), file.size, look) : undefined;
+        there = file ? await holds(job, joinFilePath(entry.dir, maybe), await read(job, file, file, look), file.size, look) : undefined;
       }
     } catch (err) {
       there = undefined;
@@ -647,55 +696,77 @@ export function createUploads({
   async function removeLater(job, part) {
     for (let attempt = 0; attempt < MAX_REMOVE_TRIES && jobs.includes(job); attempt += 1) {
       await wait(RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)]);
-      const err = await tool(job, 'fs.remove', { path: part }).then(() => null, (error) => error);
+      const err = await tool(job, 'fs.remove', { path: part }, AbortSignal.timeout(CALL_TIMEOUT_MS)).then(() => null, (error) => error);
       if (!isLost(err)) return;
     }
+  }
+
+  /** The system of the machine. Undefined when a role may not know. */
+  async function systemOf(job) {
+    return (await ask(job, 'meta.version', {}).catch(unlessDenied(undefined)))?.os || undefined;
   }
 
   /**
    * Gives what the machine could not store another name. Above all Windows reads a backslash as a
    * separator, so `..\` would lead out of the chosen folder. To other systems it is a character like
-   * any other, and there it stays. `a\b` and `a_b` in one folder stay two, as two folders of one name
-   * would become one.
+   * any other, and there it stays.
    */
   async function makeNamesSafe(job) {
     const { group } = job;
-    const paths = [...group.files.map((entry) => entry.parts), ...(group.dirs || [])];
-    let { allowed } = job;
-    if (!allowed && [group.name, ...paths.flat()].some((name) => windowsName(name) !== name)) {
-      try {
-        const { os } = await ask(job, 'meta.version', {});
-        if (!os || os === 'windows') allowed = windowsName;
-      } catch (err) {
-        // A role may hide which system it is. Then the names have to be safe on any.
-        if (err?.code !== 'denied') throw err;
-        allowed = windowsName;
-      }
+    const names = [...group.files, ...(group.dirs || [])].flatMap(({ parts }) => parts);
+    if (!job.allowed && [group.name, ...names].some((name) => windowsName(name) !== name)) {
+      // A role may hide which system it is. Then the names have to be safe on any.
+      if (['windows', undefined].includes(await systemOf(job))) job.allowed = windowsName;
       checkpoint(job);
     }
-    job.allowed = allowed;
-    allowed ??= (name) => name;
-    group.name = allowed(group.name);
+    if (job.allowed) group.name = job.allowed(group.name);
+    nameInside(job);
+  }
+
+  /**
+   * Gives each file and folder inside a folder its name there. `a\b` and `a_b` in one folder stay
+   * two, as two folders of one name would become one. So do `A` and `a` where the disk `merges` them.
+   * `alike` says whether there are such names.
+   */
+  function nameInside(job) {
+    const { files, dirs = [] } = job.group;
+    const { allowed, merges } = job;
+    const paths = [...files, ...dirs].map(({ parts }) => parts);
     const pathTo = (parts, i, name = parts[i]) => [...parts.slice(0, i), name].join('/');
-    const key = (path) => path.toLowerCase();
-    const taken = new Set(paths.flatMap((parts) => parts.map((_, i) => key(pathTo(parts, i)))));
+    const key = (parts, i, name = parts[i]) => pathTo(parts, i, name.toLowerCase().toUpperCase().normalize('NFC'));
+    const taken = new Map();
+    job.alike = false;
+    for (const parts of paths) {
+      parts.forEach((_, i) => {
+        if (!taken.has(key(parts, i))) taken.set(key(parts, i), pathTo(parts, i));
+        else if (taken.get(key(parts, i)) !== pathTo(parts, i)) job.alike = true;
+      });
+    }
     const names = new Map();
     paths.forEach((parts, at) => {
       const source = [...parts];
       source.forEach((part, i) => {
-        const inner = { folder: i < source.length - 1 || at >= group.files.length };
-        if (numberedName(allowed(part), 1, inner) === part) return;
+        const inner = { folder: i < source.length - 1 || at >= files.length };
+        const safe = allowed ? allowed(part) : part;
         const from = pathTo(source, i);
+        if (numberedName(safe, 1, inner) === part && !(merges && taken.get(key(source, i)) !== from)) return;
         for (let number = 1; !names.has(from); number += 1) {
-          const name = numberedName(allowed(part), number, inner);
-          if (taken.has(key(pathTo(source, i, name)))) continue;
-          taken.add(key(pathTo(source, i, name)));
+          const name = numberedName(safe, number, inner);
+          if (taken.has(key(source, i, name))) continue;
+          taken.set(key(source, i, name), from);
           names.set(from, name);
-          if (inner.folder) job.renamed.push({ original: part, saved: name });
         }
         parts[i] = names.get(from);
       });
     });
+  }
+
+  /** Whether the disk with the folder `path` takes names for the same that differ only in case. */
+  async function mergesNames(job, path) {
+    const system = await systemOf(job);
+    if (system === 'windows' || system === 'macos') return true;
+    // Such a disk may be in any machine. Where nobody can tell, the names have to be safe on any.
+    return (await isThere(job, path.replace(/[^/\\]+$/, (name) => name.toUpperCase()))) ?? !system;
   }
 
   /**
@@ -709,6 +780,10 @@ export function createUploads({
       await ask(job, 'fs.mkdir', { path: root.part, parents: false }).catch((err) => {
         if (err?.code !== 'exists') throw err;
       });
+      if (job.alike && (await mergesNames(job, root.part))) {
+        job.merges = true;
+        nameInside(job);
+      }
     }
     openRoot(job, await takeName(job, root, job.dir, group.name, { folder: true }));
   }
@@ -783,10 +858,10 @@ export function createUploads({
         reasons.add(err);
       }
     };
-    const eachOf = async (list, act) => {
+    const eachOf = async (list, act, most = MAX_REFUSALS_IN_A_ROW) => {
       const left = [...list];
       const worker = async () => {
-        while (!stopped && inARow < MAX_REFUSALS_IN_A_ROW && left.length > 0) await act(left.shift());
+        while (!stopped && inARow < most && left.length > 0) await act(left.shift());
       };
       await Promise.all(Array.from({ length: PARALLEL }, worker));
       if (stopped) throw stopped;
@@ -797,14 +872,19 @@ export function createUploads({
           await send(job, entry, await folderFor(entry.parts.slice(0, -1)), entry.parts.at(-1));
         }),
       );
-    for (const parts of dirs) {
-      await attempt(parts, async () => {
+    for (const dir of dirs) {
+      await attempt(dir.source, async () => {
         checkpoint(job);
-        await folderFor(parts).catch((err) => {
-          root.unsure ||= err.unsure || stopsAll(err);
+        // Made before a pause or a failure, and it may be gone since. Undefined when nobody can tell.
+        const there = root.made.has(dir) && (await isThere(job, dir.parts.reduce(joinFilePath, root.path)));
+        if (there) return;
+        checkpoint(job);
+        root.made.delete(dir);
+        await folderFor(dir.parts).catch((err) => {
+          root.unsure ||= err.unsure || stopsAll(err) || there === undefined;
           throw err;
         });
-        root.made.add(parts);
+        root.made.add(dir);
       });
       if (stopped) throw stopped;
     }
@@ -823,7 +903,7 @@ export function createUploads({
       } catch (err) {
         stopped ??= err;
       }
-    });
+    }, Infinity);
     for (const entry of gone) sendAgain(job, entry);
     await sendAll(gone);
     if (refused.length === 0) return;
@@ -928,7 +1008,7 @@ export function createUploads({
     }
     const [{ name } = {}] = group.files;
     if (!group.folder) Object.assign(item, { name, path: joinFilePath(job.dir, name) });
-    const renamed = group.folder ? [...job.renamed, ...renamedFiles(job)] : [];
+    const renamed = group.folder ? renamedIn(group) : [];
     setState(job, 'done', { bytes_done: item.bytes_total, ...(renamed.length > 0 && { renamed }) });
   }
 
@@ -966,11 +1046,14 @@ export function createUploads({
         cancelled: false,
         started: false,
         waiting: [],
-        calls: new Set(),
+        calls: new Map(),
+        stop: new AbortController(),
+        look: null,
         rateFrom: null,
         allowed: null,
+        merges: false,
+        alike: false,
         unsentNames: [],
-        renamed: [],
         item: {
           id,
           batch,

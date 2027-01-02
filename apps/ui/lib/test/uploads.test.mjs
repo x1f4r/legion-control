@@ -15,6 +15,7 @@ const MAX_READ_BYTES = 768 * 1024 - 384;
  * A machine with the tools an upload uses. `hooks.before` and `hooks.after` lose answers, and
  * `hooks.old` makes it an older Legion, without `expect_size` and with `invalid_args` for a folder.
  * It refuses the names its system does, and a new file whose name leaves no room for a machine's own.
+ * With `hooks.merges` its disk takes names for one that differ only in case or in how they spell a letter.
  */
 function fakeMachine(hooks = {}, os = 'linux') {
   const files = new Map();
@@ -27,6 +28,14 @@ function fakeMachine(hooks = {}, os = 'linux') {
     const names = path.split(/[\\/]/).slice(1);
     if (os === 'windows' && names.some((name) => /[:*?"<>|]|[. ]$|^(aux|con|nul)(\.|$)/i.test(name))) fail('invalid_args');
     if (names.some((name, i) => Buffer.byteLength(name) > (i === names.length - 1 ? room : 255))) fail('failed');
+  };
+  const folded = (path) => path.normalize('NFD').toLowerCase();
+  /** `path` as the disk spells what there is of it. */
+  const onDisk = (path) => {
+    if (!hooks.merges || !path) return path;
+    const there = [...files.keys(), ...dirs].find((name) => folded(name) === folded(path));
+    const cut = path.lastIndexOf('/');
+    return there ?? (cut > 0 ? onDisk(path.slice(0, cut)) + path.slice(cut) : path);
   };
   const tools = {
     'meta.version': () => ({ os }),
@@ -72,8 +81,8 @@ function fakeMachine(hooks = {}, os = 'linux') {
     },
     'fs.mkdir'({ path, parents }) {
       check(path);
-      if (dirs.has(path) && !parents) fail('exists');
-      dirs.add(path);
+      if ((dirs.has(path) && !parents) || files.has(path)) fail('exists');
+      for (let at = path.length; at > 0 && !dirs.has(path.slice(0, at)); at = path.lastIndexOf('/', at - 1)) dirs.add(path.slice(0, at));
       return {};
     },
     'fs.remove'({ path }) {
@@ -81,6 +90,12 @@ function fakeMachine(hooks = {}, os = 'linux') {
       return {};
     },
   };
+  for (const [name, tool] of Object.entries(tools)) {
+    tools[name] = ({ ...args }) => {
+      for (const each of ['path', 'from', 'to']) if (args[each]) args[each] = onDisk(args[each]);
+      return tool(args);
+    };
+  }
   async function call(tool, args, options) {
     const seen = { tool, args, on: options.on, number: calls.filter((c) => c.tool === tool).length + 1 };
     calls.push(seen);
@@ -166,7 +181,7 @@ test('groupUploads makes one row per loose file and per folder, and refuses path
     Object.assign(fileOf('a\\b.txt', bytesOf(1)), { webkitRelativePath: 'trip/day 2/a/b.txt' }),
   ]);
   assert.deepEqual(
-    groups.map((g) => [g.name, g.folder, g.files.map((f) => f.parts.join('/')), g.dirs?.map((d) => d.join('/'))]),
+    groups.map((g) => [g.name, g.folder, g.files.map((f) => f.parts.join('/')), g.dirs?.map((d) => d.parts.join('/'))]),
     [
       ['a.txt', false, [''], undefined],
       ['trip', true, ['day 1/a.txt', 'b.txt', 'day 2/a\\b.txt'], ['empty']],
@@ -374,6 +389,51 @@ test('trying a folder again sends what has gone from the machine since', async (
   }
 });
 
+test('a folder refused once more says what has gone from the machine since', async () => {
+  let refuse = (c) => c.args.path.startsWith('~/trip/new/');
+  const machine = fakeMachine({
+    before(c) {
+      if (c.tool === 'fs.write' && refuse(c)) throw { code: 'failed', message: 'No space left.' };
+    },
+  });
+  const { uploads, settled } = start(machine);
+  const paths = ['a', 'b', ...Array.from({ length: 30 }, (_, i) => `new/${i}`)];
+  const files = paths.map((path) => ({ file: fileOf(path, bytesOf(1)), path: `trip/${path}` }));
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
+  assert.equal((await settled(id)).unsent.count, 30);
+  machine.files.delete('~/trip/a');
+  refuse = () => true;
+  await uploads.transferControl(id, 'resume');
+  assert.equal((await settled(id)).unsent.count, 31);
+});
+
+test('trying a folder again counts only the empty folders that are still there', async () => {
+  let refused = /b$/;
+  let blind = false;
+  const machine = fakeMachine({
+    before(c) {
+      if ((c.tool === 'fs.mkdir' && refused.test(c.args.path)) || (blind && c.tool === 'fs.stat')) throw { code: 'denied', message: 'No.' };
+    },
+  });
+  const { uploads, settled } = start(machine);
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [{ path: 'trip/a/' }, { path: 'trip/b/' }] });
+  assert.equal((await settled(id)).state, 'failed');
+  const again = async () => {
+    await uploads.transferControl(id, 'resume');
+    const { state, unsent, unsure } = await settled(id);
+    return [state, unsent?.names, unsure];
+  };
+  refused = /a$/;
+  blind = true;
+  assert.deepEqual(await again(), ['failed', ['trip/a'], true]);
+  machine.dirs.delete('~/trip/a');
+  blind = false;
+  assert.deepEqual(await again(), ['failed', ['trip/a'], true]);
+  refused = /-/;
+  assert.equal((await again())[0], 'done');
+  assert.ok(machine.dirs.has('~/trip/a') && machine.dirs.has('~/trip/b'));
+});
+
 test('a file of a folder that can no longer be read is named', async () => {
   const { uploads, settled } = start(fakeMachine());
   const locked = fileOf('locked.raw', bytesOf(3));
@@ -504,15 +564,19 @@ test('no more than three files are on their way, also once a silent machine is b
       now -= 1;
     },
   });
-  const { uploads, settled } = start(machine, { wait: () => new Promise((resolve) => setTimeout(resolve, 2)) });
-  const films = (...names) => names.map((name) => fileOf(name, bytesOf(8 * MIB)));
-  const late = await uploads.upload({ machine: 'laptop', dir: '~', files: films('1.bin', '2.bin', '3.bin') });
-  const other = await uploads.upload({ machine: 'tower', dir: '~', files: films('a.bin', 'b.bin', 'c.bin') });
-  await settled(other.ids[0], ['running']);
-  await new Promise((resolve) => setTimeout(resolve, 5));
-  away = false;
-  for (const id of [...late.ids, ...other.ids]) assert.equal((await settled(id)).state, 'done');
-  assert.equal(most, 3);
+  const films = (size, ...names) => names.map((name) => fileOf(name, bytesOf(size)));
+  for (const size of [1, 8 * MIB]) {
+    away = true;
+    most = 0;
+    const { uploads, settled } = start(machine, { wait: () => new Promise((resolve) => setTimeout(resolve, 2)) });
+    const late = await uploads.upload({ machine: 'laptop', dir: '~', files: films(size, '1.bin', '2.bin', '3.bin') });
+    const other = await uploads.upload({ machine: 'tower', dir: '~', files: films(8 * MIB, 'a.bin', 'b.bin', 'c.bin') });
+    await settled(other.ids[0], ['running']);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    away = false;
+    for (const id of [...late.ids, ...other.ids]) assert.equal((await settled(id)).state, 'done');
+    assert.equal(most, 3, `${size} bytes`);
+  }
 });
 
 test('Cancel does not wait for a silent machine, which loses the partial file once it answers', async () => {
@@ -532,6 +596,56 @@ test('Cancel does not wait for a silent machine, which loses the partial file on
   assert.equal(machine.files.size, 1);
   silent = false;
   while (machine.files.size > 0) await new Promise((resolve) => setTimeout(resolve, 1));
+});
+
+test('Cancel ends soon at whichever step a machine falls silent, and says what may have arrived', async () => {
+  const small = [fileOf('a.txt', bytesOf(10))];
+  const film = [fileOf('film.mkv', bytesOf(2 * MIB))];
+  const trip = [{ file: fileOf('x', bytesOf(1)), path: 'trip/x' }, { path: 'trip/a/' }];
+  /** Cancels while `tool` gets no answer. With `back`, the machine answers what comes after that. */
+  const cancelAt = async (files, tool, back) => {
+    let hit = false;
+    let silent = false;
+    const asked = [];
+    const machine = fakeMachine();
+    const call = (name, args, { signal, ...options }) => {
+      if (!hit && name === tool) hit = silent = true;
+      if (!silent) return machine.call(name, args, options);
+      return new Promise((_, reject) => {
+        const stop = () => reject({ code: 'cancelled' });
+        asked.push(stop);
+        if (signal.aborted) stop();
+        signal.addEventListener('abort', stop);
+      });
+    };
+    const { uploads, settled } = start({ call });
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
+    while (!hit) await new Promise((resolve) => setTimeout(resolve, 1));
+    const from = Date.now();
+    await uploads.transferControl(id, 'cancel');
+    silent = !back;
+    const item = await settled(id);
+    uploads.clear();
+    for (const stop of asked) stop();
+    assert.equal(item.state, 'cancelled');
+    assert.ok(Date.now() - from < 6_000, `${tool} ended after ${Date.now() - from} ms`);
+    return item.unsure;
+  };
+  const steps = [[small, 'fs.write'], [film, 'fs.write'], [film, 'fs.move'], [trip, 'fs.mkdir'], [trip, 'fs.move'], [trip, 'fs.write']];
+  const ends = (back) => Promise.all(steps.map(([files, tool]) => cancelAt(files, tool, back)));
+  const [silent, back] = await Promise.all([ends(false), ends(true)]);
+  assert.deepEqual(silent, [true, false, true, false, false, true]);
+  // Without its partial file nothing can take its name any more. A small file may still come.
+  assert.deepEqual(back, [true, false, false, false, false, true]);
+});
+
+test('Cancel does not wait for a file that this device cannot finish reading', async () => {
+  const file = fileOf('a.txt', bytesOf(10));
+  file.arrayBuffer = () => new Promise(() => {});
+  const { uploads, settled } = start(fakeMachine());
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [file] });
+  await uploads.transferControl(id, 'cancel');
+  assert.deepEqual([(await settled(id)).state, (await settled(id)).unsure], ['cancelled', false]);
 });
 
 test('a folder is one row, keeps its tree, and never merges into a folder of the same name', async () => {
@@ -647,6 +761,47 @@ test('folders that differ only in a backslash stay apart on Windows', async () =
   assert.ok(machine.dirs.has('~/trip/A_B (3)/empty'));
 });
 
+test('names that differ only in case stay apart on a disk that merges them, and are kept on any other', async () => {
+  const paths = ['A/x', 'a/y', 'a/A/z', 'a/a/z', 'a (2)/x', 'B', 'b/x', 'e\u0301/x', '\u00e9/x'];
+  const send = async (hooks, os) => {
+    const machine = fakeMachine(hooks, os);
+    const { uploads, settled } = start(machine);
+    const files = paths.map((path, i) => ({ file: fileOf('x', bytesOf(i + 1)), path: `trip/${path}` }));
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [...files, { path: 'trip/C/' }, { path: 'trip/c/' }] });
+    const item = await settled(id);
+    assert.equal(item.error, null);
+    const found = paths.map((_, i) => [...machine.files].find(([, bytes]) => bytes.length === i + 1)[0].slice('~/trip/'.length));
+    return { found, item, dirs: machine.dirs };
+  };
+  const deny = (...tools) => (c) => {
+    if (tools.includes(c.tool)) throw { code: 'denied', message: 'No.' };
+  };
+  for (const [hooks, os] of [
+    [{ merges: true }, 'windows'],
+    [{ merges: true }, 'macos'],
+    [{ merges: true }, 'linux'],
+    [{ merges: true, before: deny('meta.version') }, 'macos'],
+    [{ merges: true, before: deny('meta.version', 'fs.stat') }, 'macos'],
+  ]) {
+    const { found, item, dirs } = await send(hooks, os);
+    assert.deepEqual(found, ['A/x', 'a (3)/y', 'a (3)/A/z', 'a (3)/a (2)/z', 'a (2)/x', 'B', 'b (2)/x', 'e\u0301/x', '\u00e9 (2)/x']);
+    assert.ok(dirs.has('~/trip/C') && dirs.has('~/trip/c (2)'));
+    assert.deepEqual(item.renamed.map((each) => each.saved), ['a (3)', 'a (2)', 'b (2)', '\u00e9 (2)', 'c (2)']);
+  }
+  for (const hooks of [{}, { before: deny('meta.version') }, { before: deny('fs.stat') }]) {
+    const { found, item, dirs } = await send(hooks, 'linux');
+    assert.deepEqual([found, item.renamed], [paths, undefined]);
+    assert.ok(dirs.has('~/trip/C') && dirs.has('~/trip/c'));
+  }
+  // One that is refused is named as the person knows it.
+  const before = (c) => {
+    if (c.tool === 'fs.mkdir' && c.args.path.endsWith('c (2)')) throw { code: 'failed', message: 'No.' };
+  };
+  const { uploads, settled } = start(fakeMachine({ merges: true, before }, 'macos'));
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [{ path: 'trip/C/' }, { path: 'trip/c/' }] });
+  assert.deepEqual((await settled(id)).unsent.names, ['trip/c']);
+});
+
 test('a name keeps every backslash on Unix, also one in front that hides a parent', async () => {
   const machine = fakeMachine();
   const { uploads, settled } = start(machine);
@@ -691,6 +846,31 @@ test('trying again after the file took its name does not send it a second time',
     assert.deepEqual([...machine.files.keys()], ['~/x'], what);
     assert.ok(machine.files.get('~/x').equals(Buffer.from(bytes)), what);
   }
+});
+
+test('a file that may have arrived is still said to be so when a second try is cancelled', async () => {
+  let refuse = false;
+  let second = false;
+  const machine = fakeMachine({
+    before(c) {
+      if (refuse) throw { code: 'denied', message: 'No.' };
+      if (second) throw { code: 'failed', message: 'No.' };
+    },
+    after(c) {
+      if (c.tool !== 'fs.move') return;
+      refuse = true;
+      throw offline;
+    },
+  });
+  const { uploads, settled } = start(machine);
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('film.mkv', bytesOf(2 * MIB))] });
+  assert.equal((await settled(id)).unsure, true);
+  refuse = false;
+  second = true;
+  await uploads.transferControl(id, 'resume');
+  assert.equal((await settled(id)).unsure, true);
+  await uploads.transferControl(id, 'cancel');
+  assert.deepEqual([(await settled(id, ['cancelled'])).unsure, machine.files.has('~/film.mkv')], [true, true]);
 });
 
 test('trying again while the machine is still away keeps to the name that may have arrived', async () => {
@@ -947,20 +1127,22 @@ test('a folder whose every file is refused stops soon, with the machine\'s own r
 
 test('a disk in a format of Windows gets names it takes, whatever the machine runs', async () => {
   const machine = fakeMachine({
+    merges: true,
     before(c) {
       if (/[:?]/.test(c.args.to || (c.tool === 'fs.write' && c.args.path) || '')) throw { code: 'failed', message: 'Invalid argument.' };
       if (c.tool === 'fs.mkdir' && /[:?]/.test(c.args.path)) throw { code: 'failed', message: 'Invalid argument.' };
     },
   });
   const { uploads, settled } = start(machine);
-  const names = ['a.txt', 'CON', 'end./c', 'day?/b.txt', ...Array.from({ length: 30 }, (_, i) => `Scan 10:${i}.pdf`)];
+  const names = ['a.txt', 'CON', 'end./c', 'day?/b.txt', 'Day?/c.txt', ...Array.from({ length: 30 }, (_, i) => `Scan 10:${i}.pdf`)];
   const files = names.map((name) => ({ file: fileOf(name, bytesOf(1)), path: `trip/${name}` }));
   const loose = { file: fileOf('c:d.txt', bytesOf(1)) };
   const { ids } = await uploads.upload({ machine: 'tower', dir: '~', files: [...files, loose, { file: fileOf('x', bytesOf(1)), path: 'e:f/x' }] });
   const items = await Promise.all(ids.map((id) => settled(id)));
   assert.deepEqual(items.map((item) => [item.name, item.state]), [['trip', 'done'], ['c_d.txt', 'done'], ['e_f', 'done']]);
-  assert.equal(items[0].renamed.length, 31);
-  assert.equal(machine.files.size, 36);
+  assert.deepEqual(items[0].renamed.slice(0, 2), [{ original: 'day?', saved: 'day_' }, { original: 'Day?', saved: 'Day_ (2)' }]);
+  assert.equal(items[0].renamed.length, 32);
+  assert.equal(machine.files.size, 37);
   assert.ok(machine.files.has('~/trip/CON') && machine.files.has('~/trip/end./c'));
   assert.ok(machine.files.has('~/trip/day_/b.txt') && machine.files.has('~/trip/Scan 10_29.pdf'));
 });
@@ -1015,20 +1197,21 @@ test('after a pause the remaining files go first, and the sent ones are checked 
 
 // Each step of an upload is hit by a fault, and what is on the disk is compared with what the person
 // reads in Activity, on the share screen and in the notification. `UPLOAD_FAULTS=all` tries every
-// fault, older machines and the roles in between, which takes minutes.
+// fault, older machines, both kinds of disk and the roles in between, which takes minutes.
 const LOOKING = ['fs.stat', 'fs.read', 'fs.list'];
 const ALL_FAULTS = process.env.UPLOAD_FAULTS === 'all';
 const most = (all, few) => (ALL_FAULTS ? all : few);
 const ROLES = {
   all: [],
   'write only': [...LOOKING, 'fs.remove'],
-  ...(ALL_FAULTS && { 'no stat': ['fs.stat'], 'no read': ['fs.read'], 'no remove': ['fs.remove'], 'no look': LOOKING }),
+  ...(ALL_FAULTS && { 'no stat': ['fs.stat'], 'no read': ['fs.read'], 'no remove': ['fs.remove'], 'no look': LOOKING, 'knows nothing': ['meta.version', ...LOOKING] }),
 };
 const SENT = {
   small: [['a.txt', 10]],
   large: [['film.mkv', MIB + 9]],
   folder: [['docs/a.txt', 10], ['docs/sub/film.mkv', MIB + 9], ['docs/empty/', null]],
   several: [['a.txt', 10], ['docs/b.txt', 10], ['film.mkv', MIB + 9]],
+  twins: [['docs/A/a.txt', 10], ['docs/a/a.txt', 10], ['docs/E/', null], ['docs/e/', null]],
 };
 const SOURCES = Object.fromEntries(
   Object.entries(SENT).map(([kind, list]) => [
@@ -1040,7 +1223,7 @@ const HITS = most(['request lost', 'answer lost', 'late', 'none'], ['answer lost
 const THEN = ['goes on', 'away', 'refused', 'pause', 'cancel', 'cancel, away', 'sign-out', 'sign-out, away'].filter((then) => ALL_FAULTS || !/goes on|pause|t, away/.test(then));
 const ENDED = ['done', 'failed', 'cancelled'];
 
-async function hitUpload({ kind, role, old, taken, hit, then, at, after = 'retry' }) {
+async function hitUpload({ kind, role, old, taken, merges, hit, then, at, after = 'retry' }) {
   const late = [];
   let away = false;
   let refused = false;
@@ -1057,6 +1240,7 @@ async function hitUpload({ kind, role, old, taken, hit, then, at, after = 'retry
   };
   const machine = fakeMachine({
     old,
+    merges,
     async before(c) {
       c.turn = calls += 1;
       land(c.turn);
@@ -1071,7 +1255,7 @@ async function hitUpload({ kind, role, old, taken, hit, then, at, after = 'retry
       if (hit === 'late') late.push({ ...c, turn: at + 2 });
       if (hit !== 'none' && hit !== 'answer lost') throw offline;
     },
-  });
+  }, merges ? 'macos' : 'linux');
   async function call(...args) {
     const turn = calls + 1;
     const answer = machine.call(...args);
@@ -1116,7 +1300,7 @@ async function hitUpload({ kind, role, old, taken, hit, then, at, after = 'retry
   }
   const rest = async (states) => {
     for (let quiet = 0, seen = -1, turns = 0; quiet < 4; seen = calls) {
-      if ((turns += 1) > 3_000) throw new Error(`It never ends: ${JSON.stringify({ kind, role, old, taken, hit, then, at, after })}`);
+      if ((turns += 1) > 3_000) throw new Error(`It never ends: ${JSON.stringify({ kind, role, old, taken, merges, hit, then, at, after })}`);
       await new Promise((resolve) => setTimeout(resolve, 0));
       const items = await uploads.transfers();
       quiet = seen === calls && items.every((item) => states.includes(item.state)) ? quiet + 1 : 0;
@@ -1138,7 +1322,8 @@ async function hitUpload({ kind, role, old, taken, hit, then, at, after = 'retry
       const folder = own[0].path.includes('/');
       const isThere = ({ path, bytes }, under) => {
         const inside = [under, ...path.split('/').slice(1)].join('/').replace(/\/$/, '');
-        if (!bytes) return machine.dirs.has(inside);
+        if (!bytes) return machine.dirs.has(inside) || (kind === 'twins' && machine.dirs.has(`${inside} (2)`));
+        if (kind === 'twins') return [inside, inside.replace('/a/', '/a (2)/')].some((name) => machine.files.get(name)?.equals(bytes));
         const [, stem, end] = /^(.*?)(\.[a-z]+)$/.exec(inside);
         return [...machine.files].some(([name, there]) => there.equals(bytes) && !mine.has(name) && name.startsWith(stem) && name.endsWith(end));
       };
@@ -1150,6 +1335,11 @@ async function hitUpload({ kind, role, old, taken, hit, then, at, after = 'retry
       const line = [formatDeviceTransferTitle(item), item.state, formatPastTransferLine(item), deviceTransferProblem(item, { deviceNoun: 'browser' })].join(' | ');
       if (item.state === 'done') {
         if (count < own.length) say('not there', line);
+        const numbered = [...machine.files.keys(), ...machine.dirs].filter((name) => /\/[a-e] \(2\)$/.test(name)).length;
+        const said = (item.renamed || []).filter(({ original }) => original.length === 1).length;
+        if (kind === 'twins' && numbered !== said) say(`${numbered} renamed, not ${said}`, line);
+        // Where a role may neither look nor know the system, nobody can tell.
+        if (numbered > 0 && !merges && role !== 'knows nothing' && then !== 'refused') say('renamed in vain', line);
         if (!folder && !machine.files.get(item.path)?.equals(own[0].bytes)) say('another name', line);
         return;
       }
@@ -1220,16 +1410,16 @@ test('whatever goes wrong at whichever step of an upload, what the person reads 
   globalThis.FileReader = QuickReader;
   t.after(() => delete globalThis.FileReader);
   const problems = new Map();
-  for (const kind of most(Object.keys(SENT), ['several'])) {
+  for (const kind of most(Object.keys(SENT), ['several', 'twins'])) {
     for (const role of Object.keys(ROLES)) {
       for (const old of most([false, true], [false])) {
-        for (const taken of most([false, true], [true])) {
-          const { calls } = await hitUpload({ kind, role, old, taken, hit: 'none', then: 'goes on', at: 0 });
+        for (const [taken, merges] of kind === 'twins' ? most([[false, false], [false, true]], [[false, true]]) : most([[false], [true]], [[true]])) {
+          const { calls } = await hitUpload({ kind, role, old, taken, merges, hit: 'none', then: 'goes on', at: 0 });
           const jobs = [];
           for (const hit of HITS) {
             for (const then of THEN) {
               for (const after of then.startsWith('cancel') || then.startsWith('sign') || then === 'goes on' ? ['retry'] : most(['retry', 'cancel', 'cancel, away'], ['cancel'])) {
-                for (let at = 1; at <= calls; at += 1) jobs.push({ kind, role, old, taken, hit, then, at, after });
+                for (let at = 1; at <= calls; at += 1) jobs.push({ kind, role, old, taken, merges, hit, then, at, after });
               }
             }
           }
