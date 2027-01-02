@@ -8,7 +8,8 @@ measure.py command [--runs N] [--warm N] [--gap MS] -- <command...>
 
 measure.py interrupt [--runs N] [--flood S] -- <command...>
     The command opens a shell on a terminal. Let that flood the terminal for some seconds, type
-    Ctrl-C, and time how long the prompt takes. A row is the milliseconds.
+    Ctrl-C, and time how long the prompt takes. A row is the milliseconds. It is an error if the
+    flood has ended by then, as the prompt takes no time on a terminal that is silent.
 
 The bytes are those on the wire with their IP headers, acknowledgements and repeats, without the
 frames of the Ethernet around them.
@@ -16,6 +17,7 @@ frames of the Ethernet around them.
 
 import argparse
 import fcntl
+import math
 import os
 import pty
 import select
@@ -27,6 +29,9 @@ import time
 
 ETHERNET_HEADER = 14
 PROMPT = b"PROMPT> "
+# A flood goes on if something of it came in the last so many seconds. That is longer than any round trip,
+# and the shortest flood lasts longer than what was on its way when it stopped.
+SILENCE, SHORTEST_FLOOD = 0.5, 2
 
 
 def wire_bytes(table="/proc/net/dev"):
@@ -106,6 +111,17 @@ class Terminal:
                 return count
         sys.exit(f"measure: {text!r} did not appear in {seconds} seconds, but {tail[-200:]!r}")
 
+    def flooded(self, seconds):
+        """Read for so long, and stop the measurement if nothing comes any more; the bytes read."""
+        last, count = -math.inf, 0
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            if data := self.read(left):
+                last, count = time.monotonic(), count + len(data)
+        if last < end - SILENCE:
+            sys.exit(f"measure: nothing came in the last {SILENCE} seconds before Ctrl-C, after {count} bytes in {seconds} seconds")
+        return count
+
     def close(self):
         os.close(self.terminal)
         os.waitpid(self.process, 0)
@@ -116,9 +132,7 @@ def time_interrupt(options):
         shell = Terminal(options.command)
         shell.until(PROMPT, 30)
         shell.type(b"yes 'the quick brown fox jumps over it'\r")
-        end, flood = time.monotonic() + options.flood, 0
-        while time.monotonic() < end:
-            flood += len(shell.read(end - time.monotonic()))
+        flood = shell.flooded(options.flood)
         start = time.perf_counter()
         shell.type(b"\x03")
         after = shell.until(PROMPT, 60)
@@ -145,6 +159,8 @@ def main():
     for kind in (command, interrupt):
         kind.add_argument("command", nargs="+")
     options = parser.parse_args()
+    if options.measure is time_interrupt and options.flood < SHORTEST_FLOOD:
+        interrupt.error(f"a flood takes at least {SHORTEST_FLOOD} seconds")
     options.measure(options)
 
 

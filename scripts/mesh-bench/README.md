@@ -86,7 +86,8 @@ settings; `MACHINES=4` makes a network of four.
 - `address_of <machine>` is its own address, `reach_of` the one others find it at: that of its router, if
   that hides the machine. Both follow a move.
 - `report <metric> <unit>...` reads rows of numbers, one column for each metric, and prints the results.
-- `lib/measure.py` times a command and counts its bytes, or times Ctrl-C on a terminal.
+- `lib/measure.py` times a command and counts its bytes, or times Ctrl-C on a terminal that `yes` floods. If
+  nothing came in the last half second before Ctrl-C, it ends with an error: a terminal that hangs is fast.
 - `udp_serve` and `udp_run <host> <port>` from `lib/udp.sh` are the stream of the case `udp`: a server on
   tower, and the measurement on laptop. A case that forwards `$UDP_PORT` measures the same through the mesh.
 - `$PROFILE`, `$RTT` (ms), `$RATE` (Mbit/s), `$LOSS` (%), `$WAY` and `${MACHINES[@]}` describe the network.

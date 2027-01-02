@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Ctrl-C while `yes` floods a terminal over ssh: from the key to the prompt. A new connection for each
-# run, and as long a flood as it takes to fill the queues. RUNS=10 FLOOD=6 (seconds)
+# run, and as long a flood as it takes to fill the queues. RUNS=10 FLOOD=6 (seconds, at least 2)
 source "$B/lib/ssh.sh"
 
 case_profiles() { ssh_profiles; }

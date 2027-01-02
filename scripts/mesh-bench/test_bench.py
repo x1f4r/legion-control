@@ -85,6 +85,34 @@ class Measure(unittest.TestCase):
             file.flush()
             self.assertEqual(measure.wire_bytes(file.name), (15200, 1100))
 
+    def test_ctrl_c_counts_only_while_the_terminal_is_flooded(self):
+        """A program that hangs, or is not there, leaves a terminal on which Ctrl-C is very fast."""
+        shells = {
+            "": (0, ""),
+            'yes() { command yes "$1" | head -c 100000; sleep 1000; }': (1, "nothing came"),
+            "yes() { sleep 1000; }": (1, "nothing came"),
+            "yes() { :; }": (1, "nothing came"),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            started = []
+            for number, definition in enumerate(shells):
+                file = Path(directory, str(number))
+                file.write_text(f"PS1='PROMPT> '\n{definition}\n")
+                command = [sys.executable, str(HERE / "lib/measure.py"), "interrupt", "--runs", "1", "--flood", "2", "--"]
+                shell = ["bash", "--noprofile", "--rcfile", str(file), "-i"]
+                started.append(subprocess.Popen([*command, *shell], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            for process, (definition, (status, text)) in zip(started, shells.items(), strict=True):
+                with self.subTest(definition):
+                    rows, said = process.communicate(timeout=60)
+                    self.assertEqual((process.returncode, len(rows.split())), (status, 1 - status), rows + said)
+                    self.assertIn(text, said)
+
+    def test_a_flood_lasts_longer_than_what_is_on_its_way(self):
+        command = [sys.executable, str(HERE / "lib/measure.py"), "interrupt", "--flood", "0.5", "--", "bash"]
+        result = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60, check=False)
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertIn("at least 2 seconds", result.stderr)
+
 
 class Probe(unittest.TestCase):
     def test_the_question_for_any_quic_server_has_the_form_all_versions_share(self):
