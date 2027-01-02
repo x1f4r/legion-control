@@ -513,7 +513,7 @@ impl Book {
             _ => return Ok(()),
         };
         let out = |block: &Block| block.signed && hits(block, key, pairing);
-        if !self.blocked.iter().any(out) {
+        if !self.blocks().iter().any(out) {
             return Ok(());
         }
         Err(ErrorBody::new(

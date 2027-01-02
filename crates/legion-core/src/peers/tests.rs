@@ -326,6 +326,35 @@ fn a_flood_from_one_machine_fills_no_file_and_keeps_nobody_from_removing() {
     }
 }
 
+#[test]
+fn a_removed_key_is_refused_also_if_only_the_list_still_says_it() {
+    let mut fleet = TestFleet::new(&["tower", "pi"]);
+    let (own, pi) = (fleet.key("tower"), fleet.key("pi"));
+    let entry = fleet.list().machines.iter().find(|one| one.key == pi);
+    let machine = entry.unwrap().clone();
+    fleet.change(&[remove(pi, false)]);
+    let mut book = Book::new(Opened::check(&fleet.fleet(), fleet.signed()).unwrap());
+    // As it is when there was no room left to keep it twice.
+    book.blocked.clear();
+    let request = Request {
+        id: String::new(),
+        at: String::new(),
+        on: "tower".to_owned(),
+        door: "mcp".to_owned(),
+        by: Vec::new(),
+        who: "owner".to_owned(),
+        change: Change::Add {
+            machine,
+            replaces: None,
+        },
+    };
+    let now = Timestamp::from_second(1_767_000_000).unwrap();
+    let error = book.ask(request, &own, now).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Denied);
+    assert!(error.hint.unwrap().contains("--new-key"));
+    assert!(book.asked.is_empty());
+}
+
 /// Whether a signature took this key out.
 fn has_removed(book: &Book, key: &PeerKey) -> bool {
     let blocks = book.blocks();
