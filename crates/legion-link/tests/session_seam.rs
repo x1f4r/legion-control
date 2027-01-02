@@ -1,7 +1,7 @@
 //! Sessions over a transport that has already said who is there: the first request without `hello`,
 //! what becomes of a call whose stream broke, and lists of tools that are only sent once.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::panic, clippy::unwrap_used)]
 
 use std::future::Future;
 use std::path::Path;
@@ -75,6 +75,13 @@ fn session_over(near: StreamIo) -> Session {
         None,
         hello_of("tower"),
     )
+}
+
+/// Nothing here takes so long, so what does is stuck.
+async fn within<T>(what: &str, work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(20), work)
+        .await
+        .unwrap_or_else(|_| panic!("{what} is stuck"))
 }
 
 async fn call(session: &Session, args: Value) -> Result<Value, CallError> {
@@ -259,7 +266,8 @@ fn large() -> Value {
 #[tokio::test]
 async fn a_large_request_that_is_refused_before_it_is_read_was_not_written() {
     for (name, last) in [("refused", refusal(false)), ("ended", end_with(0))] {
-        // Whether it stops reading, and how long after that it gives its reason.
+        // Whether it stops reading, or takes nothing more without a word, and how long after that it
+        // gives its reason.
         for (stops, pause) in [(false, 0), (true, 0), (true, 300)] {
             let (session, far) = over_a_stream();
             let last = last.clone();
@@ -269,9 +277,9 @@ async fn a_large_request_that_is_refused_before_it_is_read_was_not_written() {
                 let mut out = FrameWriter::new(far.send, Zip::Off);
                 out.send(last).await.unwrap();
                 let _ = out.finish().await;
-                drop(recv);
+                recv
             });
-            let error = call(&session, large()).await.unwrap_err();
+            let error = within(name, call(&session, large())).await.unwrap_err();
             far.await.unwrap();
             assert!(
                 matches!(error, CallError::NotWritten(_)),
@@ -373,6 +381,22 @@ async fn a_far_side_that_gives_no_reason_is_not_waited_for_longer_than_two_secon
     drop(far.send);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_request_that_nobody_takes_ends_with_the_side_that_answers() {
+    // Two pipes that know nothing of each other, so writing does not hear that reading ended.
+    let (from_far, far_out) = tokio::io::duplex(1024);
+    let (to_far, _never_read) = tokio::io::duplex(1024);
+    let hello = hello_of("tower");
+    let session = Session::open_known(from_far, to_far, Box::new(Plain), "tower", None, hello);
+    let asked = tokio::spawn(async move { call(&session, large()).await });
+    // It writes as much as fits before the far side goes away.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!asked.is_finished());
+    drop(far_out);
+    let error = within("the call", asked).await.unwrap().unwrap_err();
+    assert!(matches!(error, CallError::LostInFlight(_)), "{error:?}");
+}
+
 /// Numbers that are the same in every run.
 struct Dice(u64);
 
@@ -436,11 +460,12 @@ async fn a_cut_anywhere_never_hides_that_a_request_may_have_run() {
         };
         let session = session_over(near);
         let text = "x".repeat(usize::try_from(size).unwrap());
-        let result = call(&session, json!({ "text": text })).await;
+        let name = format!("call {round}");
+        let result = within(&name, call(&session, json!({ "text": text }))).await;
         drop(session);
         cut.abort();
         let _ = cut.await;
-        program.await.unwrap();
+        within(&format!("program {round}"), program).await.unwrap();
         let ran = ran.load(Ordering::SeqCst);
         match result {
             Ok(_) => {
