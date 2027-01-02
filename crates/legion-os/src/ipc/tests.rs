@@ -185,6 +185,34 @@ async fn a_program_that_left_before_it_was_let_in_is_still_heard() {
     }
 }
 
+#[tokio::test]
+async fn a_listener_without_room_is_busy_and_not_gone() {
+    let home = tempfile::tempdir().unwrap();
+    let place = home.path().join("sock");
+    let listener = LocalListener::bind(&place).unwrap();
+    // Windows has room for a few anyway.
+    #[cfg(unix)]
+    unix::let_few_wait(&listener);
+    let mut waiting = Vec::new();
+    let error = loop {
+        match soon("a connect", ask(&place)).await {
+            Ok(stream) => waiting.push(stream),
+            Err(error) => break error,
+        }
+        assert!(waiting.len() < 50, "there is no end of room");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::ResourceBusy, "{error}");
+    assert!(!waiting.is_empty());
+    // And one that comes now waits until there is room again.
+    tokio::spawn(async move {
+        sleep(Duration::from_millis(300)).await;
+        drop(waiting);
+        echo(listener).await
+    });
+    let stream = ask(&place).await.unwrap();
+    assert_eq!(answered(stream, b"room").await, b"room");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_thousand_programs_at_once() {
     const ALL: usize = 1000;
@@ -439,10 +467,19 @@ mod unix {
     use std::fs;
     #[cfg(target_os = "linux")]
     use std::os::fd::AsFd;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixListener as Plain;
 
     use super::*;
+
+    /// Makes the queue of this listener as short as the system allows.
+    #[allow(unsafe_code)]
+    pub(super) fn let_few_wait(listener: &LocalListener) {
+        // SAFETY: takes numbers only, and the socket is open.
+        let done = unsafe { libc::listen(listener.inner.socket.as_raw_fd(), 1) };
+        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+    }
 
     /// A program that is being started has a copy of every socket until it runs.
     #[cfg(target_os = "linux")]

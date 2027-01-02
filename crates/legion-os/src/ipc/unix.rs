@@ -16,7 +16,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::{Instant, sleep, timeout};
 
-use super::{BoxRead, BoxWrite, LocalPeer, NO_ROOM, ROOM_WAIT, fail, longer, somebody_listens};
+use super::{
+    BoxRead, BoxWrite, LocalPeer, NO_ROOM, ROOM_WAIT, fail, longer, no_room, somebody_listens,
+};
 
 /// The longest path a socket gets directly. The system takes 107 bytes, macOS 103, and one more is
 /// needed while the socket is made.
@@ -138,8 +140,11 @@ impl Stream {
                 || (cfg!(target_vendor = "apple")
                     && error.kind() == io::ErrorKind::ConnectionRefused
                     && somebody_listens(&place));
-            if !full || Instant::now() >= until {
+            if !full {
                 return Err(error);
+            }
+            if Instant::now() >= until {
+                return Err(no_room(&place));
             }
             sleep(pause).await;
             pause = longer(pause);

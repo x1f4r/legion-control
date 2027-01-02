@@ -138,7 +138,8 @@ pub struct LocalStream {
 impl LocalStream {
     /// Connects to the socket at `place`. Fails with [`io::ErrorKind::PermissionDenied`] if it
     /// belongs to another account, before a byte is sent to it, with [`io::ErrorKind::NotFound`] if
-    /// there is none, and with [`io::ErrorKind::ConnectionRefused`] if nobody listens there any more.
+    /// there is none, with [`io::ErrorKind::ConnectionRefused`] if nobody listens there any more, and
+    /// with [`io::ErrorKind::ResourceBusy`] if somebody does and has had no room for 3 s.
     pub async fn connect(place: &Path) -> io::Result<LocalStream> {
         match sys::Stream::connect(place).await {
             Ok(inner) => Ok(LocalStream { inner }),
@@ -248,6 +249,16 @@ fn nobody_listens(place: &Path) -> io::Error {
     fail(
         io::ErrorKind::ConnectionRefused,
         format!("nobody listens at {} any more", place.display()),
+    )
+}
+
+fn no_room(place: &Path) -> io::Error {
+    fail(
+        io::ErrorKind::ResourceBusy,
+        format!(
+            "the program that listens at {} has no room for another connection right now",
+            place.display()
+        ),
     )
 }
 

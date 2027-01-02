@@ -38,6 +38,8 @@ const GRACE: Duration = Duration::from_secs(2);
 /// How often a node is asked again that closed the socket with the question in hand. What is asked
 /// may be what ends it, and then it ends every one that comes after it as well.
 const REPEATS: u32 = 2;
+/// What a connect may take however little time is left. It takes longer only without room.
+const CONNECT: Duration = Duration::from_secs(1);
 /// The first pause between two tries, and the longest.
 const PAUSE: Duration = Duration::from_millis(10);
 const LONGEST_PAUSE: Duration = Duration::from_millis(100);
@@ -69,6 +71,8 @@ enum Silent {
     NoNode,
     /// The node was asked and ended before it answered.
     Ended,
+    /// It runs and has no room for another connection.
+    Busy,
     /// Something else, for a person.
     Other(String),
 }
@@ -184,6 +188,11 @@ impl LocalNode {
                     "The legion node of this machine ended before it answered, so this may be done or not.",
                 )
                 .with_hint("`legion node status` shows how it is now."),
+                Silent::Busy => ErrorBody::new(
+                    ErrorCode::Busy,
+                    "The legion node of this machine has no room for another program right now.",
+                )
+                .with_hint("Try again in a moment."),
                 Silent::Other(text) => ErrorBody::new(
                     ErrorCode::Failed,
                     format!("The legion node of this machine cannot be asked: {text}"),
@@ -216,7 +225,7 @@ impl LocalNode {
         let mut pause = PAUSE;
         let mut tried_before = false;
         loop {
-            match self.try_once(open(left())).await {
+            match self.try_once(&open, &left).await {
                 Tried::Answered(mut answer) => {
                     answer.was_away = tried_before;
                     return Ok(answer);
@@ -244,21 +253,28 @@ impl LocalNode {
         }
     }
 
-    async fn try_once(&self, open: Frame) -> Tried {
-        let stream = match LocalStream::connect(&self.socket).await {
-            Ok(stream) => stream,
-            Err(error) => {
+    async fn try_once(
+        &self,
+        open: impl Fn(Duration) -> Frame,
+        left: impl Fn() -> Duration,
+    ) -> Tried {
+        let connect = timeout(left().max(CONNECT), LocalStream::connect(&self.socket));
+        let stream = match connect.await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
                 return match error.kind() {
                     io::ErrorKind::NotFound => Tried::Failed(Silent::NoNode),
                     io::ErrorKind::ConnectionRefused => Tried::Refused,
+                    io::ErrorKind::ResourceBusy => Tried::Failed(Silent::Busy),
                     _ => Tried::Failed(Silent::Other(error.to_string())),
                 };
             }
+            Err(_) => return Tried::Failed(Silent::Busy),
         };
         let gone = Box::pin(stream.gone());
         let (reader, writer) = stream.split();
         let mut writer = FrameWriter::new(writer, Zip::Off);
-        match writer.send(open).await {
+        match writer.send(open(left())).await {
             Ok(()) => {}
             Err(WireError::Io(_)) => return Tried::Closed,
             Err(error) => return Tried::Failed(Silent::Other(error.to_string())),
@@ -294,6 +310,7 @@ impl LocalNode {
         .map_err(|_| io("the legion node of this machine does not answer".to_owned()))?
         .map_err(|silent| match silent {
             Silent::NoNode | Silent::Ended => DialError::NoNode,
+            Silent::Busy => DialError::Busy,
             Silent::Other(text) => io(text),
         })?;
         match answer.frame.tag {
@@ -931,6 +948,39 @@ mod tests {
             assert!(error.message.contains("may be done or not"), "{error:?}");
             assert_eq!(asked.get(), 3);
         }
+    }
+
+    #[tokio::test]
+    async fn a_node_without_room_is_busy_and_not_gone() {
+        // Linux has room for 4,096.
+        legion_os::oom::raise_open_files();
+        let home = home();
+        let _listener = home.listen();
+        let mut waiting = Vec::new();
+        let full = loop {
+            match LocalStream::connect(home.node.socket()).await {
+                Ok(stream) => waiting.push(stream),
+                Err(error) => break error,
+            }
+        };
+        // Not every process may have so many files: `EMFILE` on every Unix.
+        if full.raw_os_error() == Some(24) {
+            eprintln!("not tested: {} connections and then {full}", waiting.len());
+            return;
+        }
+        assert_eq!(full.kind(), io::ErrorKind::ResourceBusy, "{full}");
+        assert!(home.node.is_running());
+        let started = Instant::now();
+        let (long, short, asked) = tokio::join!(
+            dial(&home, Duration::from_secs(30)),
+            dial(&home, Duration::from_millis(100)),
+            home.node.ask(&SelfOp::Status),
+        );
+        assert_eq!(long.unwrap_err(), DialError::Busy);
+        assert_eq!(short.unwrap_err(), DialError::Busy);
+        let error = asked.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Busy, "{error:?}");
+        assert!(started.elapsed() < AWAY + Duration::from_secs(3));
     }
 
     #[tokio::test]

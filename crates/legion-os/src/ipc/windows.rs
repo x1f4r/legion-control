@@ -45,7 +45,9 @@ use windows::Win32::System::Pipes::{GetNamedPipeClientProcessId, ImpersonateName
 use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 use windows::core::{PCWSTR, PWSTR};
 
-use super::{BoxRead, BoxWrite, LocalPeer, NO_ROOM, ROOM_WAIT, fail, longer, nobody_listens};
+use super::{
+    BoxRead, BoxWrite, LocalPeer, NO_ROOM, ROOM_WAIT, fail, longer, no_room, nobody_listens,
+};
 use crate::atomic::replace_file;
 
 /// What the name of a pipe starts with.
@@ -331,7 +333,11 @@ impl Stream {
             match options.open(&name) {
                 Ok(pipe) => break pipe,
                 // Every pipe has a client, and the next one is being made.
-                Err(error) if is(&error, ERROR_PIPE_BUSY) && Instant::now() < until => {}
+                Err(error) if is(&error, ERROR_PIPE_BUSY) => {
+                    if Instant::now() >= until {
+                        return Err(no_room(place));
+                    }
+                }
                 // The file is there and the pipe is not: its owner died, or is starting again.
                 Err(error) if is(&error, ERROR_FILE_NOT_FOUND) => {
                     return Err(nobody_listens(place));
