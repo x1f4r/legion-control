@@ -516,6 +516,7 @@ export function ToolDetail({
                   setTargetMode(e.target.value);
                   setError(null);
                   setResult(null);
+                  setEvents([]);
                 }}
               >
                 <option value="local">

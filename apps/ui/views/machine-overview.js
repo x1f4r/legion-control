@@ -556,6 +556,7 @@ function AllProgramsSheet({ procs, sys, sort, sorts, onSort, onOpen, onClose }) 
                   </button>
                 `,
               )}
+        ${rows?.length >= ALL_PROGRAMS_LIMIT ? html`<div class="row off"><span class="body"><span class="sub">The top ${rows.length}.</span></span></div>` : null}
       </div>
       <div class="actions">
         <button type="button" class="btn full" onClick=${onClose}>Close</button>
