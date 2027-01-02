@@ -1,7 +1,7 @@
 // Search in files: which files on which machine contain some words.
 
 import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
-import { escapeRegExp, groupMatches, splitHits, trimLine } from '../../lib/manage.js';
+import { escapeRegExp, groupMatches, readFrom, splitHits, trimLine } from '../../lib/manage.js';
 import { parentFilePath } from '../../lib/files.js';
 import { routeHref } from '../../lib/route.js';
 import { Empty } from '../common.js';
@@ -9,6 +9,8 @@ import { Gaps, MachineSelect } from './parts.js';
 
 const MATCHES = 200;
 const LINES = 3;
+/** A whole home folder takes its time. */
+const SEARCH_MS = 5 * 60_000;
 
 // Kept while the app is open, so coming back from a file finds the results again.
 // `left` are the machines that were still to answer, and the page's history entry has the same `id`.
@@ -76,11 +78,8 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
       whom.map(async (name) => {
         let read;
         try {
-          const { value } = await capsStore.call(
-            'fs.grep',
-            { path: where, pattern: escapeRegExp(needle), ignore_case: true, limit: MATCHES },
-            { on: name, signal: abort.signal },
-          );
+          const args = { path: where, pattern: escapeRegExp(needle), ignore_case: true, limit: MATCHES };
+          const { value } = await readFrom(capsStore, name, 'fs.grep', args, { signal: abort.signal, ms: SEARCH_MS });
           read = { value };
         } catch (error) {
           read = { error };
@@ -97,11 +96,13 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
   const groups = [...reads]
     .map(([name, read]) => ({ name, files: groupMatches(read.value), truncated: read.value?.truncated }))
     .filter((g) => g.files.length > 0);
+  const count = groups.reduce((sum, g) => sum + g.files.length, 0);
   return html`
     <div class="manage">
       <form role="search" class="manage-search" onSubmit=${(e) => {
         e.preventDefault();
-        document.activeElement?.blur?.();
+        // Puts the keyboard of a phone away.
+        if (window.matchMedia('(pointer: coarse)').matches) document.activeElement?.blur?.();
         search();
       }}>
         <div class="manage-filter">
@@ -118,10 +119,10 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
       ${groups.map(
         ({ name, files, truncated }) => html`
           <section key=${name}>
-            <p class="label label-row">
+            <h2 class="label label-row">
               <span>${name}</span>
               <span class="label-fact">${truncated ? 'The first ' : ''}${files.length === 1 ? (truncated ? 'file' : '1 file') : `${files.length} files`}</span>
-            </p>
+            </h2>
             <div class="list">
               ${files.map(({ path, matches }, at) => {
                 const parent = parentFilePath(path) || '~';
@@ -149,7 +150,7 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
           </section>
         `,
       )}
-      ${busy ? html`<p class="manage-gaps" role="status">Searching…</p>` : null}
+      <p class=${busy ? 'manage-gaps' : 'sr-only'} role="status">${busy ? 'Searching…' : count ? `${count}${groups.some((g) => g.truncated) ? ' or more' : ''} found` : null}</p>
       ${results && !busy && groups.length === 0 && [...reads.values()].some((r) => r.value)
         ? html`<${Empty}>Nothing found. Hidden files and files that Git ignores were not searched.<//>`
         : null}
