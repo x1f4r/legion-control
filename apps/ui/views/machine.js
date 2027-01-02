@@ -189,6 +189,7 @@ function MachineActivityTab({
           routeHref({ section: 'machines', machine: machine.name, tab: 'activity', jobId: job.id })}
         onStopJob=${handleStop}
         emptyText=${`Nothing has run on ${machine.name} yet.`}
+        from=${machine.name}
       />`}
       ${truncated ? html`<p class="section-note">The latest ${jobs.length}. Older ones are under Activity.</p>` : null}
     </div>

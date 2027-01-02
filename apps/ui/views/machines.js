@@ -3,6 +3,7 @@
 
 import { html } from '../vendor/preact-htm.js';
 import { Empty, MachineName, Notice, PassingNote, Trace, useCutOff } from './common.js';
+import { PaneName } from './file-name.js';
 import {
   formatMachineRowState,
   loadHistory,
@@ -394,7 +395,7 @@ export function MachinesView({
           ? html`
               <span class=${machineDot(selectedMachine)} aria-hidden="true"></span>
               <span class="pane-title-words" data-tauri-drag-region>
-                <span class="pane-title-text" data-tauri-drag-region><${MachineName} name=${selectedMachine.name} /></span>
+                <${PaneName} name=${selectedMachine.name} />
                 ${selectedMachine.reachable
                   ? html`<${MachineState} key=${selectedMachine.name} machine=${selectedMachine} link=${link} />`
                   : null}

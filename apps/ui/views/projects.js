@@ -2,6 +2,7 @@
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Loading, Notice, UnreadNotice } from './common.js';
+import { FileNameSingle } from './file-name.js';
 import { keepState, sayLate, useReadAgain } from './kept.js';
 import { Menu, MoreButton } from './menu.js';
 import { plainErrorMessage } from '../lib/errors.js';
@@ -211,7 +212,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
       ${projects === null
         ? loadError
           ? null
-          : html`<${Loading} label="Loading projects" />`
+          : html`<${Loading} label="Loading projects" from=${on} />`
         : projects.length === 0
           ? html`<div class="empty">${machine.name} has no projects.</div>`
           : html`
@@ -227,7 +228,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                     <div class="item" key=${p.name} data-name=${p.name}>
                       <div class=${working || front.length > 0 ? 'row item-row item-wrap' : 'row item-row'}>
                         <span class="body">
-                          <span class="title">${p.name}</span>
+                          <${FileNameSingle} className="title fn-title" name=${p.name} lines=${2} />
                           <span class="sub">${working ? busy.doing : projectFacts(p)}</span>
                         </span>
                         <span class="item-actions">

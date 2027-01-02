@@ -6,6 +6,7 @@ import { Icon } from '../icons.js';
 import { Choices, CopyButton, Notice } from './common.js';
 import { Facts, ValueRow } from './connection-parts.js';
 import { ConnectionsPage } from './connections.js';
+import { PaneName } from './file-name.js';
 import { sayLate } from './kept.js';
 import { ManageScreen } from '../lazy.js';
 import { SplitView } from './split-view.js';
@@ -420,7 +421,7 @@ export function SettingsView(props) {
               >
                 <${Icon} name="back" />
               </a>
-              <span class="pane-title-text" dir="auto">${title}</span>
+              <${PaneName} name=${title} />
             `
           : title}
         onRightRefresh=${props.onScreenRefresh}

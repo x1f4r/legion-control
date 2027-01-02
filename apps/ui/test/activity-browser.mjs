@@ -50,6 +50,7 @@ const fx = (window.fx = {
 const link = {
   async call(tool, args, { on }) {
     fx.calls.push({ tool, args, on });
+    if (fx.hold) await fx.hold;
     if (fx.fail[on]) throw { code: 'unreachable', message: 'no route', machine: on };
     const list = fx.jobs[on] || [];
     const job = list.find((j) => j.id === args.id);
@@ -69,6 +70,7 @@ const link = {
     return { content, offset: args.offset, next_offset: next, eof: next >= text.length, truncated: next < text.length };
   },
 };
+const none = [];
 function App() {
   const [machines, setMachines] = useState(fx.machines || [{ name: 'tower', reachable: true }, { name: 'studio', reachable: true }]);
   fx.setMachines = setMachines;
@@ -90,7 +92,7 @@ function App() {
   const jobless = { section: 'activity' };
   return html\`<div class="shell"><\${IconSprite} /><main class="main">
     <\${ActivityView} route=\${route.jobId ? route : jobless} snapshot=\${snapshot} link=\${link} nodeInfo=\${{ node: 'tower' }}
-      wide=\${innerWidth >= 820} settings=\${{ technical: params.has('tech') }} /></main></div>\`;
+      deviceTransfers=\${fx.transfers || none} wide=\${innerWidth >= 820} settings=\${{ technical: params.has('tech') }} /></main></div>\`;
 }
 if (window.setup) window.setup(fx);
 render(html\`<\${App} />\`, document.getElementById('app'));
@@ -201,6 +203,66 @@ browserTest('two long commands that differ in the middle are told apart with Tec
   const notice = page.locator('.notice');
   await notice.getByText('It is still running.').waitFor();
   assert.match(await notice.textContent(), /Could not stop rsync .*2025.* on tower\./);
+});
+
+browserTest('a name stays whole lines when Stop takes more room, and two of one name are heard apart', async (t) => {
+  for (const device of [PHONE, { ...PHONE, viewport: { width: 320, height: 568 } }]) {
+    const page = await openFixture(t, device, '', () => {
+      window.setup = (fx) => {
+        fx.jobs.tower = [...Array(8).keys()].map((i) => ({ id: `n${i}`, name: `${i} holidays copied from the camera to our backups`.slice(0, 41 + i), state: 'running', created: '2026-01-02T03:04:05Z' }));
+        const make = (s) => ({ id: `m${s}`, name: 'make', command: `make ${s}`, state: 'running', created: `2026-01-02T03:04:0${s}Z` });
+        fx.jobs.tower.push(make(5), make(7));
+        // Started on both machines at once.
+        fx.jobs.studio = [make(5)];
+      };
+    });
+    await page.locator('.act .fn-slot[data-fn-ready="1"]').nth(5).waitFor();
+    for (let i = 0; i < 8; i += 1) {
+      const row = page.locator(`.act:has(a[aria-label^="${i} "])`);
+      await row.getByRole('button', { name: /^Stop/ }).click();
+      await row.locator('.btn.confirm').waitFor();
+      await page.waitForTimeout(100);
+      const over = await row.locator('.fn-line').evaluateAll((lines) => lines.map((el) => el.scrollWidth - el.clientWidth));
+      assert.ok(over.every((px) => px <= 0), `cut by ${over} px`);
+      await page.keyboard.press('Escape');
+    }
+    const heard = await page.locator('.act', { hasText: 'make' }).evaluateAll((rows) =>
+      rows.flatMap((el) => [...el.querySelectorAll('[aria-label]')].map((e) => e.getAttribute('aria-label'))));
+    assert.equal(heard.length, 6);
+    assert.equal(new Set(heard).size, 6, heard.join(' | '));
+    for (const words of heard) assert.match(words, /make, started .*04:0[57]/);
+    assert.ok(!(await page.locator('.act a[aria-label^="1 "]').getAttribute('aria-label')).includes('started'));
+  }
+});
+
+browserTest('a very long name over a task keeps its end, and is heard whole', async (t) => {
+  const page = await openFixture(t, { viewport: { width: 844, height: 390 } }, '', () => {
+    window.setup = (fx) => {
+      fx.jobs = { tower: [{ id: 'long', name: `Copy ${'every holiday photo and '.repeat(8)}report at home`, state: 'running', created: new Date().toISOString() }] };
+    };
+  });
+  const title = page.locator('.split-right .pane-title-text');
+  await title.locator('.fn-line').nth(1).waitFor();
+  assert.match((await title.locator('.fn-line').allTextContents()).join(''), /^Copy every.*….*report at home$/);
+  await page.getByRole('heading', { name: /^Copy (every holiday photo and ){8}report at home/ }).waitFor();
+  const box = await title.boundingBox();
+  const where = await page.locator('.split-right .machine-state').boundingBox();
+  assert.ok(box.height < 70 && where.y >= box.y + box.height - 1, 'two lines, with the machine below');
+});
+
+browserTest('what this device does is there before a machine answers, and a long wait says for which', async (t) => {
+  const page = await openFixture(t, PHONE, '', () => {
+    window.setup = (fx) => {
+      fx.hold = new Promise((done) => (fx.letGo = done));
+      fx.transfers = [{ id: 'd1', direction: 'download', machine: 'tower', name: 'Film.mkv', state: 'running', bytes_done: 1e6, bytes_total: 4e6 }];
+    };
+  });
+  await page.getByText('Downloading Film.mkv').waitFor();
+  await page.getByText('Waiting for studio and tower…').waitFor({ timeout: 9000 });
+  await page.evaluate(() => window.fx.letGo());
+  await page.getByText('Nightly build').waitFor();
+  assert.equal(await page.getByText(/^Waiting for/).count(), 0);
+  await page.getByText('Downloading Film.mkv').waitFor();
 });
 
 browserTest('that nothing ran is not said while a machine is still looked for', async (t) => {

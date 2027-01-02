@@ -5,6 +5,7 @@ import { escapeRegExp, groupMatches, readFrom, SEARCH_MS, splitHits, trimLine } 
 import { parentFilePath } from '../../lib/files.js';
 import { routeHref } from '../../lib/route.js';
 import { Empty } from '../common.js';
+import { FileNameSingle } from '../file-name.js';
 import { Gaps, MachineSelect } from './parts.js';
 
 const MATCHES = 200;
@@ -128,7 +129,7 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
                   <a key=${path} class="row manage-match"
                     href=${routeHref({ section: 'files', view: 'folder', machine: name, path: parent, viewer: { machine: name, path } })}>
                     <span class="body">
-                      <span class="title"><bdi>${path.split(/[\\/]/).pop()}</bdi></span>
+                      <${FileNameSingle} className="title fn-title" name=${path.split(/[\\/]/).pop()} lines=${2} />
                       <span class="sub"><bdi>${parent}</bdi></span>
                       <span class="manage-lines mono">
                         ${matches.slice(0, LINES).map(

@@ -5,7 +5,7 @@
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Choices, MachineName, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace, UnreadNotice, useCutOff } from './common.js';
-import { ActivityRow, notStopped, useAction } from './activity.js';
+import { ActivityRow, jobTitle, notStopped, useAction } from './activity.js';
 import { sayLate, useSlow } from './kept.js';
 import { formatFriendlyRelativeTime } from '../lib/activity.js';
 import { createAttentionTracker } from '../lib/attention.js';
@@ -1337,6 +1337,7 @@ export function OverviewTab({
                   includeMachine=${false}
                   technical=${technical}
                   canCancel=${access.cancel}
+                  hasTwin=${jobsSource.some((other) => other.id !== job.id && jobTitle(other, technical) === jobTitle(job, technical))}
                   onStop=${(j) =>
                     act(async () => {
                       await onStopJob(j);

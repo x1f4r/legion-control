@@ -276,7 +276,12 @@ export function MachineAway({ machine, allowedSet, wakePending, technical = fals
   const last = ago && ago !== 'just now' ? `Last on ${ago}.` : null;
   if (!canWake) {
     const setUp = { label: 'Set up waking', href: routeHref({ section: 'actions', action: 'add-machine', item: name }) };
-    return html`<${Empty} title=${title} action=${allowedSet?.has('fleet.add') && setUp}>${last} Waking it from here is not set up.<//>`;
+    const canAdd = allowedSet?.has('fleet.add');
+    return html`
+      <${Empty} title=${title} action=${canAdd && allowedSet.has('config.read') && !machine.byHand && setUp}>
+        ${last} Waking it from here is not set up.${canAdd && machine.byHand ? ` Its wake address has to be added by hand, in fleet.toml on ${machine.byHand}.` : ''}
+      <//>
+    `;
   }
   if (allowedSet && !allowedSet.has('power.wake')) {
     return html`<${Empty} title=${title}>${last} This device is not allowed to wake machines.<//>`;

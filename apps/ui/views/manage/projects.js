@@ -6,6 +6,7 @@ import { joinNames, makeSure, nameFoundProjects, readFrom, SEARCH_MS } from '../
 import { routeHref } from '../../lib/route.js';
 import { UnreadNotice } from '../common.js';
 import { Outcome } from '../connection-parts.js';
+import { FileNameSingle } from '../file-name.js';
 import { change, readAgain, sayLate, useChanges, useReadAgain } from '../kept.js';
 import { busyProject, cloneProject } from '../projects.js';
 import { Failure, FormSheet, Gaps, MachineSelect, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
@@ -145,7 +146,7 @@ export function AddProjectScreen(props) {
                   (p) => html`
                     <div key=${p.path} class="row">
                       <span class="body">
-                        <span class="title">${p.name}</span>
+                        <${FileNameSingle} className="title fn-title" name=${p.name} lines=${2} />
                         <span class="sub"><bdi>${p.path}</bdi></span>
                       </span>
                       ${mayAdd
@@ -178,7 +179,7 @@ export function AddProjectScreen(props) {
                 (p) => html`
                   <div key=${p.name} class="row">
                     <span class="body">
-                      <span class="title">${p.name}</span>
+                      <${FileNameSingle} className="title fn-title" name=${p.name} lines=${2} />
                       <span class="sub"><bdi>${p.path}</bdi></span>
                     </span>
                     ${mayUse(props, machine, 'proj.remove')

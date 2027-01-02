@@ -2,6 +2,8 @@
 // the frame, the menu bar and its shortcuts, files dragged over the window, and news of jobs that
 // end while the person is elsewhere.
 
+import { friendlyJobName } from './activity.js';
+
 /** Commands that only go to a place in the interface. */
 const PLACES = {
   machines: '#/machines',
@@ -49,7 +51,8 @@ export function frameTheme(picked, prefersLight) {
 export function startedJobs(tool, args, result, on) {
   if (!result || typeof result !== 'object') return [];
   if (tool === 'job.start' && result.id) {
-    return [{ id: result.id, machine: on, name: args?.name || result.name || args?.cmd || '' }];
+    const command = args?.cmd || args?.argv?.join(' ');
+    return [{ id: result.id, machine: on, name: args?.name || friendlyJobName({ name: result.name, command }) }];
   }
   return [];
 }
@@ -58,7 +61,7 @@ const ENDED = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
 
 /** What to say about a job that ended, or null when there is no news in it. */
 export function jobNews(job, status) {
-  const name = job.name || status?.name || 'Job';
+  const { name } = job;
   const on = job.machine ? ` on ${job.machine}` : '';
   if (status?.state === 'succeeded') return { title: `Finished${on}`, body: name };
   if (status?.state === 'failed') return { title: `Failed${on}`, body: name };

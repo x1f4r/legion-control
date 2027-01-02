@@ -58,7 +58,10 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
     askFor(machine.name);
     let entry = { found: false, simple: false, keep: {} };
     let unread = null;
+    // Why it cannot be changed here, should that be so.
+    let why = `This device cannot read how ${machine.name} is set up in fleet.toml on ${node}.`;
     if (may('config.read')) {
+      why = `${machine.name} is set up by hand in fleet.toml on ${node}.`;
       try {
         const read = await readFrom(link, node, 'config.read', { document: 'fleet.toml' });
         entry = readMachineEntry(read?.content, machine.name);
@@ -68,7 +71,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
     }
     if (!alive.current || asked.current !== machine.name) return;
     askFor(null);
-    setForm({ machine, entry, unread });
+    setForm({ machine, entry, unread, why });
   }
 
   function openNew(name = '', address = '') {
@@ -112,7 +115,6 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
         await set('fleet.remove', { name }, (m) => !m);
         setForm((now) => (now === form ? null : now));
         onRefreshFleet?.();
-        return item ? () => window.location.replace(LIST) : null;
       },
     });
   }
@@ -185,7 +187,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
       ${form
         ? html`<${MachineForm} key=${form.machine?.name || form.address} form=${form} taken=${taken} mayAdd=${mayAdd}
             locked=${Boolean(form.machine) && isChanging(form.machine.name)}
-            onRemove=${form.machine && may('fleet.remove') ? () => remove(form.machine.name) : null}
+            onRemove=${form.machine && form.machine.name !== item && may('fleet.remove') ? () => remove(form.machine.name) : null}
             onClose=${closeForm} onSave=${join}
             onDone=${(name) => {
               setForm(null);
@@ -232,7 +234,11 @@ function MachineForm({ form, taken, mayAdd, locked, onRemove, onClose, onSave, o
     return html`
       <${Sheet} title=${machine.name} onClose=${onClose} className="manage-sheet">
         <p>${describeEntry(machine)}</p>
-        ${form.unread ? html`<${Notice} error=${form.unread} />` : null}
+        ${form.unread
+          ? html`<${Notice} error=${form.unread} />`
+          : mayAdd
+            ? html`<p>${form.why} ${onRemove ? 'Change it there.' : 'Add its wake address there.'}</p>`
+            : null}
         <div class="actions">
           <button type="button" class="btn" onClick=${onClose}>Close</button>
           ${onRemove ? html`<button type="button" class="btn danger" disabled=${locked} onClick=${onRemove}>Remove</button>` : null}

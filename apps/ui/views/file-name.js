@@ -227,11 +227,11 @@ export function FileNameList({
   ...rest
 }) {
   const containerRef = useRef(null);
-  const lastWidthRef = useRef(null);
   const itemsRef = useRef(new Map()); // id -> entry
   const elToIdRef = useRef(new WeakMap()); // DOM Element -> id
   const visibleIdsRef = useRef(new Set());
   const ioRef = useRef(null);
+  const roRef = useRef(null);
   const rafRef = useRef(0);
   const dirtyHiddenRef = useRef(false);
   const nextIdRef = useRef(1);
@@ -385,20 +385,22 @@ export function FileNameList({
     if (!container) return undefined;
 
     let ro = null;
-    lastWidthRef.current = null;
     if (typeof ResizeObserver === 'function') {
+      // Each name by its own width, which also changes with what stands beside it. Its height is its
+      // lines, so scrolling or fitting rows never fits them again.
       ro = new ResizeObserver((entries) => {
-        const latest = entries[entries.length - 1];
-        const width = latest?.contentRect?.width ?? container.clientWidth;
-        // Ignore height-only changes (virtual spacers, row wrap transitions, page appends) so
-        // scrolling or measuring rows never re-triggers a full list name-fit pass.
-        if (lastWidthRef.current !== null && Math.abs(width - lastWidthRef.current) <= 0.5) {
-          return;
+        for (const { target, contentRect } of entries) {
+          const item = itemsRef.current.get(elToIdRef.current.get(target));
+          if (!item || Math.abs(contentRect.width - (item.width ?? -1)) <= 0.5) continue;
+          // A name that is new is fitted once it comes into view.
+          if (item.width !== undefined) scheduleMeasure();
+          item.width = contentRect.width;
         }
-        lastWidthRef.current = width;
-        scheduleMeasure();
       });
-      ro.observe(container);
+      roRef.current = ro;
+      for (const item of itemsRef.current.values()) {
+        if (item.el) ro.observe(item.el);
+      }
       adjustObserverCount(1);
     }
 
@@ -457,6 +459,7 @@ export function FileNameList({
       rafRef.current = 0;
       if (ro) {
         ro.disconnect();
+        roRef.current = null;
         adjustObserverCount(-1);
       }
       if (io) {
@@ -475,6 +478,7 @@ export function FileNameList({
         itemsRef.current.set(id, entry);
         if (entry.el) {
           elToIdRef.current.set(entry.el, id);
+          roRef.current?.observe(entry.el);
           if (ioRef.current) {
             ioRef.current.observe(entry.el);
           } else if (typeof IntersectionObserver !== 'function') {
@@ -492,7 +496,9 @@ export function FileNameList({
         Object.assign(existing, patch);
         if (patch.el && patch.el !== prevEl) {
           if (prevEl && ioRef.current) ioRef.current.unobserve(prevEl);
+          if (prevEl) roRef.current?.unobserve(prevEl);
           elToIdRef.current.set(patch.el, id);
+          roRef.current?.observe(patch.el);
           if (ioRef.current) ioRef.current.observe(patch.el);
         }
         if (visibleIdsRef.current.has(id)) {
@@ -503,6 +509,7 @@ export function FileNameList({
         const existing = itemsRef.current.get(id);
         if (existing?.el) {
           if (ioRef.current) ioRef.current.unobserve(existing.el);
+          roRef.current?.unobserve(existing.el);
           elToIdRef.current.delete(existing.el);
         }
         itemsRef.current.delete(id);
@@ -533,6 +540,7 @@ export function FileName({
   className = '',
   as = 'span',
   titleOnHover = true,
+  spoken = false,
   ...rest
 }) {
   const listApi = useContext(FileNameListContext);
@@ -636,7 +644,9 @@ export function FileName({
       ...${rest}
     >
       ${result
-        ? renderFittedLines(result, highlight)
+        ? spoken && result.truncated
+          ? html`<span class="sr-only">${fullName}</span><span aria-hidden="true">${renderFittedLines(result)}</span>`
+          : renderFittedLines(result, highlight)
         : html`<span class="fn-pending" dir="auto">${fullName}</span>`}
     <//>
   `;
@@ -664,7 +674,15 @@ export function FileNameSingle({
       dim=${false}
       className=${className}
       titleOnHover=${titleOnHover}
+      spoken=${titleOnHover}
       ...${rest}
     />
+  `;
+}
+
+/** The name at the head of a pane. It is as wide as the whole name, so what belongs to it stands beside it. */
+export function PaneName({ name, lines = 2 }) {
+  return html`
+    <span class="pane-title-text" data-tauri-drag-region><${FileNameSingle} name=${name} lines=${lines} data-tauri-drag-region /></span>
   `;
 }

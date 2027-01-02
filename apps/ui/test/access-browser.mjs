@@ -208,6 +208,15 @@ accessTest('one Back leaves the page of a device that was removed', PHONE, async
   await settled(page, '#/settings');
 });
 
+accessTest('a device whose access is disputed asks for a choice only where there is one', PHONE, async (page, open) => {
+  for (const [mock, says] of [['multi,requests', /none here\.$/], ['fleet,requests', /none here\. Choose which it gets\.$/]]) {
+    await open('#/settings/connections', mock);
+    await page.locator('a[href*="/incoming/"]', { hasText: 'Test laptop' }).click();
+    await page.getByText(says).waitFor();
+    assert.equal(Boolean(await page.getByRole('radio').count()), mock.startsWith('fleet'));
+  }
+});
+
 accessTest('one Back leaves the page of a folder that is not synced any more', PHONE, async (page, open) => {
   await open('#/machines');
   await page.evaluate(() => { location.hash = '#/files'; });

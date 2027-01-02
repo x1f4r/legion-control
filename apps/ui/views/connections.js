@@ -531,7 +531,7 @@ function DevicePage({
         ? html`
             <div class=${state.warn ? 'notice' : 'notice neutral'} role="status">
               <strong>${state.value}</strong>
-              <span>${state.explain}</span>
+              <span>${state.explain}${state.kind === 'conflict' && canSetRole ? ' Choose which it gets.' : ''}</span>
               ${technical && device.status ? html`<span class="mono">${device.status}</span>` : null}
               ${state.kind === 'approve' && canSet
                 ? html`

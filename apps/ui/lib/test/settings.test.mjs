@@ -746,6 +746,8 @@ test('describeIncomingDevice says in a word how each device stands', () => {
     assert.deepEqual([state.kind, state.value, state.warn], [kind, value, warn]);
     assert.ok(!/device\.[a-z]|legion /.test(state.explain), `${kind} names a command: ${state.explain}`);
     assert.equal(Boolean(state.explain), kind !== 'ok');
+    // Whether this device may choose is not known here.
+    assert.ok(!/choose/i.test(state.explain), kind);
   }
 });
 

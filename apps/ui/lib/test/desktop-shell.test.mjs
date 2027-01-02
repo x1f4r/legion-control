@@ -50,6 +50,10 @@ test('the frame learns what was picked and how it comes out', () => {
 test('a job started here is followed to its end and told once', async () => {
   const [job] = startedJobs('job.start', { name: 'Backup' }, { id: 'j1', state: 'running' }, 'tower');
   assert.deepEqual(job, { id: 'j1', machine: 'tower', name: 'Backup' });
+  // Without a name it is called as in Activity: by its program, never by a piece of a value.
+  const nameOf = (cmd, name) => startedJobs('job.start', { cmd }, { id: 'j2', name }, 'tower')[0].name;
+  assert.equal(nameOf('A=1 make all', 'A=1'), 'make');
+  assert.equal(nameOf("PASS='a secret' make", "PASS='a"), 'Command');
   assert.deepEqual(startedJobs('sys.info', {}, { id: 'x' }, 'tower'), []);
 
   const answers = [{ state: 'running' }, new Error('away'), { state: 'succeeded' }];
@@ -70,7 +74,7 @@ test('a job started here is followed to its end and told once', async () => {
 
 test('a job somebody stopped is no news, and a silent machine is given up', async () => {
   assert.equal(jobNews({ id: 'j' }, { state: 'cancelled' }), null);
-  assert.deepEqual(jobNews({ id: 'j', machine: 'pi' }, { state: 'failed', name: 'build' }), {
+  assert.deepEqual(jobNews({ id: 'j', machine: 'pi', name: 'build' }, { state: 'failed' }), {
     title: 'Failed on pi',
     body: 'build',
   });

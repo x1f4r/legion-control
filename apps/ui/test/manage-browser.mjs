@@ -366,6 +366,42 @@ manageTest('a press beside a form closes it only while nothing was typed', {}, a
   assert.equal(await sheet.locator('input').first().inputValue(), 'kitchen');
 });
 
+manageTest('waking is set up only where it can be, and else it says where', {}, async ({ page, open, button, sheet }) => {
+  const mock = async (file, from, to) =>
+    page.route(`**/link/${file}`, async (route) => {
+      const body = await (await route.fetch()).text();
+      assert.ok(body.includes(from));
+      await route.fulfill({ contentType: 'text/javascript', body: body.replace(from, to) });
+    });
+  const openNas = async () => {
+    await open('history');
+    await go(page, '#/machines/nas');
+    await page.getByText('Waking it from here is not set up.').waitFor();
+  };
+  const setUp = page.getByRole('link', { name: 'Set up waking' });
+  await openNas();
+  await setUp.click();
+  await sheet.getByLabel('Wake address').waitFor();
+  assert.equal(await button(/Remove/, sheet).count(), 0);
+
+  // What the list does not tell shows once its entry is read.
+  await mock('mock-manage.js', '`[machines.${m}]\\n', "`${m === 'nas' ? '[[machines.nas.systems]]\\nname = \"linux\"' : `[machines.${m}]`}\\n");
+  await openNas();
+  await setUp.click();
+  await sheet.getByText('nas is set up by hand in fleet.toml on tower. Add its wake address there.').waitFor();
+  assert.equal(await button(/Remove/, sheet).count(), 0);
+
+  // Two systems: nothing here can change that, so nothing is offered.
+  await mock('mock.js', "target: 'nas.example' }", "target: 'nas.example' }, { name: 'windows', via: 'ssh', target: 'nas.example' }");
+  await openNas();
+  await page.getByText('Its wake address has to be added by hand, in fleet.toml on tower.').waitFor();
+  assert.equal(await setUp.count(), 0);
+  await open('add-machine');
+  await button(/^nas/).click();
+  await sheet.getByText('nas is set up by hand in fleet.toml on tower. Change it there.').waitFor();
+  await button('Remove', sheet).waitFor();
+});
+
 manageTest('a link to one machine leads back to where it was opened', {}, async ({ page, open, sheet }) => {
   await open('history');
   await page.evaluate(() => {
