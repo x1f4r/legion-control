@@ -1385,11 +1385,6 @@ button.row:active {
   color: var(--dim);
 }
 
-.path-wrap {
-  overflow-wrap: anywhere;
-  word-break: normal;
-}
-
 .row.off .title,
 .row.asking .title {
   font-weight: 500;

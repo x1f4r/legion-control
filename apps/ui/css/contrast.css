@@ -111,12 +111,12 @@
   }
 
   /* How full. */
-  :root :is(.meter, .progress, .share-progress, .mini-player-progress, .viewer-open-track) {
+  :root :is(.meter, .progress, .share-progress, .mini-player-progress) {
     outline: 1px solid CanvasText !important;
     background: Canvas !important;
   }
 
-  :root :is(.meter, .progress, .share-progress, .mini-player-progress, .viewer-open-track) i {
+  :root :is(.meter, .progress, .share-progress, .mini-player-progress) i {
     background: Highlight !important;
   }
 
