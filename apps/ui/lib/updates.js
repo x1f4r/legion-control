@@ -18,12 +18,13 @@ export function shouldCheckOnResume(lastCheckedAt, nowMs = Date.now(), { phase }
 
 /**
  * Counts device transfers that represent active work blocking an app update:
- * `queued`, `running`, and `cancelling` (still stopping workers or deleting leftover files).
+ * `queued`, `running`, and `cancelling` (still stopping workers or deleting leftover files). What is
+ * only queued for a machine that gives no answer goes on after a restart too.
  */
 export function countActiveTransfers(transfers) {
   if (!Array.isArray(transfers)) return 0;
   return transfers.filter(
-    (t) => t && (t.state === 'running' || t.state === 'queued' || t.state === 'cancelling'),
+    (t) => t && (t.state === 'running' || (t.state === 'queued' && !t.waiting) || t.state === 'cancelling'),
   ).length;
 }
 

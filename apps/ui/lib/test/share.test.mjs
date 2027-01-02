@@ -295,7 +295,7 @@ test('sending: preparing while nothing was sent, then sending with real numbers'
   }
 });
 
-test('paused states: Wi-Fi, Android, stalled, and by hand', () => {
+test('paused states: Wi-Fi, Android, and by hand', () => {
   const s = summary();
   const paused = (reason) =>
     deriveSendState({
@@ -305,9 +305,6 @@ test('paused states: Wi-Fi, Android, stalled, and by hand', () => {
     });
   assert.equal(paused('wifi_only').kind, 'wifi');
   assert.equal(paused('fgs_timeout').kind, 'paused_android');
-  const stalled = paused('stalled');
-  assert.equal(stalled.kind, 'unreachable');
-  assert.equal(stalled.resumable, true);
   assert.equal(paused('user').kind, 'paused');
   // Something still running wins over a member waiting for Wi-Fi.
   const mixed = deriveSendState({

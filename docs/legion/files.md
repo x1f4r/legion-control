@@ -596,10 +596,16 @@ so they do not depend on a screen being open:
   another app" shows iOS's share sheet. Downloads land in `Documents/Downloads`, and "Show in
   folder" opens them in Apple Files (`UIFileSharingEnabled` and `LSSupportsOpeningDocumentsInPlace`).
 
-Two transfers run at once by default while the rest wait in order, stalled streams pause
-automatically with a visible reason, and a persisted Wi-Fi-only setting (default off; threshold
-50 MB in SI decimal units matching the interface) pauses large transfers on metered networks and
-resumes them automatically on unmetered Wi-Fi.
+Two transfers run at once by default while the rest wait in order. A persisted Wi-Fi-only setting
+(default off; threshold 50 MB in SI decimal units matching the interface) pauses large transfers on
+metered networks and resumes them automatically on unmetered Wi-Fi.
+
+A machine that falls silent during a transfer loses its place after 10 seconds when a file for
+another machine waits, and the open call ends after 45 seconds. The transfer then retries for 90
+seconds. If the machine still gives no answer, the transfer goes back to the queue with its part and
+says "Waiting for tower"; Legion asks the machine every 30 seconds and goes on once it answers, also
+after a restart. Such waiting does not keep a closed app or Android's foreground service running. A
+transfer that had not begun, or whose machine answers but moves nothing, fails after the 90 seconds.
 
 ## The interface
 

@@ -316,7 +316,6 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
       const reasons = paused.map((t) => t.pausedReason || 'user');
       if (reasons.includes('fgs_timeout')) return { ...base, kind: 'paused_android' };
       if (reasons.includes('wifi_only')) return { ...base, kind: 'wifi' };
-      if (reasons.includes('stalled')) return { ...base, kind: 'unreachable', resumable: true };
       return { ...base, kind: 'paused' };
     }
     const preparing =

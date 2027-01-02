@@ -186,6 +186,7 @@ test('isSafeForAutoInstall only allows startup before interaction or silent Andr
       { id: '2', state: 'failed' },
       { id: '3', state: 'cancelled' },
       { id: '4', state: 'paused' },
+      { id: '5', state: 'queued', waiting: true },
     ]),
     0,
   );
