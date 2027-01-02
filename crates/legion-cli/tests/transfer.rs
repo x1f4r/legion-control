@@ -81,8 +81,28 @@ fn main() -> ExitCode {
             a_tree_whose_name_ends_in_a_backslash_is_not_taken_for_another,
         ),
         (
-            "a_tree_is_whole_whatever_becomes_of_its_changed_blocks",
-            a_tree_is_whole_whatever_becomes_of_its_changed_blocks,
+            "a_tree_of_many_files_sends_only_their_changed_blocks",
+            a_tree_of_many_files_sends_only_their_changed_blocks,
+        ),
+        (
+            "a_tree_is_packed_where_its_first_files_cannot_be_compared",
+            a_tree_is_packed_where_its_first_files_cannot_be_compared,
+        ),
+        (
+            "a_tree_is_whole_where_its_changed_blocks_take_too_long",
+            a_tree_is_whole_where_its_changed_blocks_take_too_long,
+        ),
+        (
+            "a_tree_is_whole_where_an_end_says_that_a_file_did_not_arrive",
+            a_tree_is_whole_where_an_end_says_that_a_file_did_not_arrive,
+        ),
+        (
+            "files_of_a_tree_that_did_arrive_still_count_when_another_did_not",
+            files_of_a_tree_that_did_arrive_still_count_when_another_did_not,
+        ),
+        (
+            "a_file_only_counts_as_sent_when_it_arrived_as_it_was_listed",
+            a_file_only_counts_as_sent_when_it_arrived_as_it_was_listed,
         ),
         (
             "files_of_a_tree_that_share_nothing_are_soon_no_longer_compared",
@@ -104,6 +124,22 @@ fn main() -> ExitCode {
         (
             "changed_blocks_are_never_taken_on_a_peers_word",
             changed_blocks_are_never_taken_on_a_peers_word,
+        ),
+        (
+            "changed_blocks_are_done_without_where_a_peer_does_not_tell_them",
+            changed_blocks_are_done_without_where_a_peer_does_not_tell_them,
+        ),
+        (
+            "changed_blocks_that_do_not_get_across_are_followed_by_the_whole_file",
+            changed_blocks_that_do_not_get_across_are_followed_by_the_whole_file,
+        ),
+        (
+            "a_transfer_of_changed_blocks_that_is_stopped_does_not_start_over",
+            a_transfer_of_changed_blocks_that_is_stopped_does_not_start_over,
+        ),
+        (
+            "changed_blocks_are_never_taken_on_the_word_of_a_source",
+            changed_blocks_are_never_taken_on_the_word_of_a_source,
         ),
         (
             "an_interrupted_transfer_of_changed_blocks_goes_on_with_them",
@@ -3274,25 +3310,47 @@ fn changed_blocks_in_a_tree_never_go_through_a_link() {
     }
 }
 
-/// What goes wrong with one file of a tree never leaves another out, and a file only counts as sent
-/// when it arrived as it was listed.
-fn a_tree_is_whole_whatever_becomes_of_its_changed_blocks() {
-    let old = data(BIG, 7);
-    let mut new = old.clone();
-    new[5_000_000] ^= 1;
-    // More files than are compared at once.
-    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+/// More files than are compared at once.
+const TREE: [&str; 9] = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+
+fn a_tree_of_many_files_sends_only_their_changed_blocks() {
+    a_whole_tree_arrives(&TREE, &[("none", TREE.len() * BLOCK)]);
+}
+
+/// Then nobody asks about the rest either.
+fn a_tree_is_packed_where_its_first_files_cannot_be_compared() {
+    a_whole_tree_arrives(&TREE, &[("files-unreachable", TREE.len() * BIG)]);
+}
+
+/// All of them are tried, also after the first ones took too long.
+fn a_tree_is_whole_where_its_changed_blocks_take_too_long() {
+    a_whole_tree_arrives(&TREE, &[("patch-too-slow", TREE.len() * (BIG + BLOCK))]);
+}
+
+/// Also once the last one is sent, which comes after the first eight.
+fn files_of_a_tree_that_did_arrive_still_count_when_another_did_not() {
+    let sent = BIG + TREE.len() * BLOCK;
+    a_whole_tree_arrives(&TREE, &[("says-not-ok-of-a", sent)]);
+}
+
+fn a_tree_is_whole_where_an_end_says_that_a_file_did_not_arrive() {
+    let few = &TREE[..3];
+    let all = few.len() * BIG;
+    a_whole_tree_arrives(
+        few,
+        &[
+            ("keeps-old-file", all),
+            ("says-not-ok", all + few.len() * BLOCK),
+        ],
+    );
+}
+
+/// What goes wrong with one of the files `names` of a tree never leaves another out. With each
+/// behaviour of the destination is how many bytes are sent.
+fn a_whole_tree_arrives(names: &[&str], behaviours: &[(&str, usize)]) {
+    let (old, new) = old_and_new();
     let all = names.len() * BIG;
-    for (behaviour, sent) in [
-        ("none", names.len() * BLOCK),
-        // The first files cannot be compared, and then nobody asks about the rest.
-        ("files-unreachable", all),
-        ("patch-too-slow", all + names.len() * BLOCK),
-        ("keeps-old-file", all),
-        ("says-not-ok", all + names.len() * BLOCK),
-        // The others that were sent at the same time still count.
-        ("says-not-ok-of-a", BIG + names.len() * BLOCK),
-    ] {
+    for &(behaviour, sent) in behaviours {
         let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
         for name in names {
             fs::write(laptop.home().join("d").join(name), &new).unwrap();
@@ -3318,8 +3376,11 @@ fn a_tree_is_whole_whatever_becomes_of_its_changed_blocks() {
             );
         }
     }
+}
 
-    // Nor has a single file arrived that an end says it kept, or did not say went well.
+fn a_file_only_counts_as_sent_when_it_arrived_as_it_was_listed() {
+    let (old, new) = old_and_new();
+    // A single file has not arrived that an end says it kept, or did not say went well.
     for behaviour in ["keeps-old-file", "says-not-ok"] {
         let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
         fs::write(laptop.home().join("d/f"), &new).unwrap();
@@ -3677,45 +3738,70 @@ fn a_big_file_is_sent_whole_where_its_blocks_cannot_be_used() {
     assert_eq!(names_in(&pi.home().join("d")), ["f"]);
 }
 
-fn changed_blocks_are_never_taken_on_a_peers_word() {
+/// A big file, and the same with one block changed.
+fn old_and_new() -> (Vec<u8>, Vec<u8>) {
     let old = data(BIG, 7);
     let mut new = old.clone();
     new[5_000_000] ^= 1;
+    (old, new)
+}
+
+/// What an honest end tells of the blocks of a file with these bytes.
+fn block_hashes(bytes: &[u8]) -> String {
     let scratch = tempfile::tempdir().unwrap();
-    let hashes = |bytes: &[u8]| -> String {
-        let path = scratch.path().join("f");
-        fs::write(&path, bytes).unwrap();
-        legion_xfer::blocks::FileBlocks::read(&path, BLOCK as u64, u64::MAX)
-            .unwrap()
-            .hashes
-    };
+    let path = scratch.path().join("f");
+    fs::write(&path, bytes).unwrap();
+    legion_xfer::blocks::FileBlocks::read(&path, BLOCK as u64, u64::MAX)
+        .unwrap()
+        .hashes
+}
+
+fn changed_blocks_are_never_taken_on_a_peers_word() {
     let whole = BIG as u64;
-    // What the destination does, and how many bytes are sent: the whole file, after the one block
-    // where that was tried first.
-    for (behaviour, sent) in [
-        ("blocks-denied", whole),
-        ("blocks-cut-short", whole),
-        // Only the list that comes with the hash is missing, and is asked for by itself.
-        ("blocks-closed", BLOCK as u64),
-        ("blocks-unreachable", BLOCK as u64),
-        // The ranges do not get across.
-        ("ranges-closed", whole),
-        ("patch-timeout", whole),
+    arrives_from_a_sender_to(&[
         ("blocks-too-few", whole),
         ("blocks-garbled", whole),
         ("blocks-other-size", whole),
         ("blocks-other-file", whole),
         // Says it has the new file already, so nothing is sent at first.
         ("blocks-all-equal", whole),
+    ]);
+}
+
+fn changed_blocks_are_done_without_where_a_peer_does_not_tell_them() {
+    let whole = BIG as u64;
+    arrives_from_a_sender_to(&[
+        ("blocks-denied", whole),
+        ("blocks-cut-short", whole),
+        // Only the list that comes with the hash is missing, and is asked for by itself.
+        ("blocks-closed", BLOCK as u64),
+        ("blocks-unreachable", BLOCK as u64),
+    ]);
+}
+
+fn changed_blocks_that_do_not_get_across_are_followed_by_the_whole_file() {
+    let whole = BIG as u64;
+    arrives_from_a_sender_to(&[
+        ("ranges-closed", whole),
+        ("patch-timeout", whole),
         ("old-file-changes", whole + BLOCK as u64),
         ("loses-read", whole),
-        // The same, but not before 76 blocks of it were copied: they are continued, turn out not to
-        // be the new file's, and then everything is sent.
+        // The old file changes, but not before 76 blocks of it were copied: they are continued,
+        // turn out not to be the new file's, and then everything is sent.
         ("old-file-changes-and-stops", 2 * whole - 75 * BLOCK as u64),
-    ] {
+    ]);
+}
+
+/// The new file arrives at a destination with each of these behaviours, by itself and in a tree.
+/// With each is how many bytes are sent.
+fn arrives_from_a_sender_to(behaviours: &[(&str, u64)]) {
+    let (old, new) = old_and_new();
+    let whole = BIG as u64;
+    let lie = block_hashes(&new);
+    for &(behaviour, sent) in behaviours {
         for name in ["d/f", "d"] {
             let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
-            fs::write(pi.home().join("lie.txt"), hashes(&new)).unwrap();
+            fs::write(pi.home().join("lie.txt"), &lie).unwrap();
             fs::write(laptop.home().join("d/f"), &new).unwrap();
             fs::write(pi.home().join("d/f"), &old).unwrap();
             set_time(&pi.home().join("d/f"), 1);
@@ -3745,7 +3831,11 @@ fn changed_blocks_are_never_taken_on_a_peers_word() {
             assert_eq!(names_in(&pi.home().join("d")), ["f"], "{behaviour} {name}");
         }
     }
-    // A transfer that is stopped does not start over, and one that may no longer write ends.
+}
+
+/// Neither does one that may no longer write.
+fn a_transfer_of_changed_blocks_that_is_stopped_does_not_start_over() {
+    let (old, new) = old_and_new();
     for (behaviour, code) in [("patch-cancelled", "cancelled"), ("loses-write", "denied")] {
         for name in ["d/f", "d"] {
             let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
@@ -3770,14 +3860,19 @@ fn changed_blocks_are_never_taken_on_a_peers_word() {
             );
         }
     }
-    // A source that lies, or whose file changes, never gets a wrong file put in place.
+}
+
+/// A source that lies, or whose file changes, never gets a wrong file put in place.
+fn changed_blocks_are_never_taken_on_the_word_of_a_source() {
+    let (old, new) = old_and_new();
+    let whole = BIG as u64;
     for (behaviour, arrives) in [
         ("blocks-all-equal", true),
         ("ranges-closed", true),
         ("source-changes", false),
     ] {
         let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
-        fs::write(pi.home().join("lie.txt"), hashes(&old)).unwrap();
+        fs::write(pi.home().join("lie.txt"), block_hashes(&old)).unwrap();
         fs::write(pi.home().join("d/f"), &new).unwrap();
         fs::write(laptop.home().join("d/f"), &old).unwrap();
         let run = transfer(&laptop, json!({"from": "pi:~/d/f", "to": "~/d/f"}), &[]);
