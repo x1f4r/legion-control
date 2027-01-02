@@ -1,14 +1,18 @@
 // The Command section: what ran, newest last, and the line to type the next one on.
 
 import { html, useEffect, useRef } from '../vendor/preact-htm.js';
-import { Notice } from './common.js';
+import { callOffWork, Notice, useWaitingWork } from './common.js';
 import { sayLate } from './kept.js';
 import { friendlyJobName } from '../lib/activity.js';
 import { formatDurationMs } from '../lib/format.js';
 import { unavailableReason } from '../lib/schema.js';
+import { isWatched } from '../lib/wake.js';
 
 /** Output closer to its end than this keeps following new lines. */
 const FOLLOW_PX = 48;
+
+/** The command that runs on each machine. Whichever line is open there can stop it. */
+const aborts = new Map();
 
 const ENDINGS = { timed_out: 'Timed out', cancelled: 'Stopped' };
 
@@ -47,26 +51,22 @@ export function CommandComposer({
   onEnsureAwake,
   autoFocus = false,
 }) {
-  const abortRef = useRef(null);
   const inputRef = useRef(null);
-  const hereRef = useRef(null);
   // How far back in this machine's history the line is, and what was typed before going there.
   const historyRef = useRef({ at: 0, typed: '' });
   const onStateChange = (patch) => setDraft(machine.name, patch);
   const canExec = allowedSet ? allowedSet.has('exec.run') : true;
   const canJob = allowedSet ? allowedSet.has('job.start') : true;
   const on = machine.name;
+  const key = `command:${on}`;
+  const waiting = useWaitingWork(key);
 
   useEffect(() => {
-    hereRef.current = machine.name;
     historyRef.current = { at: 0, typed: '' };
     // Arrow keys on the sections pass by here, so they keep the focus.
     const passing = document.activeElement?.matches('[role="tab"]:focus-visible');
     if (autoFocus && !passing) inputRef.current?.focus({ preventScroll: true });
-    return () => {
-      hereRef.current = null;
-      abortRef.current?.abort();
-    };
+    return () => aborts.get(on)?.abort();
   }, [machine.name]);
 
   if (!canExec && !canJob) return null;
@@ -103,16 +103,17 @@ export function CommandComposer({
       return true;
     } catch (err) {
       onStateChange({ running: false, starting: false, error: err });
-      if (hereRef.current !== on) sayLate(`The command did not start on ${on}.`, err);
+      if (!isWatched(key)) sayLate(`The command did not start on ${on}.`, err);
       return false;
     }
   }
 
+  /** Like `startJob`, whether it ran. A line that is open shows how it went. */
   async function execute(trimmed) {
     const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    abortRef.current?.abort();
+    aborts.get(on)?.abort();
     const ctrl = new AbortController();
-    abortRef.current = ctrl;
+    aborts.set(on, ctrl);
     const update = (patch) => onUpdateRun(machine.name, runId, patch);
 
     onAppendRun(machine.name, {
@@ -159,25 +160,32 @@ export function CommandComposer({
         signal: res.signal ?? null,
         durationMs: res.duration_ms ?? 0,
       }));
+      return true;
     } catch (err) {
       update((prev) =>
         err?.code === 'cancelled' ? { ...prev, status: 'cancelled' } : { ...prev, status: 'error', error: err },
       );
+      if (err?.code !== 'cancelled' && !isWatched(key)) sayLate(`The command did not run on ${on}.`, err);
+      return false;
     } finally {
-      abortRef.current = null;
-      onStateChange({ running: false });
+      // One that was stopped for the next must not end that one.
+      if (aborts.get(on) === ctrl) {
+        aborts.delete(on);
+        onStateChange({ running: false });
+      }
     }
   }
 
   function stop(e) {
     // By the end of this press the button may say Run again.
     e.preventDefault();
-    abortRef.current?.abort();
+    if (waiting) callOffWork(key, e.currentTarget.form);
+    else aborts.get(on)?.abort();
   }
 
   async function submit(e) {
     e.preventDefault();
-    if (running) return;
+    if (running || waiting) return;
     const trimmed = cmd.trim();
     if (!trimmed) return;
     historyRef.current = { at: 0, typed: '' };
@@ -186,6 +194,7 @@ export function CommandComposer({
       const shortCmd = trimmed.length > 48 ? `${trimmed.slice(0, 47)}…` : trimmed;
       const res = await onEnsureAwake(machine, {
         kind: 'command',
+        key,
         label: `run ${shortCmd}`,
         onContinue: ({ inBackground }) =>
           asJob || (inBackground && canJob) ? startJob(trimmed, jobName) : execute(trimmed),
@@ -212,7 +221,7 @@ export function CommandComposer({
     if (e.ctrlKey) {
       if (e.key === 'c' && running && input.selectionStart === input.selectionEnd) {
         e.preventDefault();
-        abortRef.current?.abort();
+        aborts.get(on)?.abort();
       } else if (e.key === 'l' && onClearRuns) {
         e.preventDefault();
         onClearRuns(machine.name);
@@ -220,7 +229,7 @@ export function CommandComposer({
       return;
     }
     const step = { ArrowUp: 1, ArrowDown: -1 }[e.key];
-    if (!step || e.shiftKey) return;
+    if (!step || e.shiftKey || waiting) return;
     const history = historyRef.current;
     const past = [...new Set(runs.map((r) => r.cmd).reverse())];
     const at = history.at + step;
@@ -239,6 +248,7 @@ export function CommandComposer({
           ref=${inputRef}
           type="text"
           value=${cmd}
+          readonly=${Boolean(waiting)}
           onInput=${(e) => {
             historyRef.current.at = 0;
             onStateChange({ cmd: e.target.value });
@@ -255,17 +265,21 @@ export function CommandComposer({
         ${running || cmd.trim()
           ? html`
               <button
-                type=${running ? 'button' : 'submit'}
-                class=${running && !starting ? 'btn small danger' : 'btn small primary'}
+                key=${waiting ? 'cancel' : 'run'}
+                type=${running || waiting ? 'button' : 'submit'}
+                class=${waiting ? 'btn small' : running && !starting ? 'btn small danger' : 'btn small primary'}
                 aria-busy=${starting ? 'true' : undefined}
-                onClick=${running ? stop : undefined}
+                onClick=${running || waiting ? stop : undefined}
               >
-                ${starting ? 'Starting' : running ? 'Stop' : 'Run'}
+                ${waiting ? 'Cancel' : starting ? 'Starting' : running ? 'Stop' : 'Run'}
               </button>
             `
           : null}
       </form>
-      ${canJob
+      ${waiting
+        ? html`<p class="composer-waits" role="status">Runs when ${on} is on</p>`
+        : null}
+      ${canJob && !waiting
         ? html`
             <div class="composer-job">
               <label class="switch composer-keep">

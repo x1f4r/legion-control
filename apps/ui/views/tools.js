@@ -1,11 +1,13 @@
 // All tools (technical mode) and the form that runs one tool, which Actions and Settings share.
 
-import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
-import { CodeText, Notice, ResultView } from './common.js';
+import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { callOffWork, CodeText, Notice, ResultView, useWaitingWork } from './common.js';
+import { sayLate } from './kept.js';
 import { SplitView } from './split-view.js';
 import { baseFileName, parentFilePath } from '../lib/files.js';
 import { parseTransferTarget } from '../lib/folder-changes.js';
 import { splitFirstSentence } from '../lib/format.js';
+import { toolDisplayName } from '../lib/manage.js';
 import { routeHref } from '../lib/route.js';
 import {
   buildArgs,
@@ -21,6 +23,10 @@ import {
   unavailableReason,
   valuesFromArgs,
 } from '../lib/schema.js';
+import { waitingWork } from '../lib/wake.js';
+
+/** How the open form of a tool runs it. Work that waited runs in the form that is open by then. */
+const openForms = new Map();
 
 function FieldHelp({ description }) {
   if (!description) return null;
@@ -38,6 +44,10 @@ function FieldHelp({ description }) {
   `;
 }
 
+/** The errors without those of a field that was changed since. */
+const withoutErrorsOf = (name) => (errors) =>
+  Object.fromEntries(Object.entries(errors).filter(([path]) => path !== name && !path.startsWith(`${name}.`)));
+
 /** `if_exists` as a person would say it: "If exists". Technical mode keeps the argument's own name. */
 function fieldLabel(name, technical) {
   if (technical) return name;
@@ -45,8 +55,11 @@ function fieldLabel(name, technical) {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-function FieldInput({ field, value, onChange, error, idPrefix, technical }) {
+function FieldInput({ field, value, onChange, errors, path = field.name, idPrefix, technical }) {
   const id = `${idPrefix}-${field.name}`;
+  const error = errors[path];
+  const problem = { 'aria-invalid': error ? 'true' : undefined, 'aria-describedby': error ? `${id}-problem` : undefined };
+  const said = error ? html`<small id=${`${id}-problem`} class="field-err">${error}</small>` : null;
   const label = fieldLabel(field.name, technical);
   const placeholder =
     field.defaultValue !== undefined ? String(field.defaultValue) : undefined;
@@ -65,6 +78,7 @@ function FieldInput({ field, value, onChange, error, idPrefix, technical }) {
           <input
             id=${id}
             type="checkbox"
+            ...${problem}
             checked=${Boolean(value)}
             onChange=${(e) => onChange(e.target.checked)}
           />
@@ -77,7 +91,7 @@ function FieldInput({ field, value, onChange, error, idPrefix, technical }) {
               </details>
             `
           : null}
-        ${error ? html`<small class="field-err">${error}</small>` : null}
+        ${said}
       </div>
     `;
   }
@@ -98,6 +112,8 @@ function FieldInput({ field, value, onChange, error, idPrefix, technical }) {
                 key=${sub.name}
                 field=${sub}
                 value=${obj[sub.name]}
+                errors=${errors}
+                path=${`${path}.${sub.name}`}
                 onChange=${(nextVal) => onChange({ ...obj, [sub.name]: nextVal })}
                 idPrefix=${id}
                 technical=${technical}
@@ -105,7 +121,7 @@ function FieldInput({ field, value, onChange, error, idPrefix, technical }) {
             `,
           )}
         </div>
-        ${error ? html`<small class="field-err">${error}</small>` : null}
+        ${said}
       </div>
     `;
   }
@@ -120,7 +136,7 @@ function FieldInput({ field, value, onChange, error, idPrefix, technical }) {
       </label>
       ${field.kind === 'enum'
         ? html`
-            <select id=${id} value=${value ?? ''} onChange=${(e) => onChange(e.target.value)}>
+            <select id=${id} ...${problem} value=${value ?? ''} onChange=${(e) => onChange(e.target.value)}>
               <option value="">${placeholder ? `Default (${placeholder})` : 'Choose…'}</option>
               ${field.enumValues.map(
                 (opt) => html`<option key=${opt} value=${opt}>${opt}</option>`,
@@ -131,6 +147,7 @@ function FieldInput({ field, value, onChange, error, idPrefix, technical }) {
           ? html`
               <textarea
                 id=${id}
+                ...${problem}
                 value=${value ?? ''}
                 onInput=${(e) => onChange(e.target.value)}
                 placeholder=${field.kind === 'string-array' ? 'One item per line' : '{}'}
@@ -140,6 +157,7 @@ function FieldInput({ field, value, onChange, error, idPrefix, technical }) {
               <input
                 id=${id}
                 type="text"
+                ...${problem}
                 inputMode=${field.kind === 'integer'
                   ? 'numeric'
                   : field.kind === 'number'
@@ -153,7 +171,7 @@ function FieldInput({ field, value, onChange, error, idPrefix, technical }) {
               />
             `}
       <${FieldHelp} description=${field.description} />
-      ${error ? html`<small class="field-err">${error}</small>` : null}
+      ${said}
     </div>
   `;
 }
@@ -175,18 +193,31 @@ export function ToolDetail({
 }) {
   const fields = useMemo(() => describeSchema(tool.input_schema), [tool.name]);
   const descParts = useMemo(() => splitFirstSentence(tool.description), [tool.description]);
-  const [values, setValues] = useState(() => initialValues(tool.input_schema));
-  const [rawMode, setRawMode] = useState(false);
-  const [rawText, setRawText] = useState('{}');
-  const [targetMode, setTargetMode] = useState(initialTarget || 'local');
-  const [multiTargets, setMultiTargets] = useState([]);
+  const key = `tool:${tool.name}:${initialTarget || 'local'}`;
+  const waiting = useWaitingWork(key);
+  // Someone who comes back finds the form as it waits.
+  const [filled] = useState(() => waitingWork(key)?.form || {});
+  const [values, setValues] = useState(() => filled.values || initialValues(tool.input_schema));
+  const [rawMode, setRawMode] = useState(Boolean(filled.rawMode));
+  const [rawText, setRawText] = useState(filled.rawText || '{}');
+  const [targetMode, setTargetMode] = useState(filled.targetMode || initialTarget || 'local');
+  const [multiTargets, setMultiTargets] = useState(filled.multiTargets || []);
   const [fieldErrors, setFieldErrors] = useState({});
   const [running, setRunning] = useState(false);
   const [events, setEvents] = useState([]);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const abortRef = useRef(null);
+  const formRef = useRef(null);
+  const locked = running || Boolean(waiting);
+  const wrong = Object.keys(fieldErrors).length > 0;
   useEffect(() => onRunning?.(running), [running]);
+  useLayoutEffect(() => {
+    openForms.set(key, executeCallDirect);
+    return () => {
+      if (openForms.get(key) === executeCallDirect) openForms.delete(key);
+    };
+  });
 
   const localNode = nodeInfo?.node || 'this node';
   const machineList = machines || [];
@@ -252,8 +283,7 @@ export function ToolDetail({
     const built = buildArgs(tool.input_schema, values);
     if (!built.ok) {
       setFieldErrors(built.errors);
-      // Said here, not by a machine: with its code it would read as one that is too old.
-      setError({ message: 'Check the highlighted fields before running.' });
+      window.setTimeout(() => formRef.current?.querySelector('[aria-invalid="true"]')?.focus());
       return null;
     }
     setFieldErrors({});
@@ -266,7 +296,7 @@ export function ToolDetail({
     if (typeof explicitOn === 'string' && explicitOn !== 'all') {
       const targetM = byName.get(explicitOn);
       if (targetM && !targetM.reachable) {
-        return { machine: targetM, kind: 'action', label: `run ${tool.name}` };
+        return { machine: targetM, kind: 'action', label: `run ${technical ? tool.name : toolDisplayName(tool.name)}` };
       }
     }
     if (tool.name === 'fs.transfer' && args && typeof args === 'object') {
@@ -284,20 +314,29 @@ export function ToolDetail({
     const on = explicitOn !== undefined ? explicitOn : currentTarget().on;
     const offline = onEnsureAwake ? findOfflineMachineForCall(args, on) : null;
     if (offline) {
+      let out = null;
       const wakeRes = await onEnsureAwake(offline.machine, {
         kind: offline.kind,
-        label: offline.label || `run ${tool.name}`,
-        onContinue: () => executeCallDirect(args, on),
+        key,
+        form: { values, rawMode, rawText, targetMode, multiTargets },
+        label: offline.label,
+        onContinue: async () => {
+          const open = openForms.get(key);
+          const answer = await (open || executeCallDirect)(args, on, (err) => {
+            if (!open) sayLate(`${offline.kind === 'transfer' ? 'The transfer' : 'The action'} did not work on ${offline.machine.name}.`, err);
+          });
+          out = answer ?? null;
+          return answer !== undefined;
+        },
       });
-      if (wakeRes?.awake || wakeRes?.cancelled || wakeRes?.forgotten) {
-        return null;
-      }
-      // Machine cannot be woken or device lacks permission -> fall through to today's plain error.
+      // One that cannot be woken gets today's plain error.
+      if (wakeRes?.canWake !== false) return out;
     }
-    return executeCallDirect(args, on);
+    return (await executeCallDirect(args, on)) ?? null;
   }
 
-  async function executeCallDirect(args, on) {
+  /** What the tool answered, or undefined when it failed, which the form then says. */
+  async function executeCallDirect(args, on, onFailed = null) {
     if (abortRef.current) abortRef.current.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -336,7 +375,8 @@ export function ToolDetail({
       return out;
     } catch (err) {
       setError(err);
-      return null;
+      onFailed?.(err);
+      return undefined;
     } finally {
       // One that was stopped for the next must not end that one.
       if (abortRef.current === ctrl) {
@@ -349,11 +389,12 @@ export function ToolDetail({
   function stop(e) {
     // By the end of this press the button may say Run again.
     e.preventDefault();
-    abortRef.current?.abort();
+    if (waiting) callOffWork(key, e.currentTarget.form);
+    else abortRef.current?.abort();
   }
 
   function handleRun(dryOnly) {
-    if (running) return;
+    if (locked) return;
     setError(null);
     const args = collectArgs();
     if (!args) return;
@@ -400,7 +441,10 @@ export function ToolDetail({
           return executeCall({ ...args, dry_run: true }, frozenOn);
         },
         async onConfirm() {
+          // The sheet to wake a machine comes after this one.
+          if (onEnsureAwake && findOfflineMachineForCall(args, frozenOn)) return () => executeCall(args, frozenOn);
           await executeCall(args, frozenOn);
+          return null;
         },
       });
       return;
@@ -453,7 +497,7 @@ export function ToolDetail({
               <select
                 id="tool-target-on"
                 value=${targetMode}
-                disabled=${running}
+                disabled=${locked}
                 onChange=${(e) => {
                   setTargetMode(e.target.value);
                   setError(null);
@@ -504,7 +548,7 @@ export function ToolDetail({
 
       ${!hideTargetPicker && targetMode === 'multi'
         ? html`
-            <fieldset class="chips" aria-label="Select target machines" disabled=${running}>
+            <fieldset class="chips" aria-label="Select target machines" disabled=${locked}>
               ${machineList.map((m) => {
                 const active = multiTargets.includes(m.name);
                 const stateHint =
@@ -536,7 +580,7 @@ export function ToolDetail({
               <input
                 type="checkbox"
                 checked=${rawMode}
-                disabled=${running}
+                disabled=${locked}
                 onChange=${(e) => toggleRaw(e.target.checked)}
               />
             </label>
@@ -544,12 +588,13 @@ export function ToolDetail({
         : null}
 
       <form
+        ref=${formRef}
         onSubmit=${(e) => {
           e.preventDefault();
           handleRun(false);
         }}
       >
-        <fieldset disabled=${running}>
+        <fieldset disabled=${locked}>
           ${rawMode
             ? html`
                 <label class="field" htmlFor="tool-raw-json">
@@ -568,40 +613,55 @@ export function ToolDetail({
                     key=${field.name}
                     field=${field}
                     value=${values[field.name]}
-                    error=${fieldErrors[field.name]}
+                    errors=${fieldErrors}
                     idPrefix="arg"
                     technical=${technical}
-                    onChange=${(nextVal) =>
-                      setValues((prev) => ({ ...prev, [field.name]: nextVal }))}
+                    onChange=${(nextVal) => {
+                      setValues((prev) => ({ ...prev, [field.name]: nextVal }));
+                      if (wrong) setFieldErrors(withoutErrorsOf(field.name));
+                    }}
                   />
                 `,
               )}
         </fieldset>
 
-        ${error ? html`<${Notice} error=${error} />` : null}
-
-        <div class="actions">
-          ${danger && toolHasDry
-            ? html`
-                <button
-                  type="button"
-                  class="btn"
-                  disabled=${!canSubmit || running}
-                  onClick=${() => handleRun(true)}
-                >
-                  Dry run
-                </button>
-              `
+        ${error
+          ? html`<${Notice} error=${error} />`
+          : wrong
+            ? html`<${Notice} title="Check the highlighted fields before running." />`
             : null}
-          <button
-            type=${running ? 'button' : 'submit'}
-            onClick=${running ? stop : undefined}
-            class=${running ? 'btn danger' : danger ? 'btn danger' : 'btn primary'}
-            disabled=${!canSubmit && !running}
-          >
-            ${running ? 'Stop' : actionButtonLabel}
-          </button>
-        </div>
+
+        ${waiting
+          ? html`
+              <div key="waits" class="tool-waits">
+                <span role="status">Runs when ${waiting.machineName} is on</span>
+                <button type="button" class="btn small" onClick=${stop}>Cancel</button>
+              </div>
+            `
+          : html`
+              <div key="run" class="actions">
+                ${danger && toolHasDry
+                  ? html`
+                      <button
+                        type="button"
+                        class="btn"
+                        disabled=${!canSubmit || running}
+                        onClick=${() => handleRun(true)}
+                      >
+                        Dry run
+                      </button>
+                    `
+                  : null}
+                <button
+                  type=${running ? 'button' : 'submit'}
+                  onClick=${running ? stop : undefined}
+                  class=${running ? 'btn danger' : danger ? 'btn danger' : 'btn primary'}
+                  disabled=${!canSubmit && !running}
+                >
+                  ${running ? 'Stop' : actionButtonLabel}
+                </button>
+              </div>
+            `}
       </form>
 
       ${events.length > 0

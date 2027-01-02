@@ -2154,6 +2154,17 @@ button.row:active {
   flex: 1 1 100%;
 }
 
+/* What stands in the place of Run while its machine wakes up. */
+.tool-waits {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: var(--tap);
+  margin-top: 16px;
+  color: var(--dim);
+}
+
 /* ── Forms ──────────────────────────────────────────────────────────────────────────────────── */
 
 fieldset {
@@ -2359,7 +2370,8 @@ input[type="search"]::-webkit-search-cancel-button {
   font-size: var(--text-sub);
 }
 
-.field-err {
+.field-err,
+.field .field-err {
   color: var(--bad);
   font-size: var(--text-sub);
 }

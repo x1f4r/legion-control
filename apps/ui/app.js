@@ -86,6 +86,7 @@ import { ActionsView, FilesDock, FilesView, FilesViewer, loadOtherViews, ManageS
 import { createLink } from './link/index.js';
 import { ActivityView } from './views/activity.js';
 import { MachineName, Notice, readable, Sheet, WakeSheet } from './views/common.js';
+import { sayLate } from './views/kept.js';
 import { CommandComposer, mayCommand } from './views/command.js';
 import { MachineTabs, openTab } from './views/machine.js';
 import { goUp, watchDialogHistory } from './lib/history.js';
@@ -446,7 +447,8 @@ function App() {
   const filesSheetRef = useRef(filesSheet);
   filesSheetRef.current = filesSheet;
   const wakeSheetOpenRef = useRef(false);
-  wakeSheetOpenRef.current = Boolean(wakeUiState?.sheet);
+  // Work that waits for a machine is lost in a restart.
+  wakeSheetOpenRef.current = Boolean(wakeUiState?.sheet || wakeUiState?.hasWork);
   const activeTransfersCountRef = useRef(0);
   activeTransfersCountRef.current = countActiveTransfers(deviceTransfers);
 
@@ -1089,6 +1091,7 @@ function App() {
       anyDraft((d) => d.running) ||
       activeCallsRef.current > 0 ||
       activeTransfersCountRef.current > 0 ||
+      wakeControllerRef.current?.getState().hasWork ||
       resumingRef.current
     ) {
       promptConfirm();
@@ -2056,19 +2059,22 @@ function App() {
           return next;
         });
       },
+      onWakeFailed(machineName, err) {
+        sayLate(`Could not wake ${machineName}.`, err);
+      },
       async onMachineAwake(machineName) {
-        setSnapshot((prev) => {
-          if (!prev || !Array.isArray(prev.machines)) return prev;
-          return {
-            ...prev,
-            machines: prev.machines.map((m) =>
-              m.name === machineName
-                ? { ...m, reachable: true, status: 'answering', asking: false, error: null, reason: null }
-                : m,
-            ),
-          };
-        });
-        await refreshFleet(nodeInfoRef.current, { forceOffline: true });
+        const prev = snapshotRef.current;
+        const next = prev && {
+          ...prev,
+          machines: (prev.machines || []).map((m) =>
+            m.name === machineName
+              ? { ...m, reachable: true, status: 'answering', asking: false, error: null, reason: null }
+              : m,
+          ),
+        };
+        setSnapshot(next);
+        // Without it the refresh starts from the machine that was off, and says so again.
+        await refreshFleet(nodeInfoRef.current, { forceOffline: true, initialSnapshot: next });
       },
       onBackgroundComplete({ machine, kind }) {
         const noun = kind === 'transfer' ? 'Transfer' : kind === 'command' ? 'Command' : 'Action';
@@ -3570,9 +3576,11 @@ function App() {
       ${wakeUiState?.sheet
         ? html`
             <${WakeSheet}
+              key=${wakeUiState.sheet.machineName}
               sheet=${wakeUiState.sheet}
               onConfirm=${() => wakeController.confirmWake(wakeUiState.sheet.machineName)}
               onRetry=${() => wakeController.retry(wakeUiState.sheet.machineName)}
+              onStop=${() => wakeController.stop(wakeUiState.sheet.machineName)}
               onDismiss=${() => wakeController.dismiss(wakeUiState.sheet.machineName)}
             />
           `
