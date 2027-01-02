@@ -1,0 +1,634 @@
+//! Random output against the screen: a snapshot has to bring an empty one to the same state, and a
+//! terminal built on `alacritty_terminal` has to show the same cells.
+
+use alacritty_terminal::Term;
+use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::grid::{Cursor, Dimensions, Grid};
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::{Config, TermMode};
+use alacritty_terminal::vte::ansi::{CharsetIndex, Processor};
+
+use super::canvas::{Canvas, Page, SETS};
+use super::pen::{describe, pen_of};
+use super::resize::Replay;
+use super::*;
+
+/// A small source of chance. The same seed gives the same numbers on every machine.
+pub(super) struct Chance(u64);
+
+impl Chance {
+    pub(super) fn new(seed: u64) -> Chance {
+        Chance(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    pub(super) fn below(&mut self, end: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % end
+    }
+
+    fn one<'a>(&mut self, of: &[&'a str]) -> &'a str {
+        of[self.below(of.len())]
+    }
+}
+
+const PARTS: Flags = Flags::WIDE_CHAR
+    .union(Flags::WIDE_CHAR_SPACER)
+    .union(Flags::WRAPLINE);
+
+/// How a cell looks, and what it is a part of.
+fn cell(cell: &Cell, next_row: Option<&Cell>) -> String {
+    let mut flags = cell.flags & PARTS;
+    if next_row.is_some_and(|next| paint::makes_way(cell, next)) {
+        flags.insert(Flags::LEADING_WIDE_CHAR_SPACER);
+    }
+    // One of the terminals compared remembers where a tab was.
+    let c = if cell.c == '\t' { ' ' } else { cell.c };
+    let mut text = format!("{c}");
+    text.extend(cell.zerowidth().unwrap_or_default());
+    let looks = describe(&pen_of(cell));
+    if looks != "0" {
+        text += &format!("[{looks}]");
+    }
+    if let Some(link) = cell.hyperlink() {
+        // And it makes up a name for links that have none.
+        let name = Some(link.id()).filter(|name| !name.ends_with("_alacritty"));
+        text += &format!("<{} {}>", name.unwrap_or_default(), link.uri());
+    }
+    if !flags.is_empty() {
+        text += &format!("{flags:?}");
+    }
+    text
+}
+
+fn cells(grid: &Grid<Cell>) -> Vec<String> {
+    let rows = grid.screen_lines() as i32;
+    (0..rows)
+        .map(|row| {
+            let next = (row + 1 < rows).then(|| &grid[Line(row + 1)][Column(0)]);
+            let last = grid.columns() - 1;
+            let cells: Vec<String> = (0..=last)
+                .map(|column| {
+                    let next = next.filter(|_| column == last);
+                    cell(&grid[Line(row)][Column(column)], next)
+                })
+                .collect();
+            format!("row {row}: {}", cells.join("|"))
+        })
+        .collect()
+}
+
+fn cursor(cursor: &Cursor<Cell>, origin: bool, shift: CharsetIndex) -> String {
+    format!(
+        "{:?} waits {} pen {} sets {:?} {shift:?} origin {origin}",
+        cursor.point,
+        cursor.input_needs_wrap,
+        cell(&cursor.template, None),
+        SETS.map(|set| cursor.charsets[set]),
+    )
+}
+
+fn page(page: &Page) -> Vec<String> {
+    let mut all = cells(&page.grid);
+    all.push(format!(
+        "saved {}",
+        cursor(&page.grid.saved_cursor, page.saved_origin, page.saved_shift)
+    ));
+    all.push(format!("keyboards {:?}", page.keyboards));
+    all
+}
+
+/// Everything that is known of a terminal, in lines that can be compared.
+fn state(screen: &Screen, history: bool) -> Vec<String> {
+    let canvas = &screen.canvas;
+    let mut all = page(&canvas.page);
+    if let Some(main) = &canvas.main {
+        all.extend(page(main).into_iter().map(|line| format!("main {line}")));
+    }
+    all.push(cursor(
+        &canvas.page.grid.cursor,
+        canvas.origin,
+        canvas.shift,
+    ));
+    all.push(format!(
+        "margins {} {} insert {} newline {} wraps {} shown {} keypad {}",
+        canvas.top,
+        canvas.bottom,
+        canvas.insert,
+        canvas.newline,
+        canvas.wraps,
+        canvas.cursor_shown,
+        canvas.keypad
+    ));
+    let modes: Vec<String> = canvas
+        .modes
+        .iter()
+        .filter(|(mode, on)| **on || **mode > 2004)
+        .map(|(mode, on)| format!("{mode} {on}"))
+        .collect();
+    all.push(format!("modes {}", modes.join(", ")));
+    all.push(format!(
+        "style {:?} kitty {} other keys {:?} colours {:?} changed {}",
+        canvas.cursor_style, canvas.kitty, canvas.other_keys, canvas.colors, canvas.recolored
+    ));
+    all.push(format!("title {:?} {:?}", canvas.title, canvas.titles));
+    all.push(format!("tabs {:?} {}", canvas.tabs, canvas.tabs_cleared));
+    all.push(format!("last {:?}", canvas.last));
+    all.push(format!("rest {:?}", screen.scan.rest()));
+    if history {
+        let mut lines = canvas.history.last(usize::MAX, usize::MAX);
+        if let Some(line) = lines.last_mut() {
+            let main = canvas.main.as_ref().unwrap_or(&canvas.page);
+            let next = &main.grid[Line(0)][Column(0)];
+            line.bytes.extend(canvas.history.missing(Some(next)));
+        }
+        for line in lines {
+            for row in Replay::new(line.width).rows(&line) {
+                let cells: Vec<String> = row[..].iter().map(|one| cell(one, None)).collect();
+                all.push(format!("history {} {}", line.runs_on, cells.join("|")));
+            }
+        }
+    }
+    all
+}
+
+/// What has to be true of the cells whatever a program prints.
+fn check(screen: &Screen) {
+    let canvas: &Canvas = &screen.canvas;
+    for page in std::iter::once(&canvas.page).chain(&canvas.main) {
+        let grid = &page.grid;
+        let (rows, last) = (grid.screen_lines(), grid.columns() - 1);
+        assert_eq!(grid.total_lines(), rows);
+        assert_eq!((rows, last), (canvas.rows(), canvas.columns() - 1));
+        for row in 0..rows {
+            let cells = &grid[canvas::line(row)];
+            for column in 0..=last {
+                let flags = cells[Column(column)].flags;
+                let before =
+                    column > 0 && cells[Column(column - 1)].flags.contains(Flags::WIDE_CHAR);
+                assert_eq!(flags.contains(Flags::WIDE_CHAR_SPACER), before);
+                let ends = flags.intersects(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER);
+                assert!(
+                    !ends || (column == last && row + 1 < rows),
+                    "{row} {column}"
+                );
+                assert!(column < last || !flags.contains(Flags::WIDE_CHAR));
+            }
+        }
+        for cursor in [&grid.cursor, &grid.saved_cursor] {
+            let (row, column) = (cursor.point.line.0 as usize, cursor.point.column.0);
+            assert!(row < rows && column <= last);
+            assert!(!cursor.input_needs_wrap || column == last);
+        }
+    }
+    let (row, column) = canvas.place();
+    let cursor = &canvas.page.grid.cursor;
+    let flags = canvas.page.grid[canvas::line(row)][Column(column)].flags;
+    assert!(!cursor.input_needs_wrap || !flags.contains(Flags::WRAPLINE));
+    assert!(canvas.top < canvas.bottom && canvas.bottom <= canvas.rows());
+    assert!(!canvas.origin || (canvas.top..canvas.bottom).contains(&row));
+    assert_eq!(canvas.tabs.len(), canvas.columns());
+}
+
+fn same(one: &Screen, other: &Screen, history: bool, what: &str) {
+    let (one, other) = (state(one, history), state(other, history));
+    for (one, other) in one.iter().zip(&other) {
+        assert_eq!(one, other, "{what}");
+    }
+    assert_eq!(one.len(), other.len(), "{what}");
+}
+
+/// Text that every terminal paints alike.
+const PLAIN: [&str; 12] = [
+    "a", "bc", "def ", "0123456", "  ", "é", "│", "\r\n", "\r\n", "\n", "\r", "\x08",
+];
+/// Characters that take two cells or none.
+const WIDE: [&str; 7] = [
+    "世",
+    "世界",
+    "😀",
+    "e\u{301}",
+    "👩\u{200d}💻",
+    "x世",
+    "\u{308}",
+];
+const LOOKS: [&str; 18] = [
+    "\x1b[m",
+    "\x1b[1m",
+    "\x1b[22m",
+    "\x1b[2;3m",
+    "\x1b[4m",
+    "\x1b[4:3m",
+    "\x1b[24m",
+    "\x1b[7m",
+    "\x1b[8;9m",
+    "\x1b[28m",
+    "\x1b[31m",
+    "\x1b[44m",
+    "\x1b[49m",
+    "\x1b[97;100m",
+    "\x1b[38;5;99m",
+    "\x1b[48;2;1;2;3m",
+    "\x1b[58:5:7m",
+    "\x1b]8;id=n;http://tower.example/a\x1b\\",
+];
+const LINKS: [&str; 3] = [
+    "\x1b]8;;http://nas.example/b\x07",
+    "\x1b]8;;\x1b\\",
+    "\x1b]8;;\x1b\\",
+];
+/// What moves, clears and scrolls.
+const EDITS: [&str; 34] = [
+    "\x1b[H",
+    "\x1b[3;5H",
+    "\x1b[2;99H",
+    "\x1b[99;1H",
+    "\x1b[C",
+    "\x1b[3D",
+    "\x1b[7G",
+    "\x1b[2d",
+    "\x1b[K",
+    "\x1b[2K",
+    "\x1b[1K",
+    "\x1b[J",
+    "\x1b[2J",
+    "\x1b[X",
+    "\x1b[4X",
+    "\x1b[@",
+    "\x1b[3@",
+    "\x1b[P",
+    "\x1b[L\r",
+    "\x1b[2L\r",
+    "\x1b[M\r",
+    "\x1b[2M\r",
+    "\x1b[S",
+    "\x1b[2S",
+    "\x1b[T",
+    "\x1bM",
+    "\x1bD",
+    "\x1bE",
+    "\x1b7",
+    "\x1b8",
+    "\x1b(0",
+    "\x1b(B",
+    "\x1b[4h",
+    "\x1b[4l",
+];
+/// What terminals do not agree on, or what has no effect on cells.
+const OTHERS_TOO: [&str; 84] = [
+    "\x1b[A",
+    "\x1b[2A",
+    "\x1b[B",
+    "\x1b[3E",
+    "\x1b[F",
+    "\t",
+    "\t",
+    "\x1b[2I",
+    "\x1b[Z",
+    "\x1bH",
+    "\x1b[g",
+    "\x1b[3g",
+    "\x1b[?5W",
+    "\x1b[1J",
+    "\x1b[3J",
+    "\x1b[2;4r",
+    "\x1b[3r",
+    "\x1b[r",
+    "\x1b[1;3r",
+    "\x1b[?6h",
+    "\x1b[?6h",
+    "\x1b[?6l",
+    "\x1b[?7l",
+    "\x1b[?7h",
+    "\x1b[?25l",
+    "\x1b[?25h",
+    "\x1b[20h",
+    "\x1b[20l",
+    "\x1b=",
+    "\x1b>",
+    "\x1b)0",
+    "\x0e",
+    "\x0f",
+    "\x1bn",
+    "\x1b*0",
+    "\x1b[?1049h",
+    "\x1b[?1049h",
+    "\x1b[?1049l",
+    "\x1b[?47h",
+    "\x1b[?47l",
+    "\x1b[?1048h",
+    "\x1b[?1048l",
+    "a\x1b[3b",
+    "世\x1b[2b",
+    "b\x1b[2b\x1b[b",
+    "q\x1b[40b",
+    "\x1b[?1h",
+    "\x1b[?1l",
+    "\x1b[?1000h",
+    "\x1b[?1002;1006h",
+    "\x1b[?1000l",
+    "\x1b[?1004h",
+    "\x1b[?2004h",
+    "\x1b[?2004l",
+    "\x1b[?1007l",
+    "\x1b[?2027h",
+    "\x1b[3 q",
+    "\x1b[0 q",
+    "\x1b[>1u",
+    "\x1b[>5u",
+    "\x1b[<u",
+    "\x1b[=3;2u",
+    "\x1b[>4;2m",
+    "\x1b]4;1;#102030\x1b\\",
+    "\x1b]104;1\x07",
+    "\x1b]10;rgb:1/2/3\x07",
+    "\x1b]110\x07",
+    "\x1b]2;me@tower: ~\x07",
+    "\x1b]0;\x07",
+    "\x1b[22;0t",
+    "\x1b[23;0t",
+    "\x1b#8",
+    "\x1b[!p",
+    "\x1bc",
+    "\x1b[3\x1b[1m",
+    "\x1b[2\rC",
+    "\x18",
+    "\x1bPq#0~\x1b\\",
+    "\x1b_Ga=t;x\x1b\\",
+    "\u{85}",
+    "\u{9b}31m",
+    "\x07",
+    "\x1b[",
+    "\x1b]2;",
+];
+
+/// Random output. Most of it is text, as in real output.
+fn output(chance: &mut Chance, length: usize, kinds: &[&[&str]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..length {
+        let kind = kinds[chance.below(kinds.len())];
+        out.extend_from_slice(chance.one(kind).as_bytes());
+    }
+    out
+}
+
+const EVERYTHING: [&[&str]; 9] = [
+    &PLAIN,
+    &PLAIN,
+    &PLAIN,
+    &WIDE,
+    &LOOKS,
+    &LINKS,
+    &EDITS,
+    &EDITS,
+    &OTHERS_TOO,
+];
+
+#[test]
+fn a_snapshot_brings_an_empty_terminal_to_the_same_state() {
+    for seed in 0..4000 {
+        let mut chance = Chance::new(seed);
+        let size = [(2, 1), (3, 2), (5, 4), (8, 3), (12, 6), (20, 5)][chance.below(6)];
+        let length = 5 + chance.below(120);
+        let bytes = output(&mut chance, length, &EVERYTHING);
+        let cut = chance.below(bytes.len() + 1);
+        let mut first = Screen::new(size.0, size.1, 1 << 20);
+        first.feed(&bytes[..cut]);
+        check(&first);
+        let snapshot = first.snapshot(u32::MAX);
+        let mut second = Screen::new(size.0, size.1, 1 << 20);
+        second.feed(&snapshot);
+        let what = format!(
+            "seed {seed}, {size:?}\n{}\n{}",
+            bytes[..cut].escape_ascii(),
+            snapshot.escape_ascii()
+        );
+        same(&first, &second, true, &what);
+        // And what comes next has the same effect on both.
+        for byte in &bytes[cut..] {
+            first.feed(&[*byte]);
+        }
+        second.feed(&bytes[cut..]);
+        check(&first);
+        let what = format!("{what}\nthen {}", bytes[cut..].escape_ascii());
+        same(&first, &second, true, &what);
+    }
+}
+
+#[test]
+fn a_snapshot_works_at_every_byte() {
+    for seed in 0..40 {
+        let mut chance = Chance::new(seed + 1_000_000);
+        let bytes = output(&mut chance, 60, &EVERYTHING);
+        let mut first = Screen::new(9, 4, 1 << 20);
+        for (at, byte) in bytes.iter().enumerate() {
+            first.feed(&[*byte]);
+            let mut second = Screen::new(9, 4, 1 << 20);
+            second.feed(&first.snapshot(u32::MAX));
+            let what = format!("seed {seed}, byte {at}, {}", bytes[..=at].escape_ascii());
+            same(&first, &second, true, &what);
+        }
+    }
+}
+
+/// A viewer that has shown something else gets there as well.
+#[test]
+fn a_snapshot_forgets_what_a_terminal_showed_before() {
+    for seed in 0..1500 {
+        let mut chance = Chance::new(seed + 2_000_000);
+        let bytes = output(&mut chance, 80, &EVERYTHING);
+        let cut = chance.below(bytes.len() + 1);
+        let mut first = Screen::new(10, 4, 1 << 20);
+        first.feed(&bytes);
+        // It has missed what came after the cut.
+        let mut second = Screen::new(10, 4, 1 << 20);
+        second.feed(&bytes[..cut]);
+        second.feed(&first.snapshot(0));
+        let what = format!("seed {seed}, cut {cut}, {}", bytes.escape_ascii());
+        let parts = |screen: &Screen| -> Vec<String> {
+            let mut all = state(screen, false);
+            // The titles that it put aside are still there, and nobody counts on them.
+            all.retain(|line| !line.starts_with("title"));
+            all
+        };
+        for (one, other) in parts(&first).iter().zip(&parts(&second)) {
+            assert_eq!(one, other, "{what}");
+        }
+        assert_eq!(first.title(), second.title());
+    }
+}
+
+#[test]
+fn any_change_of_the_size_leaves_a_screen_that_a_snapshot_can_paint() {
+    for seed in 0..3000 {
+        let mut chance = Chance::new(seed + 3_000_000);
+        let mut size = (1 + chance.below(14) as u16, 1 + chance.below(7) as u16);
+        let mut first = Screen::new(size.0, size.1, 1 << 16);
+        let mut story = format!("{size:?}");
+        for _ in 0..1 + chance.below(8) {
+            let length = chance.below(40);
+            let bytes = output(&mut chance, length, &EVERYTHING);
+            story += &format!(" {} ", bytes.escape_ascii());
+            first.feed(&bytes);
+            check(&first);
+            size = (1 + chance.below(14) as u16, 1 + chance.below(7) as u16);
+            story += &format!("{size:?}");
+            first.resize(size.0, size.1);
+            check(&first);
+            let mut second = Screen::new(size.0, size.1, 1 << 16);
+            second.feed(&first.snapshot(u32::MAX));
+            same(&first, &second, false, &format!("seed {seed}: {story}"));
+        }
+    }
+}
+
+struct Size(usize, usize);
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.1
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.1
+    }
+
+    fn columns(&self) -> usize {
+        self.0
+    }
+}
+
+/// What a whole other terminal shows after this output.
+fn other_terminal(columns: u16, rows: u16, bytes: &[u8]) -> Term<VoidListener> {
+    let config = Config {
+        kitty_keyboard: true,
+        ..Config::default()
+    };
+    let size = Size(usize::from(columns), usize::from(rows));
+    let mut term = Term::new(config, &size, VoidListener);
+    Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new().advance(&mut term, bytes);
+    term
+}
+
+/// `runs_on` says whether both have to agree on which rows are parts of one line.
+fn shows_the_same(screen: &Screen, term: &Term<VoidListener>, runs_on: bool, what: &str) {
+    let canvas = &screen.canvas;
+    let shown = |grid: &Grid<Cell>| {
+        let mut all = cells(grid);
+        for row in &mut all {
+            // That terminal forgets the second when something else is written below.
+            for flag in [
+                "LEADING_WIDE_CHAR_SPACER",
+                "WRAPLINE | LEADING_WIDE_CHAR_SPACER",
+            ] {
+                let less = if flag.starts_with('W') {
+                    "WRAPLINE"
+                } else {
+                    ""
+                };
+                *row = row.replace(&format!("Flags({flag})"), &format!("Flags({less})"));
+            }
+            if !runs_on {
+                *row = row
+                    .replace("Flags(WRAPLINE)", "")
+                    .replace("WRAPLINE | ", "");
+            }
+        }
+        all
+    };
+    for (one, other) in shown(&canvas.page.grid).iter().zip(&shown(term.grid())) {
+        assert_eq!(one, other, "{what}");
+    }
+    let (one, other) = (&canvas.page.grid.cursor, &term.grid().cursor);
+    assert_eq!(one.point, other.point, "{what}");
+    assert_eq!(one.input_needs_wrap, other.input_needs_wrap, "{what}");
+    assert_eq!(
+        cell(&one.template, None),
+        cell(&other.template, None),
+        "{what}"
+    );
+}
+
+#[test]
+fn cells_change_as_in_a_terminal_of_the_same_library() {
+    // That terminal leaves halves of wide characters behind when cells move, so either the one or
+    // the other.
+    let kinds: [&[&[&str]]; 2] = [
+        &[&PLAIN, &PLAIN, &LOOKS, &LINKS, &EDITS, &EDITS],
+        &[
+            &PLAIN,
+            &PLAIN,
+            &WIDE,
+            &LOOKS,
+            &[
+                "\x1b[H",
+                "\x1b[2;3H",
+                "\x1b[S",
+                "\x1bM",
+                "\x1b[2K",
+                "\x1b[L\r",
+            ],
+        ],
+    ];
+    for seed in 0..4000 {
+        let mut chance = Chance::new(seed + 4_000_000);
+        let size = [(9, 3), (12, 5), (20, 4)][chance.below(3)];
+        let length = 5 + chance.below(100);
+        let bytes = output(&mut chance, length, kinds[seed as usize % 2]);
+        let mut screen = Screen::new(size.0, size.1, 1 << 20);
+        screen.feed(&bytes);
+        let term = other_terminal(size.0, size.1, &bytes);
+        let what = format!("seed {seed}, {size:?}, {}", bytes.escape_ascii());
+        shows_the_same(&screen, &term, false, &what);
+    }
+}
+
+#[test]
+fn a_snapshot_looks_the_same_in_another_terminal() {
+    for seed in 0..4000 {
+        let mut chance = Chance::new(seed + 5_000_000);
+        let size = [(9, 3), (12, 5), (20, 4)][chance.below(3)];
+        let length = 5 + chance.below(100);
+        let bytes = output(&mut chance, length, &EVERYTHING);
+        let mut screen = Screen::new(size.0, size.1, 1 << 20);
+        screen.feed(&bytes);
+        if matches!(screen.canvas.shift, CharsetIndex::G2 | CharsetIndex::G3) {
+            // That terminal knows only two sets of characters.
+            screen.feed(b"\x0f");
+        }
+        let snapshot = screen.snapshot(100);
+        let term = other_terminal(size.0, size.1, &snapshot);
+        let what = format!(
+            "seed {seed}, {size:?}\n{}\n{}",
+            bytes.escape_ascii(),
+            snapshot.escape_ascii()
+        );
+        shows_the_same(&screen, &term, true, &what);
+        for (flag, number) in [
+            (TermMode::APP_CURSOR, 1),
+            (TermMode::APP_KEYPAD, 66),
+            (TermMode::ORIGIN, 6),
+            (TermMode::LINE_WRAP, 7),
+            (TermMode::SHOW_CURSOR, 25),
+            (TermMode::MOUSE_REPORT_CLICK, 1000),
+            (TermMode::MOUSE_DRAG, 1002),
+            (TermMode::FOCUS_IN_OUT, 1004),
+            (TermMode::SGR_MOUSE, 1006),
+            (TermMode::ALTERNATE_SCROLL, 1007),
+            (TermMode::BRACKETED_PASTE, 2004),
+            (TermMode::ALT_SCREEN, 1049),
+        ] {
+            assert_eq!(term.mode().contains(flag), screen.mode(number), "{what}");
+        }
+        for (flag, bit) in [
+            (TermMode::DISAMBIGUATE_ESC_CODES, 1),
+            (TermMode::REPORT_EVENT_TYPES, 2),
+            (TermMode::REPORT_ALTERNATE_KEYS, 4),
+        ] {
+            let on = screen.keyboard() & bit != 0;
+            assert_eq!(term.mode().contains(flag), on, "{what}");
+        }
+    }
+}
