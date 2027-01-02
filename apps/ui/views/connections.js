@@ -165,9 +165,13 @@ function asOf(entry) {
   return at ? `, as of ${formatRelativeTime(at)}` : ', last known';
 }
 
-/** What this device may do there. Names of tools say nothing until the list of tools is there. */
-function accessValue(whoami, tools, entry) {
-  return tools.length > 0 || !whoami?.tools ? `${describePlainPermissions(whoami, tools)}${asOf(entry)}` : null;
+/**
+ * What this device may do there. Names of tools say nothing until the list of tools is there. `failed`:
+ * one of the two could not be read.
+ */
+function accessValue(whoami, tools, entry, failed) {
+  if (whoami && (tools.length > 0 || !whoami.tools)) return `${describePlainPermissions(whoami, tools)}${asOf(entry)}`;
+  return failed ? 'Could not be read' : null;
 }
 
 function MachinePage({
@@ -193,25 +197,15 @@ function MachinePage({
 
   useEffect(() => {
     setLive({ whoami: null, tools: null, unread: false });
-    if (!name || ownWhoami) return undefined;
+    if (!name) return undefined;
     let alive = true;
-    readFrom(link, name, 'meta.whoami')
-      .then((res) => {
-        if (alive && res) setLive((prev) => ({ ...prev, whoami: res }));
-      })
-      .catch(() => {
-        if (alive) setLive((prev) => ({ ...prev, unread: true }));
-      });
-    const list = capsStore
-      ? capsStore.ensure(name).then((e) => e?.tools)
-      : typeof link.tools === 'function'
-        ? link.tools({ on: name })
-        : Promise.resolve(null);
-    list
-      .then((found) => {
-        if (alive && Array.isArray(found)) setLive((prev) => ({ ...prev, tools: found }));
-      })
-      .catch(() => {});
+    const learn = (what, answer) =>
+      answer.then(
+        (found) => alive && found && setLive((prev) => ({ ...prev, [what]: found })),
+        () => alive && setLive((prev) => ({ ...prev, unread: true })),
+      );
+    if (!ownWhoami) learn('whoami', readFrom(link, name, 'meta.whoami'));
+    if (capsStore) learn('tools', capsStore.ensure(name).then((known) => known.tools));
     return () => {
       alive = false;
     };
@@ -343,7 +337,7 @@ function MachinePage({
       <${Facts}
         rows=${[
           ['Status', reach === 'asking' ? null : REACH_WORD[reach]],
-          ['Access', whoami ? accessValue(whoami, knownTools, entry) : live.unread && reach === 'on' ? 'Could not be read' : null],
+          ['Access', accessValue(whoami, knownTools, entry, reach === 'on' && live.unread)],
           ['Connection', change ? null : isFirst && route.kind !== 'relay' ? `${route.short}, used first` : route.short],
           ['Learned from', nameValue(entry.learned_from)],
           ['Signed in as', nameValue(whoami?.principal || entry.principal)],
@@ -1098,7 +1092,7 @@ export function ConnectionsPage({
               <${Facts}
                 rows=${[
                   ['Connected to', `${node || 'Unknown'}${nodeInfo?.reachable === false ? ', not answering' : ''}`],
-                  ['Access', accessValue(whoami, tools, nodeInfo)],
+                  ['Access', accessValue(whoami, tools, nodeInfo, nodeInfo?.reachable !== false && capsStore?.get(node).error)],
                   ['Signed in as', whoami?.principal || nodeInfo?.principal],
                   ['Address', nodeInfo?.origin || window.location.origin],
                   technical && ['Role', whoami?.role || nodeInfo?.role],
