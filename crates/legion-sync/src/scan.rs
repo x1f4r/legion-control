@@ -494,6 +494,24 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
         }
     }
 
+    // A file that came lately and is gone again is not where another one moved to.
+    let deleted_hashes: BTreeSet<Hash> = raw_deletes.iter().filter_map(|old| old.hash).collect();
+    if !deleted_hashes.is_empty() {
+        for (path, hash, at) in std::mem::take(&mut window.recent_created_hashes) {
+            let still_there = !deleted_hashes.contains(&hash)
+                || match fs.stat_live(&path) {
+                    Ok(found) => found.is_some(),
+                    Err(err) if err.is_crash() => return Err(err),
+                    Err(_) => false,
+                };
+            if still_there {
+                window.recent_created_hashes.push((path, hash, at));
+            } else {
+                brake_meta_dirty = true;
+            }
+        }
+    }
+
     let mut matched_move_deletes: Vec<IndexRecord> = Vec::new();
 
     // Cross-scan move recognition: if a previously pending deletion's content hash just appeared
@@ -596,7 +614,8 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
         .filter(|(p, _)| !missing.contains(p.as_str()))
         .count()
         + missing.len();
-    let would_empty = brake_config.would_empty(gone, missing.len(), current_live_files);
+    let would_empty =
+        brake_config.would_empty(gone, missing.len(), current_live_files, effective_baseline);
     let brake_active = !options.allow_mass_deletion
         && brake_config.is_enabled()
         && (effective_baseline > brake_config.min_deleted_files || would_empty);

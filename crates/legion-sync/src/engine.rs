@@ -2067,10 +2067,24 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 for tomb in &candidate_tombstones {
                     distinct_inbound_deletes.insert(tomb.path.clone());
                 }
-                let inbound_baseline = cursor
+                let mut inbound_baseline = cursor
                     .inbound_window_start_live_files
                     .max(current_live_files);
-                let deleted = distinct_inbound_deletes.len();
+                // What others deleted here lately counts too, or each could take its part unasked.
+                let mut deleted_by_all = distinct_inbound_deletes.clone();
+                for (member, other) in self.store.load_peer_cursors()? {
+                    if member == peer_id {
+                        continue;
+                    }
+                    for (path, at) in other.inbound_binned_in_window {
+                        if now.secs >= at.secs && now.secs - at.secs <= window_secs {
+                            deleted_by_all.insert(path);
+                            inbound_baseline =
+                                inbound_baseline.max(other.inbound_window_start_live_files);
+                        }
+                    }
+                }
+                let deleted = deleted_by_all.len();
                 let brake = self.deletion_brake;
                 if !candidate_tombstones.is_empty()
                     && (brake.should_trip(deleted, inbound_baseline)
@@ -2078,6 +2092,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                             deleted,
                             candidate_tombstones.len(),
                             current_live_files,
+                            inbound_baseline,
                         ))
                 {
                     // Count ahead read-only through all remaining pending pages of this peer so

@@ -269,6 +269,94 @@ fn nothing_is_brought_back_into_the_place_of_a_drive_that_is_gone() {
     assert_eq!(read(t, "tower/1").unwrap(), "file 1");
 }
 
+/// A scanner's folder: files come and go, and there are never many.
+#[test]
+fn a_folder_that_files_pass_through_does_not_ask() {
+    let root = scratch();
+    let t = root.path();
+    let [mut tower, mut pi] = ["tower", "pi"].map(|m| open(t, m));
+    for n in 0..12 {
+        let at = n * 20;
+        write(t, &format!("tower/scan {n}"), &format!("{n}"));
+        tower.scan(ts(at)).unwrap();
+        pull(&mut pi, &tower, at + 1).unwrap();
+        fs::remove_file(t.join(format!("tower/scan {n}"))).unwrap();
+        let scan = tower.scan(ts(at + 5)).unwrap();
+        assert!(!scan.brake_tripped, "file {n}");
+        pull(&mut pi, &tower, at + 6).unwrap();
+        assert!(!t.join(format!("pi/scan {n}")).exists());
+    }
+}
+
+#[test]
+fn files_with_the_same_content_did_not_move_when_all_of_them_go() {
+    let root = scratch();
+    let t = root.path();
+    let mut tower = open(t, "tower");
+    for n in 0..5 {
+        write(t, &format!("tower/{n}"), "the same");
+    }
+    tower.scan(ts(0)).unwrap();
+    wipe(&t.join("tower"));
+    let scan = tower.scan(ts(10)).unwrap();
+    assert!(scan.brake_tripped && scan.deleted == 0, "{scan:?}");
+
+    // One by one, each noticed by a scan of its own path only.
+    let root = scratch();
+    let t = root.path();
+    let mut tower = open(t, "tower");
+    for n in 0..5 {
+        write(t, &format!("tower/{n}"), "the same");
+    }
+    tower.scan(ts(0)).unwrap();
+    wipe(&t.join("tower"));
+    let asked = (0..5).any(|n| {
+        let path = n.to_string();
+        tower
+            .scan_subtree(&path, ts(10), Default::default())
+            .unwrap()
+            .brake_tripped
+    });
+    assert!(asked);
+}
+
+/// Each of two members deletes too little to ask about.
+#[test]
+fn deletions_of_several_members_count_together() {
+    for (files, each) in [(5, 3), (60, 26)] {
+        let root = scratch();
+        let t = root.path();
+        let [mut tower, mut studio, mut pi] = three_with(t, files);
+        for n in 1..=each {
+            fs::remove_file(t.join(format!("tower/{n}"))).unwrap();
+        }
+        for n in each + 1..files.min(2 * each + 1) {
+            fs::remove_file(t.join(format!("studio/{n}"))).unwrap();
+        }
+        if files == 5 {
+            fs::remove_file(t.join("studio/dir/deep")).unwrap();
+        }
+        for member in [&mut tower, &mut studio] {
+            assert!(!member.scan(ts(10)).unwrap().brake_tripped);
+            member.scan(ts(50)).unwrap();
+        }
+        pull(&mut pi, &tower, 51).unwrap();
+        let asked = pull(&mut pi, &studio, 52);
+        assert!(matches!(asked, Err(SyncError::Paused { .. })), "{asked:?}");
+        assert!(t.join(format!("pi/{}", each + 1)).exists());
+
+        // The answer is for both, and what comes later counts anew.
+        pi.resolve_inbound_deletion_brake(
+            "studio",
+            InboundDeletionBrakeDecision::ApplyDeletions,
+            ts(53),
+        )
+        .unwrap();
+        pull(&mut pi, &studio, 54).unwrap();
+        assert!(!t.join(format!("pi/{}", each + 1)).exists());
+    }
+}
+
 /// What comes back was acknowledged long ago. Taking that back would look like a restored backup.
 #[test]
 fn what_does_not_fit_yet_comes_back_later() {

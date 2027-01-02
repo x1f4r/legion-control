@@ -364,9 +364,18 @@ impl DeletionBrakeConfig {
     }
 
     /// Returns `true` if a folder of a few files would lose every one it has. `deleted_files` went
-    /// or go within the window, `going` of them are among the `live_files` that are left.
-    pub fn would_empty(&self, deleted_files: usize, going: usize, live_files: usize) -> bool {
-        self.is_enabled() && deleted_files >= BRAKE_MIN_FILES_WHEN_ALL_GO && going >= live_files
+    /// or go within the window, `going` of them are among the `live_files` that are left. The window
+    /// began with `baseline` files: a folder that files only pass through never has as many.
+    pub fn would_empty(
+        &self,
+        deleted_files: usize,
+        going: usize,
+        live_files: usize,
+        baseline: usize,
+    ) -> bool {
+        self.is_enabled()
+            && deleted_files.min(baseline) >= BRAKE_MIN_FILES_WHEN_ALL_GO
+            && going >= live_files
     }
 }
 

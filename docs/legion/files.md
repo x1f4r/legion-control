@@ -758,10 +758,11 @@ across sooner when others are off.
   unreadable paths are skipped and never deleted. The outbound brake ignores hash-matched moves,
   holds unmatched deletions for 30 seconds inside `.legion-sync/index.redb`, and pauses if distinct
   deletions over 10 minutes exceed 50 files and 25% of live files; a matching inbound brake looks
-  ahead across pending peer pages so the person confirms once for the whole batch. Both also pause
-  when a folder of five or more files would lose every one of them. A folder of up to 50 files
-  passes other deletions on at once, so if it is emptied in several scans, only what is still held
-  when the last files go waits for the answer.
+  ahead across pending peer pages so the person confirms once for the whole batch, and counts what
+  all other members deleted here in those 10 minutes together. Both also pause when a folder that
+  had five or more files would lose every one of them. A folder of up to 50 files passes other
+  deletions on at once, so if it is emptied in several scans, only what is still held when the last
+  files go waits for the answer.
 - **Three answers to the outbound brake.** The files were really deleted: the deletions go to the
   others. They were not: scan again. Or bring them back: this member forgets the missing files, reads
   the lists of the other members once more and fetches what it no longer has. Nobody else sees a
