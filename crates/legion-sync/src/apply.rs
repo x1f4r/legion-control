@@ -225,7 +225,7 @@ fn format_human_bytes(bytes: u64) -> String {
 
 fn check_free_space_for_file<F: SyncFs, S: IndexStore>(
     fs: &F,
-    store: &S,
+    store: &mut S,
     path: &str,
     hash: Option<Hash>,
     size: u64,
@@ -234,7 +234,7 @@ fn check_free_space_for_file<F: SyncFs, S: IndexStore>(
     if size == 0 {
         return Ok(None);
     }
-    let Some(avail) = (match fs.available_space_for(path) {
+    let Some(mut avail) = (match fs.available_space_for(path) {
         Ok(avail) => avail,
         Err(err) => {
             if let Some(prob) = classify_local_placement_problem(path, size, peer_id, &err) {
@@ -251,7 +251,15 @@ fn check_free_space_for_file<F: SyncFs, S: IndexStore>(
         Some(Err(err)) if err.is_crash() => return Err(err),
         _ => 0,
     };
-    if avail < required_free_space_bytes(size).saturating_sub(here) {
+    let needed = required_free_space_bytes(size).saturating_sub(here);
+    // What began to arrive of other contents is worth less than a file that fits without it.
+    if let Some(hash) = hash
+        && avail < needed
+        && discard_other_partials(fs, store, path, hash, 0)?
+    {
+        avail = fs.available_space_for(path)?.unwrap_or(avail);
+    }
+    if avail < needed {
         return Ok(Some(SyncProblem {
             path: path.to_string(),
             kind: ProblemKind::NoSpace,
@@ -1934,6 +1942,9 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
                 fetch_opts,
             ) {
                 Ok(writer) => {
+                    if is_partial(&tmp_name) {
+                        discard_other_partials(fs, store, &path, expected_hash, 0)?;
+                    }
                     staged.push((remote_seq, target, tmp_name, writer));
                 }
                 Err(err) => {
@@ -5632,6 +5643,9 @@ fn fetch_and_verify_to_tmp<F: SyncFs, S: IndexStore>(
             return Err(err);
         }
     };
+    if is_partial(&tmp_name) {
+        discard_other_partials(fs, store, local_dest_path, expected_hash, 0)?;
+    }
     let metadata_applied = match writer.finish_sync_with_metadata(mtime, mode) {
         Ok(applied) => applied,
         Err(err) => {
@@ -5794,8 +5808,34 @@ fn partial_of<F: SyncFs, S: IndexStore>(
     Ok(fs.stat_tmp(&name)?.map(|m| (name, m.size)))
 }
 
+/// Removes what was begun of `live_rel` with another content than `hash`, but for the `keep` parts
+/// that were continued last. Returns whether any was removed.
+fn discard_other_partials<F: SyncFs, S: IndexStore>(
+    fs: &F,
+    store: &mut S,
+    live_rel: &str,
+    hash: Hash,
+    keep: usize,
+) -> Result<bool> {
+    let stem = partial_stem(fs, live_rel)?;
+    let name = format!("{stem}{}.tmp", hash.to_hex());
+    let mut others = Vec::new();
+    for staged in store.list_staged_tmps()? {
+        if staged != name && staged.starts_with(&stem) {
+            others.push((fs.stat_tmp(&staged)?.map(|m| m.mtime), staged));
+        }
+    }
+    others.sort();
+    others.truncate(others.len().saturating_sub(keep));
+    for (_, staged) in &others {
+        discard_staged_tmp(fs, store, Some(staged))?;
+    }
+    Ok(!others.is_empty())
+}
+
 /// Chooses the staged name for a fetch of `live_rel`, which for a large file is the one that an
-/// earlier fetch of the same content used, and removes what was begun of an older content.
+/// earlier fetch of the same content used. Every other member may have a version of its own on the
+/// way, so as many parts stay. Were it only one, two of them would undo each other without end.
 fn alloc_fetch_tmp<F: SyncFs, S: IndexStore>(
     fs: &F,
     store: &mut S,
@@ -5806,16 +5846,11 @@ fn alloc_fetch_tmp<F: SyncFs, S: IndexStore>(
     if size < PARTIAL_MIN_BYTES {
         return alloc_tmp_name_for(fs, "fetch", live_rel);
     }
-    let stem = partial_stem(fs, live_rel)?;
-    let name = format!("{stem}{}.tmp", hash.to_hex());
-    let mut registered = false;
-    for staged in store.list_staged_tmps()? {
-        if staged == name {
-            registered = true;
-        } else if staged.starts_with(&stem) {
-            discard_staged_tmp(fs, store, Some(&staged))?;
-        }
-    }
+    let members = store.load_shared_meta()?.map_or(0, |m| m.members.len());
+    // Without this member and the one that is asked now.
+    discard_other_partials(fs, store, live_rel, hash, members.saturating_sub(2))?;
+    let name = format!("{}{}.tmp", partial_stem(fs, live_rel)?, hash.to_hex());
+    let registered = store.list_staged_tmps()?.contains(&name);
     match fs.stat_tmp(&name)? {
         // Not provably a download of ours, so it is neither continued nor overwritten.
         Some(meta) if !registered || meta.kind != EntryKind::File => {

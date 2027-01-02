@@ -781,9 +781,11 @@ across sooner when others are off.
   `.legion-*.tmp` on separate mounts). What has arrived of a file of 1 MiB or more stays when the
   link, the member or Legion itself stops, and the next pull asks only for the rest; the whole file
   is checked against its hash before it is placed, and if that fails it is fetched once from the
-  start. A part that nobody continues for 7 days is removed. A long pull makes way when a scan
-  waits: it stops after the next piece and the next pull goes on there. Hash-matched delete+create applies as a local rename; new
-  files group-commit per page. Replacements and deletions use non-replacing renames or atomic swaps
+  start. Different contents of one file each keep their part, at most one for every other member,
+  until one of them is whole. A part also goes when nobody continues it for 7 days or the file would
+  not fit otherwise. A long pull makes way when a scan waits: it stops after the next piece and the
+  next pull goes on there. Hash-matched delete+create applies as a local rename; new files
+  group-commit per page. Replacements and deletions use non-replacing renames or atomic swaps
   (`renameat2`, `renamex_np`, `ReplaceFileW`/`MoveFileExW`, or claim-then-rename), verifying
   displaced bytes in at most two reads and rescuing unseen saves as conflict copies. Deleted
   directories holding only fixed OS litter bin the litter and remove the directory; directories with
@@ -809,6 +811,9 @@ across sooner when others are off.
   the re-saved file to the bin. It is in the bin, not gone. Because all history lives in
   `.legion-sync/index.redb` and upgrades migrate in place, reaching this requires destroying the
   folder's own `.legion-sync` on every such member; an upgrade or reinstall no longer does it.
+- **Checking a continued file takes time:** a large file that arrived in several pulls is read once
+  more as a whole before it is placed, about 0.4 seconds for each GiB on a fast disk. Scans and
+  other pulls of this folder wait for that, and it cannot be interrupted; status and serving go on.
 - **Version vectors are never pruned:** dropping a retired `(member, incarnation)` key is unsafe
   without global agreement across offline, restored, or joining members (it lets deleted copies
   resurrect or turns concurrent edits into silent overwrites). Untouched files and deletions add

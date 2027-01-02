@@ -381,9 +381,13 @@ fn a_part_goes_when_its_content_is_old_or_nobody_goes_on() {
     let mut tower = broken();
     tower.records[0].hash = Some(hash_of("other", 4 * MIB));
     pi.pull_from_peer(&tower, ts(2)).unwrap_err();
+    // Two others could each have a version on the way, so two stay, but not a third.
+    assert_eq!(parts(root.path()).len(), 2);
+    tower.records[0].hash = Some(hash_of("a third", 4 * MIB));
+    pi.pull_from_peer(&tower, ts(3)).unwrap_err();
     let left = parts(root.path());
-    assert_eq!(left.len(), 1);
-    assert_ne!(left[0].0, old);
+    assert_eq!(left.len(), 2);
+    assert!(left.iter().all(|(part, _)| *part != old));
 
     let written = fs::metadata(&left[0].0).unwrap().modified().unwrap();
     let days = |n: u64| {
@@ -391,7 +395,7 @@ fn a_part_goes_when_its_content_is_old_or_nobody_goes_on() {
         legion_xfer::Timestamp::from_system_time(at)
     };
     pi.expire_bin(days(6)).unwrap();
-    assert_eq!(parts(root.path()).len(), 1);
+    assert_eq!(parts(root.path()).len(), 2);
     pi.expire_bin(days(8)).unwrap();
     assert!(parts(root.path()).is_empty());
     assert!(pi.store().list_staged_tmps().unwrap().is_empty());
@@ -428,6 +432,39 @@ fn what_is_here_of_a_file_needs_no_space_again() {
     pi.fs_mut().free_space = Some(4 * MIB);
     pi.pull_from_peer(&tower, ts(2)).unwrap();
     assert!(is_here(t, "big", 8 * MIB));
+}
+
+#[test]
+fn no_part_stays_when_the_file_is_whole() {
+    let root = scratch();
+    let mut pi = open_pi(root.path());
+    let whole = Link::new(&[("big", 4 * MIB)]);
+    let mut older = Link::new(&[("big", 4 * MIB)]).breaking_after(MIB);
+    older.records[0].hash = Some(hash_of("other", 4 * MIB));
+    pi.pull_from_peer(&older, ts(1)).unwrap_err();
+    assert_eq!(parts(root.path()).len(), 1);
+    pi.pull_from_peer(&whole, ts(2)).unwrap();
+    assert!(is_here(root.path(), "big", 4 * MIB));
+    assert!(parts(root.path()).is_empty());
+    assert!(pi.store().list_staged_tmps().unwrap().is_empty());
+}
+
+/// What is here of an older content gives way before the new one is refused for want of space.
+#[test]
+fn the_part_of_an_older_content_does_not_take_the_space() {
+    let root = scratch();
+    let t = root.path();
+    let mut pi = open_hook(&t.join("pi"), &t.join("pi.redb"), "pi", &["tower", "pi"]);
+    let mut tower = Link::new(&[("big", 4 * MIB)]).breaking_after(MIB);
+    tower.records[0].hash = Some(hash_of("other", 4 * MIB));
+    pi.pull_from_peer(&tower, ts(1)).unwrap_err();
+    let tmp = t.join("pi/.legion-sync/tmp");
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 1);
+
+    pi.fs_mut().free_space = Some(MIB);
+    let pulled = pi.pull_from_peer(&Link::new(&[("big", 4 * MIB)]), ts(2));
+    assert_eq!(pulled.unwrap().held_back, 1);
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
 }
 
 #[test]
