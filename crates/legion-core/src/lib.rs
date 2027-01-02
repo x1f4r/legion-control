@@ -23,6 +23,8 @@ pub mod reach;
 mod registry;
 mod route;
 pub mod schema;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod tokens;
 mod tool;
 
