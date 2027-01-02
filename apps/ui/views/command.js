@@ -399,7 +399,7 @@ export function CommandStream({ machine, runs, technical, allowedSet, nodeInfo, 
         kind="neutral"
         title="Running commands is not allowed on this device."
         hint=${technical
-          ? unavailableReason({ name: 'exec.run', effect: 'exec' }, nodeInfo?.whoami)
+          ? unavailableReason({ name: 'exec.run', effect: 'exec' }, machine.thisNode && nodeInfo?.whoami)
           : null}
       />
     `;
