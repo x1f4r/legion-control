@@ -2936,16 +2936,16 @@ function App() {
 
   /**
    * The header of a screen inside a place: back, its title, and what belongs beside it. `isName`: the
-   * title is a name that someone gave, so where it is cut its end stays.
+   * title is a name that someone gave, so where it is cut its end stays, and it is not taken for one of `peers`.
    */
-  function subHeader(title, { isName = false, fact = null, before = null, after = null, back = goBack, backLabel = 'Back', className = '' } = {}) {
+  function subHeader(title, { isName = false, peers = null, fact = null, before = null, after = null, back = goBack, backLabel = 'Back', className = '' } = {}) {
     return html`
       <header class=${`top sub ${className}`.trim()} data-tauri-drag-region>
         <button type="button" class="btn icon back" aria-label=${backLabel} onClick=${back}>
           <${Icon} name="back" />
         </button>
         ${before}
-        <h1 aria-label=${isName ? [title, fact].filter(Boolean).join(', ') : undefined} data-tauri-drag-region><span data-tauri-drag-region>${isName ? html`<${FileNameSingle} name=${title} lines=${inFolderTitle && banner ? 1 : 2} data-tauri-drag-region />` : title}</span>${fact ? html`<small>${fact}</small>` : null}</h1>
+        <h1 aria-label=${isName ? [title, fact?.trim()].filter(Boolean).join(', ') : undefined} data-tauri-drag-region><span data-tauri-drag-region>${isName ? html`<${FileNameSingle} name=${title} peers=${peers} lines=${inFolderTitle && banner ? 1 : 2} data-tauri-drag-region />` : title}</span>${fact ? html`<small>${fact}</small>` : null}</h1>
         ${after}
       </header>
     `;
@@ -3000,8 +3000,10 @@ function App() {
       const isChecked = !m?.unanswered && (m?.asking || m?.status === 'asking');
       return subHeader(pageName, {
         isName: true,
+        peers: machines.map((other) => other.name),
         className: 'with-tabs',
-        fact: !cutOff && (m?.reachable || (isChecked && route.tab === 'overview')) ? formatMachineStateLine(m) : null,
+        // The other tabs say that it is asked. They keep the line its state will take.
+        fact: cutOff || !(m?.reachable || isChecked) ? null : m.reachable || route.tab === 'overview' ? formatMachineStateLine(m) : '\u00a0',
         before: m || !snapshot ? html`<span class=${machineDot(m)} aria-hidden="true"></span>` : null,
         after: html`
           <${PowerButton} machine=${m} />
