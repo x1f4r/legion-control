@@ -3,11 +3,14 @@
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Loading, Notice, UnreadNotice } from './common.js';
 import { keepState, sayLate } from './kept.js';
+import { callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { Menu, MoreButton } from './menu.js';
 
 const FILTER_FROM = 9;
 const FILTER_WAIT_MS = 200;
 const LIST_LIMIT = 200;
+/** A service may take its time to stop. */
+const ACT_TIMEOUT_MS = 120_000;
 
 const STATE_WORDS = { running: 'Running', stopped: 'Stopped', failed: 'Failed' };
 const DOTS = { running: 'dot', failed: 'dot bad', stopped: 'dot off' };
@@ -59,7 +62,7 @@ async function load(link, on) {
   reading.set(on, turn);
   let listError = null;
   try {
-    const res = await link.call('svc.list', { limit: LIST_LIMIT }, { on });
+    const res = await callWithTimeout(link, 'svc.list', { limit: LIST_LIMIT }, { on }, READ_TIMEOUT_MS);
     if (reading.get(on) !== turn) return;
     const services = Array.isArray(res?.services) ? res.services : [];
     seen.set(on, { services: orderServices(services, seen.get(on)?.services), truncated: Boolean(res?.truncated) });
@@ -76,7 +79,7 @@ async function act({ link, on, technical, tool, svc }) {
   works.patch(on, { busy: { key, tool }, failure: null, said: '' });
   let state = '';
   try {
-    const updated = await link.call(tool, { name: svc.name, scope: svc.scope }, { on });
+    const updated = await callWithTimeout(link, tool, { name: svc.name, scope: svc.scope }, { on }, ACT_TIMEOUT_MS);
     const merge = (held) =>
       held?.services
         ? { ...held, services: held.services.map((s) => (keyOf(s) === key ? { ...s, state: updated?.state || s.state } : s)) }
@@ -85,8 +88,9 @@ async function act({ link, on, technical, tool, svc }) {
     works.patch(on, { answer: merge(works.get(on).answer) });
     state = updated?.state;
   } catch (error) {
-    if (works.watched(on)) works.patch(on, { failure: { key, error } });
-    else sayLate(`Could not ${ACTIONS[tool].label.toLowerCase()} ${nameOf(svc, technical)} on ${on}.`, error);
+    const title = `Could not ${ACTIONS[tool].label.toLowerCase()} ${nameOf(svc, technical)}`;
+    if (works.watched(on)) works.patch(on, { failure: { key, title: `${title}.`, error } });
+    else sayLate(`${title} on ${on}.`, error);
   }
   // Also after a failure: a restart that failed can leave it stopped.
   await load(link, on);
@@ -99,33 +103,42 @@ function ServiceLog({ machine, service, link, reloadRef }) {
   const [error, setError] = useState(null);
 
   useEffect(() => {
-    let alive = true;
+    // The newest reading. What an earlier one still brings is older and dropped.
+    let turn = 0;
     async function load() {
+      turn += 1;
+      const mine = turn;
       try {
-        const res = await link.call(
+        const res = await callWithTimeout(
+          link,
           'svc.logs',
           { name: service.name, scope: service.scope, lines: 50 },
           { on: machine.name },
+          READ_TIMEOUT_MS,
         );
-        if (!alive) return;
+        if (turn !== mine) return;
         setLog(res);
         setError(null);
       } catch (err) {
-        if (alive) setError(err);
+        if (turn === mine) setError(err);
       }
     }
     reloadRef.current = load;
     load();
     return () => {
-      alive = false;
+      turn = 0;
       if (reloadRef.current === load) reloadRef.current = null;
     };
   }, [machine.name, service.name, service.scope, service.state]);
 
-  if (error) return html`<${Notice} error=${error} />`;
-  if (!log) return html`<p class="late" role="status">Loading the log</p>`;
-  if (!log.lines?.length) return html`<p class="dim">The log is empty.</p>`;
-  return html`<pre class="out wrap" aria-label=${`Log of ${service.name}`}>${log.lines.join('\n')}</pre>`;
+  const notice = error ? html`<${UnreadNotice} error=${error} onRetry=${() => reloadRef.current?.()} />` : null;
+  if (!log) return notice || html`<p class="late" role="status">Loading the log</p>`;
+  return html`
+    ${notice}
+    ${log.lines?.length
+      ? html`<pre class="out wrap" aria-label=${`Log of ${service.name}`}>${log.lines.join('\n')}</pre>`
+      : html`<p class="dim">The log is empty.</p>`}
+  `;
 }
 
 export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRefresh = null }) {
@@ -153,8 +166,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
     if (!needle || !list?.truncated) return undefined;
     let alive = true;
     const timer = window.setTimeout(() => {
-      link
-        .call('svc.list', { limit: LIST_LIMIT, filter: needle }, { on })
+      callWithTimeout(link, 'svc.list', { limit: LIST_LIMIT, filter: needle }, { on }, READ_TIMEOUT_MS)
         .then((res) => {
           // Rows that are on the screen keep their places. What only the machine found goes below.
           const held = works.get(on).answer;
@@ -185,10 +197,12 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
     : hits?.services || all.filter(matches);
 
   const loadError = listError || hits?.error;
+  const failureNotice = (title) =>
+    html`<${Notice} title=${title} error=${failure.error} onDismiss=${() => works.patch(on, { failure: null })} />`;
 
   return html`
     <div class="section">
-      ${all.length >= FILTER_FROM
+      ${all.length >= FILTER_FROM || filter
         ? html`
             <input
               class="input plain section-filter"
@@ -201,6 +215,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
           `
         : null}
       ${loadError ? html`<${UnreadNotice} error=${loadError} onRetry=${() => load(link, on)} />` : null}
+      ${/* Its row may be filtered out. */ failure && !shown.some((svc) => keyOf(svc) === failure.key) ? failureNotice(failure.title) : null}
       ${list === null
         ? loadError
           ? null
@@ -225,7 +240,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
                   const state = working
                     ? ACTIONS[busy.tool].doing
                     : STATE_WORDS[svc.state] || svc.state || 'Unknown';
-                  const facts = [state, svc.description, technical ? svc.scope : null].filter(Boolean);
+                  const facts = [state, svc.description, technical || all.some((s) => s !== svc && s.name === svc.name) ? svc.scope : null].filter(Boolean);
                   return html`
                     <div class="item" key=${key}>
                       <div class="row item-row">
@@ -266,7 +281,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
                             `
                           : null}
                       </div>
-                      ${failure?.key === key ? html`<${Notice} error=${failure.error} onDismiss=${() => works.patch(on, { failure: null })} />` : null}
+                      ${failure?.key === key ? failureNotice() : null}
                       ${open
                         ? html`
                             <div class="item-more">
