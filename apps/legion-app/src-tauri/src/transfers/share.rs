@@ -1956,6 +1956,14 @@ mod tests {
             build_notification_summary(&lone).title,
             "Uploading a.jpg to tower"
         );
+        let mut rest = vec![
+            rec("t1", "a.jpg", Some("b1"), TransferState::Done),
+            rec("t2", "b.jpg", Some("b1"), TransferState::Running),
+        ];
+        rest[1].transfer.waiting = true;
+        let summary = build_notification_summary(&rest);
+        assert_eq!(summary.title, "Waiting for tower: b.jpg");
+        assert_eq!(summary.bytes_total, 10);
     }
 
     /// Item `i` of share `s-<batch>` as the queue records it.

@@ -5411,7 +5411,12 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
         .filter(|t| t.state == TransferState::Cancelling)
         .collect();
 
-    let (sending, batch_title) = share::sending_batch(items, &active).unzip();
+    // What only waits says so for itself, whatever else of its batch has arrived.
+    let moves = active.iter().any(|t| !t.waiting);
+    let (sending, batch_title) = moves
+        .then(|| share::sending_batch(items, &active))
+        .flatten()
+        .unzip();
     let focus: &[&DeviceTransfer] = if !active.is_empty() {
         sending.as_deref().unwrap_or(&active)
     } else if !resting.is_empty() {
