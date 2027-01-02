@@ -100,7 +100,7 @@ export function RoleChoice({ options, showNames = false, ...rest }) {
 export const Lines = ({ of }) => of.map((line) => html`<span class="fact-line" key=${line}>${line}</span>`);
 
 /** Comes up under what was chosen, where a form may end, and holds its button back: so it is shown. */
-export function OwnerSwitch({ checked, onChange }) {
+export function OwnerSwitch({ checked, disabled = false, onChange }) {
   const ref = useRef(null);
   useLayoutEffect(() => ref.current.scrollIntoView({ block: 'nearest' }), []);
   return html`
@@ -109,7 +109,7 @@ export function OwnerSwitch({ checked, onChange }) {
         <span class="title">Allow full owner access</span>
         <span class="sub wrap">It could also change who may do what, and remove you.</span>
       </span>
-      <input type="checkbox" checked=${checked} onChange=${(e) => onChange(e.target.checked)} />
+      <input type="checkbox" checked=${checked} disabled=${disabled} onChange=${(e) => onChange(e.target.checked)} />
     </label>
   `;
 }

@@ -221,6 +221,7 @@ function TokenScreen({ link, linkState, onConnected }) {
               autocapitalize="off"
               spellcheck="false"
               value=${token}
+              readonly=${busy}
               onInput=${(e) => {
                 setToken(e.target.value);
                 setError(null);

@@ -533,7 +533,7 @@ function DevicePage({
               ${technical && device.status ? html`<span class="mono">${device.status}</span>` : null}
               ${state.kind === 'approve' && canSet
                 ? html`
-                    ${onFile !== undefined && maybeStrong ? html`<${OwnerSwitch} checked=${allowOwner} onChange=${setAllowOwner} />` : null}
+                    ${onFile !== undefined && maybeStrong ? html`<${OwnerSwitch} checked=${allowOwner} disabled=${Boolean(busy)} onChange=${setAllowOwner} />` : null}
                     <div class="actions">
                       <button
                         type="button"
@@ -584,7 +584,7 @@ function DevicePage({
                       }}
                     />
                     ${ownerStrength
-                      ? html`<${OwnerSwitch} checked=${allowOwner} onChange=${setAllowOwner} />`
+                      ? html`<${OwnerSwitch} checked=${allowOwner} disabled=${Boolean(busy)} onChange=${setAllowOwner} />`
                       : null}
                   `
                 : null}

@@ -10,7 +10,7 @@ import {
 } from './lib/activity.js';
 import { createCache } from './lib/cache.js';
 import { createCapabilitiesStore } from './lib/capabilities.js';
-import { plainErrorMessage } from './lib/errors.js';
+import { isAnswerLost, plainErrorMessage } from './lib/errors.js';
 import {
   hydrateFleetCache,
   refreshFleetProgressive,
@@ -511,6 +511,7 @@ function App() {
         ? plainErrorMessage(errObj, '', { technical: Boolean(settingsRef.current?.technical), deviceNoun })
         : '';
       const detail = detailText ? ` ${detailText}` : '';
+      if (isAnswerLost(item.error)) return `${name} may not have been ${verb.toLowerCase()}ed.${detail}`;
       return `${verb} of ${name} failed.${detail}`;
     }
     return `${failedList.length} transfers failed.`;
@@ -747,7 +748,7 @@ function App() {
     }
     let alive = true;
     let timer = null;
-    const isTerminalJob = (s) => s === 'succeeded' || s === 'failed' || s === 'cancelled';
+    const isTerminalJob = (s) => ['succeeded', 'failed', 'cancelled', 'interrupted', 'unknown'].includes(s);
 
     const checkJobs = async () => {
       if (!alive) return;
@@ -762,7 +763,8 @@ function App() {
           link
             .call('job.status', { id: job.id }, { on: job.machine || nodeInfoRef.current?.node })
             .then((st) => ({ key, job, status: st }))
-            .catch(() => ({ key, job, status: null })),
+            // Asking again would not change that answer.
+            .catch((err) => ({ key, job, status: ['not_found', 'denied'].includes(err?.code) ? { state: 'unknown' } : null })),
         ),
       );
       if (!alive) return;
@@ -807,7 +809,7 @@ function App() {
         if (isTerminalJob(status.state)) {
           activeTransferJobsRef.current.delete(key);
           if (job.toastSeq != null) completedToastSeqs.add(job.toastSeq);
-          if (status.state === 'failed') failed.push(job);
+          if (!['succeeded', 'cancelled'].includes(status.state)) failed.push({ ...job, state: status.state });
         }
       }
 
@@ -828,7 +830,9 @@ function App() {
         const first = failed[0];
         const msg =
           failed.length === 1
-            ? `${first.move ? 'Move' : 'Copy'} of ${first.label || 'item'} to ${first.destMachine || 'machine'} failed.`
+            ? first.state === 'unknown'
+              ? `${first.label || 'It'} may not have been ${first.move ? 'moved' : 'copied'} to ${first.destMachine || 'the other machine'}.`
+              : `${first.move ? 'Move' : 'Copy'} of ${first.label || 'item'} to ${first.destMachine || 'machine'} failed.`
             : `${failed.length} transfers failed.`;
         showToast(msg, {
           tone: 'error',

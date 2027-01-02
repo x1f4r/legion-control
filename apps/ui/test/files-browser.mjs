@@ -2353,6 +2353,12 @@ filesTabTest('a transfer that may have begun is not started a second time', { wi
     // The job is followed on the machine that may have begun it.
     await page.waitForFunction(() => window.__LEGION_MOCK_CALLS__.some((call) => call.tool === 'job.status' && call.args.id === 'j-1' && call.on === 'tower'));
     assert.equal(await page.evaluate(() => window.__LEGION_MOCK_CALLS__.filter((call) => call.tool === 'fs.transfer').length), 1);
+    // It does not know that job, and is not asked for ever.
+    await page.getByText('notes.txt may not have been copied to pi.').waitFor();
+    const asked = () => page.evaluate(() => window.__LEGION_MOCK_CALLS__.filter((call) => call.tool === 'job.status').length);
+    const before = await asked();
+    await page.waitForTimeout(1800);
+    assert.equal(await asked(), before);
   }
 });
 

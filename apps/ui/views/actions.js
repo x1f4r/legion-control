@@ -5,6 +5,7 @@ import { html, useState } from '../vendor/preact-htm.js';
 import { findActionById } from '../lib/actions.js';
 import { formatMachineStatusPhrase } from '../lib/activity.js';
 import { routeHref } from '../lib/route.js';
+import { mayWake } from '../lib/wake.js';
 import { MachineName, Notice } from './common.js';
 import { JumpPage } from './jump.js';
 import { ToolDetail, ToolsView } from './tools.js';
@@ -48,8 +49,7 @@ function ActionDetail({
   const [picked, setPicked] = useState(null);
   const machines = snapshot?.machines || [];
   const on = machines.filter((m) => m.reachable);
-  const canWake = !allowedSet || allowedSet.has('power.wake');
-  const wakeable = canWake ? machines.filter((m) => !m.reachable && m.canWake) : [];
+  const wakeable = machines.filter((m) => !m.reachable && mayWake(m, allowedSet));
 
   if (!action) return html`<div class="empty">That action is not available here.</div>`;
   if (!action.allowed) return html`<${Notice} kind="neutral" title=${`${action.reason}.`} />`;

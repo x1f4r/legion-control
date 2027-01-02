@@ -591,7 +591,7 @@
   }
 
   .viewer .sheet.viewer-menu {
-    width: min(340px, 100%);
+    width: min(380px, 100%);
     max-height: 100%;
     padding: 18px var(--pad) 10px;
     border-radius: var(--radius-l);

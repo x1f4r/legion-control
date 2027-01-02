@@ -647,7 +647,7 @@ export function InvitePage({
                     `}
           `
         : null}
-      ${wantsOwner ? html`<${OwnerSwitch} checked=${allowOwner} onChange=${setAllowOwner} />` : null}
+      ${wantsOwner ? html`<${OwnerSwitch} checked=${allowOwner} disabled=${busy} onChange=${setAllowOwner} />` : null}
 
       <div class="setting">
         <span class="title">Valid for</span>
@@ -660,7 +660,7 @@ export function InvitePage({
             { value: 15, label: '15 min' },
             { value: 60, label: '1 hour' },
             { value: 1440, label: '1 day' },
-          ]}
+          ].map((option) => ({ ...option, disabled: busy }))}
         />
       </div>
 

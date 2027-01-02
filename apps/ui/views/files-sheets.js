@@ -24,6 +24,7 @@ import { isFileNotFoundError } from '../lib/path-change.js';
 import { sendWithinMachine } from '../lib/files-local.js';
 import { formatBytes, formatRelativeTime, primaryDisk } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
+import { mayWake } from '../lib/wake.js';
 import { useMenu } from './files-menu.js';
 import { Choices, Notice, Sheet, writeClipboard } from './common.js';
 import { FileName, FileNameList, FileNameSingle } from './file-name.js';
@@ -157,7 +158,6 @@ export function SendToSheet({
 }) {
   const [mode, setMode] = useState('copy'); // 'copy' | 'move'
   const [, setCapsRev] = useState(0);
-  const canWake = allowedSet ? allowedSet.has('power.wake') : false;
 
   useEffect(() => {
     if (!capsStore) return undefined;
@@ -687,7 +687,7 @@ export function SendToSheet({
                             <span class="title">${m.name}</span>
                             <span class="sub" role="status">${waking ? 'Waking…' : m.asking ? 'Checking' : 'Off'}</span>
                           </span>
-                          ${m.canWake && canWake && onEnsureAwake && !waking
+                          ${onEnsureAwake && mayWake(m, allowedSet) && !waking
                             ? html`
                                 <button
                                   type="button"

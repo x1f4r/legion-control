@@ -671,7 +671,7 @@ export function ToolsView({
         ${totalTools === 0
           ? html`<div class="empty">No tools available.</div>`
           : groups.length === 0
-            ? html`<div class="empty">No tools match "${query}".</div>`
+            ? html`<div class="empty" role="status">Nothing found.</div>`
             : groups.map(
                 (group, idx) => html`
                   <div key=${group.family}>
@@ -738,7 +738,7 @@ export function ToolsView({
               </span>
             `
           : null}
-        rightEmpty=${!selectedTool ? 'Choose a tool on the left.' : null}
+        rightEmpty=${!selectedTool && totalTools > 0 ? 'Choose a tool on the left.' : null}
         rightBody=${selectedTool
           ? html`
               <${ToolDetail}

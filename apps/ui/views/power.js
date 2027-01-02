@@ -20,8 +20,9 @@ export function onOpenPower(open) {
 }
 
 export function PowerButton({ machine }) {
-  if (!machine || machineRefused(machine)) return null;
-  const pending = machine.reachable && Boolean(machine.power?.pending);
+  // What can be done about one that is off stands on its page.
+  if (!machine?.reachable || machineRefused(machine)) return null;
+  const pending = Boolean(machine.power?.pending);
   return html`
     <button
       type="button"
