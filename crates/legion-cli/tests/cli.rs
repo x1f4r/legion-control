@@ -894,6 +894,12 @@ fn sys_and_doctor_new_args_fields_tool_count_and_legacy_call_shapes() {
         .filter(|spec| !spec["name"].as_str().unwrap().starts_with("test."))
         .count();
     assert_eq!(builtin_count, 117, "built-in tool count must stay at 117");
+    // tools.md is generated and checked. This one is written by hand.
+    let readme = include_str!("../../../docs/legion/README.md");
+    assert!(
+        readme.contains(&format!("({builtin_count} tools across 21 families,")),
+        "docs/legion/README.md names another number of tools"
+    );
 
     // Old call shape: `sys.info` with no args returns the full shape as before.
     let full_info = home.run(&["sys.info"]);
