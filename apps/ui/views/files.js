@@ -2083,7 +2083,9 @@ export function FilesHome({
                     <${EntryThumb} entry=${{ ...item, name: label }} thumbUrl=${thumbUrl} />
                     <span class="row-pair">
                       <strong><${FileName} name=${label} before=${prevLabel} after=${nextLabel} lines=${2} /></strong>
-                      <span><${FileName} className="tile-where" name=${where} lines=${2} dim=${false} /></span>
+                      ${missing
+                        ? html`<span class="tile-where">${where}</span>`
+                        : html`<span><${FileName} className="tile-where" name=${where} lines=${2} dim=${false} /></span>`}
                     </span>
                   </a>
                 `;
