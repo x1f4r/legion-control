@@ -7,7 +7,11 @@
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
+
+use windows::Win32::Foundation::GENERIC_WRITE;
+use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, WRITE_DAC};
 
 use crate::win_proc;
 use crate::{OsError, Result};
@@ -19,7 +23,15 @@ use super::{
     retry_async_with_backoff, retry_sync_with_backoff, windows_existing_target_error,
 };
 
-pub(super) fn configure_temp_open(_open: &mut OpenOptions, _restrictive: bool) {}
+pub(super) fn configure_temp_open(open: &mut OpenOptions, _restrictive: bool, secret: bool) {
+    if secret {
+        // A handle keeps the rights the file had when it was opened, so nobody gets one before those
+        // are changed, for which this one has WRITE_DAC. Others may still delete the file, as the
+        // guard of the temporary file does if anything fails.
+        open.access_mode(GENERIC_WRITE.0 | WRITE_DAC.0)
+            .share_mode(FILE_SHARE_DELETE.0);
+    }
+}
 
 pub(super) fn apply_final_permissions(
     _file: &File,

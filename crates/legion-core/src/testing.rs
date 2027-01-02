@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
-use crate::config::write_atomically;
+use crate::peers::files;
 use crate::policy::Policy;
 use crate::{MachineKey, Paths};
 
@@ -167,7 +167,16 @@ impl TestFleet {
             Err(_) => json!({"v": 1, "moved": null, "blocked": [], "asked": []}),
         };
         book["signed"] = json!(signed);
+        // The sum is one of the old text. Without it the file is read by its fields alone.
+        if let Some(fields) = book.as_object_mut() {
+            fields.shift_remove("sum");
+        }
         write(&file, book.to_string().as_bytes());
+        // Whoever has a fleet.json has taken this lock once, by which a lost one is noticed.
+        let lock = file.with_file_name("fleet.lock");
+        if !lock.exists() {
+            write(&lock, b"");
+        }
     }
 
     /// Where the files of a machine are.
@@ -210,7 +219,7 @@ impl TestFleet {
 
 /// Writes a file that only this account reads, as all files of a machine are.
 fn write(path: &Path, bytes: &[u8]) {
-    write_atomically(path, bytes).expect("a file");
+    files::write(path, bytes).expect("a file");
 }
 
 #[cfg(test)]

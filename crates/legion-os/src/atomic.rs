@@ -143,6 +143,7 @@ pub fn write_sync_state(path: impl AsRef<Path>, bytes: &[u8], durable: bool) -> 
         path,
         &mut io::Cursor::new(bytes),
         WriteOptions::with_mode(0o600).no_sync(!durable),
+        None,
         |_| Ok(()),
         File::sync_all,
         commit,
@@ -170,6 +171,7 @@ where
         path,
         &mut cursor,
         options,
+        None,
         prepare,
         File::sync_all,
         replace_file_impl,
@@ -190,6 +192,30 @@ pub fn write_atomic_from_reader<R: Read>(
         path,
         reader,
         options,
+        None,
+        |_| Ok(()),
+        File::sync_all,
+        replace_file_impl,
+    )
+}
+
+/// Takes the rights of others from a temporary file while it is still empty.
+pub(crate) type TakeFromOthers = fn(&File) -> io::Result<()>;
+
+/// Stream all bytes from `reader` into `path` atomically, as [`write_atomic_from_reader`] does, but
+/// through a temporary file that no other account can open at any moment: it is empty and closed to
+/// every other handle until `take_from_others` is done.
+pub(crate) fn write_atomic_secret<R: Read>(
+    path: &Path,
+    reader: &mut R,
+    options: WriteOptions,
+    take_from_others: TakeFromOthers,
+) -> Result<u64> {
+    write_atomic_from_reader_prepared(
+        path,
+        reader,
+        options,
+        Some(take_from_others),
         |_| Ok(()),
         File::sync_all,
         replace_file_impl,
@@ -200,6 +226,7 @@ fn write_atomic_from_reader_prepared<R: Read, F>(
     path: impl AsRef<Path>,
     reader: &mut R,
     options: WriteOptions,
+    take_from_others: Option<TakeFromOthers>,
     prepare: F,
     sync: fn(&File) -> io::Result<()>,
     commit: fn(&Path, &Path) -> Result<()>,
@@ -209,8 +236,20 @@ where
 {
     let target = path.as_ref();
     let (parent, existing_meta) = inspect_target(target, options.no_replace)?;
+    let secret = take_from_others.is_some();
     let (mut file, mut guard) =
-        create_sibling_temp(parent, target, existing_meta.as_ref(), options)?;
+        create_sibling_temp(parent, target, existing_meta.as_ref(), options, secret)?;
+    if let Some(take_from_others) = take_from_others {
+        take_from_others(&file).map_err(|err| {
+            OsError::from_io(
+                format!(
+                    "cannot take the temporary file for {} from other accounts",
+                    target.display()
+                ),
+                err,
+            )
+        })?;
+    }
 
     let written = io::copy(reader, &mut file).map_err(|err| {
         OsError::from_io(
@@ -268,7 +307,7 @@ where
     let target = path.as_ref();
     let (parent, existing_meta) = inspect_target(target, options.no_replace)?;
     let (std_file, mut guard) =
-        create_sibling_temp(parent, target, existing_meta.as_ref(), options)?;
+        create_sibling_temp(parent, target, existing_meta.as_ref(), options, false)?;
 
     let mut async_file = tokio::fs::File::from_std(std_file);
     let written = tokio::io::copy(reader, &mut async_file)
@@ -1253,6 +1292,7 @@ fn create_sibling_temp(
     target: &Path,
     existing_meta: Option<&Metadata>,
     options: WriteOptions,
+    secret: bool,
 ) -> Result<(File, TempFileGuard)> {
     let base_name = target
         .file_name()
@@ -1275,7 +1315,7 @@ fn create_sibling_temp(
         let candidate = parent.join(format!(".{base_name}.legion-tmp-{pid}-{seq}-{nanos}"));
         let mut open = OpenOptions::new();
         open.write(true).create_new(true);
-        configure_temp_open(&mut open, restrictive);
+        configure_temp_open(&mut open, restrictive, secret);
 
         match open.open(&candidate) {
             Ok(file) => return Ok((file, TempFileGuard::new(candidate))),
@@ -1298,12 +1338,12 @@ fn create_sibling_temp(
 }
 
 #[cfg(any(unix, windows))]
-fn configure_temp_open(open: &mut OpenOptions, restrictive: bool) {
-    platform::configure_temp_open(open, restrictive);
+fn configure_temp_open(open: &mut OpenOptions, restrictive: bool, secret: bool) {
+    platform::configure_temp_open(open, restrictive, secret);
 }
 
 #[cfg(not(any(unix, windows)))]
-fn configure_temp_open(_open: &mut OpenOptions, _restrictive: bool) {}
+fn configure_temp_open(_open: &mut OpenOptions, _restrictive: bool, _secret: bool) {}
 
 #[cfg(any(unix, windows))]
 fn apply_final_permissions(
@@ -1549,6 +1589,7 @@ mod tests {
             &path,
             &mut io::Cursor::new(b""),
             WriteOptions::default(),
+            None,
             |_| Ok(()),
             |_| Err(io::Error::other("simulated sync failure")),
             |_, _| panic!("published before it was synced"),

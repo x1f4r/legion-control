@@ -8,7 +8,7 @@ use crate::{OsError, Result};
 
 use super::{ExclusiveRenameError, WriteOptions};
 
-pub(super) fn configure_temp_open(open: &mut OpenOptions, restrictive: bool) {
+pub(super) fn configure_temp_open(open: &mut OpenOptions, restrictive: bool, _secret: bool) {
     if restrictive {
         open.mode(0o600);
     }

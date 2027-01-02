@@ -126,7 +126,11 @@ impl NodeCtx {
     pub(crate) fn still(&self, who: &Pinned) -> bool {
         if who.local().is_some() {
             true
-        } else if who.guest().is_some() {
+        } else if let Some(guest) = who.guest() {
+            // What a stolen machine or phone has made ends with it.
+            if self.book.stolen(&guest.by) {
+                return false;
+            }
             // His right ends also with the service, so both files count. One that cannot be read
             // gives nobody a right.
             let config = self.node.config();
@@ -378,8 +382,13 @@ mod testing {
 
 #[cfg(test)]
 mod tests {
+    use legion_core::guests::{Guest, GuestRight, Guests};
     use legion_core::peers::testing::MemoryTrust;
     use legion_core::policy::Principal;
+    use legion_core::testing::TestFleet;
+    use legion_core::{Local, Registry};
+    use legion_mesh::testing::FakeControl;
+    use legion_wire::peers::Block;
     use serde_json::json;
 
     use super::*;
@@ -411,6 +420,55 @@ mod tests {
         let owner = Principal::parse("owner").unwrap();
         trust.set(key, "phone", owner.clone());
         assert!(!ctx.still(&Pinned::from_device("phone", "0011", owner, key)));
+    }
+
+    /// A guest whom a thief has let in goes with him, also if the entry is still in the file.
+    #[test]
+    fn the_right_of_a_guest_ends_with_whoever_gave_it() {
+        let fleet = TestFleet::new(&["tower", "pi"]);
+        let paths = fleet.paths("tower");
+        let (key, pi) = (fleet.key("tower"), fleet.key("pi"));
+        let (book, dialer) = (PeerBook::open(&paths), nowhere());
+        let mesh = Arc::new(FakeControl::new(key, dialer.clone()));
+        let node = Node::new(paths, Registry::new());
+        let ctx = NodeCtx::new(node, book.clone(), Arc::new(Local), dialer, mesh);
+
+        let (now, config) = (Timestamp::now(), ctx.node.config());
+        let hour = now + jiff::SignedDuration::from_hours(1);
+        let seed = PeerKey([0xa0; 32]);
+        Guests::edit(config, &book, |guests| {
+            let guest = Guest {
+                name: "anna".to_owned(),
+                key: None,
+                seed_key: seed,
+                invite_until: hour,
+                right: GuestRight::Term {
+                    id: "t1".to_owned(),
+                    mode: legion_wire::hold::Mode::Watch,
+                },
+                relay: "https://relay.example".to_owned(),
+                until: hour,
+                by: vec![pi],
+                offered: None,
+            };
+            guests.invite(guest, now)
+        })
+        .unwrap();
+        let anna = Guests::load(config).unwrap().by_seed(&seed, now).unwrap();
+        let anna = Pinned::from_guest(&anna);
+        assert!(ctx.still(&anna));
+        book.block(Block {
+            key: pi,
+            pairing: None,
+            name: "pi".to_owned(),
+            at: now.to_string(),
+            by: Vec::new(),
+            stolen: true,
+            signed: false,
+            ssh: Vec::new(),
+        })
+        .unwrap();
+        assert!(!ctx.still(&anna));
     }
 
     #[test]
