@@ -2,8 +2,10 @@
 // state a send is in (read from the device's transfer queue), and every string the screen shows.
 
 import { plainErrorMessage } from './errors.js';
-import { categoryFromName, entryIconName, folderDisplayName } from './files.js';
+import { categoryFromName, entryIconName, folderDisplayName, isUnixPath } from './files.js';
+import { normalizeFolderPath } from './folder-changes.js';
 import { formatBytePair, formatBytes } from './format.js';
+import { pathMatchesTarget } from './path-change.js';
 
 /** Folder a share lands in on a machine it was never sent to before (owner question Q1). */
 export const DEFAULT_SHARE_FOLDER = '~/Downloads';
@@ -20,7 +22,7 @@ const MAX_LISTED_NAMES = 3;
 /** Title text of a link or text share keeps this many characters. */
 const TEXT_TITLE_CHARS = 60;
 
-const UNREACHABLE_CODES = new Set(['unreachable', 'timeout', 'busy']);
+const UNREACHABLE_CODES = new Set(['unreachable', 'timeout', 'busy', 'cancelled']);
 const ACTIVE_STATES = new Set(['queued', 'running', 'paused', 'cancelling']);
 
 // ── Remembered destination ──────────────────────────────────────────────────────────────────────
@@ -64,25 +66,12 @@ export function confinedRoots(paths) {
   const roots = [];
   for (const raw of paths) {
     if (typeof raw !== 'string' || !raw) continue;
-    const parts = raw.split('/');
-    const keep = [];
-    for (const part of parts) {
-      if (/[*?[\]{}]/.test(part)) break;
-      keep.push(part);
-    }
-    let root = keep.join('/');
-    if (root.length > 1) root = root.replace(/\/+$/, '');
-    if (!root) root = '/';
+    const glob = raw.search(/[*?[\]{}]/);
+    const folder = glob < 0 ? raw : raw.slice(0, glob).replace(isUnixPath(raw) ? /[^/]*$/ : /[^/\\]*$/, '');
+    const root = normalizeFolderPath(folder) || '/';
     if (!roots.includes(root)) roots.push(root);
   }
   return roots.length > 0 ? roots : null;
-}
-
-/** True when `path` is `root` or inside it (both as written, `~` or absolute). */
-export function isInsideFolder(path, root) {
-  if (!path || !root) return false;
-  if (root === '/' && path.startsWith('/')) return true;
-  return path === root || path.startsWith(`${root}/`);
 }
 
 /**
@@ -92,8 +81,8 @@ export function isInsideFolder(path, root) {
 export function defaultShareFolder({ machine, memory = null, whoami = null } = {}) {
   const roots = confinedRoots(whoami?.paths);
   const remembered = memory?.dirByMachine?.[machine] || null;
-  if (remembered && (!roots || roots.some((r) => isInsideFolder(remembered, r)))) return remembered;
-  if (!roots || roots.some((r) => isInsideFolder(DEFAULT_SHARE_FOLDER, r))) return DEFAULT_SHARE_FOLDER;
+  if (remembered && (!roots || roots.some((r) => pathMatchesTarget(remembered, r, true)))) return remembered;
+  if (!roots || roots.some((r) => pathMatchesTarget(DEFAULT_SHARE_FOLDER, r, true))) return DEFAULT_SHARE_FOLDER;
   return roots[0];
 }
 
@@ -304,6 +293,9 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
   );
   const sizeKnown = summary ? Boolean(summary.sizeKnown) : true;
   const base = { n, k, totalBytes, sentBytes, sizeKnown: sizeKnown && totalBytes > 0 };
+  // Of a single folder, its files count.
+  const [folder] = n === 1 ? members : [];
+  if (folder?.unsent) Object.assign(base, { k: folder.unsent.total - folder.unsent.count, n: folder.unsent.total });
 
   if (active.length > 0 || missing > 0 || members.length === 0) {
     const running = active.filter((t) => t.state === 'running' || t.state === 'queued' || t.state === 'cancelling');
@@ -339,10 +331,8 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
     if (k > 0 || failed.some((t) => t.unsent)) {
       const names = failed.flatMap((t) => t.unsent?.names || [summary?.items?.[ids.indexOf(t.id)]?.name || t.name]);
       const count = failed.reduce((sum, t) => sum + (t.unsent?.count || 1), 0);
-      const [only] = n === 1 ? failed : [];
       return {
         ...base,
-        ...(only && { k: only.unsent.total - only.unsent.count, n: only.unsent.total }),
         kind: 'partial',
         failedNames: names,
         failedCount: count,

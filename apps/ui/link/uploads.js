@@ -154,10 +154,14 @@ function randomId() {
 /** A hidden name in `dir` that nothing else has or will have. */
 const partIn = (dir) => joinFilePath(dir, `.legion-put-${randomId()}.legion-part`);
 
-/** A call that may or may not have happened: the answer never came. */
-function isLost(err) {
-  return err?.code === 'unreachable' || err?.code === 'timeout' || err?.code === 'busy';
-}
+/** A call that may or may not have happened: the answer never came. A machine that stops says `cancelled`. */
+export const isLost = (err) => ['unreachable', 'timeout', 'busy', 'cancelled'].includes(err?.code);
+
+/** For a role that may write but not look: `otherwise` stands in for what the machine would not say. */
+const unlessDenied = (otherwise) => (err) => {
+  if (err?.code !== 'denied') throw err;
+  return otherwise;
+};
 
 const CANCELLED = Symbol('cancelled');
 const PAUSED = Symbol('paused');
@@ -280,15 +284,40 @@ export function createUploads({
     }
   }
 
+  /**
+   * Whether the file at `path` has `size` bytes. A role that may not look may still add nothing to
+   * it, which the machine refuses when the file has another size. Undefined when a machine from
+   * before `expect_size` cannot say.
+   */
+  async function hasSize(job, path, size) {
+    try {
+      return (await sizeOnDisk(job, path)) === size;
+    } catch (denied) {
+      unlessDenied()(denied);
+      try {
+        await ask(job, 'fs.write', { path, content: '', mode: 'append', expect_size: size });
+        return true;
+      } catch (err) {
+        if (err?.code === 'conflict' || err?.code === 'not_found') return false;
+        if (stopsAll(err)) throw err;
+        return undefined;
+      }
+    }
+  }
+
   /** Whether the file at `path` is the one in `content`. A machine answers with less than asked. */
   async function holds(job, path, content, size) {
-    if ((await sizeOnDisk(job, path)) !== size) return false;
+    const sized = await hasSize(job, path, size);
+    if (sized === false) return false;
     for (let at = 0; at < content.length; ) {
-      const there = await ask(job, 'fs.read', { path, offset: (at / 4) * 3, length: size, encoding: 'base64' });
-      if (!there?.content || !content.startsWith(there.content, at)) return false;
+      const asked = { path, offset: (at / 4) * 3, length: size, encoding: 'base64' };
+      const there = await ask(job, 'fs.read', asked).catch(unlessDenied(undefined));
+      // Then only its size can say so, and without that it may be someone else's.
+      if (there === undefined) return Boolean(sized);
+      if (!there?.content || (there.size ?? size) !== size || !content.startsWith(there.content, at)) return false;
       at += there.content.length;
     }
-    return true;
+    return sized ?? size > 0;
   }
 
   /** `file` is the whole of `blob`. In a folder of many, its name says which one to look at. */
@@ -324,13 +353,12 @@ export function createUploads({
     notify({ soon: true });
   }
 
-  /** Tries `act` with "name", "name (2)", and so on until one is free. */
+  /** Tries `act` with "name", "name (2)", and so on until one is free, and returns what `act` does. */
   async function withFreeName(name, options, act) {
     for (let number = 1; ; number += 1) {
       const candidate = numberedName(name, number, options);
       try {
-        await act(candidate);
-        return candidate;
+        return await act(candidate);
       } catch (err) {
         if (err?.code !== 'exists' || number >= NAME_TRIES) throw err;
       }
@@ -347,14 +375,14 @@ export function createUploads({
         try {
           const written = await tool(job, 'fs.write', { path, content, encoding: 'base64', mode: 'create' });
           if (written?.size !== file.size) throw notWhole();
-          return;
+          return candidate;
         } catch (err) {
           if (err?.code === 'exists' && entry.maybe === candidate) {
             // The answer to an earlier try was lost. If that try worked, the file is already there.
-            if (await holds(job, path, content, file.size)) return;
+            if (await holds(job, path, content, file.size)) return candidate;
           }
           // An older Legion says of a folder with this name only that it is not a file.
-          if (err?.code === 'invalid_args' && (await sizeOnDisk(job, path)) !== null) throw { ...err, code: 'exists' };
+          if (err?.code === 'invalid_args' && (await sizeOnDisk(job, path).catch(unlessDenied(null))) !== null) throw { ...err, code: 'exists' };
           if (!isLost(err)) throw err;
           entry.maybe = candidate;
           await backOff(job, attempt, err);
@@ -370,9 +398,10 @@ export function createUploads({
         checkpoint(job);
         try {
           await tool(job, 'fs.move', { from: held.part, to: joinFilePath(dir, candidate), overwrite: false });
-          return;
+          return candidate;
         } catch (err) {
-          if (attempt > 0 && (await sizeOnDisk(job, held.part)) === null) return;
+          // Nothing else uses the name of the part, so once it is gone an earlier try has moved it.
+          if (held.maybe && err?.code === 'not_found') return held.maybe;
           if (!isLost(err)) throw err;
           held.maybe = candidate;
           await backOff(job, attempt, err);
@@ -383,13 +412,13 @@ export function createUploads({
   /** Adds a piece to the partial file, which has `offset` bytes, and returns how many it has then. */
   async function append(job, entry, offset, content) {
     const args = { path: entry.part, content, encoding: 'base64', mode: 'append' };
-    if (!job.oldNode) {
+    if (!job.startsOver) {
       try {
         return (await tool(job, 'fs.write', { ...args, expect_size: offset }))?.size;
       } catch (err) {
         // A machine from before `expect_size` refuses what it does not know, and writes nothing.
         if (err?.code !== 'invalid_args') throw err;
-        job.oldNode = true;
+        job.startsOver = true;
       }
     }
     return (await tool(job, 'fs.write', args))?.size;
@@ -398,27 +427,31 @@ export function createUploads({
   /**
    * Where the partial file goes on. All, part or nothing of the last piece may have arrived. One
    * that is still on its way is refused when it comes, as the file has another size by then. An
-   * older machine would add it, so there the file starts again under another name.
+   * older machine would add it, and a role that may not look cannot tell, so there the file starts
+   * again under another name.
    */
   async function resumeAt(job, entry, dir) {
-    if (job.oldNode && entry.unsure) {
-      const { part } = entry;
+    const { part, unsure } = entry;
+    const size =
+      job.startsOver && unsure
+        ? undefined
+        : await sizeOnDisk(job, part).catch(unlessDenied(unsure ? undefined : entry.sent));
+    if (size === undefined) {
+      job.startsOver = true;
       Object.assign(entry, { part: partIn(dir), unsure: false, sent: 0 });
       await tool(job, 'fs.remove', { path: part }).catch(() => {});
-      return 0;
     }
-    const size = (await sizeOnDisk(job, entry.part)) ?? 0;
     if (size > entry.file.size) throw notWhole();
-    return size;
+    return size ?? 0;
   }
 
   /** Sends a large file to its partial file and gives it its name, which this returns. */
   async function place(job, entry, dir, name) {
     const { file } = entry;
+    // All of it is there, and only the answer about its name was lost.
+    if (entry.part && entry.maybe) return takeName(job, entry, dir, name);
     let offset = 0;
     if (entry.part) {
-      // Nothing else uses the partial file's name, so once it is gone the move happened.
-      if (entry.maybe && (await sizeOnDisk(job, entry.part)) === null) return entry.maybe;
       offset = await resumeAt(job, entry, dir);
       progress(job, entry, offset);
     } else {
@@ -438,10 +471,10 @@ export function createUploads({
         const wanted = Math.min(length * 2, (length * CHUNK_TARGET_MS) / Math.max(1, now() - startedAt));
         if (length >= chunkBytes) chunkBytes = Math.round(Math.max(MIN_CHUNK_BYTES, Math.min(MAX_CHUNK_BYTES, wanted)));
         // A file that starts again has only so many tries, however far each of them comes.
-        if (!job.oldNode) attempt = 0;
+        if (!job.startsOver) attempt = 0;
       } catch (err) {
         // The machine refused a piece for a file of another size: a late one came in between.
-        const late = entry.unsure && !job.oldNode && err?.code === 'conflict';
+        const late = entry.unsure && !job.startsOver && err?.code === 'conflict';
         if (!isLost(err) && !late) throw err;
         entry.unsure = true;
         if (!late) chunkBytes = Math.max(MIN_CHUNK_BYTES, Math.round(chunkBytes / 2));
@@ -458,13 +491,10 @@ export function createUploads({
     // Kept until it is checked: a file that has its name must not be sent again.
     entry.name ??= await place(job, entry, dir, name);
     entry.part = null;
-    const finalName = entry.name;
-    const size = await sizeOnDisk(job, joinFilePath(dir, finalName));
-    if (size !== entry.file.size) {
-      entry.name = null;
-      throw notWhole();
-    }
-    return finalName;
+    const path = joinFilePath(dir, entry.name);
+    if ((await hasSize(job, path, entry.file.size)) !== false) return entry.name;
+    entry.name = null;
+    throw notWhole();
   }
 
   /** Sends one file, when one of the few places for it is free. */
@@ -537,11 +567,12 @@ export function createUploads({
    */
   async function makeRoot(job) {
     const { root, group } = job;
-    if (root.part && root.maybe && (await sizeOnDisk(job, root.part)) === null) return root.maybe;
     if (!root.part) Object.assign(root, { part: partIn(job.dir), maybe: null });
-    await ask(job, 'fs.mkdir', { path: root.part, parents: false }).catch((err) => {
-      if (err?.code !== 'exists') throw err;
-    });
+    if (!root.maybe) {
+      await ask(job, 'fs.mkdir', { path: root.part, parents: false }).catch((err) => {
+        if (err?.code !== 'exists') throw err;
+      });
+    }
     return takeName(job, root, job.dir, group.name, { folder: true });
   }
 
@@ -551,11 +582,20 @@ export function createUploads({
     progress(job, entry, 0);
   }
 
+  /** What is missing of a folder of which something arrived. Null when none or all of it did. */
+  function unsentOf({ group: { files, dirs = [] }, root, unsentNames }) {
+    const total = files.length + dirs.length;
+    const count = total - files.filter((entry) => entry.done).length - root.made.size;
+    const some = files.length > 0 ? files.some((entry) => entry.done) : count < total;
+    return some && count > 0 ? { names: unsentNames, count, total } : null;
+  }
+
   async function sendFolder(job) {
     const { root } = job;
-    if (root.path && (await sizeOnDisk(job, root.path)) === null) {
+    if (root.path && (await sizeOnDisk(job, root.path).catch(unlessDenied(0))) === null) {
       // Someone removed the folder since. What was sent went with it.
       root.path = null;
+      root.made.clear();
       for (const entry of job.group.files) sendAgain(job, entry);
     }
     if (!root.path) {
@@ -607,7 +647,11 @@ export function createUploads({
         }),
       );
     for (const parts of dirs) {
-      await attempt(parts, () => folderFor(parts));
+      await attempt(parts, async () => {
+        root.made.delete(parts);
+        await folderFor(parts);
+        root.made.add(parts);
+      });
       if (stopped) throw stopped;
     }
     // Sent before a pause or a failure, and it may be gone since. What is new goes first.
@@ -633,14 +677,12 @@ export function createUploads({
     job.refused = byMachine.map((each) => each.path);
     const gaveUp = inARow >= MAX_REFUSALS_IN_A_ROW;
     const { path, err } = gaveUp ? byMachine.at(-1) : refused[0];
-    const refusedDirs = dirs.filter((parts) => refused.some((each) => each.path === [source, ...parts].join('/')));
-    const count = files.filter((entry) => !entry.done).length + refusedDirs.length;
-    const total = files.length + dirs.length;
+    const unsent = unsentOf(job);
     // Nothing of it arrived, so the reason is not about this one file.
-    if (count === total || (files.length > 0 && !files.some((entry) => entry.done))) throw err;
-    job.unsent = { names: gaveUp ? [] : refused.map((each) => each.path), count, total };
-    if (gaveUp || (count === 1 && err?.named)) throw err;
-    const more = count > 1 ? ` and ${count - 1} more` : '';
+    if (!unsent) throw err;
+    if (!gaveUp) job.unsentNames = refused.map((each) => each.path);
+    if (gaveUp || (unsent.count === 1 && err?.named)) throw err;
+    const more = unsent.count > 1 ? ` and ${unsent.count - 1} more` : '';
     throw { code: 'failed', message: `${path}${more} could not be sent.`, hint: err?.message || null };
   }
 
@@ -665,7 +707,7 @@ export function createUploads({
       if (sizes.get(entry.name) === entry.file.size) continue;
       checkpoint(job);
       // A disk may list a name in another spelling of the same letters.
-      if ((await sizeOnDisk(job, joinFilePath(dir, entry.name))) !== entry.file.size) missing.push(entry);
+      if ((await hasSize(job, joinFilePath(dir, entry.name), entry.file.size)) === false) missing.push(entry);
     }
     return missing;
   }
@@ -682,7 +724,7 @@ export function createUploads({
   }
 
   async function sendOnce(job) {
-    job.unsent = null;
+    job.unsentNames = [];
     job.refused = [job.group.name];
     await makeNamesSafe(job);
     if (job.group.folder) {
@@ -720,9 +762,10 @@ export function createUploads({
       if (err !== PAUSED && !isLost(err)) await removeParts(job);
       // Before anyone hears of it: whoever does may ask to resume.
       job.started = false;
-      if (err === CANCELLED || job.cancelled) setState(job, 'cancelled');
+      if (err === CANCELLED || job.cancelled) setState(job, 'cancelled', { unsent: unsentOf(job) });
       else if (err === PAUSED) setState(job, job.paused ? 'paused' : 'queued');
-      else setState(job, 'failed', { error: err, unsent: job.unsent });
+      // A lost answer names no machine.
+      else setState(job, 'failed', { error: isLost(err) ? { ...err, machine: job.item.machine } : err, unsent: unsentOf(job) });
     }
   }
 
@@ -752,15 +795,15 @@ export function createUploads({
         call: mine,
         group,
         dir: dir || '~',
-        root: { path: null, part: null, maybe: null },
-        oldNode: false,
+        root: { path: null, part: null, maybe: null, made: new Set() },
+        startsOver: false,
         paused: false,
         cancelled: false,
         started: false,
         waiting: [],
         rateFrom: null,
         allowed: null,
-        unsent: null,
+        unsentNames: [],
         renamed: [],
         item: {
           id,
@@ -805,7 +848,7 @@ export function createUploads({
       wakeUp(job);
       if (!job.started) {
         await removeParts(job);
-        setState(job, 'cancelled');
+        setState(job, 'cancelled', { unsent: unsentOf(job) });
       }
     }
     return { ...job.item };

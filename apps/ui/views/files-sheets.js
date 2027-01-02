@@ -19,6 +19,7 @@ import {
   recordRecentDestination,
   removePathFromRecentDestinations,
 } from '../lib/files-store.js';
+import { isAnswerLost } from '../lib/errors.js';
 import { isFileNotFoundError } from '../lib/path-change.js';
 import { sendWithinMachine } from '../lib/files-local.js';
 import { formatBytes, formatRelativeTime, primaryDisk } from '../lib/format.js';
@@ -101,6 +102,29 @@ function CopyAction({ text, label }) {
 
 /** Whether a machine refused a transfer because the other one is not in its list of machines. */
 const isStranger = (error) => error?.code === 'not_found' && /no machine called/i.test(error.message || '');
+
+/** What a machine says before it makes a job. */
+const REFUSED = new Set(['busy', 'denied', 'invalid_args', 'unsupported', 'unknown_tool', 'needs_newer_legion']);
+
+/** Whether the transfer that ended with `error` never began and never will. */
+function neverBegan(error) {
+  const { code, details } = error || {};
+  if (details && 'started' in details) return details.started === false;
+  // An older machine says so of a job that it stopped before it ran.
+  if (details?.id && details.state === 'failed') return true;
+  if (code === 'unreachable' || details?.sent === false) return !isAnswerLost(error);
+  return REFUSED.has(code) || details?.reason === 'unknown_machine' || isStranger(error);
+}
+
+/** Starts a transfer as a job of `machine`, where that can. */
+async function startTransfer(capsStore, machine, args) {
+  await capsStore.ensure(machine).catch((err) => {
+    throw { ...err, details: { ...err?.details, sent: false } };
+  });
+  const optional = ['background', 'if_exists'];
+  const { value } = await capsStore.call('fs.transfer', { ...args, background: true, if_exists: 'rename' }, { on: machine, optional });
+  return value;
+}
 
 function freeDiskPhrase(machine) {
   const disk = primaryDisk(machine?.sys?.disks);
@@ -337,12 +361,15 @@ export function SendToSheet({
   const title = `Send ${what}`;
 
   // The sheet is closed by the time a machine refuses, so the edge of the window says it.
-  function sayNotSent(failed, asked, happened, error) {
-    if (!error || error.code === 'cancelled') return;
-    const which = asked.length === 1 ? asked[0].name || baseFileName(asked[0].path) : `${failed} of ${asked.length} items`;
-    // A machine that did not answer in time may have done it all the same.
-    const verb = error.code === 'timeout' ? 'may not have been' : failed === 1 ? 'was not' : 'were not';
-    sayLate(`${which} ${verb} ${happened}.`, error);
+  function sayNotSent({ failed, unsure = 0 }, asked, happened, error) {
+    if (!error) return;
+    const which = (count) => (asked.length === 1 ? asked[0].name || baseFileName(asked[0].path) : `${count} of ${asked.length} items`);
+    const said = [
+      unsure > 0 && `${which(unsure)} may still be ${happened}. Look in Activity before you try again.`,
+      failed > 0 && `${which(failed)} ${failed === 1 ? 'was' : 'were'} not ${happened}.`,
+    ];
+    // A machine that stopped in the middle says only that it did.
+    sayLate(said.filter(Boolean).join(' '), error.code === 'cancelled' ? null : error);
   }
 
   const isDeviceDest = dest === '__device__';
@@ -379,12 +406,15 @@ export function SendToSheet({
             }),
         ),
       ).then((results) => {
-        sayNotSent(results.filter((r) => !r).length, files, 'downloaded', error);
+        // Whoever closed the question where to save it knows.
+        if (error?.code !== 'cancelled') sayNotSent({ failed: results.filter((r) => !r).length }, files, 'downloaded', error);
         return results.map((r) => r?.id).filter(Boolean);
       });
       if (onStarted) {
         onStarted({
           kind: 'download',
+          // The browser keeps its own list of downloads; they are not in Activity.
+          local: link.kind === 'http',
           summary: 'Downloading',
           transferIdsPromise,
           message:
@@ -411,62 +441,39 @@ export function SendToSheet({
 
     const runTransfers = async () => {
       const startedJobs = [];
-      let failed = 0;
+      const missed = { failed: 0, unsure: 0 };
       let firstError = null;
       for (const item of items) {
         const destPath = buildTransferDestination(targetDir, item.path);
         const srcDir = parentFilePath(item.path) || '~';
-        const baseArgs = {
-          from: item.path,
-          to: `${destMachine}:${destPath}`,
-          background: true,
-          if_exists: 'rename',
-        };
-        if (isMove) baseArgs.move = true;
-
-        const callTransfer = (targetMachine, transferArgs) => {
-          if (capsStore) {
-            return capsStore
-              .call('fs.transfer', transferArgs, {
-                on: targetMachine,
-                optional: isMove ? ['background', 'if_exists'] : ['background', 'if_exists', 'move'],
-              })
-              .then((r) => r.value);
-          }
-          const pruned = { from: transferArgs.from, to: transferArgs.to };
-          if (sourceCaps?.hasTransferBg) pruned.background = true;
-          if (sourceCaps?.hasTransferIfExists) pruned.if_exists = 'rename';
-          if (isMove && sourceCaps?.hasTransferMove) pruned.move = true;
-          return link.call('fs.transfer', pruned, { on: targetMachine });
-        };
-
+        // The machine that has the item sends it, and only if it never began the other one fetches it.
+        const sides = [
+          [sourceMachine, { from: item.path, to: `${destMachine}:${destPath}` }],
+          [destMachine, { from: `${sourceMachine}:${item.path}`, to: destPath }],
+        ];
+        if (destMachine === sourceMachine) sides.pop();
+        const errors = [];
         let res = null;
-        try {
-          res = await callTransfer(sourceMachine, baseArgs);
-        } catch (sourceError) {
-          let error = sourceError;
-          // Fall back to starting the transfer on the destination when the source cannot reach it.
-          // A source that did not answer in time may have started it, and would then send it twice.
-          if (sourceError?.code !== 'timeout') {
-            const fallbackArgs = {
-              ...baseArgs,
-              from: `${sourceMachine}:${item.path}`,
-              to: destPath,
-            };
-            try {
-              res = await callTransfer(destMachine, fallbackArgs);
-            } catch (destError) {
-              if (isStranger(sourceError)) {
-                error = isStranger(destError)
-                  ? { code: 'failed', message: `${sourceMachine} and ${destMachine} do not know each other.` }
-                  : destError;
-              }
-            }
+        let unsure = false;
+        for (const [machine, ends] of sides) {
+          try {
+            res = await startTransfer(capsStore, machine, isMove ? { ...ends, move: true } : ends);
+          } catch (error) {
+            errors.push({ ...error, machine: error?.machine || machine });
+            if (neverBegan(error)) continue;
+            const id = error?.details?.id;
+            if (id) res = { job: { id, machine } };
+            // An older machine makes no job, and is done with it when it answers.
+            else unsure = isAnswerLost(error) || !capsStore.isKnown(machine) || capsStore.acceptsArg(machine, 'fs.transfer', 'background');
           }
-          if (!res) {
-            failed += 1;
-            firstError ||= error;
-          }
+          break;
+        }
+        if (!res) {
+          missed[unsure ? 'unsure' : 'failed'] += 1;
+          if (unsure) firstError ||= errors.at(-1);
+          else if (errors.length > 1 && errors.every(isStranger)) {
+            firstError ||= { code: 'failed', message: `${sourceMachine} and ${destMachine} do not know each other.` };
+          } else firstError ||= errors.find((error) => !isStranger(error)) || errors[0];
         }
         if (res?.job?.id) {
           startedJobs.push({
@@ -493,7 +500,7 @@ export function SendToSheet({
           }
         }
       }
-      sayNotSent(failed, items, `${isMove ? 'moved' : 'copied'} to ${destMachine}`, firstError);
+      sayNotSent(missed, items, `${isMove ? 'moved' : 'copied'} to ${destMachine}`, firstError);
       return startedJobs;
     };
     const transferJobsPromise = runTransfers();

@@ -52,7 +52,7 @@ function fakeMachine(hooks = {}, os = 'linux') {
     },
     'fs.read'({ path, offset = 0, length }) {
       if (!files.has(path)) fail('not_found');
-      return { content: files.get(path).subarray(offset, offset + Math.min(length, MAX_READ_BYTES)).toString('base64') };
+      return { size: files.get(path).length, content: files.get(path).subarray(offset, offset + Math.min(length, MAX_READ_BYTES)).toString('base64') };
     },
     'fs.move'({ from, to }) {
       check(to);
@@ -653,6 +653,78 @@ test('cancelling a folder makes no further folders, and ends as done only when a
     assert.equal((await settled(id)).state, state);
     assert.equal(machine.calls.length, calls);
     assert.equal(ended.length, state === 'done' ? 1 : 0);
+  }
+});
+
+test('a role that may write but not look sends everything once, whichever answer is lost', async () => {
+  const loose = [{ file: fileOf('film', bytesOf(2.5 * MIB)), path: 'film' }];
+  const folder = [...loose, { file: fileOf('a', bytesOf(3)), path: 'a' }].map((each) => ({ ...each, path: `trip/${each.path}` }));
+  for (const [files, there] of [[loose, ['~/film']], [folder, ['~/trip/a', '~/trip/film']]]) {
+    for (let lost = 0, more = true; more; lost += 1) {
+      const machine = fakeMachine({
+        before(c) {
+          if (['fs.stat', 'fs.read', 'fs.list', 'fs.remove'].includes(c.tool)) throw { code: 'denied', message: 'No.' };
+        },
+        after() {
+          if (machine.calls.length === lost) throw offline;
+        },
+      });
+      const { uploads, settled } = start(machine);
+      const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
+      assert.equal((await settled(id)).state, 'done', `answer ${lost}`);
+      const arrived = [...machine.files].filter(([path]) => !path.includes('.legion-put-'));
+      assert.deepEqual(arrived.map(([path]) => path).sort(), there, `answer ${lost}`);
+      for (const [path, bytes] of arrived) assert.ok(bytes.equals(Buffer.from(bytesOf(path.endsWith('a') ? 3 : 2.5 * MIB))), path);
+      more = machine.calls.length > lost;
+    }
+  }
+});
+
+test('on an older machine a small file whose answer was lost is told by its content when a role may not look', async () => {
+  // Written, a longer file of another person in its place, and the same where nothing may be read.
+  for (const [taken, mayRead, paths] of [
+    [null, true, ['~/a']],
+    [Buffer.concat([Buffer.from(bytesOf(10)), Buffer.from('more')]), true, ['~/a', '~/a (2)']],
+    [Buffer.from(bytesOf(10, 2)), false, ['~/a', '~/a (2)']],
+  ]) {
+    let answers = 0;
+    const machine = fakeMachine({
+      old: true,
+      before({ tool }) {
+        if (tool === 'fs.stat' || (tool === 'fs.read' && !mayRead)) throw { code: 'denied', message: 'No.' };
+        if (taken && (answers += 1) === 1) throw offline;
+      },
+      after() {
+        if (!taken && (answers += 1) === 1) throw offline;
+      },
+    });
+    if (taken) machine.files.set('~/a', taken);
+    const { uploads, settled } = start(machine);
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('a', bytesOf(10))] });
+    const item = await settled(id);
+    assert.deepEqual([item.state, item.path], ['done', paths.at(-1)]);
+    assert.deepEqual([...machine.files.keys()], paths);
+    assert.ok(machine.files.get(item.path).equals(Buffer.from(bytesOf(10))));
+  }
+});
+
+test('a folder that ends in the middle says how much of it is missing', async () => {
+  const files = ['a', 'b', 'c'].map((name) => ({ file: fileOf(name, bytesOf(3)), path: `trip/${name}` }));
+  for (const [end, state] of [['lost', 'failed'], ['cancel', 'cancelled']]) {
+    let id;
+    let gone = false;
+    const machine = fakeMachine({
+      async before(c) {
+        if (c.args.path?.endsWith('/b') && end === 'cancel') await uploads.transferControl(id, 'cancel');
+        gone ||= end === 'lost' && Boolean(c.args.path?.endsWith('/b'));
+        if (gone) throw offline;
+      },
+    });
+    const { uploads, settled } = start(machine);
+    ({ id } = await uploads.upload({ machine: 'tower', dir: '~', files }));
+    const item = await settled(id);
+    assert.equal(item.state, state);
+    assert.deepEqual(item.unsent, { names: [], count: 3 - machine.files.size, total: 3 });
   }
 });
 

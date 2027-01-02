@@ -10,7 +10,6 @@ import {
   deriveSendState,
   firstStatusPassEnded,
   shareOrderSettled,
-  isInsideFolder,
   isProblemKind,
   isSendingKind,
   machineSubLine,
@@ -100,15 +99,18 @@ test('a confined role defaults inside its allowed roots', () => {
   assert.deepEqual(confinedRoots(['~/projects/**', '/srv/media/*', '~/projects/**']), ['~/projects', '/srv/media']);
   assert.equal(confinedRoots(null), null);
   assert.equal(confinedRoots([]), null);
-  assert.ok(isInsideFolder('~/projects/site', '~/projects'));
-  assert.ok(!isInsideFolder('~/projectsX', '~/projects'));
-  assert.ok(isInsideFolder('~/Downloads', '~'));
-
   const editor = { role: 'editor', paths: ['~/projects/**'] };
   assert.equal(defaultShareFolder({ machine: 'tower', whoami: editor }), '~/projects');
   // A remembered folder outside the roots is not used.
   const memory = { machine: 'tower', dirByMachine: { tower: '~/Downloads' } };
   assert.equal(defaultShareFolder({ machine: 'tower', memory, whoami: editor }), '~/projects');
+  const last = (dir, ...paths) => defaultShareFolder({ machine: 'tower', memory: { dirByMachine: { tower: dir } }, whoami: { paths } });
+  assert.equal(last('~/projects/site', '~/projects/**'), '~/projects/site');
+  assert.equal(last('~/projectsX', '~/projects/**'), '~/projects');
+  // Windows takes either slash and any case.
+  for (const root of ['C:\\Work', 'c:/work/', 'C:\\Work\\**', 'C:\\*']) assert.equal(last('C:\\Work\\Client', root), 'C:\\Work\\Client', root);
+  assert.equal(last('C:\\Workshop', 'C:\\Work\\**'), 'C:\\Work');
+  assert.equal(last('/srv/a\\b', '/srv/a'), '/srv/a');
   // A role whose roots include ~/Downloads keeps it.
   assert.equal(defaultShareFolder({ machine: 'tower', whoami: { paths: ['~/**'] } }), '~/Downloads');
   // Unconfined (paths null) keeps ~/Downloads.
@@ -346,6 +348,12 @@ test('finished states: done, renamed, unreachable, denied, view only, failed, go
   const stopped = finished([{ state: 'done' }, { state: 'cancelled' }, { state: 'cancelled' }]);
   assert.equal(stopped.kind, 'stopped');
   assert.equal(stopped.k, 1);
+  const folder = deriveSendState({
+    summary: summary(['trip']),
+    send: { ...SEND, ids: ['t0'] },
+    transfers: [transfer('t0', { state: 'cancelled', unsent: { names: [], count: 2, total: 5 } })],
+  });
+  assert.deepEqual([folder.kind, folder.k, folder.n], ['stopped', 3, 5]);
 });
 
 // ── Every string ────────────────────────────────────────────────────────────────────────────────

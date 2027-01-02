@@ -1,6 +1,8 @@
 // What the browser door does with the browser around it: keeping the interface for when the machine
 // cannot be reached, telling the person that uploads ended, and not closing in the middle of one.
 
+import { isLost } from './uploads.js';
+
 const CACHE_PREFIX = 'legion-ui-';
 
 /** Takes back what `keepInterface` began. Null when it has not. */
@@ -66,9 +68,12 @@ export function uploadsEndedText(items) {
   const title =
     sent === ended.length
       ? `Sent to ${machine}`
-      : sent === 0
-        ? `${partly ? 'Only partly' : 'Not'} sent to ${machine}`
-        : `${sent} of ${ended.length} sent to ${machine}`;
+      : sent > 0
+        ? `${sent} of ${ended.length} sent to ${machine}`
+        : partly
+          ? `Only partly sent to ${machine}`
+          : // Then a file may have arrived, and only the answer did not.
+            `${ended.every((item) => isLost(item.error)) ? "Couldn't reach" : 'Not sent to'} ${machine}`;
   return { title, body: ended.length === 1 ? ended[0].name : `${ended.length} items` };
 }
 

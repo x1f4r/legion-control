@@ -1722,20 +1722,25 @@ pub fn default_device_name() -> String {
 
     #[cfg(not(target_os = "android"))]
     {
-        let raw = gethostname::gethostname().to_string_lossy().into_owned();
-        let trimmed = raw.trim().trim_end_matches(".local").trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
-        #[cfg(target_os = "ios")]
-        {
-            "iOS".to_owned()
-        }
-        #[cfg(not(target_os = "ios"))]
-        {
-            "Legion".to_owned()
-        }
+        let fallback = if cfg!(target_os = "ios") {
+            "iOS"
+        } else {
+            "Legion"
+        };
+        device_name_of_host(&gethostname::gethostname().to_string_lossy())
+            .unwrap_or_else(|| fallback.to_owned())
     }
+}
+
+/// The name in a host name such as `computer.fritz.box`. An address has none, nor has `localhost`.
+#[cfg(not(target_os = "android"))]
+fn device_name_of_host(host: &str) -> Option<String> {
+    let host = host.trim();
+    if host.contains(':') || host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return None;
+    }
+    let name = host.split('.').next().unwrap_or_default().trim();
+    (!name.is_empty() && !name.eq_ignore_ascii_case("localhost")).then(|| name.to_owned())
 }
 
 /// Opens the device camera on Android to scan a pairing invite QR code.
@@ -1856,6 +1861,24 @@ pub async fn scan_invite() -> Result<ScanInviteResult, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_is_called_by_its_host_name_without_the_domain() {
+        for (host, name) in [
+            ("computer", Some("computer")),
+            ("Anna's MacBook.local", Some("Anna's MacBook")),
+            ("computer.fritz.box", Some("computer")),
+            ("computer.", Some("computer")),
+            ("192.168.1.20", None),
+            ("fe80::1%en0", None),
+            ("localhost", None),
+            ("localhost.localdomain", None),
+            (".local", None),
+            (" ", None),
+        ] {
+            assert_eq!(device_name_of_host(host).as_deref(), name, "{host}");
+        }
+    }
 
     #[cfg(debug_assertions)]
     #[test]

@@ -1,6 +1,8 @@
 // Move and copy within one machine: the machine does it itself, at once, with no transfer.
 
-import { baseFileName, buildTransferDestination, folderDisplayName, isUnixPath, localSendResultToast, parentFilePath } from './files.js';
+import { isAnswerLost } from './errors.js';
+import { baseFileName, buildTransferDestination, folderDisplayName, localSendResultToast, parentFilePath } from './files.js';
+import { pathMatchesTarget } from './path-change.js';
 
 /**
  * Moves or copies `items` into `targetDir` on `machine`, one after another, and tells the folders
@@ -28,36 +30,37 @@ export async function sendWithinMachine({
   const skipped = [];
   const moved = [];
   let done = 0;
+  let unsure = false;
   let error = null;
 
   for (let idx = 0; idx < items.length; idx += 1) {
     const item = items[idx];
     const to = buildTransferDestination(targetDir, item.path);
     const name = item.name || baseFileName(to);
-    if (to === item.path) {
+    if (pathMatchesTarget(to, item.path)) {
       skipped.push(name);
       continue;
     }
     attempted.push(name);
+    const sourceDir = parentFilePath(item.path) || '~';
     try {
       await call({ from: item.path, to });
+      done += 1;
+      if (isMove) moved.push({ from: item.path, to, kind: item.kind || 'file' });
     } catch (err) {
-      error ||= err;
-      continue;
+      error ||= { ...err, machine: err?.machine || machine };
+      if (!isAnswerLost(err)) continue;
+      // It may have happened all the same, which the folders then show.
+      unsure = true;
     }
-    done += 1;
-    const sourceDir = parentFilePath(item.path) || '~';
-    if (isMove) {
-      moved.push({ from: item.path, to, kind: item.kind || 'file' });
-      touchedSources.add(sourceDir);
-    }
+    if (isMove) touchedSources.add(sourceDir);
     if (idx < items.length - 1 && folderChanges) {
       folderChanges.changed(machine, targetDir, { throttle: true, reason });
       if (isMove) folderChanges.changed(machine, sourceDir, { throttle: true, reason });
     }
   }
 
-  if (done > 0 && folderChanges) {
+  if ((done > 0 || unsure) && folderChanges) {
     folderChanges.changed(machine, targetDir, { throttle: false, reason });
     for (const dir of touchedSources) folderChanges.changed(machine, dir, { throttle: false, reason });
   }
@@ -72,6 +75,7 @@ export async function sendWithinMachine({
       attempted,
       skipped,
       done,
+      unsure,
       error,
       technical,
       deviceNoun,
@@ -85,9 +89,7 @@ export async function sendWithinMachine({
  */
 export function canDropInto(target, items) {
   if (!target || !items?.length) return false;
-  return items.every((item) => {
-    const inside = target === item.path || target.startsWith(`${item.path}/`)
-      || (!isUnixPath(item.path) && target.startsWith(`${item.path}\\`));
-    return !inside && parentFilePath(item.path) !== target;
-  });
+  return items.every(
+    (item) => !pathMatchesTarget(target, item.path, true) && !pathMatchesTarget(parentFilePath(item.path), target),
+  );
 }

@@ -2332,6 +2332,30 @@ filesTabTest('a search finds folders beside pictures, and hidden files when they
   assert.deepEqual(calls.map((c) => [c.hidden, c.ignore, c.cross_filesystems]), [[true, undefined, undefined], [true, false, true]]);
 });
 
+filesTabTest('a transfer that may have begun is not started a second time', { width: 1180, height: 760 }, async ({ server, page }) => {
+  await page.addInitScript(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) => {
+      if (tool === 'fs.transfer') throw window.refusal;
+    };
+  });
+  // The second is what a machine says that does not know `started` yet.
+  for (const refusal of [
+    { code: 'failed', details: { id: 'j-1', started: null } },
+    { code: 'timeout', details: { id: 'j-1', state: 'running', survivors: [] } },
+  ]) {
+    await page.goto('about:blank');
+    await page.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday`, { waitUntil: 'domcontentloaded' });
+    await page.evaluate((error) => { window.refusal = { message: 'No answer.', machine: 'tower', ...error }; }, refusal);
+    await page.locator('.list a.row', { hasText: 'notes.txt' }).click({ button: 'right' });
+    await page.locator('button', { hasText: /^Send to/ }).click();
+    await page.locator('.sheet button[role="radio"]', { hasText: 'pi' }).click();
+    await page.locator('.sheet').getByRole('button', { name: 'Copy to pi' }).click();
+    // The job is followed on the machine that may have begun it.
+    await page.waitForFunction(() => window.__LEGION_MOCK_CALLS__.some((call) => call.tool === 'job.status' && call.args.id === 'j-1' && call.on === 'tower'));
+    assert.equal(await page.evaluate(() => window.__LEGION_MOCK_CALLS__.filter((call) => call.tool === 'fs.transfer').length), 1);
+  }
+});
+
 filesTabTest('a star for a folder on another machine says that it is a folder', PHONE, async ({ server, page }) => {
   await page.goto(`${server.url}/?mock#/files/pi/~`, { waitUntil: 'domcontentloaded' });
   await page.locator('.dock button[aria-label="More"]').click();
