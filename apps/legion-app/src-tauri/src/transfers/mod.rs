@@ -29,7 +29,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use legion_content::extract_file_name;
@@ -94,10 +94,13 @@ const QUEUE_FILE_VERSION: u32 = 1;
 /// when another process briefly holds a file lock on Windows).
 const DEFAULT_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
-/// How long a cancelled upload whose bytes were all sent waits for the machine's answer, and then
-/// for whether the file is there.
-const CANCELLED_UPLOAD_CHECK_LIMIT: Duration =
-    Duration::from_millis(if cfg!(test) { 500 } else { 5_000 });
+/// How long a cancelled upload whose bytes were all sent may take to learn whether the file is
+/// there: from the machine's own answer, and then by asking.
+const CANCELLED_UPLOAD_LIMIT: Duration =
+    Duration::from_millis(if cfg!(test) { 1_000 } else { 5_000 });
+
+/// The part of [`CANCELLED_UPLOAD_LIMIT`] kept for asking.
+const CANCELLED_UPLOAD_LOOK: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 2_000 });
 
 /// Quick immediate retry backoffs inside [`TransferManager::control`] before surfacing a
 /// `Cancelling` removal failure to the UI and handing off to the background cleanup retry loop.
@@ -313,6 +316,9 @@ pub struct DeviceTransfer {
     /// Bytes read so far by the preparing pass. Only present while `phase == Preparing`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase_bytes: Option<u64>,
+    /// True when an upload ended without an answer to its last step, so that the file may be there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unsure: bool,
 }
 
 /// User-configurable queue settings persisted alongside the queue.
@@ -755,6 +761,12 @@ struct TransferRecord {
     /// sending again or stepping to a numbered sibling.
     #[serde(default)]
     pub upload_started: bool,
+    /// True from an upload's last byte until the machine says whether the file is there.
+    #[serde(default)]
+    pub answer_missing: bool,
+    /// When Cancel was pressed, in this run of the app.
+    #[serde(skip)]
+    pub cancelled_at: Option<Instant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_mtime_secs: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -772,6 +784,15 @@ struct TransferRecord {
     /// across `Done` so repeat "Open in another app" taps can reuse the unchanged cached file).
     #[serde(default)]
     pub cached_open: bool,
+}
+
+impl TransferRecord {
+    /// True for an upload that has no byte left to send.
+    fn all_sent(&self) -> bool {
+        self.transfer.direction == TransferDirection::Upload
+            && self.upload_started
+            && self.transfer.bytes_done >= self.transfer.bytes_total
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -884,7 +905,9 @@ pub struct TransferManager {
     state: Mutex<QueueState>,
     persist_seq: AtomicU64,
     persist_lock: Mutex<u64>,
-    cleanup_lock: AsyncMutex<()>,
+    /// One lock for each transfer whose cancel is being finished, so that they do not wait for
+    /// each other's machine.
+    cleanup_locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     schedule_notify: Notify,
     cleanup_notify: Notify,
     scheduler_started: AtomicBool,
@@ -1067,8 +1090,8 @@ impl TransferManager {
                         push_unique_cleanup_path(&mut rec.pending_cleanup_paths, lp);
                         changed = true;
                     }
+                    rec.finalized_hash = None;
                 }
-                rec.finalized_hash = None;
                 rec.finalized_in_cache = false;
             }
             rec.transfer.rate = None;
@@ -1129,7 +1152,7 @@ impl TransferManager {
             }),
             persist_seq: AtomicU64::new(0),
             persist_lock: Mutex::new(0),
-            cleanup_lock: AsyncMutex::new(()),
+            cleanup_locks: Mutex::new(HashMap::new()),
             schedule_notify: Notify::new(),
             cleanup_notify: Notify::new(),
             scheduler_started: AtomicBool::new(false),
@@ -1613,6 +1636,7 @@ impl TransferManager {
                 batch: None,
                 phase: None,
                 phase_bytes: None,
+                unsure: false,
             },
             open_after_done,
             finalized_local_path: None,
@@ -1620,6 +1644,8 @@ impl TransferManager {
             finalized_in_cache: false,
             remote_path_resolved: false,
             upload_started: false,
+            answer_missing: false,
+            cancelled_at: None,
             remote_mtime_secs: None,
             remote_mtime_nanos: None,
             remote_file_id: None,
@@ -2088,6 +2114,7 @@ impl TransferManager {
                         guard.items[pos].transfer.paused_reason = None;
                         guard.items[pos].transfer.error = None;
                         guard.items[pos].transfer.finished = None;
+                        guard.items[pos].transfer.unsure = false;
                     }
                 }
                 TransferControlAction::Cancel => unreachable!(),
@@ -2131,6 +2158,7 @@ impl TransferManager {
                 guard.items[pos].transfer.rate = None;
                 if !was_cancelling {
                     guard.items[pos].transfer.error = None;
+                    guard.items[pos].cancelled_at = Some(Instant::now());
                 }
                 guard.items[pos].open_after_done = false;
                 if is_download {
@@ -2163,7 +2191,7 @@ impl TransferManager {
         if let Some(tok) = cancel_token {
             tok.cancel();
         }
-        if worker_running {
+        if worker_running || self.cancelled_upload_to_ask_about(id).is_some() {
             self.persist_locked_snapshot();
             self.broadcast_state_change();
         }
@@ -2195,12 +2223,27 @@ impl TransferManager {
         self.attempt_cancel_cleanup(id, true).await
     }
 
+    fn cleanup_lock(&self, id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self
+            .cleanup_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
     async fn attempt_cancel_cleanup(
         self: &Arc<Self>,
         id: &str,
         quick_retries: bool,
     ) -> Result<DeviceTransfer, AppError> {
-        let _cleanup_guard = self.cleanup_lock.lock().await;
+        let cleanup_lock = self.cleanup_lock(id);
+        let _cleanup_guard = cleanup_lock.lock().await;
 
         let (is_download, mut need_part, mut pending_paths, release_upload_uri) = {
             let guard = self
@@ -2229,6 +2272,18 @@ impl TransferManager {
                 rec.pending_cleanup_paths.clone(),
                 release_uri,
             )
+        };
+
+        let there = match self.cancelled_upload_to_ask_about(id) {
+            None => Some(false),
+            Some((record, hash)) => {
+                let there = self.cancelled_upload_arrived(&record, &hash).await;
+                if there.is_none() && self.shutdown_token.is_cancelled() {
+                    // It stays `Cancelling`, and the next start asks.
+                    return Ok(record.transfer);
+                }
+                there
+            }
         };
 
         let part_path = self.part_path(id);
@@ -2280,9 +2335,6 @@ impl TransferManager {
         }
 
         if !need_part && pending_paths.is_empty() {
-            if let Some(uri) = release_upload_uri {
-                self.release_upload_source(id, &uri).await;
-            }
             let (snapshot, pruned) = {
                 let mut guard = self
                     .state
@@ -2300,7 +2352,9 @@ impl TransferManager {
                 guard.items[pos].cleanup_part = false;
                 guard.items[pos].pending_cleanup_paths.clear();
                 guard.items[pos].finalized_local_path = None;
-                let arrived = guard.items[pos].finalized_hash.take().is_some() && !is_download;
+                let arrived = !is_download
+                    && (guard.items[pos].finalized_hash.take().is_some() || there == Some(true));
+                guard.items[pos].transfer.unsure = !arrived && there.is_none();
                 guard.items[pos].finalized_in_cache = false;
                 guard.items[pos].open_after_done = false;
                 guard.items[pos].transfer.state = if arrived {
@@ -2320,8 +2374,15 @@ impl TransferManager {
                 (snap, pruned)
             };
             self.cleanup_pruned_records(pruned).await;
+            // After its end is noted: of two that end at once, the later one lets go.
+            if let Some(uri) = release_upload_uri {
+                self.release_upload_source(id, &uri).await;
+            }
             self.persist_locked_snapshot();
             self.broadcast_state_change();
+            if snapshot.state == TransferState::Done && snapshot.batch.is_none() {
+                self.platform.on_transfer_completed(&snapshot);
+            }
             self.schedule_notify.notify_one();
             return Ok(snapshot);
         }
@@ -2392,16 +2453,15 @@ impl TransferManager {
                     .collect()
             };
 
-            let mut any_still_pending = false;
+            let mut each = tokio::task::JoinSet::new();
             for id in cancelling_ids {
-                if self.shutdown_token.is_cancelled() {
-                    return;
-                }
-                if let Ok(snap) = self.attempt_cancel_cleanup(&id, false).await
-                    && snap.state == TransferState::Cancelling
-                {
-                    any_still_pending = true;
-                }
+                let mgr = Arc::clone(&self);
+                each.spawn(async move { mgr.attempt_cancel_cleanup(&id, false).await });
+            }
+            let mut any_still_pending = false;
+            while let Some(ended) = each.join_next().await {
+                any_still_pending |=
+                    matches!(ended, Ok(Ok(snap)) if snap.state == TransferState::Cancelling);
             }
 
             if any_still_pending {
@@ -2809,13 +2869,7 @@ impl TransferManager {
 
         let result = match record.transfer.direction {
             TransferDirection::Download => self.execute_download(&record, &cancel).await,
-            TransferDirection::Upload => match self.execute_upload(&record, &cancel).await {
-                Err(WorkerStop::Interrupted) => self
-                    .cancelled_upload_arrived(id)
-                    .await
-                    .ok_or(WorkerStop::Interrupted),
-                ended => ended,
-            },
+            TransferDirection::Upload => self.execute_upload(&record, &cancel).await,
         };
 
         match result {
@@ -3138,6 +3192,7 @@ impl TransferManager {
                             rec.transfer.rate = None;
                             rec.transfer.finished = Some(now_rfc3339_utc());
                             rec.transfer.error = Some(TransferError::from(&err));
+                            rec.transfer.unsure = rec.answer_missing && rec.all_sent();
                             rec.open_after_done = false;
                             delete_part = rec.transfer.direction == TransferDirection::Download;
                             if delete_part {
@@ -3820,6 +3875,22 @@ impl TransferManager {
         self.broadcast_state_change();
     }
 
+    /// Notes that only the machine's answer is still missing, also for after a restart.
+    fn mark_all_sent(&self, id: &str) {
+        self.set_answer_missing(id, true);
+        self.persist_locked_snapshot();
+    }
+
+    fn set_answer_missing(&self, id: &str, missing: bool) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(rec) = guard.items.iter_mut().find(|r| r.transfer.id == id) {
+            rec.answer_missing = missing;
+        }
+    }
+
     fn mark_upload_started(&self, id: &str) {
         let mut changed = false;
         {
@@ -3935,6 +4006,7 @@ impl TransferManager {
             if sent_any_bytes
                 && self
                     .verify_uploaded_destination(
+                        id,
                         &initial.transfer.machine,
                         &remote_path,
                         total_size,
@@ -4196,6 +4268,7 @@ impl TransferManager {
                 let peer_err = put.read_error_after_write_failure().await;
                 if self
                     .verify_uploaded_destination(
+                        id,
                         &initial.transfer.machine,
                         &remote_path,
                         total_size,
@@ -4255,6 +4328,7 @@ impl TransferManager {
                 return Err(WorkerStop::Failed(effective_err));
             }
 
+            self.mark_all_sent(id);
             let mut finishing = std::pin::pin!(put.finish());
             let finished = tokio::select! {
                 res = &mut finishing => res,
@@ -4298,6 +4372,7 @@ impl TransferManager {
                     }
                     if self
                         .verify_uploaded_destination(
+                            id,
                             &initial.transfer.machine,
                             &remote_path,
                             total_size,
@@ -4342,45 +4417,55 @@ impl TransferManager {
     /// reported `Done` instead of `Failed` or duplicated.
     async fn verify_uploaded_destination(
         &self,
+        id: &str,
         machine: &str,
         remote_path: &str,
         expected_size: u64,
         expected_hash: &str,
         cancel: &CancellationToken,
     ) -> Result<bool, WorkerStop> {
-        if cancel.is_cancelled() {
-            return Err(WorkerStop::Interrupted);
-        }
-        let Ok(target) = self.backend.content_target(machine) else {
-            return Ok(false);
-        };
-        let call_fut = target.link.call_machine(
-            &target.link_node,
-            "fs.hash",
-            json!({ "path": remote_path }),
-            |_| {},
-        );
-        let res = tokio::select! {
+        let asked = self.ask_destination(machine, remote_path, expected_size, expected_hash);
+        let there = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(WorkerStop::Interrupted),
-            timed = tokio::time::timeout(self.stall_timeout, call_fut) => {
-                match timed {
-                    Ok(res) => res,
-                    Err(_) => return Ok(false),
-                }
+            timed = tokio::time::timeout(self.stall_timeout, asked) => timed.ok().flatten(),
+        };
+        self.set_answer_missing(id, there.is_none());
+        Ok(there == Some(true))
+    }
+
+    /// Whether the file is at `remote_path`, or `None` when the machine does not say.
+    async fn ask_destination(
+        &self,
+        machine: &str,
+        remote_path: &str,
+        expected_size: u64,
+        expected_hash: &str,
+    ) -> Option<bool> {
+        let target = self.backend.content_target(machine).ok()?;
+        let answer = target
+            .link
+            .call_machine(
+                &target.link_node,
+                "fs.hash",
+                json!({ "path": remote_path }),
+                |_| {},
+            )
+            .await;
+        match answer.map_err(AppError::from) {
+            Ok(routed) => {
+                let size = routed.value.get("size").and_then(Value::as_u64);
+                let hash = routed.value.get("hash").and_then(Value::as_str);
+                Some(size == Some(expected_size) && hash.map(str::trim) == Some(expected_hash))
             }
-        };
-        let Ok(routed) = res else {
-            return Ok(false);
-        };
-        let size_matches = routed.value.get("size").and_then(Value::as_u64) == Some(expected_size);
-        let hash_matches = routed
-            .value
-            .get("hash")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            == Some(expected_hash);
-        Ok(size_matches && hash_matches)
+            Err(err) if err.code == ErrorCode::NotFound => {
+                let reason = err.details.as_ref().and_then(|d| d.get("reason"));
+                let unknown_machine =
+                    reason.and_then(Value::as_str) == Some(legion_link::REASON_UNKNOWN_MACHINE);
+                (!unknown_machine).then_some(false)
+            }
+            Err(_) => None,
+        }
     }
 
     /// Ends once an upload whose bytes were all sent is stopped. After a Cancel the machine gets a
@@ -4396,42 +4481,39 @@ impl TransferManager {
             .any(|r| r.transfer.id == id && r.transfer.state == TransferState::Cancelling);
         if cancelling {
             tokio::select! {
-                () = tokio::time::sleep(CANCELLED_UPLOAD_CHECK_LIMIT) => {}
+                () = tokio::time::sleep(CANCELLED_UPLOAD_LIMIT - CANCELLED_UPLOAD_LOOK) => {}
                 () = self.shutdown_token.cancelled() => {}
             }
         }
     }
 
-    /// What came of a cancelled upload whose bytes had all been sent, if the file is there: only
-    /// the machine's answer was still missing when Cancel was pressed.
-    async fn cancelled_upload_arrived(&self, id: &str) -> Option<WorkerOutcome> {
-        let (transfer, hash) = {
-            let guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let rec = guard.items.iter().find(|r| r.transfer.id == id)?;
-            let all_sent =
-                rec.upload_started && rec.transfer.bytes_done >= rec.transfer.bytes_total;
-            if rec.transfer.state != TransferState::Cancelling || !all_sent {
-                return None;
-            }
-            (rec.transfer.clone(), rec.transfer.hash.clone()?)
-        };
-        let check = self.verify_uploaded_destination(
-            &transfer.machine,
-            &transfer.path,
-            transfer.bytes_total,
-            &hash,
-            &self.shutdown_token,
-        );
-        let arrived = tokio::time::timeout(CANCELLED_UPLOAD_CHECK_LIMIT, check).await;
-        matches!(arrived, Ok(Ok(true))).then_some(WorkerOutcome {
-            bytes_total: transfer.bytes_total,
-            hash,
-            local_path: None,
-            finalized_in_cache: false,
-        })
+    /// A cancelled upload whose bytes had all been sent, with its hash: only the machine knows
+    /// whether the file is there.
+    fn cancelled_upload_to_ask_about(&self, id: &str) -> Option<(TransferRecord, String)> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rec = guard.items.iter().find(|r| r.transfer.id == id)?;
+        let unknown = rec.transfer.state == TransferState::Cancelling
+            && rec.finalized_hash.is_none()
+            && rec.all_sent();
+        let hash = rec.transfer.hash.clone().filter(|_| unknown)?;
+        Some((rec.clone(), hash))
+    }
+
+    /// Whether the file of a cancelled upload is there, or `None` when the machine does not say.
+    async fn cancelled_upload_arrived(&self, rec: &TransferRecord, hash: &str) -> Option<bool> {
+        let waited = rec.cancelled_at.map_or(Duration::ZERO, |at| at.elapsed());
+        let limit = CANCELLED_UPLOAD_LIMIT
+            .saturating_sub(waited)
+            .max(CANCELLED_UPLOAD_LOOK);
+        let t = &rec.transfer;
+        let asked = self.ask_destination(&t.machine, &t.path, t.bytes_total, hash);
+        tokio::select! {
+            () = self.shutdown_token.cancelled() => None,
+            there = tokio::time::timeout(limit, asked) => there.ok().flatten(),
+        }
     }
 
     async fn hash_upload_source(
@@ -4658,6 +4740,7 @@ fn new_upload_record(
             batch,
             phase: None,
             phase_bytes: None,
+            unsure: false,
         },
         open_after_done: false,
         finalized_local_path: None,
@@ -4665,6 +4748,8 @@ fn new_upload_record(
         finalized_in_cache: false,
         remote_path_resolved: false,
         upload_started: false,
+        answer_missing: false,
+        cancelled_at: None,
         remote_mtime_secs: None,
         remote_mtime_nanos: None,
         remote_file_id: None,
@@ -7463,6 +7548,7 @@ mod tests {
                     batch: None,
                     phase: None,
                     phase_bytes: None,
+                    unsure: false,
                 },
                 open_after_done: false,
                 finalized_local_path: None,
@@ -7470,6 +7556,8 @@ mod tests {
                 finalized_in_cache: false,
                 remote_path_resolved: false,
                 upload_started: false,
+                answer_missing: false,
+                cancelled_at: None,
                 remote_mtime_secs: None,
                 remote_mtime_nanos: None,
                 remote_file_id: None,
@@ -7503,6 +7591,7 @@ mod tests {
                     batch: None,
                     phase: None,
                     phase_bytes: None,
+                    unsure: false,
                 },
                 open_after_done: false,
                 finalized_local_path: None,
@@ -7510,6 +7599,8 @@ mod tests {
                 finalized_in_cache: false,
                 remote_path_resolved: true,
                 upload_started: false,
+                answer_missing: false,
+                cancelled_at: None,
                 remote_mtime_secs: None,
                 remote_mtime_nanos: None,
                 remote_file_id: None,
@@ -7544,6 +7635,7 @@ mod tests {
                         batch: None,
                         phase: None,
                         phase_bytes: None,
+                        unsure: false,
                     },
                     open_after_done: false,
                     finalized_local_path: None,
@@ -7551,6 +7643,8 @@ mod tests {
                     finalized_in_cache: false,
                     remote_path_resolved: false,
                     upload_started: false,
+                    answer_missing: false,
+                    cancelled_at: None,
                     remote_mtime_secs: None,
                     remote_mtime_nanos: None,
                     remote_file_id: None,
@@ -7702,6 +7796,7 @@ mod tests {
                 batch: None,
                 phase: None,
                 phase_bytes: None,
+                unsure: false,
             },
             open_after_done: false,
             finalized_local_path: None,
@@ -7709,6 +7804,8 @@ mod tests {
             finalized_in_cache: false,
             remote_path_resolved: true,
             upload_started: false,
+            answer_missing: false,
+            cancelled_at: None,
             remote_mtime_secs: None,
             remote_mtime_nanos: None,
             remote_file_id: None,
@@ -10058,6 +10155,169 @@ mod tests {
             remote.lock().unwrap().uploaded.clear();
         }
 
+        mgr.shutdown();
+    }
+
+    /// An upload of `photo.jpg` that the machine has in full, while its answer is missing.
+    async fn upload_without_an_answer(
+        dir: &Path,
+        remote: &Arc<Mutex<MockRemoteState>>,
+    ) -> (Arc<TransferManager>, Arc<MockPlatform>, String) {
+        let src = dir.join("photo.jpg");
+        fs::write(&src, vec![7u8; 100_000]).unwrap();
+        let (mgr, platform) = quick_manager(dir, remote);
+        *platform.picked_files.lock().unwrap() = vec![PickedUploadFile {
+            local_path: src.to_string_lossy().into_owned(),
+            name: "photo.jpg".into(),
+            size: 100_000,
+            mime: None,
+        }];
+        let queued = mgr.enqueue_upload("tower".into(), "/home/me".into(), None);
+        let id = queued.await.unwrap().unwrap().id;
+        let arrived = async {
+            while remote.lock().unwrap().uploaded.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), arrived)
+            .await
+            .unwrap();
+        (mgr, platform, id)
+    }
+
+    fn quick_manager(
+        dir: &Path,
+        remote: &Arc<Mutex<MockRemoteState>>,
+    ) -> (Arc<TransferManager>, Arc<MockPlatform>) {
+        let platform = Arc::new(MockPlatform::new(dir));
+        let mgr = TransferManager::with_timeouts(
+            dir,
+            Arc::new(MockBackend::new(Arc::clone(remote))),
+            platform.clone(),
+            2,
+            Duration::from_millis(900),
+            Duration::from_millis(300),
+        );
+        (mgr, platform)
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_upload_that_no_longer_runs_is_asked_about() {
+        for failed in [false, true] {
+            for silent in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                // Failing takes a machine that never says what became of the file.
+                let remote = Arc::new(Mutex::new(MockRemoteState {
+                    hold_put_answer: !failed,
+                    cancel_after_put_commit: failed,
+                    hold_hash: failed,
+                    ..MockRemoteState::default()
+                }));
+                let (mgr, _, id) = upload_without_an_answer(dir.path(), &remote).await;
+                if failed {
+                    let ended = wait_for_state(&mgr, &id, |s| s.is_terminal()).await;
+                    assert_eq!(ended.state, TransferState::Failed);
+                    assert!(ended.unsure, "nobody said whether it is there");
+                } else {
+                    mgr.control(&id, TransferControlAction::Pause)
+                        .await
+                        .unwrap();
+                    assert!(mgr.wait_for_workers_stopped(Duration::from_secs(5)).await);
+                }
+                remote.lock().unwrap().hold_hash = silent;
+                let asked = Instant::now();
+                let ended = mgr
+                    .control(&id, TransferControlAction::Cancel)
+                    .await
+                    .unwrap();
+                let wanted = if silent {
+                    TransferState::Cancelled
+                } else {
+                    TransferState::Done
+                };
+                assert_eq!((ended.state, ended.unsure), (wanted, silent));
+                assert!(asked.elapsed() < CANCELLED_UPLOAD_LIMIT * 2);
+                mgr.shutdown();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_cancelled_as_the_app_ends_is_asked_about_at_the_next_start() {
+        for killed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let remote = Arc::new(Mutex::new(MockRemoteState {
+                hold_put_answer: true,
+                ..MockRemoteState::default()
+            }));
+            let (mgr, _, id) = upload_without_an_answer(dir.path(), &remote).await;
+            let cancel = {
+                let (mgr, id) = (Arc::clone(&mgr), id.clone());
+                tokio::spawn(async move { mgr.control(&id, TransferControlAction::Cancel).await })
+            };
+            wait_for_state(&mgr, &id, |s| s == TransferState::Cancelling).await;
+            let queue = dir.path().join("transfers/queue.json");
+            let saved = fs::read(&queue).unwrap();
+            let asked = Instant::now();
+            mgr.shutdown();
+            let ended = cancel.await.unwrap().unwrap();
+            assert_eq!(ended.state, TransferState::Cancelling);
+            assert!(
+                asked.elapsed() < CANCELLED_UPLOAD_LOOK,
+                "it holds nothing up"
+            );
+            if killed {
+                fs::write(&queue, saved).unwrap();
+            }
+
+            let (again, platform) = quick_manager(dir.path(), &remote);
+            again.start();
+            let ended = wait_for_state(&again, &id, |s| s.is_terminal()).await;
+            assert_eq!(ended.state, TransferState::Done);
+            let completed = || platform.completed_notifications.lock().unwrap().len();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while completed() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            again.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_to_a_silent_machine_are_asked_about_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState {
+            hold_put_answer: true,
+            ..MockRemoteState::default()
+        }));
+        let (mgr, _, id) = upload_without_an_answer(dir.path(), &remote).await;
+        mgr.control(&id, TransferControlAction::Pause)
+            .await
+            .unwrap();
+        assert!(mgr.wait_for_workers_stopped(Duration::from_secs(5)).await);
+        remote.lock().unwrap().hold_hash = true;
+        {
+            let mut guard = mgr.state.lock().unwrap();
+            let paused = guard.items[0].clone();
+            for n in 0..5 {
+                let mut copy = paused.clone();
+                copy.transfer.id = format!("copy-{n}");
+                guard.items.push(copy);
+            }
+        }
+        let asked = Instant::now();
+        mgr.handle_notification_action(TransferControlAction::Cancel, None)
+            .await;
+        assert!(asked.elapsed() < CANCELLED_UPLOAD_LIMIT * 2);
+        let list = mgr.list();
+        assert_eq!(list.len(), 6);
+        assert!(
+            list.iter()
+                .all(|t| t.state == TransferState::Cancelled && t.unsure)
+        );
         mgr.shutdown();
     }
 
