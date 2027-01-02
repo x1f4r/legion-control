@@ -97,6 +97,10 @@ fn main() -> ExitCode {
             a_tree_is_whole_where_an_end_says_that_a_file_did_not_arrive,
         ),
         (
+            "files_of_a_tree_that_did_arrive_still_count_when_another_did_not",
+            files_of_a_tree_that_did_arrive_still_count_when_another_did_not,
+        ),
+        (
             "a_file_only_counts_as_sent_when_it_arrived_as_it_was_listed",
             a_file_only_counts_as_sent_when_it_arrived_as_it_was_listed,
         ),
@@ -3323,10 +3327,13 @@ fn a_tree_is_whole_where_its_changed_blocks_take_too_long() {
     a_whole_tree_arrives(&TREE, &[("patch-too-slow", TREE.len() * (BIG + BLOCK))]);
 }
 
-fn a_tree_is_whole_where_an_end_says_that_a_file_did_not_arrive() {
-    // The others that were sent at the same time still count, also once the last one is sent.
+/// Also once the last one is sent, which comes after the first eight.
+fn files_of_a_tree_that_did_arrive_still_count_when_another_did_not() {
     let sent = BIG + TREE.len() * BLOCK;
     a_whole_tree_arrives(&TREE, &[("says-not-ok-of-a", sent)]);
+}
+
+fn a_tree_is_whole_where_an_end_says_that_a_file_did_not_arrive() {
     let few = &TREE[..3];
     let all = few.len() * BIG;
     a_whole_tree_arrives(
