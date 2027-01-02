@@ -489,7 +489,7 @@ manageTest('what an add changes on one machine is not shown for another', {}, as
   await page.getByText('No git folder there.').waitFor();
   await fail(page, 'proj.add');
   await letAnswer(page);
-  await page.locator('.toast-banner.error', { hasText: 'A project could not be added on tower.' }).waitFor();
+  await page.locator('.toast-banner.error', { hasText: 'website was not added on tower.' }).waitFor();
   await page.getByText('No git folder there.').waitFor();
   assert.equal(await button('Add website').count(), 0);
 });

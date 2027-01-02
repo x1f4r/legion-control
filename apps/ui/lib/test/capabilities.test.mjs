@@ -525,3 +525,18 @@ test('a tool list that fails once says nothing about the machine and is asked fo
   assert.deepEqual(store.missingFeatures('pi'), []);
   store.dispose();
 });
+
+test('a tool list whose answer was lost does not hold up the next one that asks', async () => {
+  let calls = 0;
+  let giveUp;
+  const store = createCapabilitiesStore({
+    tools: () => (++calls === 1 ? new Promise((_, fail) => { giveUp = fail; }) : NEW_TOOLS),
+  });
+  await assert.rejects(store.ensure('tower', { timeoutMs: 20 }), { code: 'unreachable' });
+  await store.ensure('tower', { timeoutMs: 20 });
+  assert.equal(calls, 2);
+  giveUp({ code: 'unreachable', message: 'The connection closed.' });
+  await new Promise((next) => setTimeout(next));
+  assert.equal(store.hasTool('tower', 'fs.thumb'), true);
+  store.dispose();
+});

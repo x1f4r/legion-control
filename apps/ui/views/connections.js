@@ -851,9 +851,9 @@ export function ConnectionsPage({
   /** Looks first, as sending the list can also give the other machine another name. */
   function shareDeviceList(from, to) {
     const late = `${to} did not get the device list.`;
-    const sync = (args) => link.call('fleet.sync', args, { on: from });
+    const look = async () => summarizeSync(await readFrom(link, from, 'fleet.sync', { direction: 'status', machines: [to] }));
     return attempt(late, async () => {
-      const sum = summarizeSync(await sync({ direction: 'status', machines: [to] }));
+      const sum = await look();
       if (sum.unreachable.includes(to)) throw { code: 'unreachable', message: `${to} did not answer.`, hint: null, machine: to };
       if (hereRef.current !== here) return;
       const document = 'devices.toml';
@@ -866,8 +866,8 @@ export function ConnectionsPage({
           let shared = false;
           const share = async () => {
             const send = () =>
-              makeSure(from, () => sync(syncArgs(to, [document], 'send')), async () => {
-                const now = summarizeSync(await sync({ direction: 'status', machines: [to] }));
+              makeSure(from, () => link.call('fleet.sync', syncArgs(to, [document], 'send'), { on: from }), async () => {
+                const now = await look();
                 if (now.unreachable.includes(to)) throw null;
                 // Devices that only the other one knows are not sent, and stay a difference.
                 return !now.machines.some((m) => m.rows.some((r) => r.document === document && r.move !== 'get')) && {};
