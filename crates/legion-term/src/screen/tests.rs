@@ -176,6 +176,13 @@ fn check(screen: &Screen) {
                 );
                 assert!(column < last || !flags.contains(Flags::WIDE_CHAR));
             }
+            if cells[Column(last)]
+                .flags
+                .contains(Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                let below = &grid[canvas::line(row + 1)][Column(0)];
+                assert!(below.flags.contains(Flags::WIDE_CHAR), "{row}");
+            }
         }
         for cursor in [&grid.cursor, &grid.saved_cursor] {
             let (row, column) = (cursor.point.line.0 as usize, cursor.point.column.0);
@@ -433,6 +440,49 @@ fn a_snapshot_works_at_every_byte() {
     }
 }
 
+/// A cell that a wide character left empty, because it did not fit, belongs to that character
+/// alone and not to the next one that is put there.
+#[test]
+fn a_skipped_cell_is_forgotten_with_the_wide_character_below_it() {
+    let over = [
+        "xy",
+        "x",
+        "é",
+        "\x1b[2Gx",
+        "\x1b[4hx\x1b[4l",
+        "\x1b[K",
+        "\x1b[X",
+        "\x1b[2X",
+        "\x1b[P",
+        "\x1b[@",
+        "\x1b[L",
+        "\x1b[M",
+        "\x1b[J",
+        "\x1b[2J",
+        "\x1b#8",
+        "\x1b[1L",
+        "\x1b[2;3r\x1b[2H\x1b[M\x1b[r",
+        "\x1b[2;3r\x1b[2H\x1bM\x1b[r",
+    ];
+    // The line that was too long stands on the screen, or only its second row does.
+    for (start, row) in [("abcd世", 2), ("abcd世\r\n\n", 1)] {
+        for over in over {
+            let mut first = Screen::new(5, 3, 1 << 20);
+            first.feed(format!("{start}\x1b[{row}H{over}").as_bytes());
+            check(&first);
+            let mut second = Screen::new(5, 3, 1 << 20);
+            second.feed(&first.snapshot(u32::MAX));
+            let what = format!("{start:?}, {over:?}");
+            same(&first, &second, true, &what);
+            for screen in [&mut first, &mut second] {
+                screen.feed(format!("\x1b[{row}H界").as_bytes());
+                check(screen);
+            }
+            same(&first, &second, true, &what);
+        }
+    }
+}
+
 /// A viewer that has shown something else gets there as well.
 #[test]
 fn a_snapshot_forgets_what_a_terminal_showed_before() {
@@ -597,6 +647,10 @@ fn a_snapshot_looks_the_same_in_another_terminal() {
         if matches!(screen.canvas.shift, CharsetIndex::G2 | CharsetIndex::G3) {
             // That terminal knows only two sets of characters.
             screen.feed(b"\x0f");
+        }
+        if !screen.scan.is_idle() {
+            // That terminal obeys a control character inside a sequence before the sequence ends.
+            screen.feed(b"\x18");
         }
         let snapshot = screen.snapshot(100);
         let term = other_terminal(size.0, size.1, &snapshot);

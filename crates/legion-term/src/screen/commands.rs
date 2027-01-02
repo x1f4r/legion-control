@@ -170,6 +170,7 @@ impl Canvas {
                     c: 'E',
                     ..Cell::default()
                 };
+                self.unbind(0);
                 for row in 0..self.rows() {
                     self.cells(row)[..].fill(all.clone());
                 }

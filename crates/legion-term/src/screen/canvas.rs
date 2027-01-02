@@ -254,6 +254,9 @@ impl Canvas {
             let (row, column) = self.place();
             let (now, rest) = text.split_at(text.len().min(columns - column));
             let end = column + now.len();
+            if column == 0 {
+                self.unbind(row);
+            }
             self.make_way(row, column, end);
             let Cell {
                 fg,
@@ -303,11 +306,21 @@ impl Canvas {
             }
             // It does not fit into the last column, which stays empty.
             self.make_way(row, column, columns);
-            self.write(row, column, ' ', Flags::LEADING_WIDE_CHAR_SPACER);
+            let skipped = if self.insert {
+                // The wide character is going to move the row below, which ends what was between
+                // the two.
+                Flags::empty()
+            } else {
+                Flags::LEADING_WIDE_CHAR_SPACER
+            };
+            self.write(row, column, ' ', skipped);
             self.wrap();
             (row, column) = self.place();
         }
         self.last = Some(c);
+        if column == 0 && width == 1 {
+            self.unbind(row);
+        }
         self.make_way(row, column, column + width);
         if width == 2 {
             self.write(row, column + 1, ' ', Flags::WIDE_CHAR_SPACER);
@@ -436,6 +449,8 @@ impl Canvas {
             for row in 0..count {
                 self.keep(row);
             }
+        } else {
+            self.unbind(top);
         }
         self.page
             .grid
@@ -447,6 +462,7 @@ impl Canvas {
         if count == 0 {
             return;
         }
+        self.unbind(top);
         if count < bottom - top {
             self.close(bottom - 1 - count);
         }
@@ -473,11 +489,31 @@ impl Canvas {
     /// Takes a wide character apart whose second half would begin at this column, because one of
     /// the halves is about to change.
     fn part(&mut self, row: usize, column: usize) {
-        part(self.cells(row), column);
+        if part(self.cells(row), column) && column == 1 {
+            self.unbind(row);
+        }
+    }
+
+    /// The first cell of a row is about to become something else than a wide character, or one from
+    /// elsewhere. If it was one that did not fit into the row above, the cell that was left empty
+    /// there is a blank like any other from now on.
+    pub(super) fn unbind(&mut self, row: usize) {
+        if row > 0 {
+            let last = Column(self.columns() - 1);
+            let above = self.cells(row - 1);
+            if above[last].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                above[last].flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
+            }
+        } else if self.main.is_none() {
+            self.history.settle(None);
+        }
     }
 
     /// Clears cells. They take the colour behind the text, as the newest terminals do it.
     pub(super) fn erase(&mut self, row: usize, from: usize, to: usize) {
+        if from == 0 {
+            self.unbind(row);
+        }
         self.part(row, from);
         self.part(row, to);
         let blank = Cell::from(self.pen().bg);
@@ -486,6 +522,7 @@ impl Canvas {
 
     pub(super) fn erase_rows(&mut self, from: usize, to: usize) {
         if from < to {
+            self.unbind(from);
             self.page
                 .grid
                 .reset_region::<Color, _>(line(from)..line(to));
@@ -505,6 +542,9 @@ impl Canvas {
     pub(super) fn delete_cells(&mut self, row: usize, column: usize, count: usize) {
         let columns = self.columns();
         let count = count.min(columns - column);
+        if column == 0 {
+            self.unbind(row);
+        }
         self.close(row);
         self.part(row, column);
         self.part(row, column + count);
@@ -566,7 +606,8 @@ pub(super) fn close(cells: &mut Row<Cell>) {
     }
 }
 
-fn part(cells: &mut Row<Cell>, column: usize) {
+/// Says whether there was one.
+fn part(cells: &mut Row<Cell>, column: usize) -> bool {
     let cut = column > 0
         && column < cells.len()
         && cells[Column(column)]
@@ -577,6 +618,7 @@ fn part(cells: &mut Row<Cell>, column: usize) {
             halve(cell);
         }
     }
+    cut
 }
 
 /// A half of a wide character becomes a blank of the same looks.
