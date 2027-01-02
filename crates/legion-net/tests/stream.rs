@@ -1331,7 +1331,7 @@ fn pack_and_delete_never_go_through_a_link_inside_a_name() {
     assert!(node.home().join("precious/secret.txt").exists());
 }
 
-/// With `root` a single file of a tree is held to what an archive of the tree is, also when the
+/// With `name` a single file of a tree is held to what an archive of the tree is, also when the
 /// operation comes through a relay.
 #[cfg(unix)]
 #[test]
@@ -1344,8 +1344,14 @@ fn a_file_of_a_tree_is_never_reached_through_a_link_that_an_archive_refuses() {
         fs::write(node.home().join(dir).join("f"), &old).unwrap();
     }
     let tree = node.home().join("projects/t");
+    // On Unix this is one name, and beside it is what it would be if it were two.
+    fs::create_dir(node.home().join(r"projects/t\")).unwrap();
+    fs::write(node.home().join(r"projects/t\/f"), &old).unwrap();
+    fs::write(node.home().join(r"projects/t\f"), b"another file").unwrap();
     std::os::unix::fs::symlink(node.home().join("other"), tree.join("out")).unwrap();
     std::os::unix::fs::symlink("real", tree.join("in")).unwrap();
+    let link = tree.join("real/link");
+    std::os::unix::fs::symlink("f", &link).unwrap();
     // The tree itself may be reached through one.
     std::os::unix::fs::symlink(&tree, node.home().join("projects/link")).unwrap();
 
@@ -1364,11 +1370,11 @@ fn a_file_of_a_tree_is_never_reached_through_a_link_that_an_archive_refuses() {
         (json!({"op": "put", "size": size, "hash": digest}), &new),
     ];
     for (mut header, body) in ops {
-        let writes = header.get("size").is_some();
+        let (writes, puts) = (header.get("size").is_some(), header["op"] == "put");
         for relayed in [false, true] {
-            let mut run = |root: &str, path: String| {
-                header["root"] = json!(root);
-                header["path"] = json!(path);
+            let mut run = |tree: &str, name: &str| {
+                header["path"] = json!(tree);
+                header["name"] = json!(name);
                 header["protocol"] = json!(STREAM_PROTOCOL);
                 let asked = match relayed {
                     true => json!({"op": "relay", "on": "tower", "request": header}),
@@ -1376,42 +1382,62 @@ fn a_file_of_a_tree_is_never_reached_through_a_link_that_an_archive_refuses() {
                 };
                 node.run(None, &asked, body)
             };
-            for root in ["~/projects/t", "~/projects/t/", "~/projects/link"] {
-                let dir = root.trim_end_matches('/');
-                run(root, format!("{dir}/real/f")).ok();
-                let (out, inside) = (
-                    run(root, format!("{dir}/out/f")),
-                    run(root, format!("{dir}/in/f")),
-                );
+            for asked in ["~/projects/t", "~/projects/t/", "~/projects/link"] {
+                run(asked, "real/f").ok();
+                run(asked, "out/f").refused(ErrorCode::Conflict);
+                let (inside, linked) = (run(asked, "in/f"), run(asked, "real/link"));
                 if writes {
-                    out.refused(ErrorCode::InvalidArgs);
                     inside.ok();
                     assert!(fs::read(tree.join("real/f")).unwrap() == new);
                     fs::write(tree.join("real/f"), &old).unwrap();
+                    // A link is replaced and not written through, and is no old version of a file.
+                    if puts {
+                        linked.ok();
+                        assert!(fs::read(&link).unwrap() == new);
+                        fs::remove_file(&link).unwrap();
+                        std::os::unix::fs::symlink("f", &link).unwrap();
+                    } else {
+                        linked.refused(ErrorCode::Conflict);
+                    }
+                    assert!(fs::read(tree.join("real/f")).unwrap() == old);
                 } else {
-                    out.refused(ErrorCode::Conflict);
                     inside.refused(ErrorCode::Conflict);
+                    linked.refused(ErrorCode::Conflict);
                 }
             }
-            // Only a file written as one of that tree can be held to it.
-            for path in ["~/projects/tt", "~/other/f"] {
-                run("~/projects/t", path.to_owned()).refused(ErrorCode::InvalidArgs);
+            run(r"~/projects/t\", "f").ok();
+            if writes {
+                let written = node.home().join(r"projects/t\/f");
+                assert!(fs::read(&written).unwrap() == new);
+                fs::write(written, &old).unwrap();
             }
-            let up = run("~/projects/t", "~/projects/t/../../other/f".to_owned());
-            up.refused(match writes {
-                true => ErrorCode::InvalidArgs,
-                false => ErrorCode::Conflict,
-            });
+            assert_eq!(
+                fs::read(node.home().join(r"projects/t\f")).unwrap(),
+                b"another file"
+            );
+            // Only a name below the tree is one of it.
+            for name in ["../../other/f", "", ".", "/etc/passwd"] {
+                let ran = run("~/projects/t", name);
+                let code = ran.first().0["error"]["code"].clone();
+                assert!(
+                    code == "conflict" || code == "invalid_args",
+                    "{name}: {code}"
+                );
+            }
             assert!(fs::read(node.home().join("other/f")).unwrap() == old);
         }
     }
 
     // The right to the path, and to the tree, is needed as ever.
     node.policy(&CONFINED.replace("~/projects", "~/projects/t/real"));
-    let header = json!({"op": "get", "root": "~/projects/t", "path": "~/projects/t/real/f"});
+    let header = json!({"op": "get", "path": "~/projects/t", "name": "real/f"});
     node.run(Some("agent:x"), &header, b"")
         .refused(ErrorCode::Denied);
-    assert_eq!(node.last_audit()["args"]["root"], "~/projects/t");
+    assert_eq!(node.last_audit()["args"]["name"], "real/f");
+
+    // The log of a pipe that stays open would not say which files were read.
+    let header = json!({"op": "get", "path": "~/projects/t", "name": "real/f", "keep_open": true});
+    node.run(None, &header, b"").refused(ErrorCode::InvalidArgs);
 }
 
 #[test]

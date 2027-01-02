@@ -23,12 +23,12 @@
 //! | `op` | Header | Reply |
 //! | --- | --- | --- |
 //! | `manifest` | `{root, checksum?, exclude?}` | one line per entry, then `{done, entries, skipped}` |
-//! | `stat` | `{path, root?, checksum?, if_size?, if_hash?, blocks?}` | `{kind, size, mode?, hash?, mtime?, partial?, …}`; with `blocks`, `{block, blocks}` from the reading that gives the hash |
-//! | `blocks` | `{path, root?, block, length?}` | `{size, mtime, block, hashes}`: the hash of every `block` bytes of a file, or of its start |
-//! | `get` | `{path, root?, offset?, length?}` | `{size, offset, length, mtime}`, then `length` bytes starting at `offset` |
-//! | `get_ranges` | `{path, root?, ranges}` | as `get`, then just what the `ranges` hold |
-//! | `put` | `{path, root?, size, hash, offset?, mode?, mtime?}` | `{offset}`; reads the rest; `{ok, size, hash}` |
-//! | `patch` | `{path, root?, size, hash, ranges, mode?, mtime?}` | as `put`, reading just what the `ranges` hold; the rest is taken from the file being replaced |
+//! | `stat` | `{path, name?, checksum?, if_size?, if_hash?, blocks?}` | `{kind, size, mode?, hash?, mtime?, partial?, …}`; with `blocks`, `{block, blocks}` from the reading that gives the hash |
+//! | `blocks` | `{path, name?, block, length?}` | `{size, mtime, block, hashes}`: the hash of every `block` bytes of a file, or of its start |
+//! | `get` | `{path, name?, offset?, length?}` | `{size, offset, length, mtime}`, then `length` bytes starting at `offset` |
+//! | `get_ranges` | `{path, name?, ranges}` | as `get`, then just what the `ranges` hold |
+//! | `put` | `{path, name?, size, hash, offset?, mode?, mtime?}` | `{offset}`; reads the rest; `{ok, size, hash}` |
+//! | `patch` | `{path, name?, size, hash, ranges, mode?, mtime?}` | as `put`, reading just what the `ranges` hold; the rest is taken from the file being replaced |
 //! | `pack` | `{root, names}` | `{ready, skipped}`, then a tar stream of those names |
 //! | `unpack` | `{root, entries}` | `{ready}`; reads a tar stream to its end; `{ok, files, …}` |
 //! | `delete` | `{root, names}` | `{removed, skipped}` |
@@ -36,9 +36,9 @@
 //! What a node may not know has an operation of its own rather than a field of an old one. A field it
 //! does not know is ignored, which would take a few ranges for the whole file, or let a relay pass
 //! on what it would have to refuse; an operation it does not know is refused. `blocks` is a field of
-//! `stat` because an answer without them is as good: it saves asking an older node twice. `root`,
-//! which holds a file of a tree to what an archive of the tree is held to, is only sent to nodes with
-//! the capability `blocks`, which all know it.
+//! `stat` because an answer without them is as good: it saves asking an older node twice. With
+//! `name` an operation is about that file of the tree `path`, and one that does not know it finds a
+//! directory there, which it refuses.
 //!
 //! Each operation is authorised as the file tool it amounts to would be (`fs.read` for what only
 //! reads, `fs.write` for `put`, `patch` and `unpack`, `fs.remove` for `delete`; a `patch`, which
@@ -327,12 +327,11 @@ pub(crate) enum Op {
         #[serde(default)]
         exclude: Vec<String>,
     },
-    /// Here, and wherever else it is beside a `path`, `root` is the tree that file belongs to. It is
-    /// then held to what an archive of the tree is, see [`check_in_tree`].
+    /// Here, and wherever else it is beside a `path`, `name` is a file of the tree `path`, see [`At`].
     Stat {
         path: String,
         #[serde(default)]
-        root: Option<String>,
+        name: Option<String>,
         #[serde(default)]
         checksum: bool,
         #[serde(default)]
@@ -349,7 +348,7 @@ pub(crate) enum Op {
     Blocks {
         path: String,
         #[serde(default)]
-        root: Option<String>,
+        name: Option<String>,
         block: u64,
         #[serde(default)]
         length: Option<u64>,
@@ -357,7 +356,7 @@ pub(crate) enum Op {
     Get {
         path: String,
         #[serde(default)]
-        root: Option<String>,
+        name: Option<String>,
         #[serde(default)]
         offset: u64,
         #[serde(default)]
@@ -370,7 +369,7 @@ pub(crate) enum Op {
     GetRanges {
         path: String,
         #[serde(default)]
-        root: Option<String>,
+        name: Option<String>,
         ranges: Vec<ByteRange>,
     },
     /// A sender's `offset` is not read: what is on disk decides where it starts. `mtime`, the
@@ -379,7 +378,7 @@ pub(crate) enum Op {
     Put {
         path: String,
         #[serde(default)]
-        root: Option<String>,
+        name: Option<String>,
         size: u64,
         hash: String,
         #[serde(default)]
@@ -395,7 +394,7 @@ pub(crate) enum Op {
     Patch {
         path: String,
         #[serde(default)]
-        root: Option<String>,
+        name: Option<String>,
         size: u64,
         hash: String,
         ranges: Vec<ByteRange>,
@@ -517,21 +516,6 @@ pub(crate) enum ProbeWriteAction {
 }
 
 impl Op {
-    /// The tree that the file the operation is about belongs to, that file, and what is done to it.
-    fn in_tree(&self) -> Option<(&str, &str, Access)> {
-        let (root, path, access) = match self {
-            Op::Stat { root, path, .. }
-            | Op::Blocks { root, path, .. }
-            | Op::Get { root, path, .. }
-            | Op::GetRanges { root, path, .. } => (root, path, Access::Read),
-            Op::Put { root, path, .. } | Op::Patch { root, path, .. } => {
-                (root, path, Access::Write)
-            }
-            _ => return None,
-        };
-        Some((root.as_deref()?, path, access))
-    }
-
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Op::Manifest { .. } => "manifest",
@@ -1481,7 +1465,10 @@ fn serve_keep_open_gets_with_source<W: Write>(
             &ActsAs::new(pinned, header.as_principal.as_deref(), &principal),
             &grant,
             options,
-            &path,
+            At {
+                path: &path,
+                name: None,
+            },
             Part::From(offset, length),
             true,
             Some(&watchdog),
@@ -1853,6 +1840,18 @@ const RANGES_AT: [&str; 2] = ["/ranges", "/request/ranges"];
 /// Refuses stream operations or move-only `delete` options disabled in this build (when the
 /// `move-between-places` feature is off), matching direct and relayed requests identically.
 pub(crate) fn validate_op_enabled(op: &Op) -> Result<(), ErrorBody> {
+    // The log of a pipe that stays open is kept by path.
+    if let Op::Get {
+        name: Some(_),
+        keep_open: true,
+        ..
+    } = op
+    {
+        return Err(ErrorBody::new(
+            ErrorCode::InvalidArgs,
+            "A persistent keep_open get takes no name.",
+        ));
+    }
     #[cfg(not(feature = "move-between-places"))]
     if let Op::Delete {
         dry_run,
@@ -1875,8 +1874,6 @@ pub(crate) fn validate_op_enabled(op: &Op) -> Result<(), ErrorBody> {
                 .to_owned(),
         ));
     }
-    #[cfg(feature = "move-between-places")]
-    let _ = op;
     Ok(())
 }
 
@@ -1922,12 +1919,6 @@ fn authorise(
     };
     policy
         .authorize(&principal, &spec, &host.paths)
-        .and_then(|grant| {
-            if let Some((root, path, access)) = header.op.in_tree() {
-                check_in_tree(&grant, root, path, access)?;
-            }
-            Ok(grant)
-        })
         .map_err(|error| (Some(principal), error))
 }
 
@@ -2450,6 +2441,10 @@ fn run<R: Read + Send + 'static, W: Write>(
     let acts_as = &ActsAs::new(pinned, as_principal, grant.principal());
     let pairing_id = options.pairing_id.as_deref();
     let abort_on_revoke = options.abort_on_revoke.clone();
+    fn at<'a>(path: &'a str, name: &'a Option<String>) -> At<'a> {
+        let name = name.as_deref();
+        At { path, name }
+    }
     match op {
         Op::Manifest {
             root,
@@ -2458,18 +2453,18 @@ fn run<R: Read + Send + 'static, W: Write>(
         } => list(host, grant, &root, checksum, exclude, output),
         Op::Stat {
             path,
+            name,
             checksum,
             if_size,
             if_hash,
             blocks,
-            ..
         } => stat(
             host,
             config,
             acts_as,
             options,
             grant,
-            &path,
+            at(&path, &name),
             checksum,
             if_size,
             if_hash.as_deref(),
@@ -2478,14 +2473,23 @@ fn run<R: Read + Send + 'static, W: Write>(
         ),
         Op::Blocks {
             path,
+            name,
             block,
             length,
-            ..
         } => blocks(
-            host, config, acts_as, options, grant, &path, block, length, output,
+            host,
+            config,
+            acts_as,
+            options,
+            grant,
+            at(&path, &name),
+            block,
+            length,
+            output,
         ),
         Op::Get {
             path,
+            name,
             offset,
             length,
             ..
@@ -2495,20 +2499,20 @@ fn run<R: Read + Send + 'static, W: Write>(
             acts_as,
             grant,
             options,
-            &path,
+            at(&path, &name),
             Part::From(offset, length),
             false,
             None,
             output,
         )
         .map(|_| ()),
-        Op::GetRanges { path, ranges, .. } => get_range_framed(
+        Op::GetRanges { path, name, ranges } => get_range_framed(
             host,
             config,
             acts_as,
             grant,
             options,
-            &path,
+            at(&path, &name),
             Part::Ranges(ranges),
             false,
             None,
@@ -2517,19 +2521,31 @@ fn run<R: Read + Send + 'static, W: Write>(
         .map(|_| ()),
         Op::Put {
             path,
-            root,
+            name,
             size,
             hash,
             mode,
             mtime,
             if_exists,
         } => put(
-            host, config, acts_as, grant, options, &path, root, size, &hash, mode, mtime,
-            if_exists, None, input, output,
+            host,
+            config,
+            acts_as,
+            grant,
+            options,
+            at(&path, &name),
+            size,
+            &hash,
+            mode,
+            mtime,
+            if_exists,
+            None,
+            input,
+            output,
         ),
         Op::Patch {
             path,
-            root,
+            name,
             size,
             hash,
             ranges,
@@ -2542,8 +2558,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             acts_as,
             grant,
             options,
-            &path,
-            root,
+            at(&path, &name),
             size,
             &hash,
             mode,
@@ -2752,7 +2767,7 @@ fn stat<W: Write>(
     acts_as: &ActsAs,
     options: &StreamServeOptions,
     grant: &Grant,
-    path: &str,
+    at: At<'_>,
     checksum: bool,
     if_size: Option<u64>,
     if_hash: Option<&str>,
@@ -2762,8 +2777,11 @@ fn stat<W: Write>(
     // The partial file a `put` to this path would continue sits beside the path as given, a link
     // kept as a link, and is only looked at when it may be read itself and matches the expected
     // source size and hash. Sidecar metadata/locks live in the node's state directory.
-    let given = grant.check_path(path, Access::Read)?;
-    let asked_for = path;
+    let path = at.check(grant, Access::Read)?;
+    let given = match at.name {
+        Some(_) => path.clone(),
+        None => grant.check_path(at.path, Access::Read)?,
+    };
     let state_dir = host.paths.state_dir();
     let is_symlink = fs::symlink_metadata(&given).is_ok_and(|meta| meta.file_type().is_symlink());
     let expected_hash = if_hash.and_then(|s| s.parse::<Hash>().ok());
@@ -2783,7 +2801,6 @@ fn stat<W: Write>(
             })
             .filter(|len| *len > 0)
     };
-    let path = resolve_root(grant, path, Access::Read)?;
     let resolved_path = Some(path.to_string_lossy().into_owned());
     let parent_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     let parent_id = parent_dir.and_then(|p| file_identity(p).ok());
@@ -2900,9 +2917,7 @@ fn stat<W: Write>(
         }
     };
     if answer.blocks.is_some() {
-        reply_with_blocks(
-            host, config, acts_as, options, asked_for, path, output, &answer,
-        )
+        reply_with_blocks(host, config, acts_as, options, at, path, output, &answer)
     } else {
         reply(output, &answer)
     }
@@ -2964,12 +2979,12 @@ fn blocks<W: Write>(
     acts_as: &ActsAs,
     options: &StreamServeOptions,
     grant: &Grant,
-    path: &str,
+    at: At<'_>,
     block: u64,
     length: Option<u64>,
     output: &mut W,
 ) -> Result<(), Failure> {
-    let checked = grant.check_path(path, Access::Read)?;
+    let checked = at.check(grant, Access::Read)?;
     check_block_len(block)?;
     let length = length.unwrap_or(u64::MAX);
     let read = busy(output, || FileBlocks::read(&checked, block, length))?.map_err(xfer_error)?;
@@ -2979,12 +2994,10 @@ fn blocks<W: Write>(
         block,
         hashes: read.hashes,
     };
-    reply_with_blocks(
-        host, config, acts_as, options, path, checked, output, &answer,
-    )
+    reply_with_blocks(host, config, acts_as, options, at, checked, output, &answer)
 }
 
-/// Answers with the hashes of blocks of `path`, which `raw_path` was resolved to. That can be some
+/// Answers with the hashes of blocks of `path`, which is where `at` was found. That can be some
 /// megabytes, so as with the bytes of a `get` the right to read is looked at again first, and for as
 /// long as it takes to send them.
 #[allow(clippy::too_many_arguments)]
@@ -2993,13 +3006,13 @@ fn reply_with_blocks<W: Write>(
     config: &Arc<ConfigStore>,
     acts_as: &ActsAs,
     options: &StreamServeOptions,
-    raw_path: &str,
+    at: At<'_>,
     path: PathBuf,
     output: &mut W,
     answer: &impl Serialize,
 ) -> Result<(), Failure> {
     let pairing_id = options.pairing_id.as_deref();
-    recheck_get_access(host, config, acts_as, pairing_id, raw_path)?;
+    recheck_get_access(host, config, acts_as, pairing_id, at)?;
     let check = StreamAuthCheck::with_config(
         host,
         Arc::clone(config),
@@ -3040,13 +3053,13 @@ fn get_range_framed<W: Write>(
     acts_as: &ActsAs,
     grant: &Grant,
     options: &StreamServeOptions,
-    raw_path: &str,
+    at: At<'_>,
     part: Part,
     keep_open: bool,
     shared_watchdog: Option<&RevokeWatchdog>,
     output: &mut BufWriter<W>,
 ) -> Result<u64, Failure> {
-    let checked_path = grant.check_path(raw_path, Access::Read)?;
+    let checked_path = at.check(grant, Access::Read)?;
     let source = match part {
         Part::Ranges(ranges) => legion_xfer::open_get_ranges(&checked_path, ranges),
         Part::From(offset, length) => legion_xfer::open_get_range(&checked_path, offset, length),
@@ -3116,13 +3129,7 @@ fn get_range_framed<W: Write>(
             }
             last_checked_bytes = written;
             last_checked_at = Instant::now();
-            recheck_get_access(
-                host,
-                config,
-                acts_as,
-                options.pairing_id.as_deref(),
-                raw_path,
-            )
+            recheck_get_access(host, config, acts_as, options.pairing_id.as_deref(), at)
         })
         .map_err(|err| {
             if let Some(denied) = check.take_denied() {
@@ -3144,7 +3151,7 @@ fn recheck_get_access(
     config: &ConfigStore,
     acts_as: &ActsAs,
     pairing_id: Option<&str>,
-    raw_path: &str,
+    at: At<'_>,
 ) -> Result<(), ErrorBody> {
     if let Some(pid) = pairing_id {
         check_pairing_not_revoked(config, pid)?;
@@ -3158,8 +3165,7 @@ fn recheck_get_access(
         input_schema: json!({"type": "object"}),
     };
     let grant = policy.authorize(principal, &spec, &host.paths)?;
-    let _ = grant.check_path(raw_path, Access::Read)?;
-    Ok(())
+    at.check(&grant, Access::Read).map(drop)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3169,8 +3175,7 @@ fn put<R: Read + Send + 'static, W: Write>(
     acts_as: &ActsAs,
     grant: &Grant,
     options: &StreamServeOptions,
-    path: &str,
-    root: Option<String>,
+    at: At<'_>,
     size: u64,
     hash: &str,
     mode: Option<u32>,
@@ -3180,7 +3185,7 @@ fn put<R: Read + Send + 'static, W: Write>(
     input: &mut Option<BufReader<R>>,
     output: &mut BufWriter<W>,
 ) -> Result<(), Failure> {
-    let target = grant.check_path(path, Access::Write)?;
+    let target = at.check(grant, Access::Write)?;
     legion_tools::fs::check_not_protected_tree(grant, &target)?;
     grant.check_create(&target, CreateKind::File, true)?;
     let state_dir = host.paths.state_dir().to_path_buf();
@@ -3289,7 +3294,7 @@ fn put<R: Read + Send + 'static, W: Write>(
     let grant_for_check = grant.clone();
     let check_for_feed = check.clone();
     let asked_for = target.clone();
-    let in_tree = root.map(|root| (root, path.to_owned()));
+    let in_tree = at.name.is_some();
     let expected = match ranges {
         Some(ranges) => ranges_len(&ranges_from(ranges, offset)),
         None => size - offset,
@@ -3322,13 +3327,11 @@ fn put<R: Read + Send + 'static, W: Write>(
                     .and_then(|checked| {
                         legion_tools::fs::check_not_protected_tree(&grant_for_check, &checked)?;
                         grant_for_check.check_create(&checked, CreateKind::File, true)?;
-                        // A link may have got on the way since.
-                        match &in_tree {
-                            Some((root, path)) => {
-                                check_in_tree(&grant_for_check, root, path, Access::Write)
-                            }
-                            None => Ok(()),
+                        // A link that got on the way since leads elsewhere.
+                        if in_tree && checked != candidate {
+                            return Err(out_of_tree(candidate));
                         }
+                        Ok(())
                     })
                 {
                     policy_err = Some(err);
@@ -5690,39 +5693,68 @@ fn named(grant: &Grant, root: &Path, name: &str, access: Access) -> Result<PathB
         .map_err(|error| Named::Refused(error.message))
 }
 
-/// Holds the file `path` of the tree `root` to what an archive of the tree holds a name to, on top of
-/// the right to the path: `pack` follows no link on the way to what it reads, and `unpack` none that
-/// leads out of the tree. A file may be looked at long after the tree was listed.
-fn check_in_tree(grant: &Grant, root: &str, path: &str, access: Access) -> Result<(), ErrorBody> {
-    grant.check_path(path, access)?;
-    let separators = ['/', '\\'];
-    let name = path
-        .strip_prefix(root)
-        .and_then(|rest| {
-            rest.strip_prefix(separators)
-                .or_else(|| root.ends_with(separators).then_some(rest))
-        })
-        .ok_or_else(|| {
+/// What an operation on a single file is about: `path`, or the file `name` of the tree `path`. Only the
+/// node itself knows how the two are joined on its system.
+///
+/// On top of the right to the path, a `name` is held to what an archive of the tree is, as the file may
+/// be looked at long after the tree was listed: like `pack`, reading follows no link below the tree, and
+/// like `unpack`, writing none that leads out of it.
+#[derive(Clone, Copy)]
+struct At<'a> {
+    path: &'a str,
+    name: Option<&'a str>,
+}
+
+impl At<'_> {
+    /// Checks the right to the file and says where it is. Whoever checks the `name` again finds what is
+    /// there then, so the work is done with this path.
+    fn check(self, grant: &Grant, access: Access) -> Result<PathBuf, ErrorBody> {
+        let Some(name) = self.name else {
+            return match access {
+                Access::Read => resolve_root(grant, self.path, access),
+                Access::Write => grant.check_path(self.path, access),
+            };
+        };
+        let root = resolve_root(grant, self.path, access)?;
+        let refused = |reason: &str| {
             ErrorBody::new(
-                ErrorCode::InvalidArgs,
-                format!("{path} is not written as a file of the tree {root}."),
-            )
-        })?;
-    let root = resolve_root(grant, root, access)?;
-    match access {
-        Access::Read => match named(grant, &root, name, access) {
-            Ok(_) => Ok(()),
-            Err(Named::Missing) => Err(ErrorBody::new(
-                ErrorCode::NotFound,
-                format!("{path} does not exist."),
-            )),
-            Err(Named::Refused(reason)) => Err(ErrorBody::new(
                 ErrorCode::Conflict,
-                format!("{path} cannot be read as a file of its tree: {reason}."),
-            )),
-        },
-        Access::Write => legion_xfer::check_unpack_name(&root, name).map_err(xfer_error),
+                format!("{name} in {} cannot be read: {reason}.", root.display()),
+            )
+        };
+        let path = match access {
+            Access::Read => named(grant, &root, name, access).map_err(|error| match error {
+                Named::Missing => ErrorBody::new(
+                    ErrorCode::NotFound,
+                    format!("{name} does not exist in {}.", root.display()),
+                ),
+                Named::Refused(reason) => refused(&reason),
+            })?,
+            Access::Write => {
+                let path = resolve_relative_path(&root, name).map_err(xfer_error)?;
+                grant.check_path(path, access)?
+            }
+        };
+        if access == Access::Read && path.is_symlink() {
+            return Err(refused("it is a symbolic link, which is never followed"));
+        }
+        let real_root =
+            dunce::canonicalize(&root).map_err(|error| io_error("look at", &root, &error))?;
+        if !path.starts_with(real_root) {
+            return Err(out_of_tree(&path));
+        }
+        Ok(path)
     }
+}
+
+fn out_of_tree(path: &Path) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Conflict,
+        format!(
+            "{} cannot be used as a file of its tree: a symbolic link on the way leads elsewhere.",
+            path.display()
+        ),
+    )
 }
 
 /// A relative name under `root`, validated as a transfer path and checked for creating or
@@ -7366,7 +7398,10 @@ mod tests {
                 &Arc::new(ConfigStore::new(paths.config_dir())),
                 &ActsAs::new(Some("reader"), None, "reader"),
                 &StreamServeOptions::default(),
-                file.to_str().unwrap(),
+                At {
+                    path: file.to_str().unwrap(),
+                    name: None,
+                },
                 file.clone(),
                 &mut caller,
                 &answer,

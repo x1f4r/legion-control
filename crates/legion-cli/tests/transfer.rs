@@ -58,6 +58,16 @@ fn main() -> ExitCode {
             "changed_blocks_in_a_tree_never_go_through_a_link",
             changed_blocks_in_a_tree_never_go_through_a_link,
         ),
+        #[cfg(unix)]
+        (
+            "a_file_of_a_tree_that_becomes_a_link_is_not_followed",
+            a_file_of_a_tree_that_becomes_a_link_is_not_followed,
+        ),
+        #[cfg(unix)]
+        (
+            "a_tree_whose_name_ends_in_a_backslash_is_not_taken_for_another",
+            a_tree_whose_name_ends_in_a_backslash_is_not_taken_for_another,
+        ),
         (
             "a_tree_is_whole_whatever_becomes_of_its_changed_blocks",
             a_tree_is_whole_whatever_becomes_of_its_changed_blocks,
@@ -888,6 +898,13 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
         op => op,
     }
     .to_owned();
+    // The single file an operation is about, which can be one of a tree.
+    let file = [&header["path"], &header["name"]]
+        .iter()
+        .filter_map(|part| part.as_str())
+        .collect::<Vec<_>>()
+        .join("/");
+    let file = file.trim_start_matches("~/");
     match (behaviour, op.as_str()) {
         // Packs more than it was asked for: files it never listed.
         ("extra-entries", "pack") => header["names"] = json!(["readme.txt", ".env", "other.txt"]),
@@ -935,15 +952,19 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
         }
         // The file about to be replaced is edited in place, once its blocks were compared.
         ("old-file-changes", "patch") => {
-            let path = home.join(header["path"].as_str().unwrap().trim_start_matches("~/"));
-            let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .open(home.join(file))
+                .unwrap();
             file.seek(SeekFrom::Start(5 * 1024 * 1024)).unwrap();
             file.write_all(b"somebody else's").unwrap();
         }
         // So it is here, and then the input ends before the block that is sent.
         ("old-file-changes-and-stops", "patch") => {
-            let path = home.join(header["path"].as_str().unwrap().trim_start_matches("~/"));
-            let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .open(home.join(file))
+                .unwrap();
             file.seek(SeekFrom::Start(700_000)).unwrap();
             file.write_all(b"somebody else's").unwrap();
             let mut child = command
@@ -987,10 +1008,15 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
         // The directory of its file moves out of the tree, and leaves a link, when `behaviour` ends
         // with this operation.
         #[cfg(unix)]
-        _ if header["path"] == "~/d/sub/f"
-            && behaviour.strip_prefix("moves-away-at ") == Some(&op) =>
-        {
+        _ if file == "d/sub/f" && behaviour.strip_prefix("moves-away-at ") == Some(&op) => {
             move_away(home);
+        }
+        // So does the file itself.
+        #[cfg(unix)]
+        _ if file == "d/sub/f" && behaviour.strip_prefix("becomes-a-link-at ") == Some(&op) => {
+            fs::create_dir(home.join("moved")).unwrap();
+            fs::rename(home.join(file), home.join("moved/f")).unwrap();
+            std::os::unix::fs::symlink(home.join("moved/f"), home.join(file)).unwrap();
         }
         // So it does here, once the file is open and before any of it arrives.
         #[cfg(unix)]
@@ -1021,15 +1047,30 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
             header["if_exists"] = json!("skip");
             header.as_object_mut().unwrap().remove("ranges");
         }
+        // Takes its file, and does not say that this went well.
+        ("says-not-ok", "put" | "patch") => {
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut child_in = child.stdin.take().unwrap();
+            writeln!(child_in, "{header}").unwrap();
+            std::thread::spawn(move || std::io::copy(&mut input, &mut child_in));
+            for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+                println!("{}", line.unwrap().replace("\"ok\":true", "\"ok\":false"));
+            }
+            return exit_of(child.wait().unwrap());
+        }
         // Its file is another one of the same size, or a longer one, than when it was listed.
-        ("edited-after-listing", "stat with blocks") if header["path"] == "~/d/f" => {
+        ("edited-after-listing", "stat with blocks") if file == "d/f" => {
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .open(home.join("d/f"))
                 .unwrap();
             file.write_all(b"somebody else's").unwrap();
         }
-        ("grown-after-listing", "stat with blocks") if header["path"] == "~/d/f" => {
+        ("grown-after-listing", "stat with blocks") if file == "d/f" => {
             let mut file = fs::OpenOptions::new()
                 .append(true)
                 .open(home.join("d/f"))
@@ -1049,8 +1090,10 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
         }
         // A block of its file that is to be sent is edited in place once the blocks were compared.
         ("source-changes", "get_ranges") => {
-            let path = home.join(header["path"].as_str().unwrap().trim_start_matches("~/"));
-            let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .open(home.join(file))
+                .unwrap();
             file.seek(SeekFrom::Start(5_000_000)).unwrap();
             file.write_all(b"somebody else's").unwrap();
         }
@@ -1077,7 +1120,7 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
         ("blocks-unreachable", "stat with blocks")
         | ("files-unreachable", "stat with blocks" | "stat")
         | ("patch-timeout" | "patch-cancelled", "patch")
-            if header["path"] != "~/d" =>
+            if file != "d" =>
         {
             let code = behaviour.rsplit('-').next().unwrap();
             println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
@@ -1807,8 +1850,8 @@ fn an_interrupted_file_resumes_where_it_stopped() {
 }
 
 const BLOCK: usize = 64 * 1024;
-/// Big enough for its blocks to be compared, and not a whole number of them.
-const BIG: usize = 10 * 1024 * 1024 + 1000;
+/// Big enough for its blocks to be compared in a tree too, and not a whole number of them.
+const BIG: usize = 40 * 1024 * 1024 + 1000;
 
 /// What a directory holds, which shows a partial or temporary file left behind.
 fn names_in(dir: &Path) -> Vec<String> {
@@ -2074,9 +2117,9 @@ fn only_the_changed_blocks_of_big_files_in_a_tree_are_sent() {
     let audit = stream_lines(&pi);
     for tool in ["stream.stat", "stream.get_ranges", "stream.patch"] {
         assert!(
-            audit
-                .iter()
-                .any(|line| line["tool"] == tool && line["args"]["path"] == "~/d/a/edited.bin"),
+            audit.iter().any(|line| line["tool"] == tool
+                && line["args"]["path"] == "~/d"
+                && line["args"]["name"] == "a/edited.bin"),
             "{tool}: {audit:?}"
         );
     }
@@ -2128,7 +2171,7 @@ fn changed_blocks_in_a_tree_never_go_through_a_link() {
     new[5_000_000] ^= 1;
     let hash = legion_xfer::hash::hash_bytes(&new);
     // With so much of it there already the rest is sent as it is, without ranges.
-    let most = 4 * 1024 * 1024;
+    let most = 33 * 1024 * 1024;
     for (to_pi, behaviour, resumed) in [
         (true, "moves-away-at stat with blocks", false),
         (true, "moves-away-at patch", false),
@@ -2194,6 +2237,7 @@ fn a_tree_is_whole_whatever_becomes_of_its_changed_blocks() {
         ("files-unreachable", all),
         ("patch-too-slow", all + names.len() * BLOCK),
         ("keeps-old-file", all),
+        ("says-not-ok", all + names.len() * BLOCK),
     ] {
         let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
         for name in names {
@@ -2215,12 +2259,15 @@ fn a_tree_is_whole_whatever_becomes_of_its_changed_blocks() {
         }
     }
 
-    // A single file that an end says it kept has not arrived either.
-    let (laptop, pi) = big_file_nodes("evil", vec!["keeps-old-file".to_owned()]);
-    fs::write(laptop.home().join("d/f"), &new).unwrap();
-    fs::write(pi.home().join("d/f"), &old).unwrap();
-    let args = json!({"from": "~/d/f", "to": "pi:~/d/f"});
-    assert_eq!(refused(&transfer(&laptop, args, &[]))["code"], "conflict");
+    // Nor has a single file arrived that an end says it kept, or did not say went well.
+    for behaviour in ["keeps-old-file", "says-not-ok"] {
+        let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
+        fs::write(laptop.home().join("d/f"), &new).unwrap();
+        fs::write(pi.home().join("d/f"), &old).unwrap();
+        let args = json!({"from": "~/d/f", "to": "pi:~/d/f"});
+        let error = refused(&transfer(&laptop, args, &[]));
+        assert_eq!(error["code"], "conflict", "{behaviour}");
+    }
 
     // One that is no longer as it was listed is refused, as it is in an archive.
     for (behaviour, checksum) in [
@@ -2255,6 +2302,90 @@ fn a_tree_is_whole_whatever_becomes_of_its_changed_blocks() {
     let report = ok(&transfer(&laptop, args, &[]));
     assert_eq!(report["bytes_sent"], BLOCK, "{report}");
     assert!(fs::read(pi.home().join("d/f")).unwrap() == new);
+}
+
+/// The file itself can become a link at any of these moments, too. What that leads to is not the
+/// tree's: it is neither read as the source nor as the old version of a file.
+#[cfg(unix)]
+fn a_file_of_a_tree_that_becomes_a_link_is_not_followed() {
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    new[5_000_000] ^= 1;
+    let hash = legion_xfer::hash::hash_bytes(&new);
+    for (to_pi, op, resumed) in [
+        (true, "stat with blocks", false),
+        (true, "patch", false),
+        (true, "put", true),
+        (false, "stat with blocks", false),
+        (false, "get_ranges", false),
+        (false, "get", true),
+    ] {
+        let case = format!("{op}, to pi: {to_pi}, resumed: {resumed}");
+        let (laptop, pi) = big_file_nodes("evil", vec![format!("becomes-a-link-at {op}")]);
+        let (source, target, from, to) = match to_pi {
+            true => (&laptop, &pi, "~/d", "pi:~/d"),
+            false => (&pi, &laptop, "pi:~/d", "~/d"),
+        };
+        for (home, content) in [(source, &new), (target, &old)] {
+            fs::create_dir(home.home().join("d/sub")).unwrap();
+            fs::write(home.home().join("d/sub/f"), content).unwrap();
+        }
+        set_time(&target.home().join("d/sub/f"), 1);
+        if resumed {
+            leave_part(target, "d/sub/f", &new[..33 * 1024 * 1024], BIG, hash);
+        }
+        let run = transfer(&laptop, json!({"from": from, "to": to}), &[]);
+        let arrived = target.home().join("d/sub/f");
+        if to_pi {
+            // The link is replaced, as by an archive.
+            assert_eq!(ok(&run)["files_sent"], 1, "{case}");
+            assert!(fs::symlink_metadata(&arrived).unwrap().is_file(), "{case}");
+            assert!(fs::read(&arrived).unwrap() == new, "{case}");
+            assert!(
+                fs::read(pi.home().join("moved/f")).unwrap() == old,
+                "{case}"
+            );
+        } else {
+            // An archive has a link for it then, which is not what was listed.
+            refused(&run);
+            assert!(fs::read(&arrived).unwrap() == old, "{case}");
+        }
+    }
+}
+
+/// On Unix a backslash is a character like any other, also at the end of the name of a tree.
+#[cfg(unix)]
+fn a_tree_whose_name_ends_in_a_backslash_is_not_taken_for_another() {
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    new[5_000_000] ^= 1;
+    let (laptop, pi) = big_file_nodes("node", vec![]);
+    for (source, target, from, to) in [
+        (&laptop, &pi, r"~/d/t\", r"pi:~/d/t\"),
+        (&pi, &laptop, r"pi:~/d/t\", r"~/d/t\"),
+    ] {
+        for (home, content) in [(source, &new), (target, &old)] {
+            let dir = home.home().join("d");
+            fs::create_dir_all(dir.join(r"t\")).unwrap();
+            fs::write(dir.join(r"t\/f"), content).unwrap();
+            // What the two together are when the backslash is taken for a separator.
+            fs::write(dir.join(r"t\f"), b"another file").unwrap();
+            fs::create_dir_all(dir.join("t")).unwrap();
+            fs::write(dir.join("t/f"), b"another file").unwrap();
+        }
+        set_time(&target.home().join(r"d/t\/f"), 1);
+        let report = ok(&transfer(&laptop, json!({"from": from, "to": to}), &[]));
+        assert_eq!(report["bytes_sent"], BLOCK, "{from}: {report}");
+        let dir = target.home().join("d");
+        assert!(fs::read(dir.join(r"t\/f")).unwrap() == new, "{from}");
+        for other in [r"t\f", "t/f"] {
+            assert_eq!(
+                fs::read(dir.join(other)).unwrap(),
+                b"another file",
+                "{from}"
+            );
+        }
+    }
 }
 
 /// Every file compared costs connections and two readings, for nothing where all are written anew.
@@ -2426,11 +2557,12 @@ fn a_big_file_is_sent_whole_where_its_blocks_cannot_be_used() {
     }
 
     // A small file, a file within one machine, and a link, which is replaced and not followed.
-    fs::write(&here, &new[..BIG / 2]).unwrap();
-    fs::write(&there, &old[..BIG / 2]).unwrap();
+    let size = 5 * 1024 * 1024;
+    fs::write(&here, &new[..size]).unwrap();
+    fs::write(&there, &old[..size]).unwrap();
     let small = ok(&rpc.transfer(args("replace")));
-    assert_eq!(small["bytes_sent"], BIG / 2, "{small}");
-    assert!(fs::read(&there).unwrap() == new[..BIG / 2]);
+    assert_eq!(small["bytes_sent"], size, "{small}");
+    assert!(fs::read(&there).unwrap() == new[..size]);
     fs::write(&here, &new).unwrap();
     fs::write(laptop.home().join("d/copy"), &old).unwrap();
     let local = ok(&rpc.transfer(json!({"from": "~/d/f", "to": "~/d/copy"})));

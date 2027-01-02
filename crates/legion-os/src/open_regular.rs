@@ -33,14 +33,13 @@ pub enum OpenRegularError {
 /// Safely opens `path` for reading without ever blocking on a FIFO or acquiring a controlling
 /// terminal, verifying on the open handle that it refers to a regular file.
 pub fn open_regular_read(path: &Path) -> std::result::Result<(File, Metadata), OpenRegularError> {
-    platform::open_regular_read_impl(path)
+    platform::open(path, true)
 }
 
 /// Like [`open_regular_read`], but also refuses a symlink in the final path component
 /// at open time. The caller is responsible for the parent directories.
-#[cfg(unix)]
 pub fn open_regular_read_nofollow(path: &Path) -> Result<(File, Metadata), OpenRegularError> {
-    platform::open_unix(path, false)
+    platform::open(path, false)
 }
 
 #[cfg(unix)]
@@ -78,16 +77,7 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn open_regular_read_impl(
-        path: &Path,
-    ) -> std::result::Result<(File, Metadata), OpenRegularError> {
-        open_unix(path, true)
-    }
-
-    pub(super) fn open_unix(
-        path: &Path,
-        follow: bool,
-    ) -> Result<(File, Metadata), OpenRegularError> {
+    pub(super) fn open(path: &Path, follow: bool) -> Result<(File, Metadata), OpenRegularError> {
         let flags = libc::O_NONBLOCK | libc::O_NOCTTY | if follow { 0 } else { libc::O_NOFOLLOW };
         let mut attempt = 0usize;
         let file = loop {
@@ -163,27 +153,43 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use std::fs::{File, Metadata, OpenOptions};
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
 
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_TYPE_DISK, GetFileType,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType,
     };
 
     use super::OpenRegularError;
 
-    pub(super) fn open_regular_read_impl(
-        path: &Path,
-    ) -> std::result::Result<(File, Metadata), OpenRegularError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-            .open(path)
-            .map_err(OpenRegularError::Io)?;
+    pub(super) fn open(path: &Path, follow: bool) -> Result<(File, Metadata), OpenRegularError> {
+        let open = |flags: u32| {
+            OpenOptions::new()
+                .read(true)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | flags)
+                .open(path)
+                .map_err(OpenRegularError::Io)
+        };
+        let file = if follow {
+            open(0)?
+        } else {
+            let itself = open(FILE_FLAG_OPEN_REPARSE_POINT.0)?;
+            let meta = itself.metadata().map_err(OpenRegularError::Io)?;
+            if meta.is_symlink() {
+                return Err(OpenRegularError::NotRegularFile);
+            }
+            // A file that is kept in the cloud, or deduplicated, is a reparse point as well, and its
+            // content is only there when it is opened like any other.
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+                itself
+            } else {
+                open(0)?
+            }
+        };
 
         // SAFETY: `file.as_raw_handle()` is a valid open Win32 file handle borrowed from `file`.
         #[allow(unsafe_code)]
@@ -211,9 +217,10 @@ mod platform {
 
     use super::OpenRegularError;
 
-    pub(super) fn open_regular_read_impl(
-        path: &Path,
-    ) -> std::result::Result<(File, Metadata), OpenRegularError> {
+    pub(super) fn open(path: &Path, follow: bool) -> Result<(File, Metadata), OpenRegularError> {
+        if !follow && path.is_symlink() {
+            return Err(OpenRegularError::NotRegularFile);
+        }
         let file = File::open(path).map_err(OpenRegularError::Io)?;
         let meta = file.metadata().map_err(OpenRegularError::Io)?;
         if meta.is_dir() {
@@ -265,6 +272,26 @@ mod tests {
             open_regular_read_nofollow(&link),
             Err(OpenRegularError::NotRegularFile)
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_opt_in_open_refuses_a_symlink_to_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, link) = (dir.path().join("regular"), dir.path().join("alias"));
+        fs::write(&target, b"example").unwrap();
+        let (mut file, _) = open_regular_read_nofollow(&target).unwrap();
+        let mut read = Vec::new();
+        file.read_to_end(&mut read).unwrap();
+        assert_eq!(read, b"example");
+        // Not every account may make one.
+        if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+            assert!(open_regular_read(&link).is_ok());
+            assert!(matches!(
+                open_regular_read_nofollow(&link),
+                Err(OpenRegularError::NotRegularFile)
+            ));
+        }
     }
 
     #[cfg(unix)]

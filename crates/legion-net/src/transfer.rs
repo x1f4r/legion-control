@@ -451,8 +451,9 @@ struct End {
     /// The machine it is on: as the caller named it, or this node's name.
     machine: String,
     path: String,
-    /// The tree the path is a file of, when it is sent by itself. Only for nodes with `blocks`.
-    root: Option<String>,
+    /// The file of the tree `path` that is meant, when it is sent by itself. Only for nodes with
+    /// `blocks`.
+    name: Option<String>,
     remote: bool,
 }
 
@@ -465,7 +466,7 @@ impl End {
         End {
             machine: self.machine.clone(),
             path,
-            root: None,
+            name: None,
             remote: self.remote,
         }
     }
@@ -473,8 +474,16 @@ impl End {
     /// The file `name` of this tree.
     fn file(&self, name: &str) -> End {
         End {
-            root: Some(self.path.clone()),
-            ..self.with_path(join(&self.path, name))
+            name: Some(name.to_owned()),
+            ..self.with_path(self.path.clone())
+        }
+    }
+
+    /// What is meant, for people.
+    fn shown(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{name} in {}", self.path),
+            None => self.path.clone(),
         }
     }
 }
@@ -485,13 +494,13 @@ fn resolve(ctx: &Ctx, text: &str) -> Result<End, ErrorBody> {
         Endpoint::Local(path) => Ok(End {
             machine: here.to_owned(),
             path,
-            root: None,
+            name: None,
             remote: false,
         }),
         Endpoint::Remote { machine, path } if machine == here => Ok(End {
             machine,
             path,
-            root: None,
+            name: None,
             remote: false,
         }),
         Endpoint::Remote { machine, path } => {
@@ -516,7 +525,7 @@ fn resolve(ctx: &Ctx, text: &str) -> Result<End, ErrorBody> {
             Ok(End {
                 machine,
                 path,
-                root: None,
+                name: None,
                 remote: true,
             })
         }
@@ -2800,12 +2809,13 @@ impl Transfer<'_> {
         // Only `skip` keeps the file that is there. After anything else this one has arrived, and what
         // comes next relies on it: its source may go, and what the source no longer has.
         let kept = done.skipped && if_exists == IfExists::Skip;
-        if !kept && (done.skipped || done.hash != hash || done.size != size) {
+        if !done.ok || (!kept && (done.skipped || done.hash != hash || done.size != size)) {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
                 format!(
                     "{} does not say that {} arrived whole.",
-                    to.machine, to.path
+                    to.machine,
+                    to.shown()
                 ),
             )
             .with_machine(to.machine.clone()));
@@ -4133,7 +4143,8 @@ fn changed(from: &End) -> ErrorBody {
         ErrorCode::Conflict,
         format!(
             "{} on {} changed while it was being sent.",
-            from.path, from.machine
+            from.shown(),
+            from.machine
         ),
     )
     .with_hint("Send it again once it stops changing.")
@@ -4411,8 +4422,8 @@ impl Conn {
         required_caps: &[&str],
     ) -> Result<Conn, ErrorBody> {
         header["protocol"] = json!(stream::STREAM_PROTOCOL);
-        if let Some(root) = &end.root {
-            header["root"] = json!(root);
+        if let Some(name) = &end.name {
+            header["name"] = json!(name);
         }
         if end.remote {
             // The other node decides whether the caller may act as this principal, as it does

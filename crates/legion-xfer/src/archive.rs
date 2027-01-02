@@ -1452,14 +1452,6 @@ fn resolve_effective_rel_path(
     Ok(effective_parts.join("/"))
 }
 
-/// Fails for a `name` under the directory `root` that an unpack into it would not write to, because
-/// of what is on the way there.
-pub fn check_unpack_name(root: &Path, name: &str) -> Result<()> {
-    let canonical_root = fs::canonicalize(root).map_err(|e| classify_io(root, e))?;
-    let (rel, segments) = parse_relative_path_bytes(name.as_bytes())?.unwrap_or_default();
-    resolve_effective_rel_path(root, &canonical_root, &segments, &rel).map(drop)
-}
-
 /// Ensures every ancestor component exists inside `canonical_root` without following any symlink
 /// that escapes `canonical_root`.
 fn ensure_safe_parent_dirs<'a>(

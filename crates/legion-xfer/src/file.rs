@@ -1738,11 +1738,12 @@ impl GetStream {
     /// clamps `length` (when given) to `size - offset`, and seeks to `offset`.
     ///
     /// Returns [`Error::BadOffset`] when `offset > size` and [`Error::Conflict`] when `path` is
-    /// not a regular file. A `length` of `Some(0)` with `offset <= size` succeeds and streams zero
-    /// bytes, allowing callers to inspect `size` and `mtime` without transferring file data.
+    /// not a regular file itself, but a link to one for instance. A `length` of `Some(0)` with
+    /// `offset <= size` succeeds and streams zero bytes, allowing callers to inspect `size` and `mtime`
+    /// without transferring file data.
     pub fn open_range(path: &Path, offset: u64, length: Option<u64>) -> Result<Self> {
         let (mut file, meta) =
-            legion_os::open_regular::open_regular_read(path).map_err(|err| match err {
+            legion_os::open_regular::open_regular_read_nofollow(path).map_err(|err| match err {
                 legion_os::open_regular::OpenRegularError::IsDirectory
                 | legion_os::open_regular::OpenRegularError::NotRegularFile => Error::Conflict {
                     path: path.to_path_buf(),
