@@ -81,8 +81,16 @@ fn main() -> ExitCode {
             a_tree_whose_name_ends_in_a_backslash_is_not_taken_for_another,
         ),
         (
-            "a_tree_is_whole_whatever_becomes_of_its_changed_blocks",
-            a_tree_is_whole_whatever_becomes_of_its_changed_blocks,
+            "a_tree_of_many_files_sends_only_their_changed_blocks",
+            a_tree_of_many_files_sends_only_their_changed_blocks,
+        ),
+        (
+            "a_tree_is_packed_where_its_first_files_cannot_be_compared",
+            a_tree_is_packed_where_its_first_files_cannot_be_compared,
+        ),
+        (
+            "a_tree_is_whole_where_its_changed_blocks_take_too_long",
+            a_tree_is_whole_where_its_changed_blocks_take_too_long,
         ),
         (
             "a_tree_is_whole_where_an_end_says_that_a_file_did_not_arrive",
@@ -3301,18 +3309,18 @@ fn changed_blocks_in_a_tree_never_go_through_a_link() {
 /// More files than are compared at once.
 const TREE: [&str; 9] = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
 
-fn a_tree_is_whole_whatever_becomes_of_its_changed_blocks() {
-    let all = TREE.len() * BIG;
-    a_whole_tree_arrives(
-        &TREE,
-        &[
-            ("none", TREE.len() * BLOCK),
-            // The first files cannot be compared, and then nobody asks about the rest.
-            ("files-unreachable", all),
-            // All of them are tried, also after the first ones took too long.
-            ("patch-too-slow", all + TREE.len() * BLOCK),
-        ],
-    );
+fn a_tree_of_many_files_sends_only_their_changed_blocks() {
+    a_whole_tree_arrives(&TREE, &[("none", TREE.len() * BLOCK)]);
+}
+
+/// Then nobody asks about the rest either.
+fn a_tree_is_packed_where_its_first_files_cannot_be_compared() {
+    a_whole_tree_arrives(&TREE, &[("files-unreachable", TREE.len() * BIG)]);
+}
+
+/// All of them are tried, also after the first ones took too long.
+fn a_tree_is_whole_where_its_changed_blocks_take_too_long() {
+    a_whole_tree_arrives(&TREE, &[("patch-too-slow", TREE.len() * (BIG + BLOCK))]);
 }
 
 fn a_tree_is_whole_where_an_end_says_that_a_file_did_not_arrive() {
