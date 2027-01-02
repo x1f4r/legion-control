@@ -32,6 +32,74 @@
     outline-color: CanvasText !important;
   }
 
+  /* What lies above the page, and what can be pressed, ends at a line. */
+  :root :is(.sheet, .menu-box, .toast-banner, .notice) {
+    border: 1px solid CanvasText !important;
+  }
+
+  @container shell (min-width: 820px) {
+    :root .jump .jump-content {
+      border: 1px solid CanvasText !important;
+    }
+  }
+
+  :root :is(.btn, .swipe-action) {
+    border: 1px solid ButtonText !important;
+  }
+
+  /* The word makes room for the ring, of which one quarter is seen to turn. */
+  :root .btn[aria-busy="true"] {
+    color: ButtonFace !important;
+  }
+
+  :root .btn[aria-busy="true"]::after,
+  :root .pull-spinner {
+    border-color: GrayText !important;
+    border-top-color: CanvasText !important;
+  }
+
+  :root .nav a[aria-current="page"] .nav-icon {
+    background: none !important;
+  }
+
+  :root .nav a[aria-current="page"]:focus-visible .nav-icon {
+    outline-color: HighlightText !important;
+  }
+
+  /* Drawn with gradients otherwise, which the system drops. */
+  :root select {
+    appearance: auto !important;
+  }
+
+  :root input[type="search"]::-webkit-search-cancel-button {
+    appearance: auto !important;
+  }
+
+  /* Scanners need dark on white. */
+  :root .qr-box {
+    forced-color-adjust: none !important;
+  }
+
+  :root :is(.loading-row, .manage-wait) i {
+    border: 1px solid GrayText !important;
+  }
+
+  :root mark {
+    background: Highlight !important;
+    color: HighlightText !important;
+    forced-color-adjust: none !important;
+  }
+
+  :root .sheet-grip::before,
+  :root .manage-mark {
+    background: CanvasText !important;
+  }
+
+  :root .manage-mark:not(.bad) {
+    border: 1px solid CanvasText !important;
+    background: none !important;
+  }
+
   /* On, off and being asked. */
   :root .dot {
     background: CanvasText !important;
@@ -94,5 +162,9 @@
 
   :root .swatch[aria-checked="true"] {
     outline: 3px solid Highlight !important;
+  }
+
+  :root .swatch:focus-visible {
+    outline-color: CanvasText !important;
   }
 }
