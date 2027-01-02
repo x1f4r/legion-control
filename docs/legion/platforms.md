@@ -166,7 +166,7 @@ old, or closed to this device's role.
 | Ability | Screen | Tools |
 | --- | --- | --- |
 | Find and repair what is wrong | Check-up (`checkup`) | `meta.doctor`, `svc.start`, `meta.update` |
-| Bring every machine to the newest Legion | Update Legion (`update`) | `meta.update` |
+| Bring every machine to the newest Legion | Update your machines (`update`) | `meta.update` |
 | Add, edit and remove machines, and install Legion on them | Add a machine (`add-machine`) | `fleet.discover`, `fleet.add`, `fleet.install`, `fleet.ping`, `fleet.remove` |
 | Make shared settings the same | Shared settings (`sync`) | `fleet.sync` |
 | Let coding agents use Legion, each with a role | AI agents (`agents`) | `agent.*`, `config.read`, `config.write` |

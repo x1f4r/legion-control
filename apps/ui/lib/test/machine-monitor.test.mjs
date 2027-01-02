@@ -30,6 +30,8 @@ import {
   formatUsedOfTotal,
   gpuDisplayName,
   isOverviewBusy,
+  isMachineOld,
+  machineHeardAt,
   isSampleCurrent,
   isStorageAlmostFull,
   isStorageWatched,
@@ -156,7 +158,7 @@ test('state line leads with Busy above 60 percent of the processor or a graphics
   assert.equal(isOverviewBusy({ cpu: { usage_pct: 10 }, gpus: [{ utilization_pct: 65 }] }), true);
   assert.equal(formatOverviewStateLine({ uptime_s: 3 * 86400, cpu: { usage_pct: 72 } }), 'Busy, on for 3 days');
   assert.equal(formatOverviewStateLine({ uptime_s: 3 * 86400, cpu: { usage_pct: 12 } }), 'Idle, on for 3 days');
-  assert.equal(formatStaleLine(1_000_000 - 20_000, 1_000_000), 'Not answering, last update 20 s ago');
+  assert.equal(formatStaleLine(1_000_000 - 20_000, 1_000_000), 'Not answering, updated 20 s ago');
 });
 
 test('a row says one plain thing about its machine', () => {
@@ -172,6 +174,10 @@ test('a row says one plain thing about its machine', () => {
   assert.equal(say({ isLocalComputer: true }), 'This computer, idle');
   assert.equal(say({ isLocalComputer: true, name: 'This computer' }), 'Idle');
   assert.equal(say({}, { seenAt: now - 180_000 }), 'Updated 3 min ago');
+  const silent = { unanswered: true, lastSeenAt: now - 90_000 };
+  assert.equal(say(silent, { seenAt: now - 38_000 }), 'Updated 38 s ago', 'as the head beside it says');
+  assert.equal(say(silent), 'Updated 2 min ago');
+  assert.equal(say({ unanswered: true }), '');
   assert.equal(say({ reachable: false, asking: true }), 'Checking…');
   const off = { reachable: false, lastSeenAt: '2026-12-06T12:00:00Z' };
   assert.equal(say(off), '14 days ago');
@@ -185,6 +191,7 @@ test('the state beside a machine title names off, denied, waking and asking mach
   const off = { name: 'laptop', reachable: false, lastSeenAt: '2026-12-06T12:00:00Z' };
   assert.equal(formatMachineStateLine(off, now), 'Off, last on 14 days ago');
   assert.equal(formatMachineStateLine({ ...off, lastSeenAt: null }, now), 'Off');
+  assert.equal(formatMachineStateLine({ ...off, lastSeenAt: now - 5000 }, now), 'Off');
   assert.equal(formatMachineStateLine(off, now, { wakePending: true }), 'Waking…');
   assert.equal(formatMachineStateLine({ ...off, error: { code: 'denied' } }, now), 'No access');
   assert.equal(formatMachineStateLine({ ...off, asking: true }, now), 'Checking…');
@@ -760,6 +767,31 @@ test('a fleet refresh adds one sample per reply, however often it is seen', () =
   // "Only when you refresh": a figure is not old just because nothing asks.
   recordFleetLoad([{ ...fleet[0], sys: { ...sys } }], { refreshMs: 0, at: 50_000, store });
   assert.equal(isSampleCurrent(store.get('tower', 'cpu', 50_000).at(-1), 110_000), true);
+});
+
+test('a sample from an open Overview ends no wait that the refresh before it allowed', () => {
+  const store = createTraceStore();
+  store.push('tower', 'cpu', 0, 10, 180_000);
+  store.push('tower', 'cpu', 5_000, 10, 15_000);
+  const newest = store.get('tower', 'cpu').at(-1);
+  assert.equal(isSampleCurrent(newest, 180_000), true);
+  assert.equal(isSampleCurrent(newest, 180_001), false);
+});
+
+test('the figures shown of a machine are as old as its newest sample, and old once that is', () => {
+  const store = createTraceStore({ windowMs: HISTORY_WINDOW_MS });
+  const tower = { name: 'tower', reachable: true, lastSeenAt: 20_000 };
+  store.push('tower', 'cpu', 10_000, 30, 15_000);
+  assert.equal(machineHeardAt(tower, { store }), 10_000, 'an answer without figures makes them no newer');
+  assert.equal(machineHeardAt(tower, { store, freshAt: 30_000 }), 30_000);
+  assert.equal(isMachineOld(tower, 25_000, { store }), false);
+  assert.equal(isMachineOld(tower, 26_000, { store }), true);
+  assert.equal(isMachineOld({ ...tower, unanswered: true }, 11_000, { store }), true);
+
+  store.get('tower', 'cpu', 10_001 + HISTORY_WINDOW_MS); // the sample has gone by then
+  assert.equal(machineHeardAt(tower, { store }), 20_000);
+  assert.equal(isMachineOld(tower, 20_001 + HISTORY_WINDOW_MS, { store }), true, 'and is not taken for a fresh one');
+  assert.equal(isMachineOld({ name: 'pi', reachable: true, lastSeenAt: null }, 1e9, { store }), false);
 });
 
 // ── Polling ───────────────────────────────────────────────────────────────────────────────────

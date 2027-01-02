@@ -105,7 +105,7 @@ meters, no dashes. In the wide program table a figure that is not known is an em
 
 1. **State.** "Busy, on for 3 days" (Busy when the processor or a graphics card is above
    60 percent or the machine says it is busy, otherwise Idle): under the title on a phone, above
-   the readings in the split view. Stale values say "Not answering, last update 20 s ago", and a
+   the readings in the split view. Stale values say "Not answering, updated 20 s ago", and a
    paused screen "Paused. Tap to update." ("Click" with a mouse). On a phone that line has its own
    place above the readings; in the split view it takes the place of the state. A machine that is
    off says so once in the middle of the screen, with Wake, or with why it cannot be woken.
@@ -190,15 +190,16 @@ is in front, the machine answers, and no earlier tick is outstanding.
 ## The machine list
 
 Each machine is one row: its name, one plain state ("2 things running", "Busy with agents",
-"Idle"), and with "Show the three bars on each machine" on, its processor, memory and storage in
-percent and its recent load as a line along the bottom of the row. Without them a row is the name
-and the state.
+"Idle"), and with "Show processor, memory and storage" on, those three in percent
+and its recent load as a line along the bottom of the row. Without them a row is the name and the
+state.
 
 - A row gets amber words when a reading above is amber ("Storage almost full", "Running hot",
   "Battery low", "Memory almost full"), from the `sys.info` the list already has. No extra calls. A
   disk that is 90 percent used is an amber figure, or "Storage 93%" when figures are not shown.
 - A machine being asked says "Checking…" in the place its answer will take, so an answer moves no
-  row. Figures with no fresh answer say how old they are: "Updated 3 min ago".
+  row. Figures with no fresh answer say how old they are, "Updated 3 min ago", in the row and beside
+  the name of the open machine alike.
 - Machines that are off come last, under Off: the name, when it was last on ("14 days ago"), and
   Wake where this device can wake it. After Wake it says "Waking…". A machine that refused this
   device says "No access".

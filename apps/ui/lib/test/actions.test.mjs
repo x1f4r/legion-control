@@ -60,7 +60,8 @@ test('every action the Actions page had is found by "Jump to"', () => {
     ['services tower', 'Services on tower'],
     ['projects tower', 'Projects on tower'],
     ['copy', 'Copy between machines'],
-    ['update legion', 'Update Legion'],
+    ['update legion', 'Update your machines'],
+    ['update your machines', 'Update your machines'],
     ['ping', 'Check machines'],
     ['add a machine', 'Add a machine'],
   ]) {

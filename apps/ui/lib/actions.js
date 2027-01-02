@@ -19,7 +19,7 @@ export const ACTION_DEFS = [
   { id: 'browse', title: 'Files', tool: 'fs.list', kind: 'tab', tab: 'files' },
   { id: 'copy', title: 'Copy between machines', tool: 'fs.transfer', fallbackTools: ['fs.copy'], kind: 'form', aliases: 'move send transfer files' },
   { id: 'command', title: 'Run a command', tool: 'exec.run', kind: 'tab', tab: 'command' },
-  { id: 'update', title: 'Update Legion', tool: 'meta.update', kind: 'screen', icon: 'download', home: true, aliases: 'upgrade version versions release' },
+  { id: 'update', title: 'Update your machines', tool: 'meta.update', kind: 'screen', icon: 'download', home: true, aliases: 'legion upgrade version versions release' },
   { id: 'checkup', title: 'Check-up', tool: 'meta.doctor', kind: 'screen', icon: 'check', aliases: 'doctor health problems diagnose fix' },
   { id: 'text-search', title: 'Search in files', tool: 'fs.grep', kind: 'screen', icon: 'search', aliases: 'grep find text words inside' },
   { id: 'custom-tools', title: 'Your tools', tool: 'ext.list', kind: 'screen', icon: 'star', aliases: 'custom own commands scripts saved' },
@@ -208,7 +208,7 @@ export function jumpIndex({
   setting('about', 'Updates', 'about version update release');
   if (canPair) go('pair', 'Pair a machine', 'link', { section: 'settings', page: 'connections', sub: 'pair' }, { detail: 'Settings', aliases: 'invite scan qr code' });
   if (tools.some((t) => t?.name === 'device.invite') && (!allowedSet || allowedSet.has('device.invite'))) {
-    go('invite', 'Let another device in', 'link', { section: 'settings', page: 'connections', sub: 'invite' }, { detail: 'Settings', aliases: 'invite qr code phone' });
+    go('invite', 'Let a device in', 'link', { section: 'settings', page: 'connections', sub: 'invite' }, { detail: 'Settings', aliases: 'invite another qr code phone' });
   }
   if (technical) {
     for (const t of tools) {

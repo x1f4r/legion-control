@@ -780,7 +780,7 @@ manageTest('no second token is made while the first one is on its way', {}, asyn
   await page.locator('.manage .btn.primary:enabled', { hasText: 'Make a token' }).waitFor();
 });
 
-manageTest('an update from the check-up is the one Update Legion shows', {}, async ({ page, open, button }) => {
+manageTest('an update from the check-up is the one Update your machines shows', {}, async ({ page, open, button }) => {
   await open('checkup');
   await page.evaluate(() => {
     window.__LEGION_MOCK_CALL_GATE__ = (call) =>

@@ -331,7 +331,7 @@ export function formatMachineStatusPhrase(machine, nowMs = Date.now()) {
   } else if (!machine.reachable) {
     if (machine.lastSeenAt) {
       const seen = formatRelativeTime(machine.lastSeenAt, nowMs);
-      phrase = seen ? `Last on ${seen}` : 'Off';
+      phrase = seen && seen !== 'just now' ? `Last on ${seen}` : 'Off';
     } else {
       phrase = 'Off';
     }

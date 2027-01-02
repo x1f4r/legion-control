@@ -1,4 +1,4 @@
-// Update Legion: which version every machine runs, and bringing them all to the newest.
+// Update your machines: which version every machine runs, and bringing them all to the newest.
 
 import { html, useEffect, useState } from '../../vendor/preact-htm.js';
 import { describeUpdate, isTooOld, joinNames, makeSure, summarizeVersions, unexplainedFailures } from '../../lib/manage.js';

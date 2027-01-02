@@ -118,7 +118,7 @@ function MachineListSettings({ settings, onUpdateSettings }) {
         onChange=${(refreshSeconds) => onUpdateSettings({ refreshSeconds })}
       />
       <${SwitchRow}
-        name="Show processor, memory and disk"
+        name="Show processor, memory and storage"
         checked=${settings.showMetrics}
         onChange=${(showMetrics) => onUpdateSettings({ showMetrics })}
       />

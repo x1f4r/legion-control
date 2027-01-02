@@ -230,6 +230,24 @@
   flex: 2 1 max-content;
 }
 
+/* A button stays beside its field: the field takes what is left, and on a phone the choice before
+   them has its own line. */
+.manage-filter > .input:has(+ .btn) {
+  flex-basis: 160px;
+}
+
+.manage-filter > select:has(~ .btn) {
+  flex: 0 1 auto;
+  max-width: 50%;
+}
+
+@container shell (max-width: 599px) {
+  .manage-filter > select:has(~ .btn) {
+    flex-basis: 100%;
+    max-width: none;
+  }
+}
+
 .manage .seg button {
   min-height: calc(var(--tap) - 6px);
 }

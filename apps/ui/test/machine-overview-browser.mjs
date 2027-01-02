@@ -323,7 +323,7 @@ overviewTest('not answering, then recovering', async ({ url, browser, tracker, e
   });
   await resetCalls(page);
   await advance(page, 20_000);
-  const status = page.locator('.ov-status', { hasText: /^Not answering, last update \d+ s ago$/ });
+  const status = page.locator('.ov-status', { hasText: /^Not answering, updated \d+ s ago$/ });
   await tracker.waitForLocator(status, 'stale line');
   assert.equal(await page.locator('.ov-rows.stale-values').count(), 1);
   assert.equal(await page.locator('.ov-programs.stale-values').count(), 1, 'the program list keeps its last values, dimmed');
@@ -335,7 +335,7 @@ overviewTest('not answering, then recovering', async ({ url, browser, tracker, e
   assert.ok(fleetChecks.length >= 1, 'after three failed ticks the fleet re-checks the machine');
   await shot(page, 'phone-overview-stale');
 
-  // Hidden, the "last update" clock stops too.
+  // Hidden, the "updated" clock stops too.
   const shownBefore = await status.innerText();
   await page.evaluate(() => window.__setTestVisibility('hidden'));
   await advance(page, 10_000);
@@ -362,6 +362,33 @@ overviewTest('not answering, then recovering', async ({ url, browser, tracker, e
   });
   await advance(page, 30_000);
   await status.waitFor({ state: 'hidden' });
+  await ctx.close();
+});
+
+overviewTest('row and head name one age, and none while the machine answers', async ({ url, browser, tracker, errors }) => {
+  const { ctx, page } = await openPage(browser, tracker, errors, { viewport: { width: 1180, height: 760 }, clock: true, fleetRefresh: false });
+  await page.goto(`${url}/?mock#/machines/tower`, { waitUntil: 'domcontentloaded' });
+  await tracker.waitForLocator(page.locator('.ov-rows'), 'tower rows');
+  const said = async () => [
+    await page.locator('.machine.selected .machine-word').innerText(),
+    await page.locator('.machine-state').innerText(),
+  ];
+  // Long enough without input that it asks every 30 s instead of every 5.
+  for (let t = 0; t < 230; t += 5) {
+    await advance(page, 5_000);
+    for (const words of await said()) assert.doesNotMatch(words, /ago/, `after ${t + 5} s`);
+  }
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = ['sys.info', 'sys.procs', 'job.list', 'power.status'];
+  });
+  let aged = 0;
+  for (let t = 0; t < 120; t += 1) {
+    await advance(page, 1_000);
+    const [row, head] = (await said()).map((words) => words.match(/pdated (.* ago)/)?.[1]);
+    assert.equal(row, head);
+    if (row) aged += 1;
+  }
+  assert.ok(aged > 10, 'both said an age');
   await ctx.close();
 });
 
