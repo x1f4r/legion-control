@@ -725,6 +725,46 @@ impl Policy {
         }
     }
 
+    /// Who something runs as that a machine asks for over the mesh, in the name of `requested`,
+    /// when the machine has the principal `pinned` here.
+    ///
+    /// Unlike a door that [`resolve`](Policy::resolve) answers for, it never leaves out the name it
+    /// was given: behind that machine may be a caller with fewer rights than the machine has. Only
+    /// `owner`, the person at the other machine, stands for the machine itself here.
+    pub fn resolve_peer(&self, pinned: &str, requested: &str) -> Result<String, ErrorBody> {
+        let pinned = Principal::parse(pinned)?;
+        let requested = Principal::parse(requested)?;
+        if requested == pinned {
+            return Ok(pinned.0);
+        }
+        // Whatever role policy.toml gives to that name, `nobody` speaks for nobody.
+        if pinned.as_str() != NOBODY && self.role_of(pinned.as_str()).1.delegate {
+            let known = [OWNER, NOBODY].contains(&requested.as_str())
+                || self.principals.contains_key(&requested);
+            return if known {
+                Ok(requested.0)
+            } else {
+                Err(ErrorBody::new(
+                    ErrorCode::Denied,
+                    format!("This machine knows no principal {requested}."),
+                )
+                .with_hint(format!(
+                    "Name {requested} in its policy.toml, with the role it is to have."
+                )))
+            };
+        }
+        if requested.as_str() == OWNER {
+            return Ok(pinned.0);
+        }
+        Err(ErrorBody::new(
+            ErrorCode::Denied,
+            format!("The machine that asks is {pinned} here and may not act as {requested}."),
+        )
+        .with_hint(format!(
+            "It may act only as its own principal here, because the role of {pinned} does not delegate."
+        )))
+    }
+
     /// Whether `principal` may call the tool, and if so the grant its call carries. `paths` are
     /// the node's: the grant expands `~` to its home and keeps file tools out of its configuration
     /// and state.
@@ -3463,6 +3503,55 @@ paths = ["~/projects/**"]
         );
         assert!(policy.resolve(Some("not ok"), None).is_err());
         assert!(policy.resolve(None, Some("")).is_err());
+    }
+
+    #[test]
+    fn a_machine_is_never_held_to_its_own_name_without_a_word() {
+        let policy = policy(
+            "[principals.boss]\nrole = \"owner\"\n[principals.operator]\nrole = \"operator\"\n[principals.phone]\nrole = \"operator\"\n[roles.operator]\nallow = [\"effect:read\"]\n",
+        );
+        // Who the machine is here, whom it speaks for, and who that is; `None` for a refusal.
+        let table = [
+            ("owner", "owner", Some("owner")),
+            ("owner", "phone", Some("phone")),
+            ("owner", "nobody", Some("nobody")),
+            ("owner", "stranger", None),
+            // The role counts, never the name.
+            ("boss", "phone", Some("phone")),
+            ("boss", "owner", Some("owner")),
+            ("operator", "operator", Some("operator")),
+            ("operator", "owner", Some("operator")),
+            ("operator", "phone", None),
+            ("operator", "nobody", None),
+            ("operator", "stranger", None),
+            ("nobody", "owner", Some("nobody")),
+            ("nobody", "operator", None),
+            ("stranger", "owner", Some("stranger")),
+            ("stranger", "operator", None),
+        ];
+        for (pinned, requested, expected) in table {
+            let answer = policy.resolve_peer(pinned, requested);
+            match expected {
+                Some(principal) => assert_eq!(answer.unwrap(), principal, "{pinned} {requested}"),
+                None => {
+                    let error = answer.unwrap_err();
+                    assert_eq!(error.code, ErrorCode::Denied, "{pinned} {requested}");
+                    assert!(error.message.contains(requested), "{}", error.message);
+                    assert!(error.hint.is_some());
+                }
+            }
+        }
+        for (pinned, requested) in [("owner", ""), ("", "owner"), ("owner", "not ok")] {
+            assert!(policy.resolve_peer(pinned, requested).is_err());
+        }
+    }
+
+    #[test]
+    fn a_machine_that_is_nobody_speaks_for_nobody_whatever_the_file_says() {
+        let policy = policy("[principals.nobody]\nrole = \"owner\"\n");
+        assert!(policy.resolve_peer("nobody", "owner").unwrap() == "nobody");
+        let error = policy.resolve_peer("nobody", "phone").unwrap_err();
+        assert_eq!(error.code, ErrorCode::Denied);
     }
 
     #[test]
