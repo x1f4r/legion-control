@@ -576,8 +576,9 @@ export function FileName({
     });
   }, [listApi, fullName, before, after, lines, dim, className]);
 
-  // Fallback when rendered outside a `<FileNameList>` (e.g. standalone slot).
-  useEffect(() => {
+  // Fallback when rendered outside a `<FileNameList>` (e.g. standalone slot). Before the screen is
+  // painted, so that the name from before is never seen.
+  useLayoutEffect(() => {
     if (listApi) return undefined;
     const el = elRef.current;
     if (!el) return undefined;

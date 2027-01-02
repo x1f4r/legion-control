@@ -1,6 +1,6 @@
 import { html, useLayoutEffect } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { leaveEntry } from '../lib/history.js';
+import { leaveEntry, pushOver } from '../lib/history.js';
 import { DOUBLE_TAP_STEPS, formatSpeed, PLAYBACK_SPEEDS } from '../lib/player.js';
 import { Choices, Sheet } from './common.js';
 
@@ -66,9 +66,8 @@ export function VideoSettings({
   // Android Back calls WebView.goBack(). The sheet has one history entry above the viewer (and above
   // full screen, when active), and a page of it one more.
   useLayoutEffect(() => {
-    const initialHash = location.hash;
     try {
-      history.pushState({ legionPlaybackSettings: true }, '');
+      pushOver({ legionPlaybackSettings: true });
     } catch {
       return; // Embedded views can disallow pushState. Escape and Close still work.
     }
@@ -76,16 +75,7 @@ export function VideoSettings({
     window.addEventListener('popstate', back);
     return () => {
       window.removeEventListener('popstate', back);
-      if (!history.state?.legionPlaybackSettings) return;
-      // Autoplay or media keys can replace the active video while the sheet
-      // is open. Carry that change down to the viewer entry before routing.
-      const hash = location.hash;
-      if (hash !== initialHash) {
-        window.addEventListener('popstate', () => {
-          if (location.hash === initialHash) history.replaceState(history.state, '', hash);
-        }, { capture: true, once: true });
-      }
-      leaveEntry();
+      if (history.state?.legionPlaybackSettings) leaveEntry();
     };
   }, []);
 

@@ -90,7 +90,7 @@ import { FileNameSingle } from './views/file-name.js';
 import { sayLate } from './views/kept.js';
 import { CommandComposer, mayCommand } from './views/command.js';
 import { MachineTabs, openTab } from './views/machine.js';
-import { goUp, leaveEntry, watchDialogHistory } from './lib/history.js';
+import { goUp, leaveEntry, pushOver, watchDialogHistory } from './lib/history.js';
 import { MachinesView } from './views/machines.js';
 import { leaveOverlay } from './views/menu.js';
 import { MiniPlayer } from './views/music-mini.js';
@@ -1073,7 +1073,7 @@ function App() {
     if (typeof link.installUpdate !== 'function') return null;
     const promptConfirm = () => {
       if (!sheetHistoryRef.current) {
-        window.history.pushState({ legionSheet: true }, '');
+        pushOver({ legionSheet: true });
         sheetHistoryRef.current = true;
       }
       setConfirmRequest({
@@ -1902,7 +1902,7 @@ function App() {
         window.history.back();
       }
     } else if (!sheetHistoryRef.current) {
-      window.history.pushState({ legionSheet: true }, '');
+      pushOver({ legionSheet: true });
       sheetHistoryRef.current = true;
     }
     setConfirmRequest(req);
@@ -2265,7 +2265,7 @@ function App() {
       },
       openSheet(nextSheet) {
         if (!filesSheetHistoryRef.current) {
-          window.history.pushState({ legionFilesSheet: true, legionFolder: history.state?.legionFolder }, '');
+          pushOver({ legionFilesSheet: true, legionFolder: history.state?.legionFolder });
           filesSheetHistoryRef.current = true;
         }
         setFilesSheet(nextSheet);

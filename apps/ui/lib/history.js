@@ -32,13 +32,13 @@ function onHash() {
   if (from !== undefined && from !== window.location.hash) moved = { from, to: window.location.hash };
 }
 
-/** The entry below a sheet still has the address from before. */
+/** What lies below a sheet still has the address from before. */
 function bringDown() {
   if (moved && window.location.hash === moved.from) {
     window.history.replaceState(window.history.state, '', moved.to);
     for (const dialog of open) if (dialog.hash === moved.from) dialog.hash = moved.to;
   }
-  if (!shownId()) moved = null;
+  if (window.history.state?.legionBelow === undefined) moved = null;
 }
 
 function onPop(event) {
@@ -46,12 +46,14 @@ function onPop(event) {
   const id = shownId();
   const wasLeaving = leaving;
   leaving = false;
+  const above = open.filter((d) => d.id > id && d.hash === window.location.hash);
   if (id && !isOpen(id)) {
     event.stopImmediatePropagation();
+    // Stepped back from a sheet onto what an earlier one left: the sheet closes all the same.
+    if (!wasLeaving) for (const dialog of above.reverse()) dialog.close();
     leaveStale();
     return;
   }
-  const above = open.filter((d) => d.id > id && d.hash === window.location.hash);
   if (above.length === 0) return;
   event.stopImmediatePropagation();
   if (wasLeaving) {
@@ -71,8 +73,7 @@ function onPop(event) {
  * something whose own entry someone else keeps, and that one goes with `leaveEntry`.
  */
 export function openDialog(close, { step = false } = {}) {
-  window.addEventListener('popstate', onPop, true);
-  window.addEventListener('hashchange', onHash);
+  watchPops();
   const dialog = { id: ++lastId, close, step, hash: '' };
   enter(dialog);
   open.push(dialog);
@@ -82,6 +83,9 @@ export function openDialog(close, { step = false } = {}) {
     window.setTimeout(leaveStale);
   };
 }
+
+/** The entry of something that lies over a screen and keeps its history itself. */
+export const pushOver = (state) => window.history.pushState({ ...state, legionBelow: window.location.hash }, '');
 
 /** Gives up the entries of the steps on top, and says how many that were. */
 export function dropSteps() {
@@ -99,9 +103,14 @@ export function dropSteps() {
 /** Goes back over `count` entries someone keeps, and over the steps taken on top of them. */
 export const leaveEntry = (count = 1) => window.history.go(-(count + dropSteps()));
 
+function watchPops() {
+  window.addEventListener('popstate', onPop, true);
+  window.addEventListener('hashchange', onHash);
+}
+
 /** Skips entries that sheets left behind. Runs before the app's own listeners. */
 export function watchDialogHistory() {
-  window.addEventListener('popstate', onPop, true);
+  watchPops();
   leaveStale();
 }
 

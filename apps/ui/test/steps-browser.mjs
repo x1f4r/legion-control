@@ -88,6 +88,17 @@ stepTest('stopping a program asks in a step of its own', {}, async (page, url) =
   await page.mouse.click(5, 5);
   await sheet.waitFor({ state: 'detached' });
   await reach(page, base);
+
+  // Closed from the question, a program leads back to all of them, and one step back closes those.
+  await page.getByRole('button', { name: 'All programs' }).click();
+  await sheet.locator('button.row', { hasText: 'python3' }).click();
+  await sheet.getByRole('button', { name: 'Stop', exact: true }).click();
+  await reach(page, base + 2);
+  await page.mouse.click(5, 5);
+  await sheet.getByRole('heading', { name: 'All programs' }).waitFor();
+  await page.goBack();
+  await sheet.waitFor({ state: 'detached' });
+  await reach(page, base);
 });
 
 stepTest('Back closes the menu of an open file, not the file', {}, async (page, url) => {
@@ -127,6 +138,21 @@ stepTest('Back closes the menu of an open file, not the file', {}, async (page, 
   await page.waitForTimeout(200);
   assert.match(await page.evaluate(() => decodeURIComponent(location.hash)), /Rain.on.Glass/);
   assert.match(await page.locator('.music-title').innerText(), /Rain on Glass/);
+
+  // And while the folder is chosen where a song goes, two entries above it.
+  await page.locator('.music-top').getByRole('button', { name: 'More options' }).click();
+  await sheet.getByText('Send to', { exact: true }).click();
+  await sheet.locator('[data-step="folder"]').click();
+  await sheet.getByRole('heading', { name: /^Folder on/ }).waitFor();
+  await page.evaluate(() => document.querySelector('audio[data-legion-music-audio]').dispatchEvent(new Event('ended')));
+  await page.locator('.music-title', { hasNotText: 'Rain on Glass' }).waitFor();
+  const song = await page.locator('.music-title').innerText();
+  await page.goBack();
+  await sheet.locator('[data-step="folder"]').waitFor();
+  await page.goBack();
+  await sheet.waitFor({ state: 'detached' });
+  await page.waitForTimeout(200);
+  assert.equal(await page.locator('.music-title').innerText(), song);
 });
 
 stepTest('Back from a playback setting goes to the list, and a choice closes both', {}, async (page, url) => {
