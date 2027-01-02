@@ -822,6 +822,64 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_is_no_utf8_arrives_byte_for_byte() {
+        let every: Vec<u8> = (0..=255).collect();
+        for bytes in [&b"ls caf\xe9 \xff\xfe\n"[..], b"", &every] {
+            let run = Run::LineBytes(bytes.to_vec());
+            let start = HoldStart {
+                run: run.clone(),
+                ..serde_json::from_value(open()["start"].clone()).unwrap()
+            };
+            let text = serde_json::to_string(&start).unwrap();
+            assert!(text.contains(r#""run":{"line_b64":""#), "{text}");
+            let read: HoldStart = serde_json::from_str(&text).unwrap();
+            assert_eq!(read.run, run);
+        }
+        assert_eq!(
+            serde_json::to_string(&Run::LineBytes(b"\xff".to_vec())).unwrap(),
+            r#"{"line_b64":"/w=="}"#
+        );
+        for wrong in [r#"{"line_b64":"/w"}"#, r#"{"line_b64":"ls -l"}"#] {
+            assert!(serde_json::from_str::<Run>(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_start_from_before_it_had_modes_and_pixels_is_read() {
+        // As the first version writes it, which is what `open` gives.
+        let old = open()["start"].clone();
+        for new in ["modes", "xpixel", "ypixel", "ssh"] {
+            assert!(old.get(new).is_none());
+        }
+        let read: HoldStart = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!((read.xpixel, read.ypixel), (None, None));
+        assert!(read.modes.is_empty() && read.ssh.is_none());
+        // And one that has nothing to say of them writes none, for a reader of that version.
+        assert_eq!(serde_json::to_value(&read).unwrap(), old);
+
+        let new = HoldStart {
+            xpixel: Some(1600),
+            ypixel: Some(900),
+            modes: vec![(3, 127), (53, 1)],
+            ssh: Some(SshEnv::default()),
+            ..read
+        };
+        let value = serde_json::to_value(&new).unwrap();
+        assert_eq!(value["modes"], json!([[3, 127], [53, 1]]));
+        assert_eq!(serde_json::from_value::<HoldStart>(value).unwrap(), new);
+
+        let mut many = old;
+        many["modes"] = json!(vec![(1, 1); MAX_MODES]);
+        assert!(serde_json::from_value::<HoldStart>(many.clone()).is_ok());
+        many["modes"] = json!(vec![(1, 1); MAX_MODES + 1]);
+        assert!(serde_json::from_value::<HoldStart>(many).is_err());
+
+        // An attach that says nothing of its window is one from before as well.
+        let read: HoldOpen = serde_json::from_value(open()).unwrap();
+        assert_eq!((read.cols, read.rows), (None, None));
+    }
+
+    #[test]
     fn a_start_frame_is_the_start_with_its_owner() {
         let frame = HoldStartFrame {
             start: serde_json::from_value(open()["start"].clone()).unwrap(),

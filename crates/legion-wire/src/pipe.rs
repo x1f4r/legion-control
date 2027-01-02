@@ -303,4 +303,23 @@ mod tests {
         assert_eq!(serde_json::to_string(&read).unwrap(), dgram);
         assert!(serde_json::from_str::<DgramOpen>(&without(dgram)).is_err());
     }
+
+    #[test]
+    fn only_who_says_so_opens_for_an_ssh_program() {
+        let pipe = r#"{"v":1,"id":"00","epoch":1,"to":{"sshd":true},"win":1,"as":"owner"}"#;
+        let listen = r#"{"v":1,"listen":"00","epoch":1,"at":{"agent":true},"as":"owner"}"#;
+        let with = |text: &str| text.replace(r#""as""#, r#""ssh":true,"as""#);
+        for (text, ssh) in [(pipe.to_owned(), false), (with(pipe), true)] {
+            let read: PipeOpen = serde_json::from_str(&text).unwrap();
+            assert_eq!(read.ssh, ssh, "{text}");
+            let back = serde_json::to_string(&read).unwrap();
+            assert_eq!(back.contains("ssh\":"), ssh, "{back}");
+        }
+        for (text, ssh) in [(listen.to_owned(), false), (with(listen), true)] {
+            let read: ListenOpen = serde_json::from_str(&text).unwrap();
+            assert_eq!(read.ssh, ssh, "{text}");
+            let back = serde_json::to_string(&read).unwrap();
+            assert_eq!(back.contains("ssh\":"), ssh, "{back}");
+        }
+    }
 }
