@@ -4,6 +4,7 @@ import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/pr
 import { Loading, Notice, UnreadNotice } from './common.js';
 import { keepState, sayLate, useReadAgain } from './kept.js';
 import { Menu, MoreButton } from './menu.js';
+import { callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { routeHref } from '../lib/route.js';
 
 /** The last list of each machine, so coming back to it shows something at once. */
@@ -21,8 +22,8 @@ async function load(link, on) {
   let loadError = null;
   try {
     const [listed, statuses] = await Promise.all([
-      link.call('proj.list', {}, { on }),
-      link.call('proj.status', {}, { on }).catch((error) => {
+      callWithTimeout(link, 'proj.list', {}, { on }, READ_TIMEOUT_MS),
+      callWithTimeout(link, 'proj.status', {}, { on }, READ_TIMEOUT_MS).catch((error) => {
         // A machine that never tells it, or not to this device, has nothing to try again.
         if (!['denied', 'unknown_tool', 'unsupported'].includes(error?.code)) loadError = error;
         return null;
@@ -44,7 +45,7 @@ async function work({ link, on, name, doing, run }) {
   works.patch(on, { ctrl, busy: { name, doing }, failure: null, output: null });
   const late = (error = null) =>
     works.watched(on) ||
-    sayLate(`${doing.replace('…', '')}${doing.startsWith('Running') ? ' for' : ''} ${name} did not work.`, error);
+    sayLate(`${doing.replace('…', '')}${doing.startsWith('Running') ? ' for' : ''} ${name} on ${on} did not work.`, error);
   try {
     const output = { name, ...(await run(ctrl.signal)) };
     works.patch(on, { output });
@@ -152,7 +153,9 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
       );
       const job = res?.job || res?.id;
       if (job) return { text: `Started ${task}`, job };
-      const said = text || `${res?.stdout || ''}${res?.stderr || ''}`;
+      // What streams ends at a limit. The answer also holds the end of a long output.
+      const whole = text && !res?.stdout_truncated && !res?.stderr_truncated;
+      const said = whole ? text : `${res?.stdout || ''}${res?.stderr || ''}`;
       // A task ended by a signal, or stopped for running too long, has no exit code.
       const failed = Boolean(res?.exit_code || res?.signal || res?.timed_out);
       return { text: said || `${task} ${failed ? 'did not finish' : 'finished'}.`, failed };

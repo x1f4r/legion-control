@@ -421,7 +421,7 @@ manageTest('a clone goes on in the Projects of its machine, with a way to stop i
     window.__LEGION_MOCK_FAIL_TOOLS__ = ['proj.clone'];
   });
   await letAnswer(page);
-  await page.locator('.toast-banner.error', { hasText: 'Cloning atlas-maps did not work.' }).waitFor();
+  await page.locator('.toast-banner.error', { hasText: 'Cloning atlas-maps on tower did not work.' }).waitFor();
 });
 
 manageTest('an update goes on while the person looks elsewhere', {}, async ({ page, open, button }) => {
