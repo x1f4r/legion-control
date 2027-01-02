@@ -96,7 +96,7 @@ pub(super) struct Canvas {
     /// The last character, as it came, as long as nothing else came after it.
     pub(super) last: Option<char>,
     pub(super) links: Links,
-    ruler: Ruler,
+    pub(super) ruler: Ruler,
     keeper: Keeper,
 }
 

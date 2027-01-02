@@ -349,12 +349,18 @@ impl Canvas {
         (row + count).min(end - 1)
     }
 
-    /// Prints the last character again. Filling the screen once is all that can be seen of it.
+    /// Prints the last character again. Once the screen is full of it, more of them change only the
+    /// column where the cursor ends, and that is the same after each whole row.
     fn repeat(&mut self, count: usize) {
         let Some(c) = self.last else {
             return;
         };
-        let count = count.min(self.columns() * self.rows());
+        let cells = self.columns() * self.rows();
+        let row = self.columns() / self.ruler.width(c).max(1);
+        let count = match count.checked_sub(cells) {
+            Some(more) => cells + more % row,
+            None => count,
+        };
         if let Ok(byte) = u8::try_from(c)
             && byte.is_ascii()
         {

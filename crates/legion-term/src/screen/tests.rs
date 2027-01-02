@@ -719,3 +719,29 @@ fn modes_that_mean_nothing_push_out_none_that_do() {
         assert!(snapshot.len() < 1000, "{snapshot}");
     }
 }
+
+/// Repeated more often than there are cells, a character fills the screen, and the cursor still
+/// ends where it does in another terminal.
+#[test]
+fn a_character_is_repeated_as_in_another_terminal() {
+    for (cols, rows) in [(2, 1), (9, 1), (9, 4), (7, 3), (12, 5)] {
+        for c in ["q", "é", "世"] {
+            let cells = usize::from(cols) * usize::from(rows);
+            for count in (1..=3 * cells).step_by(1 + cells / 9).chain([999, 65_535]) {
+                for start in ["", "ab", "\x1b[99;99H", "\x1b[2;3r\x1b[9H", "\x1b[?7l"] {
+                    // What margins beyond the last row mean is not the same everywhere, nor where
+                    // the cursor waits if a wide character has no room and must not wrap.
+                    if (rows < 3 && start.contains('r')) || (c == "世" && start.ends_with("7l")) {
+                        continue;
+                    }
+                    let bytes = format!("{start}{c}\x1b[{count}b");
+                    let mut screen = Screen::new(cols, rows, 1 << 16);
+                    screen.feed(bytes.as_bytes());
+                    check(&screen);
+                    let term = other_terminal(cols, rows, bytes.as_bytes());
+                    shows_the_same(&screen, &term, false, &format!("{cols}x{rows} {bytes:?}"));
+                }
+            }
+        }
+    }
+}
