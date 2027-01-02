@@ -224,6 +224,53 @@ fn a_list_that_was_not_written_joins_what_others_wrote_meanwhile() {
 }
 
 #[test]
+fn a_list_that_was_not_written_outlives_a_damaged_file() {
+    type Damage = fn(&str) -> String;
+    let damage: [(&str, Damage); 2] = [
+        ("its list is whole", |text| {
+            text.replacen("\"asked\":[", "\"asked\" :[", 1)
+        }),
+        ("cut off", |text| text[..text.len() - 20].to_owned()),
+    ];
+    for (how, damage) in damage {
+        let mut fleet = TestFleet::new(&["tower", "pi", "nas"]);
+        let (pi, nas) = (fleet.key("pi"), fleet.key("nas"));
+        let paths = fleet.paths("tower");
+        let tower = PeerBook::open_with(&paths, Duration::from_secs(3600));
+        tower.block(block(pi, &[])).unwrap();
+        let old = fleet.signed().clone();
+        let closed = Closed::lock(&fleet, "tower");
+        tower.take(&fleet.change(&[remove(nas, true)])).unwrap();
+        drop(closed);
+        let file = paths.state_dir().join("mesh/fleet.json");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let damaged = damage(&text);
+        assert_ne!(text, damaged);
+        std::fs::write(&file, damaged).unwrap();
+        assert!(tower.reload());
+        assert_eq!(tower.place(), Place::NoFleet, "{how}");
+
+        // It still knows which fleet it is in.
+        let other = TestFleet::new(&["studio"]);
+        let error = tower
+            .adopt(&other.fleet(), other.signed(), false, &[], Door::Ssh)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict, "{how}");
+        // Somebody hands it the list from before the theft, which changes nothing any more.
+        let took = tower.adopt(&fleet.fleet(), &old, false, &[], Door::Ssh);
+        assert!(!took.unwrap().new, "{how}");
+        for book in [&tower, &PeerBook::open(&paths)] {
+            assert_eq!(book.rev(), fleet.signed().rev(), "{how}");
+            assert!(book.pin(&nas).is_none() && book.stolen(&[nas]), "{how}");
+            // This machine has said so itself, and remembers it as well.
+            assert!(book.pin(&pi).is_none(), "{how}");
+        }
+        let waits = |problem: &String| problem.contains("not on the disk");
+        assert!(!tower.problems().iter().any(waits), "{how}");
+    }
+}
+
+#[test]
 fn a_flood_from_one_machine_fills_no_file_and_keeps_nobody_from_removing() {
     let fleet = TestFleet::new(&["tower", "pi", "nas", "laptop"]);
     let (own, pi, nas) = (fleet.key("tower"), fleet.key("pi"), fleet.key("nas"));

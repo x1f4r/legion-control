@@ -396,9 +396,7 @@ impl PeerBook {
             Found::Book(book) => Some(Arc::clone(book)),
             Found::Nothing => None,
             // What is left of it still says which fleet this machine is in.
-            Found::Unusable(Unusable::Lost(_)) => {
-                inner.salvage(&kept).map(|old| Arc::new(Book::new(old)))
-            }
+            Found::Unusable(Unusable::Lost(_)) => inner.salvage(&kept).map(Arc::new),
             Found::Unusable(closed) => return Err(inner.unusable(closed)),
         };
         let moved = |from| Moved {
@@ -577,10 +575,22 @@ impl Inner {
         Found::Book(other.map_or(book, Arc::new))
     }
 
-    /// The list in a file that is no book any more.
-    fn salvage(&self, kept: &Kept) -> Option<Opened> {
-        let (bytes, _) = kept.seen.as_ref()?;
-        file::salvage(bytes)
+    /// What is left when the file is no book any more: the list in it, and what has counted from
+    /// memory because it could not be written yet. That one is never forgotten for an older list, or
+    /// somebody whom only it has removed would come in again.
+    fn salvage(&self, kept: &Kept) -> Option<Book> {
+        let bytes = kept.seen.as_ref().map(|(bytes, _)| bytes);
+        let list = bytes.and_then(|bytes| file::salvage(bytes)).map(Book::new);
+        let unwritten = kept.unwritten.as_ref().map(|(more, _)| Book::clone(more));
+        match (list, unwritten) {
+            (Some(list), Some(mut more)) if list.fleet() == more.fleet() => {
+                more.merge(&list);
+                Some(more)
+            }
+            // Another program has gone over to another fleet before the file was damaged.
+            (Some(list), _) => Some(list),
+            (None, more) => more,
+        }
     }
 
     /// Writes the book, if anything in it is not on the disk yet.
