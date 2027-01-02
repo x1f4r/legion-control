@@ -12,7 +12,7 @@ use std::mem;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker, ready};
+use std::task::{Context, Poll, Wake, Waker, ready};
 use std::time::Duration;
 
 use legion_os::ipc::{LocalStream, somebody_listens};
@@ -425,17 +425,17 @@ fn stream(
     writer: BoxWrite,
     gone: BoxFuture<'static, ()>,
 ) -> StreamIo {
+    let waits = Arc::new(Waits::default());
     let shared = Arc::new(Shared(Mutex::new(State {
         reader: Some(reader),
-        reading: None,
-        looks: false,
         finished: false,
         broke: None,
-        watching: None,
+        waits: Arc::clone(&waits),
     })));
     StreamIo {
         recv: Box::new(Receiver {
             first,
+            wakes: Waker::from(waits),
             shared: Arc::clone(&shared),
         }),
         send: Box::new(Sender {
@@ -460,16 +460,52 @@ struct Shared(Mutex<State>);
 struct State {
     /// Gone once all was read, or the sender was dropped before its time.
     reader: Option<BoxRead>,
-    /// The task that reads, while there is nothing for it.
-    reading: Option<Waker>,
-    /// Such a read began after [`Broken`] was last asked.
-    looks: bool,
     /// The sender was shut down.
     finished: bool,
     /// The node takes nothing any more, whatever is still to be read.
     broke: Option<Ended>,
-    /// The task that waits for that.
+    /// Who is waiting. Locked only after the state.
+    waits: Arc<Waits>,
+}
+
+/// The tasks that wait for the socket, one to read and one for the stream to break.
+///
+/// The socket wakes both. While a read waits, whoever waits for a break relies on that and does not
+/// look himself. Once something happens he has to, for the read may have got some bytes and nobody
+/// reads on, or nobody asks for its bytes any more.
+#[derive(Default)]
+struct Waits(Mutex<Waiting>);
+
+#[derive(Default)]
+struct Waiting {
+    /// A read waits, so the socket wakes both as soon as anything happens.
+    armed: bool,
+    reading: Option<Waker>,
     watching: Option<Waker>,
+}
+
+impl Waits {
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lets both look for themselves.
+    fn wake_both(&self) {
+        let woken = mem::take(&mut *self.lock());
+        for waker in [woken.reading, woken.watching].into_iter().flatten() {
+            waker.wake();
+        }
+    }
+}
+
+impl Wake for Waits {
+    fn wake(self: Arc<Self>) {
+        self.wake_both();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wake_both();
+    }
 }
 
 impl Shared {
@@ -481,18 +517,14 @@ impl Shared {
 impl State {
     /// The node is gone. What it sent before can still be read.
     fn broke(&mut self) -> Ended {
-        if let Some(watching) = self.watching.take() {
-            watching.wake();
-        }
-        *self.broke.get_or_insert(cut())
+        let ended = *self.broke.get_or_insert(cut());
+        self.waits.wake_both();
+        ended
     }
 
     /// Nothing can be read any more either.
     fn end(&mut self) -> Ended {
         self.reader = None;
-        if let Some(reading) = self.reading.take() {
-            reading.wake();
-        }
         self.broke()
     }
 }
@@ -513,14 +545,15 @@ impl Future for Broken {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Ended> {
         {
-            let mut state = self.shared.lock();
+            let state = self.shared.lock();
             if let Some(ended) = state.broke {
                 return Poll::Ready(ended);
             }
-            state.watching = Some(cx.waker().clone());
-            // A read that waits wakes this same task when the socket closes, so there is no need to
-            // look for that time and again while nothing happens.
-            if state.finished || mem::take(&mut state.looks) {
+            let mut waiting = state.waits.lock();
+            waiting.watching = Some(cx.waker().clone());
+            // While a read waits, the socket says when to look, so there is no need to do it time and
+            // again although nothing happens.
+            if state.finished || waiting.armed {
                 return Poll::Pending;
             }
         }
@@ -532,6 +565,8 @@ impl Future for Broken {
 struct Receiver {
     /// What came right behind READY.
     first: Bytes,
+    /// What the socket is to wake: everybody in [`Waits`].
+    wakes: Waker,
     shared: Arc<Shared>,
 }
 
@@ -551,19 +586,30 @@ impl AsyncRead for Receiver {
             return Poll::Ready(Ok(()));
         }
         let mut state = self.shared.lock();
-        let before = into.filled().len();
-        let read = match &mut state.reader {
-            Some(reader) => Pin::new(reader).poll_read(cx, into),
-            None => return Poll::Ready(Err(cut().into())),
+        let State { reader, waits, .. } = &mut *state;
+        let Some(reader) = reader else {
+            return Poll::Ready(Err(cut().into()));
         };
-        state.looks = read.is_pending();
-        match read {
-            Poll::Pending => {
-                state.reading = Some(cx.waker().clone());
-                Poll::Pending
-            }
-            Poll::Ready(Ok(())) if into.filled().len() > before => Poll::Ready(Ok(())),
-            Poll::Ready(_) => Poll::Ready(Err(state.end().into())),
+        // Before the read, for the socket may wake them while it still runs.
+        let waited = {
+            let mut waiting = waits.lock();
+            waiting.reading = Some(cx.waker().clone());
+            mem::replace(&mut waiting.armed, true)
+        };
+        let before = into.filled().len();
+        let read = Pin::new(reader).poll_read(&mut Context::from_waker(&self.wakes), into);
+        if read.is_pending() {
+            return Poll::Pending;
+        }
+        waits.lock().armed = false;
+        if waited {
+            // Its wake is still to come, and somebody may rely on it.
+            waits.wake_both();
+        }
+        if matches!(read, Poll::Ready(Ok(()))) && into.filled().len() > before {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Ready(Err(state.end().into()))
         }
     }
 }
@@ -572,7 +618,7 @@ impl Drop for Receiver {
     fn drop(&mut self) {
         let mut state = self.shared.lock();
         state.reader = None;
-        state.looks = false;
+        state.waits.wake_both();
     }
 }
 
@@ -638,6 +684,8 @@ impl Drop for Sender {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::future::{pending, poll_fn};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use legion_os::ipc::LocalListener;
     use legion_proto::ErrorBody;
@@ -1055,14 +1103,7 @@ mod tests {
         }
         // Also if somebody waited for more before, and does not any more.
         let listener = home.listen();
-        let node = async {
-            let mut asked = Asked::next(&listener).await;
-            asked.ready().await;
-            asked
-        };
-        let (mut asked, opened) =
-            soon(async { tokio::join!(node, dial(&home, Duration::from_secs(5))) }).await;
-        let mut io = opened.unwrap().io;
+        let (mut asked, mut io) = open_stream(&home, &listener).await;
         let nothing = timeout(Duration::from_millis(200), async {
             tokio::select! {
                 read = io.recv.read_u8() => panic!("{read:?}"),
@@ -1079,6 +1120,116 @@ mod tests {
         let (ended, ()) = soon(async { tokio::join!(&mut io.broken, gone) }).await;
         assert_eq!(ended, Ended::stream(Code::Cut));
         read_the_end(&mut io.recv).await;
+    }
+
+    /// A stream that is open, and the node's side of it.
+    async fn open_stream(home: &Home, listener: &LocalListener) -> (Asked, StreamIo) {
+        let node = async {
+            let mut asked = Asked::next(listener).await;
+            asked.ready().await;
+            asked
+        };
+        let (asked, opened) =
+            soon(async { tokio::join!(node, dial(home, Duration::from_secs(5))) }).await;
+        (asked, opened.unwrap().io)
+    }
+
+    #[tokio::test]
+    async fn a_break_is_told_whatever_became_of_the_read_that_waited() {
+        let home = home();
+        let listener = home.listen();
+        let mut silent = Vec::new();
+        for becomes in ["ready", "given up", "dropped"] {
+            for broken_first in [false, true] {
+                let (mut asked, io) = open_stream(&home, &listener).await;
+                let (mut recv, _send, mut broken) = (io.recv, io.send, io.broken);
+                let soon_over = Arc::new(AtomicBool::new(false));
+                let over = Arc::clone(&soon_over);
+                // In a task of its own, or it would wake the other two as well.
+                let node = tokio::spawn(async move {
+                    // Until nobody looks at the socket any more and both wait for it.
+                    sleep(Duration::from_millis(350)).await;
+                    over.store(true, Ordering::Relaxed);
+                    asked.writer.write_all(b"the end").await.unwrap();
+                    asked.writer.flush().await.unwrap();
+                    sleep(Duration::from_millis(50)).await;
+                    drop(asked);
+                });
+                // Waits for the bytes, and then does nothing more.
+                let mut read: BoxFuture<'_, ()> = match becomes {
+                    "ready" => Box::pin(async move {
+                        assert_eq!(recv.read_u8().await.unwrap(), b't');
+                        pending::<()>().await;
+                    }),
+                    _ => {
+                        let mut recv = Some(recv);
+                        Box::pin(poll_fn(move |cx| {
+                            if !soon_over.load(Ordering::Relaxed) {
+                                let recv = recv.as_mut().unwrap();
+                                let mut byte = [0];
+                                let read =
+                                    Pin::new(recv).poll_read(cx, &mut ReadBuf::new(&mut byte));
+                                assert!(read.is_pending(), "{read:?}");
+                            } else if becomes == "dropped" {
+                                recv = None;
+                            }
+                            Poll::Pending
+                        }))
+                    }
+                };
+                let told = async {
+                    if broken_first {
+                        tokio::select! {
+                            biased;
+                            ended = &mut broken => ended,
+                            () = &mut read => unreachable!(),
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = &mut read => unreachable!(),
+                            ended = &mut broken => ended,
+                        }
+                    }
+                };
+                let started = Instant::now();
+                let told = timeout(SOON, told).await;
+                // The time limit asks once more as well, which nobody else would have done.
+                if started.elapsed() < SOON {
+                    assert_eq!(told, Ok(Ended::stream(Code::Cut)));
+                } else {
+                    silent.push((becomes, broken_first));
+                }
+                node.await.unwrap();
+            }
+        }
+        assert!(silent.is_empty(), "never told: {silent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stream_on_which_nothing_happens_costs_nothing() {
+        let home = home();
+        let listener = home.listen();
+        for broken_first in [false, true] {
+            let (_asked, mut io) = open_stream(&home, &listener).await;
+            let mut byte = [0];
+            let mut read = Box::pin(io.recv.read(&mut byte));
+            let mut rounds = 0;
+            let both = poll_fn(|cx| {
+                rounds += 1;
+                if broken_first {
+                    assert!(io.broken.as_mut().poll(cx).is_pending());
+                }
+                assert!(read.as_mut().poll(cx).is_pending());
+                if !broken_first {
+                    assert!(io.broken.as_mut().poll(cx).is_pending());
+                }
+                Poll::<()>::Pending
+            });
+            assert!(timeout(Duration::from_secs(2), both).await.is_err());
+            // At first nobody knows that the read will wait, and the last one is the time limit.
+            assert!(rounds <= 5, "{rounds} in 2 s, broken first: {broken_first}");
+        }
     }
 
     #[tokio::test]
