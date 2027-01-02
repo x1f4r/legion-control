@@ -43,6 +43,8 @@
   --selection: #2b2e33;
   --line: #2a2c31;
   --line-strong: #44474e;
+  /* The edge of a control that is not chosen, 3:1 on every ground it can lie on. */
+  --control: #73777f;
   --text: #f1f2f4;
   --dim: #a3a7af;
   --faint: #7f838c;
@@ -131,6 +133,7 @@
   --selection: #e9ebee;
   --line: #e7e9ec;
   --line-strong: #c3c7cd;
+  --control: #82878f;
   --text: #1b1c1f;
   --dim: #5b6068;
   --faint: #737881;
@@ -192,6 +195,7 @@
     --selection: #e9ebee;
     --line: #e7e9ec;
     --line-strong: #c3c7cd;
+    --control: #82878f;
     --text: #1b1c1f;
     --dim: #5b6068;
     --faint: #737881;
@@ -453,7 +457,23 @@ textarea {
   overflow: hidden;
 }
 
-.top.sub:has(> .file-note) h1 > span {
+.top.sub h1 > span:has(> .fn-slot) {
+  display: block;
+}
+
+.top.sub h1 :is(.fn-line, .fn-pending) {
+  text-align: match-parent;
+}
+
+/* As high as the name will be once it is fitted. */
+.top.sub h1 .fn-pending {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+}
+
+.top.sub:has(> .file-note) h1 :is(span, .fn-pending) {
   -webkit-line-clamp: 1;
 }
 
@@ -1926,7 +1946,7 @@ button.row:active {
   justify-content: center;
   gap: 8px;
   min-height: var(--tap);
-  padding: 0 16px;
+  padding: 6px 16px;
   border: 0;
   border-radius: var(--radius-s);
   background: var(--raised);
@@ -2232,7 +2252,7 @@ fieldset {
   width: 100%;
   min-height: var(--tap);
   padding: 10px 12px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--control);
   border-radius: var(--radius-s);
   background-color: var(--surface);
   font-size: var(--text-base);
@@ -2245,7 +2265,7 @@ fieldset {
   .field input:not([type="checkbox"]):hover,
   .field select:hover,
   .field textarea:hover {
-    border-color: var(--faint);
+    border-color: var(--dim);
   }
 }
 
@@ -2331,7 +2351,7 @@ input[type="search"]::-webkit-search-cancel-button {
   height: 26px;
   margin: 0;
   border-radius: 13px;
-  background: var(--track, var(--line-strong));
+  background: var(--control);
   transition: background-color var(--quick) ease;
   cursor: pointer;
 }
@@ -2350,13 +2370,11 @@ input[type="search"]::-webkit-search-cancel-button {
 
 :root[data-theme="light"] .switch input {
   --knob: var(--bg);
-  --track: #7d838c;
 }
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) .switch input {
     --knob: var(--bg);
-    --track: #7d838c;
   }
 }
 
@@ -2498,7 +2516,7 @@ input[type="search"]::-webkit-search-cancel-button {
   align-items: center;
   gap: 10px;
   padding: 0 5px 0 14px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--control);
   border-radius: var(--radius-s);
   background: var(--surface);
   transition: border-color var(--quick) ease;
