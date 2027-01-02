@@ -4,10 +4,12 @@
 #![allow(clippy::panic, clippy::unwrap_used)]
 
 use std::future::Future;
+use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use legion_link::{
@@ -450,6 +452,59 @@ async fn a_request_that_nobody_takes_ends_with_the_side_that_answers() {
     drop(far_out);
     let error = within("the call", asked).await.unwrap().unwrap_err();
     assert!(matches!(error, CallError::LostInFlight(_)), "{error:?}");
+}
+
+/// A pipe that is full, and was so from the first byte on or takes what comes before the first flush.
+struct Full(bool);
+
+impl AsyncWrite for Full {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.0 {
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0 = true;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_of_which_nothing_was_taken_was_not_written() {
+    for known in [true, false] {
+        for closes in [false, true] {
+            let (from_far, far_out) = tokio::io::duplex(1024);
+            let (session, far_out) = over_pipes(known, (from_far, Full(known)), far_out).await;
+            let end = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if closes {
+                    session.close().await;
+                }
+                drop(far_out);
+            };
+            let (result, ()) = within("the call", async {
+                tokio::join!(call(&session, json!({})), end)
+            })
+            .await;
+            let Err(CallError::NotWritten(error)) = result else {
+                panic!("known: {known}, closes: {closes}: {result:?}");
+            };
+            assert_eq!(
+                error.message,
+                "The session to tower is closed (broken pipe)."
+            );
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

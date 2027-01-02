@@ -883,11 +883,17 @@ impl Session {
         };
         let status = tokio::select! {
             biased;
-            status = write_line_tracking(writer.as_mut(), &mut frame) => status,
-            () = self.silent.cancelled() => {
-                WriteStatus::FailedAfterWrite(io::ErrorKind::BrokenPipe.into())
-            }
+            status = write_line_tracking(writer.as_mut(), &mut frame) => Some(status),
+            () = self.silent.cancelled() => None,
         };
+        let status = status.unwrap_or_else(|| {
+            let error = io::ErrorKind::BrokenPipe.into();
+            if frame.started() {
+                WriteStatus::FailedAfterWrite(error)
+            } else {
+                WriteStatus::NeverWritten(error)
+            }
+        });
         match status {
             WriteStatus::Written => {
                 drop(stdin_guard);
