@@ -755,8 +755,10 @@ function App() {
         return;
       }
 
+      // One that is off is asked again when it is back.
+      const isOff = (name) => snapshotRef.current?.machines?.find((m) => m.name === name)?.reachable === false;
       const statuses = await Promise.all(
-        entries.map(([key, job]) =>
+        entries.filter(([, job]) => !isOff(job.machine)).map(([key, job]) =>
           callWithTimeout(link, 'job.status', { id: job.id }, { on: job.machine || nodeInfoRef.current?.node })
             .then((st) => ({ key, job, status: st }))
             // Asking again would not change that answer.
@@ -847,7 +849,8 @@ function App() {
         const oldest = Math.min(
           ...Array.from(activeTransferJobsRef.current.values()).map((j) => j.startedAt || Date.now()),
         );
-        const delayMs = Date.now() - oldest > 15_000 ? 1500 : 700;
+        const isAnswered = statuses.some(({ status }) => status);
+        const delayMs = !isAnswered ? 5000 : Date.now() - oldest > 15_000 ? 1500 : 700;
         timer = window.setTimeout(checkJobs, delayMs);
       }
     };
