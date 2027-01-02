@@ -168,6 +168,7 @@ test('a refusal says what was refused, not that Legion is old or the machine awa
   assert.equal(said('invalid_args', 'proj.add: `name`: too long.'), "studio can't do that with these details.");
   assert.equal(said('unsupported', 'Cannot query releases: `curl` is not installed or not on PATH.'), 'curl is not installed on studio.');
   assert.equal(said('conflict', 'policy.toml already defines principal device:phone.'), 'Something on studio is in the way of that.');
+  assert.equal(said('conflict', 'studio is named in node.toml, so its name was left unchanged.'), 'Something on studio is in the way of that.');
   assert.equal(said('conflict', 'devices.toml changed on this node before it could be replaced.'), 'It changed in the meantime. Try again.');
   const clone = ['unreachable', 'site could not be cloned on studio.', { git: 'Could not resolve host' }];
   assert.equal(said(...clone), 'site could not be cloned on studio.');

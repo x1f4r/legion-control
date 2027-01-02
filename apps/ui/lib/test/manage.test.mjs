@@ -221,7 +221,7 @@ test('a machine that never answers is waited for only so long, and the call is c
   let given = null;
   const link = { call: (tool, args, options) => ((given = options), new Promise(() => {})) };
   const error = await readFrom(link, 'pi', 'fs.list', {}, { ms: 5 }).catch((err) => err);
-  assert.deepEqual([error.code, error.machine, given.on, given.signal.aborted], ['unreachable', 'pi', 'pi', true]);
+  assert.deepEqual([error.code, error.machine, given.on, given.signal.aborted], ['timeout', 'pi', 'pi', true]);
 });
 
 test('a machine that gets another name is told before and after, and only when something is sent', () => {

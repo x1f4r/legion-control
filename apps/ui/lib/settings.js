@@ -1,6 +1,6 @@
 // Persistent UI preferences: appearance, density, machine card options, technical mode, refreshing.
 
-import { joinNames } from './manage.js';
+import { joinNames } from './format.js';
 
 export const SETTINGS_KEY = 'legion.settings.v1';
 const LEGACY_THEME_KEY = 'legion.theme';
@@ -371,7 +371,7 @@ export function formatDeviceRemovedNotice(device, result) {
   const lines = [];
   if (stillTrusted.length > 0) {
     const verb = stillTrusted.length === 1 ? 'was unreachable and still trusts' : 'were unreachable and still trust';
-    lines.push(`${name} was removed here, but ${stillTrusted.join(', ')} ${verb} it until the next sync.`);
+    lines.push(`${name} was removed here, but ${joinNames(stillTrusted)} ${verb} it until the next sync.`);
   }
   if (result?.sessions_not_ended) lines.push(`What ${name} has open now could not be closed.`);
   if (jobs > 0) lines.push(`${jobs === 1 ? 'A job' : `${jobs} jobs`} it started still ${jobs === 1 ? 'runs' : 'run'}.`);

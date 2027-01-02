@@ -25,7 +25,7 @@ export async function update({ link, capsStore }, machine, next) {
       const { version } = await readFrom(link, machine, 'meta.version');
       if (version === next) return { installed_version: next };
       // What runs there can still be the old one. Only a download that took too long changed nothing.
-      if (error.code !== 'timeout') throw version;
+      if (error.code !== 'timeout' || error.silent) throw version;
       return false;
     }, LONG_MS);
     put({ state: 'done', version: result?.installed_version, note: result?.note });

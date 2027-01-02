@@ -169,6 +169,27 @@ export function isAnswerLost(error) {
   return ['timeout', 'cancelled'].includes(code) || (code === 'unreachable' && (!machine || /outcome of the call is unknown/.test(message)));
 }
 
+/** How long a screen waits for what it reads. */
+export const READ_MS = 45_000;
+
+/** Ends the wait for `machine` after `ms`. The error is `silent`: the machine itself said nothing about time. */
+export async function within(ms, machine, work, signal = null) {
+  const abort = new AbortController();
+  signal?.addEventListener('abort', () => abort.abort(), { once: true });
+  let timer = null;
+  const end = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject({ code: 'timeout', message: `${machine} did not answer in time.`, hint: null, machine, silent: true });
+      abort.abort();
+    }, ms);
+  });
+  try {
+    return await Promise.race([work(abort.signal), end]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Whether a failed content request says the machine itself cannot serve content, so the UI may
  * stop offering previews from it. A file too large to show inline says something about one file,
@@ -244,7 +265,7 @@ function refusedValue(code, message, machine) {
   }
   const [, program] = /`([^`\s]+)` is not installed/.exec(message) || [];
   if (program) return `${program} is not installed on ${machine || 'this machine'}.`;
-  if (code === 'conflict' && !/chang|match/.test(message)) {
+  if (code === 'conflict' && !/\bchang|\bmatch\b/.test(message)) {
     return `Something on ${machine || 'this machine'} is in the way of that.`;
   }
   return null;

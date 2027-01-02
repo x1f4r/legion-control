@@ -1,7 +1,7 @@
 // Search in files: which files on which machine contain some words.
 
 import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
-import { escapeRegExp, groupMatches, readFrom, splitHits, trimLine } from '../../lib/manage.js';
+import { escapeRegExp, groupMatches, readFrom, SEARCH_MS, splitHits, trimLine } from '../../lib/manage.js';
 import { parentFilePath } from '../../lib/files.js';
 import { routeHref } from '../../lib/route.js';
 import { Empty } from '../common.js';
@@ -9,8 +9,6 @@ import { Gaps, MachineSelect } from './parts.js';
 
 const MATCHES = 200;
 const LINES = 3;
-/** A whole home folder takes its time. */
-const SEARCH_MS = 5 * 60_000;
 
 // Kept while the app is open, so coming back from a file finds the results again.
 // `left` are the machines that were still to answer, and the page's history entry has the same `id`.

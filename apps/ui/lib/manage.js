@@ -1,14 +1,12 @@
 // Pure helpers behind the screens in views/manage: check-up, versions, shared settings, machines,
 // agents, tokens, history and custom tools.
 
-// ── Reading one thing from every machine ────────────────────────────────────────────────────
+import { READ_MS, within } from './errors.js';
+import { joinNames } from './format.js';
 
-/** "a", "a and b", "a, b and c". */
-export function joinNames(names) {
-  const list = (names || []).filter(Boolean);
-  if (list.length < 2) return list[0] || '';
-  return `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
-}
+export { joinNames };
+
+// ── Reading one thing from every machine ────────────────────────────────────────────────────
 
 /**
  * Says which machines a fleet-wide screen does not cover, in as few lines as possible.
@@ -57,25 +55,12 @@ export function unexplainedFailures(machines = [], reads = new Map()) {
 /** Whether `error` leaves open what came of a call: it may have arrived, and its answer did not. */
 export const isLost = (error) => ['timeout', 'unreachable'].includes(error?.code) && error.details?.sent !== false;
 
-/** How long a screen waits for what it reads and for what it changes. Every tool gives up before, one that hangs does not. */
-export const READ_MS = 45_000;
+/** How long a screen waits for a change. */
 const CHANGE_MS = 90_000;
-/** A download and a setup over SSH take their time. */
+/** Looking through a whole home folder takes its time. */
+export const SEARCH_MS = 5 * 60_000;
+/** So do a download and a setup over SSH. */
 export const LONG_MS = 15 * 60_000;
-
-/** Ends the wait for `machine` after `ms`, as if it could not be reached. */
-export function within(ms, machine, work, signal = null) {
-  const abort = new AbortController();
-  signal?.addEventListener('abort', () => abort.abort(), { once: true });
-  let timer = null;
-  const end = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      reject({ code: 'unreachable', message: `${machine} did not answer in time.`, hint: null, machine });
-      abort.abort();
-    }, ms);
-  });
-  return Promise.race([work(abort.signal), end]).finally(() => clearTimeout(timer));
-}
 
 /** What `tool` says on `machine`, which has to answer in time. `link` can be the capabilities store too. */
 export const readFrom = (link, machine, tool, args = {}, { ms = READ_MS, ...options } = {}) =>

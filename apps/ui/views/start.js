@@ -3,7 +3,7 @@
 
 import { html, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { READ_MS, within } from '../lib/manage.js';
+import { READ_MS, within } from '../lib/errors.js';
 import { Notice } from './common.js';
 import { CommandLine, PairFlow, usePairing } from './pair-flow.js';
 
