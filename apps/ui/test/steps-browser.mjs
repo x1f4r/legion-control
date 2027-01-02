@@ -139,6 +139,18 @@ stepTest('Back closes the menu of an open file, not the file', {}, async (page, 
   assert.match(await page.evaluate(() => decodeURIComponent(location.hash)), /Rain.on.Glass/);
   assert.match(await page.locator('.music-title').innerText(), /Rain on Glass/);
 
+  // And gives its place back.
+  await page.locator('.music-top').getByRole('button', { name: 'More options' }).click();
+  await sheet.waitFor();
+  await page.evaluate(() => document.querySelector('audio[data-legion-music-audio]').dispatchEvent(new Event('ended')));
+  await page.locator('.music-title', { hasNotText: 'Rain on Glass' }).waitFor();
+  await page.evaluate(() => document.querySelector('.viewer button[aria-label^="Previous"]').click());
+  await page.locator('.music-title', { hasText: 'Rain on Glass' }).waitFor();
+  await page.goBack();
+  await sheet.waitFor({ state: 'detached' });
+  await page.waitForTimeout(200);
+  assert.match(await page.evaluate(() => decodeURIComponent(location.hash)), /Rain.on.Glass/);
+
   // And while the folder is chosen where a song goes, two entries above it.
   await page.locator('.music-top').getByRole('button', { name: 'More options' }).click();
   await sheet.getByText('Send to', { exact: true }).click();
