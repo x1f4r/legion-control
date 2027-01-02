@@ -442,6 +442,8 @@ function App() {
   pairingOpenRef.current = pairingOpen;
   const filesSheetRef = useRef(filesSheet);
   filesSheetRef.current = filesSheet;
+  const filesSelectedPathsRef = useRef(filesSelectedPaths);
+  filesSelectedPathsRef.current = filesSelectedPaths;
   const wakeSheetOpenRef = useRef(false);
   // Work that waits for a machine is lost in a restart.
   wakeSheetOpenRef.current = Boolean(wakeUiState?.sheet || wakeUiState?.hasWork);
@@ -2244,6 +2246,8 @@ function App() {
     () => ({
       folderPositions: new Map(),
       get confirmation() { return confirmRequestRef.current; },
+      get sheet() { return filesSheetRef.current; },
+      get selectedPaths() { return filesSelectedPathsRef.current; },
       closeConfirm,
       pushHref(href) {
         const pushDirect = (targetHref) => {
@@ -2295,10 +2299,13 @@ function App() {
       closeViewer() {
         const cur = routeRef.current;
         const folderHref = routeHref({ ...cur, viewer: null });
-        const hadSheet = sheetHistoryRef.current;
+        // Whichever sheet lies over it goes with it.
+        const hadSheet = sheetHistoryRef.current || filesSheetHistoryRef.current;
         if (hadSheet) {
           sheetHistoryRef.current = false;
+          filesSheetHistoryRef.current = false;
           setConfirmRequest(null);
+          setFilesSheet(null);
         }
         if (viewerHistoryPushedRef.current) {
           viewerHistoryPushedRef.current = false;
