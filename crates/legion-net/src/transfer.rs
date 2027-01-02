@@ -1331,6 +1331,7 @@ impl Transfer<'_> {
         to: &End,
         args: &TransferArgs,
     ) -> Result<TransferReport, ErrorBody> {
+        let (from, to) = (&self.spelled_out(from).await, &self.spelled_out(to).await);
         // A file is read for its hash here. What its blocks hold comes with that, before it is known
         // whether there is anything to compare them with, as reading it again costs far more.
         let compare = may_compare(from, to, args.if_exists.into());
@@ -1357,6 +1358,25 @@ impl Transfer<'_> {
                 ),
             )
             .with_machine(from.machine.clone())),
+        }
+    }
+
+    /// `end` with its path written from `/` on, if it begins with `~`, holds a `\` and is on a Unix
+    /// system, as that system's answer tells. Only then is the `\` known to be a part of a name.
+    async fn spelled_out(&self, end: &End) -> End {
+        if !end.path.starts_with("~/") || !end.path.contains('\\') {
+            return end.clone();
+        }
+        let above = end.path.trim_end_matches('/').rfind('/').unwrap_or(1);
+        let stat = json!({"op": "stat", "path": end.path[..above]});
+        match self.request::<StatReply>(end, stat).await {
+            Ok(StatReply {
+                resolved_path: Some(real),
+                ..
+            }) if real.starts_with('/') && !real.contains(char::REPLACEMENT_CHARACTER) => {
+                end.with_path(join(&real, &end.path[above + 1..]))
+            }
+            _ => end.clone(),
         }
     }
 
@@ -3571,7 +3591,7 @@ impl Transfer<'_> {
         there: &StatReply,
         arriving: &[Entry],
     ) -> Result<Option<End>, ErrorBody> {
-        let path = named.path.trim_end_matches(['/', '\\']);
+        let path = named.path.trim_end_matches(separators(&named.path));
         let name = file_name(path);
         let above = named.with_path(path[..path.len() - name.len()].to_owned());
         let stat: StatReply = self
@@ -4481,15 +4501,25 @@ fn batches(names: &[String]) -> Vec<&[String]> {
     out
 }
 
+/// What separates the names in `path`. A path that begins with `/` is from a Unix system, where `\`
+/// is a letter like any other. One that begins with `~` does not tell, so there both separate.
+fn separators(path: &str) -> &'static [char] {
+    if path.starts_with('/') {
+        &['/']
+    } else {
+        &['/', '\\']
+    }
+}
+
 fn ends_in_separator(path: &str) -> bool {
-    path.ends_with('/') || path.ends_with('\\')
+    path.ends_with(separators(path))
 }
 
 /// The last part of a path as the caller wrote it, whichever separator the machine uses.
 fn file_name(path: &str) -> &str {
-    let trimmed = path.trim_end_matches(['/', '\\']);
+    let trimmed = path.trim_end_matches(separators(path));
     trimmed
-        .rsplit(['/', '\\'])
+        .rsplit(separators(path))
         .next()
         .filter(|name| !name.is_empty())
         .unwrap_or(trimmed)
@@ -4540,8 +4570,8 @@ fn cannot_tell_apart_error(from: &End, to: &End, error: ErrorBody) -> ErrorBody 
 
 /// Returns the parent directory of `path` in the path syntax the caller wrote.
 fn parent_dir_of(path: &str) -> String {
-    let trimmed = path.trim_end_matches(['/', '\\']);
-    if let Some(pos) = trimmed.rfind(['/', '\\']) {
+    let trimmed = path.trim_end_matches(separators(path));
+    if let Some(pos) = trimmed.rfind(separators(path)) {
         let prefix = &trimmed[..pos];
         if prefix.is_empty() {
             return "/".to_owned();
@@ -4564,7 +4594,7 @@ fn parent_dir_of(path: &str) -> String {
 /// prefix (`~/...`, `/...`, or Windows drive path). For `~` paths, always uses forward slashes so
 /// reported paths are identical across Unix and Windows.
 fn replace_path_filename(path: &str, new_name: &str) -> String {
-    let trimmed = path.trim_end_matches(['/', '\\']);
+    let trimmed = path.trim_end_matches(separators(path));
     if trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
         let normalized = trimmed.replace('\\', "/");
         return match normalized.rfind('/') {
@@ -4572,7 +4602,7 @@ fn replace_path_filename(path: &str, new_name: &str) -> String {
             None => format!("~/{new_name}"),
         };
     }
-    match trimmed.rfind(['/', '\\']) {
+    match trimmed.rfind(separators(path)) {
         Some(pos) => {
             let sep = trimmed.as_bytes()[pos] as char;
             format!("{}{sep}{new_name}", &trimmed[..pos])
@@ -4581,15 +4611,20 @@ fn replace_path_filename(path: &str, new_name: &str) -> String {
     }
 }
 
-/// `dir` and `name` joined with the separator `dir` already uses.
+/// `dir` and `name`, which may be a path below it, joined with the separator `dir` already uses:
+/// Windows takes no other in a path that begins with `\\?\`.
 fn join(dir: &str, name: &str) -> String {
-    if ends_in_separator(dir) {
-        format!("{dir}{name}")
-    } else if dir.contains('\\') && !dir.contains('/') {
-        format!("{dir}\\{name}")
+    let (separator, name) = if dir.contains('\\') && !dir.contains('/') {
+        ("\\", name.replace('/', "\\"))
     } else {
-        format!("{dir}/{name}")
-    }
+        ("/", name.to_owned())
+    };
+    let separator = if ends_in_separator(dir) {
+        ""
+    } else {
+        separator
+    };
+    format!("{dir}{separator}{name}")
 }
 
 type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
@@ -6075,6 +6110,14 @@ mod tests {
         assert_eq!(join("/home/me/inbox/", "a.txt"), "/home/me/inbox/a.txt");
         assert_eq!(join(r"C:\Users\me", "a.txt"), r"C:\Users\me\a.txt");
         assert_eq!(join("~", "a.txt"), "~/a.txt");
+        assert_eq!(join(r"\\?\C:\me", "a/b.txt"), r"\\?\C:\me\a\b.txt");
+        assert_eq!(join(r"\\?\C:\", "a/b.txt"), r"\\?\C:\a\b.txt");
+        // On Unix it is a letter like any other.
+        assert_eq!(join(r"/home/me/L\", "a/b.txt"), r"/home/me/L\/a/b.txt");
+        assert_eq!(file_name(r"/home/me/a\b"), r"a\b");
+        assert_eq!(file_name(r"/home/me/L\/"), r"L\");
+        assert_eq!(parent_dir_of(r"/home/me/a\b"), "/home/me");
+        assert_eq!(replace_path_filename(r"/home/me/a\b", "c"), "/home/me/c");
     }
 
     /// A listing's usual bounds, with at most `entries` entries.

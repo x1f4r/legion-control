@@ -1970,6 +1970,11 @@ fn a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost() {
         // What only adds something changes no way.
         fs::remove_file(root.join("s/self")).unwrap();
         ok(&rpc.transfer(json!({"from": "~/self/s", "to": "~/self/alias/self"})));
+
+        // A file goes into a folder whose name ends in a backslash.
+        fs::create_dir(root.join("q\\")).unwrap();
+        ok(&rpc.transfer(json!({"from": "~/self/s/new", "to": "~/self/q\\"})));
+        assert_eq!(names_in(&root.join("q\\")), ["new"]);
     }
 
     // Into a new folder inside itself, where nothing is that a pattern in other letters could hide,
@@ -2377,6 +2382,33 @@ fn a_move_by_a_link_that_gives_way_takes_only_its_source() {
             false,
             &[("data/", ""), ("deep/", ""), ("p/a", "a"), ("p/d", "file")],
         ),
+        // A backslash is a letter of a name here, also the last one.
+        (
+            &[
+                ("L", "-> data"),
+                ("L\\", "-> data"),
+                ("data/a", "a"),
+                ("data/in/b", "b"),
+                ("p/x", "-> a"),
+            ],
+            "L\\",
+            "p",
+            false,
+            &[
+                ("L", "-> data"),
+                ("data/", ""),
+                ("p/a", "a"),
+                ("p/in/b", "b"),
+                ("p/x", "-> a"),
+            ],
+        ),
+        (
+            &[("q/a", "other"), ("q\\/x", "-> a"), ("s\\t/in/b", "b")],
+            "s\\t",
+            "q\\",
+            false,
+            &[("q/a", "other"), ("q\\/in/b", "b"), ("q\\/x", "-> a")],
+        ),
         // The destination is named by a link that is replaced there, or moved with the source.
         (
             &[
@@ -2428,10 +2460,10 @@ fn a_move_by_a_link_that_gives_way_takes_only_its_source() {
             }
         }
     };
-    for (before, from, to, delete, after) in cases {
+    for (before, from_name, to, delete, after) in cases {
         for from in [
-            format!("~/t/{from}"),
-            format!("twin:{}/{from}", t.display()),
+            format!("~/t/{from_name}"),
+            format!("twin:{}/{from_name}", t.display()),
         ] {
             put(before);
             for dry_run in [true, false] {
@@ -2443,7 +2475,8 @@ fn a_move_by_a_link_that_gives_way_takes_only_its_source() {
                 let want = owned(if dry_run { before } else { after });
                 assert_eq!(there(), want, "{from}: {moved}");
                 // A link that is kept since it leads elsewhere now is named.
-                let kept = !dry_run && after.iter().any(|(path, _)| *path == "L");
+                let kept =
+                    !dry_run && *from_name == "L" && after.iter().any(|(path, _)| *path == "L");
                 let said = moved["skipped"].to_string().contains("kept the link");
                 assert_eq!(said, kept, "{from}: {moved}");
             }
