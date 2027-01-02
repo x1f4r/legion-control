@@ -3,6 +3,7 @@
 import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { leaveScreenFor } from '../../lib/history.js';
 import { joinNames, makeSure, nameFoundProjects, readFrom, SEARCH_MS } from '../../lib/manage.js';
+import { LONG_LINE, shortName } from '../../lib/format.js';
 import { routeHref } from '../../lib/route.js';
 import { UnreadNotice } from '../common.js';
 import { Outcome } from '../connection-parts.js';
@@ -103,7 +104,7 @@ export function AddProjectScreen(props) {
   }
   function remove(project) {
     onRequestConfirm({
-      title: `Forget ${project.name} on ${machine}?`,
+      title: `Forget ${shortName(project.name)} on ${shortName(machine)}?`,
       summary: 'Its files stay where they are.',
       confirmLabel: 'Forget',
       onConfirm: () =>
@@ -147,7 +148,7 @@ export function AddProjectScreen(props) {
                     <div key=${p.path} class="row">
                       <span class="body">
                         <${FileNameSingle} className="title fn-title" name=${p.name} lines=${2} />
-                        <span class="sub"><bdi>${p.path}</bdi></span>
+                        <span class="sub"><bdi>${shortName(p.path, LONG_LINE)}</bdi></span>
                       </span>
                       ${mayAdd
                         ? html`<button type="button" class="btn small" disabled=${looking || adding !== null || !list} aria-busy=${adding === p.path ? 'true' : undefined} aria-label=${`Add ${p.name}`} onClick=${() => add([p])}>
@@ -180,7 +181,7 @@ export function AddProjectScreen(props) {
                   <div key=${p.name} class="row">
                     <span class="body">
                       <${FileNameSingle} className="title fn-title" name=${p.name} lines=${2} />
-                      <span class="sub"><bdi>${p.path}</bdi></span>
+                      <span class="sub"><bdi>${shortName(p.path, LONG_LINE)}</bdi></span>
                     </span>
                     ${mayUse(props, machine, 'proj.remove')
                       ? html`<button type="button" class="btn small" disabled=${Boolean(changing(machine, `project ${p.name}`))} aria-label=${`Forget ${p.name}`} onClick=${() => remove(p)}>Forget</button>`

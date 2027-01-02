@@ -3,6 +3,7 @@
 
 import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { canJoinFleet, LONG_MS, machineProblems, makeSure, nameFromAddress, readFrom, readMachineEntry, toMachineName } from '../../lib/manage.js';
+import { LONG_LINE, shortName } from '../../lib/format.js';
 import { leaveScreen } from '../../lib/history.js';
 import { routeHref } from '../../lib/route.js';
 import { MachineName, Notice, Sheet, UnreadNotice, useCutOff } from '../common.js';
@@ -59,9 +60,9 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
     let entry = { found: false, simple: false, keep: {} };
     let unread = null;
     // Why it cannot be changed here, should that be so.
-    let why = `This device cannot read how ${machine.name} is set up in fleet.toml on ${node}.`;
+    let why = `This device cannot read how ${shortName(machine.name)} is set up in fleet.toml on ${shortName(node)}.`;
     if (may('config.read')) {
-      why = `${machine.name} is set up by hand in fleet.toml on ${node}.`;
+      why = `${shortName(machine.name)} is set up by hand in fleet.toml on ${shortName(node)}.`;
       try {
         const read = await readFrom(link, node, 'config.read', { document: 'fleet.toml' });
         entry = readMachineEntry(read?.content, machine.name);
@@ -108,8 +109,8 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
 
   function remove(name) {
     onRequestConfirm({
-      title: `Remove ${name} from the fleet?`,
-      summary: `${node} no longer lists it. ${taken.length > 2 ? 'Your other machines do until you share settings. ' : ''}Nothing on ${name} is deleted, and it can be added again.`,
+      title: `Remove ${shortName(name)} from the fleet?`,
+      summary: `${shortName(node)} no longer lists it. ${taken.length > 2 ? 'Your other machines do until you share settings. ' : ''}Nothing on ${shortName(name)} is deleted, and it can be added again.`,
       confirmLabel: 'Remove',
       async onConfirm() {
         await set('fleet.remove', { name }, (m) => !m);
@@ -210,9 +211,9 @@ const osName = (os) => ({ linux: 'Linux', macos: 'macOS', windows: 'Windows' })[
 
 function describeEntry(m) {
   if (m.this_node) return 'This machine';
-  if (m.via) return `Through ${m.via}`;
+  if (m.via) return `Through ${shortName(m.via)}`;
   const targets = (m.systems || []).map((s) => (Array.isArray(s.target) ? s.target.join(' ') : s.target));
-  return targets.filter(Boolean).join(', ');
+  return shortName(targets.filter(Boolean).join(', '), LONG_LINE);
 }
 
 /** The one address of a machine that is reached over SSH, or ''. */
@@ -232,7 +233,7 @@ function MachineForm({ form, taken, mayAdd, locked, onRemove, onClose, onSave, o
 
   if (machine && (!mayAdd || !entry.simple || !wasAddress)) {
     return html`
-      <${Sheet} title=${machine.name} onClose=${onClose} className="manage-sheet">
+      <${Sheet} title=${shortName(machine.name)} onClose=${onClose} className="manage-sheet">
         <p>${describeEntry(machine)}</p>
         ${form.unread
           ? html`<${Notice} error=${form.unread} />`
@@ -258,7 +259,7 @@ function MachineForm({ form, taken, mayAdd, locked, onRemove, onClose, onSave, o
     return onSave(args);
   }
   return html`
-    <${FormSheet} title=${machine ? machine.name : 'Add a machine'} submit=${machine ? 'Save' : 'Add'}
+    <${FormSheet} title=${machine ? shortName(machine.name) : 'Add a machine'} submit=${machine ? 'Save' : 'Add'}
       onSubmit=${save} onClose=${onClose} onDone=${() => onDone(name)} locked=${locked}>
       <${TextField} label="Address" value=${address} placeholder="me@studio.example" inputmode="url" problem=${show.address}
         onInput=${(v) => {
@@ -283,17 +284,18 @@ function MachineForm({ form, taken, mayAdd, locked, onRemove, onClose, onSave, o
 function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
   const [state, setState] = useState({ phase: 'ping' });
   const alive = useRef(true);
+  const shown = shortName(name);
   const titleOf = ({ phase, tried, unasked, error }) => {
-    if (phase === 'ping') return `Reaching ${name}…`;
-    if (phase === 'install') return `Installing Legion on ${name}…`;
-    if (phase === 'ready') return `${name} is ready`;
+    if (phase === 'ping') return `Reaching ${shown}…`;
+    if (phase === 'install') return `Installing Legion on ${shown}…`;
+    if (phase === 'ready') return `${shown} is ready`;
     // What `node` did not do or say is no word about the new machine.
-    if (unasked || error?.unsure) return `${name} is added`;
-    return tried ? `Legion was not installed on ${name}` : `${name} is added but does not answer`;
+    if (unasked || error?.unsure) return `${shown} is added`;
+    return tried ? `Legion was not installed on ${shown}` : `${shown} is added but does not answer`;
   };
   function put(next) {
     if (alive.current) setState(next);
-    else if (next.phase === 'ready') sayLate(`${name} is ready.`);
+    else if (next.phase === 'ready') sayLate(`${shown} is ready.`);
     else if (next.phase === 'silent') sayLate(`${titleOf(next)}.`, next.error);
   }
   const probe = async () =>

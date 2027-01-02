@@ -2,8 +2,9 @@
 
 import { html, useState } from '../../vendor/preact-htm.js';
 import { describeTokenExpiry, describeTokenRights, makeSure, principalRole, readFrom } from '../../lib/manage.js';
-import { formatRelativeTime } from '../../lib/format.js';
+import { formatRelativeTime, shortName } from '../../lib/format.js';
 import { Choices, CopyButton, QrCode, Sheet, UnreadNotice } from '../common.js';
+import { FileNameSingle } from '../file-name.js';
 import { OwnerSwitch } from '../connection-parts.js';
 import { change, keepState, sayLate, useChanges } from '../kept.js';
 import { describeUnread, usePolicies, withAccess } from './access.js';
@@ -49,8 +50,8 @@ export function TokensScreen(props) {
 
   function remove(machine, token) {
     onRequestConfirm({
-      title: `Remove ${token.name}?`,
-      summary: `Every browser that uses it is signed out of ${machine}.`,
+      title: `Remove ${shortName(token.name)}?`,
+      summary: `Every browser that uses it is signed out of ${shortName(machine)}.`,
       confirmLabel: 'Remove',
       onConfirm: () =>
         change(machine, `token ${token.name}`, () =>
@@ -77,13 +78,13 @@ export function TokensScreen(props) {
       ${groups.map(
         ({ machine, tokens }) => html`
           <section key=${machine}>
-            <h2 class="label">${machine}</h2>
+            <h2 class="label"><${FileNameSingle} name=${machine} lines=${2} /></h2>
             <div class="list">
               ${tokens.map(
                 (t) => html`
                   <div key=${t.name} class="row">
                     <span class="body">
-                      <span class="title">${t.name}</span>
+                      <${FileNameSingle} className="title fn-title" name=${t.name} lines=${2} />
                       <span class="sub wrap">
                         <span class=${t.expired ? 'manage-late' : ''}>${describeTokenExpiry(t)}</span>${describeTokenRights(t) ? `, ${describeTokenRights(t)}` : ''}${t.created ? `, made ${formatRelativeTime(t.created)}` : ''}
                       </span>
@@ -172,7 +173,7 @@ function TokenForm({ link, tools, places, machines, node, taken, onClose, onMake
           ? html`<p>Only an owner can make a token.</p>`
           : roles
           ? html`
-              <${ChoiceList} label=${chosen === 'owner' && many ? 'On every machine it may' : `On ${machine} it may`} options=${options} value=${chosen} onChange=${(next) => {
+              <${ChoiceList} label=${chosen === 'owner' && many ? 'On every machine it may' : `On ${shortName(machine)} it may`} options=${options} value=${chosen} onChange=${(next) => {
                 setRole(next);
                 setAllowOwner(false);
               }} />
@@ -188,7 +189,7 @@ function TokenForm({ link, tools, places, machines, node, taken, onClose, onMake
 function TokenSheet({ made, here, onClose }) {
   const address = here ? `${window.location.origin}/#token=${encodeURIComponent(made.token)}` : null;
   return html`
-    <${Sheet} title=${`${made.name} is made`} onClose=${() => {}} className="manage-sheet">
+    <${Sheet} title=${`${shortName(made.name)} is made`} onClose=${() => {}} className="manage-sheet">
       <p>Copy it now. It is not shown again, and whoever has it gets in.</p>
       ${address ? html`<${QrCode} text=${address} label="Opens Legion signed in" />` : null}
       <pre class="out wrap manage-secret">${made.token}</pre>

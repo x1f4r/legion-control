@@ -1,9 +1,11 @@
 // Check-up: what needs a look on every machine, with the repair where Legion knows one.
 
 import { html } from '../../vendor/preact-htm.js';
+import { shortName } from '../../lib/format.js';
 import { checkAction, checkLevel, checkTitle, joinNames, makeSure, readFrom, summarizeCheckups } from '../../lib/manage.js';
 import { routeHref } from '../../lib/route.js';
 import { CodeText, Notice, useCutOff } from '../common.js';
+import { FileNameSingle } from '../file-name.js';
 import { Outcome } from '../connection-parts.js';
 import { keepState, readAgain, sayLate } from '../kept.js';
 import { Failure, Gaps, Headline, mayUse, useFleetRead, Waiting } from './parts.js';
@@ -45,7 +47,7 @@ export function CheckupScreen(props) {
           return !checks.some((c) => findingId(machine, c) === id && checkLevel(c) !== 'ok');
         });
       } catch (error) {
-        failure = { id, title: `${checkTitle(check)} on ${machine} was not repaired.`, error };
+        failure = { id, title: `${checkTitle(check)} on ${shortName(machine)} was not repaired.`, error };
         if (!repairs.watched(HERE)) sayLate(failure.title, error);
       }
       readAgain(machine);
@@ -53,7 +55,7 @@ export function CheckupScreen(props) {
     }
     if (action.tool !== 'meta.doctor') return run();
     return onRequestConfirm({
-      title: `Clear this on ${machine}?`,
+      title: `Clear this on ${shortName(machine)}?`,
       summary: 'Only once you have looked at the roles and the paired devices there.',
       confirmLabel: 'Clear',
       danger: false,
@@ -69,7 +71,7 @@ export function CheckupScreen(props) {
   // What failed is said at its finding, or below when that is not on the list.
   const unsaid = Object.entries(runs)
     .filter(([m, { error }]) => error && !findings.get(m)?.some((c) => checkAction(c, m)?.tool === 'meta.update'))
-    .map(([m, { error }]) => ({ title: `${m} was not updated.`, error }));
+    .map(([m, { error }]) => ({ title: `${shortName(m)} was not updated.`, error }));
   for (const [m, { failed }] of Object.entries(repaired)) if (failed && !findings.get(m)?.some((c) => findingId(m, c) === failed.id)) unsaid.push(failed);
   return html`
     <div class="manage">
@@ -100,7 +102,7 @@ export function CheckupScreen(props) {
       ${troubled.map(
         ({ machine, findings }) => html`
           <section key=${machine}>
-            <h2 class="label">${machine}</h2>
+            <h2 class="label"><${FileNameSingle} name=${machine} lines=${2} /></h2>
             <div class="list">
               ${findings.map((check) => {
                 const id = findingId(machine, check);
@@ -151,8 +153,8 @@ export function CheckupScreen(props) {
               ${sum.machines.map(
                 ({ machine, checks }) => html`
                   <section key=${machine}>
-                    <h2 class="label">${machine}</h2>
-                    <dl class="manage-facts">
+                    <h2 class="label"><${FileNameSingle} name=${machine} lines=${2} /></h2>
+                    <dl class="facts manage-facts">
                       ${checks.map(
                         (check, i) => html`
                           <div key=${check.id || i}>

@@ -4,6 +4,7 @@ import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { escapeRegExp, groupMatches, readFrom, SEARCH_MS, splitHits, trimLine } from '../../lib/manage.js';
 import { parentFilePath } from '../../lib/files.js';
 import { routeHref } from '../../lib/route.js';
+import { LONG_LINE, shortName } from '../../lib/format.js';
 import { Empty } from '../common.js';
 import { FileNameSingle } from '../file-name.js';
 import { Gaps, MachineSelect } from './parts.js';
@@ -130,7 +131,7 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
                     href=${routeHref({ section: 'files', view: 'folder', machine: name, path: parent, viewer: { machine: name, path } })}>
                     <span class="body">
                       <${FileNameSingle} className="title fn-title" name=${path.split(/[\\/]/).pop()} lines=${2} />
-                      <span class="sub"><bdi>${parent}</bdi></span>
+                      <span class="sub"><bdi>${shortName(parent, LONG_LINE)}</bdi></span>
                       <span class="manage-lines mono">
                         ${matches.slice(0, LINES).map(
                           (m) => html`<span key=${m.line}><i>${m.line}</i><span>${splitHits(trimLine(m.text, results.needle), results.needle).map(
