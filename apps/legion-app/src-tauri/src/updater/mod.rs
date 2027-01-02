@@ -1293,6 +1293,26 @@ impl UpdateManager {
             *generation = generation.wrapping_add(1);
             next = *generation;
         });
+        // What was stopped leaves no "Checking for updates…" behind, which has no button to go on.
+        if matches!(self.snapshot().phase.as_str(), "checking" | "downloading") {
+            self.update_state(|st| {
+                st.progress = None;
+                let phase = match &st.available {
+                    None => "up_to_date",
+                    Some(avail) => match &st.failed_update {
+                        Some(failed) if failed.sequence == avail.sequence => {
+                            st.last_error = Some(failed.reason.clone());
+                            st.last_error_detail = failed.detail.clone();
+                            "error"
+                        }
+                        _ if st.manual_command.is_some() => "manual",
+                        _ if avail.downloaded && st.can_self_install => "ready",
+                        _ => "available",
+                    },
+                };
+                st.phase = phase.to_owned();
+            });
+        }
         // Mark `next` as seen only if no newer caller has already superseded it; if another
         // caller bumped again before we got here, leave the newer value unseen so our very first
         // `cancel_rx.changed().await` returns immediately.
@@ -1570,8 +1590,19 @@ impl UpdateManager {
         force_download: bool,
         is_metered: bool,
     ) -> Result<UpdateState, AppError> {
-        self.check_with_client_at(client, nodes, force_download, is_metered, now_unix_secs())
+        match self
+            .check_with_client_at(client, nodes, force_download, is_metered, now_unix_secs())
             .await
+        {
+            Err(err) => Ok(self.update_state(|st| {
+                st.phase = "error".to_owned();
+                st.progress = None;
+                st.last_error =
+                    Some("Could not finish downloading the update right now.".to_owned());
+                st.last_error_detail = Some(err.message);
+            })),
+            done => done,
+        }
     }
 
     /// Deterministic variant of [`Self::check_with_client`] evaluating rollback retry windows at
@@ -5905,6 +5936,76 @@ mod tests {
             Duration::ZERO,
             "cancelled background check must finish without advancing virtual time to LIST_NODE_TIMEOUT"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_check_leaves_a_downloaded_update_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rel_sk, rel_pk) = keypair(0x8a);
+        let mut fleet = FakeFleet::new();
+        fleet.set_behavior("slow", NodeBehavior::StallListForever);
+        fleet.add_set(
+            "fast",
+            build_fake_set(
+                Channel::Stable,
+                "0.2.0",
+                202611250210,
+                "Legion.apk",
+                Os::Android,
+                Arch::Universal,
+                InstallKind::Apk,
+                b"fast-apk",
+                &rel_sk,
+            ),
+        );
+        let fleet = Arc::new(fleet);
+        let mgr = Arc::new(UpdateManager::with_config(
+            dir.path().join("updates"),
+            TrustAnchors::with_keys(rel_pk, None),
+            Os::Android,
+            Arch::Aarch64,
+            PlatformEnv::Android,
+            "0.1.0".to_owned(),
+            "old".to_owned(),
+            202611250200,
+        ));
+        let slow = ["slow".to_owned()];
+        let st = mgr
+            .check_with_client(fleet.as_ref(), &["fast".to_owned()], true, false)
+            .await
+            .unwrap();
+        assert_eq!(st.phase, "ready", "{st:?}");
+
+        // A second check takes over from the first, and its machine never answers.
+        let (mgr_bg, fleet_bg) = (Arc::clone(&mgr), Arc::clone(&fleet));
+        let stopped = tokio::spawn(async move {
+            mgr_bg
+                .check_with_client(fleet_bg.as_ref(), &["slow".to_owned()], false, false)
+                .await
+        });
+        fleet.wait_stalled_list_entered().await;
+        assert_eq!(mgr.snapshot().phase, "checking");
+        let st = mgr
+            .check_with_client(fleet.as_ref(), &slow, false, false)
+            .await
+            .unwrap();
+        stopped.await.unwrap().unwrap();
+        assert_eq!(st.phase, "ready", "{st:?}");
+
+        // Starting to install stops a check as well.
+        let (mgr_bg, fleet_bg) = (Arc::clone(&mgr), Arc::clone(&fleet));
+        let stopped = tokio::spawn(async move {
+            mgr_bg
+                .check_with_client(fleet_bg.as_ref(), &["slow".to_owned()], false, false)
+                .await
+        });
+        while mgr.snapshot().phase != "checking" {
+            tokio::task::yield_now().await;
+        }
+        let _ = mgr.bump_generation();
+        assert_eq!(mgr.snapshot().phase, "ready");
+        stopped.await.unwrap().unwrap();
+        assert_eq!(mgr.snapshot().phase, "ready");
     }
 
     #[tokio::test]
