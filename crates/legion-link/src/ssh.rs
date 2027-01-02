@@ -1419,14 +1419,13 @@ fn build_ssh_config(
         compression: Cow::Borrowed(&[compression::NONE]),
     };
 
-    Ok(client::Config {
-        preferred,
-        keepalive_interval: timeouts.keepalive_interval,
-        keepalive_max: timeouts.keepalive_max,
-        window_size,
-        nodelay: true,
-        ..client::Config::default()
-    })
+    let mut config = client::Config::default();
+    config.preferred = preferred;
+    config.keepalive_interval = timeouts.keepalive_interval;
+    config.keepalive_max = timeouts.keepalive_max;
+    config.window_size = window_size;
+    config.nodelay = true;
+    Ok(config)
 }
 
 ///

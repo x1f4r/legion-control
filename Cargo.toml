@@ -40,7 +40,7 @@ process-wrap = { version = "11.1.0", default-features = false }
 # In-process SSH client for mobile and app controllers (behind legion-link's `ssh` feature).
 # Uses the `ring` crypto backend rather than `aws-lc-rs` so cross-compilation to Android NDK and
 # iOS needs only a C compiler and no cmake or bindgen.
-russh = { version = "0.66.1", default-features = false, features = [
+russh = { version = "0.67.1", default-features = false, features = [
     "ring", "key-rsa", "key-ecdsa", "kex-dh", "kex-mlkem", "cipher-aes-ctr", "cipher-aes-gcm",
 ] }
 rustix = { version = "1.1.6", features = ["fs"] }

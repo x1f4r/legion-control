@@ -5,6 +5,7 @@
 //!    channel closes while the session keeps answering calls.
 //! 2. A peer that ignores the end of input: the bridge still sends `SSH_MSG_CHANNEL_CLOSE`, so
 //!    the channel and the server's session slot are released.
+//! 3. A server that opens channels of its own: nobody here asked for one, so each is refused.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -33,6 +34,8 @@ enum Mode {
     Flood { small: usize, limit: usize },
     /// Answers a stream request with 16 bytes and then ignores the client's end of input.
     IgnoreEof,
+    /// Before it answers the first call, opens a channel of every kind to the client.
+    OpensChannels,
 }
 
 struct ServerState {
@@ -44,6 +47,8 @@ struct ServerState {
     stream_eof: AtomicBool,
     stream_close: AtomicBool,
     calls: AtomicUsize,
+    /// The channels the server opened by itself, each with whether the client took it.
+    opened: Mutex<Vec<(&'static str, bool)>>,
 }
 
 struct Handler {
@@ -130,8 +135,18 @@ impl russh::server::Handler for Handler {
                 let reply = if req.method == method::HELLO {
                     Response::ok(req.id, hello("relay"))
                 } else {
-                    self.state.calls.fetch_add(1, Ordering::SeqCst);
-                    Response::ok(req.id, json!({ "answered": true }))
+                    let first = self.state.calls.fetch_add(1, Ordering::SeqCst) == 0;
+                    let reply = Response::ok(req.id, json!({ "answered": true }));
+                    if first && matches!(self.state.mode, Mode::OpensChannels) {
+                        let (handle, state) = (session.handle(), Arc::clone(&self.state));
+                        tokio::spawn(async move {
+                            open_every_kind(&handle, &state).await;
+                            let line = format!("{}\n", serde_json::to_string(&reply).unwrap());
+                            let _ = handle.data(channel, line.into_bytes()).await;
+                        });
+                        continue;
+                    }
+                    reply
                 };
                 let mut out = serde_json::to_string(&reply).unwrap();
                 out.push('\n');
@@ -193,7 +208,7 @@ impl Handler {
             .into_bytes()
         };
         match self.state.mode {
-            Mode::IgnoreEof => {
+            Mode::IgnoreEof | Mode::OpensChannels => {
                 session.data(channel, ready(1024))?;
                 session.data(channel, vec![b'X'; 16])?;
             }
@@ -228,6 +243,33 @@ impl Handler {
     }
 }
 
+/// Opens one channel of every kind a server can, and notes which of them the client took.
+async fn open_every_kind(handle: &russh::server::Handle, state: &ServerState) {
+    let here = "127.0.0.1";
+    let taken = [
+        ("session", handle.channel_open_session().await.is_ok()),
+        ("auth-agent", handle.channel_open_agent().await.is_ok()),
+        ("x11", handle.channel_open_x11(here, 6000).await.is_ok()),
+        ("direct-tcpip", {
+            let opened = handle.channel_open_direct_tcpip(here, 22, here, 50000);
+            opened.await.is_ok()
+        }),
+        ("direct-streamlocal", {
+            let opened = handle.channel_open_direct_streamlocal("/run/legion.sock");
+            opened.await.is_ok()
+        }),
+        ("forwarded-tcpip", {
+            let opened = handle.channel_open_forwarded_tcpip(here, 22, here, 50000);
+            opened.await.is_ok()
+        }),
+        ("forwarded-streamlocal", {
+            let opened = handle.channel_open_forwarded_streamlocal("/run/legion.sock");
+            opened.await.is_ok()
+        }),
+    ];
+    state.opened.lock().await.extend(taken);
+}
+
 /// Starts a server for one connection on 127.0.0.1 and returns a [`Link`] whose node `relay`
 /// reaches it.
 async fn start(mode: Mode) -> (Link, Arc<ServerState>, tokio::task::JoinHandle<()>) {
@@ -250,6 +292,7 @@ async fn start(mode: Mode) -> (Link, Arc<ServerState>, tokio::task::JoinHandle<(
         stream_eof: AtomicBool::new(false),
         stream_close: AtomicBool::new(false),
         calls: AtomicUsize::new(0),
+        opened: Mutex::new(Vec::new()),
     });
     let server_state = Arc::clone(&state);
     let server = tokio::spawn(async move {
@@ -443,6 +486,24 @@ async fn a_peer_that_ignores_end_of_input_still_gets_channel_close() {
         "the bridge never sent CHANNEL_CLOSE to a peer that ignored EOF"
     );
 
+    link.close().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_channel_that_the_server_opens_is_refused() {
+    let _serial = SERIAL.lock().await;
+    let (link, state, server) = start(Mode::OpensChannels).await;
+    // The answer comes only after the client has said something about each of them.
+    let first = link.call("relay", "meta.whoami", json!({}), None, |_| {});
+    assert_eq!(first.await.unwrap(), json!({ "answered": true }));
+    let opened = state.opened.lock().await.clone();
+    assert_eq!(opened.len(), 7);
+    assert!(opened.iter().all(|(_, taken)| !taken), "{opened:?}");
+
+    // The session itself goes on.
+    let second = link.call("relay", "meta.whoami", json!({}), None, |_| {});
+    assert_eq!(second.await.unwrap(), json!({ "answered": true }));
     link.close().await;
     server.abort();
 }
