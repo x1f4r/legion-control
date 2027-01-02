@@ -1746,6 +1746,7 @@ export function FilesViewer({
       sameFile && rec.lastAttemptAt > 0 && now - rec.lastAttemptAt < MEDIA_RECOVERY_WINDOW_MS;
     const canRefresh = Boolean(caps?.hasContentUrl && typeof link?.contentUrl === 'function');
     const signal = abortRef.current?.signal;
+    setMediaState((prev) => ({ ...prev, loading: true }));
 
     const inspection = await inspectFailedMedia(link, kind, expectedUrl, el, signal);
     if (!inspection || activeFileKeyRef.current !== expectedKey || activeMediaUrlRef.current !== expectedUrl) {
@@ -1765,19 +1766,6 @@ export function FilesViewer({
       !recentlyTried &&
       canRefresh
     ) {
-      const savedTime =
-        el && typeof el.currentTime === 'number' && Number.isFinite(el.currentTime) && el.currentTime > 0
-          ? el.currentTime
-          : playbackRef.current.key === expectedKey
-            ? playbackRef.current.time
-            : 0;
-      const savedPlay =
-        kind !== 'image' &&
-        Boolean(
-          (playbackRef.current.key === expectedKey && playbackRef.current.wantPlay) ||
-            (el && !el.paused && !el.ended),
-        );
-
       recoveryRef.current = { key: expectedKey, lastAttemptAt: now, inFlight: true };
       try {
         let res = null;
@@ -1819,11 +1807,12 @@ export function FilesViewer({
         }
         mintedUrlRef.current = res.url;
         if (kind !== 'image') {
+          const last = playbackRef.current.key === expectedKey ? playbackRef.current : null;
           pendingResumeRef.current = {
             key: expectedKey,
             url: res.url,
-            time: savedTime,
-            play: savedPlay,
+            time: el?.currentTime > 0 ? el.currentTime : last?.time || 0,
+            play: Boolean(last?.wantPlay || (el && !el.paused && !el.ended)),
           };
         }
         setMediaState({

@@ -1993,6 +1993,49 @@ browserTest(
         await context.close();
       }
 
+      // 3. Play is pressed and the address turns out to be dead: the wait for another one is shown,
+      //    and then it plays, or stays paused if Pause was pressed meanwhile.
+      for (const pause of [false, true]) {
+        tracker.setStep(`another address is waited for, ${pause ? 'and Pause holds' : 'and it plays'}`);
+        deadGeneration = 1;
+        serveBrokenFresh = false;
+        const context = await browser.newContext({ viewport: { width: 1100, height: 720 } });
+        await context.addInitScript((origin) => {
+          window.__TEST_MINTS__ = 0;
+          window.__LEGION_MOCK_OVERRIDE_CONTENT_URL__ = async ({ path: p }) => {
+            if (!String(p || '').endsWith('.mp4')) return null;
+            const url = `${origin}/test-media/${++window.__TEST_MINTS__}/clip.webm`;
+            await new Promise((resolve) => { window.__TEST_ANSWER__ = resolve; });
+            return { url, expires_in: 120 };
+          };
+        }, baseUrl);
+        const page = tracker.attach(await context.newPage(), { label: 'waits-for-another', collectPage: pageErrors });
+        await page.goto(`${baseUrl}/?mock#/files/tower/%2Fhome%2Fme%2FVideos%2FHoliday`, { waitUntil: 'domcontentloaded' });
+        await page.locator('.grid a.cell[aria-label="Arrival.mp4"]').click();
+        await page.locator('.primary-transport[aria-label="Play"]').click();
+        await page.evaluate(() => window.__TEST_ANSWER__());
+        await page.waitForFunction(() => document.querySelector('.viewer video')?.error);
+        await page.locator('.player-spinner').waitFor();
+        await page.locator('.primary-transport[aria-label="Pause"]').waitFor();
+        if (pause) await page.locator('.primary-transport').click();
+        await page.waitForFunction(() => window.__TEST_MINTS__ === 2);
+        await page.evaluate(() => window.__TEST_ANSWER__());
+        await page.waitForFunction(() => document.querySelector('.viewer video')?.readyState >= 3);
+        await page.locator('.player-spinner').waitFor({ state: 'detached' });
+        assert.equal(await page.evaluate(() => document.querySelector('.viewer video').paused), pause);
+        if (!pause) {
+          // Nothing more arrives for a while, and what is there is still being played.
+          await page.evaluate(() => {
+            const v = document.querySelector('.viewer video');
+            v.playbackRate = 0.1;
+            v.dispatchEvent(new Event('stalled'));
+          });
+          await page.waitForTimeout(600);
+          assert.equal(await page.locator('.player-spinner').count(), 0);
+        }
+        await context.close();
+      }
+
       assert.deepEqual(pageErrors, [], `Page errors: ${pageErrors.join('; ')}`);
     } finally {
       await browser.close();

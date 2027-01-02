@@ -1110,7 +1110,7 @@ export function VideoPlayer({
         controller.setLoading(true);
         return;
       }
-      const loadingNext = !v || !mediaUrlRef.current || v.readyState < 1;
+      const loadingNext = !v || !mediaUrlRef.current || v.readyState < 1 || Boolean(v.error);
       if (loadingNext) {
         const nextWant = !wantPlayAfterSwapRef.current;
         wantPlayAfterSwapRef.current = nextWant;
@@ -1875,25 +1875,23 @@ export function VideoPlayer({
           wantPlayAfterSwapRef.current = false;
           pendingPlayIntentRef.current = null;
           setPendingPlayIntent(null);
-          if (!recovered) {
-            if (wantPlay) {
-              controller.setPlaying(true);
-              v.play().catch(() => {
-                controller.setPlaying(false);
-              });
-            } else if (pendingIntent === false) {
-              if (!v.paused) {
-                try {
-                  v.pause();
-                } catch {
-                  // Ignore pause errors.
-                }
-              }
+          if (wantPlay) {
+            controller.setPlaying(true);
+            v.play().catch(() => {
               controller.setPlaying(false);
-            } else {
-              // Preserve playback that already started before the queued loadedmetadata event fired.
-              controller.setPlaying(!v.paused && !v.ended);
+            });
+          } else if (pendingIntent === false) {
+            if (!v.paused) {
+              try {
+                v.pause();
+              } catch {
+                // Ignore pause errors.
+              }
             }
+            controller.setPlaying(false);
+          } else if (!recovered) {
+            // Preserve playback that already started before the queued loadedmetadata event fired.
+            controller.setPlaying(!v.paused && !v.ended);
           }
         }}
         onLoadedData=${(e) => {
@@ -1941,8 +1939,9 @@ export function VideoPlayer({
         onWaiting=${() => {
           if (mediaUrlRef.current) controller.onWaiting();
         }}
-        onStalled=${() => {
-          if (mediaUrlRef.current) controller.onWaiting();
+        onStalled=${(e) => {
+          // Nothing arrives, which matters only once what is there has been played.
+          if (mediaUrlRef.current && e.currentTarget.readyState < 3) controller.onWaiting();
         }}
         onSeeked=${(e) => {
           const v = e.currentTarget;
@@ -1995,8 +1994,12 @@ export function VideoPlayer({
           if (!mediaUrlRef.current || !e.currentTarget.getAttribute('src')) return;
           endHold2x();
           spaceHoldRef.current?.cancel?.();
+          const want = effectivePlayingRef.current;
           wantPlayAfterSwapRef.current = false;
           if (onMediaError && onMediaError(e.currentTarget) === true) return;
+          // It goes on, or does not, with the next address.
+          wantPlayAfterSwapRef.current = want;
+          setPendingPlayIntent(want);
           controller.setError(true);
         }}
       />
@@ -2451,12 +2454,7 @@ export function MusicPlayer({
 
   const prevIsRestart = !queue.prev || shouldMusicPrevRestart(displayTime);
   const showNext = Boolean(queue.next);
-  const repeatLabel =
-    repeat === 'folder'
-      ? 'Repeat folder (tap for repeat one)'
-      : repeat === 'one'
-        ? 'Repeat one song (tap to turn off)'
-        : 'Repeat off (tap to repeat folder)';
+  const repeatLabel = { folder: 'Repeat folder', one: 'Repeat song' }[repeat] || 'Repeat';
 
   return html`
     <div
