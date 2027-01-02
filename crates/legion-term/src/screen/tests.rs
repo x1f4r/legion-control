@@ -788,3 +788,28 @@ fn a_character_is_repeated_as_in_another_terminal() {
         }
     }
 }
+
+/// A terminal with one row has nothing below the cell that a wide character skips.
+#[test]
+fn a_skipped_cell_is_no_blank_in_the_lines_above_a_single_row() {
+    for (cols, text, wanted) in [
+        (2, "x世", "x世"),
+        (5, "abcd世ef", "abcd世ef"),
+        (5, "abcd世世世x", "abcd世世世x"),
+        (5, "\x1b[41mabcd世", "abcd世"),
+        // Something else came there in the end, so it is one.
+        (5, "abcd世\x1b[2Ky", "abcd   y"),
+        (5, "abcd世\rzz", "abcd zz"),
+        (5, "abcd世\r\n", "abcd世"),
+    ] {
+        for rows in [1, 2] {
+            let mut screen = Screen::new(cols, rows, 1 << 16);
+            screen.feed(text.as_bytes());
+            check(&screen);
+            assert_eq!(screen.text(u32::MAX), wanted, "{rows} rows, {text:?}");
+            let mut again = Screen::new(cols, rows, 1 << 16);
+            again.feed(&screen.snapshot(u32::MAX));
+            same(&screen, &again, true, text);
+        }
+    }
+}

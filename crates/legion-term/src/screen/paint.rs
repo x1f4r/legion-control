@@ -23,7 +23,8 @@ pub(super) struct Keeper {
 }
 
 impl Keeper {
-    /// `next` is the row below, and the last line of the history is what stood above.
+    /// `next` is the row below, if there is one yet, and the last line of the history is what stood
+    /// above.
     pub(super) fn store(
         &mut self,
         cells: &Row<Cell>,
@@ -32,10 +33,15 @@ impl Keeper {
     ) {
         history.settle(Some(&cells[Column(0)]));
         self.bytes.clear();
-        let next = next.map(|next| &next[Column(0)]);
+        let last = &cells[Column(cells.len() - 1)];
+        // What comes below is asked again when it is there.
+        let skips = match next {
+            Some(next) => makes_way(last, &next[Column(0)]),
+            None => is_skipped(last) && runs_on(cells),
+        };
         let whole = row(
             cells,
-            next,
+            skips,
             history.runs_on(),
             LINE,
             &mut self.brush,
@@ -44,11 +50,10 @@ impl Keeper {
         self.brush.rinse(&mut self.bytes);
         if !whole {
             self.bytes.clear();
-            plain(cells, &mut self.bytes);
+            plain(cells, skips, &mut self.bytes);
         }
         history.push(&self.bytes, cells.len(), runs_on(cells));
-        let last = &cells[Column(cells.len() - 1)];
-        if whole && next.is_some_and(|next| makes_way(last, next)) {
+        if skips {
             history.leave_out(last.clone());
         }
     }
@@ -61,10 +66,10 @@ pub(super) fn runs_on(cells: &Row<Cell>) -> bool {
 }
 
 /// Writes a row with all its looks. Returns `false` and stops if that takes more than `limit`
-/// bytes.
+/// bytes. `skips` says that the last cell makes way for the wide character below.
 pub(super) fn row(
     cells: &Row<Cell>,
-    next: Option<&Cell>,
+    skips: bool,
     continued: bool,
     limit: usize,
     brush: &mut Brush,
@@ -77,7 +82,7 @@ pub(super) fn row(
     let mut ground = None;
     if last.flags.contains(Flags::WRAPLINE) {
         // The terminal leaves this cell empty by itself when the wide character comes.
-        if next.is_some_and(|next| makes_way(last, next)) {
+        if skips {
             end -= 1;
         }
     } else if blank(last) {
@@ -138,10 +143,10 @@ fn goes_with(cell: &Cell, next: &Cell) -> bool {
 }
 
 /// Writes only the characters of a row, for the few whose looks take too much room.
-pub(super) fn plain(cells: &Row<Cell>, out: &mut Vec<u8>) {
+pub(super) fn plain(cells: &Row<Cell>, skips: bool, out: &mut Vec<u8>) {
     let start = out.len();
     let mut end = start;
-    for cell in cells {
+    for cell in &cells[..][..cells.len() - usize::from(skips)] {
         if cell.flags.contains(Flags::HIDDEN) {
             out.push(b' ');
         } else if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
@@ -151,7 +156,10 @@ pub(super) fn plain(cells: &Row<Cell>, out: &mut Vec<u8>) {
             }
         }
     }
-    out.truncate(end);
+    // Blanks at the end of a row stand in the middle of a line that goes on.
+    if !runs_on(cells) {
+        out.truncate(end);
+    }
 }
 
 fn push(c: char, out: &mut Vec<u8>) {
@@ -171,9 +179,12 @@ fn blank(cell: &Cell) -> bool {
 
 /// Whether the last cell of a row is empty because the wide character that is next did not fit.
 pub(super) fn makes_way(last: &Cell, next: &Cell) -> bool {
+    is_skipped(last) && next.flags.contains(Flags::WIDE_CHAR) && alike(last, next)
+}
+
+/// Whether nothing was written there but the mark of such a cell.
+fn is_skipped(last: &Cell) -> bool {
     last.flags - STYLE - Flags::WRAPLINE == Flags::LEADING_WIDE_CHAR_SPACER
         && last.c == ' '
         && last.zerowidth().is_none_or(<[char]>::is_empty)
-        && next.flags.contains(Flags::WIDE_CHAR)
-        && alike(last, next)
 }

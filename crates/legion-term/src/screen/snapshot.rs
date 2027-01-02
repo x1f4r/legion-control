@@ -330,9 +330,10 @@ fn rows(page: &Page, continued: bool, room: usize) -> Vec<u8> {
     let mut runs_on = continued;
     for row in 0..count {
         let cells = &page.grid[line(row)];
-        let next = (row + 1 < count).then(|| &page.grid[line(row + 1)][Column(0)]);
+        let last = &cells[Column(cells.len() - 1)];
+        let skips = row + 1 < count && paint::makes_way(last, &page.grid[line(row + 1)][Column(0)]);
         let left = room.saturating_sub(out.len() + 8);
-        if !paint::row(cells, next, runs_on, left, &mut brush, &mut out) {
+        if !paint::row(cells, skips, runs_on, left, &mut brush, &mut out) {
             return shares(page, room);
         }
         runs_on = paint::runs_on(cells);
@@ -354,11 +355,11 @@ fn shares(page: &Page, room: usize) -> Vec<u8> {
         let cells = &page.grid[line(row)];
         let start = out.len();
         let mut brush = Brush::default();
-        if paint::row(cells, None, false, share, &mut brush, &mut out) {
+        if paint::row(cells, false, false, share, &mut brush, &mut out) {
             brush.rinse(&mut out);
         } else {
             out.truncate(start);
-            paint::plain(cells, &mut out);
+            paint::plain(cells, false, &mut out);
             if out.len() - start > share {
                 out.truncate(start);
             }
