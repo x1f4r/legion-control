@@ -194,7 +194,11 @@
 }
 
 .manage-facts dt {
-  width: 7.5em;
+  width: 7em;
+}
+
+.manage-facts dd.mono {
+  line-height: inherit;
 }
 
 /* ── History ────────────────────────────────────────────────────────────────────────────────── */
