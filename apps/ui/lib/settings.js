@@ -755,14 +755,7 @@ export function formatDisagreementNotice(disagreement, technical = false) {
   if (!disagreement || typeof disagreement !== 'object' || !disagreement.machine) return null;
   const reports = Array.isArray(disagreement.reports) ? disagreement.reports : [];
   const reporters = reports.map((r) => String(r?.reported_by || '').trim()).filter(Boolean);
-  const who =
-    reporters.length === 0
-      ? 'Paired machines'
-      : reporters.length === 1
-        ? reporters[0]
-        : reporters.length === 2
-          ? `${reporters[0]} and ${reporters[1]}`
-          : `${reporters.slice(0, -1).join(', ')} and ${reporters[reporters.length - 1]}`;
+  const who = joinNames(reporters) || 'Paired machines';
   const title = `${who} describe ${disagreement.machine} differently; not connecting to it directly`;
   const details = technical
     ? reports.map((r) => {
