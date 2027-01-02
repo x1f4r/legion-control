@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  awayReasons,
+  machineStanding,
   combineActivity,
   describePlainPermissions,
   describeRolePlain,
@@ -9,7 +11,6 @@ import {
   formatClock,
   formatDay,
   formatDeviceTransferTitle,
-  formatMachineStatusPhrase,
   formatMachinesHeaderSubtitle,
   formatMoment,
   formatPastLine,
@@ -163,29 +164,17 @@ test('days and moments read as a person says them', () => {
   assert.equal(formatMoment('nonsense', now), '');
 });
 
-test('machine status phrases and header subtitle read in plain words', () => {
-  const now = 1_700_000_000_000;
-  assert.equal(formatMachineStatusPhrase({ reachable: true, busy: false, runningJobs: 0 }), 'Idle');
-  assert.equal(
-    formatMachineStatusPhrase({ reachable: true, busy: true, runningJobs: 2 }),
-    'Busy, 2 things running',
-  );
-  assert.equal(
-    formatMachineStatusPhrase({
-      reachable: true,
-      busy: true,
-      runningJobs: 0,
-      busyReasons: [{ source: 'rule', name: 'agents', detail: '2 running' }],
-    }),
-    'Busy, agents',
-  );
-  assert.equal(
-    formatMachineStatusPhrase({ reachable: false, lastSeenAt: now - 14 * 86_400_000 }, now),
-    'Last on 14 days ago',
-  );
-  assert.equal(formatMachineStatusPhrase({ reachable: false, lastSeenAt: null }, now), 'Off');
-  assert.equal(formatMachineStatusPhrase({ reachable: false, lastSeenAt: now - 5000 }, now), 'Off');
+test('why nothing comes from machines is said for each reason, and a refusal is never called off', () => {
+  const off = { status: 'offline', reachable: false };
+  const machines = [
+    { ...off, name: 'laptop' }, { ...off, name: 'nas' }, { ...off, name: 'pi', error: { code: 'denied' } },
+    { name: 'attic', reachable: true, unanswered: true }, { name: 'tower', reachable: true }, { name: 'studio', status: 'asking', asking: true },
+  ];
+  assert.deepEqual(machines.map(machineStanding), ['off', 'off', 'refused', 'silent', 'on', 'asking']);
+  assert.deepEqual(awayReasons(machines), ['laptop and nas are off', 'attic is not reachable', 'pi refused this device']);
+});
 
+test('the header subtitle reads in plain words', () => {
   assert.equal(
     formatMachinesHeaderSubtitle([
       { reachable: true },

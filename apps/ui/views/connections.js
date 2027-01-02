@@ -21,7 +21,7 @@ import { change, say, sayLate, useChanges, useLastSaid, useReadAgain } from './k
 import { PairFlow, usePairing } from './pair-flow.js';
 import { PairingAccess } from './start.js';
 import { describePlan, joinNames, makeSure, planRow, readCopies, readFrom, summarizeSync, syncArgs } from '../lib/manage.js';
-import { describePlainPermissions } from '../lib/activity.js';
+import { describePlainPermissions, machineStanding, STANDING_WORDS } from '../lib/activity.js';
 import { formatRelativeTime, shortName } from '../lib/format.js';
 import { goUp } from '../lib/history.js';
 import { describeRoleAccess } from '../lib/schema.js';
@@ -215,6 +215,8 @@ function MachinePage({
   if (!entry) return html`<div class="empty">This machine is no longer in your connections.</div>`;
 
   const whoami = ownWhoami || live.whoami;
+  const catalogue = live.tools || tools || [];
+  const access = whoami && describePlainPermissions(whoami, catalogue);
   const route = describeConnectionRoute(entry, technical);
   const change = entry.identity_changed || null;
   const isPaired = Boolean(change && (change.is_paired || entry.origin === 'paired'));
@@ -336,8 +338,8 @@ function MachinePage({
 
       <${Facts}
         rows=${[
-          ['Status', reach === 'asking' ? null : REACH_WORD[reach]],
-          ['Access', whoami ? `${describePlainPermissions(whoami, live.tools || tools)}${asOf(entry)}` : live.unread && reach === 'on' ? 'Could not be read' : null],
+          ['Status', reach === 'asking' ? null : STANDING_WORDS[reach]],
+          ['Access', reach === 'refused' ? null : access ? `${access}${asOf(entry)}` : live.unread && reach === 'on' ? 'Could not be read' : null],
           ['Connection', change ? null : isFirst && route.kind !== 'relay' ? `${route.short}, used first` : route.short],
           ['Learned from', nameValue(entry.learned_from)],
           ['Signed in as', nameValue(whoami?.principal || entry.principal)],
@@ -361,7 +363,7 @@ function MachinePage({
         : null}
 
       <div class="page-actions">
-        ${!isFirst && !entry.relayedOnly && onSelect && !change && !reserved
+        ${!isFirst && !entry.relayedOnly && onSelect && !change && !reserved && reach !== 'refused'
           ? html`
               <button type="button" class="btn" disabled=${Boolean(busy)} aria-busy=${busy === 'select' ? 'true' : undefined} onClick=${() => onSelect(name)}>
                 Use this machine first
@@ -493,9 +495,9 @@ function DevicePage({
     const now = device.unconfirmed
       ? 'It never finished pairing.'
       : `It loses access to ${alone ? node : 'your machines'}.`;
-    const off = alone ? [] : others.filter((m) => !m.reachable && !m.asking).map((m) => m.name);
+    const away = alone ? [] : others.filter((m) => !['on', 'asking'].includes(machineStanding(m))).map((m) => m.name);
     const more = [
-      off.length ? `${joinNames(off)} ${off.length === 1 ? 'is' : 'are'} off and will let it in until settings are shared.` : '',
+      away.length ? `${joinNames(away)} cannot be told now and will let it in until settings are shared.` : '',
       isStrong(device.role) ? 'Devices it let in keep their access.' : '',
       own ? 'You would have to pair it again.' : '',
     ];
@@ -645,23 +647,19 @@ function DevicePage({
 
 // ── The list ─────────────────────────────────────────────────────────────────────────────────
 
-/** Whether a machine answers, from the last look at the fleet: 'on', 'off', 'asking' or 'silent'. */
+/** How a machine stands, from the last look at the fleet. */
 function machineReach(entry, snapshot, nodeInfo) {
   const seen = (snapshot?.machines || []).find(
     (m) => m?.name === entry.node || (entry.via === 'local' && m?.this_node),
   );
-  if (seen?.unanswered) return 'silent';
   if (!seen && nodeInfo?.node === entry.node && typeof nodeInfo.reachable === 'boolean') {
     return nodeInfo.reachable ? 'on' : 'off';
   }
-  if (!seen || seen.asking || seen.status === 'asking') return 'asking';
-  return seen.reachable ? 'on' : 'off';
+  return seen ? machineStanding(seen) : 'asking';
 }
 
 /** A name as a value on a page of its own. */
 const nameValue = (name) => name && html`<${FileNameSingle} name=${name} lines=${3} />`;
-
-const REACH_WORD = { on: 'On', off: 'Off', asking: 'Checking', silent: 'Not reachable' };
 
 function MachineRow({ entry, first, reach, disagreement, technical, busy, onForget }) {
   const route = describeConnectionRoute(entry, technical);
@@ -675,6 +673,9 @@ function MachineRow({ entry, first, reach, disagreement, technical, busy, onForg
     warn = true;
   } else if (disagreement) {
     value = 'Reports differ';
+    warn = true;
+  } else if (reach === 'refused') {
+    value = STANDING_WORDS.refused;
     warn = true;
   } else if (first && reach === 'off') {
     value = 'Not reachable';
@@ -692,7 +693,7 @@ function MachineRow({ entry, first, reach, disagreement, technical, busy, onForg
         <span
           class=${reach === 'on' ? 'dot' : reach === 'asking' ? 'dot asking' : 'dot off'}
           role="img"
-          aria-label=${REACH_WORD[reach]}
+          aria-label=${STANDING_WORDS[reach]}
         ></span>
       `}
     />
@@ -945,12 +946,11 @@ export function ConnectionsPage({
   }
 
   /** Why a page of this machine cannot be shown, while that is so. */
-  const withheld = (may, words) =>
-    tools?.length && !may
-      ? html`<div class="empty">${words}</div>`
-      : machineReach({ node }, snapshot, nodeInfo) === 'off'
-        ? html`<div class="empty">${node} must be on to show this.</div>`
-        : html`<${Loading} label=${`Asking ${node}`} rows=${2} />`;
+  const withheld = (may, words) => {
+    if (tools?.length && !may) return html`<div class="empty">${words}</div>`;
+    const why = { off: `${node} must be on to show this.`, refused: `${node} refused this device.` }[machineReach({ node }, snapshot, nodeInfo)];
+    return why ? html`<div class="empty">${why}</div>` : html`<${Loading} label=${`Asking ${node}`} rows=${2} />`;
+  };
 
   if (route.sub === 'invite') {
     return cutOff ? html`<${CutOff} />` : withheld(canInvite, `This ${deviceNoun} may not let others use ${node}.`);

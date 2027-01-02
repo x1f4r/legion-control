@@ -5,6 +5,7 @@ import { callOffWork, CodeText, MachineAway, Notice, ResultView, runsOnceOn, use
 import { sayLate } from './kept.js';
 import { SplitView } from './split-view.js';
 import { baseFileName, parentFilePath } from '../lib/files.js';
+import { machineStanding, STANDING_WORDS } from '../lib/activity.js';
 import { parseTransferTarget } from '../lib/folder-changes.js';
 import { isOn } from '../lib/fleet.js';
 import { splitFirstSentence } from '../lib/format.js';
@@ -185,9 +186,8 @@ export function NoTools({ machines = [], children, ...rest }) {
 
 /** What is added to the name of a machine that is not simply on. */
 function howItStands(m) {
-  if (m.unanswered) return ' (not reachable)';
-  if (m.status === 'asking' || m.asking) return ' (checking)';
-  return m.reachable ? '' : ' (off)';
+  const standing = machineStanding(m);
+  return standing === 'on' ? '' : ` (${STANDING_WORDS[standing].toLowerCase()})`;
 }
 
 export function ToolDetail({

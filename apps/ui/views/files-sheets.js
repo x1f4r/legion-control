@@ -14,6 +14,7 @@ import {
   revealLabel,
   sortDescription,
 } from '../lib/files.js';
+import { machineStanding, STANDING_WORDS } from '../lib/activity.js';
 import {
   readRecentDestinations,
   recordRecentDestination,
@@ -664,9 +665,9 @@ export function SendToSheet({
                           <span class="dot off" aria-hidden="true"></span>
                           <span class="body">
                             <${FileNameSingle} className="title fn-title" name=${m.name} lines=${2} />
-                            <span class="sub" role="status">${waking ? 'Waking…' : m.unanswered ? 'Not reachable' : m.asking ? 'Checking' : 'Off'}</span>
+                            <span class="sub" role="status">${waking ? 'Waking…' : STANDING_WORDS[machineStanding(m)]}</span>
                           </span>
-                          ${onEnsureAwake && mayWake(m, allowedSet) && !waking
+                          ${onEnsureAwake && machineStanding(m) === 'off' && mayWake(m, allowedSet) && !waking
                             ? html`
                                 <button
                                   type="button"

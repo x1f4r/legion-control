@@ -669,7 +669,7 @@ function MachinePicker({ rows, selected, settled, loading, deviceNoun, onPick, o
             onFocusCapture=${onTouch}
             options=${rows.map((row) => {
               const sub = machineSubLine(row.status, { deviceNoun });
-              const dot = row.dot === 'on' ? 'dot' : row.dot === 'checking' ? 'dot asking' : 'dot off';
+              const dot = row.dot === 'on' ? 'dot' : row.dot === 'asking' ? 'dot asking' : 'dot off';
               return {
                 value: row.name,
                 disabled: !row.available,

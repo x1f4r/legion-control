@@ -8,6 +8,7 @@ import { FileName, FileNameList, FileNameSingle, PaneName } from './file-name.js
 import { failedTitle, keepState, sayLate, useLastSaid } from './kept.js';
 import { SplitView } from './split-view.js';
 import {
+  awayReasons,
   combineActivity,
   deviceTransferProblem,
   formatActivityDuration,
@@ -812,9 +813,8 @@ export function ActivityView({
   }, [snapshot?.machines, localNode]);
   const targetKey = targetNames.join('\0');
   // What one that went off said last stays listed.
-  const awayNames = (snapshot?.machines || [])
-    .filter((m) => !targetNames.includes(m.name) && answers[m.name]?.jobs?.length > 0)
-    .map((m) => m.name);
+  const away = (snapshot?.machines || []).filter((m) => !targetNames.includes(m.name) && answers[m.name]?.jobs?.length > 0);
+  const awayNames = away.map((m) => m.name);
 
   async function ask(machine) {
     flights.current.get(machine)?.abort();
@@ -967,6 +967,7 @@ export function ActivityView({
   const again = silent.filter((name) => canAskAgain(answers[name].error));
   useAskAgain(answers[again[0]]?.error, () => load(again));
   const saidWhy = Boolean(useCutOff());
+  const awayWhy = awayReasons(saidWhy ? away.filter((m) => !m.unanswered) : away);
   // Said in place of the list, which the line above asks for again.
   const nothingCame = silent.length > 0 && silent.length === targetNames.length && count === 0;
   const hasOlder = depth < LIST_LIMITS.length - 1 && targetNames.some((name) => answers[name]?.truncated);
@@ -1030,9 +1031,7 @@ export function ActivityView({
             ${silent.length > 0 && !saidWhy
               ? html`<p class="act-silent" role="status">Could not read ${joinNames(silent)}, so this may be out of date.</p>`
               : null}
-            ${awayNames.length > 0
-              ? html`<p class="act-silent">${joinNames(awayNames)} ${awayNames.length > 1 ? 'are' : 'is'} off, so this may be out of date.</p>`
-              : null}
+            ${awayWhy.length > 0 ? html`<p class="act-silent">${awayWhy.join(' and ')}, so this may be out of date.</p>` : null}
             ${hasOlder
               ? html`
                   <div class="act-older">

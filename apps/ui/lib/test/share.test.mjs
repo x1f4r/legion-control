@@ -122,7 +122,7 @@ test('a confined role defaults inside its allowed roots', () => {
 test('machine status: on, off, checking, and unable when the role has no fs.write', () => {
   assert.equal(shareMachineStatus({ name: 'tower', status: 'answering', reachable: true }, WRITER), 'on');
   assert.equal(shareMachineStatus({ name: 'laptop', status: 'offline', reachable: false }, null), 'off');
-  assert.equal(shareMachineStatus({ name: 'pi', status: 'asking', asking: true }, null), 'checking');
+  assert.equal(shareMachineStatus({ name: 'pi', status: 'asking', asking: true }, null), 'asking');
   assert.equal(shareMachineStatus({ name: 'nas', status: 'answering', reachable: true }, OBSERVER), 'unable');
   // Not answered yet: still selectable.
   assert.equal(shareMachineStatus({ name: 'tower', status: 'answering', reachable: true }, { known: false, allowedSet: null }), 'on');
@@ -195,7 +195,7 @@ test('default machine: direct-share machine, else last sent to, else first reach
 test('machine sub lines', () => {
   assert.equal(machineSubLine('on'), 'On');
   assert.equal(machineSubLine('off'), 'Off');
-  assert.equal(machineSubLine('checking'), 'Checking…');
+  assert.equal(machineSubLine('asking'), 'Checking');
   assert.equal(machineSubLine('unable'), 'Look only from this phone');
   assert.equal(machineSubLine('unable', { deviceNoun: 'tablet' }), 'Look only from this tablet');
 });

@@ -1,6 +1,7 @@
 // Pure logic for the share screen: where a share goes by default, which machines can take it, the
 // state a send is in (read from the device's transfer queue), and every string the screen shows.
 
+import { machineStanding, STANDING_WORDS } from './activity.js';
 import { plainErrorMessage } from './errors.js';
 import { categoryFromName, entryIconName, folderDisplayName, isUnixPath } from './files.js';
 import { normalizeFolderPath } from './folder-changes.js';
@@ -90,24 +91,18 @@ export function defaultShareFolder({ machine, memory = null, whoami = null } = {
 // ── Machines ────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * How a machine stands for this share: `on`, `off`, `checking`, `silent` (it did not answer
- * but may be on), or `unable` (its role here has no fs.write). A machine whose role is not known
- * yet stays selectable; the send tells the truth.
+ * How a machine stands for this share: as `machineStanding` has it, or `unable` (its role here has
+ * no fs.write). A machine whose role is not known yet stays selectable; the send tells the truth.
  */
 export function shareMachineStatus(machine, caps = null) {
   const allowed = caps?.allowedSet;
   if (caps?.known && allowed && typeof allowed.has === 'function' && !allowed.has(SHARE_WRITE_TOOL)) {
     return 'unable';
   }
-  if (machine?.unanswered) return 'silent';
-  if (machine?.status === 'offline' || (machine?.reachable === false && !machine?.asking && machine?.status !== 'asking')) {
-    return 'off';
-  }
-  if (machine?.asking || machine?.status === 'asking') return 'checking';
-  return 'on';
+  return machineStanding(machine);
 }
 
-const STATUS_RANK = { on: 0, checking: 0, silent: 0, off: 1, unable: 2 };
+const STATUS_RANK = { on: 0, asking: 0, silent: 0, off: 1, refused: 2, unable: 2 };
 
 /**
  * Machine rows for the TO group: this computer is never listed, then reachable and able first,
@@ -119,8 +114,7 @@ export function shareMachineRows(machines, capsFor = () => null, frozenOrder = n
   const rows = list.map((m) => {
     const status = shareMachineStatus(m, capsFor(m.name));
     // The dot always shows whether the machine answers, even on a row it cannot take files on.
-    const reach = shareMachineStatus(m, null);
-    return { name: m.name, status, dot: reach === 'checking' ? 'checking' : reach, available: status !== 'unable' };
+    return { name: m.name, status, dot: machineStanding(m), available: STATUS_RANK[status] < 2 };
   });
   if (Array.isArray(frozenOrder) && frozenOrder.length > 0) {
     const index = new Map(frozenOrder.map((name, i) => [name, i]));
@@ -171,18 +165,7 @@ export function defaultShareMachine({ rows = [], memory = null, shortcutMachine 
 }
 
 export function machineSubLine(status, { deviceNoun = 'phone' } = {}) {
-  switch (status) {
-    case 'on':
-      return 'On';
-    case 'silent':
-      return 'Not reachable';
-    case 'off':
-      return 'Off';
-    case 'unable':
-      return `Look only from this ${deviceNoun}`;
-    default:
-      return 'Checking…';
-  }
+  return status === 'unable' ? `Look only from this ${deviceNoun}` : STANDING_WORDS[status];
 }
 
 // ── Summary ─────────────────────────────────────────────────────────────────────────────────────

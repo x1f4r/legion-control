@@ -1,7 +1,7 @@
 // What a person can do and where they can go: the actions behind `#/actions/<id>`, a machine's
 // power choices, and the index "Jump to" searches.
 
-import { machineRefused } from './activity.js';
+import { machineRefused, machineStanding, STANDING_WORDS } from './activity.js';
 import { machineDot } from './fleet.js';
 import { osLabel } from './format.js';
 import { FLEET_PAGES, routeHref } from './route.js';
@@ -154,7 +154,7 @@ export function jumpIndex({
     go(`m:${m.name}`, m.name, 'machines', { section: 'machines', machine: m.name }, {
       group: 'Machines',
       home: true,
-      detail: m.unanswered ? 'Not reachable' : m.reachable ? '' : m.asking || m.status === 'asking' ? 'Checking' : machineRefused(m) ? 'No access' : 'Off',
+      detail: m.reachable && !m.unanswered ? '' : STANDING_WORDS[machineStanding(m)],
       aliases: 'machine overview',
       dot: machineDot(m),
     });

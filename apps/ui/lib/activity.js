@@ -8,6 +8,7 @@ import {
   formatBytes,
   formatDuration,
   formatRelativeTime,
+  joinNames,
   shortName,
 } from './format.js';
 
@@ -360,6 +361,25 @@ export function formatFriendlyUptime(seconds) {
 /** The machine answered, and said no: this device lost its access or was never given any. */
 export function machineRefused(machine) {
   return !machine?.reachable && machine?.error?.code === 'denied';
+}
+
+/** How a machine stands: 'on', 'asking', 'silent' (not heard, and it may be on), 'refused' or 'off'. */
+export function machineStanding(machine) {
+  if (machine?.unanswered) return 'silent';
+  if (machine?.reachable) return 'on';
+  if (machine?.asking || machine?.status === 'asking') return 'asking';
+  return machineRefused(machine) ? 'refused' : 'off';
+}
+
+export const STANDING_WORDS = { on: 'On', asking: 'Checking', silent: 'Not reachable', refused: 'No access', off: 'Off' };
+
+/** Why nothing comes from these machines, a phrase for each reason: "laptop and nas are off". */
+export function awayReasons(machines) {
+  const phrases = { off: ['is off', 'are off'], silent: ['is not reachable', 'are not reachable'], refused: ['refused this device', 'refused this device'] };
+  return Object.entries(phrases).flatMap(([standing, [one, many]]) => {
+    const names = machines.filter((m) => machineStanding(m) === standing).map((m) => m.name);
+    return names.length > 0 ? [`${joinNames(names)} ${names.length === 1 ? one : many}`] : [];
+  });
 }
 
 /**
