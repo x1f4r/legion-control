@@ -141,6 +141,17 @@ stepTest('Back from a playback setting goes to the list, and a choice closes bot
   await reach(page, base + 2);
   await page.goBack();
   await sheet.locator('[data-step="sleep"]').waitFor();
+  // Twice in a row, faster than a step leaves its entry.
+  for (let i = 0; i < 6; i += 1) {
+    await sheet.locator('[data-step="sleep"]').click();
+    await reach(page, base + 2);
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    await sheet.waitFor({ state: 'detached' });
+    await reach(page, base);
+    await gear.click();
+    await reach(page, base + 1);
+  }
   await sheet.locator('[data-step="sleep"]').click();
   await reach(page, base + 2);
   await sheet.getByText('5 minutes', { exact: true }).click();

@@ -85,7 +85,8 @@ export function openDialog(close, { step = false } = {}) {
 
 /** Gives up the entries of the steps on top, and says how many that were. */
 export function dropSteps() {
-  let count = 0;
+  // A step that closed a moment ago may not have left its entry yet.
+  let count = !leaving && shownId() && !isOpen(shownId()) ? 1 : 0;
   for (let top = open.at(-1); top?.step && (count > 0 || top.id === shownId()); top = open.at(-1)) {
     open.pop();
     count += 1;
