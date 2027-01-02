@@ -1341,7 +1341,7 @@ impl Orders {
 }
 
 /// How many bytes are between two offsets.
-fn until(from: u64, to: u64) -> usize {
+fn between(from: u64, to: u64) -> usize {
     usize::try_from(to.saturating_sub(from)).unwrap_or(usize::MAX)
 }
 
@@ -1416,11 +1416,11 @@ impl FromProgram {
         self.asked = have;
         self.queue.retain_mut(|queued| match queued {
             Queued::Event(NearEvent::Output(Output { at, bytes, .. })) => {
-                bytes.truncate(until(*at, have));
+                bytes.truncate(between(*at, have));
                 !bytes.is_empty()
             }
             Queued::Small { at, bytes, .. } => {
-                bytes.truncate(until(*at, have));
+                bytes.truncate(between(*at, have));
                 !bytes.is_empty()
             }
             Queued::Event(_) => true,
@@ -2437,6 +2437,39 @@ mod tests {
         orders.send(&mut frames);
         assert_eq!(frames.len(), 1);
         assert_eq!(Close::read(&frames[0]).unwrap().number, 9);
+    }
+
+    #[test]
+    fn an_end_that_comes_before_all_output_says_that_some_is_lost() {
+        let ok = |kind| json!({ "id": "k3f9q2ab", "mode": "control", "kind": kind });
+        let hello = |kind| {
+            json!({
+                "v": 1, "id": "k3f9q2ab", "kind": kind, "cols": 80, "rows": 24,
+                "oldest": 0, "newest": 9, "input_at": 0, "signal_at": 0,
+            })
+        };
+        let exit = json!({ "v": 1, "code": 0, "ended": "2026-01-01T00:00:00Z" });
+        for (kind, name, bytes, lost) in [
+            (HoldKind::Pipes, "pipes", &b"12345678"[..], true),
+            (HoldKind::Pipes, "pipes", b"123456789", false),
+            // What a terminal wrote before may be older than its screen.
+            (HoldKind::Tty, "tty", b"12345678", false),
+        ] {
+            let mut state = State::new(open(kind), false);
+            state.contact().unwrap();
+            for frame in [
+                Frame::json(tag::OK, &ok(name)),
+                Frame::json(tag::HOLD_HELLO, &hello(name)),
+                output(0, OutputFrom::Stdout, bytes).frame(),
+                Frame::json(tag::EXIT, &exit),
+            ] {
+                state.take(&frame).unwrap();
+            }
+            let Some(NearEvent::Exit(exit)) = events(&mut state.output).pop() else {
+                panic!("no exit");
+            };
+            assert_eq!(exit.lost, lost, "{name} {}", bytes.len());
+        }
     }
 
     #[test]

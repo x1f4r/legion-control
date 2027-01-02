@@ -331,12 +331,9 @@ async fn ten_thousand_lines_arrive_once_and_in_order_over_five_hundred_cuts() {
                 match dice.below(3) {
                     0 => Breaks {
                         back: Some(dice.below(400)),
-                        there: Some(1200),
+                        ..Breaks::there(1200)
                     },
-                    _ => Breaks {
-                        there: Some(dice.below(1200)),
-                        back: None,
-                    },
+                    _ => Breaks::there(dice.below(1200)),
                 }
             });
             let mut viewer = Viewer::start(&far, start(kind), NearOptions::default());
@@ -371,10 +368,7 @@ async fn five_hundred_megabytes_of_output_arrive_whole_over_cuts() {
     const ALL: u64 = 500 * 1000 * 1000;
     let far = Far::new(Program::writes(ALL).exits(0));
     let mut dice = Dice::new(3);
-    far.breaks(move |_| Breaks {
-        back: Some(dice.below(16 * MIB)),
-        there: None,
-    });
+    far.breaks(move |_| Breaks::back(dice.below(16 * MIB)));
     let mut viewer = Viewer::open(&far, start(HoldKind::Pipes), NearOptions::default()).await;
     let exit = viewer.exit().await;
     assert_eq!((viewer.next, exit.code, exit.lost), (ALL, 0, false));
@@ -393,7 +387,7 @@ async fn a_terminal_for_ssh_gets_every_byte_and_no_picture() {
     far.breaks(move |number| Breaks {
         // Fifty cuts in the middle of it.
         back: (number < 50).then(|| 1000 + dice.below(3 * MIB)),
-        there: None,
+        ..Breaks::default()
     });
     let mut viewer = Viewer::open(&far, start_for_ssh(), NearOptions::default()).await;
     let exit = viewer.exit().await;
@@ -505,7 +499,7 @@ async fn output_that_comes_again_is_dropped() {
         let mut dice = Dice::new(5);
         far.breaks(move |number| Breaks {
             back: (number < 60).then(|| 1000 + dice.below(400_000)),
-            there: None,
+            ..Breaks::default()
         });
         let mut viewer = Viewer::open(&far, open, NearOptions::default()).await;
         viewer.exit().await;
@@ -539,6 +533,35 @@ async fn input_goes_on_after_the_last_acknowledgement_was_lost() {
         assert!(soon(handle.input(&mut rest)).await);
         sleep(A_MOMENT).await;
         session.viewer(VIEWER, |viewer| assert!(viewer.input == all));
+        far.check();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn input_that_the_program_has_not_taken_counts_after_a_cut() {
+    for (kind, room) in [(HoldKind::Pipes, 4 * MIB), (HoldKind::Tty, MIB)] {
+        let far = Far::new(Program {
+            reads: false,
+            ..Program::writes(0)
+        });
+        let viewer = Viewer::open(&far, start(kind), NearOptions::default()).await;
+        let handle = viewer.handle();
+        let mut all = made(0, room / 4).repeat(4);
+        assert!(handle.input(&mut Bytes::from(all.clone())).await);
+        sleep(A_MOMENT).await;
+        // The holder has all of it, and room for nothing more.
+        far.dialer.cut_all();
+        sleep(SECOND).await;
+        let mut rest = Bytes::from_static(b"more");
+        let input = timeout(MINUTE, handle.input(&mut rest)).await;
+        assert!(input.is_err() && rest.len() == 4);
+        far.check();
+        far.only().set(|inside| inside.program.reads = true);
+        assert!(soon(handle.input(&mut rest)).await);
+        sleep(A_MOMENT).await;
+        all.extend_from_slice(b"more");
+        far.only()
+            .viewer(VIEWER, |viewer| assert!(viewer.input == all));
         far.check();
     }
 }
@@ -619,14 +642,8 @@ async fn a_thousand_cuts_before_the_answer_start_it_once() {
     let [there, _] = undisturbed(run, program).await;
     let (open, ok) = (there - 10, 60);
     let broken = move |dice: &mut Dice| match dice.below(2) {
-        0 => Breaks {
-            there: Some(dice.below(open + 1)),
-            back: None,
-        },
-        _ => Breaks {
-            there: None,
-            back: Some(dice.below(ok)),
-        },
+        0 => Breaks::there(dice.below(open + 1)),
+        _ => Breaks::back(dice.below(ok)),
     };
 
     // All of them in a row.
@@ -700,22 +717,19 @@ async fn a_cut_at_any_byte_changes_nothing() {
         let [there, back] = undisturbed(run, program).await;
         assert!(there > 250 && back > 450, "{there} {back} {kind:?}");
         let mut dice = Dice::new(7);
-        for cut in 0..there + back {
-            let second = dice.below(there);
+        let cuts = (0..there)
+            .map(Breaks::there)
+            .chain((0..back).map(Breaks::back));
+        let quiet = (1..back).map(|after| Breaks {
+            quiet: true,
+            ..Breaks::back(after)
+        });
+        for first in cuts.chain(quiet) {
+            let second = Breaks::there(dice.below(there));
             let far = Far::new(program);
             far.breaks(move |number| match number {
-                0 if cut < there => Breaks {
-                    there: Some(cut),
-                    back: None,
-                },
-                0 => Breaks {
-                    there: None,
-                    back: Some(cut - there),
-                },
-                1 => Breaks {
-                    there: Some(second),
-                    back: None,
-                },
+                0 => first,
+                1 => second,
                 _ => Breaks::default(),
             });
             run(far).await;
@@ -742,7 +756,10 @@ async fn a_signal_and_a_close_into_a_dead_link_act_once() {
         far.breaks(move |_| {
             let back = (cuts > 0).then_some(1);
             cuts -= i32::from(cuts > 0);
-            Breaks { there: None, back }
+            Breaks {
+                back,
+                ..Breaks::default()
+            }
         });
         let back = {
             let far = Arc::clone(&far);
@@ -797,6 +814,27 @@ async fn a_program_that_reads_nothing_while_it_writes_holds_nobody_up() {
         });
         far.check();
     }
+}
+
+/// Otherwise the end of a program is lost whenever it ends before its input does.
+#[tokio::test(start_paused = true)]
+async fn a_direction_that_ends_takes_nothing_from_the_other() {
+    let far = Far::new(Program::writes(3 * MIB).exits(7));
+    far.rules().stops = true;
+    far.dialer.delay(100 * MS);
+    let mut viewer = Viewer::open(&far, start(HoldKind::Pipes), NearOptions::default()).await;
+    let handle = viewer.handle();
+    let typed = async {
+        // Until nobody takes it any more.
+        while handle.input(&mut Bytes::from_static(b"more\n")).await {
+            sleep(MS).await;
+        }
+    };
+    let (exit, ()) = tokio::join!(viewer.exit(), typed);
+    assert_eq!((exit.code, viewer.next), (7, 3 * MIB));
+    assert_eq!(viewer.aways.len(), 0);
+    assert_eq!(far.dialer.opened(), 1);
+    far.check();
 }
 
 #[tokio::test(start_paused = true)]
@@ -888,6 +926,17 @@ async fn leaving_sends_what_was_typed_and_the_program_goes_on() {
         );
     });
     assert!(far.only().now().end.is_none());
+
+    // While much of it is still on its way.
+    let far = Far::new(Program::writes(0));
+    far.dialer.delay(50 * MS);
+    let viewer = Viewer::open(&far, start(HoldKind::Tty), NearOptions::default()).await;
+    let pasted = made(0, 900_000);
+    assert!(viewer.hold.handle().try_input(&pasted));
+    assert!(soon(viewer.hold.detach()).await);
+    far.only().viewer(VIEWER, |viewer| {
+        assert!(viewer.input == pasted && viewer.detached == 1);
+    });
 
     // While it is away and comes back within the two seconds.
     let far = Far::new(Program::writes(0));
@@ -1190,7 +1239,7 @@ async fn a_stream_that_breaks_each_time_is_not_dialled_without_a_pause() {
     // It answers, and breaks before anything was done.
     far.breaks(|number| Breaks {
         back: (number > 0).then_some(400),
-        there: None,
+        ..Breaks::default()
     });
     let watched = Watched::new(&far.dialer);
     let _hold = NearHold::open(
@@ -1485,10 +1534,7 @@ async fn a_machine_that_does_not_answer_is_not_waited_for_for_ever() {
     // It is reached, goes away before the answer, and something may run there by now. So it is waited
     // for as if it had answered.
     let far = Far::new(Program::writes(0));
-    far.breaks(|_| Breaks {
-        there: None,
-        back: Some(1),
-    });
+    far.breaks(|_| Breaks::back(1));
     let since = Instant::now();
     let error = open(&far, away(AwayLimit::Awake(10 * MINUTE)))
         .await

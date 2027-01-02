@@ -245,6 +245,24 @@ pub struct Breaks {
     pub there: Option<u64>,
     /// Of what it writes.
     pub back: Option<u64>,
+    /// Without a word, as when the node of this machine is killed and its socket just ends.
+    pub quiet: bool,
+}
+
+impl Breaks {
+    pub fn there(after: u64) -> Breaks {
+        Breaks {
+            there: Some(after),
+            ..Breaks::default()
+        }
+    }
+
+    pub fn back(after: u64) -> Breaks {
+        Breaks {
+            back: Some(after),
+            ..Breaks::default()
+        }
+    }
 }
 
 /// What a test may change while it runs.
@@ -263,6 +281,8 @@ pub struct Rules {
     pub hole: u64,
     /// Nothing is read until so much was written.
     pub deaf: u64,
+    /// Nothing at all is read behind OPEN, and the other side is told so.
+    pub stops: bool,
     /// No INPUT_ACK but the one after HELLO.
     pub mute: bool,
 }
@@ -335,6 +355,7 @@ impl Far {
                     again: 0,
                     hole: 0,
                     deaf: 0,
+                    stops: false,
                     mute: false,
                 }),
                 sessions: Mutex::default(),
@@ -400,6 +421,7 @@ impl Far {
             far: Arc::clone(&self),
             left,
             way,
+            quiet: breaks.quiet,
         };
         if breaks.there == Some(0) || breaks.back == Some(0) {
             *lock(&self.broken) += 1;
@@ -441,8 +463,15 @@ impl Far {
         }
         let view = Mutex::new(view);
 
-        let deaf = self.rules().deaf;
+        let (deaf, stops) = {
+            let rules = self.rules();
+            (rules.deaf, rules.stops)
+        };
+        let mut frames = (!stops).then_some(frames);
         let reads = async {
+            let Some(frames) = &mut frames else {
+                return std::future::pending().await;
+            };
             while lock(&view).sent < deaf {
                 session.changed.notified().await;
             }
@@ -862,6 +891,7 @@ struct Brittle {
     left: Option<u64>,
     /// Which of the two directions.
     way: usize,
+    quiet: bool,
 }
 
 impl Brittle {
@@ -881,7 +911,9 @@ impl Brittle {
             *left -= count as u64;
             if *left == 0 {
                 *lock(&self.far.broken) += 1;
-                self.far.dialer.cut_all();
+                if !self.quiet {
+                    self.far.dialer.cut_all();
+                }
             }
         }
     }
@@ -916,8 +948,12 @@ impl AsyncWrite for BrittleWrite {
     ) -> Poll<io::Result<usize>> {
         let BrittleWrite(inner, brittle) = &mut *self;
         let most = brittle.through(bytes.len())?;
-        let count = std::task::ready!(Pin::new(inner).poll_write(cx, &bytes[..most]))?;
+        let count = std::task::ready!(Pin::new(&mut *inner).poll_write(cx, &bytes[..most]))?;
         brittle.went(count);
+        if brittle.quiet && brittle.left == Some(0) {
+            // Ends it at once. Whether the other side has heard it is no matter.
+            let _ = Pin::new(inner).poll_shutdown(cx);
+        }
         Poll::Ready(Ok(count))
     }
 
