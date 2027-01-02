@@ -65,7 +65,7 @@ export function plainMessageForCode(code, { machine = null, deviceNoun = 'device
     case 'invalid_args':
       return `${target} did not understand that. Updating its Legion may help.`;
     case 'unsupported':
-      return `${target} can't do this yet. Updating its Legion may help.`;
+      return `${target} can't do this.`;
     case 'denied':
       return `${target} doesn't let this ${deviceNoun} do that.`;
     case 'not_found':
@@ -75,8 +75,9 @@ export function plainMessageForCode(code, { machine = null, deviceNoun = 'device
     case 'conflict':
       return 'It changed in the meantime. Try again.';
     case 'unreachable':
-    case 'timeout':
       return `Can't reach ${named} right now.`;
+    case 'timeout':
+      return `${target} took too long.`;
     case 'cancelled':
       return 'Stopped.';
     case 'busy':
@@ -163,7 +164,8 @@ export function isCutOff(error) {
  */
 export function isAnswerLost(error) {
   const { code, machine, message, details } = error || {};
-  if (details?.sent === false) return false;
+  // With git's own words the machine did answer: what it could not reach was the repository.
+  if (details?.sent === false || details?.git) return false;
   return ['timeout', 'cancelled'].includes(code) || (code === 'unreachable' && (!machine || /outcome of the call is unknown/.test(message)));
 }
 
@@ -228,6 +230,24 @@ function sealRefusalHeading(error) {
     default:
       return `${target} only takes sealed connections, and no machine on the way can pass one along yet.`;
   }
+}
+
+/** What a message in a machine's own terms is about, where its code alone would say something untrue. */
+function refusedValue(code, message, machine) {
+  if (code === 'invalid_args') {
+    if (/is not a repository proj\.clone fetches from/.test(message)) {
+      return 'That is not the address of a repository. It starts with https://, ssh:// or git@.';
+    }
+    if (!/unknown field|missing field|missing required|invalid type|expected one of|does not take|JSON object/.test(message)) {
+      return `${machine || 'This machine'} can't do that with these details.`;
+    }
+  }
+  const [, program] = /`([^`\s]+)` is not installed/.exec(message) || [];
+  if (program) return `${program} is not installed on ${machine || 'this machine'}.`;
+  if (code === 'conflict' && !/chang|match/.test(message)) {
+    return `Something on ${machine || 'this machine'} is in the way of that.`;
+  }
+  return null;
 }
 
 /**
@@ -348,7 +368,7 @@ export function formatErrorForDisplay({
       };
     }
 
-    if (code === 'unreachable' || code === 'timeout') {
+    if ((code === 'unreachable' || code === 'timeout') && !error.details?.git) {
       const target = error.details?.target || rawMachine || null;
       return {
         heading: plainMessageForCode(code, { machine: target }),
@@ -364,19 +384,19 @@ export function formatErrorForDisplay({
     error &&
     (code === 'needs_newer_legion' ||
       code === 'unknown_tool' ||
-      code === 'invalid_args' ||
       code === 'exists');
 
-  let heading = rawHeading;
+  // "proj.add: that is no name" says enough without the name of the tool.
+  let heading = code === 'invalid_args' && !title ? rawHeading.replace(/^[a-z]+\.[a-z_]+: /, '') : rawHeading;
   let machinePrefix = '';
   let suppressHint = false;
 
   if (forcePlainByCode) {
     heading = plainMessageForCode(code, { machine: rawMachine || null, deviceNoun });
     suppressHint = true;
-  } else if (containsTechnicalText(rawHeading)) {
+  } else if (containsTechnicalText(heading)) {
     heading = error?.code
-      ? plainMessageForCode(code, { machine: rawMachine || null, deviceNoun })
+      ? refusedValue(code, rawHeading, rawMachine) ?? plainMessageForCode(code, { machine: rawMachine || null, deviceNoun })
       : 'Something went wrong.';
     suppressHint = true;
   } else if (
