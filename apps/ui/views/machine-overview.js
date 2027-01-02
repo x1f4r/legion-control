@@ -505,7 +505,7 @@ const SORT_KEYS = {
   gpu_memory: (p) => p.gpuMemBytes || 0,
 };
 
-function AllProgramsSheet({ procs, sys, sort, sorts, onSort, onOpen, onClose }) {
+function AllProgramsSheet({ procs, limit, sys, sort, sorts, onSort, onOpen, onClose }) {
   // Until the node answers for a new sort, the rows already here are put in that order, so the
   // list never blanks out.
   const key = SORT_KEYS[sort] || SORT_KEYS.cpu;
@@ -556,7 +556,7 @@ function AllProgramsSheet({ procs, sys, sort, sorts, onSort, onOpen, onClose }) 
                   </button>
                 `,
               )}
-        ${rows?.length >= ALL_PROGRAMS_LIMIT ? html`<div class="row off"><span class="body"><span class="sub">The top ${rows.length}.</span></span></div>` : null}
+        ${rows?.length >= limit ? html`<div class="row off"><span class="body"><span class="sub">The top ${rows.length}.</span></span></div>` : null}
       </div>
       <div class="actions">
         <button type="button" class="btn full" onClick=${onClose}>Close</button>
@@ -855,7 +855,7 @@ export function OverviewTab({
   const [leaving, setLeaving] = useState(() => new Set());
   const [twoCol, setTwoCol] = useState(false);
   const [stripShown, setStripShown] = useState(false);
-  const [act, stopNotice] = useAction();
+  const [act, stopNotice] = useAction(technical);
   const pollerRef = useRef(null);
   const rootRef = useRef(null);
   const liveSysRef = useRef(liveSys);
@@ -1404,6 +1404,7 @@ export function OverviewTab({
           ? html`
               <${AllProgramsSheet}
                 procs=${procsState ? procsState.rows : null}
+                limit=${procsState?.limit}
                 sys=${sys}
                 sort=${allSort}
                 sorts=${sorts}
