@@ -712,9 +712,13 @@ impl TransferManager {
                     .collect(),
             }
         };
+        // All at once: while one waits for its machine, the next would otherwise start.
+        let mut cancels = tokio::task::JoinSet::new();
         for tid in unfinished {
-            let _ = self.control(&tid, TransferControlAction::Cancel).await;
+            let mgr = Arc::clone(self);
+            cancels.spawn(async move { mgr.control(&tid, TransferControlAction::Cancel).await });
         }
+        while cancels.join_next().await.is_some() {}
         self.platform.release_share(id).await;
         Ok(())
     }
