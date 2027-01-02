@@ -304,6 +304,22 @@ browserTest('a machine that does not answer is named, and the rest of the list s
   assert.equal(await all.locator('.notice').count(), 0);
 });
 
+browserTest('what a machine said stays when it goes off, and it is not asked then', async (t) => {
+  const page = await openFixture(t, PHONE);
+  await page.getByText('Nightly build').waitFor();
+  await page.locator('.act', { hasText: 'Copying 6 files' }).waitFor();
+  await page.evaluate(() => {
+    window.fx.calls = [];
+    window.fx.setMachines([{ name: 'tower', reachable: true }, { name: 'studio', reachable: false }]);
+  });
+  await page.getByText('studio is off, so this may be out of date.').waitFor();
+  const row = page.locator('.act', { hasText: 'Copying 6 files' });
+  await row.getByText('Was running, started').waitFor();
+  assert.equal(await row.getByRole('button').count(), 0);
+  await page.waitForTimeout(1500);
+  assert.ok((await callsOf(page, 'job.list')).every((c) => c.on !== 'studio'));
+});
+
 browserTest('older activity comes on request, and a long list can be filtered', async (t) => {
   const page = await openFixture(t, PHONE, '', () => {
     window.setup = (fx) => {

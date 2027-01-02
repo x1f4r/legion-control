@@ -116,6 +116,7 @@ export function friendlyJobState(job, technical = false) {
   if (state === 'running' || state === 'starting') {
     return { label: 'Running', cls: 'running' };
   }
+  if (state === 'unread') return { label: 'Was running, started', cls: '' };
   if (technical) {
     if (job?.exit_code != null && Number.isInteger(job.exit_code)) {
       return {

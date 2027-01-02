@@ -811,6 +811,10 @@ export function ActivityView({
     return Array.from(set).sort();
   }, [snapshot?.machines, localNode]);
   const targetKey = targetNames.join('\0');
+  // What one that went off said last stays listed.
+  const awayNames = (snapshot?.machines || [])
+    .filter((m) => !targetNames.includes(m.name) && answers[m.name]?.jobs?.length > 0)
+    .map((m) => m.name);
 
   async function ask(machine) {
     flights.current.get(machine)?.abort();
@@ -867,9 +871,11 @@ export function ActivityView({
   const jobs = useMemo(() => {
     // What runs is known from the list of machines before a machine says what ran before.
     const flat = targetNames.flatMap((name) => answers[name]?.jobs || running.filter((job) => job.machine === name));
+    // How what ran on one that went off has ended, or whether it has, nobody here knows.
+    for (const name of awayNames) flat.push(...answers[name].jobs.map((job) => (isActiveJob(job) ? { ...job, state: 'unread' } : job)));
     // That nothing ran is not said before every machine has answered.
     return flat.length === 0 && !settled ? null : flat;
-  }, [answers, settled, targetKey, runningKey]);
+  }, [answers, settled, targetKey, awayNames.join('\0'), runningKey]);
 
   // The fleet hears of what starts elsewhere before this list does.
   useEffect(() => {
@@ -922,7 +928,11 @@ export function ActivityView({
     // with that one, so something newer never takes the page away from who is reading it.
     if (listed.length > 0) firstShownRef.current ||= Date.now();
     const stays = Date.now() - firstShownRef.current > SETTLE_MS;
-    selected = (stays && listed.find((job) => jobKey(job) === openedRef.current)) || listed[0] || null;
+    selected =
+      (stays && listed.find((job) => jobKey(job) === openedRef.current)) ||
+      listed.find((job) => targetNames.includes(job.machine)) ||
+      listed[0] ||
+      null;
     openedRef.current = selected ? jobKey(selected) : '';
   }
   const count = (jobs?.length || 0) + deviceTransfers.length;
@@ -1003,7 +1013,7 @@ export function ActivityView({
               deviceTransfers=${shownTransfers}
               emptyText=${needle ? null : 'Nothing has run yet'}
               emptyHint=${needle ? 'Nothing found.' : 'Commands, transfers and power actions show up here.'}
-              includeMachine=${targetNames.length > 1}
+              includeMachine=${targetNames.length + awayNames.length > 1}
               technical=${technical}
               deviceNoun=${deviceNoun}
               canCancel=${canCancel}
@@ -1019,6 +1029,9 @@ export function ActivityView({
             />
             ${silent.length > 0 && !saidWhy
               ? html`<p class="act-silent" role="status">Could not read ${joinNames(silent)}, so this may be out of date.</p>`
+              : null}
+            ${awayNames.length > 0
+              ? html`<p class="act-silent">${joinNames(awayNames)} ${awayNames.length > 1 ? 'are' : 'is'} off, so this may be out of date.</p>`
               : null}
             ${hasOlder
               ? html`
