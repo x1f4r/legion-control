@@ -43,7 +43,7 @@ sweep
 name="$profile.$$" under_way=""
 # If a case is under way, tell it to stop first, and wait for its teardown.
 end() {
-  trap '' TERM INT HUP
+  trap '' TERM INT HUP PIPE
   exec 8<&-
   local group told="" _
   for _ in {1..250}; do
@@ -58,8 +58,9 @@ end() {
 }
 trap end EXIT
 # Ignored from here on and not only in `end`: a second one in between, as when a terminal is closed that `sudo`
-# watches as well, would make bash leave `end` out.
-trap 'trap "" TERM INT HUP; exit 143' TERM INT HUP
+# watches as well, would make bash leave `end` out. PIPE is among them because Ctrl-C also ends a `tee` that
+# takes the messages.
+trap 'trap "" TERM INT HUP PIPE; exit 143' TERM INT HUP PIPE
 
 status=0
 for name_of_case in "${cases[@]}"; do

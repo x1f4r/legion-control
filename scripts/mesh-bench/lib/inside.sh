@@ -39,7 +39,7 @@ exec 4>&1 1>&2 3>"$B/results"
 # What it leaves in here goes with the network.
 finished="" told=""
 end() {
-  trap '' TERM INT HUP
+  trap '' TERM INT HUP PIPE
   trap - EXIT
   local log machine
   (set +e; case_teardown) || say "the teardown of '$CASE' failed"
@@ -66,8 +66,10 @@ case_teardown() { :; }
 source "$B/cases/$CASE.sh"
 case_profiles || { say "the case '$CASE' cannot run in the profile '$PROFILE'"; exit 3; }
 trap end EXIT
-# Ignored at once, as in run.sh.
-trap 'trap "" TERM INT HUP; told=yes; exit 143' TERM INT HUP
+# Ignored at once, as in run.sh. A case that gets PIPE has failed: what it writes to has ended, or its messages
+# reach nobody.
+trap 'trap "" TERM INT HUP PIPE; told=yes; exit 143' TERM INT HUP
+trap 'trap "" TERM INT HUP PIPE; exit 1' PIPE
 case_setup
 case_run
 finished=yes

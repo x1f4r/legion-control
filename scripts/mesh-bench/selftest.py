@@ -566,7 +566,7 @@ case_run() {
 # Something outside the network, for as long as the case. What there is to remove only case_setup knows.
 case_setup() { place="$(mktemp -d "$PLACES/place-XXXXXX")"; }
 case_run() { eval "$MEANWHILE"; }
-case_teardown() { sleep 1; rmdir "$place"; }
+case_teardown() { say "a word before"; sleep 1; rmdir "$place"; }
 """,
     "elsewhere": """
 case_profiles() { [[ "$PROFILE" == lan ]]; }
@@ -633,11 +633,15 @@ def check_teardown(command, places):
     """A case can clear up outside the network, however it ends, unless the run is killed."""
     places.mkdir()
     busy = "on laptop sleep 1000 | report never ms"
-    for what, meanwhile, end, wanted in (
+    # As in `run.sh ... 2>&1 | tee log`, but this way the run is still the process that is started here. Without the
+    # `env`, bash would keep Ctrl-C from `tee`.
+    tee = ["/bin/bash", "-c", 'exec "$@" > >(exec env --default-signal=INT tee /dev/null) 2>&1', "-"]
+    for what, meanwhile, end, wanted, *before in (
         ("a case that ends well", ":", lambda number, terminal: None, 0),
         ("one that fails", "false", lambda number, terminal: None, 1),
         ("Ctrl-C", "sleep 1000", lambda number, terminal: os.write(terminal, b"\x03"), 143),
         ("Ctrl-C while a program runs on a machine", busy, lambda number, terminal: os.write(terminal, b"\x03"), 143),
+        ("Ctrl-C that also ends the `tee` its messages go to", busy, lambda number, terminal: os.write(terminal, b"\x03"), 143, *tee),
         ("SIGTERM", busy, lambda number, terminal: os.kill(number, signal.SIGTERM), 143),
         # As `timeout` does it.
         ("SIGTERM for all in the foreground", busy, lambda number, terminal: os.killpg(number, signal.SIGTERM), 143),
@@ -647,7 +651,7 @@ def check_teardown(command, places):
         *[("SIGTERM and SIGHUP again and again for the case alone", busy, lambda number, terminal: insist(os.killpg, case_of(number)), 1)] * 5,
         ("a terminal that is closed", busy, lambda number, terminal: os.close(terminal), 143),
     ):
-        number, terminal = on_terminal(command, "lan", "outside", f"PLACES={places}", f"MEANWHILE={meanwhile}")
+        number, terminal = on_terminal(*before, command, "lan", "outside", f"PLACES={places}", f"MEANWHILE={meanwhile}")
         begins = wait_until(lambda: list(places.iterdir()), 20)
         time.sleep(0.3)
         end(number, terminal)
@@ -657,6 +661,10 @@ def check_teardown(command, places):
         check(wait_until(lambda number=number: not leftovers(f"lan.{number}")), f"cases: {what} leaves no network behind")
         for place in left:
             place.rmdir()
+    result = run(command, "lan", "outside", f"PLACES={places}", "MEANWHILE=exec 5> >(:); sleep 0.5; echo >&5")
+    left = list(places.iterdir())
+    well = result.returncode == 1 and not left and "'outside' failed" in result.stderr
+    check(well, f"cases: the teardown runs after a case has written to a program that has ended, and the run says that it failed{'' if well else f': {result.returncode} {left} {result.stderr}'}")
 
 
 def end_all(number):
@@ -694,6 +702,8 @@ def on_terminal(*command):
     """Start a command on a terminal of its own; its number, and this end of the terminal."""
     number, terminal = pty.fork()
     if number == 0:
+        # Python ignores it, and the command would, too. A shell does not.
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
         os.execv(command[0], command)
     return number, terminal
 
