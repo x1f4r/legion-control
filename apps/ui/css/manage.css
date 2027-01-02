@@ -219,6 +219,13 @@
   margin: 0 0 16px;
 }
 
+/* A button belongs beside its field, so on a phone the choice before them has its own line. */
+@container shell (max-width: 599px) {
+  .manage-filter > select:has(~ .btn) {
+    flex-basis: 100%;
+  }
+}
+
 .manage-filter > .seg,
 .manage-filter > .input {
   flex: 1 1 auto;
