@@ -166,14 +166,15 @@ down() {
 
 # Enter a bench and run one of the commands of lib/inside.sh there. Should this side be killed, the
 # one inside is told, too. A case is not on the terminal: Ctrl-C there is for run.sh, which tells the case. And
-# what is sent to all that belong to run.sh leaves this side alone, so that it lasts as long as the case.
+# what is sent to all that belong to run.sh leaves this side alone, so that it lasts as long as the case. Ctrl-C
+# is named with the others, as only some versions of bash keep it from a program in the background.
 enter() {
   local target session=()
   target="$(keeper "$1")" || die "'$1' is not up; net.sh up $1"
   shift
   if [[ "$1" == case ]]; then
-    trap '' TERM HUP
-    session=(env "--default-signal=TERM,HUP" setsid)
+    trap '' TERM HUP INT
+    session=(env "--default-signal=TERM,HUP,INT" setsid)
   fi
   exec setpriv --pdeathsig TERM nsenter --target "$target" --net --mount --uts --pid -- \
     setpriv --pdeathsig TERM "${session[@]}" bash /run/bench/lib/inside.sh "$@"

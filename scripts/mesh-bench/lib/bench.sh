@@ -13,8 +13,8 @@ say() { echo "mesh-bench: $*" >&2; }
 has_machine() { [[ " ${MACHINES[*]} relay " == *" $1 "* ]] || die "there is no machine '$1' in this network; there are: ${MACHINES[*]} relay"; }
 
 # Become a program of a machine: in its network, with its host name and home, and among the
-# processes that sleep and end together. A case runs in the background, where bash ignores Ctrl-C for
-# all that it starts.
+# processes that sleep and end together. Bash lets what it starts in the background ignore Ctrl-C, as in
+# `start`, and the program would keep that.
 become_root() {
   local machine="$1"
   shift
