@@ -2234,13 +2234,15 @@ function App() {
     setPowerWanted(route.machine);
   }, [route]);
 
-  // What can be done about a machine that is off, silent or refuses stands on its page.
+  // What can be done about a machine that is off, silent or refuses stands on its page. What was opened
+  // while it was asked stays in front.
   useLayoutEffect(() => {
     if (!powerWanted || !snapshot?.machines?.length) return;
     const machine = snapshot.machines.find((m) => m.name === powerWanted);
     if (machine && !machine.reachable && !machine.unanswered && (machine.asking || machine.status === 'asking')) return;
     setPowerWanted(null);
-    if (machine?.reachable && !machineRefused(machine)) setPowerFor(powerWanted);
+    const isCovered = document.querySelector('.scrim, dialog[open]');
+    if (machine?.reachable && !machineRefused(machine) && !isCovered) setPowerFor(powerWanted);
   }, [powerWanted, snapshot]);
 
   // On that screen already, such a link only opens the menu: nothing to go back from.

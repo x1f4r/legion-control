@@ -829,5 +829,12 @@ overviewTest('a link to the power menu waits for its button, and opens nothing w
   await page.goto(`${url}/?mock=multi&again#/machines/laptop/power`, { waitUntil: 'domcontentloaded' });
   await page.locator('.split-right').getByRole('button', { name: 'Wake' }).waitFor();
   assert.equal(await page.locator('dialog.menu').count(), 0, 'its page says already what can be done');
+
+  await page.goto(`${url}/?mock=multi&covered#/machines/tower/power`, { waitUntil: 'domcontentloaded' });
+  await page.locator('.ov-waiting-words').waitFor();
+  await page.keyboard.press('Control+k');
+  await page.locator('.jump input').waitFor();
+  await page.locator('.power-button').waitFor();
+  assert.equal(await page.locator('dialog.menu').count(), 0, 'what was opened meanwhile stays in front');
   await ctx.close();
 });
