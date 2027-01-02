@@ -319,7 +319,7 @@ browserTest(
           page,
           () => {
             const slot = document.querySelector('.mini-player-title .fn-slot');
-            return Boolean(slot && slot.getAttribute('data-fn-ready') === '1' && slot.textContent?.includes('…'));
+            return Boolean(slot?.textContent?.includes('…') && [...slot.querySelectorAll('.fn-line')].every((l) => l.scrollWidth <= slot.clientWidth + 2));
           },
           null,
           'narrow small player fitted FileNameSingle title',
