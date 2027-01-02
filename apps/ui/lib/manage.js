@@ -1,7 +1,7 @@
 // Pure helpers behind the screens in views/manage: check-up, versions, shared settings, machines,
 // agents, tokens, history and custom tools.
 
-import { READ_MS, within } from './errors.js';
+import { outcomeUnknown, READ_MS, within } from './errors.js';
 import { joinNames } from './format.js';
 
 export { joinNames };
@@ -76,11 +76,10 @@ export async function makeSure(machine, work, look, ms = CHANGE_MS) {
   } catch (error) {
     if (!isLost(error)) throw error;
     const found = await within(READ_MS, machine, () => look(error)).catch(() => {
-      const message = `${machine} stopped answering, so it is not known whether that worked.`;
-      throw { code: 'failed', message, hint: null, machine, unsure: true };
+      throw { code: 'failed', message: outcomeUnknown(machine), hint: null, machine, unsure: true };
     });
     if (found) return found;
-    throw error;
+    throw error.unsure ? { ...error, message: `${machine} did not answer in time.`, unsure: false } : error;
   }
 }
 

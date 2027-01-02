@@ -9,6 +9,7 @@ import {
   friendlyJobName,
 } from './lib/activity.js';
 import { createCache } from './lib/cache.js';
+import { withLimits } from './lib/call-limit.js';
 import { createCapabilitiesStore, isSameAccess } from './lib/capabilities.js';
 import { isAnswerLost, isCutOff, plainErrorMessage } from './lib/errors.js';
 import {
@@ -90,7 +91,7 @@ import { createLink } from './link/index.js';
 import { ActivityView } from './views/activity.js';
 import { CutOff, CutOffContext, MachineName, Notice, Sheet, useAskAgain, WakeSheet } from './views/common.js';
 import { FileNameSingle } from './views/file-name.js';
-import { sayLate } from './views/kept.js';
+import { sayLate, useSlow } from './views/kept.js';
 import { CommandComposer, mayCommand } from './views/command.js';
 import { MachineTabs, openTab } from './views/machine.js';
 import { goUp, leaveEntry, pushOver, watchDialogHistory } from './lib/history.js';
@@ -157,11 +158,13 @@ const PASSIVE_REFRESH_TOOLS = new Set([
   'sync.list',
 ]);
 
-function ConfirmSheet({ request, technical, onClose, onLateError }) {
+/** Once a machine takes long it can be closed, and what came of it is said then. */
+function ConfirmSheet({ request, technical, onClose }) {
   const [dryResult, setDryResult] = useState(null);
   const [dryError, setDryError] = useState(null);
   const [realError, setRealError] = useState(null);
   const [busy, setBusy] = useState(null);
+  const slow = useSlow(busy);
   const shown = useRef(true);
   useEffect(() => () => {
     shown.current = false;
@@ -207,7 +210,7 @@ function ConfirmSheet({ request, technical, onClose, onLateError }) {
       if (shown.current) onClose(typeof then === 'function' ? then : null);
     } catch (err) {
       if (shown.current) setRealError(err);
-      else onLateError(err);
+      else sayLate(`“${request.title.replace(/\?$/, '')}” did not work.`, err);
     } finally {
       setBusy(null);
     }
@@ -279,7 +282,7 @@ function ConfirmSheet({ request, technical, onClose, onLateError }) {
         : null}
 
       <div class="actions">
-        <button type="button" class="btn" disabled=${Boolean(busy)} onClick=${onClose}>Cancel</button>
+        <button type="button" class="btn" disabled=${Boolean(busy) && !slow} onClick=${onClose}>${slow ? 'Close' : 'Cancel'}</button>
         ${technical && request.canDryRun && !dryResult
           ? html`
               <button type="button" class="btn" disabled=${Boolean(busy)}
@@ -307,13 +310,14 @@ function App() {
   const activeCallsRef = useRef(0);
   const link = useMemo(() => {
     if (typeof rawLink.call !== 'function') return rawLink;
+    const limited = withLimits(rawLink);
     return {
-      ...rawLink,
+      ...limited,
       async call(tool, args, options) {
         const isInteractive = Boolean(options?.onEvent) || !PASSIVE_REFRESH_TOOLS.has(tool);
         if (isInteractive) activeCallsRef.current += 1;
         try {
-          return await rawLink.call(tool, args, options);
+          return await limited.call(tool, args, options);
         } finally {
           if (isInteractive) activeCallsRef.current = Math.max(0, activeCallsRef.current - 1);
         }
@@ -372,6 +376,8 @@ function App() {
   const toastTimerRef = useRef(null);
   const toastSeqRef = useRef(0);
   const toastRef = useRef(null);
+  // Messages about work that still runs. They come back after any other one.
+  const lastingToastsRef = useRef([]);
   const deviceTransfersRef = useRef([]);
   const prevTransferStatesRef = useRef(null);
   const activeTransferJobsRef = useRef(new Map());
@@ -535,8 +541,9 @@ function App() {
       clearTimeout(toastTimerRef.current);
       toastTimerRef.current = null;
     }
-    toastRef.current = null;
-    setToast(null);
+    lastingToastsRef.current = lastingToastsRef.current.filter((t) => t !== toastRef.current);
+    toastRef.current = lastingToastsRef.current.at(-1) || null;
+    setToast(toastRef.current);
   }, []);
 
   useEffect(() => () => {
@@ -654,6 +661,14 @@ function App() {
       };
       toastRef.current = nextToast;
       setToast(nextToast);
+      if (opts.until) {
+        lastingToastsRef.current.push(nextToast);
+        opts.until.finally(() => {
+          if (toastRef.current === nextToast) clearToast();
+          else lastingToastsRef.current = lastingToastsRef.current.filter((t) => t !== nextToast);
+        });
+        return;
+      }
       const ttlMs =
         typeof opts.ttlMs === 'number'
           ? opts.ttlMs
@@ -663,11 +678,7 @@ function App() {
               ? 6000
               : 4500;
       toastTimerRef.current = window.setTimeout(() => {
-        toastTimerRef.current = null;
-        if (toastRef.current?.seq === seq) {
-          toastRef.current = null;
-          setToast(null);
-        }
+        if (toastRef.current?.seq === seq) clearToast();
       }, ttlMs);
 
       if (opts.transferIdsPromise && typeof opts.transferIdsPromise.then === 'function') {
@@ -2353,7 +2364,7 @@ function App() {
           window.history.pushState({ legionFilesSelect: true, legionFolder: history.state?.legionFolder }, '');
           filesSelectHistoryRef.current = true;
         }
-        if (toastRef.current?.tone !== 'error') clearToast();
+        if (toastRef.current?.tone !== 'error' && !lastingToastsRef.current.includes(toastRef.current)) clearToast();
         setFilesSelecting(true);
         setFilesSelectedPaths(initialPath instanceof Set ? initialPath : new Set(initialPath ? [initialPath] : []));
       },
@@ -3171,7 +3182,7 @@ function App() {
   const hideToastOnRoute =
     route.section === 'activity' &&
     Boolean(toast?.suppressOnActivity || toast?.actionHref === '#/activity');
-  const visibleToast = hideToastOnRoute ? null : toast;
+  const visibleToast = hideToastOnRoute || (filesSelecting && lastingToastsRef.current.includes(toast)) ? null : toast;
   // Keep the list and its controls stationary. Share the folder title row for
   // confirmations, leaving the full message area available for errors.
   const inFolderTitle = (isFilesFolder || (wide && isFilesRoot && filesMeta.machine)) &&
@@ -3636,7 +3647,6 @@ function App() {
               request=${confirmRequest}
               technical=${Boolean(settings.technical)}
               onClose=${(then) => { if (confirmRequestRef.current === confirmRequest) closeConfirm(then); }}
-              onLateError=${(err) => showToast(plainErrorMessage(err, undefined, { technical: Boolean(settings.technical), deviceNoun }), { tone: 'error' })}
             />
           `
         : null}

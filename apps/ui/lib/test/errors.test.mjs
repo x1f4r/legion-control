@@ -174,3 +174,12 @@ test('a refusal says what was refused, not that Legion is old or the machine awa
   assert.equal(said(...clone), 'site could not be cloned on studio.');
   assert.equal(isAnswerLost({ code: clone[0], details: clone[2] }), false);
 });
+
+test('only an answer that never came leaves open whether it worked', () => {
+  const machine = 'studio';
+  const lost = { code: 'timeout', message: 'studio stopped answering, so it is not known whether that worked.', machine, unsure: true };
+  assert.equal(plainErrorMessage(lost), lost.message);
+  // The second try of an upload was refused, and the first may have arrived.
+  const refused = { code: 'denied', message: 'Principal "device:phone" is not allowed to call `fs.write`.', machine, unsure: true };
+  assert.equal(plainErrorMessage(refused), "studio doesn't let this device do that.");
+});

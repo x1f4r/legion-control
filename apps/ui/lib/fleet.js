@@ -1,5 +1,6 @@
 // Progressive fleet loading, independent per-machine timeouts, and non-secret local cache.
 
+import { lateError } from './call-limit.js';
 import { firstSentence } from './format.js';
 import {
   isLocalConnectionName,
@@ -89,7 +90,7 @@ export async function callWithTimeout(link, tool, args, options = {}, timeoutMs 
     return await link.call(tool, args, { ...options, signal: ctrl.signal });
   } catch (err) {
     if (timedOut) {
-      throw makeTimeoutError(timeoutMs, typeof options?.on === 'string' ? options.on : null);
+      throw lateError(tool, args, makeTimeoutError(timeoutMs, typeof options?.on === 'string' ? options.on : null));
     }
     throw err;
   } finally {

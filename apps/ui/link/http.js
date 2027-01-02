@@ -1,5 +1,6 @@
 // HTTP link: talks to /v1/* on the origin that served the page, with a bearer token.
 
+import { QUESTIONS } from '../lib/call-limit.js';
 import { marksContentUnsupported } from '../lib/errors.js';
 import { watchFiles } from '../lib/file-drop.js';
 import { createBrowserImmersive } from '../lib/immersive-browser.js';
@@ -18,55 +19,6 @@ const KNOWN_TIMEOUT_MS = 6_000;
 const START_TIMEOUT_MS = 20_000;
 // What a proxy such as Tailscale Serve answers while `legion serve` is not running.
 const DOOR_IS_DOWN = new Set([502, 503, 504]);
-
-// Built-in read-only tools that are safe to retry once if the browser aborts an in-flight
-// localhost fetch during a host network-interface change (e.g. VPN connect, Wi-Fi switch, or
-// Docker bridge teardown -> Chromium `net::ERR_NETWORK_CHANGED`). Mutating tools (`write`,
-// `exec`, `destroy`, `power`, mutating `admin`) are intentionally excluded because a dropped
-// fetch does not prove the local door did not already receive and start the call.
-const SAFE_RETRY_TOOLS = new Set([
-  'agent.list',
-  'audit.tail',
-  'config.list',
-  'config.read',
-  'device.endpoint',
-  'device.list',
-  'device.roles',
-  'ext.list',
-  'ext.show',
-  'fav.list',
-  'fleet.discover',
-  'fleet.list',
-  'fleet.ping',
-  'fs.find',
-  'fs.grep',
-  'fs.hash',
-  'fs.list',
-  'fs.manifest',
-  'fs.read',
-  'fs.stat',
-  'fs.tags',
-  'fs.thumb',
-  'job.list',
-  'job.logs',
-  'job.status',
-  'job.wait',
-  'meta.doctor',
-  'meta.version',
-  'meta.whoami',
-  'power.status',
-  'proj.discover',
-  'proj.list',
-  'proj.status',
-  'svc.list',
-  'svc.logs',
-  'svc.status',
-  'sys.info',
-  'sys.procs',
-  'token.list',
-  'update.list',
-  'update.read',
-]);
 
 function makeAbortError() {
   const err = new Error('The request was aborted.');
@@ -225,9 +177,13 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
   const unsupportedContentMachines = new Set();
   const contentSupportListeners = new Set();
 
+  // Whether `tool` is safe to retry once if the browser aborts an in-flight localhost fetch during a
+  // host network-interface change (e.g. VPN connect, Wi-Fi switch, or Docker bridge teardown ->
+  // Chromium `net::ERR_NETWORK_CHANGED`). One that changes something is not: a dropped fetch does not
+  // prove that the local door did not already receive and start the call.
   function isSafeToRetryTool(tool) {
     if (typeof tool !== 'string' || !tool) return false;
-    if (SAFE_RETRY_TOOLS.has(tool)) return true;
+    if (QUESTIONS.has(tool)) return true;
     return Array.isArray(cachedLocalTools) && cachedLocalTools.some((t) => t?.name === tool && t?.effect === 'read');
   }
 

@@ -6,7 +6,7 @@
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Choices, MachineName, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace, UnreadNotice, useCutOff } from './common.js';
 import { ActivityRow, notStopped, useAction } from './activity.js';
-import { sayLate } from './kept.js';
+import { sayLate, useSlow } from './kept.js';
 import { formatFriendlyRelativeTime } from '../lib/activity.js';
 import { createAttentionTracker } from '../lib/attention.js';
 import { isSealRefusal } from '../lib/errors.js';
@@ -215,6 +215,7 @@ function ProgramSheet({
   // What Stop acts on is fixed when the question is asked; a refresh only updates the figures.
   const [asked, setAsked] = useState(() => (startAt === 'confirm' ? stopSnapshot(program) : null));
   const [sending, setSending] = useState(false);
+  const slow = useSlow(sending);
   const [stillTargets, setStillTargets] = useState([]);
   const [refusals, setRefusals] = useState([]);
   const [error, setError] = useState(null);
@@ -332,10 +333,10 @@ function ProgramSheet({
           <button
             type="button"
             class="btn"
-            disabled=${sending}
+            disabled=${sending && !slow}
             onClick=${leaveQuestion}
           >
-            Cancel
+            ${slow ? 'Close' : 'Cancel'}
           </button>
           <button
             type="button"
@@ -461,7 +462,7 @@ function ProgramSheet({
           : step === 'still_running'
             ? html`
                 <div class="actions">
-                  <button type="button" class="btn" disabled=${sending} onClick=${onClose}>Close</button>
+                  <button type="button" class="btn" disabled=${sending && !slow} onClick=${onClose}>Close</button>
                   <button
                     type="button"
                     class="btn danger full"

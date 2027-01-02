@@ -7,6 +7,7 @@ import path from 'node:path';
 import { SAMPLE_PNG_BASE64, SAMPLE_VIDEO_WEBM_BASE64 } from '../link/mock-media.js';
 import {
   browserTest,
+  holdAnswer,
   launchBrowser,
   letAnswer,
   seekAndWait,
@@ -2369,6 +2370,67 @@ filesTabTest('a star for a folder on another machine says that it is a folder', 
   await page.getByText(/^Starred/).waitFor();
   const sent = await page.evaluate(() => window.__LEGION_MOCK_CALLS__.find((c) => c.tool === 'fav.add').args.kind);
   assert.equal(sent, 'dir');
+});
+
+filesTabTest('a machine that never answers holds up no sheet, no list and no later refresh', PHONE, async ({ server, page }) => {
+  await page.clock.install();
+  await page.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday`, { waitUntil: 'domcontentloaded' });
+  const row = page.locator('.list a.row', { hasText: 'notes.txt' });
+  const sheetButton = (name) => page.locator('.sheet').last().getByRole('button', { name, exact: true });
+
+  // A deletion can be left after a moment. What came of it is said later, also that nobody knows.
+  for (const [end, said] of [
+    [() => page.evaluate(() => window.refuse()), '“Delete notes.txt” did not work. The disk is full.'],
+    [() => page.clock.fastForward(15 * 60_000), 'Could not confirm the deletion.'],
+  ]) {
+    await row.click({ button: 'right' });
+    await sheetButton('Delete').click();
+    await page.evaluate(() => {
+      window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) =>
+        tool === 'fs.remove'
+          ? new Promise((_, no) => {
+              window.refuse = () => no({ code: 'failed', message: 'The disk is full.' });
+            })
+          : null;
+    });
+    await sheetButton('Delete').click();
+    assert.ok(await sheetButton('Cancel').isDisabled());
+    await page.clock.runFor(3100);
+    await sheetButton('Close').click();
+    await page.locator('.sheet').waitFor({ state: 'detached' });
+    await end();
+    await page.getByText(said).waitFor();
+  }
+
+  // What is being copied is said for as long as it takes.
+  await holdAnswer(page, 'fs.copy');
+  await row.click({ button: 'right' });
+  await sheetButton('Send to').click();
+  await page.locator('.sheet button[role="radio"]', { hasText: 'tower' }).click();
+  await sheetButton('Copy here').click();
+  await page.clock.runFor(5 * 60_000);
+  await page.getByText('Copying notes.txt…').waitFor();
+  // Another message in between does not end it.
+  await row.click({ button: 'right' });
+  await page.locator('.sheet').getByText('Star', { exact: true }).click();
+  await page.getByText('Starred notes.txt.').waitFor();
+  await page.clock.runFor(5000);
+  await page.getByText('Copying notes.txt…').waitFor();
+  await letAnswer(page);
+  await page.getByText('Copying notes.txt…').waitFor({ state: 'detached' });
+
+  // One lost refresh is said, and the next one brings what changed since.
+  await holdAnswer(page, 'fs.list');
+  await page.getByRole('button', { name: 'More' }).last().click();
+  await sheetButton('New folder').click();
+  await page.locator('.sheet input').fill('New ones');
+  await sheetButton('Create').click();
+  await page.waitForFunction(() => window.letAnswer);
+  await page.evaluate(() => { window.__LEGION_MOCK_CALL_GATE__ = null; });
+  await page.clock.runFor(31_000);
+  await page.getByText('Not refreshed. This list may be old.').waitFor();
+  await page.locator('.folder-retry button').click();
+  await page.locator('[aria-label="New ones"]').first().waitFor();
 });
 
 filesTabTest('a name whose change got no answer is read again', PHONE, async ({ server, page }) => {

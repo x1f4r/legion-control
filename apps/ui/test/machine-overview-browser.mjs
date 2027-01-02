@@ -9,7 +9,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   browserTest,
+  holdAnswer,
   launchBrowser,
+  letAnswer,
   setTheme,
   startStaticUiServer,
   waitForLayoutSettled,
@@ -455,6 +457,17 @@ overviewTest('stopping programs', async ({ url, browser, tracker, errors }) => {
   await shot(page, 'phone-program-sheet');
   await sheet.getByRole('button', { name: 'Stop', exact: true }).click();
   await sheet.getByText('Stop python3 on tower? Anything unsaved in it is lost.').waitFor();
+  // A machine that takes long holds nobody up: the sheet can be closed, and what came of it is said then.
+  await holdAnswer(page, 'sys.kill');
+  await sheet.getByRole('button', { name: 'Stop python3' }).click();
+  assert.ok(await sheet.getByRole('button', { name: 'Cancel' }).isDisabled());
+  await sheet.getByRole('button', { name: 'Close' }).click();
+  await sheet.waitFor({ state: 'hidden' });
+  await letAnswer(page);
+  await page.getByText('python3 on tower did not stop.').waitFor();
+  await page.evaluate(() => { window.__LEGION_MOCK_CALLS__ = []; });
+  await page.locator('button.row', { hasText: 'python3' }).click();
+  await sheet.getByRole('button', { name: 'Stop', exact: true }).click();
   await sheet.getByRole('button', { name: 'Stop python3' }).click();
   await sheet.getByText('python3 is still running.').waitFor();
   await shot(page, 'phone-program-still-running');

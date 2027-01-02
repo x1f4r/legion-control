@@ -1,10 +1,24 @@
 // Work that outlives the screen that shows it. An update or a clone goes on while the person looks
 // at something else, so what it does and what came of it cannot live in the screen.
 
-import { useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
+import { useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 
 /** How long a form waits for a machine's answer before it can be closed without one. */
-export const SLOW_MS = 3000;
+const SLOW_MS = 3000;
+
+/** Whether what a sheet is `busy` with takes long, so that it can be closed meanwhile. */
+export function useSlow(busy) {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    if (!busy) return undefined;
+    const timer = window.setTimeout(() => setSlow(true), SLOW_MS);
+    return () => {
+      window.clearTimeout(timer);
+      setSlow(false);
+    };
+  }, [busy]);
+  return Boolean(busy) && slow;
+}
 
 /** State by key, outside any screen. `use` shows it and redraws with every change. */
 export function keepState() {

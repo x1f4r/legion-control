@@ -2552,7 +2552,8 @@ function FolderBrowser({
       if (activeSignal.aborted) return;
       // A missed refresh does not invalidate this folder. Never retain a denied or missing listing.
       if (quiet && lastLoadRef.current && ['timeout', 'busy', 'unreachable'].includes(err?.code)) {
-        setRefreshFailures(n => n + 1);
+        // One that was waited for this long is no blip.
+        setRefreshFailures((n) => n + (err.code === 'timeout' ? 2 : 1));
         return;
       }
       lastLoadRef.current = null;
@@ -5035,7 +5036,8 @@ export function FilesView({
         showFavourite(now, before);
         onToast?.(said);
       } catch (err) {
-        onToast?.(plainErrorMessage(err, fallback, { technical, deviceNoun }), { tone: 'error' });
+        const why = plainErrorMessage(err, fallback, { technical, deviceNoun });
+        onToast?.(err?.unsure ? `${entry.name || baseFileName(entry.path)}: ${why}` : why, { tone: 'error' });
       } finally {
         favBusyRef.current.delete(key);
         loadFavourites({ forcePeers: true });
@@ -5097,7 +5099,8 @@ export function FilesView({
     if (!error) onToast?.(`Starred ${what}.`);
     else {
       const why = plainErrorMessage(error, '', { technical, deviceNoun });
-      onToast?.(`${added > 0 ? `Starred ${added} of ${what}.` : `Could not star ${what}.`} ${why}`.trim(), { tone: 'error' });
+      const done = added > 0 ? `Starred ${added} of ${what}.` : error.unsure ? `${what}:` : `Could not star ${what}.`;
+      onToast?.(`${done} ${why}`.trim(), { tone: 'error' });
     }
   }
 
@@ -5279,6 +5282,7 @@ export function FilesView({
         : machine;
       // Confirm can be retried after a partial failure. Never delete a completed path twice.
       const removedPaths = new Set();
+      let removing = null;
       const remainingLabel = () => {
         const left = items.length - removedPaths.size;
         if (!removedPaths.size || !left) return label;
@@ -5292,7 +5296,7 @@ export function FilesView({
           if (!fromFolder || stale) return;
           const kinds = new Map(entries.map(entry => [entry.path, entry.kind]));
           if (node === machine && path === parent &&
-              items.every(item => removedPaths.has(item.path) || (kinds.has(item.path) && kinds.get(item.path) === item.kind))) return;
+              items.every(item => removedPaths.has(item.path) || item.path === removing || (kinds.has(item.path) && kinds.get(item.path) === item.kind))) return;
           stale = true;
           filesActions.closeConfirm();
           onToast?.('Folder changed. Review the remaining files before deleting.', { tone: 'error' });
@@ -5325,6 +5329,7 @@ export function FilesView({
             if (removedPaths.has(item.path)) continue;
             const parent = parentFilePath(item.path) || '~';
             const args = { path: item.path, recursive: item.kind === 'dir' };
+            removing = item.path;
             try {
               if (capsStore) await capsStore.call('fs.remove', args, { on: machine, optional: ['recursive'] });
               else await link.call('fs.remove', args, { on: machine });
@@ -5333,7 +5338,10 @@ export function FilesView({
                 setRecentFiles(readRecentFiles(storage));
                 loadFavourites({ forcePeers: true });
               }
-              if (err?.code !== 'timeout' && err?.code !== 'unreachable') throw err;
+              if (err?.code !== 'timeout' && err?.code !== 'unreachable') {
+                removing = null;
+                throw err;
+              }
               // The machine may have deleted the file before the reply was lost.
               // Refresh and require a new confirmation instead of replaying this batch.
               folderChanges?.changed(machine, parent, { reason: 'delete' });
@@ -5436,10 +5444,11 @@ export function FilesView({
   /** Moves or copies within one machine. What takes longer than a moment says so until it is done. */
   async function sendHere(machine, { items, targetDir, isMove }, how) {
     const what = items.length === 1 ? items[0].name || baseFileName(items[0].path) : `${items.length} items`;
-    const slow = window.setTimeout(() => onToast?.(`${isMove ? 'Moving' : 'Copying'} ${what}…`, { ttlMs: 60_000 }), 1000);
-    const result = await sendWithinMachine({
+    const sent = sendWithinMachine({
       machine, items, targetDir, isMove, link, capsStore, folderChanges, technical, deviceNoun,
     });
+    const slow = window.setTimeout(() => onToast?.(`${isMove ? 'Moving' : 'Copying'} ${what}…`, { until: sent }), 1000);
+    const result = await sent;
     window.clearTimeout(slow);
     finishLocalSend(machine, result, how);
   }
