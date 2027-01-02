@@ -163,14 +163,15 @@ test('state line leads with Busy above 60 percent of the processor or a graphics
 
 test('a row says one plain thing about its machine', () => {
   const now = Date.parse('2026-12-20T12:00:00Z');
-  const say = (m, opts) => formatMachineRowState({ name: 'tower', reachable: true, sys: TOWER, ...m }, now, opts);
+  const say = (m, opts) => formatMachineRowState({ name: 'tower', reachable: true, sys: TOWER, jobs: [], busyState: 'idle', ...m }, now, opts);
   assert.equal(say({ runningJobs: 1 }), '1 thing running');
   assert.equal(say({ runningJobs: 2, busy: true, busyReasons: ['agents'] }), '2 things running');
   assert.equal(say({ busy: true, busyReasons: ['agents'] }), 'Busy with agents');
   assert.match(say({ busy: true, busyReasons: ['agents', 'build', 'sync'] }), /^Busy with agents and 2 more$/);
   assert.equal(say({ busy: true }), 'Busy');
   assert.equal(say({}), 'Idle');
-  assert.equal(say({ sys: null }), 'On', 'without figures all that is known is that it answers');
+  assert.equal(say({ jobs: null }), 'On', 'it did not say yet what runs there');
+  assert.equal(say({ busyState: null }), 'On');
   assert.equal(say({ isLocalComputer: true }), 'This computer, idle');
   assert.equal(say({ isLocalComputer: true, name: 'This computer' }), 'Idle');
   assert.equal(say({}, { seenAt: now - 180_000 }), 'Updated 3 min ago');
@@ -196,7 +197,7 @@ test('the state beside a machine title names off, denied, waking and asking mach
   assert.equal(formatMachineStateLine(off, now, { wakePending: true }), 'Waking…');
   assert.equal(formatMachineStateLine({ ...off, error: { code: 'denied' } }, now), 'No access');
   assert.equal(formatMachineStateLine({ ...off, asking: true }, now), 'Checking…');
-  assert.equal(formatMachineStateLine({ name: 'tower', reachable: true, sys: TOWER }, now), 'Idle, on for 3 days');
+  assert.equal(formatMachineStateLine({ name: 'tower', reachable: true, sys: TOWER }, now), 'On for 3 days');
   assert.equal(formatMachineStateLine({ name: 'tower', reachable: true, sys: TOWER, busy: true }, now), 'Busy, on for 3 days');
 });
 

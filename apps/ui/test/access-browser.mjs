@@ -690,7 +690,8 @@ accessTest('tools that could not be read at the start come once the machine list
     window.__LEGION_MOCK_FAIL_TOOLS__ = ['tower:tools'];
   });
   await open('#/actions/copy', 'multi');
-  await page.getByText('That action is not available here.').waitFor();
+  await page.locator('.notice').waitFor();
+  assert.equal(await page.getByText('That action is not available here.').count(), 0, 'not known yet');
   await page.evaluate(() => {
     window.__LEGION_MOCK_FAIL_TOOLS__ = [];
   });

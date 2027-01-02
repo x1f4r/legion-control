@@ -2,7 +2,6 @@
 
 import { plainErrorMessage } from './errors.js';
 import {
-  busyReasonLabel,
   clampPct,
   formatBytePair,
   formatBytes,
@@ -307,42 +306,6 @@ export function groupActivity(items, nowMs = Date.now()) {
   for (const group of groups) group.items.sort(byRecent);
   if (running.length > 0) groups.unshift({ key: 'running', label: 'Running now', items: running });
   return groups;
-}
-
-/**
- * Plain-word status phrase for a machine card header ("Idle", "Busy, 2 things running", "Busy, agents").
- */
-export function formatMachineStatusPhrase(machine, nowMs = Date.now()) {
-  if (!machine) return '';
-  let phrase = '';
-  if (machine.unanswered) {
-    phrase = 'Not reachable';
-  } else if (machine.status === 'asking' || machine.asking) {
-    phrase = 'Checking…';
-  } else if (!machine.reachable) {
-    if (machine.lastSeenAt) {
-      const seen = formatRelativeTime(machine.lastSeenAt, nowMs);
-      phrase = seen && seen !== 'just now' ? `Last on ${seen}` : 'Off';
-    } else {
-      phrase = 'Off';
-    }
-  } else if (machine.runningJobs > 0) {
-    phrase = `Busy, ${machine.runningJobs} ${machine.runningJobs === 1 ? 'thing' : 'things'} running`;
-  } else if (machine.busy && Array.isArray(machine.busyReasons) && machine.busyReasons.length > 0) {
-    const labels = machine.busyReasons.map(busyReasonLabel).filter(Boolean);
-    if (labels.length === 1) phrase = `Busy, ${labels[0]}`;
-    else if (labels.length > 1) phrase = `Busy, ${labels[0]} +${labels.length - 1}`;
-    else phrase = 'Busy';
-  } else if (machine.busy) {
-    phrase = 'Busy';
-  } else {
-    phrase = 'Idle';
-  }
-
-  if (machine.isLocalComputer && machine.name !== 'This computer') {
-    return phrase ? `This computer, ${phrase.charAt(0).toLowerCase()}${phrase.slice(1)}` : 'This computer';
-  }
-  return phrase;
 }
 
 export function formatFriendlyUptime(seconds) {

@@ -3449,6 +3449,8 @@ function App() {
                                 route=${route}
                                 tools=${tools}
                                 allowedSet=${allowedSet}
+                                capsStore=${capsStore}
+                                allowedOnMachine=${allowedOnMachine}
                                 nodeInfo=${nodeInfo}
                                 snapshot=${snapshot}
                                 link=${link}

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { formatMachineStatusPhrase } from '../activity.js';
 import { createCapabilitiesStore } from '../capabilities.js';
 import { createThumbQueue } from '../files.js';
 import { createFolderChangesStore } from '../folder-changes.js';
@@ -183,25 +182,6 @@ test('capabilities store and folder changes store move local/pending entries ont
   assert.equal(changes.renameMachine('This computer', 'studio'), true);
   assert.equal(changes.getCached('This computer', '/home/me'), null);
   assert.deepEqual(changes.getCached('studio', '~'), { rawEntries: [{ name: 'a.txt' }] });
-});
-
-test('formatMachineStatusPhrase prefixes This computer for desktop local machine without repeating when pending', () => {
-  assert.equal(
-    formatMachineStatusPhrase({ name: 'studio', isLocalComputer: true, reachable: true, busy: false, runningJobs: 0 }),
-    'This computer, idle',
-  );
-  assert.equal(
-    formatMachineStatusPhrase({ name: 'studio', isLocalComputer: true, reachable: true, busy: true, runningJobs: 2 }),
-    'This computer, busy, 2 things running',
-  );
-  assert.equal(
-    formatMachineStatusPhrase({ name: 'This computer', isLocalComputer: true, reachable: false, status: 'asking', asking: true }),
-    'Checking…',
-  );
-  assert.equal(
-    formatMachineStatusPhrase({ name: 'tower', isLocalComputer: false, reachable: true, busy: false, runningJobs: 0 }),
-    'Idle',
-  );
 });
 
 test('createThumbQueue finds pending thumbnails under the resolved node name without calling fs.thumb', () => {
