@@ -303,7 +303,11 @@ object TransferBridge {
         "skipUriBytes" -> skipUriBytes(params)
         "closeUriRead" -> closeUriRead(params)
         "releaseUriPermission" -> releaseUriPermission(context, params)
-        "takePendingShare" -> ShareInbox.takePending(params.optBoolean("wait", false))
+        "takePendingShare" -> {
+          // The page asks for it as soon as it listens.
+          currentActivity()?.pageIsListening()
+          ShareInbox.takePending(params.optBoolean("wait", false))
+        }
         "openShareRead" -> openShareRead(context, params)
         "releaseShare" -> releaseShare(params)
         "notifyBatch" -> {
