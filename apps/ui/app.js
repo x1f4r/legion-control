@@ -548,23 +548,30 @@ function App() {
     return `${failedList.length} transfers failed.`;
   };
 
-  function presentToast(next) {
+  function startToastTimer() {
     clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = next?.ttlMs ? window.setTimeout(clearToast, next.ttlMs) : null;
+    const { ttlMs, tone } = toastRef.current || {};
+    // What went wrong while nobody could see it stays until the window was in sight long enough to read it.
+    const waits = tone === 'error' && !isForegroundVisible(link);
+    toastTimerRef.current = ttlMs && !waits ? window.setTimeout(clearToast, ttlMs) : null;
+  }
+  function presentToast(next) {
     toastRef.current = next;
     setToast(next);
+    startToastTimer();
   }
   const clearToast = useCallback(() => {
     lastingToastsRef.current = lastingToastsRef.current.filter((t) => t !== toastRef.current);
     presentToast(lastingToastsRef.current.find((t) => t.late) || lastingToastsRef.current.at(-1) || null);
   }, []);
 
-  useEffect(() => () => {
-    if (toastTimerRef.current) {
+  useEffect(() => {
+    const unsubscribe = subscribeForegroundVisibility(link, () => toastRef.current?.tone === 'error' && startToastTimer());
+    return () => {
+      unsubscribe();
       clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
-  }, []);
+    };
+  }, [link]);
 
   const registerScreenRefresh = useCallback((fn) => {
     if (typeof fn !== 'function') return () => {};
