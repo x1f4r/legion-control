@@ -19,7 +19,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
-use tokio_util::sync::{CancellationToken, PollSender};
+use tokio_util::sync::{CancellationToken, DropGuard, PollSender, WaitForCancellationFutureOwned};
 
 use crate::code::{Code, Ended, ended};
 use crate::dial::{ResetCode, StreamIo};
@@ -242,11 +242,16 @@ pub fn channel(
     let (pieces, waiting) = mpsc::channel(PIECES);
     let of_lines = matches!(gather, Gather::Line);
     let dropped = CancellationToken::new();
+    let taken = CancellationToken::new();
+    let gone = Box::pin(taken.clone().cancelled_owned());
     tokio::spawn(read_all(io.recv, data, of_lines, Arc::clone(&shared)));
     tokio::spawn(write_all(
         FrameWriter::new(io.send, zip),
         Gatherer::new(gather),
-        waiting,
+        Waiting {
+            pieces: waiting,
+            _taken: taken.drop_guard(),
+        },
         dropped.clone(),
         Arc::clone(&shared),
     ));
@@ -260,6 +265,7 @@ pub fn channel(
         ChannelWriter {
             pieces: PollSender::new(pieces),
             asked: None,
+            gone,
             closed: false,
             dropped,
             handle: Arc::clone(&handle),
@@ -364,11 +370,17 @@ enum Piece {
     Eof(oneshot::Sender<()>),
 }
 
+/// What the writer has handed over. Once this is dropped, nothing is taken from it any more.
+struct Waiting {
+    pieces: mpsc::Receiver<Piece>,
+    _taken: DropGuard,
+}
+
 /// Sends what the writer hands over until it is shut down or dropped.
 async fn write_all(
     mut out: FrameWriter<BoxWrite>,
     gatherer: Gatherer,
-    pieces: mpsc::Receiver<Piece>,
+    waiting: Waiting,
     dropped: CancellationToken,
     shared: Arc<Shared>,
 ) {
@@ -380,7 +392,7 @@ async fn write_all(
         () = shared.aborted.cancelled() => return,
         // Heard here and not behind the pieces, which wait while the far side takes nothing.
         () = dropped.cancelled() => return,
-        wrote = write_frames(&mut out, gatherer, pieces) => wrote,
+        wrote = write_frames(&mut out, gatherer, waiting) => wrote,
     };
     match wrote {
         Ok(true) => {}
@@ -409,8 +421,9 @@ async fn write_all(
 async fn write_frames(
     out: &mut FrameWriter<BoxWrite>,
     mut gatherer: Gatherer,
-    mut pieces: mpsc::Receiver<Piece>,
+    mut waiting: Waiting,
 ) -> Result<bool, WireError> {
+    let pieces = &mut waiting.pieces;
     let mut frames = Vec::new();
     loop {
         let piece = if gatherer.waits() {
@@ -501,6 +514,9 @@ impl AsyncRead for ChannelReader {
 pub struct ChannelWriter {
     pieces: PollSender<Piece>,
     asked: Option<oneshot::Receiver<()>>,
+    /// Done once nobody takes the pieces any more. A piece that is handed over in that moment stays
+    /// in the queue, and who waits for the answer to it would wait for ever.
+    gone: Pin<Box<WaitForCancellationFutureOwned>>,
     /// The end of the input was handed over.
     closed: bool,
     /// Cancelled when the writer is dropped before that.
@@ -546,9 +562,16 @@ impl ChannelWriter {
         let Some(asked) = &mut self.asked else {
             return Poll::Ready(Ok(()));
         };
-        let done = ready!(Pin::new(asked).poll(cx));
+        let done = match Pin::new(&mut *asked).poll(cx) {
+            Poll::Ready(done) => done.is_ok(),
+            Poll::Pending => {
+                ready!(self.gone.as_mut().poll(cx));
+                // It may have been the last thing that was done.
+                asked.try_recv().is_ok()
+            }
+        };
         self.asked = None;
-        Poll::Ready(done.map_err(|_| self.broken()))
+        Poll::Ready(if done { Ok(()) } else { Err(self.broken()) })
     }
 }
 
@@ -958,5 +981,57 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Watched<T> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn near(io: StreamIo) -> (ChannelReader, ChannelWriter, ChannelEnd) {
+        channel(io, Gather::Line, Zip::Auto)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_that_nobody_takes_any_more_is_not_waited_for() {
+        for last in [false, true] {
+            let (io, _far) = StreamIo::pair(1024);
+            let (_reader, mut writer, _end) = near(io);
+            // The queue as it is when a piece comes in just after the task has emptied it for the
+            // last time: it takes the piece, and nobody looks into it.
+            let (pieces, _queue) = mpsc::channel(PIECES);
+            let taken = CancellationToken::new();
+            writer.pieces = PollSender::new(pieces);
+            writer.gone = Box::pin(taken.clone().cancelled_owned());
+            let asked = async {
+                if last {
+                    writer.shutdown().await
+                } else {
+                    writer.flush().await
+                }
+            };
+            let end = async {
+                sleep(Duration::from_secs(1)).await;
+                taken.cancel();
+            };
+            let both = async { tokio::join!(asked, end).0 };
+            let answer = timeout(Duration::from_secs(60), both).await;
+            let error = answer.expect("it still waits").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "last: {last}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_learns_that_nothing_is_taken_any_more() {
+        let (io, far) = StreamIo::pair(1024);
+        let (_reader, mut writer, _end) = near(io);
+        writer.write_all(b"{}\n").await.unwrap();
+        writer.flush().await.unwrap();
+        let waits = timeout(Duration::from_millis(50), writer.gone.as_mut()).await;
+        assert!(waits.is_err(), "the stream is whole");
+        drop(far);
+        let gone = timeout(Duration::from_secs(10), writer.gone.as_mut()).await;
+        gone.expect("nobody said so");
+        assert!(writer.flush().await.is_err());
     }
 }
