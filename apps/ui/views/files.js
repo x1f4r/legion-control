@@ -56,7 +56,7 @@ import {
   pathMatchesTarget,
   rewriteMatchedPath,
 } from '../lib/path-change.js';
-import { plainErrorMessage } from '../lib/errors.js';
+import { isPairingError, plainErrorMessage } from '../lib/errors.js';
 import { joinNames } from '../lib/manage.js';
 import { createCoalescedRefetch, STALE_AFTER_MS } from '../lib/folder-changes.js';
 import { formatBytes, formatElapsed, formatRelativeTime, primaryDisk, shortName } from '../lib/format.js';
@@ -114,10 +114,9 @@ const RECENT_STAT_CONCURRENCY_PER_MACHINE = 4;
 
 const withFavourites = (caps, kept) => (kept || !caps?.hasFavWrite ? caps : { ...caps, hasFavWrite: false });
 
-function missingReasonSubtitle(item) {
-  if (item?.gone === 'bin') return `In the bin on ${item.machine}`;
-  if (item?.gone === 'volume') return 'Drive not connected';
-  return 'Moved or deleted';
+function missingReasonSubtitle({ gone, machine }) {
+  const why = { bin: 'In the bin', volume: 'Drive not connected' }[gone] || 'Moved or deleted';
+  return `${why} on ${shortName(machine)}`;
 }
 
 function isFavouriteMissing(item, reachableMap) {
@@ -1240,11 +1239,6 @@ function safeStorage() {
   } catch {
     return null;
   }
-}
-
-/** A favourite that is to go and was taken away elsewhere is gone, and that is no failure. */
-function ifGone(error) {
-  if (error?.code !== 'not_found') throw error;
 }
 
 /** Whether the row of `path` in the open folder can be seen. */
@@ -3395,7 +3389,7 @@ function FolderBrowser({
           `
         : null}
 
-      ${error?.code === 'denied'
+      ${error?.code === 'denied' && !isPairingError(error)
         ? html`
             <${Empty}
               icon="files"
@@ -4175,7 +4169,7 @@ function RecentView({
           Boolean(missingRecents?.has(`${item.machine}\0${item.path}`)) &&
           (!reachableMap.has(item.machine) || reachableMap.get(item.machine));
         const sub = missing
-          ? 'Moved or deleted'
+          ? missingReasonSubtitle({ machine: item.machine })
           : `${shortName(item.machine)}, ${formatPathForDisplay(parentFilePath(item.path) || item.path, { technical })}`;
         return html`
           <div class="entry-line" key=${`${item.machine}:${item.path}`}>
@@ -5065,6 +5059,25 @@ export function FilesView({
     });
   }, [setFavourites]);
 
+  /**
+   * Calls `tool` on a favourite that is to go. One that is not found may be there under a new id, if it
+   * was taken away and added again elsewhere. Only one that is not listed any more is gone: null.
+   */
+  const takeAway = useCallback(
+    async (tool, { id, machine, path }, args = {}) => {
+      const call = (now) => link.call(tool, { id: now, ...args }, { on: localNode });
+      try {
+        return await call(id);
+      } catch (error) {
+        if (error?.code !== 'not_found') throw error;
+        const listed = await link.call('fav.list', {}, { on: localNode });
+        const now = normalizeFavouritesMachine(listed?.entries || [], localNode).find((f) => f.machine === machine && f.path === path);
+        return now ? call(now.id) : null;
+      }
+    },
+    [link, localNode],
+  );
+
   /** One change at a time for each file. `change` gives the words for it, and the favourite as it is now or null. */
   const changeFavourite = useCallback(
     async (machine, entry, fallback, change) => {
@@ -5092,13 +5105,13 @@ export function FilesView({
       changeFavourite(machine, entry, 'Could not update favourite.', async (existing) => {
         const name = entry.name || baseFileName(entry.path);
         if (existing) {
-          await link.call('fav.remove', { id: existing.id }, { on: localNode }).catch(ifGone);
+          await takeAway('fav.remove', existing);
           return [`Removed ${name} from Favourites.`, null];
         }
         const { entry: now } = await link.call('fav.add', { machine, path: entry.path, kind: favouriteKind(entry), pinned: false }, { on: localNode });
         return [`Starred ${name}.`, now];
       }),
-    [changeFavourite, link, localNode],
+    [changeFavourite, takeAway, link, localNode],
   );
 
   const togglePin = useCallback(
@@ -5106,13 +5119,13 @@ export function FilesView({
       changeFavourite(machine, entry, 'Could not update pin.', async (existing) => {
         const label = existing?.label || entry.name || folderDisplayName(entry.path);
         if (existing?.pinned) {
-          const res = await link.call('fav.set', { id: existing.id, pinned: false }, { on: localNode }).catch(ifGone);
+          const res = await takeAway('fav.set', existing, { pinned: false });
           return [`Unpinned ${label}.`, res?.entry || null];
         }
         const { entry: now } = await link.call('fav.add', { machine, path: entry.path, kind: favouriteKind(entry), pinned: true }, { on: localNode });
         return [`Pinned ${label} to Files.`, now];
       }),
-    [changeFavourite, link, localNode],
+    [changeFavourite, takeAway, link, localNode],
   );
 
   /**
@@ -5178,7 +5191,7 @@ export function FilesView({
       filesActions.openSheet({
         kind: 'missing',
         title: label,
-        subtitle: 'Moved or deleted',
+        subtitle: missingReasonSubtitle({ machine: item.machine }),
         showFindIt: true,
         removeLabel: 'Remove from Recent',
         onFindIt: () => openFindItForMissing(item.machine, item.path),
@@ -5348,6 +5361,8 @@ export function FilesView({
         effect: 'destroy',
         confirmLabel: 'Delete',
         danger: true,
+        // While it goes on without its sheet, nothing offers to delete the same files again.
+        onLeft: filesActions.endSelect,
         canDryRun: Boolean(single),
         async onDryRun() {
           if (capsStore) {

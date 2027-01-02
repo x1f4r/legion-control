@@ -93,6 +93,20 @@ export const FILES_EXTRA_TOOLS = [
     },
   },
   {
+    name: 'fs.write',
+    effect: 'write',
+    description: 'Write a file: create it, replace it, or append to it.',
+    input_schema: {
+      type: 'object',
+      required: ['path', 'content'],
+      properties: {
+        path: { type: 'string' },
+        content: { type: 'string' },
+        mode: { type: 'string', enum: ['create', 'overwrite', 'append'], default: 'create' },
+      },
+    },
+  },
+  {
     name: 'fs.copy',
     effect: 'write',
     description: 'Copy a file or folder on the same machine.',
@@ -2223,6 +2237,9 @@ export function createMockFilesState({
       case 'fav.remove': {
         if (isOld) {
           throw { code: 'unknown_tool', message: 'Unknown tool: fav.remove', hint: null, machine: machineName };
+        }
+        if (!favourites.some((f) => f.id === args?.id)) {
+          throw { code: 'not_found', message: `Favourite ${args?.id} not found.`, hint: null, machine: machineName };
         }
         favourites = favourites.filter((f) => f.id !== args?.id);
         return { removed: true, id: args?.id };

@@ -2,12 +2,12 @@
 
 import { plainErrorMessage } from './errors.js';
 import {
-  busyReasonLabel,
   clampPct,
   formatBytePair,
   formatBytes,
   formatDuration,
   formatRelativeTime,
+  joinNames,
   shortName,
 } from './format.js';
 
@@ -308,42 +308,6 @@ export function groupActivity(items, nowMs = Date.now()) {
   return groups;
 }
 
-/**
- * Plain-word status phrase for a machine card header ("Idle", "Busy, 2 things running", "Busy, agents").
- */
-export function formatMachineStatusPhrase(machine, nowMs = Date.now()) {
-  if (!machine) return '';
-  let phrase = '';
-  if (machine.unanswered) {
-    phrase = 'Not reachable';
-  } else if (machine.status === 'asking' || machine.asking) {
-    phrase = 'Checking…';
-  } else if (!machine.reachable) {
-    if (machine.lastSeenAt) {
-      const seen = formatRelativeTime(machine.lastSeenAt, nowMs);
-      phrase = seen && seen !== 'just now' ? `Last on ${seen}` : 'Off';
-    } else {
-      phrase = 'Off';
-    }
-  } else if (machine.runningJobs > 0) {
-    phrase = `Busy, ${machine.runningJobs} ${machine.runningJobs === 1 ? 'thing' : 'things'} running`;
-  } else if (machine.busy && Array.isArray(machine.busyReasons) && machine.busyReasons.length > 0) {
-    const labels = machine.busyReasons.map(busyReasonLabel).filter(Boolean);
-    if (labels.length === 1) phrase = `Busy, ${labels[0]}`;
-    else if (labels.length > 1) phrase = `Busy, ${labels[0]} +${labels.length - 1}`;
-    else phrase = 'Busy';
-  } else if (machine.busy) {
-    phrase = 'Busy';
-  } else {
-    phrase = 'Idle';
-  }
-
-  if (machine.isLocalComputer && machine.name !== 'This computer') {
-    return phrase ? `This computer, ${phrase.charAt(0).toLowerCase()}${phrase.slice(1)}` : 'This computer';
-  }
-  return phrase;
-}
-
 export function formatFriendlyUptime(seconds) {
   if (!Number.isFinite(seconds) || seconds < 0) return '';
   const total = Math.floor(seconds);
@@ -360,6 +324,25 @@ export function formatFriendlyUptime(seconds) {
 /** The machine answered, and said no: this device lost its access or was never given any. */
 export function machineRefused(machine) {
   return !machine?.reachable && machine?.error?.code === 'denied';
+}
+
+/** How a machine stands: 'on', 'asking', 'silent' (not heard, and it may be on), 'refused' or 'off'. */
+export function machineStanding(machine) {
+  if (machine?.unanswered) return 'silent';
+  if (machine?.reachable) return 'on';
+  if (machine?.asking || machine?.status === 'asking') return 'asking';
+  return machineRefused(machine) ? 'refused' : 'off';
+}
+
+export const STANDING_WORDS = { on: 'On', asking: 'Checking', silent: 'Not reachable', refused: 'No access', off: 'Off' };
+
+/** Why nothing comes from these machines, a phrase for each reason: "laptop and nas are off". */
+export function awayReasons(machines) {
+  const phrases = { off: ['is off', 'are off'], silent: ['is not reachable', 'are not reachable'], refused: ['refused this device', 'refused this device'] };
+  return Object.entries(phrases).flatMap(([standing, [one, many]]) => {
+    const names = machines.filter((m) => machineStanding(m) === standing).map((m) => m.name);
+    return names.length > 0 ? [`${joinNames(names)} ${names.length === 1 ? one : many}`] : [];
+  });
 }
 
 /**
@@ -390,17 +373,18 @@ export function formatMachinesHeaderSubtitle(machines, { cachedAt = null, nowMs 
 }
 
 /**
- * Plain-language summary of what a device's role allows, for Settings and Connections.
+ * Plain-language summary of what a device's role allows, for Settings and Connections. Empty while
+ * nobody can say yet: what the allowed tools do is in the list of `tools`.
  */
 export function describePlainPermissions(whoami, tools = []) {
   const allowed = Array.isArray(whoami?.tools) ? new Set(whoami.tools) : null;
-  if (!allowed) {
+  if (!allowed || !tools?.length) {
     if (whoami?.role === 'owner') return 'May do everything';
     if (whoami?.role === 'observer') return 'Look only';
-    return 'Connected';
+    return allowed ? '' : 'Connected';
   }
   const effectSet = new Set();
-  for (const t of tools || []) {
+  for (const t of tools) {
     if (allowed.has(t.name) && t.effect) effectSet.add(t.effect);
   }
   const hasAdmin = effectSet.has('admin') || whoami?.role === 'owner';
@@ -553,7 +537,7 @@ export function friendlyDeviceTransferState(transfer, technical = false) {
   if (transfer?.waiting && transfer.machine) return { label: `Waiting for ${shortName(transfer.machine)}`, cls: '' };
   if (st === 'running') return { label: transferProgressWord(transfer) || 'Starting', cls: 'running' };
   if (st === 'queued') return { label: 'Waiting', cls: '' };
-  if (st === 'paused') return { label: 'Paused', cls: '' };
+  if (st === 'paused') return { label: transfer.pausedReason === 'wifi_only' ? 'Waiting for Wi-Fi' : 'Paused', cls: '' };
   if (st === 'cancelling') return { label: 'Cancelling', cls: transfer?.error ? 'failed' : '' };
   if (st === 'failed') return { label: 'Failed', cls: 'failed' };
   if (st === 'cancelled') return { label: 'Cancelled', cls: '' };

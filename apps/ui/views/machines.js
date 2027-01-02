@@ -250,6 +250,7 @@ export function MachinesView({
   onRegisterRefresh = null,
   nodeInfo,
   allowedSet,
+  allowedOnMachine,
   settings,
   files,
   projects = null,
@@ -286,7 +287,9 @@ export function MachinesView({
     route.machine && !selectedMachine && machines.length > 0
       ? html`<${Empty}>There is no machine called ${route.machine}.<//>`
       : null;
-  const hasTopBanner = Boolean(error || rolledBack || justUpdated || syncBanner);
+  // Its own page beside the list says it already.
+  const isSaid = wide && Boolean(selectedMachine?.thisNode) && machineRefused(selectedMachine);
+  const hasTopBanner = Boolean((error && !isSaid) || rolledBack || justUpdated || syncBanner);
 
   const onWords = answering > 0 ? `${answering} on` : onMachines.some((m) => !m.unanswered) ? 'Checking' : '';
   const offWords = `${away.length} off`;
@@ -303,7 +306,7 @@ export function MachinesView({
 
   const listColumn = html`
     <section class="machine-list">
-      ${error ? html`<${Notice} error=${error} />` : null}
+      ${error && !isSaid ? html`<${Notice} error=${error} />` : null}
       ${rolledBack
         ? html`
             <${Notice}
@@ -422,6 +425,7 @@ export function MachinesView({
                 onRegisterRefresh=${onRegisterRefresh}
                 nodeInfo=${nodeInfo}
                 allowedSet=${allowedSet}
+                allowedOnMachine=${allowedOnMachine}
                 settings=${settings}
                 files=${files}
                 projects=${projects}
@@ -452,6 +456,7 @@ export function MachinesView({
         onRegisterRefresh=${onRegisterRefresh}
         nodeInfo=${nodeInfo}
         allowedSet=${allowedSet}
+        allowedOnMachine=${allowedOnMachine}
         settings=${settings}
         files=${files}
         wakePending=${Boolean(wakePendingSet?.has(selectedMachine.name))}

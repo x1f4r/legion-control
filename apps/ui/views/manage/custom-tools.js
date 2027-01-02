@@ -146,7 +146,7 @@ export function CustomToolsScreen(props) {
               ${running.spec
                 ? html`<${ToolDetail} tool=${running.spec} allowed=${mayUse(props, running.machine, running.tool.name)}
                     initialTarget=${running.machine} hideTargetPicker=${true} nodeInfo=${nodeInfo} machines=${machines}
-                    runningJobs=${snapshot?.runningJobs || []} link=${link} technical=${technical} onRunning=${setWorking}
+                    link=${link} technical=${technical} onRunning=${setWorking}
                     onRequestConfirm=${onRequestConfirm} onEnsureAwake=${onEnsureAwake} />`
                 : html`<p>${running.machine} does not offer it right now.</p>`}
               <div class="actions">

@@ -8,6 +8,7 @@ import {
   refreshFleetProgressive,
   serializeFleetCache,
 } from '../fleet.js';
+import { machineStanding } from '../activity.js';
 
 test('serializeFleetCache keeps only non-secret machine fields and hydrateFleetCache restores them', () => {
   const saved = serializeFleetCache(
@@ -317,6 +318,24 @@ test('in the app, a machine that refuses this device has answered', async () => 
   const settled = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines: [known('tower'), known('pi')] });
   assert.deepEqual(states(settled), ['pi offline', 'tower offline']);
   assert.equal(settled.machines.find((m) => m.name === 'pi').error, refusal);
+});
+
+test('a first machine that refuses this device does not hide the others, in the app and in a browser', async () => {
+  const refusal = { code: 'denied', message: 'No.', details: { reason: 'device_removed_or_unknown' } };
+  const initialMachines = [known('tower'), known('pi'), known('nas')];
+  const ofTower = (on) => !on || on === 'tower';
+  const app = partlyUp(new Set(['tower', 'pi']), { app: true });
+  const inApp = await refreshFleetProgressive({
+    link: { ...app, call: (tool, args, options) => (ofTower(options.on) ? Promise.reject(refusal) : app.call(tool, args, options)) },
+    localNode: 'tower', initialMachines,
+  });
+  assert.deepEqual(states(inApp), ['nas offline', 'pi on', 'tower offline']);
+  assert.equal(inApp.error, refusal);
+  assert.equal(inApp.machines.find((m) => m.name === 'tower').error, refusal);
+
+  // There everything goes through tower, so its refusal says nothing about the others.
+  const inBrowser = await refreshFleetProgressive({ link: { kind: 'http', call: () => Promise.reject(refusal) }, localNode: 'tower', initialMachines });
+  assert.deepEqual(inBrowser.machines.map((m) => `${m.name} ${machineStanding(m)}`).sort(), ['nas silent', 'pi silent', 'tower refused']);
 });
 
 test('a machine that never answered is not said to be checked for ever', async () => {

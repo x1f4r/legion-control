@@ -6,7 +6,7 @@ import {
   LOCAL_PIPE_CONNECTION,
   PENDING_LOCAL_MACHINE_NAME,
 } from '../lib/local-machine.js';
-import { isLocal, markLocal, marksContentUnsupported } from '../lib/errors.js';
+import { isLocal, isPairingError, markLocal, marksContentUnsupported } from '../lib/errors.js';
 import { isFanOut } from '../lib/result.js';
 import { hasCamera } from '../lib/camera.js';
 import { connectDesktopShell, createJobWatch, startedJobs } from '../lib/desktop-shell.js';
@@ -89,16 +89,6 @@ function randomCallPrefix() {
     return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
   }
   return Math.random().toString(16).slice(2, 10) + Date.now().toString(16);
-}
-
-function isPairingError(err) {
-  const reason = err?.details?.reason;
-  return (
-    err?.code === 'denied' &&
-    (reason === 'device_removed_or_unknown' ||
-      reason === 'auth_failed' ||
-      reason === 'host_key_mismatch')
-  );
 }
 
 function readCachedNodeIdentity(nodeName) {
@@ -2385,6 +2375,8 @@ export function createAppLink() {
     onTransferEvent,
     transferSettings,
     setTransferSettings,
+    // A computer is never on a network that is paid for by size.
+    canWaitForWifi: iosPlatform || androidPlatform,
     immersive,
     canImmersive,
     onImmersiveChange,

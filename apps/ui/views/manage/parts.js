@@ -2,6 +2,7 @@
 // the lines about machines left out, and small form pieces.
 
 import { html, useCallback, useEffect, useLayoutEffect, useRef, useState } from '../../vendor/preact-htm.js';
+import { allowedOn } from '../../lib/capabilities.js';
 import { plainErrorMessage } from '../../lib/errors.js';
 import { describeGaps, joinNames, readFrom, unexplainedFailures } from '../../lib/manage.js';
 import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite, splitRoleDescription } from '../../lib/settings.js';
@@ -123,13 +124,7 @@ export function useFleetRead({ capsStore, machines, tool, args = {}, onRegisterR
 export const namesNow = (read, key) => (read?.isNow ? (read.value[key] || []).map((entry) => entry.name) : []);
 
 /** Whether this device may use `tool` on `machine`. */
-export function mayUse({ capsStore, allowedSet, nodeInfo }, machine, tool) {
-  const entry = capsStore?.get?.(machine);
-  if (entry?.status === 'known') {
-    return entry.toolMap.has(tool) && (entry.allowedSet ? entry.allowedSet.has(tool) : true);
-  }
-  return machine === nodeInfo?.node && allowedSet ? allowedSet.has(tool) : false;
-}
+export const mayUse = (props, machine, tool) => Boolean(allowedOn(props, machine)?.has(tool));
 
 /** Rows in the shape of what is coming. They say so in words only when it takes a while. */
 export function Waiting({ rows = 3, children }) {

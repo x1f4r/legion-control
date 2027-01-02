@@ -53,6 +53,23 @@ export function parseUnknownFieldError(err) {
   return { field, expected };
 }
 
+const allowedBy = (entry) => entry.allowedSet || new Set(entry.toolMap.keys());
+
+/** What this device may do on a machine that never said so: nothing is offered there. */
+export const NOT_SAID = new Set();
+
+/**
+ * The tools this device may use on `machine`, as that machine itself has it, or `NOT_SAID`. While it
+ * is asked again, what it said last holds. Null, where nobody knows, leaves it to the machine to
+ * refuse. `nodeInfo` and `allowedSet` are the machine used first and what it said at the start.
+ */
+export function allowedOn({ capsStore, nodeInfo, allowedSet }, machine) {
+  const entry = capsStore.get(machine);
+  if (entry.status === 'known') return allowedBy(entry);
+  if (machine === nodeInfo?.node) return allowedSet;
+  return entry.lastAllowed || (entry.error ? null : NOT_SAID);
+}
+
 function buildToolMap(tools) {
   const map = new Map();
   for (const spec of tools || []) {
@@ -363,6 +380,7 @@ export function createCapabilitiesStore(link, options = {}) {
   const nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
 
   const entries = new Map(); // machine -> entry
+  const lastAllowed = new Map(); // machine -> the tools this device could use there when it was last asked
   const inFlight = new Map(); // machine -> { promise, generation }
   const observedMeta = new Map(); // machine -> { version, build, reachable }
   const machineGeneration = new Map(); // machine -> number
@@ -407,6 +425,7 @@ export function createCapabilitiesStore(link, options = {}) {
       tools: [],
       toolMap: new Map(),
       allowedSet: null,
+      lastAllowed: lastAllowed.get(machine) || null,
       version: meta?.version || null,
       build: meta?.build || null,
       schemaComplete: false,
@@ -496,19 +515,24 @@ export function createCapabilitiesStore(link, options = {}) {
     notify();
   }
 
+  function drop(k) {
+    const entry = entries.get(k);
+    if (entry?.status === 'known') lastAllowed.set(k, allowedBy(entry));
+    entries.delete(k);
+    inFlight.delete(k);
+  }
+
   function invalidate(machine) {
     if (machine) {
       const k = keyOf(machine);
       if (!k) return;
       bumpMachineGeneration(k);
-      entries.delete(k);
-      inFlight.delete(k);
+      drop(k);
       notify();
       return;
     }
     globalGeneration += 1;
-    entries.clear();
-    inFlight.clear();
+    for (const k of [...entries.keys()]) drop(k);
     notify();
   }
 
@@ -587,8 +611,7 @@ export function createCapabilitiesStore(link, options = {}) {
 
     if (buildChanged || versionChanged || reconnected) {
       bumpMachineGeneration(k);
-      entries.delete(k);
-      inFlight.delete(k);
+      drop(k);
       notify();
       return true;
     }

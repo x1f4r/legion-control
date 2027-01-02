@@ -152,6 +152,11 @@ export function isRouteError(error) {
   );
 }
 
+/** Whether a machine refused this device itself, whatever it asked for: only pairing again helps. */
+export function isPairingError(error) {
+  return error?.code === 'denied' && ['device_removed_or_unknown', 'auth_failed', 'host_key_mismatch'].includes(error.details?.reason);
+}
+
 /** Whether a refresh of the machines ended because none of them could be reached (see lib/fleet.js). */
 export function isCutOff(error) {
   return error?.code === 'unreachable' && error.details?.reason === 'cut_off';
@@ -294,11 +299,7 @@ export function formatErrorForDisplay({
   if (error?.unsure && error.code === 'timeout') return { heading: error.message, detail: null, machinePrefix: '', canRepair: false };
   const reason = error?.details?.reason;
   const code = String(error?.code || '').toLowerCase();
-  const canRepair =
-    code === 'denied' &&
-    (reason === 'device_removed_or_unknown' ||
-      reason === 'auth_failed' ||
-      reason === 'host_key_mismatch');
+  const canRepair = isPairingError(error);
 
   const rawHeading = title || (error ? error.message : message) || '';
   const rawDetail = hint !== undefined ? hint : (error ? error.hint : null);

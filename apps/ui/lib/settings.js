@@ -1295,6 +1295,7 @@ export const PAGE_TITLES = {
   connections: 'Connections',
   appearance: 'Appearance',
   refreshing: 'Machine list',
+  transfers: 'Transfers',
   about: 'Updates',
   checkup: 'Check-up',
   sync: 'Shared settings',

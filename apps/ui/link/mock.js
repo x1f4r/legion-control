@@ -20,6 +20,7 @@ import {
 //   fleet     - native app mode with learned routes, unsynced peer, relay peer, identity change, and fleet device.invite schema
 //   enrol     - with fleet, auto-completes the next created invite so post-pairing delivery appears
 //   first     - adds a never-seen machine ("mini") that starts in asking state
+//   wifi      - a phone that can let large transfers wait for Wi-Fi
 //   tech      - starts with Technical details turned on
 //   old       - configures every mock machine as an older node (exact build 05ba1ef2e385 fixture, strict args)
 //   mixed     - mixed-version fleet: tower & pi run current Legion while studio runs build 05ba1ef2e385 (strict args)
@@ -592,6 +593,7 @@ export function createMockLink(mode = '') {
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean),
   );
+  let isWifiOnly = false;
   const isLimited = flags.has('limited');
   const isNone = flags.has('none');
   const isEmpty = flags.has('empty');
@@ -2850,6 +2852,9 @@ export function createMockLink(mode = '') {
   const baseApi = {
     kind,
     mockFlags: flags,
+    canWaitForWifi: flags.has('wifi'),
+    transferSettings: async () => ({ wifi_only_large: isWifiOnly, large_threshold_bytes: 50_000_000 }),
+    setTransferSettings: async (next) => ({ wifi_only_large: (isWifiOnly = Boolean(next.wifi_only_large)), large_threshold_bytes: 50_000_000 }),
     supportsContentFor: (machine) => !isMachineOld(machine || activeNode),
     state,
     tools,

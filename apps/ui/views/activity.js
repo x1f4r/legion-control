@@ -8,6 +8,7 @@ import { FileName, FileNameList, FileNameSingle, PaneName } from './file-name.js
 import { failedTitle, keepState, sayLate, useLastSaid } from './kept.js';
 import { SplitView } from './split-view.js';
 import {
+  awayReasons,
   combineActivity,
   deviceTransferProblem,
   formatActivityDuration,
@@ -586,6 +587,7 @@ export function DeviceTransferRow({
   canControl = false,
   beforeTitle = null,
   afterTitle = null,
+  hasTwin = false,
   onControl,
   onOpen,
   onShowInFolder = null,
@@ -598,6 +600,8 @@ export function DeviceTransferRow({
   const title = formatDeviceTransferTitle(transfer, technical);
   const problem = deviceTransferProblem(transfer, { deviceNoun, technical });
   const from = transfer.direction !== 'upload' && transfer.machine ? `From ${shortName(transfer.machine)}` : '';
+  // Two of one name are told apart by their machine when heard.
+  const spoken = hasTwin && from ? `${title} from ${transfer.machine}` : title;
   const sub = live ? from : st === 'cancelling' ? '' : formatPastTransferLine(transfer, technical);
   const heading = html`
     <${FittedTitle} title=${title} technical=${technical} before=${beforeTitle} after=${afterTitle} />
@@ -608,7 +612,7 @@ export function DeviceTransferRow({
     const label = reveal ? revealLabel() : '';
     return html`
       <div class="act">
-        <button type="button" class="row" aria-label=${title} title=${title} onClick=${() => onOpen(transfer)}>
+        <button type="button" class="row" aria-label=${`${title}, ${sub}`} title=${title} onClick=${() => onOpen(transfer)}>
           <span class="body">${heading}<span class="sub">${sub}</span></span>
         </button>
         ${reveal
@@ -617,7 +621,7 @@ export function DeviceTransferRow({
                 <button
                   type="button"
                   class="btn icon"
-                  aria-label=${label}
+                  aria-label=${`${label}, ${spoken}`}
                   title=${label}
                   onClick=${() => onShowInFolder(transfer)}
                 >
@@ -635,7 +639,7 @@ export function DeviceTransferRow({
     <div
       class=${live ? 'act live' : controls ? 'act over' : 'act'}
       role="group"
-      aria-label=${title}
+      aria-label=${spoken}
       title=${title}
     >
       <div class="row">
@@ -654,13 +658,13 @@ export function DeviceTransferRow({
               <button
                 type="button"
                 class="btn icon"
-                aria-label=${`${moving ? 'Pause' : 'Resume'} ${title}`}
+                aria-label=${`${moving ? 'Pause' : 'Resume'} ${spoken}`}
                 title=${moving ? 'Pause' : 'Resume'}
                 onClick=${() => onControl(transfer.id, moving ? 'pause' : 'resume')}
               >
                 <${Icon} name=${moving ? 'pause' : st === 'failed' ? 'refresh' : 'play'} />
               </button>
-              <${ConfirmButton} icon="close" label="Cancel" of=${title} onConfirm=${() => onControl(transfer.id, 'cancel')} />
+              <${ConfirmButton} icon="close" label="Cancel" of=${spoken} onConfirm=${() => onControl(transfer.id, 'cancel')} />
             </span>
           `
         : null}
@@ -674,7 +678,7 @@ export function ActivityGroups({
   includeMachine = true,
   technical = false,
   deviceNoun = 'phone',
-  canCancel = false,
+  canStop = () => false,
   canControlTransfers = false,
   selectedKey = '',
   hideFirstLabel = false,
@@ -695,11 +699,9 @@ export function ActivityGroups({
   if (groups.length === 0) return waiting || html`<${Empty} title=${emptyText} action=${emptyAction}>${emptyHint}<//>`;
 
   // Names are fitted against their neighbours, so the part that differs stays in sight.
-  const nameOf = (item) => {
-    if (!item) return null;
-    if (item._transfer) return formatDeviceTransferTitle(item._transfer, technical);
-    return jobTitle(item, technical);
-  };
+  const nameOf = (item) =>
+    item._transfer ? formatDeviceTransferTitle(item._transfer, technical) : jobTitle(item, technical);
+  const namesByGroup = groups.map((group) => group.items.map(nameOf));
 
   return html`
     <div class="activity">
@@ -709,8 +711,10 @@ export function ActivityGroups({
             ${!(hideFirstLabel && idx === 0) ? html`<h2 class="label">${group.label}</h2>` : null}
             <${FileNameList} className="list" lines=${1}>
               ${group.items.map((item, i) => {
-                const beforeTitle = nameOf(group.items[i - 1]);
-                const afterTitle = nameOf(group.items[i + 1]);
+                const names = namesByGroup[idx];
+                const beforeTitle = names[i - 1] ?? null;
+                const afterTitle = names[i + 1] ?? null;
+                const hasTwin = names.indexOf(names[i]) !== names.lastIndexOf(names[i]);
                 if (item._transfer) {
                   return html`
                     <${DeviceTransferRow}
@@ -721,6 +725,7 @@ export function ActivityGroups({
                       canControl=${canControlTransfers}
                       beforeTitle=${beforeTitle}
                       afterTitle=${afterTitle}
+                      hasTwin=${hasTwin}
                       onControl=${onControlTransfer}
                       onOpen=${onOpenTransfer}
                       onShowInFolder=${onShowTransferInFolder}
@@ -736,10 +741,10 @@ export function ActivityGroups({
                     selected=${selectedKey === key}
                     includeMachine=${includeMachine}
                     technical=${technical}
-                    canCancel=${canCancel}
+                    canCancel=${canStop(item)}
                     beforeTitle=${beforeTitle}
                     afterTitle=${afterTitle}
-                    hasTwin=${isActiveJob(item) && group.items.some((other) => other !== item && nameOf(other) === nameOf(item))}
+                    hasTwin=${isActiveJob(item) && hasTwin}
                     onStop=${onStopJob}
                   />
                 `;
@@ -773,7 +778,7 @@ export function ActivityView({
   snapshot,
   link,
   nodeInfo,
-  allowedSet,
+  allowedOnMachine,
   settings,
   wide,
   deviceNoun = 'phone',
@@ -799,7 +804,7 @@ export function ActivityView({
   const localNode = nodeInfo?.node || 'this node';
   const technical = Boolean(settings?.technical);
   const [act, actionNotice] = useAction(technical);
-  const canCancel = allowedSet ? allowedSet.has('job.cancel') : true;
+  const canStop = (job) => allowedOnMachine(job.machine)?.has('job.cancel') ?? true;
   const canControlTransfers = typeof link?.transferControl === 'function';
 
   const targetNames = useMemo(() => {
@@ -812,9 +817,8 @@ export function ActivityView({
   }, [snapshot?.machines, localNode]);
   const targetKey = targetNames.join('\0');
   // What one that went off said last stays listed.
-  const awayNames = (snapshot?.machines || [])
-    .filter((m) => !targetNames.includes(m.name) && answers[m.name]?.jobs?.length > 0)
-    .map((m) => m.name);
+  const away = (snapshot?.machines || []).filter((m) => !targetNames.includes(m.name) && answers[m.name]?.jobs?.length > 0);
+  const awayNames = away.map((m) => m.name);
 
   async function ask(machine) {
     flights.current.get(machine)?.abort();
@@ -967,6 +971,7 @@ export function ActivityView({
   const again = silent.filter((name) => canAskAgain(answers[name].error));
   useAskAgain(answers[again[0]]?.error, () => load(again));
   const saidWhy = Boolean(useCutOff());
+  const awayWhy = awayReasons(saidWhy ? away.filter((m) => !m.unanswered) : away);
   // Said in place of the list, which the line above asks for again.
   const nothingCame = silent.length > 0 && silent.length === targetNames.length && count === 0;
   const hasOlder = depth < LIST_LIMITS.length - 1 && targetNames.some((name) => answers[name]?.truncated);
@@ -987,7 +992,7 @@ export function ActivityView({
       nodeName=${localNode}
       jobId=${selected.id}
       link=${link}
-      allowedSet=${allowedSet}
+      allowedSet=${allowedOnMachine(selected.machine)}
       technical=${technical}
       showTitle=${showTitle}
       onObserveTransferJobs=${onObserveTransferJobs}
@@ -1016,7 +1021,7 @@ export function ActivityView({
               includeMachine=${targetNames.length + awayNames.length > 1}
               technical=${technical}
               deviceNoun=${deviceNoun}
-              canCancel=${canCancel}
+              canStop=${canStop}
               canControlTransfers=${canControlTransfers}
               selectedKey=${wide && selected ? jobKey(selected) : ''}
               hideFirstLabel=${wide}
@@ -1030,9 +1035,7 @@ export function ActivityView({
             ${silent.length > 0 && !saidWhy
               ? html`<p class="act-silent" role="status">Could not read ${joinNames(silent)}, so this may be out of date.</p>`
               : null}
-            ${awayNames.length > 0
-              ? html`<p class="act-silent">${joinNames(awayNames)} ${awayNames.length > 1 ? 'are' : 'is'} off, so this may be out of date.</p>`
-              : null}
+            ${awayWhy.length > 0 ? html`<p class="act-silent">${awayWhy.join(' and ')}, so this may be out of date.</p>` : null}
             ${hasOlder
               ? html`
                   <div class="act-older">

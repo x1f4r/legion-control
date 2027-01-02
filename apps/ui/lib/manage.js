@@ -1,6 +1,7 @@
 // Pure helpers behind the screens in views/manage: check-up, versions, shared settings, machines,
 // agents, tokens, history and custom tools.
 
+import { awayReasons, machineStanding } from './activity.js';
 import { outcomeUnknown, READ_MS, within } from './errors.js';
 import { joinNames, shortName } from './format.js';
 
@@ -13,15 +14,10 @@ export { joinNames };
  * `reads` maps a machine's name to `{ error }`.
  */
 export function describeGaps(machines = [], reads = new Map()) {
-  const off = [];
   const old = [];
   const denied = [];
   for (const m of machines) {
-    if (!m.reachable) {
-      if (!m.asking && m.status !== 'asking') off.push(m.name);
-      continue;
-    }
-    const error = reads.get(m.name)?.error;
+    const error = m.reachable && reads.get(m.name)?.error;
     if (!error) continue;
     if (isTooOld(error)) old.push(m.name);
     else if (error.code === 'denied') denied.push(m.name);
@@ -29,8 +25,9 @@ export function describeGaps(machines = [], reads = new Map()) {
   const lines = [];
   if (denied.length) lines.push(`This device may not see this on ${joinNames(denied)}.`);
   if (old.length) lines.push(`${joinNames(old)} ${old.length === 1 ? 'needs' : 'need'} a newer Legion.`);
-  if (off.length) lines.push(`${joinNames(off)} ${off.length === 1 ? 'is' : 'are'} off.`);
-  return lines;
+  // `Gaps` says itself which ones are not heard.
+  const away = machines.filter((m) => machineStanding(m) !== 'silent');
+  return [...lines, ...awayReasons(away).map((reason) => `${reason}.`)];
 }
 
 export function isTooOld(error) {

@@ -5,6 +5,7 @@ import { Loading, Notice, UnreadNotice } from './common.js';
 import { FileNameSingle } from './file-name.js';
 import { failedTitle, keepState, sayLate, useReadAgain } from './kept.js';
 import { Menu, MoreButton } from './menu.js';
+import { NOT_SAID } from '../lib/capabilities.js';
 import { plainErrorMessage } from '../lib/errors.js';
 import { callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { routeHref } from '../lib/route.js';
@@ -121,7 +122,8 @@ export function ProjectsTab({ machine, away = null, link, allowedSet, onOpenJob,
   const [menu, setMenu] = useState(null);
   const on = machine.name;
   const { busy = null, output = null, failure = null, loadError = null } = works.use(on, (w) => Boolean(w.busy));
-  const known = seen.get(on) || null;
+  // The rows come with their buttons.
+  const known = allowedSet === NOT_SAID ? null : seen.get(on) || null;
   // One that is being cloned may not be on the list yet.
   const projects = known && busy && !known.some((p) => p.name === busy.name) ? [...known, { name: busy.name }] : known;
   const may = (tool) => (allowedSet ? allowedSet.has(tool) : true);

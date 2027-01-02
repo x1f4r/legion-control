@@ -1,7 +1,7 @@
 // What a person can do and where they can go: the actions behind `#/actions/<id>`, a machine's
 // power choices, and the index "Jump to" searches.
 
-import { machineRefused } from './activity.js';
+import { machineRefused, machineStanding, STANDING_WORDS } from './activity.js';
 import { machineDot } from './fleet.js';
 import { osLabel } from './format.js';
 import { FLEET_PAGES, routeHref } from './route.js';
@@ -130,31 +130,37 @@ const POWER_ALIASES = {
 
 /**
  * Everything "Jump to" finds. `home` entries are listed before anything is typed; the rest appear
- * once the query names them. An entry has an `href` to open, a `power` choice to confirm, or a
- * `run` name the caller carries out.
+ * once the query names them. `allowedOnMachine(name)` are the tools this device may use there. An
+ * entry has an `href` to open, a `power` choice to confirm, or a `run` name the caller carries out.
  */
 export function jumpIndex({
   deviceNoun = 'device',
   machines = [],
   tools = [],
   allowedSet = null,
+  allowedOnMachine = () => allowedSet,
   whoami = null,
   showOffline = true,
   technical = false,
   canPair = false,
+  canWaitForWifi = false,
 } = {}) {
   const out = [];
   const add = (entry) => out.push({ detail: '', aliases: '', home: false, ...entry });
   const go = (id, title, icon, route, rest = {}) => add({ id, title, icon, href: routeHref(route), ...rest });
   const actions = resolveActions({ tools, allowedSet, whoami });
   const action = (id) => actions.find((a) => a.id === id && a.allowed) || null;
+  const offers = (machine, id) => {
+    const tool = actions.find((a) => a.id === id)?.tool;
+    return Boolean(tool) && (allowedOnMachine(machine.name)?.has(tool) ?? true);
+  };
   const listed = machines.filter((m) => showOffline || m.reachable || m.asking || m.status === 'asking');
 
   for (const m of listed) {
     go(`m:${m.name}`, m.name, 'machines', { section: 'machines', machine: m.name }, {
       group: 'Machines',
       home: true,
-      detail: m.unanswered ? 'Not reachable' : m.reachable ? '' : m.asking || m.status === 'asking' ? 'Checking' : machineRefused(m) ? 'No access' : 'Off',
+      detail: m.reachable && !m.unanswered ? '' : STANDING_WORDS[machineStanding(m)],
       aliases: 'machine overview',
       dot: machineDot(m),
     });
@@ -183,7 +189,7 @@ export function jumpIndex({
   }
 
   for (const m of listed) {
-    for (const c of powerChoices(m, { allowedSet }).items) {
+    for (const c of powerChoices(m, { allowedSet: m.reachable ? allowedOnMachine(m.name) : allowedSet }).items) {
       if (c.reason) continue;
       add({
         id: `p:${m.name}:${c.key}`,
@@ -194,10 +200,10 @@ export function jumpIndex({
       });
     }
     if (!m.reachable) continue;
-    if (action('browse')) go(`f:${m.name}`, `Files on ${m.name}`, 'files', { section: 'files', view: 'folder', machine: m.name }, { aliases: 'browse folders' });
-    if (action('command')) go(`c:${m.name}`, `Run a command on ${m.name}`, 'actions', { section: 'machines', machine: m.name, tab: 'command' }, { aliases: 'terminal shell' });
-    if (action('services')) go(`s:${m.name}`, `Services on ${m.name}`, 'gear', { section: 'machines', machine: m.name, tab: 'services' }, { aliases: 'daemon' });
-    if (action('projects')) go(`j:${m.name}`, `Projects on ${m.name}`, 'archive', { section: 'machines', machine: m.name, tab: 'projects' }, { aliases: 'git pull tasks' });
+    if (offers(m, 'browse')) go(`f:${m.name}`, `Files on ${m.name}`, 'files', { section: 'files', view: 'folder', machine: m.name }, { aliases: 'browse folders' });
+    if (offers(m, 'command')) go(`c:${m.name}`, `Run a command on ${m.name}`, 'actions', { section: 'machines', machine: m.name, tab: 'command' }, { aliases: 'terminal shell' });
+    if (offers(m, 'services')) go(`s:${m.name}`, `Services on ${m.name}`, 'gear', { section: 'machines', machine: m.name, tab: 'services' }, { aliases: 'daemon' });
+    if (offers(m, 'projects')) go(`j:${m.name}`, `Projects on ${m.name}`, 'archive', { section: 'machines', machine: m.name, tab: 'projects' }, { aliases: 'git pull tasks' });
     go(`a:${m.name}`, `Activity on ${m.name}`, 'activity', { section: 'machines', machine: m.name, tab: 'activity' }, { aliases: 'jobs' });
   }
 
@@ -206,6 +212,7 @@ export function jumpIndex({
   setting('connections', 'Connections', `this ${deviceNoun} paired devices pairing role permissions forget identity`);
   setting('appearance', 'Appearance', 'theme dark light accent colour color text size spacing');
   setting('refreshing', 'Machine list', 'refresh refreshing interval offline load bars');
+  if (canWaitForWifi) setting('transfers', 'Transfers', 'large wi-fi wifi mobile data');
   setting('about', 'Updates', 'about version update release');
   if (canPair) go('pair', 'Pair a machine', 'link', { section: 'settings', page: 'connections', sub: 'pair' }, { detail: 'Settings', aliases: 'invite scan qr code' });
   if (tools.some((t) => t?.name === 'device.invite') && (!allowedSet || allowedSet.has('device.invite'))) {

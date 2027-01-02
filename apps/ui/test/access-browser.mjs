@@ -690,7 +690,8 @@ accessTest('tools that could not be read at the start come once the machine list
     window.__LEGION_MOCK_FAIL_TOOLS__ = ['tower:tools'];
   });
   await open('#/actions/copy', 'multi');
-  await page.getByText('That action is not available here.').waitFor();
+  await page.locator('.notice').waitFor();
+  assert.equal(await page.getByText('That action is not available here.').count(), 0, 'not known yet');
   await page.evaluate(() => {
     window.__LEGION_MOCK_FAIL_TOOLS__ = [];
   });
@@ -1048,4 +1049,44 @@ accessTest('the keyboard stays beside what it removed', DESK, async (page, open)
   await confirm();
   await settled(page, '#/settings/connections');
   await focused('.split-right a.row');
+});
+
+accessTest('what a machine does not let this device do is not offered there', DESK, async (page, open) => {
+  await page.addInitScript(() => {
+    window.__LEGION_MOCK_ROLES__ = { pi: 'observer' };
+  });
+  await open('#/machines/pi', 'multi');
+  await page.locator('.power-button').click();
+  await page.getByText('Power controls are not allowed on this device').waitFor();
+  await open('#/actions', 'multi');
+  await page.getByRole('combobox').fill('restart');
+  await page.getByRole('option', { name: 'Restart studio' }).waitFor();
+  assert.equal(await page.getByRole('option', { name: 'Restart pi' }).count(), 0);
+});
+
+accessTest('a power sheet says what runs only once the machine said it', DESK, async (page, open) => {
+  await open('#/machines/tower', 'multi');
+  for (const [answers, said] of [[true, '2 jobs are running'], [false, 'Could not read what is running on it.']]) {
+    await page.locator('.power-button').click();
+    await page.locator('button:enabled', { hasText: /^Shut down$/ }).waitFor();
+    await page.evaluate((ok) => {
+      window.__LEGION_MOCK_CALL_GATE__ = ({ tool, on }) => {
+        if (tool !== 'job.list' && tool !== 'power.status') return null;
+        return window.answered.then(() => (ok ? null : Promise.reject({ code: 'denied', message: 'no', hint: null, machine: on })));
+      };
+      window.answered = new Promise((resolve) => {
+        window.answer = resolve;
+      });
+    }, answers);
+    await page.getByText('Shut down', { exact: true }).last().click();
+    const sheet = page.getByRole('dialog');
+    await sheet.getByText('Looking at what runs there…').waitFor();
+    await page.evaluate(() => window.answer());
+    await sheet.getByText(said).waitFor();
+    await page.evaluate(() => {
+      window.__LEGION_MOCK_CALL_GATE__ = null;
+    });
+    await sheet.getByRole('button', { name: 'Cancel' }).click();
+    await sheet.waitFor({ state: 'detached' });
+  }
 });

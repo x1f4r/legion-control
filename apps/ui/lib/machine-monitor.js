@@ -144,14 +144,15 @@ export function isOverviewBusy(sysInfo) {
 
 /**
  * The state line of the Overview: "Busy, on for 3 days" or "Idle, on for 3 days". `busy` is what
- * the machine says about itself (jobs, agents), which counts as much as its load.
+ * the machine says about itself (jobs, agents), which counts as much as its load. Without `isKnown`
+ * it did not say that yet.
  */
-export function formatOverviewStateLine(sysInfo, { busy = false } = {}) {
+export function formatOverviewStateLine(sysInfo, { busy = false, isKnown = true } = {}) {
   // Without figures all that is known is that it answers, as its row in the list says too.
-  const status = busy || isOverviewBusy(sysInfo) ? 'Busy' : sysInfo ? 'Idle' : 'On';
+  const status = busy || isOverviewBusy(sysInfo) ? 'Busy' : sysInfo && isKnown ? 'Idle' : 'On';
   if (sysInfo && Number.isFinite(sysInfo.uptime_s) && sysInfo.uptime_s >= 0) {
     const up = formatFriendlyUptime(sysInfo.uptime_s);
-    if (up) return `${status}, on for ${up}`;
+    if (up) return status === 'On' ? `On for ${up}` : `${status}, on for ${up}`;
   }
   return status;
 }
@@ -162,6 +163,9 @@ function isAsking(machine) {
   return machine.status === 'asking' || Boolean(machine.asking);
 }
 
+/** Whether a machine said what it does: nobody is idle before that. */
+export const isWorkKnown = (machine) => Array.isArray(machine.jobs) && Boolean(machine.busyState);
+
 function formatMachineWork(machine) {
   if (machine.runningJobs > 0) {
     return `${machine.runningJobs} ${machine.runningJobs === 1 ? 'thing' : 'things'} running`;
@@ -170,8 +174,7 @@ function formatMachineWork(machine) {
   if (labels.length === 1) return `Busy with ${labels[0]}`;
   if (labels.length > 1) return `Busy with ${labels[0]} and ${labels.length - 1} more`;
   if (machine.busy || isOverviewBusy(machine.sys)) return 'Busy';
-  // Neither figures nor a busy state: all that is known is that it answers.
-  return machine.sys || machine.busyState ? 'Idle' : 'On';
+  return isWorkKnown(machine) ? 'Idle' : 'On';
 }
 
 /**
@@ -208,7 +211,7 @@ export function formatMachineStateLine(machine, nowMs = Date.now(), { wakePendin
     const seen = machine.lastSeenAt ? formatRelativeTime(machine.lastSeenAt, nowMs) : '';
     return seen && seen !== 'just now' ? `Off, last on ${seen}` : 'Off';
   }
-  return formatOverviewStateLine(machine.sys, { busy: machine.busy });
+  return formatOverviewStateLine(machine.sys, { busy: machine.busy, isKnown: isWorkKnown(machine) });
 }
 
 /**

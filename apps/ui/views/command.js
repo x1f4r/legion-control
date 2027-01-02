@@ -4,6 +4,7 @@ import { html, useEffect, useRef } from '../vendor/preact-htm.js';
 import { callOffWork, Notice, runsOnceOn, useWaitingWork } from './common.js';
 import { sayLate } from './kept.js';
 import { friendlyJobName } from '../lib/activity.js';
+import { NOT_SAID } from '../lib/capabilities.js';
 import { ACTION_TIMEOUT_MS, callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { formatDurationMs } from '../lib/format.js';
 import { unavailableReason } from '../lib/schema.js';
@@ -207,7 +208,7 @@ export function CommandComposer({
       });
       if (!res?.awake && res?.canWake === false) {
         onStateChange({
-          error: {
+          error: res.silent ? { code: 'unreachable', machine: machine.name, message: `Can't reach ${machine.name} right now.` } : {
             code: 'unreachable',
             message: `${machine.name} is off.`,
             hint: machine.canWake
@@ -360,6 +361,9 @@ function Run({ entry, machine, technical, onOpenJob }) {
 /** Whether `machine` has a line to type on. One that runs something keeps it: without the line, what runs is stopped. */
 export const hasCommandLine = (machine, allowedSet, draft) => machine.reachable || mayWake(machine, allowedSet) || Boolean(draft?.running);
 
+/** Until a machine said what this device may do there, a command can be typed: it may wait for the machine anyway. */
+export const commandAccess = (allowed) => (allowed === NOT_SAID ? null : allowed);
+
 /** Whether this device may run anything on a command line here. */
 export function mayCommand(allowedSet) {
   return !allowedSet || allowedSet.has('exec.run') || allowedSet.has('job.start');
@@ -395,7 +399,7 @@ export function CommandStream({ machine, runs, technical, allowedSet, nodeInfo, 
         kind="neutral"
         title="Running commands is not allowed on this device."
         hint=${technical
-          ? unavailableReason({ name: 'exec.run', effect: 'exec' }, nodeInfo?.whoami)
+          ? unavailableReason({ name: 'exec.run', effect: 'exec' }, machine.thisNode && nodeInfo?.whoami)
           : null}
       />
     `;

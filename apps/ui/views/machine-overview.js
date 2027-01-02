@@ -27,6 +27,7 @@ import {
   formatAttentionStrip,
   formatNotReportedLine,
   formatOverviewStateLine,
+  isWorkKnown,
   formatPendingPower,
   formatStaleLine,
   isMachineOld,
@@ -192,7 +193,7 @@ export function MachineState({ machine, link = null }) {
     ? pausedWords()
     : old
       ? formatStaleLine(heardAt, Date.now(), { saidWhy: cutOff || !silent })
-      : formatOverviewStateLine(status?.sys || machine.sys, { busy: machine.busy });
+      : formatOverviewStateLine(status?.sys || machine.sys, { busy: machine.busy, isKnown: isWorkKnown(machine) });
   return html`
     <span class="machine-state" role=${paused || silent ? 'status' : undefined} title=${text} data-tauri-drag-region>${text}</span>
   `;

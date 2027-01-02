@@ -308,9 +308,7 @@ export function mountMockShare(flags, base = {}) {
       if (tool !== 'meta.whoami' || !res || !Array.isArray(res.tools)) return res;
       const machine = options?.on || res.node;
       const viewOnly = flags.has('shareviewonly') && machine === 'pi';
-      const mayWrite = res.tools.includes('fs.mkdir') && !viewOnly;
-      const tools = viewOnly ? res.tools.filter((t) => t !== 'fs.mkdir' && t !== 'fs.write') : res.tools;
-      return { ...res, role: viewOnly ? 'observer' : res.role, tools: mayWrite && !tools.includes('fs.write') ? [...tools, 'fs.write'] : tools };
+      return viewOnly ? { ...res, role: 'observer', tools: res.tools.filter((t) => t !== 'fs.mkdir' && t !== 'fs.write') } : res;
     },
     async transfers() {
       lastBase = await baseList();

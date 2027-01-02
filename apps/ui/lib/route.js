@@ -7,7 +7,7 @@ export const MACHINE_TABS = ['overview', 'files', 'command', 'services', 'projec
 export const FLEET_PAGES = ['checkup', 'sync', 'agents', 'tokens', 'custom-tools', 'history', 'update', 'add-machine'];
 /** Fleet pages that are opened from another page of Settings, which is where Back leads. */
 export const PAGE_PARENTS = { update: 'about', 'add-machine': 'connections' };
-export const SETTINGS_PAGES = ['device', 'connections', 'appearance', 'refreshing', 'about', ...FLEET_PAGES];
+export const SETTINGS_PAGES = ['device', 'connections', 'appearance', 'refreshing', 'transfers', 'about', ...FLEET_PAGES];
 
 function safeDecode(value) {
   try {

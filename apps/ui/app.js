@@ -10,12 +10,13 @@ import {
 } from './lib/activity.js';
 import { createCache } from './lib/cache.js';
 import { withLimits } from './lib/call-limit.js';
-import { createCapabilitiesStore, isSameAccess } from './lib/capabilities.js';
-import { isAnswerLost, isCutOff, plainErrorMessage } from './lib/errors.js';
+import { allowedOn, createCapabilitiesStore, isSameAccess } from './lib/capabilities.js';
+import { isAnswerLost, isCutOff, isPairingError, plainErrorMessage } from './lib/errors.js';
 import {
   ACTION_TIMEOUT_MS,
   callWithTimeout,
   hydrateFleetCache,
+  isOn,
   machineDot,
   pickShown,
   refreshFleetProgressive,
@@ -92,7 +93,7 @@ import { ActivityView } from './views/activity.js';
 import { CutOff, CutOffContext, MachineName, Notice, Sheet, useAskAgain, WakeSheet } from './views/common.js';
 import { FileNameSingle } from './views/file-name.js';
 import { sayLate, useSending } from './views/kept.js';
-import { CommandComposer, hasCommandLine, mayCommand } from './views/command.js';
+import { commandAccess, CommandComposer, hasCommandLine, mayCommand } from './views/command.js';
 import { MachineTabs, openTab } from './views/machine.js';
 import { goUp, leaveEntry, pushOver, watchDialogHistory } from './lib/history.js';
 import { MachinesView } from './views/machines.js';
@@ -159,12 +160,24 @@ const PASSIVE_REFRESH_TOOLS = new Set([
 ]);
 
 /** Once a machine takes long it can be closed, and what came of it is said then. */
-function ConfirmSheet({ request, technical, onClose }) {
+function ConfirmSheet({ request, technical, onClose, onLeft }) {
+  // What the request says at first, until it looked at how things are now.
+  const [seen, setSeen] = useState(null);
+  const isSeen = seen?.request === request;
+  const { summary, jobs } = isSeen ? seen : request;
+  useEffect(() => {
+    request.look?.().then((now) => setSeen({ request, ...now }));
+  }, [request]);
   const [dryResult, setDryResult] = useState(null);
   const [dryError, setDryError] = useState(null);
   const [isDry, setDry] = useState(false);
   const { busy: isReal, slow, error: realError, isOpen, send } = useSending();
   const busy = isDry || isReal;
+  const isRunning = useRef(false);
+  isRunning.current = isReal;
+  useEffect(() => () => {
+    if (isRunning.current) onLeft();
+  }, []);
 
   const resultRef = useRef(null);
   useLayoutEffect(() => {
@@ -215,11 +228,11 @@ function ConfirmSheet({ request, technical, onClose }) {
 
   return html`
     <${Sheet} title=${request.title} onClose=${onClose} entry=${false}>
-      <p>${request.summary}</p>
-      ${request.jobs?.length > 0
+      <p class=${request.look && !isSeen ? 'late' : undefined} role=${request.look ? 'status' : undefined}>${summary}</p>
+      ${jobs?.length > 0
         ? html`
             <div class="list">
-              ${request.jobs.map(
+              ${jobs.map(
                 (j) => html`
                   <div class="row" key=${`${j.machine}:${j.id}`}>
                     <span class="body">
@@ -355,6 +368,11 @@ function App() {
     closingOverlay.current = true;
     leaveEntry();
   }
+  /** Runs `go` once the entry of an overlay that just closed is gone. */
+  function afterOverlay(go) {
+    if (closingOverlay.current) window.addEventListener('popstate', () => window.setTimeout(go), { once: true });
+    else go();
+  }
   const filesSheetHistoryRef = useRef(false);
   const filesSelectHistoryRef = useRef(false);
   const lastHashRef = useRef(window.location.hash);
@@ -421,7 +439,7 @@ function App() {
   const [filesSheet, setFilesSheet] = useState(null);
   const [filesViewModeOverride, setFilesViewModeOverride] = useState(null);
   const [filesResolvedViewMode, setFilesResolvedViewMode] = useState('list');
-  const [filesMeta, setFilesMeta] = useState({ caps: null, resolvedPath: '~', entries: [], syncFolders: [] });
+  const [filesMeta, setFilesMeta] = useState({ caps: null, resolvedPath: null, entries: [], syncFolders: [] });
   const [filesSearchSummary, setFilesSearchSummary] = useState({ count: 0, machineCount: 0 });
   const sheetHistoryRef = useRef(false);
   const learnInFlightRef = useRef(false);
@@ -468,6 +486,13 @@ function App() {
   );
   const allowedSetRef = useRef(allowedSet);
   allowedSetRef.current = allowedSet;
+  // What this device may do differs between machines.
+  const [capsRev, setCapsRev] = useState(0);
+  useEffect(() => capsStore.subscribe(() => setCapsRev((n) => n + 1)), [capsStore]);
+  const allowedOnMachine = useCallback(
+    (name) => allowedOn({ capsStore, nodeInfo, allowedSet }, name),
+    [capsStore, capsRev, nodeInfo, allowedSet],
+  );
   const wakeControllerRef = useRef(null);
 
   const deviceNoun = useMemo(
@@ -524,23 +549,30 @@ function App() {
     return `${failedList.length} transfers failed.`;
   };
 
-  function presentToast(next) {
+  function startToastTimer() {
     clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = next?.ttlMs ? window.setTimeout(clearToast, next.ttlMs) : null;
+    const { ttlMs, tone } = toastRef.current || {};
+    // What went wrong while nobody could see it stays until the window was in sight long enough to read it.
+    const waits = tone === 'error' && !isForegroundVisible(link);
+    toastTimerRef.current = ttlMs && !waits ? window.setTimeout(clearToast, ttlMs) : null;
+  }
+  function presentToast(next) {
     toastRef.current = next;
     setToast(next);
+    startToastTimer();
   }
   const clearToast = useCallback(() => {
     lastingToastsRef.current = lastingToastsRef.current.filter((t) => t !== toastRef.current);
     presentToast(lastingToastsRef.current.find((t) => t.late) || lastingToastsRef.current.at(-1) || null);
   }, []);
 
-  useEffect(() => () => {
-    if (toastTimerRef.current) {
+  useEffect(() => {
+    const unsubscribe = subscribeForegroundVisibility(link, () => toastRef.current?.tone === 'error' && startToastTimer());
+    return () => {
+      unsubscribe();
       clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
-  }, []);
+    };
+  }, [link]);
 
   const registerScreenRefresh = useCallback((fn) => {
     if (typeof fn !== 'function') return () => {};
@@ -1347,7 +1379,7 @@ function App() {
             if (ctrl.signal.aborted) return;
             settled = finalSnap;
             // What went wrong is said until the fleet answers again, not taken away by every new try.
-            setFleetError(null);
+            setFleetError(finalSnap.error);
             if (link.kind !== 'mock') {
               const activeName = nodeInfoRef.current?.node || targetNode.node;
               if (isRealMachineName(activeName)) {
@@ -1398,7 +1430,7 @@ function App() {
         setBooting(false);
         return;
       }
-      if (nextState.error) {
+      if (nextState.error && !isPairingError(nextState.error)) {
         setFleetError(nextState.error);
         setBooting(false);
         return;
@@ -1566,12 +1598,16 @@ function App() {
     return capsStore.subscribe(read);
   }, [capsStore, sessionCache, toolsNode]);
 
-  // A list that could not be read is asked for again with each refresh the machine answers.
+  // What the machines on screen let this device do. A list that could not be read is asked for again
+  // with each refresh the machine answers.
+  const isForAll = jumpOpen || ['actions', 'activity'].includes(route.section);
   useEffect(() => {
-    if (refreshing) return;
-    const here = snapshot?.machines?.find((m) => m.thisNode);
-    if (here?.reachable && !capsStore.isKnown(here.name)) capsStore.ensure(here.name).catch(() => {});
-  }, [capsStore, snapshot, refreshing]);
+    for (const m of snapshot?.machines || []) {
+      const isShown = isForAll || m.thisNode || [route.machine, shownRef.current?.name, powerFor].includes(m.name);
+      const isDue = !capsStore.isKnown(m.name) && !(refreshing && capsStore.get(m.name).error);
+      if (isShown && isOn(m) && isDue) capsStore.ensure(m.name).catch(() => {});
+    }
+  }, [capsStore, snapshot, refreshing, isForAll, route.machine, powerFor]);
 
   // What this device may do can be changed on a machine while the app is open. The machine used first and
   // the one on screen are asked with each refresh; their screens follow only where something changed.
@@ -2162,6 +2198,8 @@ function App() {
     };
   }, [wakeController, link]);
 
+  useEffect(() => wakeController.onMachinesChange(), [wakeController, snapshot]);
+
   const ensureAwakeMachine = useCallback(
     // One that is being woken already is waited for. Nothing asks again whether to wake it.
     (machine, options) =>
@@ -2199,7 +2237,8 @@ function App() {
         ensureAwakeMachine(machine, { kind: 'wake', immediate: true, forgettable: true });
         return;
       }
-      const canCancel = !allowedSetRef.current || allowedSetRef.current.has('power.cancel');
+      const allowed = allowedOnMachine(machine.name);
+      const canCancel = !allowed || allowed.has('power.cancel');
       openConfirm(
         powerRequest({
           machine,
@@ -2215,7 +2254,7 @@ function App() {
         }),
       );
     },
-    [link, ensureAwakeMachine, openConfirm, cancelPower, showToast, refreshFleet],
+    [link, allowedOnMachine, ensureAwakeMachine, openConfirm, cancelPower, showToast, refreshFleet],
   );
 
   useEffect(() => onOpenPower(setPowerFor), []);
@@ -2537,7 +2576,7 @@ function App() {
   const isPhoneCommand =
     inMachinePhone &&
     route.tab === 'command' &&
-    mayCommand(allowedSet) &&
+    mayCommand(commandAccess(allowedOnMachine(route.machine))) &&
     Boolean(selectedMachine && hasCommandLine(selectedMachine, allowedSet, commandDrafts[selectedMachine.name]));
   const filesRoute = useMemo(() => filesRouteOf(route), [route]);
   const isPhoneMachineFiles =
@@ -2874,10 +2913,12 @@ function App() {
     machines,
     tools,
     allowedSet,
+    allowedOnMachine,
     whoami: nodeInfo?.whoami || null,
     showOffline: settings.showOffline !== false,
     technical: Boolean(settings.technical),
     canPair: link.kind === 'app',
+    canWaitForWifi: link.canWaitForWifi,
   };
 
   useLayoutEffect(() => {
@@ -3052,7 +3093,7 @@ function App() {
           <${CommandComposer}
             machine=${selectedMachine}
             link=${link}
-            allowedSet=${allowedSet}
+            allowedSet=${commandAccess(allowedOnMachine(selectedMachine.name))}
             runs=${commandRunsByMachine[selectedMachine.name]}
             state=${commandDrafts[selectedMachine.name]}
             onStateChange=${commandRunsApi.setDraft}
@@ -3381,6 +3422,7 @@ function App() {
                           onRegisterRefresh=${registerScreenRefresh}
                           nodeInfo=${nodeInfo}
                           allowedSet=${allowedSet}
+                          allowedOnMachine=${allowedOnMachine}
                           settings=${settings}
                           files=${filesView}
                           wakePendingSet=${wakePendingSet}
@@ -3400,7 +3442,7 @@ function App() {
                               snapshot=${snapshot}
                               link=${link}
                               nodeInfo=${nodeInfo}
-                              allowedSet=${allowedSet}
+                              allowedOnMachine=${allowedOnMachine}
                               settings=${settings}
                               wide=${wide}
                               deviceNoun=${deviceNoun}
@@ -3426,6 +3468,8 @@ function App() {
                                 route=${route}
                                 tools=${tools}
                                 allowedSet=${allowedSet}
+                                capsStore=${capsStore}
+                                allowedOnMachine=${allowedOnMachine}
                                 nodeInfo=${nodeInfo}
                                 snapshot=${snapshot}
                                 link=${link}
@@ -3537,8 +3581,8 @@ function App() {
                     key=${powerMachine.name}
                     machine=${powerMachine}
                     link=${link}
-                    allowedSet=${allowedSet}
-                    whoami=${nodeInfo?.whoami || null}
+                    allowedSet=${powerMachine.reachable ? allowedOnMachine(powerMachine.name) : allowedSet}
+                    whoami=${(powerMachine.thisNode && nodeInfo?.whoami) || null}
                     technical=${Boolean(settings.technical)}
                     wakePending=${wakePendingSet.has(powerMachine.name)}
                     onChoose=${requestPower}
@@ -3639,6 +3683,7 @@ function App() {
               request=${confirmRequest}
               technical=${Boolean(settings.technical)}
               onClose=${(then) => { if (confirmRequestRef.current === confirmRequest) closeConfirm(then); }}
+              onLeft=${() => confirmRequest.onLeft && afterOverlay(confirmRequest.onLeft)}
             />
           `
         : null}

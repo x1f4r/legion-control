@@ -3,19 +3,27 @@
 
 import { html } from '../vendor/preact-htm.js';
 import { findActionById } from '../lib/actions.js';
-import { formatMachineStatusPhrase } from '../lib/activity.js';
+import { machineStanding } from '../lib/activity.js';
+import { NOT_SAID } from '../lib/capabilities.js';
 import { machineDot } from '../lib/fleet.js';
+import { formatMachineStateLine } from '../lib/machine-monitor.js';
 import { routeHref } from '../lib/route.js';
 import { mayWake } from '../lib/wake.js';
-import { CutOff, MachineName, Notice, useCutOff } from './common.js';
+import { CutOff, Loading, MachineName, Notice, useCutOff } from './common.js';
 import { JumpPage } from './jump.js';
 import { TAB_LABELS } from './machine.js';
 import { NoTools, ToolDetail, ToolsView } from './tools.js';
 
-/** The machines an action can run on. `hrefFor` makes a row a link, otherwise it calls `onPick`. */
-function MachinePicker({ machines, hrefFor = null, onPick, emptyText }) {
+/**
+ * The machines an action can run on, and whether others are still asked (`isAsking`). `hrefFor` makes
+ * a row a link, otherwise it calls `onPick`.
+ */
+function MachinePicker({ machines, isAsking, hrefFor = null, onPick, emptyText }) {
   const cutOff = useCutOff();
-  if (machines.length === 0) return cutOff ? html`<${CutOff} />` : html`<div class="empty">${emptyText}</div>`;
+  if (machines.length === 0) {
+    if (isAsking) return html`<${Loading} label="Checking machines" />`;
+    return cutOff ? html`<${CutOff} />` : html`<div class="empty">${emptyText}</div>`;
+  }
   return html`
     <div class="list picker">
       ${machines.map((m) => {
@@ -26,7 +34,7 @@ function MachinePicker({ machines, hrefFor = null, onPick, emptyText }) {
           ></span>
           <span class="body">
             <span class="title"><${MachineName} name=${m.name} /></span>
-            <span class="sub">${formatMachineStatusPhrase(m)}</span>
+            <span class="sub">${formatMachineStateLine(m)}</span>
           </span>
         `;
         return hrefFor && m.reachable
@@ -44,14 +52,20 @@ function ActionDetail({
   link,
   folderChanges,
   allowedSet,
+  capsStore,
+  allowedOnMachine,
   technical,
   onPower,
   onRequestConfirm,
   onEnsureAwake,
 }) {
   const machines = snapshot?.machines || [];
-  const on = machines.filter((m) => m.reachable);
-  const wakeable = machines.filter((m) => !m.reachable && mayWake(m, allowedSet));
+  const allowedHere = (m) => m.reachable && allowedOnMachine(m.name);
+  const on = machines.filter((m) => m.reachable && (allowedHere(m)?.has(action?.tool) ?? true));
+  const wakeable = machines.filter((m) => machineStanding(m) === 'off' && mayWake(m, allowedSet));
+  const isAsking = !snapshot || machines.some((m) => machineStanding(m) === 'asking' || allowedHere(m) === NOT_SAID);
+  // That some are on and refuse is no reason to say that none is.
+  const noneText = machines.some((m) => m.reachable) ? 'No machine lets this device do that.' : 'No machine is on.';
 
   if (!action) return html`<div class="empty">That action is not available here.</div>`;
   if (!action.allowed) return html`<${Notice} kind="neutral" title=${`${action.reason}.`} />`;
@@ -60,6 +74,7 @@ function ActionDetail({
     return html`
       <${MachinePicker}
         machines=${wakeable}
+        isAsking=${isAsking}
         onPick=${(m) => onPower(m, { tool: action.tool, args: { machine: m.name } })}
         emptyText="No machine that is off can be woken."
       />
@@ -70,6 +85,7 @@ function ActionDetail({
     return html`
       <${MachinePicker}
         machines=${on}
+        isAsking=${isAsking}
         onPick=${(m) => {
           // Which system to start is a choice of its own, made in the machine's power menu.
           if (action.id === 'restart' && m.power?.targets?.length > 0) {
@@ -78,7 +94,7 @@ function ActionDetail({
             onPower(m, { tool: action.tool, args: {} });
           }
         }}
-        emptyText="No machine is on."
+        emptyText=${noneText}
       />
     `;
   }
@@ -88,6 +104,7 @@ function ActionDetail({
     return html`
       <${MachinePicker}
         machines=${[...on, ...wakeable]}
+        isAsking=${isAsking}
         hrefFor=${hrefFor}
         onPick=${(m) =>
           onEnsureAwake(m, {
@@ -97,13 +114,13 @@ function ActionDetail({
               window.location.hash = hrefFor(m);
             },
           })}
-        emptyText="No machine is on."
+        emptyText=${noneText}
       />
     `;
   }
 
   if (!action.spec) {
-    return html`<${NoTools} machines=${machines} onEnsureAwake=${onEnsureAwake}>That action is not available here.<//>`;
+    return html`<${NoTools} machines=${machines} capsStore=${capsStore} onEnsureAwake=${onEnsureAwake}>That action is not available here.<//>`;
   }
 
   return html`
@@ -116,7 +133,6 @@ function ActionDetail({
         hideTargetPicker=${!technical}
         nodeInfo=${nodeInfo}
         machines=${machines}
-        runningJobs=${snapshot?.runningJobs || []}
         link=${link}
         folderChanges=${folderChanges}
         technical=${technical}
@@ -131,6 +147,8 @@ export function ActionsView({
   route,
   tools,
   allowedSet,
+  capsStore,
+  allowedOnMachine,
   nodeInfo,
   snapshot,
   link,
@@ -151,6 +169,7 @@ export function ActionsView({
         route=${route}
         tools=${tools}
         allowedSet=${allowedSet}
+        capsStore=${capsStore}
         nodeInfo=${nodeInfo}
         snapshot=${snapshot}
         link=${link}
@@ -174,6 +193,8 @@ export function ActionsView({
       link=${link}
       folderChanges=${folderChanges}
       allowedSet=${allowedSet}
+      capsStore=${capsStore}
+      allowedOnMachine=${allowedOnMachine}
       technical=${technical}
       onPower=${onPower}
       onRequestConfirm=${onRequestConfirm}

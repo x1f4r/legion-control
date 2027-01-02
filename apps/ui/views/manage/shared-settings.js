@@ -2,6 +2,7 @@
 // keeps a copy of. Shows only what differs, and settles it.
 
 import { html, useEffect, useState } from '../../vendor/preact-htm.js';
+import { awayReasons, machineStanding } from '../../lib/activity.js';
 import { plainErrorMessage } from '../../lib/errors.js';
 import { agreedSends, describePlan, describeRename, failedCopy, joinNames, planRow, planSync, readCopies, readFrom, settleCopies, summarizeSync, syncArgs } from '../../lib/manage.js';
 import { shortName } from '../../lib/format.js';
@@ -20,7 +21,7 @@ let looks = 0;
 
 const ROW_LABELS = { send: 'Send', get: 'Get', join: 'Combine', choose: 'Choose…' };
 
-export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, onRequestConfirm, onRegisterRefresh, onRefreshFleet }) {
+export function SharedSettingsScreen({ link, nodeInfo, snapshot, allowedSet, technical, onRequestConfirm, onRegisterRefresh, onRefreshFleet }) {
   const node = nodeInfo?.node;
   const { sum = null, error = null, said = [], busy = null } = works.use(node, (state) => Boolean(state.busy));
   const put = (change) => works.patch(node, change);
@@ -133,7 +134,13 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
   const open = sum ? sum.open : 0;
   const plan = sum ? planSync(sum) : [];
   const broken = sum ? sum.machines.flatMap((m) => m.rows).filter((r) => r.move === 'failed').length : 0;
-  const off = sum ? sum.unreachable.filter((m) => !sum.slow.includes(m)) : [];
+  // Not every machine that was not reached is off.
+  const away = sum
+    ? sum.unreachable.filter((m) => !sum.slow.includes(m)).map((name) => {
+        const seen = snapshot?.machines?.find((m) => m.name === name);
+        return ['off', 'refused'].includes(seen && machineStanding(seen)) ? seen : { name, unanswered: true };
+      })
+    : [];
   const alone = sum && sum.machines.length + sum.same.length + sum.unreachable.length === 0;
 
   return html`
@@ -211,7 +218,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
 
       ${sum
         ? html`<${Gaps} machines=${[]} reads=${new Map()}>
-            ${off.length ? html`<p>${joinNames(off)} ${off.length === 1 ? 'is' : 'are'} off.</p>` : null}
+            ${awayReasons(away).map((reason) => html`<p key=${reason}>${reason}.</p>`)}
             ${sum.slow.length ? html`<p>${joinNames(sum.slow)} did not answer in time.</p>` : null}
             ${sum.oddNames.map((line) => html`<p key=${line}>${line}</p>`)}
             ${sum.same.length && open + broken > 0 ? html`<p>${joinNames(sum.same)} ${sum.same.length === 1 ? 'has' : 'have'} the same settings as ${shortName(sum.here)}.</p>` : null}

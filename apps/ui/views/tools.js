@@ -1,10 +1,12 @@
 // All tools (technical mode) and the form that runs one tool, which Actions and Settings share.
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
-import { callOffWork, CodeText, MachineAway, Notice, ResultView, runsOnceOn, useWaitingWork } from './common.js';
+import { callOffWork, CodeText, Loading, MachineAway, Notice, ResultView, runsOnceOn, UnreadNotice, useWaitingWork } from './common.js';
 import { sayLate } from './kept.js';
+import { lookAtWork } from './power.js';
 import { SplitView } from './split-view.js';
 import { baseFileName, parentFilePath } from '../lib/files.js';
+import { machineStanding, STANDING_WORDS } from '../lib/activity.js';
 import { parseTransferTarget } from '../lib/folder-changes.js';
 import { isOn } from '../lib/fleet.js';
 import { splitFirstSentence } from '../lib/format.js';
@@ -28,6 +30,8 @@ import { waitingWork } from '../lib/wake.js';
 
 /** How the open form of a tool runs it. Work that waited runs in the form that is open by then. */
 const openForms = new Map();
+/** They end what runs on a machine. */
+const INTERRUPTS = new Set(['power.restart', 'power.shutdown', 'power.sleep', 'power.switch']);
 
 function FieldHelp({ description }) {
   if (!description) return null;
@@ -177,17 +181,20 @@ function FieldInput({ field, value, onChange, errors, path = field.name, idPrefi
   `;
 }
 
-/** Where no tool is known: the machine that would say which there are is not heard, or there is none. */
-export function NoTools({ machines = [], children, ...rest }) {
+/** Where no tool is known: the machine that would say which there are has not, or there is none. */
+export function NoTools({ machines = [], capsStore, children, ...rest }) {
   const here = machines.find((m) => m.thisNode);
-  return here && !isOn(here) ? html`<${MachineAway} machine=${here} ...${rest} />` : html`<div class="empty">${children}</div>`;
+  if (here && !isOn(here)) return html`<${MachineAway} machine=${here} ...${rest} />`;
+  if (here && capsStore.isKnown(here.name)) return html`<div class="empty">${children}</div>`;
+  const { error } = capsStore.get(here?.name);
+  const ask = () => capsStore.ensure(here.name, { force: true }).catch(() => {});
+  return error ? html`<${UnreadNotice} error=${error} onRetry=${ask} alone=${true} />` : html`<${Loading} label="Loading tools" from=${here?.name} />`;
 }
 
 /** What is added to the name of a machine that is not simply on. */
 function howItStands(m) {
-  if (m.unanswered) return ' (not reachable)';
-  if (m.status === 'asking' || m.asking) return ' (checking)';
-  return m.reachable ? '' : ' (off)';
+  const standing = machineStanding(m);
+  return standing === 'on' ? '' : ` (${STANDING_WORDS[standing].toLowerCase()})`;
 }
 
 export function ToolDetail({
@@ -197,7 +204,6 @@ export function ToolDetail({
   hideTargetPicker = false,
   nodeInfo,
   machines,
-  runningJobs,
   link,
   folderChanges = null,
   technical = true,
@@ -436,16 +442,13 @@ export function ToolDetail({
     if (shouldConfirm) {
       const where = target.label;
       const frozenOn = Array.isArray(target.on) ? [...target.on] : target.on;
-      const frozenMachines = new Set(target.machines);
-      const targetJobs = (runningJobs || []).filter((j) => frozenMachines.has(j.machine));
-      const matchedMachines = (machines || []).filter((m) => frozenMachines.has(m.name));
-      const busyReasons = matchedMachines.flatMap((m) => m.busyReasons || []);
-      const copy = describePowerConfirm(tool.name, where, args, targetJobs, busyReasons);
+      const describe = (...work) => describePowerConfirm(tool.name, where, args, ...work);
+      const copy = describe();
       onRequestConfirm({
         title: copy.title,
         doing: copy.doing,
         summary: copy.summary,
-        jobs: tool.effect === 'power' && tool.name !== 'power.wake' ? targetJobs : [],
+        look: INTERRUPTS.has(tool.name) ? () => lookAtWork(link, args.machine ? [args.machine] : [...target.machines], describe) : null,
         targetName: where,
         args,
         tool: tool.name,
@@ -691,6 +694,7 @@ export function ToolsView({
   route,
   tools,
   allowedSet,
+  capsStore,
   nodeInfo,
   snapshot,
   link,
@@ -716,7 +720,7 @@ export function ToolsView({
   const totalTools = (tools || []).length;
   const shownTools = groups.reduce((sum, g) => sum + g.tools.length, 0);
 
-  const searchInputEl = html`
+  const searchInputEl = totalTools > 0 && html`
     <input
       class="input plain"
       type="search"
@@ -733,7 +737,7 @@ export function ToolsView({
         ${!hideFirstLabel ? searchInputEl : null}
 
         ${totalTools === 0
-          ? html`<${NoTools} machines=${snapshot?.machines} onEnsureAwake=${onEnsureAwake}>No tools available.<//>`
+          ? html`<${NoTools} machines=${snapshot?.machines} capsStore=${capsStore} onEnsureAwake=${onEnsureAwake}>No tools available.<//>`
           : groups.length === 0
             ? html`<div class="empty" role="status">Nothing found.</div>`
             : groups.map(
@@ -811,7 +815,6 @@ export function ToolsView({
                 allowed=${selectedAllowed}
                 nodeInfo=${nodeInfo}
                 machines=${snapshot?.machines || []}
-                runningJobs=${snapshot?.runningJobs || []}
                 link=${link}
                 folderChanges=${folderChanges}
                 technical=${technical}
@@ -832,7 +835,6 @@ export function ToolsView({
         allowed=${selectedAllowed}
         nodeInfo=${nodeInfo}
         machines=${snapshot?.machines || []}
-        runningJobs=${snapshot?.runningJobs || []}
         link=${link}
         folderChanges=${folderChanges}
         technical=${technical}

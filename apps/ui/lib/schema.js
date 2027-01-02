@@ -376,17 +376,18 @@ export function describeRoleAccess(whoami, tools) {
   return lines;
 }
 
-export function describePowerConfirm(toolName, target, args = {}, runningJobs = [], busyReasons = []) {
+/** `runningJobs` is null where they could not be read, and left out while they are being read. */
+export function describePowerConfirm(toolName, target, args = {}, runningJobs = undefined, busyReasons = []) {
   const on = shortName(target);
   const machine = shortName(args?.machine || target || 'this machine');
-  const jobs = Array.isArray(runningJobs) ? runningJobs : [];
   const reasonLines = formatBusyReasonLines(busyReasons);
 
   function interruptionSummary() {
-    if (jobs.length === 1) return 'One job is running on it and may be interrupted.';
-    if (jobs.length > 1) return `${jobs.length} jobs are running on it and may be interrupted.`;
+    if (runningJobs === undefined) return 'Looking at what runs there…';
+    if (runningJobs?.length === 1) return 'One job is running on it and may be interrupted.';
+    if (runningJobs?.length > 1) return `${runningJobs.length} jobs are running on it and may be interrupted.`;
     if (reasonLines.length > 0) return `It is busy right now: ${reasonLines.join('; ')}.`;
-    return 'No job is running on it.';
+    return runningJobs ? 'No job is running on it.' : 'Could not read what is running on it.';
   }
 
   switch (toolName) {
