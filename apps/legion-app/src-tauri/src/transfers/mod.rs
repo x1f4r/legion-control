@@ -3665,7 +3665,13 @@ impl TransferManager {
                 }
             };
 
-            let _ = file.flush().await;
+            // The last write reports only here that it failed.
+            if let Err(err) = file.flush().await {
+                return Err(WorkerStop::Failed(AppError::new(
+                    ErrorCode::Failed,
+                    format!("Could not write downloaded bytes to disk: {err}."),
+                )));
+            }
             drop(file);
             drop(stream);
 
