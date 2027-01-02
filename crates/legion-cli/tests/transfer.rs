@@ -1932,6 +1932,44 @@ fn a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost() {
         let done = ok(&rpc.transfer(args));
         assert!(root.join("other/extra").exists(), "{done}");
         assert_eq!(names_in(&root.join("p")), ["new", "self"], "{done}");
+
+        // Where the destination really is cannot be said of a folder with such a name.
+        fs::remove_dir_all(&root).unwrap();
+        write_all(
+            &root,
+            &[
+                ("other/extra", "only here"),
+                ("p\u{fffd}/extra", "extra"),
+                ("s/new", "new"),
+            ],
+        );
+        for (target, link) in [
+            ("p\u{fffd}", "alias"),
+            (".", "p\u{fffd}/self"),
+            ("../other", "s/self"),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+        }
+        let before = (
+            names_in(&root.join("p\u{fffd}")),
+            names_in(&root.join("other")),
+        );
+        for (delete, dry_run) in [(true, true), (true, false), (false, true), (false, false)] {
+            let args = json!({
+                "from": "~/self/s", "to": "~/self/alias/self", "delete": delete, "dry_run": dry_run
+            });
+            let error = refused(&rpc.transfer(args));
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("cannot be written as text"), "{error}");
+            let now = (
+                names_in(&root.join("p\u{fffd}")),
+                names_in(&root.join("other")),
+            );
+            assert_eq!(now, before, "{error}");
+        }
+        // What only adds something changes no way.
+        fs::remove_file(root.join("s/self")).unwrap();
+        ok(&rpc.transfer(json!({"from": "~/self/s", "to": "~/self/alias/self"})));
     }
 
     // Into a new folder inside itself, where nothing is that a pattern in other letters could hide,

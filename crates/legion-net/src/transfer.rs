@@ -3051,22 +3051,32 @@ impl Transfer<'_> {
             real.map(|path| end.with_path(path.clone()))
         };
         let (real_from, real_to) = (really(from, source_stat), really(to, &there));
-        if args.move_source
-            && ways_may_change
-            && let Some(end) = [(from, &real_from), (to, &real_to)]
-                .iter()
-                .find_map(|(end, real)| real.is_none().then_some(end))
-        {
+        // A copy changes only the destination, and no way there if it takes nothing away.
+        let takes = !plan.delete.is_empty()
+            || plan.send.iter().any(|path| {
+                dest_listed.contains_key(path.as_str())
+                    || !dest.skipped.is_empty()
+                    || !args.exclude.is_empty()
+            });
+        let unknown = if args.move_source {
+            let ends = [(from, &real_from), (to, &real_to)];
+            ends.iter()
+                .find_map(|(end, real)| real.is_none().then_some(*end))
+        } else {
+            (takes && real_to.is_none() && there.resolved_path.is_some()).then_some(to)
+        };
+        if ways_may_change && let Some(end) = unknown {
             return Err(ErrorBody::new(
                 ErrorCode::InvalidArgs,
                 format!(
-                    "Cannot move {} to {}: where {} really is cannot be written as text, and a link on the way there may be replaced.",
+                    "Cannot {} {} to {}: where {} really is cannot be written as text, and a link on the way there may be replaced.",
+                    if args.move_source { "move" } else { "copy" },
                     from.named(),
                     to.named(),
                     end.path
                 ),
             )
-            .with_hint("Nothing was changed. Copy it instead.")
+            .with_hint("Nothing was changed. Rename that folder, or choose another one.")
             .with_machine(end.machine.clone()));
         }
         let mut report = TransferReport {
