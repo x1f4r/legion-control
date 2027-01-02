@@ -29,6 +29,9 @@ function deviceKey(d) {
   return d?.id || d?.fingerprint || `${d?.name || ''}:${d?.principal || ''}`;
 }
 
+/** By machine, the invite made last: its code comes only once. Shown again for as long as the machine still has it open. */
+const made = new Map();
+
 export function InvitePage({
   link,
   capsStore = null,
@@ -94,13 +97,19 @@ export function InvitePage({
           (err) => ({ ok: false, error: err }),
         );
 
+    const kept = made.get(targetNode);
     Promise.all([
       toolsPromise,
       link
         .call('meta.whoami', {}, { on: targetNode })
         .catch(() => null),
-    ]).then(([toolsRes, whoamiRes]) => {
+      kept && link.call('device.list', {}, { on: targetNode }).catch(() => null),
+    ]).then(([toolsRes, whoamiRes, listRes]) => {
       if (!alive) return;
+      if (kept && Date.now() < kept.invite.expiresAt && listRes?.invites?.some((inv) => inv?.id === kept.invite.id)) {
+        beforeDeviceKeysRef.current = kept.before;
+        setInviteRes(kept.invite);
+      }
       setTargetWhoami(whoamiRes && (!whoamiRes.node || whoamiRes.node === targetNode) ? whoamiRes : null);
       if (toolsRes.ok && toolsRes.list.length > 0) {
         setCatalog({ status: 'ready', node: targetNode, tools: toolsRes.list, error: null });
@@ -394,6 +403,7 @@ export function InvitePage({
   }, [inviteRes]);
 
   function startOver() {
+    made.delete(targetNode);
     setInviteRes(null);
     setPairedDelivery(null);
     setError(null);
@@ -436,14 +446,16 @@ export function InvitePage({
           await link.call('device.remove', { id }, { on: targetNode });
         }
       });
-      setInviteRes({
+      const invite = {
         ...res,
         validMinutes,
         requestedLabel: who,
         targetNode,
         expiresAt: Date.now() + validMinutes * 60_000,
         roleDescription: selectedRoleOption?.description || null,
-      });
+      };
+      made.set(targetNode, { invite, before: beforeDeviceKeysRef.current });
+      setInviteRes(invite);
     } catch (err) {
       if (shown.current) setError(err);
       else sayLate(`No invite was made on ${targetNode}.`, err);

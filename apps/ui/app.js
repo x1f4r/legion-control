@@ -885,8 +885,14 @@ function App() {
   }, []);
 
   useEffect(() => guardPresses(), []);
-  // Files places the focus itself, by the name of the file.
-  useEffect(() => keepFocus(shellRef.current, () => Boolean(filesRouteOf(routeRef.current))), []);
+  // A folder and an open file place the focus themselves, by the name of the file.
+  useEffect(() => {
+    const isPlaced = () => {
+      const files = filesRouteOf(routeRef.current);
+      return Boolean(files?.viewer || files?.view === 'folder');
+    };
+    return keepFocus(shellRef.current, isPlaced);
+  }, []);
 
   useEffect(() => {
     function syncRoute() {
@@ -1309,6 +1315,7 @@ function App() {
           cachedAt: baseSnap?.cachedAt ?? null,
           forceOffline: Boolean(options.forceOffline),
           checkOffline: settingsRef.current.checkOffline !== false,
+          waking: wakePendingRef.current,
           // The way to the other machines can come back a little after the network.
           offlineRecheckMs: Date.now() - onlineAtRef.current < ONLINE_AGAIN_MS ? 0 : undefined,
           signal: ctrl.signal,
@@ -1452,7 +1459,7 @@ function App() {
         folderChanges.clearCache();
         if (onPairingScreen) {
           if (startedScreen === 'settings') {
-            window.location.hash = '#/settings/connections';
+            goUp('#/settings/connections');
           } else {
             window.location.hash = '#/machines';
           }

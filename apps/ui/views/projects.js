@@ -207,6 +207,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                   const actions = actionsFor(p);
                   const front = actions.filter((a) => a.key !== 'folder').slice(0, 2);
                   const rest = actions.filter((a) => !front.includes(a));
+                  // Below, a list either way: else Preact takes the button after it out and back, and its focus is lost.
                   const working = busy?.name === p.name;
                   const said = output?.name === p.name ? output : null;
                   return html`
@@ -218,8 +219,9 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                         </span>
                         <span class="item-actions">
                           ${working
-                            ? html`
+                            ? [html`
                                 <button
+                                  key="stop"
                                   type="button"
                                   class="btn small"
                                   aria-label=${`Stop ${p.name}`}
@@ -227,7 +229,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                                 >
                                   Stop
                                 </button>
-                              `
+                              `]
                             : front.map(
                                 (a) => html`
                                   <button

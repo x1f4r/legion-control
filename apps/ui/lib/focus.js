@@ -20,6 +20,7 @@ function describe(el) {
   }
   return {
     el,
+    hash: window.location.hash,
     key: keyOf(el),
     className: el.className,
     dialog: el.closest(DIALOG),
@@ -82,7 +83,9 @@ function nextPlace(seen, root) {
       .flatMap((place) => [place.key, ...place.near])
       .map((key) => screen && twin(key, screen))
       .find(Boolean);
-  return (from && (twin(from.key, root) || neighbour(from))) || cameBy() || screen;
+  // On another page what stands in the same place has nothing to do with it, and may change something.
+  const beside = () => from.hash === window.location.hash && neighbour(from);
+  return (from && (twin(from.key, root) || beside())) || cameBy() || screen;
 }
 
 /** Keeps the focus off the page's body inside `root`. `skip()` is true where a screen does so itself, apart from its dialogs. */

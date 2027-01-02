@@ -86,6 +86,20 @@ accessTest('Back leads up, never down again, and the focus returns to the link',
   await settled(page, '#/settings');
 });
 
+accessTest('a second Enter on a page that just opened changes nothing', PHONE, async (page, open) => {
+  await open('#/settings/connections', 'fleet,requests');
+  await page.evaluate(() => (window.__LEGION_MOCK_CALLS__ = []));
+  await page.getByRole('link', { name: /^Kitchen tablet/ }).focus();
+  await page.keyboard.press('Enter');
+  await page.getByRole('button', { name: 'Allow' }).waitFor();
+  await page.waitForFunction(() => document.activeElement.matches('main'));
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(200);
+  assert.deepEqual(await page.evaluate(() => window.__LEGION_MOCK_CALLS__.filter((c) => c.tool === 'device.set')), []);
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement.textContent.trim()), 'Allow');
+});
+
 accessTest('moving the focused file hands the focus to its neighbour', DESK, async (page, open) => {
   await open('#/files/tower/~');
   const file = page.locator('a[data-entry-path="/home/me/notes.txt"]');
@@ -140,6 +154,58 @@ accessTest('one Back leaves the page of a device that was removed', PHONE, async
   await settled(page, '#/settings/connections');
   await page.goBack();
   await settled(page, '#/settings');
+});
+
+accessTest('one Back leaves the page of a folder that is not synced any more', PHONE, async (page, open) => {
+  await open('#/machines');
+  await page.evaluate(() => { location.hash = '#/files'; });
+  await page.locator('a[href*="@sync/sync-documents"]').click();
+  await page.getByRole('button', { name: 'Stop syncing' }).click();
+  await page.locator('.sheet .btn.danger').click();
+  await settled(page, '#/files');
+  await page.goBack();
+  await settled(page, '#/machines');
+});
+
+accessTest('one Back leaves the pairing form after pairing', PHONE, async (page, open) => {
+  await open('#/settings', 'fleet');
+  await page.locator('a[href="#/settings/connections"]').click();
+  await page.getByRole('link', { name: 'Pair a machine' }).click();
+  await page.getByRole('button', { name: 'Paste invite' }).click();
+  await page.locator('textarea').fill(`legion-invite-1.${Buffer.from(JSON.stringify({ node: 'tower' })).toString('base64')}`);
+  await page.getByRole('button', { name: /^Pair/ }).last().click();
+  await settled(page, '#/settings/connections');
+  await page.getByText(/^Paired with tower/).waitFor();
+  await page.goBack();
+  await settled(page, '#/settings');
+});
+
+accessTest('an invite is shown again until it is cancelled', PHONE, async (page, open) => {
+  const invite = page.getByRole('link', { name: 'Let a device in' });
+  const code = page.locator('.invite-line code');
+  await open('#/settings/connections', 'fleet');
+  await invite.click();
+  await page.getByLabel('Name').fill('Tablet');
+  await page.getByRole('button', { name: 'Make invite' }).click();
+  const made = await code.innerText();
+  await page.goBack();
+  await invite.click();
+  await code.waitFor();
+  assert.equal(await code.innerText(), made);
+  await page.goBack();
+  await page.getByRole('button', { name: 'Cancel the invite for Tablet' }).click();
+  await page.getByRole('button', { name: 'Cancel the invite for Tablet' }).waitFor({ state: 'detached' });
+  await invite.click();
+  await page.getByRole('button', { name: 'Make invite' }).waitFor();
+  assert.equal(await code.count(), 0);
+});
+
+accessTest('the path of a file leads to its folder', PHONE, async (page, open) => {
+  await open('#/files/tower//home/me/Documents/Passport.pdf', 'multi');
+  await page.getByText('Passport.pdf is not a folder').waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Try again' }).count(), 0);
+  await page.getByRole('button', { name: /^Go to .*Documents/ }).click();
+  await page.locator('[data-entry-path="/home/me/Documents/Passport.pdf"]').waitFor();
 });
 
 accessTest('the page of a machine that is not connected says so', PHONE, async (page, open) => {
@@ -591,6 +657,14 @@ accessTest('the focus comes back to what started the work on a project', DESK, a
   await run.press('Enter');
   await page.getByText(/^Ran check in/).waitFor();
   await page.waitForFunction((label) => document.activeElement?.getAttribute('aria-label') === label, name);
+
+  // From the menu, the button of the menu keeps it, also while the work runs.
+  const more = page.getByRole('button', { name: 'More for legion' });
+  await more.press('Enter');
+  await page.locator('.sheet, .menu').getByRole('button', { name: 'Run test', exact: true }).press('Enter');
+  await page.getByText(/^Ran test in/).waitFor();
+  await page.waitForTimeout(150);
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'More for legion');
 });
 
 accessTest('large text on a small phone cuts off no state and no figure', SMALL, async (page, open) => {

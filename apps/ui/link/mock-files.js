@@ -1643,6 +1643,9 @@ export function createMockFilesState({
         }
         const rawEntries = tree?.get(requested);
         if (!rawEntries) {
+          if (findEntryOnMachine(machineName, requested)?.kind === 'file') {
+            throw { code: 'invalid_args', message: `${requested} is not a directory.`, hint: null, machine: machineName };
+          }
           throw { code: 'not_found', message: `${requested} does not exist.`, hint: null, machine: machineName };
         }
         const includeHidden = args?.hidden !== false;
