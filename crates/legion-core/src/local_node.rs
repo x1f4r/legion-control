@@ -3,9 +3,9 @@
 //!
 //! A program sends one OPEN. For a stream to a peer the node answers READY, and from then on the
 //! socket is that stream; for a question to the node itself it answers OK. FAIL says why not. A node
-//! that starts again is away for a moment, so a socket that is refused, or that closes before the
-//! answer, is tried once more for 3 s. Nobody who asks for a stream notices a restart that is over
-//! by then.
+//! that starts again is away for a moment, so a socket that is refused is tried again for 3 s, and one
+//! that closes before the answer is asked again, twice at most. Nobody who asks for a stream notices
+//! a restart that is over by then.
 
 use std::io;
 use std::path::PathBuf;
@@ -34,6 +34,9 @@ use crate::paths::Paths;
 const AWAY: Duration = Duration::from_secs(3);
 /// What a node gets beyond the time the caller gives it, before it counts as one that hangs.
 const GRACE: Duration = Duration::from_secs(2);
+/// How often a node is asked again that closed the socket with the question in hand. What is asked
+/// may be what ends it, and then it ends every one that comes after it as well.
+const REPEATS: u32 = 2;
 /// The first pause between two tries, and the longest.
 const PAUSE: Duration = Duration::from_millis(10);
 const LONGEST_PAUSE: Duration = Duration::from_millis(100);
@@ -191,7 +194,7 @@ impl LocalNode {
 
     /// Sends an OPEN and waits for the first answer, as long as `wait` if there is such a limit. What
     /// is left of that goes into the OPEN. A node that went away after it was asked is asked again
-    /// only with `repeat`.
+    /// only with `repeat`, and then not for ever.
     async fn talk(
         &self,
         open: impl Fn(Duration) -> Frame,
@@ -203,29 +206,33 @@ impl LocalNode {
             wait.unwrap_or(Duration::MAX)
                 .saturating_sub(started.elapsed())
         };
-        let mut tried_before = false;
-        let mut away: Option<Instant> = None;
+        let mut closed = 0;
+        // Since when nobody listens.
+        let mut away = started;
         let mut pause = PAUSE;
+        let mut tried_before = false;
         loop {
-            let asked = Instant::now();
             match self.try_once(open(left())).await {
                 Tried::Answered(mut answer) => {
                     answer.was_away = tried_before;
                     return Ok(answer);
                 }
                 Tried::Failed(silent) => return Err(silent),
-                Tried::Closed if !repeat => return Err(Silent::Ended),
-                Tried::Refused | Tried::Closed => {}
+                Tried::Refused => {}
+                Tried::Closed if !repeat || closed == REPEATS => return Err(Silent::Ended),
+                // It was there until now, however long it had the question.
+                Tried::Closed => {
+                    closed += 1;
+                    away = Instant::now();
+                    pause = PAUSE;
+                }
             }
-            // One that had worked on it for a while before is away since now, and not since an
-            // earlier time.
-            if asked.elapsed() >= AWAY {
-                away = None;
-                pause = PAUSE;
-            }
-            let since = *away.get_or_insert_with(Instant::now);
-            if since.elapsed() >= AWAY || left().is_zero() {
-                return Err(Silent::NoNode);
+            if away.elapsed() >= AWAY || left().is_zero() {
+                return Err(if closed == 0 {
+                    Silent::NoNode
+                } else {
+                    Silent::Ended
+                });
             }
             sleep(pause.min(left())).await;
             pause = (pause * 2).min(LONGEST_PAUSE);
@@ -833,6 +840,38 @@ mod tests {
         let (_node, opened) =
             soon(async { tokio::join!(node, dial(&home, Duration::from_secs(10))) }).await;
         opened.unwrap();
+    }
+
+    /// It may be the question that ends the node.
+    #[tokio::test]
+    async fn a_question_does_not_end_one_node_after_the_other() {
+        // Whether the node works on it for a while makes no difference.
+        for works in [AWAY + Duration::from_millis(50), Duration::ZERO] {
+            let home = home();
+            let asked = std::cell::Cell::new(0);
+            let nodes = async {
+                loop {
+                    let listener = home.listen();
+                    let question = Asked::next(&listener).await;
+                    asked.set(asked.get() + 1);
+                    sleep(works).await;
+                    drop((question, listener));
+                }
+            };
+            let answer = async {
+                while !home.node.is_running() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                let most = Duration::from_secs(20);
+                timeout(most, home.node.ask(&SelfOp::Status)).await
+            };
+            let error = tokio::select! {
+                () = nodes => unreachable!(),
+                answer = answer => answer.expect("it goes on and on").unwrap_err(),
+            };
+            assert!(error.message.contains("may be done or not"), "{error:?}");
+            assert_eq!(asked.get(), 3);
+        }
     }
 
     #[tokio::test]
