@@ -670,7 +670,7 @@ async function tapOutside(text, timeoutMs = 20000) {
   while (Date.now() < deadline) {
     let xml = '';
     try {
-      shell('uiautomator dump /sdcard/legion-ui.xml');
+      shell('rm -f /sdcard/legion-ui.xml; uiautomator dump /sdcard/legion-ui.xml');
       xml = shell('cat /sdcard/legion-ui.xml');
     } catch {
       // The window was still moving.
@@ -911,6 +911,226 @@ async function cancelMidway(page) {
   }
 }
 
+const active = (t) => ['queued', 'running', 'paused', 'cancelling'].includes(t.state);
+
+/** Uploads `names`, all the same made-up file of `size` bytes, into `dir` on tower; gives the ids. */
+async function uploadMadeUp(page, dir, names, size) {
+  const files = names.map((name) => ({
+    name,
+    uri: `content://com.x1f4r.sharetest.files/file/0/${size}/${encodeURIComponent(name)}`,
+    size,
+  }));
+  const { ids } = await invoke(page, 'transfer_upload_test_files', { machine: 'tower', dir, files });
+  assert.equal(ids.length, names.length);
+  return ids;
+}
+
+async function cancelNearTheEnd(page) {
+  log('Cancel near the end: done if the file is there, cancelled if it is not');
+  launchApp();
+  const dir = landed('tower', 'late');
+  fs.mkdirSync(dir);
+  const size = 60 * MB;
+  const ends = [];
+  for (const share of [0.5, 0.97, 1, 1]) {
+    const name = `late-${ends.length + 1}.bin`;
+    const [id] = await uploadMadeUp(page, dir, [name], size);
+    // Watched and cancelled inside the page: a round trip through adb would come too late.
+    const ended = await page.evaluate(
+      async ([want, enough]) => {
+        const { invoke: call } = window.__TAURI__.core;
+        const until = Date.now() + 60_000;
+        for (;;) {
+          const t = (await call('transfers')).find((each) => each.id === want);
+          if (Date.now() > until) return { ...t, late: 'never sent that much' };
+          if (t.state === 'done' || t.state === 'failed') return { ...t, early: true };
+          if (t.phase === 'sending' && t.bytes_done >= enough) break;
+        }
+        await call('transfer_control', { id: want, action: 'cancel' }).catch(() => {});
+        for (;;) {
+          const t = (await call('transfers')).find((each) => each.id === want);
+          if (!['running', 'cancelling'].includes(t.state)) return t;
+          if (Date.now() > until) return { ...t, late: 'never ended' };
+          await new Promise((next) => setTimeout(next, 50));
+        }
+      },
+      [id, Math.floor(size * share)],
+    );
+    assert.ok(!ended.late, `${name} ${ended.late}: ${JSON.stringify(ended)}`);
+    await sleep(1000);
+    const there = fs.existsSync(path.join(dir, name));
+    ends.push(`${share * 100}%: ${ended.state}${ended.early ? ' before the cancel' : ''}, file ${there ? 'there' : 'not there'}`);
+    assert.equal(ended.state, there ? 'done' : 'cancelled', ends.join('; '));
+    if (there) assertHelperItem('tower', `late/${name}`, 0, size);
+  }
+  log(ends.join('; '));
+}
+
+async function cancelAllFromTheNotification(page) {
+  log('Cancel in the notification ends every upload at once');
+  const dir = landed('tower', 'all');
+  fs.mkdirSync(dir);
+  const names = Array.from({ length: 12 }, (_, i) => `all-${i + 1}.bin`);
+  const ids = await uploadMadeUp(page, dir, names, 200 * MB);
+  const mine = async () => (await invoke(page, 'transfers')).filter((t) => ids.includes(t.id));
+  for (const deadline = Date.now() + 60000; !(await mine()).some((t) => t.phase === 'sending'); await sleep(200)) {
+    assert.ok(Date.now() < deadline, 'nothing was being sent');
+  }
+  shell('cmd statusbar expand-notifications');
+  await sleep(1500);
+  adbShot('notification-sending');
+  const sending = shell('dumpsys notification --noredact').split(/\n\s*NotificationRecord\(/).find((r) => r.includes(`pkg=${APP_ID}`) && r.includes('Sending 12 items to tower'));
+  assert.match(sending || '', /"Cancel" -> PendingIntent/, 'the notification offers no Cancel');
+  // The moving bar keeps uiautomator from finding the button, so its broadcast is sent as Legion.
+  shell(`run-as ${APP_ID} am broadcast --user 0 -n ${APP_ID}/com.x1f4r.legion.TransferActionReceiver -a com.x1f4r.legion.TRANSFER_CANCEL`);
+  const pressed = Date.now();
+  while ((await mine()).some(active)) {
+    assert.ok(Date.now() - pressed < 20000, `still active: ${JSON.stringify((await mine()).filter(active))}`);
+    await sleep(100);
+  }
+  const took = Date.now() - pressed;
+  shell('cmd statusbar collapse');
+  const all = await mine();
+  const done = all.filter((t) => t.state === 'done').map((t) => t.name);
+  log(`${all.length - done.length} cancelled, ${done.length} done, nothing left after ${took} ms`);
+  assert.ok(all.every((t) => t.state === 'cancelled' || t.state === 'done'), JSON.stringify(all));
+  assert.ok(done.length < names.length, 'all were done before the press');
+  await sleep(1000);
+  const there = listNames('tower', 'all').filter((n) => names.includes(n));
+  assert.deepEqual(there.sort(), done.sort(), 'what is listed as done is not what is there');
+  launchApp();
+  await page.evaluate(() => { window.location.hash = '#/activity'; });
+  await sleep(1500);
+  await shots(page, 'activity-after-cancel');
+}
+
+/** The whole screen, with what is not the page: the keyboard, the notifications. */
+function adbShot(name) {
+  shotCount += 1;
+  const file = `${MODE}-${String(shotCount).padStart(2, '0')}-${name}.png`;
+  fs.writeFileSync(path.join(SHOTS_DIR, file), adb(['exec-out', 'screencap', '-p'], { encoding: 'buffer' }));
+  log(`shot ${file}`);
+}
+
+async function sidewaysWithKeyboard(page) {
+  log('On its side, with the keyboard: the line to type on shows, and no bar at the bottom');
+  const keyboard = () => /mInputShown=true/.test(shell('dumpsys input_method'));
+  // The bar lies at the bottom; a wide window has the same links in a column at the side.
+  const bar = () =>
+    page.locator('nav.nav[aria-label="Main"]').evaluateAll((all) => all.some((el) => el.offsetWidth > el.offsetHeight));
+  shell('settings put secure show_ime_with_hard_keyboard 1');
+  launchApp();
+  for (const size of ['1080x1920', 'reset']) {
+    shell(`wm size ${size}`);
+    shell('settings put system user_rotation 1');
+    await sleep(3000);
+    page = await reconnect();
+    for (const [hash, label, as] of [
+      ['#/machines/tower/command', 'Command', 'command'],
+      ['#/machines/tower/files', 'Search in Home', 'files'],
+    ]) {
+      await page.evaluate((h) => { window.location.hash = h; }, hash);
+      const field = page.getByRole('textbox', { name: label }).or(page.getByRole('searchbox', { name: label })).first();
+      await field.waitFor({ timeout: 20000 });
+      await sleep(600);
+      const wide = await page.evaluate(() => `${innerWidth}x${innerHeight}`);
+      assert.equal(await bar(), false, `${hash} at ${wide}: the bar at the bottom shows`);
+      const under = await page.evaluate(() => {
+        const inset = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--safe-area-inset-top')) || 0;
+        return [...document.querySelectorAll('h1, .top button, .split-title button')]
+          .map((el) => ({ what: el.ariaLabel || el.textContent.trim(), top: el.getBoundingClientRect().top, seen: el.getClientRects().length > 0 }))
+          .filter((each) => each.seen && each.top < inset - 1);
+      });
+      assert.deepEqual(under, [], `${hash} at ${wide}: under the status bar`);
+      const at = await field.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        return [(box.left + box.width / 2) * devicePixelRatio, (box.top + box.height / 2) * devicePixelRatio];
+      });
+      shell(`input tap ${at.map(Math.round).join(' ')}`);
+      for (const deadline = Date.now() + 8000; !keyboard(); await sleep(300)) {
+        assert.ok(Date.now() < deadline, `${hash} at ${wide}: the keyboard did not open`);
+      }
+      await sleep(1200);
+      adbShot(`sideways-${as}-${wide}`);
+      const room = await field.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        const view = window.visualViewport;
+        return { top: box.top, bottom: box.bottom, from: view.offsetTop, to: view.offsetTop + view.height, focus: document.activeElement === el };
+      });
+      log(`${label} at ${wide}: ${JSON.stringify(room)}`);
+      assert.ok(room.focus && room.top >= room.from - 1 && room.bottom <= room.to + 1, `${label} at ${wide} is not in view`);
+      assert.equal(await bar(), false, `${hash} at ${wide}: the bar shows with the keyboard`);
+      shell('input keyevent KEYCODE_BACK');
+      await sleep(800);
+    }
+  }
+  shell('settings put system user_rotation 0');
+  shell('settings put secure show_ime_with_hard_keyboard 0');
+  await sleep(1500);
+  return page;
+}
+
+async function airplaneMode(page) {
+  log('Airplane mode: one notice, no machine is called off, and all is back after it');
+  launchApp();
+  await page.evaluate(() => { window.location.hash = '#/machines'; });
+  await page.locator('a.machine', { hasText: 'tower' }).first().waitFor();
+  const notice = page.getByText('No machine can be reached right now.');
+  const offSeen = [];
+  const watch = async (until, timeoutMs, what) => {
+    const from = Date.now();
+    while (!(await until())) {
+      const off = await page.locator('.machine.off').allInnerTexts();
+      if (off.length) offSeen.push(...off.map((text) => text.replace(/\s+/g, ' ')));
+      assert.ok(Date.now() - from < timeoutMs, `${what}: ${(await page.locator('body').innerText()).slice(0, 600)}`);
+      await sleep(250);
+    }
+    return Date.now() - from;
+  };
+  shell('cmd connectivity airplane-mode enable');
+  try {
+    const cut = await watch(async () => (await notice.count()) > 0, 90000, 'no notice');
+    await watch(((from) => () => Date.now() - from > 20000)(Date.now()), 30000, 'while cut off');
+    assert.equal(await notice.count(), 1, 'the notice shows more than once');
+    await shots(page, 'airplane-mode');
+    log(`notice after ${cut} ms`);
+  } finally {
+    shell('cmd connectivity airplane-mode disable');
+  }
+  const back = await watch(async () => (await notice.count()) === 0, 90000, 'the notice stayed');
+  log(`back after ${back} ms; called off meanwhile: ${JSON.stringify([...new Set(offSeen)])}`);
+  assert.deepEqual(offSeen, [], 'a machine was called off');
+  await shot(page, 'airplane-mode-over');
+}
+
+async function commandWaitsForAMachine(page) {
+  log('A command for a machine that is off (made-up machines): Back keeps it waiting, Cancel and Stop waiting call it off');
+  const real = page.url().split('#')[0];
+  for (const how of ['Cancel', 'Stop waiting']) {
+    await page.goto(`${real}?mock=wake-never&way=${how.length}#/machines/laptop/command`);
+    const line = page.getByRole('textbox', { name: 'Command' });
+    await line.fill('echo hello');
+    await line.press('Enter');
+    const sheet = page.getByRole('dialog');
+    await sheet.getByRole('button', { name: 'Wake it and continue' }).click();
+    await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
+    await shot(page, 'waking');
+    if (how === 'Cancel') {
+      shell('input keyevent KEYCODE_BACK');
+      await sheet.waitFor({ state: 'hidden' });
+      await page.getByText('Runs when laptop is on').waitFor();
+      assert.equal(await page.getByRole('button', { name: 'Run', exact: true }).count(), 0);
+      await shot(page, 'waits');
+    }
+    await page.getByRole('button', { name: how, exact: true }).click();
+    await page.getByRole('button', { name: 'Run', exact: true }).waitFor();
+    assert.equal(await sheet.count(), 0);
+    assert.equal(await page.getByText('Runs when laptop is on').count(), 0);
+  }
+  await page.goto(`${real}#/machines`);
+  await page.locator('a.machine', { hasText: 'tower' }).first().waitFor({ timeout: 30000 });
+}
+
 async function heldDescriptorSurvivesTaskRemoval(page) {
   log('Remove the task mid-transfer: the held file keeps sending');
   const size = 200 * MB;
@@ -1111,21 +1331,37 @@ async function runPhoneSuite() {
   let page = conn.page;
   shell('settings put system accelerometer_rotation 0');
   shell('settings put system user_rotation 0');
+  // A slow emulator's own "isn't responding" would lie over the page.
+  shell('settings put global hide_error_dialogs 1');
 
+  const scenarios = [
+    textAndLinks,
+    oneFile,
+    namesStayAsTheyAre,
+    severalFilesWithAStream,
+    oneNotificationForTwenty,
+    unreachableThenRetry,
+    cancelMidway,
+    cancelAllFromTheNotification,
+    airplaneMode,
+    commandWaitsForAMachine,
+    bigFileMemoryAndRotation,
+    heldDescriptorSurvivesTaskRemoval,
+    forceStopThenReopen,
+    videoAndPip,
+    rolesConfinedAndViewOnly,
+    cancelNearTheEnd,
+    sidewaysWithKeyboard,
+  ];
+  // E2E_ONLY="airplaneMode,cancelNearTheEnd" runs only these, after pairing.
+  const only = (process.env.E2E_ONLY || '').split(',').filter(Boolean);
+  assert.deepEqual(only.filter((name) => !scenarios.some((run) => run.name === name)), [], 'unknown E2E_ONLY');
   await nothingYet(page);
   await pairOwner(page);
-  page = await textAndLinks(page);
-  await oneFile(page);
-  await namesStayAsTheyAre(page);
-  page = await severalFilesWithAStream(page);
-  await oneNotificationForTwenty(page);
-  await unreachableThenRetry(page);
-  await cancelMidway(page);
-  await bigFileMemoryAndRotation(page);
-  page = await heldDescriptorSurvivesTaskRemoval(page);
-  page = await forceStopThenReopen(page);
-  page = await videoAndPip(page);
-  await rolesConfinedAndViewOnly(page);
+  for (const run of scenarios) {
+    if (only.length && !only.includes(run.name)) continue;
+    page = (await run(page)) || page;
+  }
 }
 
 async function runTabletSuite() {
