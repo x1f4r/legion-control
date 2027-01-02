@@ -1635,6 +1635,28 @@ async fn one_who_only_looks_says_nothing_else() {
     drop(owner);
 }
 
+/// One who does not understand this stream says the same each time. But what ends the whole
+/// connection may be about anything on it, and the terminal is still there.
+#[tokio::test(start_paused = true)]
+async fn only_a_stream_that_was_not_understood_is_given_up() {
+    let far = Far::new(Program::writes(10));
+    let mut viewer = Viewer::open(&far, start(HoldKind::Tty), NearOptions::default()).await;
+    viewer.reach(10).await;
+    far.dialer.break_all(Ended::connection(Code::Protocol));
+    sleep(SECOND).await;
+    assert_eq!(viewer.state(), NearState::Live);
+    far.only().write(10);
+    viewer.reach(20).await;
+    assert_eq!((viewer.aways.len(), viewer.backs.len()), (1, 1));
+
+    far.dialer.break_all(Ended::stream(Code::Protocol));
+    let error = viewer.gone().await;
+    assert!(error.message.contains("do not understand"), "{error:?}");
+    sleep(MINUTE).await;
+    assert_eq!(far.dialer.opened(), 2);
+    far.check();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_machine_that_does_not_answer_is_not_waited_for_for_ever() {
     let open = |far: &Far, options| {

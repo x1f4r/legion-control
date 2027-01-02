@@ -637,8 +637,9 @@ impl From<WireError> for Stop {
                 let restart = ended.code == Code::Restart;
                 match FailMsg::of_reset(&ended) {
                     Some(fail) => Stop::refused(fail.error, restart),
-                    // It would say the same each time.
-                    None if ended.code == Code::Protocol => {
+                    // It would say the same each time. But if the whole connection ended that way,
+                    // it was about something else on it.
+                    None if ended.code == Code::Protocol && !ended.whole_connection => {
                         Stop::Fault("it did not understand this side".to_owned())
                     }
                     None => Stop::Cut { why: None, restart },
