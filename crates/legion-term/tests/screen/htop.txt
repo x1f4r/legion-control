@@ -1,0 +1,190 @@
+\x1b[?1049h\x1b[22;0;0t\x1b[1;30r\x1b(B\x1b[m\x1b[4l\x1b[?7h\x1b[?1h\x1b=\x1b[?25l
+\x1b[39;49m\x1b[?1006;1000h\x1b[39;49m\x1b(B\x1b[m\x1b[H\x1b[2J\x1b[2d  \x1b[36m  0
+\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[14X\x1b[2;21H0.0%\x1b[39m]\x1b(B\x1b[m \x1b[36m  4
+\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[14X\x1b[2;45H0.0%\x1b[39m]\x1b(B\x1b[m \x1b[36m  8
+\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[15X\x1b[2;70H0.0%\x1b[39m]\x1b(B\x1b[0m\x1b[36m 12
+\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[15X\x1b[94G0.0%\x1b[39m]\x1b[3;3H\x1b(B\x1b[0m
+\x1b[36m  1\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[14X\x1b[3;21H0.0%\x1b[39m]\x1b(B
+\x1b[m \x1b[36m  5\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[14X\x1b[3;45H0.0%\x1b[39m]
+\x1b(B\x1b[m \x1b[36m  9\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[15X\x1b[3;70H0.0%\x1b[39m]
+\x1b(B\x1b[0m\x1b[36m 13\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[15X\x1b[94G0.0%\x1b[39m]
+\x1b[4;3H\x1b(B\x1b[0m\x1b[36m  2\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[14X\x1b[4;21H0.0%
+\x1b[39m]\x1b(B\x1b[m \x1b[36m  6\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[14X\x1b[4;45H0.0%
+\x1b[39m]\x1b(B\x1b[m \x1b[36m 10\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[15X\x1b[4;70H0.0%
+\x1b[39m]\x1b(B\x1b[0m\x1b[36m 14\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[15X\x1b[94G0.0%
+\x1b[39m]\x1b[5;3H\x1b(B\x1b[0m\x1b[36m  3\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[14X
+\x1b[5;21H0.0%\x1b[39m]\x1b(B\x1b[m \x1b[36m  7\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[14X
+\x1b[5;45H0.0%\x1b[39m]\x1b(B\x1b[m \x1b[36m 11\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[15X
+\x1b[5;70H0.0%\x1b[39m]\x1b(B\x1b[0m\x1b[36m 15\x1b[39m\x1b(B\x1b[0;1m[\x1b[90m\x1b[15X
+\x1b[94G0.0%\x1b[39m]\x1b[6;3H\x1b(B\x1b[0m\x1b[36mMem\x1b[39m\x1b(B\x1b[0;1m[\x1b(B
+\x1b[0m\x1b[32m||||||||||||||||||\x1b[35m|\x1b(B\x1b[0;1m\x1b[34m|\x1b(B\x1b[0m\x1b[33m|||||||||||12
+.9G/31.2G\x1b[39m\x1b(B\x1b[0;1m]\x1b(B\x1b[m \x1b[36mTasks: \x1b(B\x1b[0;1m\x1b[36m6
+\x1b(B\x1b[0m\x1b[36m, \x1b(B\x1b[0;1m\x1b[32m0\x1b(B\x1b[0m\x1b[36m thr\x1b(B\x1b[0;1m
+\x1b[90m, 0 kthr\x1b(B\x1b[0m\x1b[36m; \x1b(B\x1b[0;1m\x1b[32m10\x1b(B\x1b[0m\x1b[36m running
+\x1b[7;3HSwp\x1b[39m\x1b(B\x1b[0;1m[\x1b(B\x1b[0m\x1b[31m|\x1b[33m|\x1b(B\x1b[0;1m
+\x1b[90m\x1b[30X\x1b[7;39H719M/32.0G\x1b[39m]\x1b(B\x1b[m \x1b[36mLoad average:\x20
+\x1b[39m\x1b(B\x1b[0;1m14.71 \x1b[36m7.20 \x1b(B\x1b[0m\x1b[36m3.56 \x1b[8;51HUptime:\x20
+\x1b(B\x1b[0;1m\x1b[36m1 day, 01:54:13\x1b[10;3H\x1b(B\x1b[0m\x1b[32m\x1b[42m[\x1b[30m
+\x1b[42mMain\x1b[32m\x1b[42m]\x1b[39;49m\x1b(B\x1b[m \x1b[34m\x1b[44m[\x1b[30m\x1b[44mI/O
+\x1b[34m\x1b[44m]\r\x1b[11d\x1b[30m\x1b[42m    PID USER       PRI  NI  VIRT   RES   SHR S\x20
+\x1b[30m\x1b[46m CPU%▽\x1b[30m\x1b[42mMEM%   TIME+  Command\x1b[K\x1b[12;6H\x1b[30m
+\x1b[46m\x1b[1K 1 root        20   0  8068  4556  3792 S   N/A  0.0  0:00.00 bash run.sh htop
+\x1b[K\x1b[13;7H\x1b[39;49m\x1b(B\x1b[m7 root\x1b[13;21H20 \x1b(B\x1b[0;1m\x1b[90m  0\x20
+\x1b(B\x1b[0m\x1b[36m17\x1b[39m\x1b(B\x1b[m656 \x1b[36m 7\x1b[39m\x1b(B\x1b[m964\x20
+\x1b[36m 6\x1b[39m\x1b(B\x1b[m700 \x1b(B\x1b[0;1m\x1b[90mS   N/A  0.0  0:00.00 \x1b[39m
+\x1b(B\x1b[msleep 1000\x1b[14;7H8 root\x1b[14;21H20 \x1b(B\x1b[0;1m\x1b[90m  0 \x1b(B
+\x1b[0m\x1b[36m18\x1b[39m\x1b(B\x1b[m696 \x1b[36m 9\x1b[39m\x1b(B\x1b[m732 \x1b[36m 6
+\x1b[39m\x1b(B\x1b[m628 \x1b(B\x1b[0;1m\x1b[90mS   N/A  0.0  0:00.00 \x1b[39m\x1b(B
+\x1b[mpython3 -c import time; time.slee\x1b[15;7H9 root\x1b[15;21H20 \x1b(B\x1b[0;1m
+\x1b[90m  0 \x1b(B\x1b[0m\x1b[36m17\x1b[39m\x1b(B\x1b[m656 \x1b[36m 8\x1b[39m\x1b(B
+\x1b[m136 \x1b[36m 6\x1b[39m\x1b(B\x1b[m872 \x1b(B\x1b[0;1m\x1b[90mS   N/A  0.0  0:00.00\x20
+\x1b[39m\x1b(B\x1b[mlegion 1001\x1b[16;6H10 root\x1b[16;21H20 \x1b(B\x1b[0;1m\x1b[90m  0\x20
+\x1b(B\x1b[0m\x1b[36m20\x1b[39m\x1b(B\x1b[m544 \x1b[36m12\x1b[39m\x1b(B\x1b[m272\x20
+\x1b[36m 7\x1b[39m\x1b(B\x1b[m556 \x1b(B\x1b[0;1m\x1b[90mS   N/A  0.0 \x1b[39m\x1b(B
+\x1b[m 0:00.02 python3 rec.py out/htop.raw 100 3\x1b[17;6H11 root\x1b[17;21H20 \x1b(B
+\x1b[0;1m\x1b[90m  0 \x1b(B\x1b[0m\x1b[36m 8\x1b[39m\x1b(B\x1b[m732 \x1b[36m 4\x1b[39m
+\x1b(B\x1b[m400 \x1b[36m 3\x1b[39m\x1b(B\x1b[m628 \x1b[32mR \x1b(B\x1b[0;1m\x1b[90m  N/A  0.0\x20
+\x1b[39m\x1b(B\x1b[m 0:00.01 htop\r\x1b[30dF1\x1b[30m\x1b[46mHelp  \x1b[39;49m\x1b(B
+\x1b[mF2\x1b[30m\x1b[46mSetup \x1b[39;49m\x1b(B\x1b[mF3\x1b[30m\x1b[46mSearch\x1b[39;49m
+\x1b(B\x1b[mF4\x1b[30m\x1b[46mFilter\x1b[39;49m\x1b(B\x1b[mF5\x1b[30m\x1b[46mTree \x20
+\x1b[39;49m\x1b(B\x1b[mF6\x1b[30m\x1b[46mSortBy\x1b[39;49m\x1b(B\x1b[mF7\x1b[30m
+\x1b[46mNice -\x1b[39;49m\x1b(B\x1b[mF8\x1b[30m\x1b[46mNice +\x1b[39;49m\x1b(B\x1b[mF9
+\x1b[30m\x1b[46mKill  \x1b[39;49m\x1b(B\x1b[mF10\x1b[30m\x1b[46mQuit\x1b[K  \x1b[39;49m
+\x1b(B\x1b[m\x1b[2;7H\x1b(B\x1b[0;1m\x1b[34m|\x1b(B\x1b[0m\x1b[32m||||||||||||8\x1b[31m1
+\x1b[33m.\x1b(B\x1b[0;1m\x1b[90m2\x1b[31G\x1b[34m|\x1b(B\x1b[0m\x1b[32m||||\x1b[31m|
+\x1b[33m|\x1b[44G\x1b(B\x1b[0;1m\x1b[90m25.5\x1b[55G\x1b[34m|\x1b(B\x1b[0m\x1b[32m||||||
+\x1b[31m|\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m     38.5\x1b[79G\x1b[34m||\x1b(B\x1b[0m
+\x1b[32m||||||\x1b[31m|\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m    37.4\x1b[3;7H\x1b[34m|
+\x1b(B\x1b[0m\x1b[32m|||||||\x1b[31m|\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m   46.3\x1b[31G
+\x1b(B\x1b[0m\x1b[32m|||||||||||||93\x1b[31m.3%\x1b[55G\x1b[32m|||||||||||||100.0%
+\x1b[39m\x1b(B\x1b[0;1m]\x1b(B\x1b[0m\x1b[36m 13\x1b[39m\x1b(B\x1b[0;1m[\x1b(B\x1b[0m
+\x1b[32m|||||||||||||100.0%\x1b[4;7H\x1b(B\x1b[0;1m\x1b[34m|\x1b(B\x1b[0m\x1b[32m||||||||||||91.
+\x1b[31m3%\x1b[31G\x1b(B\x1b[0;1m\x1b[34m|\x1b(B\x1b[0m\x1b[32m||||||||||||\x1b[31m7
+\x1b[33m3\x1b(B\x1b[0;1m\x1b[90m.2\x1b[55G\x1b[34m|\x1b(B\x1b[0m\x1b[32m||||||\x1b[31m|
+\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m     41.1\x1b[79G\x1b[34m|\x1b(B\x1b[0m\x1b[32m|||||||
+\x1b[31m|\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m    4\x1b[5;7H\x1b[34m|\x1b(B\x1b[0m\x1b[32m|||
+\x1b[31m|\x1b[33m|\x1b[20G\x1b(B\x1b[0;1m\x1b[90m22.8\x1b[31G\x1b[34m|\x1b(B\x1b[0m
+\x1b[32m||||||\x1b[31m||\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m   42.5\x1b[55G\x1b[34m|
+\x1b(B\x1b[0m\x1b[32m||||||||||||\x1b[31m|\x1b[33m7\x1b(B\x1b[0;1m\x1b[90m0.5\x1b[79G
+\x1b[34m|\x1b(B\x1b[0m\x1b[32m|||||||||||||7\x1b[31m7\x1b(B\x1b[0;1m\x1b[90m.2\x1b[6;24H
+\x1b(B\x1b[0m\x1b[35m|\x1b(B\x1b[0;1m\x1b[34m|\x1b(B\x1b[0m\x1b[33m|\x1b[6;41H3\x1b[48G
+\x1b(B\x1b[0;1m\x1b[90mG\x1b[8;73H\x1b[36m5\x1b[12;50H\x1b(B\x1b[0m\x1b[30m\x1b[46m0.0
+\x1b[13;50H\x1b(B\x1b[0;1m\x1b[90m0.0\x1b[14;50H0.0\x1b[15;50H0.0\x1b[16;50H0.0\x1b[17;38H
+\x1b[39m\x1b(B\x1b[m4\x1b[17;50H\x1b(B\x1b[0;1m\x1b[90m0.0\x1b[30;82H\x1b[39m\x1b(B
+\x1b[m\r\x1b[11d\x1b[30m\x1b[46m    PID△\x1b[11;48H\x1b[30m\x1b[42m CPU% \x1b[13;68H
+\x1b[39;49m\x1b[36m├─ \x1b[39m\x1b(B\x1b[msleep 1000\x1b[14;68H\x1b[36m├─ \x1b[39m
+\x1b(B\x1b[mpython3 -c import time; time.s\x1b[15;68H\x1b[36m├─ \x1b[39m\x1b(B\x1b[mlegion 1001
+\x1b[16;68H\x1b[36m└─ \x1b[39m\x1b(B\x1b[mpython3 rec.py out/htop.raw 10\x1b[17;68H
+\x1b[36m   └─ \x1b[39m\x1b(B\x1b[mhtop\x1b[30;35H\x1b[30m\x1b[46mList\x1b[30;82H
+\x1b[39;49m\x1b(B\x1b[m\x1b[12;6H\x1b[1K 1 root        20 \x1b(B\x1b[0;1m\x1b[90m  0\x20
+\x1b(B\x1b[0m\x1b[36m 8\x1b[39m\x1b(B\x1b[m068 \x1b[36m 4\x1b[39m\x1b(B\x1b[m556\x20
+\x1b[36m 3\x1b[39m\x1b(B\x1b[m792 \x1b(B\x1b[0;1m\x1b[90mS   0.0  0.0  0:00.00 \x1b[39m
+\x1b(B\x1b[mbash run.sh htop\x1b[K\x1b[30;82H\x1b[12;6H\x1b[30m\x1b[46m\x1b[1K 1 root        20   1\x20
+ 8068  4556  3792 S   0.0  0.0  0:00.00 bash run.sh htop\x1b[K\x1b[30;82H\x1b[39;49m
+\x1b(B\x1b[m\x1b[12;6H\x1b[1K 1 root        20 \x1b[32m  1 \x1b[36m 8\x1b[39m\x1b(B
+\x1b[m068 \x1b[36m 4\x1b[39m\x1b(B\x1b[m556 \x1b[36m 3\x1b[39m\x1b(B\x1b[m792 \x1b(B
+\x1b[0;1m\x1b[90mS   0.0  0.0  0:00.00 \x1b[39m\x1b(B\x1b[mbash run.sh htop\x1b[K
+\x1b[30;82H\x1b[12;6H\x1b[30m\x1b[46m\x1b[1K 1 root        20   2  8068  4556  3792 S   0.0  0.0  0:
+00.00 bash run.sh htop\x1b[K\x1b[30;82H\x1b[39;49m\x1b(B\x1b[m\x1b[?12l\x1b[?25h\rF3
+\x1b[30m\x1b[46mNext  \x1b[39;49m\x1b(B\x1b[mS-F3\x1b[30m\x1b[46mPrev   \x1b[39;49m
+\x1b(B\x1b[mEsc\x1b[30m\x1b[46mCancel \x1b[39;49m\x1b(B\x1b[m  \x1b[30m\x1b[46m Search:
+\x1b[K \x1b[39;49m\x1b(B\x1b[m\x1b[12;6H\x1b[30m\x1b[43m\x1b[1K 1 root        20   2  8068  4556  37
+92 S   0.0  0.0  0:00.00 bash run.sh htop\x1b[K\x1b[30;41H\x1b[30m\x1b[46ms\x1b[39;49m
+\x1b(B\x1b[m\x1b[12;6H\x1b[1K 1 root        20 \x1b[32m  2 \x1b[36m 8\x1b[39m\x1b(B
+\x1b[m068 \x1b[36m 4\x1b[39m\x1b(B\x1b[m556 \x1b[36m 3\x1b[39m\x1b(B\x1b[m792 \x1b(B
+\x1b[0;1m\x1b[90mS   0.0  0.0  0:00.00 \x1b[39m\x1b(B\x1b[mbash run.sh htop\x1b[K
+\x1b[13;6H\x1b[30m\x1b[43m\x1b[1K 7 root        20   0 17656  7964  6700 S   0.0  0.0  0:00.00 ├─ sl
+eep 1000\x1b[K\x1b[30;42H\x1b[30m\x1b[46ml\x1b[39;49m\x1b(B\x1b[m\x1b[30m\x1b[46me
+\x1b[39;49m\x1b(B\x1b[m\x1b[30m\x1b[46me\x1b[39;49m\x1b(B\x1b[m\x1b[30m\x1b[46mp
+\x1b[39;49m\x1b(B\x1b[m\x1b[?25l\x1b[2;13H\x1b[31m|\x1b(B\x1b[0;1m\x1b[90m      27.7
+\x1b[2;35H\x1b(B\x1b[0m\x1b[31m|\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m \x1b[44G18.6\x1b[2;57H
+\x1b(B\x1b[0m\x1b[31m|\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m           8.1\x1b[80G\x1b(B
+\x1b[0m\x1b[32m|\x1b[87G||||\x1b[31m|\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m62.9\x1b[3;7H
+\x1b(B\x1b[0m\x1b[32m|\x1b[15G|||||7\x1b[31m5\x1b(B\x1b[0;1m\x1b[90m.6\x1b[3;44H
+\x1b(B\x1b[0m\x1b[31m82.\x1b(B\x1b[0;1m\x1b[90m4%\x1b[3;68H\x1b(B\x1b[0m\x1b[31m|
+\x1b(B\x1b[0;1m\x1b[90m65.2%\x1b[3;84H\x1b(B\x1b[0m\x1b[31m||\x1b(B\x1b[0;1m\x1b[90m       35.2%
+\x1b[4;15H\x1b(B\x1b[0m\x1b[31m|\x1b(B\x1b[0;1m\x1b[90m    39.3%\x1b[4;37H\x1b(B
+\x1b[0m\x1b[31m|\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m     30.9\x1b[4;61H\x1b(B\x1b[0m
+\x1b[31m|\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m      25.3\x1b[4;86H\x1b(B\x1b[0m\x1b[31m|
+\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m     37.3\x1b[5;7H\x1b(B\x1b[0m\x1b[32m||||||||||
+\x1b[31m||\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m60.2\x1b[5;37H\x1b(B\x1b[0m\x1b[31m||\x1b[33m|
+\x1b(B\x1b[0;1m\x1b[90m    32.8\x1b[5;61H\x1b(B\x1b[0m\x1b[31m|\x1b[33m|\x1b(B\x1b[0;1m
+\x1b[90m      28.7\x1b[5;83H\x1b(B\x1b[0m\x1b[31m|\x1b[33m||\x1b(B\x1b[0;1m\x1b[90m       25.7
+\x1b[6;23H\x1b(B\x1b[0m\x1b[35m|\x1b(B\x1b[0;1m\x1b[34m|\x1b(B\x1b[0m\x1b[33m|\x1b[6;39H1.4G/31.
+\x1b(B\x1b[0;1m\x1b[90m2\x1b[6;76H\x1b[32m6\x1b[39m\x1b(B\x1b[m\x1b[1P\x1b[8;73H
+\x1b(B\x1b[0;1m\x1b[36m7\x1b[12;22H\x1b[39m\x1b(B\x1b[m2\x1b[16;38H6\x1b[46G\x1b[32mR\x20
+\x1b[30;2H\x1b[39m\x1b(B\x1b[m1\x1b[30m\x1b[46mHelp  \x1b[39;49m\x1b(B\x1b[mF2\x1b[30m
+\x1b[46mSetup \x1b[39;49m\x1b(B\x1b[mF3\x1b[30m\x1b[46mSearch\x1b[39;49m\x1b(B\x1b[mF4
+\x1b[30m\x1b[46mFilter\x1b[39;49m\x1b(B\x1b[mF5\x1b[30m\x1b[46mList  \x1b[39;49m
+\x1b(B\x1b[mF6\x1b[30m\x1b[46mSortBy\x1b[39;49m\x1b(B\x1b[mF7\x1b[30m\x1b[46mNice -
+\x1b[39;49m\x1b(B\x1b[mF8\x1b[30m\x1b[46mNice +\x1b[39;49m\x1b(B\x1b[mF9\x1b[30m
+\x1b[46mKill  \x1b[39;49m\x1b(B\x1b[mF10\x1b[30m\x1b[46mQuit  \x1b[39;49m\x1b(B\x1b[m
+\x1b[13;6H\x1b(B\x1b[0;1m\x1b[33m\x1b[1K 7 root        20   0 17656  7964  6700 S   0.0  0.0  0:00.0
+0 ├─ sleep 1000\x1b[39m\x1b(B\x1b[m\x1b[K\x1b[14;6H\x1b[30m\x1b[46m\x1b[1K 8 root        20   0 1869
+6  9732  6628 S   0.0  0.0  0:00.00 ├─ python3 -c import time; time.s\x1b[30;82H
+\x1b[39;49m\x1b(B\x1b[m\x1b[2;13H\x1b[32m||||||\x1b(B\x1b[0;1m\x1b[90m 58.8\x1b[2;35H
+\x1b(B\x1b[0m\x1b[32m|||\x1b[31m|\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m    36.3\x1b[2;70H9.6
+\x1b[79G\x1b(B\x1b[0m\x1b[32m|\x1b[2;88H\x1b[31m|\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m   49.1
+\x1b[3;15H\x1b(B\x1b[0m\x1b[31m|\x1b(B\x1b[0;1m\x1b[90m    42.9\x1b[3;41H\x1b(B\x1b[0m
+\x1b[31m|\x1b(B\x1b[0;1m\x1b[90m  57.3\x1b[55G\x1b[34m|\x1b(B\x1b[0m\x1b[32m|\x1b[31m|
+\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m           8.9\x1b[79G\x1b[34m|\x1b(B\x1b[0m\x1b[32m|||||||||
+\x1b[31m|\x1b(B\x1b[0;1m\x1b[90m   48.0\x1b[4;20H40.4\x1b[4;33H\x1b(B\x1b[0m\x1b[31m|
+\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m          6.1\x1b[4;57H\x1b(B\x1b[0m\x1b[31m|\x1b[33m|
+\x1b(B\x1b[0;1m\x1b[90m    \x1b[69G 4.8\x1b[4;81H\x1b(B\x1b[0m\x1b[31m|\x1b[33m|
+\x1b(B\x1b[0;1m\x1b[90m           6.1\x1b[5;7H\x1b[34m|\x1b[5;17H\x1b(B\x1b[0m\x1b[32m||
+\x1b[31m|\x1b[33m6\x1b(B\x1b[0;1m\x1b[90m0.4\x1b[5;33H\x1b(B\x1b[0m\x1b[31m|\x1b(B
+\x1b[0;1m\x1b[90m           3.6\x1b[5;57H\x1b(B\x1b[0m\x1b[31m|\x1b(B\x1b[0;1m\x1b[90m    \x20
+\x1b[69G 5.4\x1b[5;81H\x1b(B\x1b[0m\x1b[31m|\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m   \x1b[93G 6.0
+\x1b[6;41H\x1b(B\x1b[0m\x1b[33m5\x1b[7;66H\x1b[39m\x1b(B\x1b[0;1m3.93 \x1b[36m7.16\x20
+\x1b(B\x1b[0m\x1b[36m3.57\x1b[8;73H\x1b(B\x1b[0;1m\x1b[36m8\r\x1b[11d\x1b(B\x1b[0m
+\x1b[30m\x1b[42mShow processes of: \x1b[39;49m\x1b(B\x1b[m \x1b[30m\x1b[46m    PID△
+\x1b[30m\x1b[42mUSER       PRI  NI  VIRT   RES   SHR S  CPU% MEM%   TIME+  Command\r
+\x1b[12d\x1b[30m\x1b[46mAll users          \x1b[39;49m\x1b(B\x1b[m       1 root        22\x20
+\x1b[32m  2 \x1b[36m 8\x1b[39m\x1b(B\x1b[m068 \x1b[36m 4\x1b[39m\x1b(B\x1b[m556\x20
+\x1b[36m 3\x1b[39m\x1b(B\x1b[m792 \x1b(B\x1b[0;1m\x1b[90mS   0.0  0.0  0:00.00 \x1b[39m
+\x1b(B\x1b[mbash run.sh h\x1b[13;1Hroot\x1b[16X\x1b[13;21H\x1b(B\x1b[0;1m\x1b[33m      7 root      \x20
+ 20   0 17656  7964  6700 S   0.0  0.0  0:00.00 ├─ sleep 1000\x1b[14;20H\x1b[39m
+\x1b(B\x1b[m\x1b[1K \x1b[30m\x1b[47m      8 root        20   0 18696  9732  6628 S   0.0  0.0  0:00.
+00 ├─ python3 -c\x1b[15;26H\x1b[39;49m\x1b(B\x1b[m\x1b[1K 9 root        20 \x1b(B
+\x1b[0;1m\x1b[90m  0 \x1b(B\x1b[0m\x1b[36m17\x1b[39m\x1b(B\x1b[m656 \x1b[36m 8\x1b[39m
+\x1b(B\x1b[m136 \x1b[36m 6\x1b[39m\x1b(B\x1b[m872 \x1b(B\x1b[0;1m\x1b[90mS   0.0  0.0  0:00.00\x20
+\x1b(B\x1b[0m\x1b[36m├─ \x1b[39m\x1b(B\x1b[mlegion 100\x1b[16;25H\x1b[1K 10 root        20\x20
+\x1b(B\x1b[0;1m\x1b[90m  0 \x1b(B\x1b[0m\x1b[36m20\x1b[39m\x1b(B\x1b[m544 \x1b[36m12
+\x1b[39m\x1b(B\x1b[m280 \x1b[36m 7\x1b[39m\x1b(B\x1b[m556 \x1b(B\x1b[0;1m\x1b[90mS\x20
+\x1b[39m\x1b(B\x1b[m  0.6 \x1b(B\x1b[0;1m\x1b[90m 0.0 \x1b[39m\x1b(B\x1b[m 0:00.03\x20
+\x1b[36m└─ \x1b[39m\x1b(B\x1b[mpython3 re\x1b[17;25H\x1b[1K 11 root        20 \x1b(B
+\x1b[0;1m\x1b[90m  0 \x1b(B\x1b[0m\x1b[36m 8\x1b[39m\x1b(B\x1b[m732 \x1b[36m 4\x1b[39m
+\x1b(B\x1b[m408 \x1b[36m 3\x1b[39m\x1b(B\x1b[m628 \x1b[32mR \x1b(B\x1b[0;1m\x1b[90m  0.0  0.0\x20
+\x1b[39m\x1b(B\x1b[m 0:00.01 \x1b[36m   └─ \x1b[39m\x1b(B\x1b[mhtop\r\x1b[30dEnter
+\x1b[30m\x1b[46mShow   \x1b[39;49m\x1b(B\x1b[mEsc\x1b[30m\x1b[46mCancel\x1b[K\x1b[A\x08
+\x1b[39;49m\x1b(B\x1b[m\x1b[2;7H\x1b[32m|\x1b[2;19H|92.1\x1b[2;34H\x1b(B\x1b[0;1m
+\x1b[90m          15.4\x1b[2;57H  \x1b[2;69H10.5\x1b[79G\x1b[34m|\x1b[86G\x1b[90m       34.2
+\x1b[3;7H\x1b[34m|\x1b[90m             5.3\x1b[3;41H\x1b(B\x1b[0m\x1b[32m|||8\x1b[31m9.2
+\x1b[3;56H\x1b(B\x1b[0;1m\x1b[34m|\x1b(B\x1b[0m\x1b[32m||\x1b[33m||||||\x1b(B\x1b[0;1m
+\x1b[90m    40.5\x1b[3;89H\x1b(B\x1b[0m\x1b[32m||||\x1b[31m7\x1b(B\x1b[0;1m\x1b[90m0.3
+\x1b[4;8H             2.7\x1b[4;44H11\x1b[4;56H\x1b[34m|\x1b(B\x1b[0m\x1b[32m|\x1b[31m|
+\x1b[4;69H\x1b(B\x1b[0;1m\x1b[90m10\x1b[93G13.2\x1b[5;7H\x1b(B\x1b[0m\x1b[32m|\x1b[5;19H100.0%
+\x1b[32G\x1b[33m|\x1b(B\x1b[0;1m\x1b[90m \x1b[5;45H8.1\x1b[5;56H\x1b(B\x1b[0m\x1b[33m|
+\x1b(B\x1b[0;1m\x1b[90m \x1b[5;72H7\x1b[80G\x1b(B\x1b[0m\x1b[31m|\x1b(B\x1b[0;1m
+\x1b[90m  \x1b[94G7.9\x1b[6;41H\x1b(B\x1b[0m\x1b[33m6\x1b[6;76H\x1b(B\x1b[0;1m\x1b[32m5
+\x1b[8;73H\x1b[36m9\r\x1b[11d\x1b(B\x1b[0m\x1b[30m\x1b[42m\x1b[20P\x1b[12;6H\x1b[39;49m
+\x1b(B\x1b[m\x1b[1K 1 root        22 \x1b[32m  2 \x1b[36m 8\x1b[39m\x1b(B\x1b[m068\x20
+\x1b[36m 4\x1b[39m\x1b(B\x1b[m556 \x1b[36m 3\x1b[39m\x1b(B\x1b[m792 \x1b(B\x1b[0;1m
+\x1b[90mS   0.0  0.0  0:00.00 \x1b[39m\x1b(B\x1b[mbash run.sh htop\x1b[K\x1b[13;6H
+\x1b(B\x1b[0;1m\x1b[33m\x1b[1K\r\x1b[39m\x1b(B\x1b[m\x1b[20P\x1b[14;6H\x1b[30m\x1b[46m
+\x1b[1K 8 root        20   0 18696  9732  6628 S   0.0  0.0  0:00.00 ├─ python3 -c import time; time
+.s\x1b[15;7H\x1b[39;49m\x1b(B\x1b[m9 root\x1b[15;21H20 \x1b(B\x1b[0;1m\x1b[90m  0\x20
+\x1b(B\x1b[0m\x1b[36m17\x1b[39m\x1b(B\x1b[m656 \x1b[36m 8\x1b[39m\x1b(B\x1b[m136\x20
+\x1b[36m 6\x1b[39m\x1b(B\x1b[m872 \x1b(B\x1b[0;1m\x1b[90mS   0.0  0.0  0:00.00 \x1b(B
+\x1b[0m\x1b[36m├─ \x1b[39m\x1b(B\x1b[mlegion 1001\x1b[K\x1b[16;6H10 root\x1b[16;21H20\x20
+\x1b(B\x1b[0;1m\x1b[90m  0 \x1b(B\x1b[0m\x1b[36m20\x1b[39m\x1b(B\x1b[m544 \x1b[36m12
+\x1b[39m\x1b(B\x1b[m280 \x1b[36m 7\x1b[39m\x1b(B\x1b[m556 \x1b(B\x1b[0;1m\x1b[90mS   0.0  0.0\x20
+\x1b[39m\x1b(B\x1b[m 0:00.03 \x1b[36m└─ \x1b[39m\x1b(B\x1b[mpython3 rec.py out/htop.raw 10
+\x1b[17;1H\x1b[20P\x1b[30dF1\x1b[30m\x1b[46mHelp  \x1b[39;49m\x1b(B\x1b[mF2\x1b[30m
+\x1b[46mSetup \x1b[39;49m\x1b(B\x1b[mF3\x1b[30m\x1b[46mSearch\x1b[39;49m\x1b(B\x1b[mF4
+\x1b[30m\x1b[46mFilter\x1b[39;49m\x1b(B\x1b[mF5\x1b[30m\x1b[46mList  \x1b[39;49m
+\x1b(B\x1b[mF6\x1b[30m\x1b[46mSortBy\x1b[39;49m\x1b(B\x1b[mF7\x1b[30m\x1b[46mNice -
+\x1b[39;49m\x1b(B\x1b[mF8\x1b[30m\x1b[46mNice +\x1b[39;49m\x1b(B\x1b[mF9\x1b[30m
+\x1b[46mKill  \x1b[39;49m\x1b(B\x1b[mF10\x1b[30m\x1b[46mQuit  \x1b[39;49m\x1b(B\x1b[m\r
+\x1b[J\x1b[?12l\x1b[?25h\x1b[?1006;1000l\x1b[30;1H\x1b[?1049l\x1b[23;0;0t\r\x1b[?1l
+\x1b>
