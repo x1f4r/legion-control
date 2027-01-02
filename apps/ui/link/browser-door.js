@@ -66,6 +66,8 @@ export function uploadsEndedText(items) {
   const { machine } = ended[0];
   const partly = ended.some((item) => item.unsent);
   const unsure = ended.some((item) => item.unsure);
+  // Then a file may have arrived, and only the answer did not.
+  const unreached = ended[unsure ? 'some' : 'every']((item) => isLost(item.error));
   const title =
     sent === ended.length
       ? `Sent to ${machine}`
@@ -73,8 +75,7 @@ export function uploadsEndedText(items) {
         ? `${unsure ? 'At least ' : ''}${sent} of ${ended.length} sent to ${machine}`
         : partly
           ? `${unsure ? 'At least' : 'Only'} partly sent to ${machine}`
-          : // Then a file may have arrived, and only the answer did not.
-            `${unsure || ended.every((item) => isLost(item.error)) ? "Couldn't reach" : 'Not sent to'} ${machine}`;
+          : `${unreached ? "Couldn't reach" : unsure ? 'May not have arrived on' : 'Not sent to'} ${machine}`;
   return { title, body: ended.length === 1 ? ended[0].name : `${ended.length} items` };
 }
 

@@ -624,6 +624,58 @@ test('trying again after the file took its name does not send it a second time',
   }
 });
 
+test('trying again while the machine is still away keeps to the name that may have arrived', async () => {
+  const sources = { small: ['x', 10], large: ['x', 2 * MIB], folder: ['x/a', 10] };
+  for (const [kind, [path, size]] of Object.entries(sources)) {
+    let down = false;
+    let armed = true;
+    const machine = fakeMachine({
+      before() {
+        if (down) throw offline;
+      },
+      after(c) {
+        if (armed && (c.args.to || (c.args.mode === 'create' && c.args.path)) === '~/x (2)') down = true;
+        if (down) throw offline;
+      },
+    });
+    // Someone else's.
+    if (kind === 'folder') machine.dirs.add('~/x');
+    else machine.files.set('~/x', Buffer.from(bytesOf(size, 7)));
+    const before = [...machine.files.keys()];
+    const { uploads, settled } = start(machine);
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [{ file: fileOf(path.split('/').at(-1), bytesOf(size)), path }] });
+    await settled(id);
+    await uploads.transferControl(id, 'resume');
+    assert.equal((await settled(id)).error.code, 'unreachable', kind);
+    down = false;
+    armed = false;
+    await uploads.transferControl(id, 'resume');
+    const item = await settled(id);
+    assert.deepEqual([item.state, item.path], ['done', '~/x (2)'], kind);
+    assert.deepEqual([...machine.files.keys()], [...before, path.replace('x', '~/x (2)')], kind);
+  }
+});
+
+test('a folder that was sent and could not be checked again is not said to be missing', async () => {
+  const no = { code: 'denied', message: 'No.' };
+  for (const [tool, problem, state] of [['fs.list', offline, 'failed'], ['fs.mkdir', no, 'done']]) {
+    let again = false;
+    const machine = fakeMachine({
+      before(c) {
+        if (again ? c.tool === tool : c.args.path === '~/docs/b') throw again ? problem : no;
+      },
+    });
+    const { uploads, settled } = start(machine);
+    const files = [{ path: 'docs/empty/' }, ...['a', 'b'].map((name) => ({ path: `docs/${name}`, file: fileOf(name, bytesOf(3)) }))];
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
+    assert.equal((await settled(id)).unsent.count, 1);
+    again = true;
+    await uploads.transferControl(id, 'resume');
+    const item = await settled(id);
+    assert.deepEqual([item.state, item.unsent, item.unsure], [state, null, state === 'failed'], tool);
+  }
+});
+
 test('an upload whose size the machine does not confirm is not done', async () => {
   for (const size of [10, 2 * MIB]) {
     for (const answer of [null, {}, { size: size - 1 }]) {

@@ -354,8 +354,8 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
       };
     }
     const codes = readable.map((t) => String(errorOf(t)?.code || '').toLowerCase());
-    // Where something may have arrived, it is not said that nothing did.
-    if (unsure || codes.every((c) => UNREACHABLE_CODES.has(c))) return { ...base, kind: 'unreachable' };
+    if (codes[unsure ? 'some' : 'every']((c) => UNREACHABLE_CODES.has(c))) return { ...base, kind: 'unreachable' };
+    if (unsure) return { ...base, kind: 'failed', error: errorOf(readable.find((t) => t.unsure) || readable[0]) };
     if (codes.every((c) => c === 'denied')) {
       return { ...base, kind: canWrite === false ? 'view_only' : 'denied' };
     }
@@ -587,7 +587,7 @@ export function shareView(screen, ctx = {}) {
       return problem(`This ${noun} can only look at ${machine}`, '', elsewhere);
     case 'failed':
       return problem(
-        `Couldn't send to ${machine}`,
+        screen.unsure ? `May not have arrived on ${machine}` : `Couldn't send to ${machine}`,
         reason(),
         [
           { action: 'cancel', label: 'Cancel' },

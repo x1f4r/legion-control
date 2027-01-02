@@ -80,4 +80,5 @@ test('the notification of ended uploads does not say more than what arrived', ()
   const unsure = { state: 'failed', error: { code: 'unreachable' }, unsure: true };
   assert.equal(title({ state: 'done' }, unsure), 'At least 1 of 2 sent to tower');
   assert.equal(title(unsure, { state: 'failed', error: { code: 'denied' } }), "Couldn't reach tower");
+  assert.equal(title({ ...unsure, error: { code: 'denied' } }), 'May not have arrived on tower');
 });

@@ -518,6 +518,7 @@ test('what may have arrived without an answer is not said to be missing', () => 
   const no = { state: 'failed', error: { code: 'denied' }, unsure: false };
   assert.equal(view([{ state: 'done', unsure: false }, lost]), 'At least 1 of 2 sent. f1 may not have arrived.');
   assert.match(view([lost, no]), /^Couldn't reach tower\./);
+  assert.match(view([{ ...no, unsure: true }, no]), /^May not have arrived on tower\./);
   assert.match(view([{ ...lost, unsent: { names: [], count: 2, total: 3 } }]), /^At least 1 of 3 sent\./);
   assert.equal(view([{ state: 'cancelled' }]), 'Stopped. It may already be on tower.');
   assert.equal(view([{ state: 'cancelled' }, { state: 'cancelled', unsure: false }]), 'Stopped. What was already sent stays on tower.');
