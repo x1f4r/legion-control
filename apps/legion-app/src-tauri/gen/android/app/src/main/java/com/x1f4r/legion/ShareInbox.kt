@@ -85,7 +85,8 @@ object ShareInbox {
   )
 
   private val lock = Any()
-  private val reader = Executors.newSingleThreadExecutor()
+  // An app that never hands over its file holds up only its own share.
+  private val readers = Executors.newCachedThreadPool()
   private val random = SecureRandom()
   private val held = ConcurrentHashMap<String, Share>()
 
@@ -93,6 +94,8 @@ object ShareInbox {
   private var readingId: String? = null
   private var readingDone: CountDownLatch? = null
   private var pendingId: String? = null
+  // Asked for in vain while it was still being read.
+  private var missedId: String? = null
 
   /** True for an intent that came in through the share target alias. */
   fun isShareIntent(intent: Intent?): Boolean {
@@ -119,11 +122,12 @@ object ShareInbox {
     val id = newShareId()
     val done = CountDownLatch(1)
     synchronized(lock) {
+      readingDone?.countDown()
       readingId = id
       readingDone = done
     }
     TransferBridge.sendEvent(JSONObject().put("event", "share_received"))
-    reader.execute {
+    readers.execute {
       var share: Share? = null
       try {
         sweepStaging(ctx)
@@ -132,19 +136,22 @@ object ShareInbox {
         if (BuildConfig.DEBUG) Log.w(TAG, "Could not take in share: ${e.message}")
       } finally {
         val replaced: String?
+        val missed: Boolean
         synchronized(lock) {
-          replaced = pendingId
-          if (share != null) {
-            held[id] = share
-            pendingId = id
-          }
+          if (share != null) held[id] = share
+          missed = missedId == id
           if (readingId == id) {
+            replaced = pendingId
+            pendingId = id
             readingId = null
             readingDone = null
+          } else {
+            replaced = id
           }
         }
         done.countDown()
-        if (replaced != null && replaced != id) release(replaced, null)
+        if (replaced != null) release(replaced, null)
+        if (missed) TransferBridge.sendEvent(JSONObject().put("event", "share_received"))
       }
     }
   }
@@ -158,6 +165,7 @@ object ShareInbox {
     val share = synchronized(lock) {
       val id = pendingId
       pendingId = null
+      if (id == null) missedId = readingId
       id?.let { held[it] }
     }
     return JSONObject().put("share", share?.let { describe(it) } ?: JSONObject.NULL)
