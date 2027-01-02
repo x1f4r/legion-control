@@ -202,14 +202,9 @@ impl DesktopTransferPlatform {
             if exit_requested.load(Ordering::SeqCst) {
                 return;
             }
-            // If the user reopened the window or started a new transfer during the grace
-            // period, stay running instead of exiting or installing an update under them.
-            if app
-                .try_state::<crate::transfers::SharedTransfers>()
-                .is_some_and(|t| t.0.has_active_work())
-            {
-                return;
-            }
+            // If the user reopened the window during the grace period, stay running instead of
+            // exiting or installing an update under them. A machine that answers only now does not
+            // count: nothing would end the hidden app any more, and its files go on after a start.
             if app
                 .get_webview_window("main")
                 .and_then(|w| w.is_visible().ok())
