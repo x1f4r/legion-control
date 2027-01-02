@@ -92,12 +92,17 @@ impl Canvas {
     pub(super) fn take(&mut self, piece: &Piece<'_>) {
         match *piece {
             Piece::Plain(text) => self.print(text),
-            Piece::Whole(kind, raw) => {
-                sequence::controls(raw).for_each(|byte| self.control(byte));
-                self.sequence(kind, raw);
-            }
-            Piece::Broken(raw) => {
-                sequence::controls(raw).for_each(|byte| self.control(byte));
+            Piece::Whole(kind, raw) => match sequence::apart(kind, raw) {
+                Some((controls, rest)) => {
+                    controls.iter().for_each(|&byte| self.control(byte));
+                    self.sequence(kind, &rest);
+                }
+                None => self.sequence(kind, raw),
+            },
+            Piece::Broken(kind, raw) => {
+                let apart = kind.and_then(|kind| sequence::apart(kind, raw));
+                let (controls, _) = apart.unwrap_or_default();
+                controls.iter().for_each(|&byte| self.control(byte));
                 self.last = None;
             }
             // Images and the like. Nothing of them is kept.

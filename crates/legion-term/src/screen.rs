@@ -213,4 +213,4 @@ fn long(number: u32) -> usize {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

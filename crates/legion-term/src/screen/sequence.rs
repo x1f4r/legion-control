@@ -1,5 +1,7 @@
 //! Reads what stands in a control sequence.
 
+use super::scan::Kind;
+
 /// Every sequence begins with two bytes, `ESC [` or the one character that means the same.
 pub(crate) const INTRODUCER: usize = 2;
 
@@ -96,18 +98,51 @@ impl Csi {
     }
 }
 
-/// The control characters inside a sequence, whole or broken off. Terminals obey them as if they
-/// stood in front of it. In a text they are part of the text.
-pub(crate) fn controls(raw: &[u8]) -> impl Iterator<Item = u8> {
-    let counts = match raw {
-        [0x1b, second, ..] => !matches!(second, b']' | b'P' | b'_' | b'X' | b'^'),
-        [0xc2, second, ..] => *second == 0x9b,
-        _ => false,
+/// Takes the characters out of a sequence that do not belong there: the control characters, and the
+/// sequence without them. `None` if there are none, which is nearly always so.
+///
+/// Terminals obey control characters inside a sequence as if they stood in front of it. Only in a
+/// text they pass them over, and everywhere others like 0x7F. What is left is still the same
+/// sequence to them.
+pub(crate) fn apart(kind: Kind, raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let opens: &[u8] = match kind {
+        Kind::Escape => b"",
+        Kind::Csi => b"[",
+        Kind::Osc => b"]",
+        Kind::Dcs => b"P",
+        Kind::Apc => b"_",
+        Kind::Note => b"X^",
     };
-    raw.iter()
-        .copied()
-        .skip(1)
-        .filter(move |byte| counts && *byte < 0x20)
+    // Where the numbers or the text begin. A character of the second set is a whole start.
+    let start = match raw {
+        [0xc2, ..] => INTRODUCER,
+        _ if opens.is_empty() => 1,
+        _ => raw.iter().position(|byte| opens.contains(byte))? + 1,
+    };
+    let is_text = !matches!(kind, Kind::Escape | Kind::Csi);
+    let belongs = |byte: u8| {
+        let ends = byte == 0x1b || (byte == 0x07 && kind == Kind::Osc);
+        (b' '..0x7f).contains(&byte) || (is_text && (byte >= 0x80 || ends))
+    };
+    let (head, body) = raw.split_at_checked(start)?;
+    if head.len() <= INTRODUCER && body.iter().all(|&byte| belongs(byte)) {
+        return None;
+    }
+    let obeyed = |bytes: &[u8]| -> Vec<u8> {
+        let all = bytes.iter().copied();
+        all.filter(|byte| *byte < 0x20 && *byte != 0x1b).collect()
+    };
+    let mut controls = obeyed(head);
+    if !is_text {
+        controls.extend(obeyed(body));
+    }
+    let mut rest = match (raw, head) {
+        ([0xc2, ..], _) => head.to_vec(),
+        (_, [first, .., last]) => vec![*first, *last],
+        _ => head.to_vec(),
+    };
+    rest.extend(body.iter().copied().filter(|&byte| belongs(byte)));
+    Some((controls, rest))
 }
 
 /// What stands between the start and the end of a whole sequence with a text, and its end.
@@ -213,6 +248,39 @@ mod tests {
         assert!(Csi::read(many(NUMBERS).as_bytes()).sound);
         assert!(!Csi::read(many(NUMBERS + 1).as_bytes()).sound);
         assert!(!Csi::read(many(5000).as_bytes()).sound);
+    }
+
+    #[test]
+    fn what_does_not_belong_into_a_sequence_is_taken_out() {
+        for (kind, raw) in [
+            (Kind::Csi, "\x1b[1;2m"),
+            (Kind::Csi, "\u{9b}1;2m"),
+            (Kind::Escape, "\x1b(0"),
+            (Kind::Escape, "\u{9a}"),
+            (Kind::Osc, "\x1b]2;\u{4e16}\x07"),
+            (Kind::Osc, "\u{9d}2;a\x1b\\"),
+            (Kind::Apc, "\x1b_Ga=q\x1b\\"),
+            (Kind::Note, "\x1bXn\u{9c}"),
+        ] {
+            assert_eq!(apart(kind, raw.as_bytes()), None, "{raw:?}");
+        }
+        for (kind, raw, controls, rest) in [
+            (Kind::Csi, "\x1b[1\r;\x7f2\nm", "\r\n", "\x1b[1;2m"),
+            (Kind::Csi, "\x1b\n[?\u{e9}6n", "\n", "\x1b[?6n"),
+            (Kind::Csi, "\u{9b}1\x082m", "\x08", "\u{9b}12m"),
+            (Kind::Csi, "\x1b[1\x18", "\x18", "\x1b[1"),
+            (Kind::Escape, "\x1b\t(\x070", "\t\x07", "\x1b(0"),
+            (Kind::Escape, "\x1b\u{e9}Z", "", "\x1bZ"),
+            (Kind::Osc, "\x1b\n]1\x010;?\x07", "\n", "\x1b]10;?\x07"),
+            (Kind::Osc, "\x1b]2;\na\x1b\\", "", "\x1b]2;a\x1b\\"),
+            (Kind::Dcs, "\x1b\x7fP\x07$qm\x1b\\", "", "\x1bP$qm\x1b\\"),
+        ] {
+            assert_eq!(
+                apart(kind, raw.as_bytes()),
+                Some((controls.as_bytes().to_vec(), rest.as_bytes().to_vec())),
+                "{raw:?}"
+            );
+        }
     }
 
     #[test]

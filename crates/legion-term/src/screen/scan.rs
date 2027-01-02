@@ -49,9 +49,9 @@ pub(crate) enum Piece<'a> {
     Plain(&'a [u8]),
     /// A whole sequence.
     Whole(Kind, &'a [u8]),
-    /// The start of a sequence that something else broke off, or the rest of a long one. Terminals
-    /// forget it.
-    Broken(&'a [u8]),
+    /// The start of a sequence that something else broke off. Most terminals forget it. Without a
+    /// kind it is the rest of a long one.
+    Broken(Option<Kind>, &'a [u8]),
     /// The first part of a sequence that is longer than [`LONGEST`].
     Begin(Kind, &'a [u8]),
     /// More of it.
@@ -165,7 +165,7 @@ impl Scan {
             };
             return Some(match kind {
                 None => Piece::Plain(piece),
-                Some(_) if !whole => Piece::Broken(piece),
+                Some(_) if !whole => Piece::Broken(kind.filter(|_| !long), piece),
                 Some(_) if long => Piece::End(piece),
                 Some(kind) => Piece::Whole(kind, piece),
             });
@@ -360,7 +360,7 @@ mod tests {
                     Piece::Whole(Kind::Dcs, bytes) => ('d', bytes),
                     Piece::Whole(Kind::Apc, bytes) => ('a', bytes),
                     Piece::Whole(Kind::Note, bytes) => ('n', bytes),
-                    Piece::Broken(bytes) => ('x', bytes),
+                    Piece::Broken(_, bytes) => ('x', bytes),
                     Piece::Begin(_, bytes) => ('l', bytes),
                     Piece::More(bytes) | Piece::End(bytes) => ('m', bytes),
                 };
