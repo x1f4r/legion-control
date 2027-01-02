@@ -350,15 +350,11 @@ browserTest(
       await page.goto(`${server.url}/?mock#/files/@favourites`, { waitUntil: 'domcontentloaded' });
       await page.locator('.list a.row.missing', { hasText: 'Films' }).waitFor();
 
-      // Mark pi unreachable and trigger a background fleet refresh via visibility resume WITHOUT
-      // clearing FilesTab's cached `exists: false` favourite state.
+      // Mark pi unreachable and have the fleet asked WITHOUT clearing FilesTab's cached
+      // `exists: false` favourite state. A network that is back asks also while a round is under way.
       await page.evaluate(() => {
         window.__LEGION_MOCK__.setMachineReachable('pi', false);
-        let vis = 'hidden';
-        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => vis });
-        document.dispatchEvent(new Event('visibilitychange'));
-        vis = 'visible';
-        document.dispatchEvent(new Event('visibilitychange'));
+        window.dispatchEvent(new Event('online'));
       });
       await page.locator('.list a.row.missing', { hasText: 'Films' }).waitFor({ state: 'detached' });
       await page.locator('.list a.row', { hasText: 'Films' }).waitFor();
