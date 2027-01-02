@@ -5,7 +5,7 @@ import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm
 import { Icon } from '../icons.js';
 import { canAskAgain, ConfirmButton, Empty, Loading, Notice, Output, ProgressBar, UnreadNotice, useAskAgain, useCutOff } from './common.js';
 import { FileName, FileNameList, FileNameSingle, PaneName } from './file-name.js';
-import { keepState, sayLate, useLastSaid } from './kept.js';
+import { failedTitle, keepState, sayLate, useLastSaid } from './kept.js';
 import { SplitView } from './split-view.js';
 import {
   combineActivity,
@@ -146,7 +146,7 @@ export function useAction(technical = false) {
     try {
       await act();
     } catch (err) {
-      if (hereRef.current) setFailure({ title: `${doing} did not work.`, error: err });
+      if (hereRef.current) setFailure({ title: failedTitle(doing, err), error: err });
       else sayLate(doing, err);
     }
   }

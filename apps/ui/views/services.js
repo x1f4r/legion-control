@@ -2,7 +2,7 @@
 
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Loading, Notice, UnreadNotice } from './common.js';
-import { keepState, sayLate } from './kept.js';
+import { failedTitle, keepState, sayLate } from './kept.js';
 import { plainErrorMessage } from '../lib/errors.js';
 import { callWithTimeout, isSilence, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { Menu, MoreButton } from './menu.js';
@@ -90,7 +90,7 @@ async function act({ link, on, technical, tool, svc }) {
     state = updated?.state;
   } catch (error) {
     const what = `${ACTIONS[tool].doing.replace('…', '')} ${nameOf(svc, technical)}`;
-    if (works.watched(on)) works.patch(on, { failure: { key, title: error?.unsure ? what : `${what} did not work.`, error } });
+    if (works.watched(on)) works.patch(on, { failure: { key, title: failedTitle(what, error), error } });
     else sayLate(`${what} on ${on}`, error);
   }
   // Also after a failure: a restart that failed can leave it stopped.

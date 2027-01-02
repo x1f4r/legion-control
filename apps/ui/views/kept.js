@@ -33,7 +33,8 @@ export function useSending() {
   const sent = useRef(null);
   useLayoutEffect(() => () => {
     isOpen.current = false;
-    if (sent.current) sayWhile(sent.current.doing, sent.current.answer.catch(() => {}));
+    // What closes its sheet itself, or is over in a moment, needs no word.
+    window.setTimeout(() => sent.current && sayWhile(sent.current.doing, sent.current.answer.catch(() => {})), 400);
   }, []);
   return {
     busy,
@@ -181,8 +182,11 @@ export function say(message, error = null, until = null) {
   window.dispatchEvent(new CustomEvent('legion:late', { detail: { message, error, until } }));
 }
 
-/** Says that something did not work, or that nobody knows (`unsure`). `doing` names it: "Updating tower". */
-export const sayLate = (doing, error) => say(error?.unsure ? `${doing}:` : `${doing} did not work.`, error);
+/** The title over why something failed. `doing` names it: "Updating tower". When nobody knows (`unsure`), it is only that. */
+export const failedTitle = (doing, error) => (error?.unsure ? doing : `${doing} did not work.`);
+
+/** Says the same at the edge of the window. */
+export const sayLate = (doing, error) => say(`${failedTitle(doing, error)}${error?.unsure ? ':' : ''}`, error);
 
 /** Says what goes on until `answer` is there. */
 export const sayWhile = (doing, answer) => say(`${doing}…`, null, answer);
