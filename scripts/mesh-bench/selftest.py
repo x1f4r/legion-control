@@ -93,10 +93,10 @@ def host_settings():
     return found
 
 
-def namespaces():
-    """Every namespace some process of this system is in."""
+def namespaces(processes=None):
+    """Every namespace that one of these processes, or any of this system, is in."""
     found = set()
-    for process in Path("/proc").glob("[0-9]*"):
+    for process in Path("/proc").glob("[0-9]*") if processes is None else processes:
         for kind in ("net", "mnt", "pid", "uts"):
             with contextlib.suppress(OSError):
                 found.add(os.readlink(process / "ns" / kind))
@@ -107,17 +107,19 @@ def groups(name):
     return list(GROUPS.glob(f"legion-probe-bench.{name}_*"))
 
 
-def busy(name):
-    """Whether the laptop of a network has something to do."""
-    with contextlib.suppress(OSError):
-        return any((group / "laptop" / "cgroup.procs").read_text().strip() for group in groups(name))
-    return False
+def members(name, machine="*"):
+    """The places in /proc of all that runs in a network, or on one machine of it."""
+    return [Path("/proc", number) for group in groups(name) for file in group.glob(f"{machine}/cgroup.procs") for number in read(file).split()]
+
+
+def namespaces_of(name):
+    """Those a network has made. A service of the system that begins at the same time may make some, too."""
+    return namespaces(members(name)) - namespaces([Path("/proc/self")])
 
 
 def of_laptop(name, file):
     """This file of /proc for each program that runs on the laptop of a network."""
-    numbers = [number for group in groups(name) for number in read(group / "laptop" / "cgroup.procs").split()]
-    return [text for text in (read(Path("/proc", number, file)) for number in numbers) if text]
+    return [text for text in (read(process / file) for process in members(name, "laptop")) if text]
 
 
 def in_laptop(name):
@@ -148,9 +150,8 @@ class Network:
         self.profile, self.machines = profile, machines
 
     def __enter__(self):
-        before = namespaces()
         need(NET, "up", self.profile, str(self.machines))
-        self.namespaces = namespaces() - before
+        self.namespaces = namespaces_of(self.profile)
         self.keeper = (STATE / self.profile / "keeper").read_text().strip()
         for name in need(NET, "exec", self.profile, "--root", "relay", "ls", "/run/netns").split():
             self.namespaces.add(f"net:[{need(NET, 'exec', self.profile, '--root', 'relay', 'stat', '-Lc', '%i', f'/run/netns/{name}').strip()}]")
@@ -738,10 +739,10 @@ def check_kills():
     before = namespaces()
     bench = subprocess.Popen([RUN, "wan", "ssh-shared", "RUNS=100000"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
     name = f"wan.{bench.pid}"
-    running = wait_until(lambda: busy(name), 20)
+    running = wait_until(lambda: members(name, "laptop"), 20)
     time.sleep(1)
     network = Network(name)
-    network.namespaces = namespaces() - before
+    network.namespaces = namespaces_of(name)
     check(running and len(network.namespaces) > 3, f"kill: a run is under way in {len(network.namespaces)} namespaces")
     bench.send_signal(signal.SIGKILL)
     bench.wait()
@@ -751,8 +752,8 @@ def check_kills():
 
     bench = subprocess.Popen([RUN, "wan", "ssh-shared", "RUNS=100000"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     network = Network(f"wan.{bench.pid}")
-    wait_until(lambda: busy(f"wan.{bench.pid}"), 20)
-    network.namespaces = namespaces() - before
+    wait_until(lambda: members(network.profile, "laptop"), 20)
+    network.namespaces = namespaces_of(network.profile)
     bench.send_signal(signal.SIGTERM)
     status = bench.wait(10)
     gone(network, "kill: a run that is told to stop")
@@ -766,7 +767,7 @@ def check_kills():
     # Of the fields after the name of a program, which can hold anything, the fifth is its terminal.
     terminals = set()
     wait_until(lambda: terminals.update(stat.rpartition(")")[2].split()[4] for stat in of_laptop(network.profile, "stat")) or terminals, 20)
-    network.namespaces = namespaces() - before
+    network.namespaces = namespaces_of(network.profile)
     check(terminals == {"0"}, f"kill: the programs of a run on a terminal have none themselves: {terminals}")
     os.write(terminal, b"\x03")
     with contextlib.suppress(OSError):
