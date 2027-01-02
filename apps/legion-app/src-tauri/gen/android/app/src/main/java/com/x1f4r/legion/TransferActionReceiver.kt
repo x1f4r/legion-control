@@ -14,12 +14,16 @@ class TransferActionReceiver : BroadcastReceiver() {
     if (intent.action == ACTION_RETRY_BATCH) {
       val batch = intent.getStringExtra(EXTRA_BATCH).orEmpty()
       if (batch.isEmpty()) return
-      TransferForegroundService.cancelBatchNotification(context, batch)
-      TransferBridge.sendEvent(JSONObject().apply {
+      val sent = TransferBridge.sendEvent(JSONObject().apply {
         put("event", "notification_action")
         put("action", "retry_batch")
         put("batch", batch)
       })
+      if (sent) {
+        TransferForegroundService.cancelBatchNotification(context, batch)
+      } else {
+        TransferForegroundService.askToOpenForBatch(context, batch)
+      }
       return
     }
     val actionName = when (intent.action) {
@@ -29,13 +33,16 @@ class TransferActionReceiver : BroadcastReceiver() {
       else -> return
     }
     val transferId = intent.getStringExtra(EXTRA_TRANSFER_ID).orEmpty()
-    TransferBridge.sendEvent(JSONObject().apply {
+    val sent = TransferBridge.sendEvent(JSONObject().apply {
       put("event", "notification_action")
       put("action", actionName)
       if (transferId.isNotEmpty()) {
         put("transferId", transferId)
       }
     })
+    if (!sent) {
+      TransferForegroundService.askToOpenForTransfers(context)
+    }
   }
 
   companion object {

@@ -31,6 +31,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.io.Writer
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -101,20 +102,32 @@ object TransferBridge {
     }
   }
 
-  fun sendEvent(payload: JSONObject) {
+  /**
+   * Tells Rust something it did not ask for. Returns false when it was not sent: there is no
+   * connection in a process Android started only for a notification's button.
+   */
+  fun sendEvent(payload: JSONObject): Boolean {
     val line = payload.toString() + "\n"
-    synchronized(writerLock) {
+    return synchronized(writerLock) {
       try {
-        writer?.write(line)
-        writer?.flush()
+        writeLine(writer, line)
       } catch (e: Exception) {
         if (BuildConfig.DEBUG) {
           Log.w(TAG, "Could not push event to Rust transfer bridge: ${e.message}")
         } else {
           Log.w(TAG, "Could not push event to Rust transfer bridge")
         }
+        false
       }
     }
+  }
+
+  /** Writes [line] to [out] at once. Returns false when there is nothing to write to. */
+  internal fun writeLine(out: Writer?, line: String): Boolean {
+    if (out == null) return false
+    out.write(line)
+    out.flush()
+    return true
   }
 
   fun isUnmeteredWifi(context: Context): Boolean {
@@ -257,8 +270,7 @@ object TransferBridge {
     val line = obj.toString() + "\n"
     synchronized(writerLock) {
       try {
-        writer?.write(line)
-        writer?.flush()
+        writeLine(writer, line)
       } catch (e: Exception) {
         if (BuildConfig.DEBUG) {
           Log.w(TAG, "Failed writing to Rust transfer bridge: ${e.message}")
