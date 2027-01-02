@@ -3935,7 +3935,7 @@ fn remove_one(
                 if legion_xfer::part_path(&path)
                     .is_ok_and(|part| grant.check_path(&part, Access::Write).is_ok())
                 {
-                    legion_xfer::remove_stale_part(state_dir, &path);
+                    legion_xfer::remove_recorded_part(state_dir, &path);
                 }
             })
             .map_err(|error| error.to_string())

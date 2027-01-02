@@ -2313,10 +2313,18 @@ fn a_deleted_file_takes_its_partial_file_along() {
     drop(held);
 
     fs::write(sub.join("f"), b"old").unwrap();
-    let report = ok(&transfer(&laptop, args, &[]));
+    let report = ok(&transfer(&laptop, args.clone(), &[]));
     assert_eq!(report["deleted"], 2, "{report}");
     assert_eq!(report["skipped"], json!([]), "{report}");
     assert!(!sub.exists());
+
+    // One that this node has no record of is somebody's file, whatever its name.
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("f"), b"old").unwrap();
+    fs::write(sub.join("f.legion-part"), b"mine").unwrap();
+    let report = ok(&transfer(&laptop, args, &[]));
+    assert_eq!(report["deleted"], 1, "{report}");
+    assert_eq!(names_in(&sub), ["f.legion-part"]);
 }
 
 #[cfg(feature = "move-between-places")]

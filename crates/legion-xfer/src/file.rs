@@ -1605,15 +1605,20 @@ pub fn part_path(target: &Path) -> Result<PathBuf> {
     })
 }
 
-/// Removes the partial file of a `target` that was replaced or removed, with its record in
-/// `state_dir`. One that a transfer is writing stays.
-pub fn remove_stale_part(state_dir: &Path, target: &Path) {
+/// Removes what an interrupted transfer to `target`, which is gone now, left beside it. Only a partial
+/// file that `state_dir` has a record of is known to be that: anybody can name a file like one. And it
+/// stays when a transfer is writing it.
+pub fn remove_recorded_part(state_dir: &Path, target: &Path) {
+    let record = part_meta_state_path(state_dir, target);
     if let Ok(partial) = part_path(target)
-        && fs::symlink_metadata(&partial).is_ok_and(|meta| meta.file_type().is_file())
+        && record.exists()
         && let Ok(Some(_lock)) = try_lock_state_file(&part_lock_state_path(state_dir, target))
+        && let Some(recorded) = read_partial_meta(&record)
+        && fs::symlink_metadata(&partial)
+            .is_ok_and(|meta| meta.file_type().is_file() && meta.len() <= recorded.size)
     {
         let _ = fs::remove_file(&partial);
-        let _ = fs::remove_file(part_meta_state_path(state_dir, target));
+        let _ = fs::remove_file(&record);
     }
 }
 
