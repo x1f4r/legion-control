@@ -16,6 +16,7 @@ import {
   isLook,
   joinNames,
   machineProblems,
+  makeSure,
   mergeHistory,
   nameFoundProjects,
   nameFromAddress,
@@ -25,6 +26,7 @@ import {
   principalRole,
   readCopies,
   readMachineEntry,
+  settleCopies,
   splitHits,
   summarizeCheckups,
   summarizeSync,
@@ -171,6 +173,36 @@ test('two different newer copies are left to the person, and lists are joined bo
   ]);
 });
 
+test('a copy that did not come is not sent on, and is named for everyone it was meant for', () => {
+  const before = syncOf({ studio: { 'policy.toml': 'changed_there' }, pi: { 'policy.toml': 'changed_here', 'favorites.toml': 'changed_here' } });
+  const said = readCopies({ direction: 'pull', node: 'tower', results: { studio: { 'policy.toml': { status: 'error', error: { code: 'denied', message: 'No.' } } } } });
+  assert.deepEqual(agreedSends(planSync(before), before, before, said), [{ machine: 'pi', documents: ['favorites.toml'] }]);
+  assert.deepEqual(settleCopies(said, before).map((r) => r.title), ['Roles from studio did not reach tower and pi']);
+  // Of the devices only the removals came, and nothing went on to pi.
+  const devices = syncOf({ studio: { 'devices.toml': 'changed_there' }, pi: {} });
+  const some = readCopies({ direction: 'pull', node: 'tower', results: { studio: { 'devices.toml': { status: 'partial' } } } });
+  assert.deepEqual(agreedSends(planSync(devices), devices, devices, some), []);
+  assert.deepEqual(settleCopies(some, devices).map((r) => r.title), ['Paired devices from studio did not all reach tower and pi']);
+
+  // Without an answer the next look decides, and where there is none, nobody knows.
+  const lost = readCopies({ direction: 'push', node: 'tower', results: { pi: { 'favorites.toml': { status: 'error', error: { code: 'timeout' } } } } });
+  assert.deepEqual(settleCopies(lost, syncOf({ pi: { 'policy.toml': 'changed_here' } })), []);
+  assert.deepEqual(settleCopies(lost, null).map((r) => r.title), ['Favourites from tower may not have reached pi']);
+});
+
+test('a lost answer is looked up, and only a refusal is believed at once', async () => {
+  const lost = async () => {
+    throw { code: 'timeout' };
+  };
+  const sure = (work, look) => makeSure('pi', work, look).catch((error) => error);
+  assert.equal(await sure(async () => 'made', lost), 'made');
+  assert.deepEqual(await sure(async () => Promise.reject({ code: 'denied' }), async () => true), { code: 'denied' });
+  assert.equal(await sure(lost, async () => 'found'), 'found');
+  // The reason stays: it can also be the machine's own, about another one it did not reach.
+  assert.deepEqual(await sure(lost, async () => false), { code: 'timeout' });
+  assert.equal((await sure(lost, lost)).unsure, true);
+});
+
 test('a machine that gets another name is told before and after, and only when something is sent', () => {
   const names = {
     pi: { status: 'name_mismatch', source: 'host', reported: 'raspberrypi' },
@@ -183,11 +215,12 @@ test('a machine that gets another name is told before and after, and only when s
   assert.deepEqual(describePlan(planSync(get), get), []);
   const said = readCopies({
     direction: 'push',
+    node: 'tower',
     results: { pi: { 'fleet.toml': { status: 'conflict' }, 'favorites.toml': { status: 'pushed' } } },
     node_names: { pi: { status: 'set', source: 'host', reported: 'raspberrypi', conflicts: [{ project: 'site', old_path: '/a' }] } },
   });
-  assert.deepEqual(said.map((r) => [Boolean(r.bad), r.title]), [
-    [true, 'Machines did not change on pi'],
+  assert.deepEqual(settleCopies(said, null).map((r) => [Boolean(r.bad), r.title]), [
+    [true, 'Machines from tower did not reach pi'],
     [false, 'raspberrypi is now called pi'],
   ]);
   assert.equal(said[1].hint, 'These still have the old name: site.');

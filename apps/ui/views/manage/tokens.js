@@ -1,11 +1,12 @@
 // Access tokens, which open Legion in a browser or over HTTP.
 
 import { html, useState } from '../../vendor/preact-htm.js';
-import { describeTokenExpiry, describeTokenRights } from '../../lib/manage.js';
+import { describeTokenExpiry, describeTokenRights, makeSure, principalRole } from '../../lib/manage.js';
 import { formatRelativeTime } from '../../lib/format.js';
 import { Choices, CopyButton, Notice, QrCode, Sheet } from '../common.js';
 import { OwnerSwitch } from '../connection-parts.js';
-import { readPrincipalRoles, withAccess } from './access.js';
+import { keepState, sayLate } from '../kept.js';
+import { describeUnread, usePolicies, withAccess } from './access.js';
 import { ChoiceList, FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, useRoles, Waiting } from './parts.js';
 
 const LASTS = [
@@ -14,12 +15,20 @@ const LASTS = [
   { value: '', label: 'Always' },
 ];
 
+/** The token that was just made, by who made it: nobody can read it again, so it waits until they put it away. */
+const fresh = keepState();
+
+/** Whether `machine` has a token called `name`. */
+const hasToken = async (link, machine, name) =>
+  (await link.call('token.list', {}, { on: machine })).tokens.some((t) => t.name === name);
+
 export function TokensScreen(props) {
   const { link, capsStore, snapshot, nodeInfo, tools, onRequestConfirm, onRegisterRefresh } = props;
   const machines = snapshot?.machines || [];
-  const { reads, reload, waiting, pending } = useFleetRead({ capsStore, machines, tool: 'token.list', onRegisterRefresh });
+  const { reads, reload, change, waiting, pending } = useFleetRead({ capsStore, machines, tool: 'token.list', onRegisterRefresh });
   const [adding, setAdding] = useState(false);
-  const [made, setMade] = useState(null);
+  const me = nodeInfo?.whoami?.principal;
+  const { made = null } = fresh.use(me, (state) => Boolean(state.made));
 
   if (waiting) return html`<div class="manage"><${Waiting}>Reading the tokens…<//></div>`;
 
@@ -35,10 +44,14 @@ export function TokensScreen(props) {
       title: `Remove ${token.name}?`,
       summary: `Every browser that uses it is signed out of ${machine}.`,
       confirmLabel: 'Remove',
-      async onConfirm() {
-        await link.call('token.remove', { name: token.name }, { on: machine });
-        await reload([machine]);
-      },
+      onConfirm: () =>
+        change(machine, () =>
+          makeSure(
+            machine,
+            () => link.call('token.remove', { name: token.name }, { on: machine }),
+            async () => !(await hasToken(link, machine, token.name)),
+          ),
+        ),
     });
   }
 
@@ -78,27 +91,31 @@ export function TokensScreen(props) {
         : null}
       <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload} />
       ${adding
-        ? html`<${TokenForm} link=${link} tools=${tools} places=${places} many=${machines.length > 1} node=${nodeInfo?.node}
+        ? html`<${TokenForm} link=${link} tools=${tools} places=${places} machines=${machines} node=${nodeInfo?.node}
             taken=${Object.fromEntries(groups.map((g) => [g.machine, g.tokens.map((t) => t.name)]))}
             onClose=${() => setAdding(false)}
             onDone=${(machine, token) => {
               setAdding(false);
-              setMade({ machine, ...token });
+              fresh.patch(me, { made: { machine, ...token } });
+              if (!fresh.watched(me)) sayLate(`${token.name} is made. Copy it under Access tokens.`);
               reload([machine]);
-            }} />`
+            }}
+            onFail=${(machine) => reload([machine])} />`
         : null}
-      ${made ? html`<${TokenSheet} made=${made} here=${link.kind === 'http' && made.machine === nodeInfo?.node} onClose=${() => setMade(null)} />` : null}
+      ${made ? html`<${TokenSheet} made=${made} here=${link.kind === 'http' && made.machine === nodeInfo?.node} onClose=${() => fresh.patch(me, { made: null })} />` : null}
     </div>
   `;
 }
 
-function TokenForm({ link, tools, places, many, node, taken, onClose, onDone }) {
+function TokenForm({ link, tools, places, machines, node, taken, onClose, onDone, onFail }) {
   const [machine, setMachine] = useState(places.includes(node) ? node : places[0]);
   const [name, setName] = useState('');
   const [lasts, setLasts] = useState('30');
   const [role, setRole] = useState(null);
   const [allowOwner, setAllowOwner] = useState(false);
   const { roles, options, error, readRoles } = useRoles({ link, machine, tools });
+  const { policies, unread, waiting } = usePolicies({ link, machines });
+  const many = machines.length > 1;
   const chosen = (roles || []).some((r) => r.name === role) ? role : roles?.[0]?.name || null;
   const strong = Boolean(roles?.find((r) => r.name === chosen)?.ownerStrength);
   const problem = (taken[machine] || []).includes(name) ? `${machine} already has a token called ${name}` : null;
@@ -107,8 +124,9 @@ function TokenForm({ link, tools, places, many, node, taken, onClose, onDone }) 
     <${FormSheet}
       title="Make a token"
       submit="Make it"
-      ready=${Boolean(name && chosen && !problem && (!strong || allowOwner))}
+      ready=${Boolean(name && chosen && !problem && !waiting && (!strong || allowOwner))}
       onClose=${onClose}
+      onFail=${() => onFail(machine)}
       onSubmit=${async () => {
         // The name as it is: another token's would share, or change, what that one may do.
         const principal = chosen === 'owner' ? 'owner' : `token:${name}`;
@@ -116,8 +134,15 @@ function TokenForm({ link, tools, places, many, node, taken, onClose, onDone }) 
         if (lasts) args.expires_days = Number(lasts);
         if (strong) args.allow_owner = true;
         const used = (m) => ({ code: 'conflict', message: `${name} was used on ${m} before, with other rights.`, hint: 'Choose another name.', machine: m });
-        for (const [m, has] of await readPrincipalRoles(link, chosen === 'owner' ? [] : places, principal)) if (has !== chosen) throw used(m);
-        const made = await withAccess({ link, machine, principal, role: chosen, taken: used(machine) }, () => link.call('token.add', args, { on: machine }));
+        for (const [m, text] of chosen === 'owner' ? [] : policies) if (![null, chosen].includes(principalRole(text, principal))) throw used(m);
+        const made = await withAccess({ link, machine, principal, role: chosen, taken: used(machine) }, () =>
+          makeSure(
+            machine,
+            () => link.call('token.add', args, { on: machine }),
+            async () => (await hasToken(link, machine, name)) && {},
+          ),
+        );
+        if (!made.token) throw { code: 'failed', message: `${name} was made on ${machine}, but the token itself did not arrive. Remove it and make another one.`, hint: null, machine, unsure: true };
         onDone(machine, made);
       }}
     >
@@ -142,6 +167,7 @@ function TokenForm({ link, tools, places, many, node, taken, onClose, onDone }) 
                 setAllowOwner(false);
               }} />
               ${strong ? html`<${OwnerSwitch} checked=${allowOwner} onChange=${setAllowOwner} />` : null}
+              ${chosen !== 'owner' && unread.length ? html`<p class="hint">${describeUnread(unread, 'this name')}</p>` : null}
             `
           : html`<${Waiting}>Reading the roles…<//>`}
     <//>

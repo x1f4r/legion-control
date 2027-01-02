@@ -38,7 +38,7 @@ export function keepState() {
   };
 }
 
-/** Says at the edge of the window how something ended that no screen shows any more. */
+/** Says at the edge of the window how something ended that no screen shows any more (`unsure`: nobody knows). */
 export function sayLate(title, error = null) {
-  window.dispatchEvent(new CustomEvent('legion:late', { detail: { title, error } }));
+  window.dispatchEvent(new CustomEvent('legion:late', { detail: { title: error?.unsure ? '' : title, error } }));
 }

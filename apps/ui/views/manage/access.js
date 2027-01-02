@@ -1,24 +1,49 @@
 // Giving something else a way into Legion with a role of its own: a principal in policy.toml.
 
-import { principalRole, withPrincipalRole } from '../../lib/manage.js';
+import { useEffect, useState } from '../../vendor/preact-htm.js';
+import { plainErrorMessage } from '../../lib/errors.js';
+import { joinNames, makeSure, principalRole, withPrincipalRole } from '../../lib/manage.js';
 
 const readPolicy = (link, machine) => link.call('config.read', { document: 'policy.toml' }, { on: machine });
 
+/** How long anyone waits for the roles of a machine that is not the one this is about. */
+const PATIENCE_MS = 3000;
+
 /**
- * The role `principal` has by machine, where policy.toml names it and could be read. One machine
- * asks another one under the same name, so what it may do there is up to that one's roles.
+ * What policy.toml says on each of `machines`, to look up what a name may do there: one machine asks
+ * another one under the same name. `policies` has null for one that is off or did not say, `unread`
+ * names these and the ones that take too long, and `waiting` ends with the patience.
  */
-export async function readPrincipalRoles(link, machines, principal) {
-  const roles = await Promise.all(
-    machines.map((m) => readPolicy(link, m).then((read) => principalRole(read?.content, principal), () => null)),
-  );
-  return new Map(machines.map((m, i) => [m, roles[i]]).filter(([, role]) => role !== null));
+export function usePolicies({ link, machines }) {
+  const [policies, setPolicies] = useState(() => new Map(machines.filter((m) => !m.reachable).map((m) => [m.name, null])));
+  const [late, setLate] = useState(false);
+  useEffect(() => {
+    let live = true;
+    const put = (name, text) => live && setPolicies((was) => new Map(was).set(name, text));
+    for (const { name } of machines.filter((m) => m.reachable)) {
+      readPolicy(link, name).then((read) => put(name, read?.content || ''), () => put(name, null));
+    }
+    const timer = setTimeout(() => setLate(true), PATIENCE_MS);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [link]);
+  const open = machines.map((m) => m.name).filter((name) => !policies.has(name));
+  return {
+    policies,
+    unread: [...[...policies].filter(([, text]) => text === null).map(([name]) => name), ...(late ? open : [])],
+    waiting: !late && open.length > 0,
+  };
 }
+
+/** The line about the machines that did not say what `who` may do there. */
+export const describeUnread = (unread, who) => unread.length > 0 && `${joinNames(unread)} did not say what ${who} may do there.`;
 
 /**
  * Makes sure `principal` has `role` on `machine`, then does `work`, which needs it to be there, and
- * takes the role back when that fails. `was` is the role the person was told it has so far: whoever
- * has another one already is not changed.
+ * takes the role back when that was not done. `was` is the role the person was told it has so far:
+ * whoever has another one already is not changed.
  */
 export async function withAccess({ link, machine, principal, role, was = null, taken }, work) {
   if (principal === 'owner') return work();
@@ -35,14 +60,26 @@ export async function withAccess({ link, machine, principal, role, was = null, t
     };
   }
   if (content === read?.content) return work();
-  const write = (text, guard) => link.call('config.write', { document: 'policy.toml', content: text, ...guard }, { on: machine });
-  const guard = read?.exists === false ? { expect_absent: true } : read?.hash ? { expect_hash: read.hash } : {};
-  const written = await write(content, guard);
+  // `guard`: only as long as nobody else changed it.
+  const write = (text, guard) =>
+    makeSure(
+      machine,
+      () => link.call('config.write', { document: 'policy.toml', content: text, ...guard }, { on: machine }),
+      async () => {
+        const now = await readPolicy(link, machine);
+        return now?.content === text && now;
+      },
+    );
+  const written = await write(content, read?.exists === false ? { expect_absent: true } : { expect_hash: read?.hash });
   try {
     return await work();
   } catch (error) {
-    // Only as long as nobody else changed it, and without hiding why the work failed.
-    if (written?.hash) await write(read?.content || '', { expect_hash: written.hash }).catch(() => {});
+    // What may have been done after all needs its role.
+    if (error?.unsure) throw error;
+    await write(read?.content || '', { expect_hash: written.hash }).catch(() => {
+      const message = `${plainErrorMessage(error)} What it may do on ${machine} stays as you chose it.`;
+      throw { code: 'failed', message, hint: null, machine };
+    });
     throw error;
   }
 }

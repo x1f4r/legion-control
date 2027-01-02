@@ -52,6 +52,29 @@ export function unexplainedFailures(machines = [], reads = new Map()) {
   return [...failures.values()];
 }
 
+// ── An answer that was lost ─────────────────────────────────────────────────────────────────
+
+/** Whether `error` leaves open what came of a call: it may have arrived, and its answer did not. */
+export const isLost = (error) => ['timeout', 'unreachable'].includes(error?.code) && error.details?.sent !== false;
+
+/**
+ * Does `work` on `machine`. When its answer is lost, `look` says what came of it: what it finds stands
+ * for the answer, false means it was not done, and when it throws nobody can say: the error is `unsure`.
+ */
+export async function makeSure(machine, work, look) {
+  try {
+    return await work();
+  } catch (error) {
+    if (!isLost(error)) throw error;
+    const found = await look(error).catch(() => {
+      const message = `${machine} stopped answering, so it is not known whether that worked.`;
+      throw { code: 'failed', message, hint: null, machine, unsure: true };
+    });
+    if (found) return found;
+    throw error;
+  }
+}
+
 // ── Check-up (meta.doctor) ──────────────────────────────────────────────────────────────────
 
 const CHECK_TITLES = {
@@ -281,11 +304,17 @@ export function planSync(sum) {
 }
 
 /**
- * What of a plan is sent, as `{ machine, documents }`, once its first half came here and everything
- * was compared again (`now`). What turned up since, and a machine that would get a name nobody was
- * told about, waits for the next time.
+ * What of a plan is sent, as `{ machine, documents }`, once its first half came here (`said`) and
+ * everything was compared again (`now`). A copy made from one that did not come would be another one
+ * than was agreed to, so it is not sent, and what failed says so. What turned up since, and a machine
+ * that would get a name nobody was told about, waits for the next time.
  */
-export function agreedSends(plan, before, now) {
+export function agreedSends(plan, before, now, said = []) {
+  for (const failed of said.filter((r) => r.bad && r.document)) {
+    const rests = (c) => c.document === failed.document && c.from.includes(failed.from);
+    failed.on = [...new Set([...failed.on, ...plan.filter(rests).map((c) => c.to)])];
+    plan = plan.filter((c) => !rests(c));
+  }
   return now.machines
     .filter(({ machine }) => !now.renames[machine] || now.renames[machine] === before.renames[machine])
     .map(({ machine, rows }) => ({
@@ -349,26 +378,26 @@ export function syncArgs(machine, documents, move, { force = false } = {}) {
   return force ? { ...args, force: true } : args;
 }
 
+/** A copy of `document` from one machine that did not get to those in `on`. */
+export function failedCopy(document, from, on, error) {
+  return { bad: true, document, from, on: [on], error };
+}
+
 /**
- * What a push or pull has to say, as `{ bad, document, title, error, hint }`: copies and names that did not go
- * through, machines with a new name, and warnings.
+ * What a push or pull has to say: copies that did not get there (see `failedCopy`), and as
+ * `{ bad, title, error, hint }` names, machines with a new name, and warnings.
  */
 export function readCopies(result) {
   const out = [];
   for (const [machine, documents] of Object.entries(result?.results || {})) {
+    const [from, on] = result.direction === 'pull' ? [machine, result.node] : [result.node, machine];
     for (const [document, outcome] of Object.entries(documents || {})) {
-      const title = documentTitle(document);
-      const on = result.direction === 'pull' ? result.node : machine;
       if (!['pushed', 'pulled', 'same'].includes(outcome?.status)) {
         const message = outcome?.status === 'conflict' ? 'It changed on both machines.' : outcome?.detail;
-        out.push({
-          bad: true,
-          document,
-          title: outcome?.status === 'partial' ? `${title}: only the removals reached ${on}` : `${title} did not change on ${on}`,
-          error: outcome?.error || { code: 'failed', message: message || 'It could not be copied.', machine },
-        });
+        const error = outcome?.error || { code: 'failed', message: message || 'It could not be copied.', machine };
+        out.push({ ...failedCopy(document, from, on, error), partly: outcome?.status === 'partial' });
       } else if (outcome.warnings?.length) {
-        out.push({ title: `${title} on ${on}`, hint: outcome.warnings.join(' ') });
+        out.push({ title: `${documentTitle(document)} on ${on}`, hint: outcome.warnings.join(' ') });
       }
     }
   }
@@ -389,6 +418,26 @@ export function readCopies(result) {
     }
   }
   return out;
+}
+
+/**
+ * What `said` comes to once everything was compared again (`now`, or null when that failed): a copy
+ * that is there after all did not fail, and one nobody could ask about may be there.
+ */
+export function settleCopies(said, now) {
+  const isKnown = (machine) => Boolean(now) && !now.unreachable.includes(machine);
+  /** Whether nothing of `document` is left to copy this way between this machine and `machine`. */
+  const isDone = (machine, document, move) =>
+    isKnown(machine) &&
+    [undefined, move].includes(now.machines.find((m) => m.machine === machine)?.rows.find((r) => r.document === document)?.move);
+  return said.flatMap((r) => {
+    if (!r.document) return [r];
+    const on = r.on.filter((m) => !isDone(r.from, r.document, 'send') || !isDone(m, r.document, 'get'));
+    if (!on.length) return [];
+    const open = isLost(r.error) && ![r.from, ...on].every(isKnown);
+    const what = `${documentTitle(r.document)} from ${r.from}`;
+    return [{ ...r, title: `${what} ${open ? 'may not have reached' : r.partly ? 'did not all reach' : 'did not reach'} ${joinNames(on)}` }];
+  });
 }
 
 // ── Machines of the fleet (fleet.add) ───────────────────────────────────────────────────────

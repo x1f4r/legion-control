@@ -3,7 +3,7 @@
 
 import { html, useEffect, useState } from '../../vendor/preact-htm.js';
 import { plainErrorMessage } from '../../lib/errors.js';
-import { agreedSends, describePlan, describeRename, joinNames, planRow, planSync, readCopies, summarizeSync, syncArgs } from '../../lib/manage.js';
+import { agreedSends, describePlan, describeRename, failedCopy, isLost, joinNames, planRow, planSync, readCopies, settleCopies, summarizeSync, syncArgs } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
 import { Lines, Outcome } from '../connection-parts.js';
 import { keepState, sayLate } from '../kept.js';
@@ -29,59 +29,71 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
     if (mine === looks) put({ sum: next });
     return next;
   }
-  /** Does `work`, which returns what its copies said, and looks again. One thing at a time. */
+  /** Does `work`, which puts what its copies say in the list it gets, and looks again. One thing at a time. */
   async function act(id, work) {
     const { busy: before } = works.get(node);
     if (before && (before !== 'look' || id === 'look')) return;
     put({ busy: id, error: null, said: [] });
-    let results = [];
+    const copies = [];
     let broke = null;
     try {
-      results = await work();
+      await work(copies);
     } catch (err) {
       broke = err;
     }
-    const why = broke || results.find((r) => r.bad)?.error;
-    if (why && !works.watched(node)) sayLate('The settings were not made the same.', why);
-    await look().catch((err) => {
+    const now = await look().catch((err) => {
       broke = broke || err;
+      return null;
     });
+    const results = settleCopies(copies, now);
+    const why = broke || results.find((r) => r.bad)?.error;
+    if (why && id !== 'look' && !works.watched(node)) sayLate(now ? 'The settings were not made the same.' : 'It is not known whether the settings are the same now.', why);
     // A look that was under way when something else began has nothing more to say.
     if (works.get(node).busy === id) put({ busy: null, error: broke, said: results });
     if (id !== 'look') onRefreshFleet?.();
   }
-  const refresh = () => act('look', () => []);
+  const refresh = () => act('look', () => {});
   useEffect(() => {
     refresh();
   }, [link, node]);
   useEffect(() => onRegisterRefresh?.(refresh), [onRegisterRefresh, link, node]);
 
-  /** Roles go first and alone: a device that comes in adds itself to them, and both copies would differ. */
-  async function copy(machine, documents, move, options) {
-    const said = [];
-    for (const roles of [true, false]) {
-      const part = documents.filter((d) => (d === 'policy.toml') === roles);
-      if (part.length) said.push(...readCopies(await link.call('fleet.sync', syncArgs(machine, part, move, options), { on: node })));
+  /** One copy. Without an answer nobody knows, so every document counts as not copied until the next look. */
+  async function copy(copies, machine, documents, move, options) {
+    if (!documents.length) return;
+    try {
+      copies.push(...readCopies(await link.call('fleet.sync', syncArgs(machine, documents, move, options), { on: node })));
+    } catch (error) {
+      if (!isLost(error)) throw error;
+      const [from, on] = move === 'get' ? [machine, sum.here] : [sum.here, machine];
+      copies.push(...documents.map((document) => failedCopy(document, from, on, error)));
     }
-    return said;
+  }
+
+  /**
+   * Roles go before all else: a device that comes in adds itself to them, and both copies would differ.
+   * Where the roles did not get through, no device is let in under the old ones.
+   */
+  async function copyAll(copies, steps, move) {
+    for (const { machine, documents } of steps) await copy(copies, machine, documents.filter((d) => d === 'policy.toml'), move);
+    for (const { machine, documents } of steps) {
+      const [from, on] = move === 'get' ? [machine, sum.here] : [sum.here, machine];
+      const isHeld = (d) => d === 'devices.toml' && copies.some((c) => c.document === 'policy.toml' && c.on.includes(on));
+      await copy(copies, machine, documents.filter((d) => d !== 'policy.toml' && !isHeld(d)), move);
+      copies.push(...documents.filter(isHeld).map((d) => failedCopy(d, from, on, { code: 'failed', message: 'The roles have to be there first.' })));
+    }
   }
 
   /** Newer copies come here first, so what is sent on is the newest of each. */
-  async function carryOut(plan) {
-    const results = [];
+  async function carryOut(plan, copies) {
     const gets = plan.filter((c) => c.to === sum.here);
-    for (const machine of new Set(gets.flatMap((c) => c.from))) {
-      results.push(...(await copy(machine, gets.filter((c) => c.from.includes(machine)).map((c) => c.document), 'get')));
-    }
-    if (plan.length === gets.length) return results;
-    for (const { machine, documents } of agreedSends(plan, sum, await look())) {
-      results.push(...(await copy(machine, documents, 'send')));
-    }
-    return results;
+    const sources = [...new Set(gets.flatMap((c) => c.from))];
+    await copyAll(copies, sources.map((machine) => ({ machine, documents: gets.filter((c) => c.from.includes(machine)).map((c) => c.document) })), 'get');
+    if (plan.length > gets.length) await copyAll(copies, agreedSends(plan, sum, await look(), copies), 'send');
   }
 
   function ask(id, title, label, plan) {
-    const work = () => act(id, () => carryOut(plan));
+    const work = () => act(id, (copies) => carryOut(plan, copies));
     const lines = describePlan(plan, sum);
     if (!lines.length) return work();
     return onRequestConfirm({ title, summary: html`<${Lines} of=${lines} />`, confirmLabel: label, danger: false, onConfirm: work });
@@ -92,7 +104,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
   }
   function keep(machine, row, move) {
     setChoosing(null);
-    act(`${machine}:${row.document}`, () => copy(machine, [row.document], move, { force: true }));
+    act(`${machine}:${row.document}`, (copies) => copy(copies, machine, [row.document], move, { force: true }));
   }
 
   if (!sum && !error) return html`<div class="manage"><${Waiting}>Comparing…<//></div>`;

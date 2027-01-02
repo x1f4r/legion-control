@@ -2,7 +2,7 @@
 // and wake address are changed, and where it leaves the fleet.
 
 import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
-import { canJoinFleet, machineProblems, nameFromAddress, readMachineEntry, toMachineName } from '../../lib/manage.js';
+import { canJoinFleet, machineProblems, makeSure, nameFromAddress, readMachineEntry, toMachineName } from '../../lib/manage.js';
 import { leaveScreen } from '../../lib/history.js';
 import { routeHref } from '../../lib/route.js';
 import { Notice, Sheet } from '../common.js';
@@ -74,8 +74,16 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
     setForm({ machine: null, entry: null, name, address });
   }
 
+  /** Calls `tool` for a machine. When the answer is lost, `isDone` reads it from the list. */
+  const change = (tool, args, isDone) =>
+    makeSure(
+      node,
+      () => link.call(tool, args, { on: node }),
+      async () => isDone((await link.call('fleet.list', {}, { on: node })).machines.find((m) => m.name === args.name)),
+    );
+
   async function join(args) {
-    await link.call('fleet.add', args, { on: node });
+    await change('fleet.add', args, (m) => addressOf(m) === args.ssh && (m.mac || '') === (args.mac || ''));
     if (!alive.current) return;
     setForm(null);
     setJoining(args.name);
@@ -95,7 +103,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
       summary: `${node} no longer lists it. ${taken.length > 2 ? 'Your other machines do until you share settings. ' : ''}Nothing on ${name} is deleted, and it can be added again.`,
       confirmLabel: 'Remove',
       async onConfirm() {
-        await link.call('fleet.remove', { name }, { on: node });
+        await change('fleet.remove', { name }, (m) => !m);
         setForm(null);
         load();
         onRefreshFleet?.();
@@ -192,10 +200,15 @@ function describeEntry(m) {
   return targets.filter(Boolean).join(', ');
 }
 
+/** The one address of a machine that is reached over SSH, or ''. */
+function addressOf(machine) {
+  const first = machine?.systems?.[0]?.target;
+  return typeof first === 'string' ? first : '';
+}
+
 function MachineForm({ form, taken, mayAdd, onRemove, onClose, onSave }) {
   const { machine, entry } = form;
-  const first = machine?.systems?.[0]?.target;
-  const wasAddress = machine ? (typeof first === 'string' ? first : '') : form.address;
+  const wasAddress = machine ? addressOf(machine) : form.address;
   const [address, setAddress] = useState(wasAddress || '');
   const [name, setName] = useState(machine?.name || form.name || '');
   const [named, setNamed] = useState(Boolean(machine || form.name));
@@ -258,11 +271,12 @@ function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
       sayLate(next.tried ? `Legion was not installed on ${name}.` : `${name} is added but does not answer.`, next.error);
     }
   }
+  const probe = async () =>
+    (await link.call('fleet.ping', { machines: [name], timeout_s: 15 }, { on: node }))?.results?.[0];
   async function ping() {
     put({ phase: 'ping' });
     try {
-      const result = await link.call('fleet.ping', { machines: [name], timeout_s: 15 }, { on: node });
-      const answer = (result?.results || [])[0];
+      const answer = await probe();
       put(answer?.reachable ? { phase: 'ready', version: answer.version } : { phase: 'silent', error: answer?.error });
     } catch (error) {
       put({ phase: 'silent', error });
@@ -271,7 +285,10 @@ function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
   async function install() {
     put({ phase: 'install' });
     try {
-      const result = await link.call('fleet.install', { machine: name }, { on: node });
+      const result = await makeSure(node, () => link.call('fleet.install', { machine: name }, { on: node }), async () => {
+        const answer = await probe();
+        return answer?.reachable && { installed_version: answer.version };
+      });
       put({ phase: 'ready', version: result?.installed_version, note: result?.note, problems: result?.problems || [] });
     } catch (error) {
       put({ phase: 'silent', error, tried: true });

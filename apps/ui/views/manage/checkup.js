@@ -1,7 +1,7 @@
 // Check-up: what needs a look on every machine, with the repair where Legion knows one.
 
 import { html, useEffect } from '../../vendor/preact-htm.js';
-import { checkAction, checkLevel, checkTitle, joinNames, summarizeCheckups } from '../../lib/manage.js';
+import { checkAction, checkLevel, checkTitle, joinNames, makeSure, summarizeCheckups } from '../../lib/manage.js';
 import { routeHref } from '../../lib/route.js';
 import { CodeText, Notice } from '../common.js';
 import { keepState, sayLate } from '../kept.js';
@@ -35,7 +35,13 @@ export function CheckupScreen(props) {
       repairs.patch(HERE, { fixing: { machine, id }, failed: null });
       let failure = null;
       try {
-        await link.call(action.tool, action.args, { on: machine });
+        await makeSure(machine, () => link.call(action.tool, action.args, { on: machine }), async (error) => {
+          const { checks } = await link.call('meta.doctor', { quick: true }, { on: machine });
+          const left = checks.some((c) => `${machine}:${c.id || c.name}` === id && checkLevel(c) !== 'ok');
+          // The old version can still be the one that runs, unless its download took too long.
+          if (left && action.tool === 'meta.update' && error.code !== 'timeout') throw left;
+          return !left;
+        });
       } catch (error) {
         failure = { id, error };
         if (!repairs.watched(HERE)) sayLate(`${checkTitle(check)} on ${machine} was not repaired.`, error);

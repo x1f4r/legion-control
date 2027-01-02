@@ -19,7 +19,7 @@ import { InvitePage } from './invite.js';
 import { sayLate } from './kept.js';
 import { PairFlow, usePairing } from './pair-flow.js';
 import { PairingAccess } from './start.js';
-import { describePlan, joinNames, planRow, readCopies, summarizeSync, syncArgs } from '../lib/manage.js';
+import { describePlan, joinNames, makeSure, planRow, readCopies, summarizeSync, syncArgs } from '../lib/manage.js';
 import { describePlainPermissions } from '../lib/activity.js';
 import { formatRelativeTime } from '../lib/format.js';
 import { goUp } from '../lib/history.js';
@@ -398,7 +398,7 @@ function DevicePage({
   const [allowOwner, setAllowOwner] = useState(false);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState(null);
-  const [missed, setMissed] = useState([]);
+  const [missed, setMissed] = useState('');
   const shown = useRef(true);
   useEffect(() => () => {
     shown.current = false;
@@ -447,30 +447,44 @@ function DevicePage({
 
   const isStrong = (name) => name === 'owner' || Boolean(roles.find((r) => r.name === name)?.ownerStrength);
   const maybeStrong = isStrong(onFile) || ![NO_ACCESS, ...roles].some((r) => r.name === onFile);
+  /** The device as it is on file now, if it still is. */
+  const lookUp = async () => {
+    const { devices = [] } = await link.call('device.list', {}, { on: node || undefined });
+    return devices.find((d) => (device.id ? d.id === device.id : d.fingerprint === device.fingerprint));
+  };
   async function run(what, args) {
     setBusy(what);
     setError(null);
-    setMissed([]);
+    setMissed('');
     try {
-      const result = await link.call('device.set', args, { on: node || undefined });
-      if (args.role) setMissed(missedByFleet(result));
+      const result = await makeSure(node, () => link.call('device.set', args, { on: node || undefined }), async () => {
+        const now = await lookUp();
+        const isDone =
+          now && (!args.role || now.role === args.role) && (!args.rename || now.name !== device.name) && (!args.confirm || !now.quarantined);
+        return isDone && { ...now, unsaid: true };
+      });
+      const names = !args.role ? [] : result.unsaid ? others.map((m) => m.name) : missedByFleet(result);
+      const text = names.length ? `${joinNames(names)} ${result.unsaid ? 'may not have got this' : 'did not get this yet'}` : '';
+      if (shown.current) setMissed(text);
+      else if (text) sayLate(`${result.name} was changed on ${node}. ${text}.`);
       await onChanged();
       // One without an id is found by its name, which is another now.
-      if (args.rename && !device.id && shown.current) window.location.replace(subHref('incoming', args.rename));
+      if (args.rename && !device.id && shown.current) window.location.replace(subHref('incoming', result.name));
     } catch (err) {
       if (shown.current) setError(err);
       else sayLate(`${device.name} was not changed.`, err);
+      onChanged();
     } finally {
       setBusy('');
     }
   }
 
   function askRemove() {
-    const alone = device.local_only || device.foreign;
+    const alone = device.local_only || device.foreign || device.unconfirmed;
     const now = device.unconfirmed
       ? 'It never finished pairing.'
       : `It loses access to ${alone ? node : 'your machines'}.`;
-    const off = alone || device.unconfirmed ? [] : others.filter((m) => !m.reachable && !m.asking).map((m) => m.name);
+    const off = alone ? [] : others.filter((m) => !m.reachable && !m.asking).map((m) => m.name);
     const more = [
       off.length ? `${joinNames(off)} ${off.length === 1 ? 'is' : 'are'} off and will let it in until settings are shared.` : '',
       isStrong(device.role) ? 'Devices it let in keep their access.' : '',
@@ -484,10 +498,20 @@ function DevicePage({
       async onConfirm() {
         setBusy('remove');
         try {
-          const res = await link.call('device.remove', buildDeviceRemoveArgs(device), {
-            on: node || undefined,
-          });
-          return onRemoved(formatDeviceRemovedNotice(device, res));
+          const res = await makeSure(
+            node,
+            () => link.call('device.remove', buildDeviceRemoveArgs(device), { on: node || undefined }),
+            async () => !(await lookUp()) && { unsaid: true },
+          );
+          const unsaid = res?.unsaid && !alone && others.length > 0;
+          return onRemoved(
+            unsaid
+              ? `${device.name} was removed here, but ${joinNames(others.map((m) => m.name))} may still let it in until settings are shared.`
+              : formatDeviceRemovedNotice(device, res),
+          );
+        } catch (err) {
+          onChanged();
+          throw err;
         } finally {
           setBusy('');
         }
@@ -498,8 +522,8 @@ function DevicePage({
   return html`
     <div class="settings-page">
       <${Outcome} of=${error}><${Notice} error=${error} /><//>
-      <${Outcome} of=${missed[0]}>
-        <${Notice} title=${`${joinNames(missed)} did not get this yet`} hint="It has its old access there until settings are shared." kind="" />
+      <${Outcome} of=${missed}>
+        <${Notice} title=${missed} hint="There it has its old access until settings are shared." kind="" />
       <//>
       ${state.explain
         ? html`
@@ -834,7 +858,13 @@ export function ConnectionsPage({
         onConfirm: async () => {
           let shared = false;
           await attempt(late, async () => {
-            const said = readCopies(await sync(syncArgs(to, [document], 'send')));
+            const sent = await makeSure(from, () => sync(syncArgs(to, [document], 'send')), async () => {
+              const now = summarizeSync(await sync({ direction: 'status', machines: [to] }));
+              if (now.unreachable.includes(to)) throw null;
+              // Devices that only the other one knows are not sent, and stay a difference.
+              return !now.machines.some((m) => m.rows.some((r) => r.document === document && r.move !== 'get')) && {};
+            });
+            const said = readCopies(sent);
             const failed = said.find((r) => r.bad && r.document);
             if (failed) throw failed.error;
             setNotice([`${from} shared its device list with ${to}.`, ...said.flatMap((r) => [`${r.title}.`, r.hint || r.error?.message])].filter(Boolean).join(' '));
@@ -957,8 +987,9 @@ export function ConnectionsPage({
         onRequestConfirm=${onRequestConfirm}
         onChanged=${loadIncoming}
         onRemoved=${(text) => {
-          setNotice(text || null);
           loadIncoming();
+          if (hereRef.current !== here) return text && sayLate(text);
+          setNotice(text || null);
           return goToList;
         }}
       />
@@ -1075,12 +1106,14 @@ export function ConnectionsPage({
                                     aria-label=${`Cancel the invite for ${inviteName(inv)}`}
                                     onClick=${() =>
                                       attempt(`The invite for ${inviteName(inv)} still works.`, async () => {
-                                        await link.call(
-                                          'device.remove',
-                                          { id: inv.id, ...(inv.foreign ? { foreign: true } : {}) },
-                                          { on: node || undefined },
-                                        );
-                                        await loadIncoming();
+                                        await makeSure(
+                                          node,
+                                          () => link.call('device.remove', buildDeviceRemoveArgs(inv), { on: node || undefined }),
+                                          async () => {
+                                            const { invites: now = [] } = await link.call('device.list', {}, { on: node || undefined });
+                                            return !now.some((other) => other.id === inv.id);
+                                          },
+                                        ).finally(loadIncoming);
                                       })}
                                   >
                                     Cancel

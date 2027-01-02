@@ -1,7 +1,7 @@
 // Your tools: commands saved under a name, which every door of Legion can then run.
 
 import { html, useRef, useState } from '../../vendor/preact-htm.js';
-import { buildToolDefinition, parseAsks, toCommandLine, toolDisplayName, toToolName } from '../../lib/manage.js';
+import { buildToolDefinition, makeSure, parseAsks, toCommandLine, toolDisplayName, toToolName } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
 import { ToolDetail } from '../tools.js';
 import { ChoiceList, FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
@@ -16,10 +16,23 @@ const EFFECTS = [
   { value: 'admin', label: 'Changes Legion itself', detail: 'Only for owners' },
 ];
 
+/** What `machine` has saved as `name`, or null. */
+const readTool = (link, machine, name) =>
+  link.call('ext.show', { name }, { on: machine }).catch((error) => {
+    if (error?.code !== 'not_found') throw error;
+    return null;
+  });
+
+/** Whether `tool` says what `args` of ext.define ask for. */
+const isSaved = (tool, args) =>
+  Boolean(tool) &&
+  ['description', 'effect', 'cmd', 'run'].every((key) => JSON.stringify(tool[key]) === JSON.stringify(args[key])) &&
+  JSON.stringify(Object.keys(tool.params || {}).sort()) === JSON.stringify(Object.keys(args.params || {}).sort());
+
 export function CustomToolsScreen(props) {
   const { link, capsStore, snapshot, nodeInfo, technical, onRequestConfirm, onEnsureAwake, onRegisterRefresh } = props;
   const machines = snapshot?.machines || [];
-  const { reads, reload, waiting, pending } = useFleetRead({ capsStore, machines, tool: 'ext.list', onRegisterRefresh });
+  const { reads, reload, change, waiting, pending } = useFleetRead({ capsStore, machines, tool: 'ext.list', onRegisterRefresh });
   const [editing, setEditing] = useState(null);
   const [running, setRunning] = useState(null);
   const [working, setWorking] = useState(false);
@@ -58,10 +71,6 @@ export function CustomToolsScreen(props) {
       const shown = await link.call('ext.show', { name }, { on: machine });
       return () => setEditing({ machine, shown });
     });
-  async function changed(machine) {
-    capsStore.invalidate(machine);
-    await reload([machine]);
-  }
 
   return html`
     <div class="manage">
@@ -143,22 +152,27 @@ export function CustomToolsScreen(props) {
                       : `It is gone from ${editing.machine}.`,
                     confirmLabel: 'Remove',
                     async onConfirm() {
-                      await link.call('ext.remove', { name: editing.shown.name }, { on: editing.machine });
+                      const { machine, shown: { name } } = editing;
+                      await change(machine, () =>
+                        makeSure(machine, () => link.call('ext.remove', { name }, { on: machine }), async () => !(await readTool(link, machine, name))),
+                      );
+                      capsStore.invalidate(machine);
                       setEditing(null);
-                      await changed(editing.machine);
                     },
                   })
               : null}
+            onFail=${(machine) => reload([machine])}
             onDone=${async (machine) => {
               setEditing(null);
-              await changed(machine);
+              capsStore.invalidate(machine);
+              await reload([machine]);
             }} />`
         : null}
     </div>
   `;
 }
 
-function ToolForm({ machine: first, shown, places, taken, link, onClose, onRemove, onDone }) {
+function ToolForm({ machine: first, shown, places, taken, link, onClose, onRemove, onFail, onDone }) {
   const [machine, setMachine] = useState(first);
   const [title, setTitle] = useState(shown ? toolDisplayName(shown.name) : '');
   const [description, setDescription] = useState(shown?.description || '');
@@ -174,8 +188,10 @@ function ToolForm({ machine: first, shown, places, taken, link, onClose, onRemov
       submit="Save"
       ready=${Boolean(name && description.trim() && command.trim() && !clash)}
       onClose=${onClose}
+      onFail=${() => onFail(machine)}
       onSubmit=${async () => {
-        await link.call('ext.define', buildToolDefinition({ name, description, command, effect, asks }, shown), { on: machine });
+        const args = buildToolDefinition({ name, description, command, effect, asks }, shown);
+        await makeSure(machine, () => link.call('ext.define', args, { on: machine }), async () => isSaved(await readTool(link, machine, name), args));
         await onDone(machine);
       }}
     >

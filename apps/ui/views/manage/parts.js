@@ -70,6 +70,14 @@ export function useFleetRead({ capsStore, machines, tool, args, optional, onRegi
     (names) => ask(Array.isArray(names) ? names : key.split('\n').filter(Boolean)),
     [ask, key],
   );
+  /** Does `work` on one machine and reads it again, also after a failure, which may have left something. */
+  const change = async (name, work) => {
+    await work().catch((error) => {
+      reload([name]);
+      throw error;
+    });
+    await reload([name]);
+  };
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function') return undefined;
     return onRegisterRefresh(() => reload());
@@ -81,6 +89,7 @@ export function useFleetRead({ capsStore, machines, tool, args, optional, onRegi
   return {
     reads: shown,
     reload,
+    change,
     put,
     /** Nothing has answered yet. */
     waiting: enabled && (on.length > 0 ? settled.length === 0 : machines.some((m) => m.asking)),
@@ -139,8 +148,8 @@ export function Headline({ level = 'ok', busy = false, children, action = null }
   `;
 }
 
-/** A sheet with a form: Enter sends it, and it stays open with the reason when it fails. */
-export function FormSheet({ title, submit, onSubmit, onClose, children, ready = true, danger = false }) {
+/** A sheet with a form: Enter sends it, and it stays open with the reason when it fails (`onFail`). */
+export function FormSheet({ title, submit, onSubmit, onFail, onClose, children, ready = true, danger = false }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const alive = useRef(true);
@@ -160,6 +169,7 @@ export function FormSheet({ title, submit, onSubmit, onClose, children, ready = 
     try {
       await onSubmit();
     } catch (err) {
+      onFail?.();
       if (alive.current) setError(err);
       else sayLate('That was not saved.', err);
     } finally {
