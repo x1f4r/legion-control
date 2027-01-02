@@ -1345,6 +1345,11 @@ button.row:active {
   margin-inline-end: calc(var(--row-px) - 11px);
 }
 
+/* Without a button the times above and below it still line up. */
+.act-ctl:empty {
+  width: var(--tap);
+}
+
 /* The buttons stay quiet until they are wanted: the names beside them are what is read. */
 .act-ctl .btn.icon {
   color: var(--dim);

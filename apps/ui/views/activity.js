@@ -541,7 +541,9 @@ export function ActivityRow({
       </a>
       ${active && canCancel && onStop
         ? html`
-            <span class="act-ctl"><${ConfirmButton} icon="stop" label="Stop" of=${title} onConfirm=${() => onStop(job)} /></span>
+            <span class="act-ctl">${/* The pane beside it has its Stop. */ selected
+              ? null
+              : html`<${ConfirmButton} icon="stop" label="Stop" of=${title} onConfirm=${() => onStop(job)} />`}</span>
           `
         : null}
     </div>

@@ -2914,10 +2914,7 @@ function App() {
 
     if (route.section === 'activity') {
       if (route.jobId) return subHeader('Activity');
-      const running =
-        (snapshot?.runningJobs || []).length +
-        deviceTransfers.filter((t) => t.state === 'running' || t.state === 'queued').length;
-      return rootHeader('Activity', running > 0 ? `${running} running` : null);
+      return rootHeader('Activity');
     }
 
     return rootHeader('Machines', formatMachinesHeaderSubtitle(machines, { cachedAt: snapshot?.cachedAt ?? null }));

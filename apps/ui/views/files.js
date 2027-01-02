@@ -1798,12 +1798,12 @@ function SearchChips({ route, caps, onMore }) {
 }
 
 /** In a wide window: where this is, a search of it, list or grid, and the folder's menu. */
-function FolderTools({ machine, path, crumbs, mode, search, onNavigate, onMode, onMore }) {
+function FolderTools({ machine, path, crumbs, inMachine, mode, search, onNavigate, onMode, onMore }) {
   // Its results go on in the same field. A new one would break off a word still being composed.
   if (!crumbs) return html`<div class="files-wide-tools">${search}</div>`;
   return html`
     <div class="files-wide-tools">
-      <${FolderPath} machine=${machine} path=${path} crumbs=${crumbs} onNavigate=${onNavigate} withSelect=${false} />
+      <${FolderPath} machine=${machine} path=${path} crumbs=${crumbs} onNavigate=${onNavigate} withSelect=${false} inMachine=${inMachine} />
       ${search}
       <button
         type="button"
@@ -2245,6 +2245,7 @@ function FolderBrowser({
   onOpenSearch,
   wide = false,
   hideWideChrome = false,
+  inMachine = false,
   reloadToken = 0,
   returnTarget = null,
   onReturnHandled = null,
@@ -3346,10 +3347,10 @@ function FolderBrowser({
 
   return html`
     <div ref=${browserRootRef} data-no-swipe="true">
-      ${!hideWideChrome
+      ${!hideWideChrome && !(inMachine && error && entries.length === 0)
         ? html`
             <${FolderPath} machine=${machine} path=${resolvedPath} crumbs=${crumbs}
-              onNavigate=${onNavigateFolder} onSelect=${entries.length > 0 && onStartSelectWith} selecting=${selecting} />
+              onNavigate=${onNavigateFolder} onSelect=${entries.length > 0 && onStartSelectWith} selecting=${selecting} inMachine=${inMachine} />
           `
         : null}
 
@@ -3806,6 +3807,8 @@ export function FilesSearchView({
   );
   const nothingFound = answered.length > 0 && totalMatches === 0 && unfinished.length === 0 && !isSearching;
   const hasActiveFilters = kinds.length > 0 || Boolean(size) || Boolean(changed);
+  // A wide window names the one machine that is searched above its results.
+  const named = wide && Boolean(scopeMachine);
 
   return html`
     <div>
@@ -3841,7 +3844,7 @@ export function FilesSearchView({
               if (!hits[mName]) {
                 return html`
                   <div key=${mName} class="search-group">
-                    <p class="label">${mName}</p>
+                    ${named ? null : html`<p class="label">${mName}</p>`}
                     <p class="search-note late">Searching…</p>
                   </div>
                 `;
@@ -3849,7 +3852,7 @@ export function FilesSearchView({
               if (!items?.length) return null;
               return html`
                 <div key=${mName} class="search-group">
-                  <p class="label">${mName}</p>
+                  ${named ? null : html`<p class="label">${mName}</p>`}
                   <${FileNameList} className="list" lines=${2} dim=${false}>
                     ${items.map((entry, idx) => {
                       const parent = parentFilePath(entry.path) || '~';
@@ -5510,6 +5513,7 @@ export function FilesView({
             )}
           wide=${wide}
           hideWideChrome=${wide}
+          inMachine=${inMachine}
           reloadToken=${reloadToken}
           returnTarget=${returnTarget}
           onReturnHandled=${handleReturnHandled}
@@ -5701,6 +5705,7 @@ export function FilesView({
         machine=${activeFolderMachine}
         path=${resolvedFolderPath}
         crumbs=${splitFileCrumbs(activeFolderMachine, resolvedFolderPath, { technical, homePath })}
+        inMachine=${inMachine}
         mode=${filesState.resolvedViewMode}
         search=${html`
           <${SearchField}
@@ -5731,6 +5736,10 @@ export function FilesView({
   }
 
   function renderWideSplit() {
+    const showingFolder = (route.view === 'folder' || route.view === 'home') && Boolean(activeFolderMachine);
+    // Without the tools of the machine in use, its open folder says so and asks again for both.
+    const folderSaysIt =
+      showingFolder && activeFolderMachine === localNode && folderEntries.length === 0 && !localCaps.known && localEntry?.error;
     const leftTools = html`<${SearchField} route=${route} returns=${true} onNavigate=${navigateHref} />`;
 
     const leftBody = html`
@@ -5752,7 +5761,7 @@ export function FilesView({
         onOpenFile=${openFile}
         onOpenItemSheet=${openItemSheet}
         onOpenMissingFav=${openMissingFavSheet}
-        readErrors=${route.view === 'favourites' ? { sync: shownReadErrors.sync } : shownReadErrors}
+        readErrors=${folderSaysIt ? {} : route.view === 'favourites' ? { sync: shownReadErrors.sync } : shownReadErrors}
         onRetryRead=${retryRead}
       />
     `;
@@ -5764,7 +5773,6 @@ export function FilesView({
     let rightEmpty = null;
     let rightBody = null;
 
-    const showingFolder = (route.view === 'folder' || route.view === 'home') && Boolean(activeFolderMachine);
     if (route.view === 'home' && !activeFolderMachine) {
       rightEmpty = 'Choose a place on the left.';
     } else if (showingFolder) {
