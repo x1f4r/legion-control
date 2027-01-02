@@ -74,7 +74,7 @@ const MAX_ORDERS: usize = 256;
 /// Output below this size is put together while it waits, or a program that writes single bytes
 /// would fill the memory with what surrounds them.
 const SMALL: usize = 1024;
-/// How much is put together at most.
+/// Nothing more is put to so much of it. With one piece more, a length still fits into 16 bits.
 const TOGETHER: usize = 16 * 1024;
 
 /// How long a goodbye waits until the other side has heard it, one new connection included.
@@ -1348,12 +1348,62 @@ fn between(from: u64, to: u64) -> usize {
 /// What waits for the caller.
 enum Queued {
     Event(NearEvent),
-    /// Small pieces of output, put together.
-    Small {
-        at: u64,
-        from: OutputFrom,
-        bytes: BytesMut,
-    },
+    Small(Small),
+}
+
+/// Small pieces of output, put together also if the program writes to its two outputs in turns.
+struct Small {
+    at: u64,
+    bytes: BytesMut,
+    /// Where they were written and how many of them each time. Never empty, and no entry is 0.
+    runs: VecDeque<(OutputFrom, u16)>,
+}
+
+impl Small {
+    fn new(piece: &Output) -> Small {
+        let mut small = Small {
+            at: piece.at,
+            bytes: BytesMut::new(),
+            runs: VecDeque::new(),
+        };
+        small.push(piece);
+        small
+    }
+
+    /// Adds what follows. Both are small enough for the length of a run.
+    fn push(&mut self, piece: &Output) {
+        let len = piece.bytes.len() as u16;
+        self.bytes.extend_from_slice(&piece.bytes);
+        match self.runs.back_mut() {
+            Some((from, run)) if *from == piece.from => *run += len,
+            _ => self.runs.push_back((piece.from, len)),
+        }
+    }
+
+    /// Takes the first of them, all that were written to the same place.
+    fn take(&mut self) -> Option<Output> {
+        let (from, len) = self.runs.pop_front()?;
+        let bytes = self.bytes.split_to(len.into()).freeze();
+        let at = self.at;
+        self.at += bytes.len() as u64;
+        Some(Output { at, from, bytes })
+    }
+
+    /// Keeps only the first `len` bytes.
+    fn truncate(&mut self, len: usize) {
+        let mut more = self.bytes.len().saturating_sub(len);
+        self.bytes.truncate(len);
+        while more > 0
+            && let Some((_, run)) = self.runs.back_mut()
+        {
+            let less = more.min(usize::from(*run));
+            more -= less;
+            *run -= less as u16;
+            if *run == 0 {
+                self.runs.pop_back();
+            }
+        }
+    }
 }
 
 enum Ack {
@@ -1419,9 +1469,9 @@ impl FromProgram {
                 bytes.truncate(between(*at, have));
                 !bytes.is_empty()
             }
-            Queued::Small { at, bytes, .. } => {
-                bytes.truncate(between(*at, have));
-                !bytes.is_empty()
+            Queued::Small(small) => {
+                small.truncate(between(small.at, have));
+                !small.bytes.is_empty()
             }
             Queued::Event(_) => true,
         });
@@ -1452,28 +1502,20 @@ impl FromProgram {
         if end > self.seen().max(self.asked) + window + ONE_MORE {
             return Err(WireError::Bad("more output came than was to come").into());
         }
-        let bytes = output.bytes.slice((next - output.at) as usize..);
+        let new = Output {
+            at: next,
+            from: output.from,
+            bytes: output.bytes.slice((next - output.at) as usize..),
+        };
         self.next = Some(end);
-        if bytes.len() >= SMALL {
-            self.queue
-                .push_back(Queued::Event(NearEvent::Output(Output {
-                    at: next,
-                    from: output.from,
-                    bytes,
-                })));
-            return Ok(());
-        }
-        match self.queue.back_mut() {
-            Some(Queued::Small {
-                from, bytes: last, ..
-            }) if *from == output.from && last.len() < TOGETHER => {
-                last.extend_from_slice(&bytes);
-            }
-            _ => self.queue.push_back(Queued::Small {
-                at: next,
-                from: output.from,
-                bytes: BytesMut::from(&bytes[..]),
-            }),
+        if new.bytes.len() >= SMALL {
+            self.queue.push_back(Queued::Event(NearEvent::Output(new)));
+        } else if let Some(Queued::Small(last)) = self.queue.back_mut()
+            && last.bytes.len() < TOGETHER
+        {
+            last.push(&new);
+        } else {
+            self.queue.push_back(Queued::Small(Small::new(&new)));
         }
         Ok(())
     }
@@ -1490,7 +1532,7 @@ impl FromProgram {
                 let skipped = match old {
                     Queued::Event(NearEvent::Snapshot(old)) => old.skipped,
                     Queued::Event(NearEvent::Output(old)) => old.bytes.len() as u64,
-                    Queued::Small { bytes, .. } => bytes.len() as u64,
+                    Queued::Small(small) => small.bytes.len() as u64,
                     Queued::Event(NearEvent::State(old)) => {
                         state = Some(old);
                         0
@@ -1531,11 +1573,13 @@ impl FromProgram {
     fn next_event(&mut self) -> Option<NearEvent> {
         let event = match self.queue.pop_front()? {
             Queued::Event(event) => event,
-            Queued::Small { at, from, bytes } => NearEvent::Output(Output {
-                at,
-                from,
-                bytes: bytes.freeze(),
-            }),
+            Queued::Small(mut small) => {
+                let output = small.take()?;
+                if !small.runs.is_empty() {
+                    self.queue.push_front(Queued::Small(small));
+                }
+                NearEvent::Output(output)
+            }
         };
         self.exit_given |= matches!(event, NearEvent::Exit(_));
         self.given = event.upto().unwrap_or(self.given);
@@ -2337,6 +2381,78 @@ mod tests {
                 NearEvent::Output(output(end + 3, stdout, &[b'q'; SMALL])),
             ]
         );
+    }
+
+    /// Each byte of it may come in a frame of its own. Whoever shows nothing for a while still has
+    /// room for a whole window of them.
+    #[test]
+    fn single_bytes_to_two_outputs_in_turns_wait_together() {
+        const COUNT: usize = 16 * TOGETHER;
+        let channel = |at: usize| [OutputFrom::Stdout, OutputFrom::Stderr][at % 2];
+        let mut from = FromProgram::new(Some(0));
+        for at in 0..COUNT {
+            let piece = output(at as u64, channel(at), &[at as u8]);
+            from.wrote(piece, PIPES_OUTPUT).unwrap();
+        }
+        // So many allocations, and a few bytes for each run in them.
+        assert_eq!(from.queue.len(), COUNT / TOGETHER);
+        assert_eq!(size_of::<(OutputFrom, u16)>(), 4);
+        for at in 0..COUNT {
+            let expected = output(at as u64, channel(at), &[at as u8]);
+            assert_eq!(from.next_event(), Some(NearEvent::Output(expected)));
+        }
+        assert_eq!(from.next_event(), None);
+    }
+
+    /// Pieces of every size, taken and forgotten at any place, against the plain list of bytes.
+    #[test]
+    fn every_byte_keeps_its_place_and_its_channel() {
+        let mut dice = Dice(0xC0DE);
+        for _ in 0..300 {
+            let mut whole = Vec::new();
+            let end = 1 + dice.below(40_000);
+            while whole.len() < end {
+                let from = [OutputFrom::Stdout, OutputFrom::Stderr][dice.below(2)];
+                let most = [2, 5, 3000][dice.below(3)];
+                for _ in 0..=dice.below(most) {
+                    whole.push((from, dice.below(256) as u8));
+                }
+            }
+            let window = 1 + dice.below(5000) as u64;
+            let mut from = FromProgram::new(Some(0));
+            let mut taken = Vec::new();
+            while taken.len() < whole.len() {
+                match dice.below(12) {
+                    // A cut. What is too far ahead of the caller comes again.
+                    0 => {
+                        let have = from.ask(window).unwrap() as usize;
+                        assert!(have >= taken.len() && have <= taken.len() + window as usize);
+                    }
+                    1..=4 => {
+                        if let Some(NearEvent::Output(output)) = from.next_event() {
+                            assert_eq!(output.at, taken.len() as u64);
+                            taken.extend(output.bytes.iter().map(|byte| (output.from, *byte)));
+                            from.shown(taken.len() as u64, Instant::now());
+                        }
+                    }
+                    _ => {
+                        let at = from.next.unwrap() as usize;
+                        let Some((channel, _)) = whole.get(at) else {
+                            continue;
+                        };
+                        let bytes: Vec<u8> = whole[at..]
+                            .iter()
+                            .take(1 + dice.below(2000))
+                            .take_while(|(from, _)| from == channel)
+                            .map(|(_, byte)| *byte)
+                            .collect();
+                        from.wrote(output(at as u64, *channel, &bytes), window)
+                            .unwrap();
+                    }
+                }
+            }
+            assert!(taken == whole);
+        }
     }
 
     #[test]
