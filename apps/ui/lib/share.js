@@ -600,13 +600,16 @@ export function shareView(screen, ctx = {}) {
         ],
         { code: ctx.technical ? screen.error?.code || '' : '' },
       );
-    case 'gone':
+    case 'gone': {
+      const one = screen.n === 1;
+      const them = one ? 'it' : 'them';
       return problem(
-        'These files can no longer be read',
-        ctx.ownFiles ? 'Choose them again.' : 'Share them again from the app you were in.',
+        one ? 'This file can no longer be read' : 'These files can no longer be read',
+        ctx.ownFiles ? `Choose ${them} again.` : `Share ${them} again from the app you were in.`,
         [],
         final,
       );
+    }
     case 'partial':
       return problem(
         screen.k > 0 ? `${atLeast}${screen.k} of ${screen.n} sent` : `${screen.unsure ? 'At least' : 'Only'} partly sent to ${machine}`,

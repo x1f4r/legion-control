@@ -564,6 +564,9 @@ test('problem strings and the one way forward each offers', () => {
   assert.equal(p5.sentence, 'Share them again from the app you were in.');
   assert.deepEqual(p5.bar, []);
   assert.equal(p5.back, 'close');
+  const one = shareView({ kind: 'gone', n: 1 }, ctx);
+  assert.equal(one.title, 'This file can no longer be read');
+  assert.equal(one.sentence, 'Share it again from the app you were in.');
 
   const p6 = shareView({ kind: 'partial', n: 6, k: 1, failedNames: ['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg', 'e.jpg'] }, ctx);
   assert.equal(p6.title, '1 of 6 sent');

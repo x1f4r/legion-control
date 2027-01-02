@@ -689,6 +689,10 @@ struct AndroidPickedFile {
 }
 
 impl TransferPlatform for AndroidTransferPlatform {
+    fn keeps_shares(&self) -> bool {
+        false
+    }
+
     fn before_user_transfer(&self) -> BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async move {
             if self

@@ -595,6 +595,12 @@ pub trait TransferPlatform: Send + Sync + 'static {
         true
     }
 
+    /// True when files another app shared can still be read after Legion itself ended. Android
+    /// takes the permission back with the process.
+    fn keeps_shares(&self) -> bool {
+        true
+    }
+
     /// Opens the platform's native file picker and returns chosen upload files (empty if cancelled).
     fn pick_upload_files(&self) -> BoxFuture<'_, Result<Vec<PickedUploadFile>, AppError>>;
 
@@ -1117,6 +1123,9 @@ impl TransferManager {
                         changed = true;
                     }
                 }
+            }
+            if !platform.keeps_shares() && share::fail_for_good(&mut rec.transfer) {
+                changed = true;
             }
             if rec.transfer.state == TransferState::Cancelling {
                 if rec.transfer.direction == TransferDirection::Download {

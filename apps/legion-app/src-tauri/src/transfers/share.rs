@@ -261,6 +261,19 @@ fn latest_attempts(items: &[TransferRecord]) -> Vec<&DeviceTransfer> {
     latest
 }
 
+/// Trying a failed upload again would only find that its shared file is gone, so that is why it did
+/// not arrive. Returns whether this changed the transfer.
+pub(super) fn fail_for_good(t: &mut DeviceTransfer) -> bool {
+    let gone = TransferError::from(&share_source_gone_error());
+    let fails = t.state == TransferState::Failed
+        && share_of(t).is_some()
+        && t.error.as_ref().is_none_or(|e| e.reason != gone.reason);
+    if fails {
+        t.error = Some(gone);
+    }
+    fails
+}
+
 /// Splits a held shared file's address into its share and item number.
 pub fn parse_share_path(path: &str) -> Option<(&str, u32)> {
     let rest = path.strip_prefix(SHARE_SCHEME)?;
@@ -961,7 +974,7 @@ mod tests {
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use tokio::sync::Notify;
@@ -983,6 +996,7 @@ mod tests {
         completed: Mutex<Vec<String>>,
         largest_read: AtomicUsize,
         gate: Mutex<Option<Arc<ReadGate>>>,
+        forgets_shares: AtomicBool,
     }
 
     #[derive(Clone)]
@@ -1061,6 +1075,10 @@ mod tests {
     struct PlatformHandle(Arc<SharePlatform>);
 
     impl TransferPlatform for PlatformHandle {
+        fn keeps_shares(&self) -> bool {
+            !self.0.forgets_shares.load(Ordering::SeqCst)
+        }
+
         fn pick_upload_files(&self) -> BoxFuture<'_, Result<Vec<PickedUploadFile>, AppError>> {
             Box::pin(async { Ok(Vec::new()) })
         }
@@ -1413,6 +1431,33 @@ mod tests {
         .await;
         let notice = h.platform.notices.lock().unwrap()[0].clone();
         assert_eq!(notice.text, "IMG_2041 (2).jpg in Downloads");
+    }
+
+    #[tokio::test]
+    async fn a_failed_share_says_after_a_restart_whether_its_files_can_still_be_read() {
+        let h = harness_with_window(Duration::from_millis(300));
+        h.remote.lock().unwrap().drop_mid_put_no_progress = true;
+        offer_share(&h, "s-k", &[("big.bin", Some(data(90_000, 5)))]);
+        h.mgr.share_pending().await.unwrap();
+        let sent = h
+            .mgr
+            .share_send("s-k", "tower".into(), FOLDER.into())
+            .await
+            .unwrap();
+        wait_all_terminal(&h.mgr, &sent.ids).await;
+        h.mgr.shutdown();
+
+        for (forgets, reason) in [(false, None), (true, Some(SHARE_SOURCE_GONE))] {
+            h.platform.forgets_shares.store(forgets, Ordering::SeqCst);
+            let restarted = TransferManager::load_or_new(
+                &h.dir_path,
+                Arc::new(MockBackend::new(Arc::clone(&h.remote))),
+                Arc::new(PlatformHandle(Arc::clone(&h.platform))),
+            );
+            let [t] = restarted.list().try_into().unwrap();
+            assert_eq!(t.state, TransferState::Failed);
+            assert_eq!(t.error.unwrap().reason.as_deref(), reason);
+        }
     }
 
     #[tokio::test]
