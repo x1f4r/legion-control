@@ -529,7 +529,7 @@ function AllProgramsSheet({ procs, sys, sort, sorts, onSort, onOpen, onClose }) 
                     <span class="row-pair">
                       <span class="body">
                         <span class="title proc-title">
-                          <span class="proc-name">${prog.name}</span>
+                          <span class="proc-name" title=${prog.name}>${prog.name}</span>
                           ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
                         </span>
                       </span>
@@ -716,7 +716,7 @@ function ProgramRow({ prog, cols, sort, canSwipeStop, leaving, onOpen }) {
       <span class="row-pair">
         <span class="body">
           <span class="title proc-title">
-            <span class="proc-name">${prog.name}</span>
+            <span class="proc-name" title=${prog.name}>${prog.name}</span>
             ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
           </span>
         </span>

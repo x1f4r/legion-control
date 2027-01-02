@@ -691,7 +691,7 @@ export function Choices({ options, value, onChange, onPick = onChange, ...group 
 
 // Keep the distinguishing suffix visible when a host name needs an ellipsis.
 /** A name as it is read: one written from the right is cut at its own end, on the left. */
-export function readable(name) {
+function readable(name) {
   return /[\u0590-\u08ff\ufb1d-\ufefc]/.test(name) ? html`<bdi class="rtl-name" title=${name}>${name}</bdi>` : name;
 }
 
