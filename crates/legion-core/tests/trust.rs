@@ -645,6 +645,49 @@ fn a_block_ends_when_it_is_ended_and_a_signed_one_never_does() {
 }
 
 #[test]
+fn a_block_keeps_its_ssh_keys_until_a_list_names_them_too() {
+    let mut fleet = TestFleet::new(&["tower", "pi"]);
+    let pi = fleet.key("pi");
+    let line = "ssh-ed25519 AAAA pi";
+    let removal = |ssh: &[&str]| Change::Remove {
+        key: pi,
+        pairing: None,
+        stolen: false,
+        ssh: ssh.iter().map(|line| (*line).to_owned()).collect(),
+    };
+    let (tower, paths) = (book(&fleet, "tower"), fleet.paths("tower"));
+    tower.take(&fleet.change(&[removal(&[])])).unwrap();
+    // The key is out already, and nobody has said yet which lines go with it.
+    tower
+        .block(Block {
+            ssh: vec![line.to_owned()],
+            ..block(pi, &[], false)
+        })
+        .unwrap();
+    let lines = |signed: bool| {
+        // Those of this program, and those that the next one finds on the disk.
+        let found = [&tower, &PeerBook::open(&paths)].map(|book| {
+            let blocked = book.blocked().into_iter();
+            let kept = blocked.filter(|one| one.key == pi && one.signed == signed);
+            kept.map(|one| one.ssh).collect::<Vec<_>>()
+        });
+        assert_eq!(found[0], found[1]);
+        found[0].clone()
+    };
+    assert_eq!(lines(false), [[line]]);
+    assert_eq!(lines(true), [[""; 0]]);
+    let next = fleet.change(&[]);
+    tower.take(&next).unwrap();
+    assert_eq!(tower.rev(), next.rev());
+    assert_eq!(lines(false), [[line]]);
+
+    // Now a list says all of it.
+    tower.take(&fleet.change(&[removal(&[line])])).unwrap();
+    assert_eq!(lines(true), [[line]]);
+    assert!(lines(false).is_empty());
+}
+
+#[test]
 fn a_request_is_open_as_long_as_the_list_in_force_does_not_answer_it() {
     let fleet = TestFleet::new(&["tower", "pi", "nas"]);
     let (pi, nas) = (fleet.key("pi"), fleet.key("nas"));
