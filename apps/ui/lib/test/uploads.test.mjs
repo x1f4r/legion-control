@@ -1096,7 +1096,7 @@ async function hitUpload({ kind, role, old, taken, hit, then, at, after = 'retry
         if (!allThere) say('not all there', text);
       } else if (k !== undefined && Number(n) === items.length && items.length > 1) {
         if (least ? whole < k : whole !== Number(k)) say(`${whole} there`, text);
-      } else if (k === undefined && some && !/Couldn't reach|[Pp]artly|may|What was already sent/.test(text)) say(`something is there (${countOf})`, text);
+      } else if (k === undefined && some && !/Couldn't reach|[Pp]artly|[Mm]ay|What was already sent/.test(text)) say(`something is there (${countOf})`, text);
       if (/couldn't be sent|Only partly/.test(text) && allThere) say('all there', text);
     }
     for (const { action } of view.bar) {
