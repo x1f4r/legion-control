@@ -237,6 +237,31 @@ fn a_null_id_and_params_that_are_not_an_object_are_refused() {
     assert!(home.audit().is_empty());
 }
 
+/// Whoever asked learns from a clean end that every request which came in was taken. A signal can come
+/// between two of them, so a session that it ends is none.
+#[cfg(unix)]
+#[test]
+fn only_a_session_that_ends_with_its_input_was_a_success() {
+    let home = Home::new();
+    for signal in [None, Some("TERM"), Some("HUP")] {
+        let mut session = home.session(&[]);
+        session.send_json(&request(json!(1), "call", json!({"tool": "meta.version"})));
+        let (reply, _) = session.reply_to(&json!(1));
+        assert_eq!(reply["result"]["name"], json!("legion"));
+        let Some(signal) = signal else {
+            assert_eq!(session.finish(), 0);
+            continue;
+        };
+        let sent = std::process::Command::new("kill")
+            .args([&format!("-{signal}"), &session.pid().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let status = session.wait_exit(std::time::Duration::from_secs(30));
+        assert_eq!(status.code(), Some(1), "{signal}: {status}");
+    }
+}
+
 // A relative LEGION_HOME cannot be resolved once the directory it is relative to has gone.
 #[cfg(unix)]
 #[test]
