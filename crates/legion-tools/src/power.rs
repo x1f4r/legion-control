@@ -489,6 +489,12 @@ async fn act(
         )?)
     };
     if !request.force {
+        if !dry_run {
+            let state_dir = ctx.paths().state_dir().to_path_buf();
+            let settle = move || crate::job::settle_exclusive_launches(&state_dir);
+            // What stays unsettled is still busy at the gate.
+            let _ = tokio::task::spawn_blocking(settle).await;
+        }
         check(
             gate(actuator, ctx, &file, what).await,
             dry_run,
