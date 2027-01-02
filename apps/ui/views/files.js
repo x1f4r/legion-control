@@ -5362,6 +5362,8 @@ export function FilesView({
         effect: 'destroy',
         confirmLabel: 'Delete',
         danger: true,
+        // While it goes on without its sheet, nothing offers to delete the same files again.
+        onLeft: filesActions.endSelect,
         canDryRun: Boolean(single),
         async onDryRun() {
           if (capsStore) {

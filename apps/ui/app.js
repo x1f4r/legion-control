@@ -160,7 +160,7 @@ const PASSIVE_REFRESH_TOOLS = new Set([
 ]);
 
 /** Once a machine takes long it can be closed, and what came of it is said then. */
-function ConfirmSheet({ request, technical, onClose }) {
+function ConfirmSheet({ request, technical, onClose, onLeft }) {
   // What the request says at first, until it looked at how things are now.
   const [seen, setSeen] = useState(null);
   const { summary, jobs } = seen?.request === request ? seen : request;
@@ -172,6 +172,11 @@ function ConfirmSheet({ request, technical, onClose }) {
   const [isDry, setDry] = useState(false);
   const { busy: isReal, slow, error: realError, isOpen, send } = useSending();
   const busy = isDry || isReal;
+  const isRunning = useRef(false);
+  isRunning.current = isReal;
+  useEffect(() => () => {
+    if (isRunning.current) onLeft();
+  }, []);
 
   const resultRef = useRef(null);
   useLayoutEffect(() => {
@@ -361,6 +366,11 @@ function App() {
   function popOverlay() {
     closingOverlay.current = true;
     leaveEntry();
+  }
+  /** Runs `go` once the entry of an overlay that just closed is gone. */
+  function afterOverlay(go) {
+    if (closingOverlay.current) window.addEventListener('popstate', () => window.setTimeout(go), { once: true });
+    else go();
   }
   const filesSheetHistoryRef = useRef(false);
   const filesSelectHistoryRef = useRef(false);
@@ -3664,6 +3674,7 @@ function App() {
               request=${confirmRequest}
               technical=${Boolean(settings.technical)}
               onClose=${(then) => { if (confirmRequestRef.current === confirmRequest) closeConfirm(then); }}
+              onLeft=${() => confirmRequest.onLeft && afterOverlay(confirmRequest.onLeft)}
             />
           `
         : null}
