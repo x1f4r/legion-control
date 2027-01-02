@@ -974,7 +974,7 @@ export function WakeSheet({ sheet, onConfirm, onRetry, onStop, onDismiss }) {
   if (phase === 'timeout') {
     return html`
       <${Sheet} title=${`${machineName} did not answer`} onClose=${onDismiss}>
-        <p>It may need longer than 3 minutes, or waking it may not work.</p>
+        ${error ? html`<${Notice} error=${error} />` : html`<p>It may need longer than 3 minutes, or waking it may not work.</p>`}
         <div class="actions">
           <button type="button" class="btn" onClick=${onDismiss}>Not now</button>
           <button type="button" class="btn primary full" onClick=${onRetry}>Try again</button>

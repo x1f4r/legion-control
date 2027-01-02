@@ -1,7 +1,7 @@
 // How long a machine may take to answer. app.js puts this around its link, so it holds for every
 // call the interface makes, whichever screen makes it. Uploads have limits of their own.
 
-import { outcomeUnknown, within } from './errors.js';
+import { isAnswerLost, outcomeUnknown, within } from './errors.js';
 
 /** Questions and small changes, which are answered at once or not at all. */
 const QUICK_MS = 30_000;
@@ -69,6 +69,7 @@ const SLOW_QUESTIONS = new Set([
   'fs.grep',
   'fs.hash',
   'fs.manifest',
+  'fs.thumb',
   'meta.doctor',
   'proj.discover',
   'proj.status',
@@ -133,12 +134,14 @@ export function withLimits(link) {
     ...quick('contentUrl'),
     async call(tool, args, options) {
       const ms = limitOf(tool, args, options || {});
-      if (!ms) return link.call(tool, args, options);
       const on = typeof options?.on === 'string' && options.on !== 'all' ? options.on : null;
       try {
+        if (!ms) return await link.call(tool, args, options);
         return await within(ms, on, (signal) => link.call(tool, args, { ...options, signal }), options?.signal);
       } catch (error) {
-        throw error?.silent ? lateError(tool, args, error) : error;
+        // A connection that broke after the call was sent leaves as much open as silence does.
+        const isLost = error?.silent || (error?.code === 'unreachable' && isAnswerLost(error));
+        throw isLost ? lateError(tool, args, { ...error, machine: error.machine || on }) : error;
       }
     },
   };

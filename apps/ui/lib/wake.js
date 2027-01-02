@@ -296,9 +296,11 @@ export function createWakeController({
         if (entry.left) onWakeFailed?.(entry.machineName, err);
         return;
       }
+      entry.error = err;
+      // It may have been sent, so the machine may still come on.
+      if (err?.unsure) return;
       stopTimers(entry);
       entry.phase = 'error';
-      entry.error = err;
       entry.visible = true;
       showNext();
       emit();

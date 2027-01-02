@@ -441,3 +441,13 @@ test('a wake without an answer holds nothing up', async () => {
   assert.deepEqual(await woke, { awake: true, woke: true });
   answer();
 });
+
+test('a wake whose answer is lost goes on asking, and the cause is kept for the end', async () => {
+  const lost = { code: 'timeout', unsure: true, message: 'pi stopped answering' };
+  const { clock, controller } = makeHarness({ wakeAfterPings: Infinity, wake: () => Promise.reject(lost) });
+  controller.ensureAwake('laptop', { kind: 'command', key: 'k', immediate: true });
+  await new Promise(setImmediate);
+  assert.equal(controller.getState().sheet.phase, 'waking');
+  await clock.advance(WAKE_TIMEOUT_MS + WAKE_POLL_INTERVAL_MS);
+  assert.deepEqual([controller.getState().sheet.phase, controller.getState().sheet.error], ['timeout', lost]);
+});

@@ -36,6 +36,7 @@ function runSaid(entry) {
   if (entry.jobId) return 'Started';
   if (ENDINGS[entry.status]) return ENDINGS[entry.status];
   if (!wentWrong(entry)) return 'Done';
+  if (entry.error?.unsure) return 'No answer';
   return entry.exitCode ? `Failed with exit code ${entry.exitCode}` : 'Failed';
 }
 

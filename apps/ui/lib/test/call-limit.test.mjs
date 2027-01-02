@@ -56,6 +56,23 @@ test('a machine that never answers ends every call at some time, and the call is
   assert.deepEqual(raw.aborted.sort(), ['contentUrl', 'fav.add', 'fs.list', 'fs.polish', 'fs.remove', 'tools']);
 });
 
+test('a connection that breaks during a change leaves open what came of it', async () => {
+  const broken = { code: 'unreachable', machine: 'pi', message: 'The connection to pi ended. The outcome of the call is unknown.' };
+  const ask = (tool, args, error, options) =>
+    withLimits({ call: () => Promise.reject(error) })
+      .call(tool, args, { on: 'pi', ...options })
+      .then(assert.fail, (e) => [e.code, Boolean(e.unsure)]);
+  const open = ['timeout', true];
+  assert.deepEqual(await ask('fs.move', { from: '/a/x', to: '/a/y' }, broken), open);
+  assert.deepEqual(await ask('exec.run', { cmd: 'ls' }, broken, { onEvent() {} }), open);
+  // Nothing was sent, nothing was to be changed, or the machine itself said so.
+  assert.deepEqual(await ask('fs.mkdir', {}, { ...broken, details: { sent: false } }), ['unreachable', false]);
+  assert.deepEqual(await ask('fs.list', {}, broken), ['unreachable', false]);
+  assert.deepEqual(await ask('meta.update', { dry_run: true }, broken), ['unreachable', false]);
+  assert.deepEqual(await ask('proj.pull', {}, { ...broken, details: { git: 'no route' } }), ['unreachable', false]);
+  assert.deepEqual(await ask('svc.restart', {}, { code: 'timeout', message: 'It did not finish within 90 seconds.' }), ['timeout', false]);
+});
+
 test('a screen that gives up earlier ends its call then', async () => {
   const raw = silentLink();
   const link = withLimits(raw);
@@ -74,7 +91,7 @@ test('only these tools may take longer than a moment', async () => {
   assert.equal(
     withLimit(15 * MINUTE).join(' '),
     'agent.add agent.list agent.remove custom.free_the_gpu fleet.add fleet.discover fleet.install fleet.sync ' +
-      'fs.find fs.grep fs.hash fs.remove job.start meta.doctor meta.update power.restart power.shutdown power.sleep ' +
+      'fs.find fs.grep fs.hash fs.remove fs.thumb job.start meta.doctor meta.update power.restart power.shutdown power.sleep ' +
       'power.wake proj.discover proj.status site.publish svc.restart svc.start svc.stop sync.now sync.remove update.publish',
   );
   assert.equal(limitOf('fs.move', { from: '/a/x', to: '/a/y' }), 30_000);
