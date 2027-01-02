@@ -6,7 +6,7 @@ import { joinNames, makeSure, nameFoundProjects } from '../../lib/manage.js';
 import { routeHref } from '../../lib/route.js';
 import { Notice } from '../common.js';
 import { Outcome } from '../connection-parts.js';
-import { change, sayLate, useChanges, useReadAgain } from '../kept.js';
+import { change, readAgain, sayLate, useChanges, useReadAgain } from '../kept.js';
 import { busyProject, cloneProject } from '../projects.js';
 import { FormSheet, Gaps, MachineSelect, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
 
@@ -33,6 +33,8 @@ export function AddProjectScreen(props) {
   const [looking, setLooking] = useState(false);
   const [cloning, setCloning] = useState(false);
   const turn = useRef(0);
+  /** The folder that was looked in last. What is typed now is not meant yet. */
+  const looked = useRef(folder);
   // Moves when another machine is shown, or none any more. What ends after that belongs elsewhere.
   const place = useRef(0);
   const { reads, reload } = useFleetRead({ capsStore, machines, tool: 'proj.list' });
@@ -40,8 +42,9 @@ export function AddProjectScreen(props) {
   /** The path of the folder that is being added, or `all`. */
   const adding = changing(machine, 'projects');
 
-  async function look(where = folder) {
+  async function look(where = looked.current) {
     if (!machine) return;
+    looked.current = where;
     const mine = ++turn.current;
     setError(null);
     setLooking(true);
@@ -61,14 +64,14 @@ export function AddProjectScreen(props) {
     setPicked(machine);
     setFound(null);
     setError(null);
-    if (isOn) look();
+    if (isOn) look(folder);
     return () => {
       turn.current += 1;
       place.current += 1;
     };
   }, [machine, isOn]);
   const refresh = () => (isOn ? Promise.all([look(), reload([machine])]) : null);
-  useEffect(() => onRegisterRefresh?.(refresh), [onRegisterRefresh, machine, isOn, folder]);
+  useEffect(() => onRegisterRefresh?.(refresh), [onRegisterRefresh, machine, isOn]);
   useReadAgain((name) => (name === machine && isOn ? look() : null));
 
   async function add(projects) {
@@ -113,7 +116,7 @@ export function AddProjectScreen(props) {
     <div class="manage">
       <form class="manage-filter" onSubmit=${(e) => {
         e.preventDefault();
-        look();
+        look(folder);
       }}>
         ${inMachine ? null : html`<${MachineSelect} names=${on.map((m) => m.name)} value=${machine} onChange=${setPicked} />`}
         <input class="input" aria-label="Folder to look in" value=${folder} autocapitalize="off" autocomplete="off" spellcheck=${false}
@@ -184,6 +187,7 @@ export function AddProjectScreen(props) {
               setCloning(false);
               cloneProject({ link, on: name, name: project });
               if (isShown) leaveScreenFor(routeHref({ section: 'machines', machine: name, tab: 'projects' }));
+              else readAgain(name);
             }} />`
         : null}
     </div>

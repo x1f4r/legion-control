@@ -110,7 +110,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
       summary: `${node} no longer lists it. ${taken.length > 2 ? 'Your other machines do until you share settings. ' : ''}Nothing on ${name} is deleted, and it can be added again.`,
       confirmLabel: 'Remove',
       async onConfirm() {
-        await set('fleet.remove', { name }, (m) => !m, () => setForm(null));
+        await set('fleet.remove', { name }, (m) => !m, () => setForm((now) => (now === form ? null : now)));
         onRefreshFleet?.();
         return item ? () => window.location.replace(LIST) : null;
       },
@@ -181,6 +181,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
 
       ${form
         ? html`<${MachineForm} key=${form.machine?.name || form.address} form=${form} taken=${taken} mayAdd=${mayAdd}
+            locked=${Boolean(form.machine) && isChanging(form.machine.name)}
             onRemove=${form.machine && may('fleet.remove') ? () => remove(form.machine.name) : null}
             onClose=${closeForm} onSave=${join} />`
         : null}
@@ -211,7 +212,7 @@ function addressOf(machine) {
   return typeof first === 'string' ? first : '';
 }
 
-function MachineForm({ form, taken, mayAdd, onRemove, onClose, onSave }) {
+function MachineForm({ form, taken, mayAdd, locked, onRemove, onClose, onSave }) {
   const { machine, entry } = form;
   const wasAddress = machine ? addressOf(machine) : form.address;
   const [address, setAddress] = useState(wasAddress || '');
@@ -227,7 +228,7 @@ function MachineForm({ form, taken, mayAdd, onRemove, onClose, onSave }) {
         ${form.unread ? html`<${Notice} error=${form.unread} />` : null}
         <div class="actions">
           <button type="button" class="btn" onClick=${onClose}>Close</button>
-          ${onRemove ? html`<button type="button" class="btn danger" onClick=${onRemove}>Remove</button>` : null}
+          ${onRemove ? html`<button type="button" class="btn danger" disabled=${locked} onClick=${onRemove}>Remove</button>` : null}
         </div>
       <//>
     `;
@@ -245,7 +246,7 @@ function MachineForm({ form, taken, mayAdd, onRemove, onClose, onSave }) {
   }
   return html`
     <${FormSheet} title=${machine ? machine.name : 'Add a machine'} submit=${machine ? 'Save' : 'Add'}
-      onSubmit=${save} onClose=${onClose}>
+      onSubmit=${save} onClose=${onClose} locked=${locked}>
       <${TextField} label="Address" value=${address} placeholder="me@studio.example" inputmode="url" problem=${show.address}
         onInput=${(v) => {
           setAddress(v);

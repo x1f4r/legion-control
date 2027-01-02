@@ -65,9 +65,14 @@ const ALL = 'all';
  * left and opened again. What `work` gives is there once they have read, what it throws at once.
  */
 export async function change(machine, id, work, doing = true) {
-  const put = (now) => changes.patch(ALL, { [`${machine} ${id}`]: now });
-  const settle = () => readAgain(machine).then(() => put(null));
-  put(doing);
+  const key = `${machine} ${id}`;
+  const mine = { doing };
+  const settle = () =>
+    readAgain(machine).then(() => {
+      // Someone quick has tried again by now, and that still runs.
+      if (changes.get(ALL)[key] === mine) changes.patch(ALL, { [key]: null });
+    });
+  changes.patch(ALL, { [key]: mine });
   let result;
   try {
     result = await work();
@@ -82,7 +87,7 @@ export async function change(machine, id, work, doing = true) {
 /** `(machine, id)`: what `change` is doing there, or null. */
 export function useChanges() {
   const now = changes.use(ALL, () => true);
-  return (machine, id) => now[`${machine} ${id}`] || null;
+  return (machine, id) => now[`${machine} ${id}`]?.doing || null;
 }
 
 /** Says at the edge of the window how something ended that no screen shows any more (`unsure`: nobody knows). */

@@ -6,7 +6,7 @@ import { plainErrorMessage } from '../../lib/errors.js';
 import { agreedSends, describePlan, describeRename, failedCopy, isLost, joinNames, planRow, planSync, readCopies, settleCopies, summarizeSync, syncArgs } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
 import { Lines, Outcome } from '../connection-parts.js';
-import { change, keepState, sayLate } from '../kept.js';
+import { keepState, readAgain, sayLate } from '../kept.js';
 import { Gaps, Headline, Waiting } from './parts.js';
 
 /** By machine, how it stands and what runs: `{ sum, error, said, busy }`. */
@@ -67,12 +67,13 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
   async function copy(copies, machine, documents, move, options) {
     if (!documents.length) return;
     try {
-      const send = () => link.call('fleet.sync', syncArgs(machine, documents, move, options), { on: node });
-      copies.push(...readCopies(await change(move === 'get' ? node : machine, 'settings', send)));
+      copies.push(...readCopies(await link.call('fleet.sync', syncArgs(machine, documents, move, options), { on: node })));
     } catch (error) {
       if (!isLost(error)) throw error;
       const [from, on] = move === 'get' ? [machine, sum.here] : [sum.here, machine];
       copies.push(...documents.map((document) => failedCopy(document, from, on, error)));
+    } finally {
+      readAgain(move === 'get' ? node : machine);
     }
   }
 

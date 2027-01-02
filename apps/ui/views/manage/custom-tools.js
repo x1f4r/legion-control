@@ -152,6 +152,7 @@ export function CustomToolsScreen(props) {
       ${editing
         ? html`<${ToolForm} key=${editing.shown?.name || 'new'} ...${editing} places=${places} link=${link}
             taken=${Object.fromEntries(groups.map((g) => [g.machine, g.tools.map((t) => t.name)]))}
+            locked=${Boolean(editing.shown) && isChanging(editing.machine, editing.shown.name)}
             onClose=${() => setEditing(null)}
             onRemove=${editing.shown && mayUse(props, editing.machine, 'ext.remove')
               ? () =>
@@ -167,7 +168,8 @@ export function CustomToolsScreen(props) {
                         await makeSure(machine, () => link.call('ext.remove', { name }, { on: machine }), async () => !(await readTool(link, machine, name)));
                         capsStore.invalidate(machine);
                       });
-                      setEditing(null);
+                      // Another one can be open by now.
+                      setEditing((now) => (now === editing ? null : now));
                     },
                   })
               : null}
@@ -183,7 +185,7 @@ export function CustomToolsScreen(props) {
   `;
 }
 
-function ToolForm({ machine: first, shown, places, taken, link, onClose, onRemove, onSave }) {
+function ToolForm({ machine: first, shown, places, taken, link, locked, onClose, onRemove, onSave }) {
   const [machine, setMachine] = useState(first);
   const [title, setTitle] = useState(shown ? toolDisplayName(shown.name) : '');
   const [description, setDescription] = useState(shown?.description || '');
@@ -198,6 +200,7 @@ function ToolForm({ machine: first, shown, places, taken, link, onClose, onRemov
       title=${shown ? `${toolDisplayName(shown.name)} on ${machine}` : 'New tool'}
       submit="Save"
       ready=${Boolean(name && description.trim() && command.trim() && !clash)}
+      locked=${locked}
       onClose=${onClose}
       onSubmit=${async () => {
         const args = buildToolDefinition({ name, description, command, effect, asks }, shown);

@@ -153,8 +153,8 @@ export function Headline({ level = 'ok', busy = false, children, action = null }
   `;
 }
 
-/** A sheet with a form: Enter sends it, and it stays open with the reason when it fails. */
-export function FormSheet({ title, submit, onSubmit, onClose, children, ready = true, danger = false }) {
+/** A sheet with a form: Enter sends it, and it stays open with the reason when it fails. `locked`: what it is about is being changed. */
+export function FormSheet({ title, submit, onSubmit, onClose, children, ready = true, locked = false, danger = false }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const alive = useRef(true);
@@ -168,7 +168,7 @@ export function FormSheet({ title, submit, onSubmit, onClose, children, ready = 
   }, []);
   async function send(e) {
     e.preventDefault();
-    if (busy || !ready) return;
+    if (busy || locked || !ready) return;
     setBusy(true);
     setError(null);
     try {
@@ -183,11 +183,11 @@ export function FormSheet({ title, submit, onSubmit, onClose, children, ready = 
   return html`
     <${Sheet} title=${title} onClose=${busy ? () => {} : onClose} className="manage-sheet">
       <form ref=${form} onSubmit=${send} noValidate>
-        <fieldset disabled=${busy}>${children}</fieldset>
+        <fieldset disabled=${busy || locked}>${children}</fieldset>
         <${Outcome} of=${error}><${Notice} error=${error} /><//>
         <div class="actions">
           <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
-          <button type="submit" class=${danger ? 'btn danger' : 'btn primary'} disabled=${busy || !ready}
+          <button type="submit" class=${danger ? 'btn danger' : 'btn primary'} disabled=${busy || locked || !ready}
             aria-busy=${busy ? 'true' : undefined}>
             ${submit}
           </button>

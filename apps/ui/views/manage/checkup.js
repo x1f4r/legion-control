@@ -1,14 +1,16 @@
 // Check-up: what needs a look on every machine, with the repair where Legion knows one.
 
 import { html } from '../../vendor/preact-htm.js';
+import { plainErrorMessage } from '../../lib/errors.js';
 import { checkAction, checkLevel, checkTitle, joinNames, makeSure, summarizeCheckups } from '../../lib/manage.js';
 import { routeHref } from '../../lib/route.js';
 import { CodeText, Notice } from '../common.js';
-import { change, keepState, sayLate } from '../kept.js';
+import { Outcome } from '../connection-parts.js';
+import { keepState, readAgain, sayLate } from '../kept.js';
 import { Gaps, Headline, mayUse, useFleetRead, Waiting } from './parts.js';
 import { update, useUpdates } from './versions.js';
 
-/** The repair that runs and the one that failed: `{ fixing: { machine, id }, failed: { id, error } }`. */
+/** The repair that runs and the one that failed: `{ fixing: { id }, failed: { machine, id, title, error } }`. */
 const repairs = keepState();
 const HERE = 'checkup';
 
@@ -34,19 +36,18 @@ export function CheckupScreen(props) {
     }
     const id = `${machine}:${check.id || check.name}`;
     async function run() {
-      repairs.patch(HERE, { fixing: { machine, id }, failed: null });
+      repairs.patch(HERE, { fixing: { id }, failed: null });
       let failure = null;
       try {
-        await change(machine, 'repair', () =>
-          makeSure(machine, () => link.call(action.tool, action.args, { on: machine }), async () => {
-            const { checks } = await link.call('meta.doctor', { quick: true }, { on: machine });
-            return !checks.some((c) => `${machine}:${c.id || c.name}` === id && checkLevel(c) !== 'ok');
-          }),
-        );
+        await makeSure(machine, () => link.call(action.tool, action.args, { on: machine }), async () => {
+          const { checks } = await link.call('meta.doctor', { quick: true }, { on: machine });
+          return !checks.some((c) => `${machine}:${c.id || c.name}` === id && checkLevel(c) !== 'ok');
+        });
       } catch (error) {
-        failure = { id, error };
-        if (!repairs.watched(HERE)) sayLate(`${checkTitle(check)} on ${machine} was not repaired.`, error);
+        failure = { machine, id, title: `${checkTitle(check)} on ${machine} was not repaired.`, error };
+        if (!repairs.watched(HERE)) sayLate(failure.title, error);
       }
+      readAgain(machine);
       repairs.patch(HERE, { fixing: null, failed: failure });
     }
     if (action.tool !== 'meta.doctor') return run();
@@ -63,6 +64,12 @@ export function CheckupScreen(props) {
 
   const troubled = sum.machines.filter((m) => m.findings.length > 0);
   const checked = sum.machines.length;
+  const findings = new Map(troubled.map((m) => [m.machine, m.findings]));
+  // What failed is said at its finding, or below when that is not on the list.
+  const unsaid = Object.entries(runs)
+    .filter(([m, { error }]) => error && !findings.get(m)?.some((c) => checkAction(c, m)?.tool === 'meta.update'))
+    .map(([m, { error }]) => ({ title: `${m} was not updated.`, error }));
+  if (failed && !findings.has(failed.machine)) unsaid.push(failed);
   return html`
     <div class="manage">
       ${checked > 0
@@ -160,6 +167,12 @@ export function CheckupScreen(props) {
           `
         : null}
 
+      <${Outcome} of=${unsaid[0]?.error}>
+        ${unsaid.map(({ title, error }) => {
+          const why = plainErrorMessage(error, '', { technical });
+          return html`<${Notice} key=${title} title=${error.unsure ? why : title} hint=${error.unsure ? null : why} technical=${true} />`;
+        })}
+      <//>
       <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload} />
       ${checked === 0 && machines.every((m) => !m.reachable)
         ? html`<div class="empty">${machines.length ? `${joinNames(machines.slice(0, 3).map((m) => m.name))} must be on to be checked.` : 'There is no machine to check yet.'}</div>`

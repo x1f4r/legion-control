@@ -736,3 +736,76 @@ manageTest('what was known before a look that failed is not said as if it were n
   await sheet.getByText('Wipes the disk.').waitFor();
   await sheet.locator('input').first().waitFor();
 });
+
+manageTest('a change that failed is said, and a second try of it is not let go early', {}, async ({ page, open, button, sheet }) => {
+  const gate = (...held) =>
+    page.evaluate((tools) => {
+      window.letGo ||= {};
+      window.__LEGION_MOCK_CALL_GATE__ = ({ tool, args }) =>
+        tools.includes(tool) && !args.dry_run ? new Promise((done) => (window.letGo[tool] = done)) : null;
+    }, held);
+  const letGo = (tool) => page.evaluate((name) => window.letGo[name](), tool);
+
+  await open('agents');
+  await button('Connect Codex on tower').click();
+  await fail(page, 'agent.add');
+  await gate('agent.list');
+  await button('Connect', sheet).click();
+  await sheet.locator('.notice').waitFor();
+  await fail(page);
+  await gate('agent.add');
+  await button('Connect', sheet).click();
+  await page.waitForFunction(() => window.letGo['agent.add']);
+  await letGo('agent.list');
+  await leaveAndReturn(page, '#/settings/agents');
+  await page.locator('[aria-label="Connect Codex on tower"]:disabled').waitFor();
+  await letGo('agent.add');
+  await button('Disconnect Codex on tower').waitFor();
+
+  // The check-up finds nothing about it on tower, and nothing at all once pi does not answer.
+  for (const machine of ['tower', 'pi']) {
+    await open('update');
+    await gate('meta.update');
+    await button(`Update ${machine}`).click();
+    await go(page, '#/actions/checkup');
+    await page.getByText('5 things need a look').waitFor();
+    await fail(page, `${machine}:meta.update`, 'pi:meta.doctor');
+    await letGo('meta.update');
+    await page.getByText(`${machine} was not updated.`).waitFor();
+  }
+});
+
+manageTest('what ends late leaves alone what was opened or typed since', {}, async ({ page, open, button, sheet }) => {
+  await open('custom-tools');
+  await page.evaluate(() => window.__LEGION_MOCK_DEFINE_TOOL__('tower', { name: 'custom.hello', description: 'Says hello.', effect: 'read', cmd: 'echo hello' }));
+  await leaveAndReturn(page, '#/actions/custom-tools');
+  await button(/^Free the gpu/i).first().click();
+  await button('Edit', sheet).click();
+  await button('Remove this tool', sheet).click();
+  await holdAnswer(page, 'ext.remove');
+  await button('Remove', sheet).click();
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.querySelectorAll('.sheet').length === 1);
+  assert.ok(await button('Save', sheet).isDisabled());
+  await button('Cancel', sheet).click();
+  await button(/Says hello/).click();
+  await button('Edit', sheet).click();
+  await sheet.getByLabel('What it does').fill('Greets.');
+  await letAnswer(page);
+  await page.locator('.row', { hasText: /Free the gpu/i }).waitFor({ state: 'detached' });
+  assert.equal(await sheet.getByLabel('What it does').inputValue(), 'Greets.');
+
+  await open('add-project');
+  await holdAnswer(page, 'proj.add');
+  await button('Add website').click();
+  await page.getByLabel('Folder to look in').fill('~/half');
+  const roots = page.evaluate(
+    () =>
+      new Promise((done) => {
+        const letIt = window.letAnswer;
+        window.__LEGION_MOCK_CALL_GATE__ = ({ tool, args }) => (tool === 'proj.discover' && done(args.root), null);
+        letIt();
+      }),
+  );
+  assert.equal(await roots, '~');
+});

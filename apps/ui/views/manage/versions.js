@@ -3,7 +3,7 @@
 import { html, useEffect } from '../../vendor/preact-htm.js';
 import { describeUpdate, makeSure, summarizeVersions } from '../../lib/manage.js';
 import { Notice } from '../common.js';
-import { change, keepState, sayLate } from '../kept.js';
+import { keepState, readAgain, sayLate } from '../kept.js';
 import { Gaps, Headline, mayUse, useFleetRead, Waiting } from './parts.js';
 
 /** The updates this app has started: `{ runs: { [machine]: { state, version, note, error } }, all }`. */
@@ -21,21 +21,21 @@ export async function update({ link, capsStore }, machine, next) {
   const put = (run) => updates.patch(HERE, { runs: { ...updates.get(HERE).runs, [machine]: run } });
   put({ state: 'busy' });
   try {
-    await change(machine, 'legion', async () => {
-      const result = await makeSure(machine, () => link.call('meta.update', {}, { on: machine }), async (error) => {
-        const { version } = await link.call('meta.version', {}, { on: machine });
-        if (version === next) return { installed_version: next };
-        // What runs there can still be the old one. Only a download that took too long changed nothing.
-        if (error.code !== 'timeout') throw version;
-        return false;
-      });
-      put({ state: 'done', version: result?.installed_version, note: result?.note });
-      capsStore.invalidate(machine);
+    const result = await makeSure(machine, () => link.call('meta.update', {}, { on: machine }), async (error) => {
+      const { version } = await link.call('meta.version', {}, { on: machine });
+      if (version === next) return { installed_version: next };
+      // What runs there can still be the old one. Only a download that took too long changed nothing.
+      if (error.code !== 'timeout') throw version;
+      return false;
     });
+    put({ state: 'done', version: result?.installed_version, note: result?.note });
+    capsStore.invalidate(machine);
   } catch (error) {
     put({ state: 'failed', error });
     if (!updates.watched(HERE)) sayLate(`${machine} was not updated.`, error);
   }
+  // The next machine does not wait for this.
+  readAgain(machine);
 }
 
 export function VersionsScreen(props) {
