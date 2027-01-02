@@ -15,7 +15,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use legion_proto::{
@@ -23,6 +23,7 @@ use legion_proto::{
     EventSink, HelloParams, HelloResult, Id, MAX_HOPS, Notification, Outcome, PROTOCOL, Request,
     Response, Target, ToolsResult, VERSION, method,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
@@ -31,6 +32,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::relay_gate::{Frame, FrameWriteError, RelayGate};
 use crate::stderr::StderrTail;
+
+#[cfg(feature = "tool-files")]
+mod tool_files;
+#[cfg(feature = "tool-files")]
+pub use tool_files::ToolFiles;
 
 /// Maximum JSON-RPC line length accepted after handshake (matches `legion rpc`).
 const LONGEST_LINE: usize = 16 * 1024 * 1024;
@@ -94,6 +100,17 @@ pub trait TransportHandle: Send + 'static {
     fn nothing_ran(&self) -> Option<ErrorBody> {
         None
     }
+}
+
+/// Lists of tools that were received before, by their hash, so that machines with the same list send
+/// it once. A machine's word for the hash of its list is never taken: both functions work it out.
+pub trait ToolCache: Send + Sync {
+    /// The list that is kept under this hash, if what is kept still gives it.
+    fn get(&self, hash: &str) -> Option<ToolsResult>;
+
+    /// Keeps the result of a `tools` request, `raw` as it arrived, if it gives this hash. Otherwise
+    /// it keeps nothing and reports that the machine told a false one.
+    fn put(&self, hash: &str, raw: &Value);
 }
 
 /// Identity learned during the `hello` handshake.
@@ -191,6 +208,14 @@ pub struct Session {
     refusal: Arc<Mutex<Option<ErrorBody>>>,
     last_word_wait: Duration,
     tools_cache: tokio::sync::Mutex<HashMap<String, Effect>>,
+    tool_cache: Mutex<Option<Arc<dyn ToolCache>>>,
+    /// The hash the far side's list of tools goes by, as far as it is known.
+    tools_hash: Mutex<Option<String>>,
+}
+
+/// What a plain mutex guards; one that a panic left behind is still whole.
+fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Session {
@@ -482,7 +507,21 @@ impl Session {
             refusal,
             last_word_wait,
             tools_cache: tokio::sync::Mutex::default(),
+            tool_cache: Mutex::default(),
+            tools_hash: Mutex::default(),
         }
+    }
+
+    /// Lets the session take lists of tools from this cache and keep them there. Without one it
+    /// asks for the whole list each time.
+    pub fn set_tool_cache(&self, cache: Arc<dyn ToolCache>) {
+        *lock(&self.tool_cache) = Some(cache);
+    }
+
+    /// Notes the hash that the far side told for its list of tools, outside of an answer to `tools`.
+    /// It is only used to look the list up in the cache and to check the one that arrives.
+    pub fn set_tools_hash(&self, hash: &str) {
+        *lock(&self.tools_hash) = Some(hash.to_owned());
     }
 
     /// Information reported by the remote node during `hello`.
@@ -550,6 +589,9 @@ impl Session {
     ///
     /// `gate` guards a listing sent to an unsealed relay on behalf of another machine (see
     /// [`RelayGate`]); a refusal is [`CallError::Refused`].
+    ///
+    /// With a [`ToolCache`], the node's own list is only sent when the cache does not have it. A
+    /// list that does not give the hash told for it is returned all the same, but is not kept.
     pub async fn tools(
         &self,
         on: Option<Target>,
@@ -558,19 +600,88 @@ impl Session {
     ) -> Result<ToolsResult, CallError> {
         let params = match on {
             Some(target) => json!({ "on": target }),
-            None => json!({}),
+            None => {
+                let cache = lock(&self.tool_cache).clone();
+                if let Some(cache) = cache {
+                    return self.tools_by_hash(cache, cancel, gate).await;
+                }
+                json!({})
+            }
         };
+        let value = self.ask_for_tools(params, cancel, gate).await?;
+        self.read_tools(&value)
+    }
+
+    async fn tools_by_hash(
+        &self,
+        cache: Arc<dyn ToolCache>,
+        cancel: CancellationToken,
+        gate: Option<&RelayGate>,
+    ) -> Result<ToolsResult, CallError> {
+        let told = lock(&self.tools_hash).clone();
+        let held = match told.clone() {
+            Some(hash) => {
+                let cache = Arc::clone(&cache);
+                on_disk(move || Some((cache.get(&hash)?.tools, hash))).await
+            }
+            None => None,
+        };
+        // No list has the empty hash, so that asks for the whole one and its hash with it.
+        let if_hash = held.as_ref().map_or("", |(_, hash)| hash);
         let value = self
-            .request(
-                method::TOOLS,
-                params,
-                cancel,
-                EventSink::discard(),
-                None,
-                gate,
-            )
+            .ask_for_tools(json!({ "if_hash": if_hash }), cancel, gate)
             .await?;
-        serde_json::from_value::<ToolsResult>(value).map_err(|err| {
+        let list = self.read_tools(&value)?;
+        if list.same {
+            return match held {
+                Some((tools, _)) => Ok(tools.into()),
+                None => Err(CallError::Remote(
+                    ErrorBody::new(
+                        ErrorCode::Failed,
+                        format!(
+                            "{} did not send its list of tools, as if it were known here.",
+                            self.machine
+                        ),
+                    )
+                    .with_hint("Update legion there, or try again.")
+                    .with_machine(&self.machine),
+                )),
+            };
+        }
+        if let Some(hash) = list.hash.or(told) {
+            let kept = on_disk(move || {
+                cache.put(&hash, &value);
+                Some((cache.get(&hash)?.tools, hash))
+            })
+            .await;
+            // A false hash can be that of another list which is kept, so the hash alone does not say
+            // that this one is.
+            *lock(&self.tools_hash) = kept
+                .filter(|(tools, _)| *tools == list.tools)
+                .map(|(_, hash)| hash);
+        }
+        Ok(list.tools.into())
+    }
+
+    async fn ask_for_tools(
+        &self,
+        params: Value,
+        cancel: CancellationToken,
+        gate: Option<&RelayGate>,
+    ) -> Result<Value, CallError> {
+        self.request(
+            method::TOOLS,
+            params,
+            cancel,
+            EventSink::discard(),
+            None,
+            gate,
+        )
+        .await
+    }
+
+    fn read_tools(&self, value: &Value) -> Result<ToolsResult, CallError> {
+        ToolsResult::deserialize(value).map_err(|err| {
             CallError::Remote(
                 ErrorBody::new(
                     ErrorCode::Failed,
@@ -976,6 +1087,13 @@ impl Drop for Session {
             guard.take();
         }
     }
+}
+
+/// Runs what may touch the disk beside the tasks. `None` also if it panicked.
+async fn on_disk<T: Send + 'static>(
+    work: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    tokio::task::spawn_blocking(work).await.ok().flatten()
 }
 
 struct PendingGuard {

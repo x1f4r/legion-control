@@ -65,8 +65,9 @@ This page is the design the Rust workspace is built to.
       legion-node/             the process that answers other machines, and its guard
       legion-cli/              the `legion` binary: argument parsing and wiring
 
-Dependencies point one way: `proto ← wire`, `proto ← link`, `proto ← content`, `proto ← update`,
-`wire ← mesh`, `os, wire ← term ← ssh`, `os, wire ← core`, `core, term, xfer ← tools`,
+Dependencies point one way: `proto ← wire`, `proto ← link` (and `os, wire, mesh ← link` only for its
+features), `proto ← content`, `proto ← update`, `wire ← mesh`, `os, wire ← term ← ssh`,
+`os, wire ← core`, `core, term, xfer ← tools`,
 `link, tools, update ← net`, `content, core ← doors`, `core, mesh ← relay`, and
 `doors, mesh, net ← node`, with `legion-cli` wiring them together. Only `legion-mesh` and
 `legion-relay` use iroh, and none of its types shows outside them. `legion-os`, `legion-xfer`,

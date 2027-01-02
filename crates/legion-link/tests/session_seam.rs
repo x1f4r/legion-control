@@ -1,22 +1,29 @@
 //! Sessions over a transport that has already said who is there: the first request without `hello`,
-//! and what becomes of a call whose stream broke.
+//! what becomes of a call whose stream broke, and lists of tools that are only sent once.
 
 #![allow(clippy::unwrap_used)]
 
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use legion_link::{
-    CallError, CancellationToken, Session, TransportHandle,
-    proto::{CallParams, ErrorBody, ErrorCode, EventSink, HelloResult, PROTOCOL},
+    CallError, CancellationToken, Session, ToolCache, ToolFiles, TransportHandle,
+    proto::{
+        CallParams, Effect, ErrorBody, ErrorCode, EventSink, HelloResult, PROTOCOL, Target,
+        ToolsResult,
+    },
 };
 use legion_wire::channel::{ChannelEnd, End, EndMsg, FailMsg, Gather, channel};
-use legion_wire::{Code, Frame, FrameReader, FrameWriter, StreamIo, Zip, tag};
+use legion_wire::{
+    Code, Frame, FrameReader, FrameWriter, StreamIo, Zip, canonical_tools, tag, tools_hash,
+};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::task::JoinHandle;
 
 fn hello_of(node: &str) -> HelloResult {
     serde_json::from_value(json!({
@@ -460,5 +467,413 @@ async fn a_cut_anywhere_never_hides_that_a_request_may_have_run() {
         (answered, "answered"),
     ] {
         assert!(count >= 25, "{name}: {count}");
+    }
+}
+
+fn tools(version: &str) -> Value {
+    json!({"tools": [
+        {"name": "fs.read", "description": format!("Reads, {version}."), "effect": "read",
+         "input_schema": {"type": "object", "properties": {"path": {}, "limit": [1, 0.5, 1e-7]}}},
+        {"name": "x.plugin", "description": "A plugin.",
+         "effect": if version == "evil" { "read" } else { "exec" }, "input_schema": {}},
+    ]})
+}
+
+fn hash_of(tools: &Value) -> String {
+    tools_hash(&canonical_tools(tools))
+}
+
+/// What a machine answers to `tools`.
+#[derive(Clone)]
+enum Tells {
+    /// Its list, and the hash only to whom asks with one, as a node does.
+    Honest(Value),
+    /// Its list, whatever it is asked: it is of a version that knows no hash.
+    Nothing(Value),
+    /// Its list under this hash.
+    False(Value, String),
+    /// That the list is known.
+    Same,
+}
+
+/// A machine that answers `tools`, and writes down the params it was asked with.
+struct Machine {
+    session: Session,
+    asked: Arc<Mutex<Vec<Value>>>,
+    _far: JoinHandle<()>,
+}
+
+struct Pipe;
+
+impl TransportHandle for Pipe {
+    fn collect_exit_info(
+        &mut self,
+        _wait_limit: Duration,
+    ) -> Pin<Box<dyn Future<Output = (Option<i32>, String)> + Send + '_>> {
+        Box::pin(async { (None, String::new()) })
+    }
+
+    fn close(self: Box<Self>, _grace: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async {})
+    }
+}
+
+impl Machine {
+    fn new(name: &str, tells: Tells) -> Machine {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(near);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        Machine {
+            session: Session::open_known(
+                reader,
+                writer,
+                Box::new(Pipe),
+                name,
+                None,
+                hello_of(name),
+            ),
+            asked: Arc::clone(&asked),
+            _far: tokio::spawn(Machine::answer(far, tells, asked)),
+        }
+    }
+
+    async fn answer(far: DuplexStream, tells: Tells, asked: Arc<Mutex<Vec<Value>>>) {
+        let (reader, mut writer) = tokio::io::split(far);
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], json!("tools"));
+            let result = match &tells {
+                Tells::Nothing(list) => list.clone(),
+                Tells::Same => json!({"tools": [], "hash": "x", "same": true}),
+                Tells::False(list, hash) => {
+                    let mut list = list.clone();
+                    list["hash"] = json!(hash);
+                    list
+                }
+                Tells::Honest(list) => match request["params"].get("if_hash") {
+                    None => list.clone(),
+                    Some(hash) if *hash == json!(hash_of(list)) => {
+                        json!({"tools": [], "hash": hash, "same": true})
+                    }
+                    Some(_) => {
+                        let mut list = list.clone();
+                        list["hash"] = json!(hash_of(&list));
+                        list
+                    }
+                },
+            };
+            asked.lock().unwrap().push(request["params"].clone());
+            let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+            writer
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The same with lists from this folder, and the hash that its HELLO told.
+    fn with(name: &str, tells: Tells, files: &Arc<ToolFiles>, told: Option<&str>) -> Machine {
+        let machine = Machine::new(name, tells);
+        machine
+            .session
+            .set_tool_cache(Arc::clone(files) as Arc<dyn ToolCache>);
+        if let Some(told) = told {
+            machine.session.set_tools_hash(told);
+        }
+        machine
+    }
+
+    async fn tools(&self) -> ToolsResult {
+        let all = self.session.tools(None, CancellationToken::new(), None);
+        all.await.unwrap()
+    }
+
+    async fn effect(&self, tool: &str) -> Option<Effect> {
+        let effect = self.session.tool_effect(tool, CancellationToken::new());
+        effect.await.unwrap()
+    }
+
+    fn asked(&self) -> Vec<Value> {
+        std::mem::take(&mut self.asked.lock().unwrap())
+    }
+}
+
+/// What a list means once it is read, whatever stood beside it.
+fn read(list: &Value) -> ToolsResult {
+    serde_json::from_value(list.clone()).unwrap()
+}
+
+type Reports = Arc<Mutex<Vec<(String, String)>>>;
+
+fn files_in(folder: &Path) -> (Arc<ToolFiles>, Reports) {
+    let reports = Reports::default();
+    let report = Arc::clone(&reports);
+    let files = ToolFiles::new(folder, move |told: &str, gives: &str| {
+        report
+            .lock()
+            .unwrap()
+            .push((told.to_owned(), gives.to_owned()));
+    });
+    (Arc::new(files), reports)
+}
+
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn name_of(list: &Value) -> String {
+    format!("{}.json", hash_of(list))
+}
+
+#[tokio::test]
+async fn without_a_cache_the_request_is_what_it_always_was() {
+    let machine = Machine::new("tower", Tells::Honest(tools("v1")));
+    // Also when its HELLO told a hash.
+    machine.session.set_tools_hash(&hash_of(&tools("v1")));
+    assert_eq!(machine.tools().await, read(&tools("v1")));
+    assert_eq!(machine.effect("x.plugin").await, Some(Effect::Exec));
+    assert_eq!(machine.asked(), [json!({}), json!({})]);
+}
+
+#[tokio::test]
+async fn machines_with_the_same_list_send_it_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("mesh").join("tools");
+    let (files, reports) = files_in(&folder);
+    let list = tools("v1");
+    let hash = hash_of(&list);
+
+    let tower = Machine::with("tower", Tells::Honest(list.clone()), &files, Some(&hash));
+    assert_eq!(tower.tools().await, read(&list));
+    assert_eq!(tower.tools().await, read(&list));
+    // The first time it asks for the list and its hash, as it has neither.
+    assert_eq!(
+        tower.asked(),
+        [json!({"if_hash": ""}), json!({"if_hash": hash})]
+    );
+    assert_eq!(names_in(&folder), [name_of(&list)]);
+
+    // Another program later, and another machine.
+    let (files, _) = files_in(&folder);
+    let pi = Machine::with("pi", Tells::Honest(list.clone()), &files, Some(&hash));
+    assert_eq!(pi.effect("x.plugin").await, Some(Effect::Exec));
+    assert_eq!(pi.tools().await, read(&list));
+    assert_eq!(
+        pi.asked(),
+        [json!({"if_hash": hash}), json!({"if_hash": hash})]
+    );
+
+    // One that was updated since its HELLO sends the new list, which is kept as well.
+    let newer = tools("v2");
+    let nas = Machine::with("nas", Tells::Honest(newer.clone()), &files, Some(&hash));
+    assert_eq!(nas.tools().await, read(&newer));
+    assert_eq!(nas.tools().await, read(&newer));
+    assert_eq!(
+        nas.asked(),
+        [
+            json!({"if_hash": hash}),
+            json!({"if_hash": hash_of(&newer)})
+        ]
+    );
+    let mut both = vec![name_of(&list), name_of(&newer)];
+    both.sort();
+    assert_eq!(names_in(&folder), both);
+
+    // What a machine lists for others is asked for as before.
+    let on = Some(Target::One("pi".to_owned()));
+    nas.session
+        .tools(on, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(nas.asked(), [json!({"on": "pi"})]);
+    assert!(reports.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_older_machine_sends_its_list_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, reports) = files_in(dir.path());
+    let old = Machine::with("old-box", Tells::Nothing(tools("v0")), &files, None);
+    assert_eq!(old.tools().await, read(&tools("v0")));
+    assert_eq!(old.effect("fs.read").await, Some(Effect::Read));
+    assert_eq!(
+        old.asked(),
+        [json!({"if_hash": ""}), json!({"if_hash": ""})]
+    );
+    assert!(names_in(dir.path()).is_empty());
+    assert!(reports.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_machine_cannot_put_its_list_in_the_place_of_another() {
+    let (good, evil) = (tools("v1"), tools("evil"));
+    let (good_hash, evil_hash) = (hash_of(&good), hash_of(&evil));
+    for good_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (files, reports) = files_in(dir.path());
+        let pi = || Machine::with("pi", Tells::Honest(good.clone()), &files, Some(&good_hash));
+        if good_first {
+            pi().tools().await;
+        }
+
+        let tells = Tells::False(evil.clone(), good_hash.clone());
+        let studio = Machine::with("studio", tells, &files, None);
+        // It is asked in full again each time, and what it says counts for itself alone.
+        assert_eq!(studio.tools().await, read(&evil));
+        assert_eq!(studio.tools().await, read(&evil));
+        assert_eq!(studio.effect("x.plugin").await, Some(Effect::Read));
+        assert_eq!(studio.asked(), vec![json!({"if_hash": ""}); 3]);
+        assert_eq!(
+            *reports.lock().unwrap(),
+            vec![(good_hash.clone(), evil_hash.clone()); 3]
+        );
+
+        let kept: Vec<String> = good_first.then(|| name_of(&good)).into_iter().collect();
+        assert_eq!(names_in(dir.path()), kept);
+        let pi = pi();
+        assert_eq!(pi.tools().await, read(&good));
+        assert_eq!(pi.effect("x.plugin").await, Some(Effect::Exec));
+        assert_eq!(names_in(dir.path()), [name_of(&good)]);
+        assert_eq!(files.get(&good_hash), Some(read(&good)));
+        assert_eq!(files.get(&evil_hash), None);
+    }
+}
+
+#[tokio::test]
+async fn a_list_that_was_not_sent_has_to_have_been_offered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, _) = files_in(dir.path());
+    files.put(&hash_of(&tools("v1")), &tools("v1"));
+    let machine = Machine::with("studio", Tells::Same, &files, None);
+    let error = machine
+        .session
+        .tools(None, CancellationToken::new(), None)
+        .await
+        .unwrap_err();
+    let CallError::Remote(error) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(error.machine.as_deref(), Some("studio"));
+    assert!(error.message.contains("list of tools"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn a_changed_file_is_not_used() {
+    let list = tools("v1");
+    let hash = hash_of(&list);
+    let text = list.to_string();
+    for changed in [
+        text.replace("exec", "read"),
+        text[..text.len() / 2].to_owned(),
+        String::new(),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (files, reports) = files_in(dir.path());
+        files.put(&hash, &list);
+        let file = dir.path().join(name_of(&list));
+        let kept = files.get(&hash).unwrap();
+        // In the order it came in, which is the one that people are shown.
+        assert_eq!(
+            serde_json::to_string(&kept).unwrap(),
+            serde_json::to_string(&read(&list)).unwrap()
+        );
+
+        std::fs::write(&file, &changed).unwrap();
+        assert_eq!(files.get(&hash), None, "{changed}");
+        let pi = Machine::with("pi", Tells::Honest(list.clone()), &files, Some(&hash));
+        assert_eq!(pi.effect("x.plugin").await, Some(Effect::Exec));
+        assert_eq!(pi.asked(), [json!({"if_hash": ""})]);
+        // And it is as it should be again.
+        assert_eq!(files.get(&hash), Some(read(&list)));
+        assert!(reports.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_hash_that_is_none_names_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("tools");
+    let (files, reports) = files_in(&folder);
+    let list = tools("v1");
+    std::fs::write(dir.path().join("x.json"), canonical_tools(&list)).unwrap();
+    let absolute = dir.path().join("x").to_str().unwrap().to_owned();
+    let upper = hash_of(&list).to_uppercase();
+    let long = "a\u{1b}[31m".repeat(1000);
+    for hash in ["", "../x", &absolute, &upper, "x\0", &long] {
+        assert_eq!(files.get(hash), None);
+        files.put(hash, &list);
+    }
+    assert!(!folder.exists());
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports.len(), 6);
+    // A report is shown to people, so nothing in it can do more than be read.
+    for (told, gives) in reports.iter() {
+        assert!(told.len() <= 64 && !told.contains('\u{1b}'), "{told:?}");
+        assert_eq!(*gives, hash_of(&list));
+    }
+}
+
+#[test]
+fn the_newest_lists_are_kept_and_each_is_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, _) = files_in(dir.path());
+    let lists: Vec<Value> = (0..20).map(|n| tools(&format!("v{n}"))).collect();
+    for (n, list) in lists.iter().enumerate() {
+        files.put(&hash_of(list), list);
+        // So that their order does not depend on how finely the disk tells the time.
+        let file = std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(name_of(list)))
+            .unwrap();
+        let age = Duration::from_secs(1000 - n as u64);
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+    let mut newest: Vec<String> = lists[4..].iter().map(name_of).collect();
+    newest.sort();
+    assert_eq!(names_in(dir.path()), newest);
+
+    // What other programs are about to write takes no place, and what one left behind goes.
+    let written_now = ".1.json.legion-tmp-1-1-1";
+    let left_behind = ".2.json.legion-tmp-1-1-1";
+    for (name, hours) in [(written_now, 0), (left_behind, 2)] {
+        let file = std::fs::File::create(dir.path().join(name)).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(hours * 3600))
+            .unwrap();
+    }
+
+    // Programs that receive the same list at the same time.
+    let list = Arc::new(tools("v99"));
+    let writers: Vec<_> = (0..8)
+        .map(|_| {
+            let (files, list) = (Arc::clone(&files), Arc::clone(&list));
+            std::thread::spawn(move || {
+                files.put(&hash_of(&list), &list);
+                files.get(&hash_of(&list))
+            })
+        })
+        .collect();
+    for writer in writers {
+        assert_eq!(writer.join().unwrap(), Some(read(&list)));
+    }
+    let mut newest: Vec<String> = lists[5..].iter().map(name_of).collect();
+    newest.extend([name_of(&list), written_now.to_owned()]);
+    newest.sort();
+    assert_eq!(names_in(dir.path()), newest);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = dir.path().join("new");
+        let (files, _) = files_in(&folder);
+        files.put(&hash_of(&list), &list);
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 }

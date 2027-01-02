@@ -14,6 +14,7 @@
 //! - **`local`**: adds `local::open_local_session` for desktop apps that spawn a local `legion
 //!   rpc` child process.
 //! - **`mesh`**: adds `mesh::PhoneMesh`, the way to machines by their keys, over `legion-mesh`.
+//! - **`tool-files`**: adds `ToolFiles`, lists of tools on disk by their hash, over `legion-wire`.
 //! - **`schemars`**: derives `JsonSchema` on [`RemoteOs`] for `legion-net`.
 //!
 //! ## SSH crypto backend choice
@@ -279,8 +280,10 @@ pub use link::{
 };
 pub use put::{CAP_IF_EXISTS, PutIfExists, PutRequest, PutResult, PutStream};
 pub use relay_gate::is_local_seal_refusal;
+#[cfg(feature = "tool-files")]
+pub use session::ToolFiles;
 pub use session::{
-    CallError, OpenError, Session, SessionInfo, TransportHandle, cancel_reply_timeout,
+    CallError, OpenError, Session, SessionInfo, ToolCache, TransportHandle, cancel_reply_timeout,
 };
 #[cfg(feature = "ssh")]
 pub use ssh::{SshPipe, SshPipeHandle};
