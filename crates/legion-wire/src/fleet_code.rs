@@ -50,88 +50,122 @@ pub(crate) fn check_ok(bytes: &[u8; RANDOM + CHECK]) -> bool {
     blake3::hash(random).as_bytes()[..CHECK] == *check
 }
 
-/// What a byte is to the search for a code.
-const fn class(byte: u8) -> Class {
-    match symbol(byte) {
-        Some(value) => Class::Symbol(value),
-        None if gap(byte) => Class::Gap,
-        None if byte == b'_' || byte.is_ascii_alphanumeric() => Class::Letter,
-        None => Class::Other,
-    }
-}
+/// What the search for a code has to know of a byte is one of these, or zero if it may stand
+/// between two symbols. This one may stand in a code, and has its value in the lowest five bits.
+const SYMBOL: u8 = 0x20;
+/// Belongs to a word, and to no code.
+const LETTER: u8 = 0x40;
+/// Ends whatever stood before it.
+const OTHER: u8 = 0x80;
 
-#[derive(Clone, Copy)]
-enum Class {
-    /// May stand in a code, for this value.
-    Symbol(u8),
-    /// May stand between two symbols of one.
-    Gap,
-    /// Belongs to a word, and to no code.
-    Letter,
-    /// Ends whatever stood before it.
-    Other,
-}
-
-static CLASSES: [Class; 256] = {
-    let mut classes = [Class::Other; 256];
-    let mut byte = 0;
-    while byte < classes.len() {
-        classes[byte] = class(byte as u8);
-        byte += 1;
+static KINDS: [u8; 256] = {
+    let mut kinds = [OTHER; 256];
+    let mut at = 0;
+    while at < kinds.len() {
+        let byte = at as u8;
+        if let Some(value) = symbol(byte) {
+            kinds[at] = SYMBOL | value;
+        } else if gap(byte) {
+            kinds[at] = 0;
+        } else if byte == b'_' || byte.is_ascii_alphanumeric() {
+            kinds[at] = LETTER;
+        }
+        at += 1;
     }
-    classes
+    kinds
 };
 
-/// Whether a whole code stands in these bytes, in any form that [`FleetCode::parse`] reads, and
-/// neither begins nor ends within a word. So the digits of a hash are none. In JSON, `\n`, `\r` and
-/// `\t` count as the white space they stand for.
+/// Whether a whole code stands in these bytes, and neither begins nor ends within a word. So the
+/// digits of a hash are none. In JSON, `\n`, `\r` and `\t` count as the white space they stand for.
+///
+/// Every frame is looked through before it is packed, and a hash for whatever could be a code would
+/// take many times as long as packing it. So only what looks like one is hashed: its letters and
+/// digits all together, each alone or in groups of two, four or eight, with a line break anywhere,
+/// and [`mixed`] as those of a code are. One in groups of three is read by [`FleetCode::parse`] and
+/// not seen here.
 pub(crate) fn stands_in(bytes: &[u8]) -> bool {
-    // The last 32 symbols, five bits each, and for each of them whether a word begins with it.
-    let (mut high, mut low, mut begins) = (0_u32, 0_u128, 0_u32);
-    let mut in_word = false;
+    !only_numbers(bytes) && any_candidate(bytes, check_ok)
+}
+
+/// Whether there is no letter behind F, without which no code is [`mixed`]. Long tables and dumps
+/// are known by this at once.
+fn only_numbers(bytes: &[u8]) -> bool {
+    // A whole block at a time, which the compiler turns into a few instructions.
+    bytes.chunks(64).all(|block| {
+        let letter = |byte: &u8| (byte | 0x20).wrapping_sub(b'g') <= b'z' - b'g';
+        !block.iter().fold(false, |any, byte| any | letter(byte))
+    })
+}
+
+/// Whether `is_code` says yes to any 32 symbols that stand as a code may stand.
+fn any_candidate(bytes: &[u8], is_code: impl Fn(&[u8; RANDOM + CHECK]) -> bool) -> bool {
+    // The last 32 symbols, in a ring, and one bit for each of them: whether a word begins with it.
+    let mut last = Zeroizing::new([0_u8; SYMBOLS]);
+    let (mut count, mut begins, mut in_word) = (0_usize, 0_u32, 0);
     let mut at = 0;
     while let Some(byte) = bytes.get(at) {
         at += 1;
-        match CLASSES[usize::from(*byte)] {
-            Class::Symbol(value) => {
-                high = high << 5 | (low >> 123) as u32;
-                low = low << 5 | u128::from(value);
-                begins = begins << 1 | u32::from(!in_word);
-                in_word = true;
-                let ends = || {
-                    bytes.get(at).is_none_or(|next| {
-                        !matches!(
-                            CLASSES[usize::from(*next)],
-                            Class::Symbol(_) | Class::Letter
-                        )
-                    })
-                };
-                if begins >> 31 == 1 && ends() {
-                    let mut whole = Zeroizing::new([0; RANDOM + CHECK]);
-                    whole[..4].copy_from_slice(&high.to_be_bytes());
-                    whole[4..].copy_from_slice(&low.to_be_bytes());
-                    if check_ok(&whole) {
-                        return true;
-                    }
-                }
+        let kind = KINDS[usize::from(*byte)];
+        if kind < LETTER {
+            // Without a branch, since nobody can guess where the words of a text end.
+            let symbol = u32::from(kind >> 5);
+            last[count % SYMBOLS] = kind & 31;
+            count = count.wrapping_add(symbol as usize);
+            begins = begins << symbol | (symbol & !in_word);
+            in_word = symbol;
+            if begins >> 31 & symbol == 1
+                && in_groups(begins)
+                && bytes
+                    .get(at)
+                    .is_none_or(|next| KINDS[usize::from(*next)] & (SYMBOL | LETTER) == 0)
+                && mixed(&last)
+                && is_code(&packed(&last, count))
+            {
+                return true;
             }
-            Class::Gap => in_word = false,
-            Class::Letter => (begins, in_word) = (0, true),
-            Class::Other => {
-                let white = *byte == b'\\'
-                    && bytes
-                        .get(at)
-                        .is_some_and(|next| matches!(next, b'n' | b'r' | b't'));
-                if white {
-                    at += 1;
-                } else {
-                    begins = 0;
-                }
-                in_word = false;
+        } else if kind == LETTER {
+            (begins, in_word) = (0, 1);
+        } else {
+            in_word = 0;
+            if *byte == b'\\' && matches!(bytes.get(at), Some(b'n' | b'r' | b't')) {
+                at += 1;
+            } else {
+                begins = 0;
             }
         }
     }
     false
+}
+
+/// Whether 32 symbols, among which words begin at these, stand as somebody would write a code.
+fn in_groups(begins: u32) -> bool {
+    // The first one is the highest bit. So these are the ones with an odd number in front.
+    let odd = begins & 0x5555_5555;
+    begins == u32::MAX || odd & odd.wrapping_sub(1) == 0
+}
+
+/// Whether each of the five bits is set in some of these symbols and not in others, as in all but
+/// one in 400 million codes. In numbers, hex digits and columns of a few letters one of them is
+/// not.
+fn mixed(symbols: &[u8; SYMBOLS]) -> bool {
+    let (any, all) = symbols
+        .iter()
+        .fold((0, 31), |(any, all), symbol| (any | symbol, all & symbol));
+    any == 31 && all == 0
+}
+
+/// The bytes for which the symbols of a ring stand, five bits each, the highest first. `first` is
+/// the place of the first one.
+fn packed(ring: &[u8; SYMBOLS], first: usize) -> Zeroizing<[u8; RANDOM + CHECK]> {
+    let mut bytes = Zeroizing::new([0; RANDOM + CHECK]);
+    // Eight symbols fill five bytes.
+    for (group, bytes) in bytes.as_chunks_mut::<5>().0.iter_mut().enumerate() {
+        let bits = (0..8).fold(0_u64, |bits, index| {
+            bits << 5 | u64::from(ring[first.wrapping_add(group * 8 + index) % SYMBOLS])
+        });
+        bytes.copy_from_slice(&bits.to_be_bytes()[3..]);
+    }
+    bytes
 }
 
 /// The secret of a fleet: whoever has it decides who is in.
@@ -148,23 +182,13 @@ impl FleetCode {
     /// Reads a typed code. Case, spaces and hyphens do not matter. `None` if something in it is
     /// wrong, which the check bytes tell.
     pub fn parse(text: &str) -> Option<FleetCode> {
-        let mut bytes = Zeroizing::new([0_u8; RANDOM + CHECK]);
+        let mut symbols = Zeroizing::new([0_u8; SYMBOLS]);
         let mut count = 0;
         for byte in text.bytes().filter(|byte| !gap(*byte)) {
-            let value = symbol(byte)?;
-            if count == SYMBOLS {
-                return None;
-            }
-            // Five bits, the highest first. They fall into one byte or into two.
-            let (at, offset) = (count * 5 / 8, count * 5 % 8);
-            let bits = u16::from(value) << (11 - offset);
-            let [high, low] = bits.to_be_bytes();
-            bytes[at] |= high;
-            if low != 0 {
-                bytes[at + 1] |= low;
-            }
+            *symbols.get_mut(count)? = symbol(byte)?;
             count += 1;
         }
+        let bytes = packed(&symbols, 0);
         if count != SYMBOLS || !check_ok(&bytes) {
             return None;
         }
@@ -235,6 +259,8 @@ impl FleetKey {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::secret::contains_secret;
 
@@ -255,8 +281,18 @@ mod tests {
             SHOWN.replace('0', "o").replace('1', "l"),
             plain.replacen('1', "L", 1).replacen('1', "i", 1),
             format!("{}\r\n{}", &SHOWN[..20], &SHOWN[20..]),
-            plain.chars().map(|letter| format!("{letter} ")).collect(),
+            in_groups_of(1, &plain),
+            in_groups_of(2, &plain),
+            in_groups_of(8, &plain),
         ]
+    }
+
+    fn in_groups_of(size: usize, plain: &str) -> String {
+        let groups = plain.as_bytes().chunks(size);
+        groups
+            .map(|group| std::str::from_utf8(group).unwrap())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     #[test]
@@ -329,6 +365,105 @@ mod tests {
                 assert!(contains_secret(text.as_bytes()), "{text:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_code_is_seen_wherever_a_line_ends_in_it() {
+        for form in [SHOWN.to_owned(), SHOWN.replace('-', "")] {
+            for at in 1..form.len() {
+                for end in ["\n", "\r\n    ", "\\n", "\\r\\n"] {
+                    let text = format!("{}{end}{}", &form[..at], &form[at..]);
+                    assert!(contains_secret(text.as_bytes()), "{text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_code_is_seen_and_not_this_one_alone() {
+        let mut random = [0; 32];
+        for _ in 0..5_000 {
+            random = *blake3::hash(&random).as_bytes();
+            let mut bytes = Zeroizing::new([0; RANDOM]);
+            bytes.copy_from_slice(&random[..RANDOM]);
+            let shown = FleetCode(bytes).show();
+            let plain = shown.replace('-', "");
+            let size = 1 << (random[31] % 4);
+            for form in [shown.to_string(), in_groups_of(size, &plain), plain] {
+                // Whatever stands in front may fill any part of what the search remembers.
+                let before = &"to be or not 12 34 5678 x9 "[usize::from(random[30] % 27)..];
+                let text = format!("{before} {form} and more");
+                assert!(contains_secret(text.as_bytes()), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_data_costs_almost_no_hashes() {
+        // One hash takes as long as packing dozens of bytes, so one for each word would make a
+        // table many times as slow to send.
+        let hashes = |text: &str| {
+            let hashes = Cell::new(0);
+            let count = |_: &[u8; RANDOM + CHECK]| {
+                hashes.set(hashes.get() + 1);
+                false
+            };
+            assert!(!any_candidate(text.as_bytes(), count));
+            hashes.get()
+        };
+        // The same numbers each time, so that the counts are the same too.
+        let mut numbers = blake3::Hasher::new().finalize_xof();
+        let mut number = || {
+            let mut bytes = [0; 4];
+            numbers.fill(&mut bytes);
+            u32::from_le_bytes(bytes)
+        };
+        let mut text = |piece: &mut dyn FnMut(u32) -> String| {
+            let mut text = String::new();
+            while text.len() < 100_000 {
+                text.push_str(&piece(number()));
+            }
+            text
+        };
+        for numeric in [
+            text(&mut |number| format!("{} ", number % 100_000)),
+            text(&mut |number| format!("{} ", 1000 + number % 9000)),
+            text(&mut |number| format!("{}\t", number % 2)),
+            text(&mut |number| format!("{:02x} ", number % 256)),
+            text(&mut |number| format!("{:04x} ", number % 65_536)),
+            text(&mut |number| format!("{number:08X}-")),
+        ] {
+            assert_eq!(hashes(&numeric), 0, "{}", &numeric[..40]);
+            assert!(only_numbers(numeric.as_bytes()));
+        }
+        // With letters among them, and columns of few letters.
+        for other in [
+            text(&mut |number| format!("row {} {} {}\n", number % 97, number % 7919, number >> 9)),
+            text(&mut |number| format!("{:04x} {:02x} xyz\n", number % 65_536, number % 256)),
+            text(&mut |number| if number % 2 == 0 { "Y\t" } else { "N\t" }.to_owned()),
+            text(&mut |number| format!("{} ", ["ACGT", "TTAG", "CCGA"][number as usize % 3])),
+        ] {
+            assert!(hashes(&other) < 20, "{}: {}", &other[..40], hashes(&other));
+        }
+        let words = [
+            "a", "to", "in", "the", "and", "disk", "moved", "twelve", "machine", "restarts",
+        ];
+        let prose = text(&mut |number| format!("{} ", words[number as usize % words.len()]));
+        assert!(hashes(&prose) < 500, "{}", hashes(&prose));
+    }
+
+    #[test]
+    fn a_text_that_could_hold_a_code_is_looked_through() {
+        for byte in 0..=u8::MAX {
+            if symbol(byte).is_some_and(|value| value > 15) {
+                for at in [0, 1, 63, 64, 127, 128, 199] {
+                    let mut text = [b'7'; 200];
+                    text[at] = byte;
+                    assert!(!only_numbers(&text), "{byte} at {at}");
+                }
+            }
+        }
+        assert!(only_numbers(b"") && only_numbers(b"2001:db8::7 a0-FF, [1, 2]\n"));
     }
 
     #[test]

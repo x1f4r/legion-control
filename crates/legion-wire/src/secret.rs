@@ -36,20 +36,25 @@ pub const PREFIXES: &[&str] = &[
     "legion-guest-1.",
 ];
 
-/// The first bytes of [`PREFIXES`], so that long data is looked through at speed.
-const FIRST: [bool; 256] = {
-    let mut first = [false; 256];
+/// For every byte, one bit for each of [`PREFIXES`] that begins with it, and for each that has it
+/// second. So long data is looked through at speed, and hardly any word is compared with them all.
+static FIRST: [u32; 256] = having(0);
+static SECOND: [u32; 256] = having(1);
+
+const fn having(place: usize) -> [u32; 256] {
+    assert!(PREFIXES.len() <= u32::BITS as usize);
+    let mut having = [0; 256];
     let mut index = 0;
     while index < PREFIXES.len() {
-        first[PREFIXES[index].as_bytes()[0] as usize] = true;
+        having[PREFIXES[index].as_bytes()[place] as usize] |= 1 << index;
         index += 1;
     }
-    first
-};
+    having
+}
 
-/// Whether these bytes hold a known secret: a word that starts like one, or a whole fleet code in any
-/// way of writing it that is read as one. A word is what the audit log takes for
-/// one: letters, digits, `_`, `-` and `.`. So `sk-` in `task-list` is none.
+/// Whether these bytes hold a known secret: a word that starts like one, or a whole fleet code, in
+/// groups or not. A word is what the audit log takes for one: letters, digits, `_`, `-` and `.`. So
+/// `sk-` in `task-list` is none.
 ///
 /// A secret right behind an escape such as `\n` in JSON stands behind a letter there, so the last
 /// letter of an escape ends a word as well.
@@ -59,8 +64,8 @@ pub fn contains_secret(bytes: &[u8]) -> bool {
 
 fn has_word(bytes: &[u8]) -> bool {
     let in_word = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.');
-    bytes.iter().enumerate().any(|(at, byte)| {
-        FIRST[usize::from(*byte)]
+    bytes.windows(2).enumerate().any(|(at, pair)| {
+        FIRST[usize::from(pair[0])] & SECOND[usize::from(pair[1])] != 0
             && (at == 0
                 || !in_word(bytes[at - 1])
                 || (at >= 2
@@ -80,6 +85,7 @@ mod tests {
     fn finds_every_prefix_as_a_word_and_only_as_a_word() {
         for prefix in PREFIXES {
             for text in [
+                (*prefix).to_owned(),
                 format!("{prefix}abc"),
                 format!("say {prefix}abc now"),
                 format!("{{\"line\":\"{prefix}abc\"}}"),
