@@ -1,7 +1,7 @@
 // All tools (technical mode) and the form that runs one tool, which Actions and Settings share.
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
-import { callOffWork, CodeText, Loading, MachineAway, Notice, ResultView, runsOnceOn, UnreadNotice, useWaitingWork } from './common.js';
+import { callOffWork, CodeText, Loading, MachineAway, Notice, ResultView, runsOnceOn, Select, UnreadNotice, useWaitingWork } from './common.js';
 import { sayLate } from './kept.js';
 import { lookAtWork } from './power.js';
 import { SplitView } from './split-view.js';
@@ -512,36 +512,32 @@ export function ToolDetail({
         ? html`
             <label class="field" htmlFor="tool-target-on">
               <span>Run on</span>
-              <select
+              <${Select}
                 id="tool-target-on"
                 value=${targetMode}
                 disabled=${locked}
-                onChange=${(e) => {
-                  setTargetMode(e.target.value);
+                options=${[
+                  { value: 'local', label: localNode === 'This computer' ? 'This computer' : `${localNode} (this machine)` },
+                  ...remoteMachines.map((m) => ({ value: m.name, label: `${m.name}${howItStands(m)}` })),
+                  ...(machineNames.length > 1
+                    ? [
+                        {
+                          value: 'all',
+                          label: skippedNames.length > 0
+                            ? `All on machines (${answeringNames.length} of ${machineNames.length})`
+                            : 'All machines',
+                        },
+                        { value: 'multi', label: 'Several machines' },
+                      ]
+                    : []),
+                ]}
+                onChange=${(next) => {
+                  setTargetMode(next);
                   setError(null);
                   setResult(null);
                   setEvents([]);
                 }}
-              >
-                <option value="local">
-                  ${localNode === 'This computer' ? 'This computer' : `${localNode} (this machine)`}
-                </option>
-                ${remoteMachines.map((m) => {
-                  return html`<option key=${m.name} value=${m.name}>${m.name}${howItStands(m)}</option>`;
-                })}
-                ${machineNames.length > 1
-                  ? html`
-                      <option value="all">
-                        ${skippedNames.length > 0
-                          ? `All on machines (${answeringNames.length} of ${machineNames.length})`
-                          : 'All machines'}
-                      </option>
-                    `
-                  : null}
-                ${machineNames.length > 1
-                  ? html`<option value="multi">Several machines</option>`
-                  : null}
-              </select>
+              />
               ${isSingleRemote
                 ? html`
                     <small>

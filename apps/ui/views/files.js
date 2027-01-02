@@ -70,7 +70,7 @@ import {
 import { routeHref } from '../lib/route.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { thumbCacheKey } from '../lib/thumb-cache.js';
-import { canAskAgain, Empty, Loading, MachineAway, MachineName, Notice, OlderMachineNote, ProgressBar, SwipeRow, UnreadNotice, useAskAgain } from './common.js';
+import { canAskAgain, Empty, Loading, MachineAway, Notice, OlderMachineNote, ProgressBar, SwipeRow, UnreadNotice, useAskAgain } from './common.js';
 import {
   FolderMoreSheet,
   GoToFolderSheet,
@@ -2000,7 +2000,13 @@ export function FilesHome({
     thumbCache,
   });
 
-  const unread = [readErrors.favourites && 'favourites', readErrors.sync && 'synced folders'].filter(Boolean);
+  // What was read before stays. That its machine is silent is said at the machine, not above the places.
+  const failed = [
+    { what: 'favourites', known: favourites !== NONE, error: readErrors.favourites },
+    { what: 'synced folders', known: syncFolders !== NONE, error: readErrors.sync },
+  ].filter(({ error }) => error);
+  const unread = failed.filter(({ known, error }) => !known || !isSilence(error));
+  useAskAgain(unread.length === 0 ? failed[0]?.error : null, onRetryRead);
   // What comes first on the page is given a moment, so the machines below it are not pushed away.
   const isComplete = [favourites !== NONE || readErrors.favourites, syncFolders !== NONE || readErrors.sync].every(Boolean);
 
@@ -2008,8 +2014,8 @@ export function FilesHome({
     <div class=${isComplete ? 'files-home' : 'files-home late'}>
       ${unread.length > 0
         ? html`<${UnreadListNotice}
-            what=${unread.join(' and ')}
-            error=${readErrors.favourites || readErrors.sync}
+            what=${unread.map(({ what }) => what).join(' and ')}
+            error=${unread[0].error}
             onRetry=${onRetryRead}
           />`
         : null}
@@ -2069,15 +2075,12 @@ export function FilesHome({
                     }}
                   >
                     <${EntryThumb} entry=${{ ...item, name: label }} thumbUrl=${thumbUrl} />
-                    <${FileName}
-                      as="strong"
-                      name=${label}
-                      before=${prevLabel}
-                      after=${nextLabel}
-                      lines=${2}
-                      titleOnHover=${false}
-                    />
-                    <span class="tile-where">${shortName(where)}</span>
+                    <span class="row-pair">
+                      <strong><${FileName} name=${label} before=${prevLabel} after=${nextLabel} lines=${2} /></strong>
+                      ${missing
+                        ? html`<span class="tile-where">${where}</span>`
+                        : html`<span><${FileName} className="tile-where" name=${where} lines=${2} dim=${false} /></span>`}
+                    </span>
                   </a>
                 `;
               })}
@@ -2151,7 +2154,7 @@ export function FilesHome({
               <span class=${machineDot({ ...m, busy: false })} aria-hidden="true"></span>
               <span class="row-pair">
                 <span>
-                  <span class="title"><${MachineName} name=${m.name} /></span>
+                  <span class="title"><bdi>${m.name}</bdi></span>
                   ${m.isLocalComputer && m.name !== PENDING_LOCAL_MACHINE_NAME
                     ? html`<span class="sub">This computer</span>`
                     : null}

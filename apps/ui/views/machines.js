@@ -2,7 +2,7 @@
 // floor of its row; a machine that is off has no line.
 
 import { html } from '../vendor/preact-htm.js';
-import { Empty, MachineName, Notice, PassingNote, Trace, useCutOff } from './common.js';
+import { Empty, Notice, PassingNote, Trace, useCutOff } from './common.js';
 import { PaneName } from './file-name.js';
 import {
   formatMachineRowState,
@@ -58,7 +58,7 @@ function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now,
       aria-current=${selected ? 'true' : undefined}
     >
       <span class="machine-head">
-        <strong class="machine-name"><${MachineName} name=${machine.name} /></strong>
+        <strong class="machine-name"><bdi>${machine.name}</bdi></strong>
         ${look ? html`<span class="machine-look">${look}</span>` : null}
       </span>
       <span class="machine-line">
@@ -117,7 +117,7 @@ function OffRow({ machine, selected, allowedSet, wakePending, now, onEnsureAwake
   return html`
     <div class=${['machine off', wakePending ? 'waking' : '', selected ? 'selected' : ''].filter(Boolean).join(' ')}>
       <a class="machine-link" href=${href} aria-current=${selected ? 'true' : undefined} onClick=${handleOpen}>
-        <strong class="machine-name"><${MachineName} name=${machine.name} /></strong>
+        <strong class="machine-name"><bdi>${machine.name}</bdi></strong>
         <span class="machine-aside">${refused ? 'No access ' : 'Off '}</span>
         ${state ? html`<span class="machine-word">${state}</span>` : null}
       </a>

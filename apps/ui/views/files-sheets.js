@@ -28,7 +28,7 @@ import { shareMachineStatus } from '../lib/share.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { mayWake } from '../lib/wake.js';
 import { useMenu } from './files-menu.js';
-import { Choices, Notice, Sheet, UnreadNotice, writeClipboard } from './common.js';
+import { Choices, Notice, Select, Sheet, UnreadNotice, writeClipboard } from './common.js';
 import { FileName, FileNameList, FileNameSingle } from './file-name.js';
 import { say, useSending } from './kept.js';
 
@@ -1373,9 +1373,7 @@ export function SyncAddMachineSheet({ syncFolder, localNode, machines, link, onC
             <form onSubmit=${submit}>
               <label class="field">
                 <span>Machine</span>
-                <select value=${machine} disabled=${busy} onChange=${(e) => setMachine(e.target.value)}>
-                  ${candidates.map((m) => html`<option key=${m.name} value=${m.name}>${m.name}</option>`)}
-                </select>
+                <${Select} value=${machine} disabled=${busy} options=${candidates.map((m) => ({ value: m.name, label: m.name }))} onChange=${setMachine} />
               </label>
               <label class="field">
                 <span>Folder path on ${shortName(machine)}</span>

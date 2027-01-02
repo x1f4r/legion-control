@@ -749,22 +749,21 @@ a[data-entry-path] {
 
 .pins .tile:active { background: var(--press-surface); }
 
-.pins .thumb {
-  grid-row: 1 / span 2;
-  align-self: center;
-}
+.pins .thumb { align-self: center; }
 
 .pins .tile strong {
-  align-self: end;
-  min-width: 0;
   font-weight: 500;
   line-height: 1.3;
 }
 
-.pins .tile strong:last-child { align-self: center; }
+/* The name of a place, and below it where it is. */
+.pins .row-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+}
 
 .pins .tile-where {
-  min-width: 0;
   color: var(--dim);
   font-size: var(--text-sub);
   line-height: 1.35;
@@ -782,7 +781,6 @@ a[data-entry-path] {
   }
 
   .split-left .pins .tile {
-    grid-template-columns: var(--lead) minmax(0, 1fr) auto;
     column-gap: 12px;
     min-height: var(--tap);
     padding: calc(var(--row-py) - 4px) var(--row-px);
@@ -792,11 +790,16 @@ a[data-entry-path] {
 
   .split-left .pins .tile:active { background: var(--press-surface); }
 
-  .split-left .pins .thumb { grid-row: 1; }
+  /* Both on one line where they fit. */
+  .split-left .pins .row-pair {
+    display: flex;
+    align-items: center;
+  }
 
-  .split-left .pins .tile :is(strong, .tile-where) { align-self: center; }
+  /* A fitted text has 2px to spare. */
+  .split-left .pins .row-pair > :last-child { margin-inline-end: -2px; }
 
-  .split-left .pins .tile.missing .tile-where { grid-column: 2; }
+  .split-left .pins .missing .row-pair > :last-child { flex-basis: 100%; }
 }
 
 /* A place with no tools or no heads starts right under what it does have. */

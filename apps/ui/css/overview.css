@@ -455,7 +455,7 @@
 
 /* On a phone a name and its largest figure; in two columns a table with sortable figures. */
 .ov-thead,
-.ov-cell {
+.ov-cells {
   display: none;
 }
 
@@ -581,8 +581,21 @@
     display: none;
   }
 
+  /* The figures stand under a name that leaves them no room. */
   .ov-programs .ov-prog {
+    flex-wrap: wrap;
+    gap: 0 8px;
+  }
+
+  .ov-programs .ov-prog .row-pair {
+    flex: 1 1 auto;
+  }
+
+  .ov-prog .ov-cells {
+    flex: none;
+    display: flex;
     gap: 8px;
+    margin-inline-start: auto;
   }
 
   .ov-th {
@@ -628,7 +641,6 @@
   }
 
   .ov-prog .ov-cell {
-    display: block;
     flex: none;
     min-width: 64px;
     color: var(--dim);

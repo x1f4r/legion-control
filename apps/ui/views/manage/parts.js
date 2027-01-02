@@ -6,7 +6,7 @@ import { allowedOn } from '../../lib/capabilities.js';
 import { plainErrorMessage } from '../../lib/errors.js';
 import { describeGaps, joinNames, readFrom, unexplainedFailures } from '../../lib/manage.js';
 import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite, splitRoleDescription } from '../../lib/settings.js';
-import { CutOff, Notice, Sheet, UnreadNotice, useCutOff } from '../common.js';
+import { CutOff, Notice, Select, Sheet, UnreadNotice, useCutOff } from '../common.js';
 import { ChoiceList, Outcome } from '../connection-parts.js';
 import { answersTo, say, useReadAgain, useSending } from '../kept.js';
 
@@ -252,9 +252,7 @@ export function SelectField({ label, value, options: offered, onChange }) {
   return html`
     <div class="field">
       <label for=${id} class="field-label"><span>${label}</span></label>
-      <select id=${id} class="input plain" value=${value} onChange=${(e) => onChange(e.currentTarget.value)}>
-        ${options.map((o) => html`<option key=${o.value} value=${o.value}>${o.label}</option>`)}
-      </select>
+      <${Select} id=${id} class="input plain" value=${value} options=${options} onChange=${onChange} />
     </div>
   `;
 }
@@ -263,12 +261,9 @@ export function SelectField({ label, value, options: offered, onChange }) {
 export function MachineSelect({ names, value, every = false, onChange }) {
   const shown = [...new Set([...names, value].filter(Boolean))];
   if (shown.length < 2 && !(every && value)) return null;
-  return html`
-    <select class="input plain" aria-label="Machine" value=${value} onChange=${(e) => onChange(e.currentTarget.value)}>
-      ${every ? html`<option value="">Every machine</option>` : null}
-      ${shown.map((name) => html`<option key=${name} value=${name}>${name}</option>`)}
-    </select>
-  `;
+  const options = shown.map((name) => ({ value: name, label: name }));
+  if (every) options.unshift({ value: '', label: 'Every machine' });
+  return html`<${Select} class="input plain" aria-label="Machine" value=${value || ''} options=${options} onChange=${onChange} />`;
 }
 
 /** The roles this device may hand out on `machine`, weakest first as the node lists them. */

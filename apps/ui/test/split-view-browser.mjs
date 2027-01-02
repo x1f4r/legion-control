@@ -798,3 +798,31 @@ splitViewTest('heads stand over their columns with a mouse and a finger, and the
     await ctx.close();
   }
 });
+
+splitViewTest('a long name of a machine is whole in the lists, and moves them no more than a short one', async ({ server, browser, tracker, consoleErrors, pageErrors }) => {
+  const ctx = await browser.newContext({ viewport: { width: 834, height: 1112 }, hasTouch: true });
+  await ctx.addInitScript(() => localStorage.setItem('legion.settings.v1', JSON.stringify({ textSize: 'large' })));
+  const page = tracker.attach(await ctx.newPage(), {
+    label: 'long machine name',
+    collectConsole: consoleErrors,
+    collectPage: pageErrors,
+  });
+  const cut = (selector) =>
+    page.locator(selector, { hasText: LONG_MACHINE_NAME }).first().evaluate((el) =>
+      [el, ...el.querySelectorAll('*')].some((part) => part.scrollWidth > part.clientWidth + 1 && getComputedStyle(part).overflowX !== 'visible'));
+
+  await page.goto(`${server.url}/?mock=longnames#/machines/tower`, { waitUntil: 'domcontentloaded' });
+  const first = page.locator('.split-left a.machine').first();
+  const heading = (name) => page.locator('.split-right h2.pane-title', { hasText: name }).locator('.fn-slot[data-fn-ready="1"]').waitFor();
+  await heading('tower');
+  const before = (await first.boundingBox()).y;
+  assert.equal(await cut('.split-left .machine-name'), false, 'the list of machines shows the whole name');
+  await page.locator('.split-left a.machine', { hasText: LONG_MACHINE_NAME }).click();
+  await heading(LONG_MACHINE_NAME.slice(0, 8));
+  assert.equal((await first.boundingBox()).y, before, 'the list stays where it was');
+
+  await page.goto(`${server.url}/?mock=longnames#/files`, { waitUntil: 'domcontentloaded' });
+  await page.locator('.split-left .files-home .row', { hasText: LONG_MACHINE_NAME }).first().waitFor();
+  assert.equal(await cut('.split-left .files-home .row'), false, 'so does the side list of Files');
+  await ctx.close();
+});

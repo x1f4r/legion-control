@@ -6,7 +6,7 @@ import { Icon } from '../icons.js';
 import { Choices, CopyButton, Notice } from './common.js';
 import { Facts, ValueRow } from './connection-parts.js';
 import { ConnectionsPage } from './connections.js';
-import { FileNameSingle, PaneName } from './file-name.js';
+import { PaneName } from './file-name.js';
 import { say, sayLate } from './kept.js';
 import { ManageScreen } from '../lazy.js';
 import { SplitView } from './split-view.js';
@@ -307,7 +307,7 @@ function UpdateSettings({
       rows=${[
         [updater ? 'This app' : 'Interface', version],
         [
-          nodeInfo?.node ? html`<${FileNameSingle} name=${nodeInfo.node} lines=${2} />` : 'Connected machine',
+          nodeInfo?.node ? html`<bdi>${nodeInfo.node}</bdi>` : 'Connected machine',
           `${nodeInfo?.version || 'unknown'}${technical && nodeInfo?.build ? ` (${nodeInfo.build})` : ''}`,
         ],
         technical && ['Protocol', String(nodeInfo?.protocol ?? 1)],

@@ -6,7 +6,7 @@ import { canJoinFleet, LONG_MS, machineProblems, makeSure, nameFromAddress, read
 import { LONG_LINE, shortName } from '../../lib/format.js';
 import { leaveScreen } from '../../lib/history.js';
 import { routeHref } from '../../lib/route.js';
-import { MachineName, Notice, Sheet, UnreadNotice, useCutOff } from '../common.js';
+import { Notice, Sheet, UnreadNotice, useCutOff } from '../common.js';
 import { change, keepState, say, useChanges, useReadAgain } from '../kept.js';
 import { FormSheet, TextField, Waiting } from './parts.js';
 
@@ -141,7 +141,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
                     <div key=${c.ssh} class="row">
                       <span class=${c.online && !cutOff ? 'dot' : 'dot off'} aria-hidden="true"></span>
                       <span class="body">
-                        <span class="title"><${MachineName} name=${c.name} /></span>
+                        <span class="title"><bdi>${c.name}</bdi></span>
                         <span class="sub">${c.online ? osName(c.os) : `${osName(c.os)}, off`}</span>
                       </span>
                       ${mayAdd
@@ -175,7 +175,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
               ${listed.map((m) => {
                 const body = html`
                   <span class="body">
-                    <span class="title"><${MachineName} name=${m.name} /></span>
+                    <span class="title"><bdi>${m.name}</bdi></span>
                     <span class="sub">${joined[m.name] ? joinTitle(m.name, joined[m.name]) : describeEntry(m)}</span>
                   </span>
                 `;

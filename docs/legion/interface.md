@@ -32,7 +32,9 @@ It is quiet: a screen shows the thing it is about, and the chrome stays out of t
 - **A control shows its edge.** The outline of a field, radio, checkbox or switch that is not chosen is
   `--control`, 3:1 on every ground. Lines that only decorate stay quieter.
 - **A name that is cut keeps its end,** because that is where machines and files differ, and has its
-  full text as `title`.
+  full text as `title`. The name of a machine, token or project has at most 64 characters: in lists,
+  sentences and buttons it is never cut and takes the lines it needs. What a row is about comes
+  before where it is, and the second goes below when both do not fit.
 - **Radii step with size:** 8 for controls and rows, 12 for groups, 20 for sheets.
 - **Motion answers the person.** Presses answer at once, sheets and menus take 220 ms or less, and
   nothing moves on its own except a live value. Under reduced motion nothing moves.
@@ -58,9 +60,9 @@ the tokens; a colour, size or duration written by hand is a mistake.
   ask for the height of `shell`, because a keyboard does not change that of the window.
 - **A machine** has the same tabs on every size: Overview, Files, Command, Services, Projects and
   Activity. All are in sight, on two lines where one is too narrow. Power is a button in its
-  header that opens a menu; `#/machines/<name>/power` opens it. Its Files tab is the Files screen
-  itself (`FilesView` with `inMachine`), open at that machine's home, so every menu, key and
-  selection is the same in both.
+  header that opens a menu; `#/machines/<name>/power` opens it once the machine has answered. Its
+  Files tab is the Files screen itself (`FilesView` with `inMachine`), open at that machine's home,
+  so every menu, key and selection is the same in both.
 - **Jump to** (Ctrl+K, Command+K on a Mac) finds machines, places, settings and actions by name,
   and single tools when Technical details is on. Entries come from `jumpIndex` in `lib/actions.js`.
   Only what this device may do is listed. `#/actions` shows the same index as a page.

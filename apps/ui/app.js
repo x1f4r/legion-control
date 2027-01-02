@@ -7,6 +7,7 @@ import { findActionById, hasManageScreen } from './lib/actions.js';
 import {
   formatMachinesHeaderSubtitle,
   friendlyJobName,
+  machineRefused,
 } from './lib/activity.js';
 import { createCache } from './lib/cache.js';
 import { withLimits } from './lib/call-limit.js';
@@ -90,7 +91,7 @@ import { createWakeController, mayWake, setDefaultWakeController } from './lib/w
 import { ActionsView, FilesDock, FilesView, FilesViewer, loadOtherViews, ManageScreen, SettingsView } from './lazy.js';
 import { createLink } from './link/index.js';
 import { ActivityView } from './views/activity.js';
-import { CutOff, CutOffContext, MachineName, Notice, Sheet, useAskAgain, WakeSheet } from './views/common.js';
+import { CutOff, CutOffContext, Notice, Sheet, useAskAgain, WakeSheet } from './views/common.js';
 import { FileNameSingle } from './views/file-name.js';
 import { sayLate, useSending } from './views/kept.js';
 import { commandAccess, CommandComposer, hasCommandLine, mayCommand } from './views/command.js';
@@ -419,6 +420,8 @@ function App() {
   const [jumpOpen, setJumpOpen] = useState(false);
   // The machine whose power menu is open.
   const [powerFor, setPowerFor] = useState(null);
+  // The machine whose power menu opens once it has answered, and has its button.
+  const [powerWanted, setPowerWanted] = useState(null);
   const [commandRunsByMachine, setCommandRunsByMachine] = useState({});
   // What is typed on a machine's command line stays with that machine.
   const [commandDrafts, setCommandDrafts] = useState({});
@@ -976,6 +979,7 @@ function App() {
       }
       // One change of the address can arrive twice. Only leaving the machine closes its menu.
       setPowerFor((open) => (open === next.machine ? open : null));
+      setPowerWanted((wanted) => (wanted === next.machine && next.tab === 'overview' ? wanted : null));
       setRoute(next);
     }
     function onPopState() {
@@ -2266,8 +2270,19 @@ function App() {
     window.history.replaceState(window.history.state, '', routeHref(plain));
     lastHashRef.current = window.location.hash;
     setRoute(plain);
-    setPowerFor(route.machine);
+    setPowerWanted(route.machine);
   }, [route]);
+
+  // What can be done about a machine that is off, silent or refuses stands on its page. What was opened
+  // while it was asked stays in front.
+  useLayoutEffect(() => {
+    if (!powerWanted || !snapshot?.machines?.length) return;
+    const machine = snapshot.machines.find((m) => m.name === powerWanted);
+    if (machine && !machine.reachable && !machine.unanswered && (machine.asking || machine.status === 'asking')) return;
+    setPowerWanted(null);
+    const isCovered = document.querySelector('.scrim, dialog[open]');
+    if (machine?.reachable && !machineRefused(machine) && !isCovered) setPowerFor(powerWanted);
+  }, [powerWanted, snapshot]);
 
   // On that screen already, such a link only opens the menu: nothing to go back from.
   function onShellClick(e) {
@@ -2977,16 +2992,16 @@ function App() {
 
   /**
    * The header of a screen inside a place: back, its title, and what belongs beside it. `isName`: the
-   * title is a name that someone gave, so where it is cut its end stays.
+   * title is a name that someone gave, so where it is cut its end stays, and it is not taken for one of `peers`.
    */
-  function subHeader(title, { isName = false, fact = null, before = null, after = null, back = goBack, backLabel = 'Back', className = '' } = {}) {
+  function subHeader(title, { isName = false, peers = null, fact = null, before = null, after = null, back = goBack, backLabel = 'Back', className = '' } = {}) {
     return html`
       <header class=${`top sub ${className}`.trim()} data-tauri-drag-region>
         <button type="button" class="btn icon back" aria-label=${backLabel} onClick=${back}>
           <${Icon} name="back" />
         </button>
         ${before}
-        <h1 aria-label=${isName ? [title, fact].filter(Boolean).join(', ') : undefined} data-tauri-drag-region><span data-tauri-drag-region>${isName ? html`<${FileNameSingle} name=${title} lines=${inFolderTitle && banner ? 1 : 2} data-tauri-drag-region />` : title}</span>${fact ? html`<small>${fact}</small>` : null}</h1>
+        <h1 aria-label=${isName ? [title, fact?.trim()].filter(Boolean).join(', ') : undefined} data-tauri-drag-region><span data-tauri-drag-region>${isName ? html`<${FileNameSingle} name=${title} peers=${peers} lines=${inFolderTitle && banner ? 1 : 2} data-tauri-drag-region />` : title}</span>${fact ? html`<small>${fact}</small>` : null}</h1>
         ${after}
       </header>
     `;
@@ -3041,8 +3056,10 @@ function App() {
       const isChecked = !m?.unanswered && (m?.asking || m?.status === 'asking');
       return subHeader(pageName, {
         isName: true,
+        peers: machines.map((other) => other.name),
         className: 'with-tabs',
-        fact: !cutOff && (m?.reachable || (isChecked && route.tab === 'overview')) ? formatMachineStateLine(m) : null,
+        // The other tabs say that it is asked. They keep the line its state will take.
+        fact: cutOff || !(m?.reachable || isChecked) ? null : m.reachable || route.tab === 'overview' ? formatMachineStateLine(m) : '\u00a0',
         before: m || !snapshot ? html`<span class=${machineDot(m)} aria-hidden="true"></span>` : null,
         after: html`
           <${PowerButton} machine=${m} />
@@ -3253,7 +3270,7 @@ function App() {
                     title=${transferSummary ? visibleToast.message : undefined}
                     onClick=${clearToast}
                   >
-                    ${transferSummary && html`<b aria-hidden="true"><${MachineName} name=${transferSummary} /></b>`}
+                    ${transferSummary && html`<b aria-hidden="true">${transferSummary}</b>`}
                     ${visibleToast.actionLabel}
                   </a>
                 `

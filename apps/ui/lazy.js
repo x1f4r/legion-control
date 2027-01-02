@@ -2,8 +2,7 @@
 // as the first screen is up and the browser has nothing else to do.
 
 import { html, useEffect, useState } from './vendor/preact-htm.js';
-
-const SAY_LOADING_AFTER_MS = 400;
+import { Loading } from './views/common.js';
 
 /** A component that stands for `name` in the module `load` imports. `quiet` says nothing meanwhile. */
 export function lazy(load, name, { quiet = false } = {}) {
@@ -30,21 +29,17 @@ export function lazy(load, name, { quiet = false } = {}) {
       if (drawn) return undefined;
       let alive = true;
       const move = (next) => {
-        window.clearTimeout(timer);
         if (alive) setPhase(next);
       };
       // Also when the module came after the first drawing: that one is still empty.
-      const timer = window.setTimeout(() => move('slow'), SAY_LOADING_AFTER_MS);
       start().then(() => move('ready'), () => move('failed'));
       return () => {
         alive = false;
-        window.clearTimeout(timer);
       };
     }, []);
 
     if (View) return html`<${View} ...${props} />`;
     if (quiet) return null;
-    if (phase === 'slow') return html`<div class="empty" role="status">Loading…</div>`;
     if (phase === 'failed') {
       // The node was updated or is out of reach. The page that loads next names the files it has.
       return html`
@@ -54,7 +49,7 @@ export function lazy(load, name, { quiet = false } = {}) {
         </div>
       `;
     }
-    return null;
+    return html`<${Loading} />`;
   }
   Lazy.load = start;
   return Lazy;
@@ -66,9 +61,13 @@ export const FilesView = lazy(files, 'FilesView');
 // The screen above it already says that it could not be loaded.
 export const FilesDock = lazy(files, 'FilesDock', { quiet: true });
 export const FilesViewer = lazy(() => import('./views/files-viewer.js'), 'FilesViewer');
-export const SettingsView = lazy(() => import('./views/settings.js'), 'SettingsView');
 export const ActionsView = lazy(() => import('./views/actions.js'), 'ActionsView');
 export const ManageScreen = lazy(() => import('./views/manage/index.js'), 'ManageScreen');
+export const SettingsView = lazy(() => {
+  // Settings shows these screens: both come together, and one wait does not follow the other.
+  ManageScreen.load().catch(() => {});
+  return import('./views/settings.js');
+}, 'SettingsView');
 
 function idle() {
   return new Promise((resolve) => {

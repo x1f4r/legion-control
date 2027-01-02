@@ -35,12 +35,6 @@
   font-weight: 600;
 }
 
-.tile > span:not(.thumb) {
-  color: var(--dim);
-  font-size: var(--text-sub);
-  line-height: 1.35;
-}
-
 .tile.missing {
   color: var(--dim);
   transition: transform 120ms ease, color 140ms ease;

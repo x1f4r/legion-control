@@ -4,7 +4,7 @@
 // after three quiet minutes, and nothing after fifteen until the next click, key or touch.
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { Choices, MachineName, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace, UnreadNotice, useCutOff } from './common.js';
+import { Choices, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace, UnreadNotice, useCutOff } from './common.js';
 import { ActivityRow, jobTitle, stoppingJob, useAction } from './activity.js';
 import { useLastSaid, useSending } from './kept.js';
 import { formatFriendlyRelativeTime } from '../lib/activity.js';
@@ -535,9 +535,9 @@ function AllProgramsSheet({ procs, limit, sys, sort, sorts, onSort, onOpen, onCl
                   <button type="button" class="row" key=${programKey(prog)} onClick=${() => onOpen(prog)}>
                     <span class="row-pair">
                       <span class="body">
-                        <span class="title proc-title">
-                          <span class="proc-name" title=${prog.name}><${MachineName} name=${prog.name} /></span>
-                          ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
+                        <span class="title">
+                          <bdi>${prog.name}</bdi>
+                          ${prog.count > 1 ? html` <span class="proc-count">× ${prog.count}</span>` : null}
                         </span>
                       </span>
                       <span class="ov-figure">${programFigure(prog, sort)}</span>
@@ -723,18 +723,20 @@ function ProgramRow({ prog, cols, sort, canSwipeStop, leaving, onOpen }) {
     >
       <span class="row-pair">
         <span class="body">
-          <span class="title proc-title">
-            <span class="proc-name" title=${prog.name}><${MachineName} name=${prog.name} /></span>
-            ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
+          <span class="title">
+            <bdi>${prog.name}</bdi>
+            ${prog.count > 1 ? html` <span class="proc-count">× ${prog.count}</span>` : null}
           </span>
         </span>
         <span class="ov-figure">${prog.primaryText}</span>
       </span>
-      ${cols.map(
-        (col) => html`
-          <span class=${col === sort ? 'ov-cell sorted' : 'ov-cell'} key=${col} data-col=${col}>${cells[col] ?? ''}</span>
-        `,
-      )}
+      <span class="ov-cells">
+        ${cols.map(
+          (col) => html`
+            <span class=${col === sort ? 'ov-cell sorted' : 'ov-cell'} key=${col} data-col=${col}>${cells[col] ?? ''}</span>
+          `,
+        )}
+      </span>
       <span class="chev" aria-hidden="true">›</span>
     </button>
   `;
@@ -1128,7 +1130,10 @@ export function OverviewTab({
   const canKill = access.kill && access.killTargets;
   const procRows = procsState?.rows || null;
   const isFromBefore = procsState?.at < openedAtRef.current && Date.now() - procsState.at > OLD_ROWS_MS;
-  const showPrograms = access.procsDenied || (access.procs && access.groupProcs && Boolean(sys || procRows));
+  // They have their place from the start, so that what stands below it is not moved by an answer.
+  const showPrograms =
+    access.procsDenied ||
+    ((access.known ? access.procs && access.groupProcs : !capsError) && Boolean(sys || procRows || !infoError));
   const tableOrder = twoCol;
   let busyPrograms = selectBusyPrograms(procRows || [], sys, { order: 'figure' });
   if (tableOrder) {
@@ -1248,7 +1253,7 @@ export function OverviewTab({
 
   const programsSection = showPrograms
     ? html`
-        <h2 class="label ov-using-label">Using it now</h2>
+        <h2 class=${access.known ? 'label ov-using-label' : 'label ov-using-label late'}>Using it now</h2>
         ${access.procsDenied
           ? html`
               <p class="ov-nothing">This device may not see what is running on ${machine.name}.</p>
@@ -1278,7 +1283,7 @@ export function OverviewTab({
                     `
                   : null}
                 ${procRows === null
-                  ? html`<p class="ov-nothing late">${procsFailed ? 'This could not be read.' : 'Checking…'}</p>`
+                  ? html`<p class="ov-nothing late">${procsFailed ? 'This could not be read.' : sys ? 'Checking…' : '\u00a0'}</p>`
                   : busyPrograms.length === 0
                     ? html`<p class="ov-nothing">Nothing much is running.</p>`
                     : busyPrograms.map(

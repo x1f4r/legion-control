@@ -2,7 +2,7 @@
 
 import { html, useEffect, useState } from '../../vendor/preact-htm.js';
 import { describeUpdate, isTooOld, joinNames, LONG_MS, makeSure, readFrom, summarizeVersions, unexplainedFailures } from '../../lib/manage.js';
-import { MachineName, Notice, UnreadNotice } from '../common.js';
+import { Notice, UnreadNotice } from '../common.js';
 import { Outcome } from '../connection-parts.js';
 import { keepState, readAgain, sayLate } from '../kept.js';
 import { Failure, Gaps, Headline, mayUse, useFleetRead, Waiting } from './parts.js';
@@ -143,7 +143,7 @@ function VersionRow({ row, can, locked, only, told, technical, onUpdate }) {
   return html`
     <div class="row">
       <span class="body">
-        <span class="title"><${MachineName} name=${machine} /></span>
+        <span class="title"><bdi>${machine}</bdi></span>
         <span class="sub wrap">${line}${technical && row.build ? html` <span class="mono">${row.build.slice(0, 12)}</span>` : null}</span>
         ${run?.note ? html`<span class="sub wrap">${run.note}</span>` : null}
         ${run?.state === 'failed' ? html`<${Notice} error=${run.error} />` : null}

@@ -36,22 +36,9 @@ a.machine:active {
 .machine-name {
   flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
+  overflow-wrap: anywhere;
   font-weight: 500;
   letter-spacing: -0.005em;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.host-name {
-  display: flex;
-  /* Keep a word separator at the split between the clipped prefix and suffix. */
-  white-space: pre;
-}
-
-.host-name > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* What needs a look, in words, across from the name. */
@@ -174,6 +161,7 @@ a.machine:active {
   gap: 0 12px;
   min-width: 0;
   min-height: var(--tap);
+  padding-block: 4px;
   border-radius: var(--radius-s);
   color: inherit;
   text-decoration: none;

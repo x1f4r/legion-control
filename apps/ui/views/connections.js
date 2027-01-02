@@ -3,7 +3,7 @@
 // machine, a device or an invite is on its own page.
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
-import { CodeText, CutOff, Loading, MachineName, Notice, PassingNote, SwipeRow, UnreadNotice, useCutOff } from './common.js';
+import { CodeText, CutOff, Loading, Notice, PassingNote, SwipeRow, UnreadNotice, useCutOff } from './common.js';
 import { FileNameSingle } from './file-name.js';
 import {
   Facts,
@@ -165,6 +165,15 @@ function asOf(entry) {
   return at ? `, as of ${formatRelativeTime(at)}` : ', last known';
 }
 
+/**
+ * What this device may do there. Names of tools say nothing until the list of tools is there. `failed`:
+ * one of the two could not be read.
+ */
+function accessValue(whoami, tools, entry, failed) {
+  const access = whoami && describePlainPermissions(whoami, tools);
+  return access ? `${access}${asOf(entry)}` : failed ? 'Could not be read' : null;
+}
+
 function MachinePage({
   entry,
   isFirst,
@@ -188,25 +197,15 @@ function MachinePage({
 
   useEffect(() => {
     setLive({ whoami: null, tools: null, unread: false });
-    if (!name || ownWhoami) return undefined;
+    if (!name) return undefined;
     let alive = true;
-    readFrom(link, name, 'meta.whoami')
-      .then((res) => {
-        if (alive && res) setLive((prev) => ({ ...prev, whoami: res }));
-      })
-      .catch(() => {
-        if (alive) setLive((prev) => ({ ...prev, unread: true }));
-      });
-    const list = capsStore
-      ? capsStore.ensure(name).then((e) => e?.tools)
-      : typeof link.tools === 'function'
-        ? link.tools({ on: name })
-        : Promise.resolve(null);
-    list
-      .then((found) => {
-        if (alive && Array.isArray(found)) setLive((prev) => ({ ...prev, tools: found }));
-      })
-      .catch(() => {});
+    const learn = (what, answer) =>
+      answer.then(
+        (found) => alive && found && setLive((prev) => ({ ...prev, [what]: found })),
+        () => alive && setLive((prev) => ({ ...prev, unread: true })),
+      );
+    if (!ownWhoami) learn('whoami', readFrom(link, name, 'meta.whoami'));
+    if (capsStore) learn('tools', capsStore.ensure(name).then((known) => known.tools));
     return () => {
       alive = false;
     };
@@ -215,8 +214,7 @@ function MachinePage({
   if (!entry) return html`<div class="empty">This machine is no longer in your connections.</div>`;
 
   const whoami = ownWhoami || live.whoami;
-  const catalogue = live.tools || tools || [];
-  const access = whoami && describePlainPermissions(whoami, catalogue);
+  const knownTools = live.tools || tools || [];
   const route = describeConnectionRoute(entry, technical);
   const change = entry.identity_changed || null;
   const isPaired = Boolean(change && (change.is_paired || entry.origin === 'paired'));
@@ -339,7 +337,7 @@ function MachinePage({
       <${Facts}
         rows=${[
           ['Status', reach === 'asking' ? null : STANDING_WORDS[reach]],
-          ['Access', reach === 'refused' ? null : access ? `${access}${asOf(entry)}` : live.unread && reach === 'on' ? 'Could not be read' : null],
+          ['Access', reach === 'refused' ? null : accessValue(whoami, knownTools, entry, reach === 'on' && live.unread)],
           ['Connection', change ? null : isFirst && route.kind !== 'relay' ? `${route.short}, used first` : route.short],
           ['Learned from', nameValue(entry.learned_from)],
           ['Signed in as', nameValue(whoami?.principal || entry.principal)],
@@ -348,9 +346,11 @@ function MachinePage({
           technical && ['Origin', entry.origin],
           technical && ['Path', entry.path, { mono: true }],
           technical &&
-            whoami && catalogue.length > 0 && reach !== 'refused' && [
+            whoami &&
+            knownTools.length > 0 &&
+            reach !== 'refused' && [
               'Allows',
-              describeRoleAccess(whoami, catalogue).map(
+              describeRoleAccess(whoami, knownTools).map(
                 (line) => html`<span class="fact-line" key=${line}>${line}</span>`,
               ),
             ],
@@ -686,7 +686,7 @@ function MachineRow({ entry, first, reach, disagreement, technical, busy, onForg
   const row = html`
     <${ValueRow}
       href=${subHref('node', entry.node)}
-      title=${html`<${MachineName} name=${entry.node} />`}
+      title=${html`<bdi>${entry.node}</bdi>`}
       value=${technical && !warn ? `${value}, ${entry.role || 'unknown role'}` : value}
       warn=${warn}
       lead=${html`
@@ -1036,7 +1036,6 @@ export function ConnectionsPage({
   );
   const invites = (incoming?.invites || []).filter((inv) => inviteTimeLeft(inv.expires) !== null);
   const whoami = nodeInfo?.whoami;
-  const access = describePlainPermissions(whoami, tools);
 
   return html`
     <div class="settings-page">
@@ -1092,7 +1091,7 @@ export function ConnectionsPage({
               <${Facts}
                 rows=${[
                   ['Connected to', `${node || 'Unknown'}${nodeInfo?.reachable === false ? ', not answering' : ''}`],
-                  ['Access', access && `${access}${asOf(nodeInfo)}`],
+                  ['Access', accessValue(whoami, tools, nodeInfo, nodeInfo?.reachable !== false && capsStore?.get(node).error)],
                   ['Signed in as', whoami?.principal || nodeInfo?.principal],
                   ['Address', nodeInfo?.origin || window.location.origin],
                   technical && ['Role', whoami?.role || nodeInfo?.role],

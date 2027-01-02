@@ -273,6 +273,7 @@ export function FileNameList({
       if (!item || !item.el || !item.el.isConnected) continue;
       const rawWidth = item.el.getBoundingClientRect().width;
       if (!(rawWidth > 1)) continue;
+      item.width = rawWidth;
       // Leave a 1px safety cushion so subpixel rounding between canvas and DOM never triggers an
       // extra wrap.
       const width = Math.max(1, Math.floor(rawWidth) - 1);
@@ -539,10 +540,12 @@ export function FileNameList({
 
 // ── FileName (list item name) & FileNameSingle (standalone header/viewer title) ──────────────
 
+/** `peers`: outside a list, the names this one must not be taken for. */
 export function FileName({
   name,
   before = null,
   after = null,
+  peers = null,
   lines = undefined,
   dim = undefined,
   highlight = '',
@@ -614,6 +617,7 @@ export function FileName({
       const measure = createFontMeasurer(spec.font, spec.letterSpacing);
       const { result: next } = cachedFitName(fullName, before, after, measure, width, lines ?? 2, {
         dim: dim ?? true,
+        peers,
         fontKey: `${spec.font}|${spec.letterSpacing}`,
       });
       setResult(next);
@@ -641,7 +645,7 @@ export function FileName({
       if (ro) ro.disconnect();
       unsubFont();
     };
-  }, [listApi, fullName, before, after, lines, dim, className]);
+  }, [listApi, fullName, before, after, peers?.join('\n'), lines, dim, className]);
 
   const cls = ['fn-slot', className].filter(Boolean).join(' ');
   return html`
