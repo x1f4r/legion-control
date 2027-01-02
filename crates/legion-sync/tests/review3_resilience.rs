@@ -4021,6 +4021,7 @@ impl Peer for ManyOversizedPeer {
                 modified_by: self.member.clone(),
                 seq: seq as u64,
                 recent_hashes: Vec::new(),
+                edits: Vec::new(),
                 conflict_of: None,
                 conflict_dismissed: false,
             };

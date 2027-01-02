@@ -862,6 +862,7 @@ impl SyntheticLinuxPeer {
             modified_by: self.member_id.clone(),
             seq: self.seq,
             recent_hashes: Vec::new(),
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         });
@@ -889,6 +890,7 @@ impl SyntheticLinuxPeer {
             modified_by: self.member_id.clone(),
             seq: self.seq,
             recent_hashes: Vec::new(),
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         });
@@ -916,6 +918,7 @@ impl SyntheticLinuxPeer {
             modified_by: self.member_id.clone(),
             seq: self.seq,
             recent_hashes: Vec::new(),
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         });
@@ -954,6 +957,7 @@ impl SyntheticLinuxPeer {
             modified_by: self.member_id.clone(),
             seq: self.seq,
             recent_hashes: recent,
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         });

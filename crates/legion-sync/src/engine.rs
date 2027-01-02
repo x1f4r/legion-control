@@ -7,14 +7,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use legion_xfer::{EntryKind, Hash, Timestamp};
 
 use crate::apply::{
     ApplyOutcome, RecoveryReport, StoreIndexView, apply_decision, apply_local_rename,
     apply_new_files_group_commit, expire_bin, inspect_and_promote_modified_bin_entries,
-    recover_pending, resolve_conflict, restore_from_bin,
+    recover_pending, remove_old_partials, resolve_conflict, restore_from_bin,
 };
 use crate::error::{INDEX_DAMAGED_PROBLEM_SENTENCE, Result, SyncError};
 use crate::fs_real::RealFs;
@@ -22,26 +22,26 @@ use crate::model::{
     BinEntry, ConflictChoice, ConflictInfo, DeferredItem, DeletionBrakeConfig,
     DeletionBrakeDecision, FORCED_ROTATION_COOLDOWN_SECS, FetchOptions, FolderConfig, FolderMarker,
     FolderMeta, FolderStatus, HandshakeHello, HeldBackRecord, INDEX_SCHEMA_VERSION,
-    InboundDeletionBrake, InboundDeletionBrakeDecision, IndexRecord, MAX_DEFERRAL_ATTEMPTS,
-    MAX_FORCED_ROTATIONS_BEFORE_CONFIRM, MAX_HELD_BACK_ENTRIES, MAX_PAGE_BYTES, MAX_PAGE_RECORDS,
-    MAX_PEER_PROBLEMS, MIN_MIGRATABLE_SCHEMA_VERSION, MemberId, MemberState, MemberStatus,
-    PageLimit, PeerAckView, PeerCursor, PeerHandshake, PeerRefusalSummary,
-    PeerRollbackClaimDecision, ProblemKind, RecordProvenance, RecordsPage, RestoreStrategy,
-    SYNC_PROTOCOL_VERSION, SyncProblem, SyncProgress, random_incarnation_id, random_instance_token,
-    validate_member_id,
+    InboundDeletionBrake, InboundDeletionBrakeDecision, IndexRecord, MAX_ANCESTRY_HASHES,
+    MAX_DEFERRAL_ATTEMPTS, MAX_FORCED_ROTATIONS_BEFORE_CONFIRM, MAX_HELD_BACK_ENTRIES,
+    MAX_PAGE_BYTES, MAX_PAGE_RECORDS, MAX_PEER_PROBLEMS, MIN_MIGRATABLE_SCHEMA_VERSION, MemberId,
+    MemberState, MemberStatus, PageLimit, PeerAckView, PeerCursor, PeerHandshake,
+    PeerRefusalSummary, PeerRollbackClaimDecision, PeerRollbackClaimState, ProblemKind,
+    RecordProvenance, RecordsPage, RestoreStrategy, SYNC_PROTOCOL_VERSION, SyncProblem,
+    SyncProgress, random_incarnation_id, random_instance_token, validate_member_id,
 };
 use crate::path::{
     IgnoreMatcher, SYNC_INDEX_FILE, is_descendant_of, is_internal_sync_path, path_depth,
     validate_sync_path,
 };
-use crate::reconcile::{LocalIndexView, ReconcileDecision, reconcile_record};
+use crate::reconcile::{LocalIndexView, ReconcileDecision, reconcile_record, shows_lost_change};
 use crate::scan::{
-    PendingStabilityTracker, ScanOptions, ScanReport, disk_stat_matches_index,
-    flush_settled_deletions as scan_flush_settled_deletions, scan_folder, scan_subtree,
+    PendingStabilityTracker, RecentlyGone, ScanOptions, ScanReport, disk_stat_matches_index,
+    flush_settled_deletions as scan_flush_settled_deletions, forget_recently_gone,
+    keep_recently_gone, pending_files, recently_gone, scan_folder, scan_subtree,
 };
 use crate::store_redb::RedbIndexStore;
 use crate::traits::{IndexStore, InstanceTokenStore, Peer, StoreBatch, SyncFs};
-use crate::version::VersionKey;
 
 /// Default record-count and wire-byte limit fetched per incremental page during
 /// [`SyncEngine::pull_from_peer`].
@@ -79,6 +79,9 @@ pub struct PullReport {
     pub local_renames: usize,
     /// Previously held-back records successfully re-evaluated and applied.
     pub held_back_resolved: usize,
+    /// The pull ended early because [`FetchOptions::yield_requested`] was set. Pull again to go on
+    /// where it stopped.
+    pub yielded: bool,
 }
 
 /// Core synchronization engine for one member's copy of a sync folder.
@@ -86,20 +89,99 @@ pub struct SyncEngine<F: SyncFs, S: IndexStore> {
     config: FolderConfig,
     fs: F,
     store: S,
-    token_store: Box<dyn InstanceTokenStore + Send + Sync>,
+    token_store: Arc<dyn InstanceTokenStore + Send + Sync>,
     ignore: IgnoreMatcher,
     bin_retention_secs: u64,
     deletion_brake: DeletionBrakeConfig,
     stability: PendingStabilityTracker,
+    skipped_paths: BTreeSet<String>,
+    live: Arc<Mutex<Live>>,
+    last_now: Timestamp,
+}
+
+/// What status and serving have to know beside the index. An engine shares it with its
+/// [`SyncReader`]s, so it is locked only for a moment and never while the disk works.
+#[derive(Clone, Default)]
+struct Live {
+    /// The ignore rules that serving goes by, always those of the engine.
+    ignore: IgnoreMatcher,
     unreachable_peers: BTreeSet<MemberId>,
     active_progress: BTreeMap<MemberId, SyncProgress>,
     last_pull_errors: BTreeMap<MemberId, SyncProblem>,
-    peer_refusals_from_serve: Mutex<BTreeMap<MemberId, PeerRefusalSummary>>,
-    serve_rescan_hints: Mutex<BTreeSet<String>>,
-    skipped_paths: BTreeSet<String>,
+    peer_refusals_from_serve: BTreeMap<MemberId, PeerRefusalSummary>,
+    serve_rescan_hints: BTreeSet<String>,
     folder_problem: Option<SyncProblem>,
     index_damaged: bool,
-    last_now: Timestamp,
+}
+
+/// Status and serving beside a [`SyncEngine`] that is busy, see [`SyncEngine::reader`].
+pub struct SyncReader<F: SyncFs>(SyncEngine<F, RedbIndexStore>);
+
+impl<F: SyncFs> SyncReader<F> {
+    /// See [`SyncEngine::status_at`].
+    pub fn status_at(&self, now: Timestamp) -> Result<FolderStatus> {
+        self.0.status_at(now)
+    }
+
+    /// See [`SyncEngine::serve_handshake`].
+    pub fn serve_handshake(
+        &self,
+        caller_member: &str,
+        caller: &HandshakeHello,
+    ) -> Result<PeerHandshake> {
+        self.0.serve_handshake(caller_member, caller)
+    }
+
+    /// See [`SyncEngine::serve_records_since`].
+    pub fn serve_records_since(
+        &self,
+        caller_member: &str,
+        since_incarnation: u64,
+        since_seq: u64,
+        limit: impl Into<PageLimit>,
+    ) -> Result<RecordsPage> {
+        self.0
+            .serve_records_since(caller_member, since_incarnation, since_seq, limit)
+    }
+
+    /// See [`SyncEngine::serve_fetch_file_range`].
+    pub fn serve_fetch_file_range(
+        &self,
+        caller_member: &str,
+        path: &str,
+        expected_hash: Hash,
+        offset: u64,
+    ) -> Result<Box<dyn Read + Send>> {
+        self.0
+            .serve_fetch_file_range(caller_member, path, expected_hash, offset)
+    }
+
+    /// See [`SyncEngine::note_serve_hash_mismatch`].
+    pub fn note_serve_hash_mismatch(&self, path: &str) {
+        self.0.note_serve_hash_mismatch(path);
+    }
+}
+
+impl<F: SyncFs + Clone> SyncEngine<F, RedbIndexStore> {
+    /// Returns a view that answers status and other members while this engine scans or pulls. It
+    /// sees every change the moment it is written, also a member or an ignore rule taken away.
+    ///
+    /// It keeps the index open: drop it with the engine before the folder is opened again.
+    pub fn reader(&self) -> SyncReader<F> {
+        SyncReader(SyncEngine {
+            config: self.config.clone(),
+            fs: self.fs.clone(),
+            store: self.store.share(),
+            token_store: self.token_store.clone(),
+            ignore: self.ignore.clone(),
+            bin_retention_secs: self.bin_retention_secs,
+            deletion_brake: self.deletion_brake,
+            stability: PendingStabilityTracker::new(),
+            skipped_paths: BTreeSet::new(),
+            live: self.live.clone(),
+            last_now: self.last_now,
+        })
+    }
 }
 
 fn index_damaged_problem() -> SyncProblem {
@@ -260,7 +342,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         config.validate()?;
         fs.check_not_nested()?;
         let ignore = IgnoreMatcher::compile(&config.ignore)?;
-        let token_store: Box<dyn InstanceTokenStore + Send + Sync> = Box::new(token_store);
+        let token_store: Arc<dyn InstanceTokenStore + Send + Sync> = Arc::new(token_store);
 
         let init_attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> Result<_> {
@@ -336,26 +418,23 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                                 }) => false,
                                 Err(err) => return Err(err),
                             };
+                            // Looking through the folder can take long, and then another one can
+                            // be there.
+                            if fs.read_marker()? != existing_marker {
+                                return Err(folder_unavailable(&config.id));
+                            }
                             let avoid_inc = existing_marker.as_ref().map(|m| m.incarnation);
                             let inc =
                                 choose_fresh_incarnation(config.initial_incarnation, avoid_inc)?;
-                            let token = random_instance_token()?;
-                            fs.ensure_internal_dirs()?;
-                            let marker = FolderMarker::new(
-                                config.id.clone(),
-                                config.local_member.clone(),
-                                inc,
-                            );
-                            fs.write_marker(&marker)?;
-                            token_store.write_token(&config.id, &token)?;
-
-                            let mut meta = FolderMeta::new(&config, inc, token);
+                            let mut meta = FolderMeta::new(&config, inc, random_instance_token()?);
+                            meta.session = random_incarnation_id()?;
                             meta.join_mode = has_live_entries;
-                            let batch = StoreBatch {
-                                folder_meta: Some(meta),
+                            meta.setting_up = true;
+                            store.apply_batch(StoreBatch {
+                                folder_meta: Some(meta.clone()),
                                 ..StoreBatch::default()
-                            };
-                            store.apply_batch(batch)?;
+                            })?;
+                            finish_setting_up(&fs, &mut store, &*token_store, meta)?;
                         }
                     }
                     Some(mut existing) => {
@@ -370,6 +449,31 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                                         .to_string(),
                                 ),
                             });
+                        }
+
+                        // Before anything else can make a change.
+                        existing.session = random_incarnation_id()?;
+                        store.apply_batch(StoreBatch {
+                            folder_meta: Some(existing.clone()),
+                            ..StoreBatch::default()
+                        })?;
+
+                        // Interrupted the first time. Nothing was done with the folder since, and
+                        // a marker is there only if it was the next step.
+                        if existing.setting_up {
+                            let ours = |m: FolderMarker| m == marker_of(&existing);
+                            if fs.read_marker()?.is_none_or(ours) {
+                                finish_setting_up(&fs, &mut store, &*token_store, existing)?;
+                            } else {
+                                index_damaged = true;
+                                folder_problem = Some(index_damaged_problem());
+                            }
+                            return Ok((
+                                folder_problem,
+                                !index_damaged,
+                                index_damaged,
+                                BTreeSet::new(),
+                            ));
                         }
 
                         // Pre-token migrated index on the same install: bind a fresh token in
@@ -389,25 +493,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                             // another machine, or restored onto a new machine). Rotate to a fresh
                             // incarnation and token while keeping every record, deletion, and
                             // version vector intact.
-                            let marker = fs.read_marker()?;
-                            // On a copy the marker can name the source member. Pending
-                            // operations belong to that index, never an unidentified tree.
-                            let unavailable = match &marker {
-                                Some(m) => {
-                                    m.folder_id != existing.folder_id
-                                        || (m.member_id != existing.local_member
-                                            && store.load_pending_op()?.is_some())
-                                }
-                                None => {
-                                    store.load_pending_op()?.is_some()
-                                        || (store.record_count()? > 0
-                                            && fs
-                                                .walk(&IgnoreMatcher::default())?
-                                                .entries
-                                                .is_empty())
-                                }
-                            };
-                            if unavailable {
+                            if marker_of_index(&fs, &store, &existing, true)?.is_none() {
                                 folder_problem = Some(SyncProblem {
                                     path: String::new(),
                                     kind: ProblemKind::FolderMarkerMissing,
@@ -421,7 +507,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                                     &mut store,
                                     &*token_store,
                                     &config,
-                                    marker.map(|m| m.incarnation),
+                                    true,
                                     false,
                                     None,
                                 )?;
@@ -441,56 +527,25 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                                 });
                             }
 
-                            match fs.read_marker()? {
+                            match marker_of_index(&fs, &store, &existing, false)? {
                                 None => {
-                                    if store.record_count()? > 0
-                                        || store.load_pending_op()?.is_some()
-                                    {
-                                        folder_problem = Some(SyncProblem {
-                                            path: String::new(),
-                                            kind: ProblemKind::FolderMarkerMissing,
-                                            peer: None,
-                                            sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
-                                        });
-                                        needs_recover = false;
-                                    } else {
-                                        fs.ensure_internal_dirs()?;
-                                        let marker = FolderMarker::new(
-                                            existing.folder_id.clone(),
-                                            existing.local_member.clone(),
-                                            existing.incarnation,
-                                        );
-                                        fs.write_marker(&marker)?;
-                                        if migrated_same_install {
-                                            let token = random_instance_token()?;
-                                            token_store.write_token(&config.id, &token)?;
-                                            existing.instance_token = token;
-                                            store.apply_batch(StoreBatch {
-                                                folder_meta: Some(existing),
-                                                ..StoreBatch::default()
-                                            })?;
-                                        }
-                                    }
+                                    folder_problem = Some(SyncProblem {
+                                        path: String::new(),
+                                        kind: ProblemKind::FolderMarkerMissing,
+                                        peer: None,
+                                        sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
+                                    });
+                                    needs_recover = false;
                                 }
                                 Some(marker) => {
-                                    if marker.folder_id != existing.folder_id
-                                        || marker.member_id != existing.local_member
-                                    {
-                                        folder_problem = Some(SyncProblem {
-                                            path: String::new(),
-                                            kind: ProblemKind::FolderMarkerMissing,
-                                            peer: None,
-                                            sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
-                                        });
-                                        needs_recover = false;
-                                    } else if marker.incarnation != existing.incarnation {
+                                    if marker.incarnation != existing.incarnation {
                                         fs.ensure_internal_dirs()?;
                                         rotate_preserving_history(
                                             &fs,
                                             &mut store,
                                             &*token_store,
                                             &config,
-                                            Some(marker.incarnation),
+                                            false,
                                             false,
                                             None,
                                         )?;
@@ -546,16 +601,15 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             fs,
             store,
             token_store,
+            live: Arc::new(Mutex::new(Live {
+                ignore: ignore.clone(),
+                folder_problem,
+                index_damaged,
+                ..Live::default()
+            })),
             ignore,
             stability: PendingStabilityTracker::new(),
-            unreachable_peers: BTreeSet::new(),
-            active_progress: BTreeMap::new(),
-            last_pull_errors: BTreeMap::new(),
-            peer_refusals_from_serve: Mutex::new(BTreeMap::new()),
-            serve_rescan_hints: Mutex::new(BTreeSet::new()),
             skipped_paths,
-            folder_problem,
-            index_damaged,
             last_now: Timestamp::from_system_time(std::time::SystemTime::now()),
         };
         if needs_recover {
@@ -573,13 +627,17 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         Ok(engine)
     }
 
+    fn live(&self) -> MutexGuard<'_, Live> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Returns `true` when this folder is stopped because its sync index is missing or damaged.
     pub fn is_index_damaged(&self) -> bool {
-        self.index_damaged
+        self.live().index_damaged
     }
 
     fn check_not_damaged(&self) -> Result<()> {
-        if self.index_damaged {
+        if self.live().index_damaged {
             return Err(SyncError::IndexDamaged {
                 folder_id: self.config.id.clone(),
                 sentence: INDEX_DAMAGED_PROBLEM_SENTENCE.to_string(),
@@ -590,8 +648,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
     }
 
     fn mark_index_damaged(&mut self, detail: String) -> SyncError {
-        self.index_damaged = true;
-        self.folder_problem = Some(index_damaged_problem());
+        self.live().index_damaged = true;
+        self.live().folder_problem = Some(index_damaged_problem());
         SyncError::IndexDamaged {
             folder_id: self.config.id.clone(),
             sentence: INDEX_DAMAGED_PROBLEM_SENTENCE.to_string(),
@@ -648,12 +706,17 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         let mut all_peers = Vec::new();
         let mut old_bin_ids = Vec::new();
         let mut old_problem_keys = Vec::new();
+        let mut window = None;
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if !self.index_damaged
-                && let Ok(Some(m)) = self.store.load_meta()
+            if !self.live().index_damaged
+                && let Ok(Some(mut m)) = self.store.load_meta()
             {
                 old_incarnation = Some(m.incarnation);
+                if let Ok(cursors) = self.store.load_peer_cursors() {
+                    keep_recently_gone(&mut m, cursors.values());
+                }
+                window = m.deletion_window;
             }
             let _ = self.store.scan_records_in_order(&mut |rec| {
                 all_paths.push(rec.path);
@@ -683,6 +746,10 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             }
         }
 
+        // Reading all that can take long, and then another folder can be there.
+        if self.fs.read_marker()? != existing_marker {
+            return Err(folder_unavailable(&self.config.id));
+        }
         let new_inc = choose_fresh_incarnation(None, old_incarnation)?;
         let new_token = random_instance_token()?;
         self.fs.ensure_internal_dirs()?;
@@ -694,7 +761,9 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         self.fs.write_marker(&marker)?;
         self.token_store.write_token(&self.config.id, &new_token)?;
 
-        let new_meta = FolderMeta::new(&self.config, new_inc, new_token);
+        let mut new_meta = FolderMeta::new(&self.config, new_inc, new_token);
+        new_meta.session = random_incarnation_id()?;
+        new_meta.deletion_window = window;
         let reset_batch = StoreBatch {
             folder_meta: Some(new_meta),
             remove_records: all_paths,
@@ -722,17 +791,13 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             }
         }
 
-        self.index_damaged = false;
-        self.folder_problem = None;
+        self.live().index_damaged = false;
+        self.live().folder_problem = None;
         self.skipped_paths.clear();
-        self.active_progress.clear();
-        self.last_pull_errors.clear();
-        if let Ok(mut refusals) = self.peer_refusals_from_serve.lock() {
-            refusals.clear();
-        }
-        if let Ok(mut hints) = self.serve_rescan_hints.lock() {
-            hints.clear();
-        }
+        self.live().active_progress.clear();
+        self.live().last_pull_errors.clear();
+        self.live().peer_refusals_from_serve.clear();
+        self.live().serve_rescan_hints.clear();
 
         // Rescue any leftover files in `.legion-sync/tmp` per the core principle.
         recover_pending(&self.fs, &mut self.store)?;
@@ -742,13 +807,10 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             &self.fs,
             &mut self.store,
             &self.ignore,
-            DeletionBrakeConfig::disabled(),
+            self.deletion_brake,
             &mut self.stability,
             now,
-            ScanOptions {
-                allow_mass_deletion: true,
-                ..ScanOptions::default()
-            },
+            ScanOptions::default(),
         )
     }
 
@@ -787,6 +849,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
     /// Updates the folder's custom ignore glob patterns.
     pub fn update_ignore(&mut self, patterns: Vec<String>) -> Result<()> {
         self.ignore = IgnoreMatcher::compile(&patterns)?;
+        self.live().ignore = self.ignore.clone();
         self.config.ignore = patterns;
         Ok(())
     }
@@ -818,7 +881,10 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         self.guard_ref("is_paused", |e| Ok(e.meta()?.paused))
     }
 
-    /// Responds to a tripped mass-deletion brake (`ConfirmDeleted` or `Rescan`).
+    /// Responds to a tripped mass-deletion brake.
+    ///
+    /// [`DeletionBrakeDecision::BringBack`] only makes this member forget the missing files. The
+    /// next pulls find them at the others like in a new folder; what no other member has is gone.
     pub fn resolve_deletion_brake(
         &mut self,
         decision: DeletionBrakeDecision,
@@ -835,10 +901,11 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             }
             meta.pending_brake = None;
             meta.paused = false;
-            let batch = StoreBatch {
-                folder_meta: Some(meta),
-                ..StoreBatch::default()
-            };
+            let mut batch = StoreBatch::default();
+            if decision == DeletionBrakeDecision::BringBack {
+                e.forget_missing(&mut meta, &mut batch)?;
+            }
+            batch.folder_meta = Some(meta);
             e.store.apply_batch(batch)?;
 
             match decision {
@@ -849,11 +916,39 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                         ..ScanOptions::default()
                     },
                 ),
-                DeletionBrakeDecision::Rescan => {
+                DeletionBrakeDecision::Rescan | DeletionBrakeDecision::BringBack => {
                     e.scan_with_options_inner(now, ScanOptions::default())
                 }
             }
         })
+    }
+
+    /// Forgets everything that is missing on disk, as if it had never been here, and has the lists
+    /// of the other members read again. Nothing of it is a deletion, so no member loses a file.
+    fn forget_missing(&self, meta: &mut FolderMeta, batch: &mut StoreBatch) -> Result<()> {
+        let mut live_paths = Vec::new();
+        self.store.scan_records_in_order(&mut |rec| {
+            if !rec.deleted {
+                live_paths.push(rec.path);
+            }
+            Ok(true)
+        })?;
+        for path in live_paths {
+            if self.definitely_absent(&path)? {
+                batch.remove_records.push(path);
+            }
+        }
+        meta.version_incarnation = Some(choose_fresh_incarnation(None, Some(meta.incarnation))?);
+        meta.session = random_incarnation_id()?;
+        meta.pending_deletions.clear();
+        meta.deletion_window = None;
+        for (peer, mut cursor) in self.store.load_peer_cursors()? {
+            // The position itself stays: it is how a peer notices that it went back in time.
+            cursor.again_after = Some(0);
+            cursor.done_ahead.clear();
+            batch.set_peer_cursors.insert(peer, cursor);
+        }
+        Ok(())
     }
 
     /// Promotes any pending local deletions whose settle period has elapsed at `now` without
@@ -916,12 +1011,18 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                     cursor.allow_inbound_mass_deletion_until_seq = cursor
                         .allow_inbound_mass_deletion_until_seq
                         .max(brake.max_blocked_seq);
-                    e.last_pull_errors.remove(peer_id);
+                    e.live().last_pull_errors.remove(peer_id);
                     let mut batch = StoreBatch {
                         remove_problems,
                         ..StoreBatch::default()
                     };
                     batch.set_peer_cursors.insert(peer_id.to_string(), cursor);
+                    forget_recently_gone(&e.store, &mut batch)?;
+                    let mut meta = e.meta()?;
+                    if let Some(window) = &mut meta.deletion_window {
+                        window.emitted_deletions.clear();
+                        batch.folder_meta = Some(meta);
+                    }
                     e.store.apply_batch(batch)?;
                     Ok(0)
                 }
@@ -930,7 +1031,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                     cursor.keep_local_files_until_seq = cursor
                         .keep_local_files_until_seq
                         .max(brake.max_blocked_seq);
-                    e.last_pull_errors.remove(peer_id);
+                    e.live().last_pull_errors.remove(peer_id);
                     let mut batch = StoreBatch {
                         remove_problems,
                         ..StoreBatch::default()
@@ -943,12 +1044,16 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                         if local.deleted {
                             continue;
                         }
-                        let mut version = local.provenance.into_version_vector();
-                        if let Some(tv) = tomb.provenance.as_versioned() {
+                        if let (Some(version), Some(tv)) = (
+                            local.provenance.as_versioned_mut(),
+                            tomb.provenance.as_versioned(),
+                        ) {
                             version.merge_in_place(tv);
+                        } else {
+                            local.provenance = tomb.provenance.clone();
                         }
-                        meta.bump_version(&mut version);
-                        local.provenance = RecordProvenance::Versioned(version);
+                        local.merge_ancestry_from(tomb);
+                        meta.author(&mut local);
                         let seq = meta.next_seq();
                         meta.record_change_mark(seq, now);
                         local.seq = seq;
@@ -971,12 +1076,12 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
 
     /// Records that `peer` is currently unreachable (reflected as `WaitingForMember` in status).
     pub fn mark_peer_unreachable(&mut self, peer: impl Into<MemberId>) {
-        self.unreachable_peers.insert(peer.into());
+        self.live().unreachable_peers.insert(peer.into());
     }
 
     /// Clears a peer's unreachable state.
     pub fn mark_peer_reachable(&mut self, peer: &str) {
-        self.unreachable_peers.remove(peer);
+        self.live().unreachable_peers.remove(peer);
     }
 
     /// Adds a member to this folder's member list and immediately retries locally resolvable
@@ -994,10 +1099,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 if was_former && member != meta.local_member {
                     meta.rejoining_peers.insert(member.clone());
                 }
-                e.last_pull_errors.remove(&member);
-                if let Ok(mut refusals) = e.peer_refusals_from_serve.lock() {
-                    refusals.remove(&member);
-                }
+                e.live().last_pull_errors.remove(&member);
+                e.live().peer_refusals_from_serve.remove(&member);
                 let remove_problems: Vec<String> = e
                     .store
                     .list_problems()?
@@ -1035,12 +1138,10 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             meta.former_members.insert(member.to_string());
             meta.rejoining_peers.remove(member);
             meta.rollback_claims_by_peer.remove(member);
-            e.unreachable_peers.remove(member);
-            e.active_progress.remove(member);
-            e.last_pull_errors.remove(member);
-            if let Ok(mut refusals) = e.peer_refusals_from_serve.lock() {
-                refusals.remove(member);
-            }
+            e.live().unreachable_peers.remove(member);
+            e.live().active_progress.remove(member);
+            e.live().last_pull_errors.remove(member);
+            e.live().peer_refusals_from_serve.remove(member);
 
             let remove_held_back: Vec<(MemberId, String)> = e
                 .store
@@ -1064,6 +1165,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 .map(|(k, _)| k)
                 .collect();
 
+            keep_recently_gone(&mut meta, e.store.load_peer_cursors()?.get(member));
             let batch = StoreBatch {
                 folder_meta: Some(meta),
                 remove_peer_cursors: vec![member.to_string()],
@@ -1097,13 +1199,14 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             match decision {
                 PeerRollbackClaimDecision::KeepHonouring => {
                     entry.rotations_since_confirm = 0;
+                    entry.rotations_by_record = 0;
                     entry.ignored = false;
                 }
                 PeerRollbackClaimDecision::IgnoreReports => {
                     entry.ignored = true;
                 }
             }
-            e.last_pull_errors.remove(peer_id);
+            e.live().last_pull_errors.remove(peer_id);
             let mut batch = StoreBatch {
                 folder_meta: Some(meta),
                 remove_problems: vec![
@@ -1166,19 +1269,15 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
     pub fn note_serve_hash_mismatch(&self, path: &str) {
         if let Ok(clean) = validate_sync_path(path)
             && !is_internal_sync_path(&clean)
-            && let Ok(mut hints) = self.serve_rescan_hints.lock()
         {
-            hints.insert(clean);
+            self.live().serve_rescan_hints.insert(clean);
         }
     }
 
     /// Returns paths currently queued for re-hashing due to serving staleness or fetcher hash
     /// mismatches.
     pub fn pending_serve_rescan_hints(&self) -> Vec<String> {
-        self.serve_rescan_hints
-            .lock()
-            .map(|h| h.iter().cloned().collect())
-            .unwrap_or_default()
+        self.live().serve_rescan_hints.iter().cloned().collect()
     }
 
     /// Rescans any paths flagged during serving (due to on-disk stat mismatch or a fetcher
@@ -1195,11 +1294,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
     }
 
     fn drain_serve_rescan_hints_to_meta(&mut self) -> Result<Vec<String>> {
-        let hinted: Vec<String> = self
-            .serve_rescan_hints
-            .lock()
-            .map(|mut h| std::mem::take(&mut *h).into_iter().collect())
-            .unwrap_or_default();
+        let hinted = std::mem::take(&mut self.live().serve_rescan_hints);
         if hinted.is_empty() {
             return Ok(Vec::new());
         }
@@ -1216,7 +1311,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 ..StoreBatch::default()
             })?;
         }
-        Ok(hinted)
+        Ok(hinted.into_iter().collect())
     }
 
     fn scan_with_options_inner(
@@ -1377,7 +1472,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
     }
 
     /// Pulls incremental index changes from `peer` with explicit page limit and [`FetchOptions`]
-    /// (timeout and cooperative cancellation).
+    /// (timeout, cooperative cancellation, and making way for whoever else needs the engine).
     pub fn pull_from_peer_with_options(
         &mut self,
         peer: &dyn Peer,
@@ -1387,15 +1482,24 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
     ) -> Result<PullReport> {
         let page_limit = page_limit.into();
         let peer_id = peer.member_id().to_string();
+        let mut report = PullReport::default();
         let res = self.guard_mut("pull_from_peer_with_options", |e| {
-            e.pull_from_peer_with_options_inner(peer, page_limit, fetch_opts, now)
+            e.pull_from_peer_with_options_inner(peer, page_limit, fetch_opts, now, &mut report)
         });
+        if matches!(res, Err(SyncError::Cancelled { .. }))
+            && fetch_opts.should_yield()
+            && !fetch_opts.is_cancelled()
+        {
+            // Its progress stays, so status goes on saying what is left.
+            report.yielded = true;
+            return Ok(report);
+        }
         match &res {
-            Ok(_) => {
-                self.last_pull_errors.remove(&peer_id);
+            Ok(()) => {
+                self.live().last_pull_errors.remove(&peer_id);
             }
             Err(err) => {
-                self.active_progress.remove(&peer_id);
+                self.live().active_progress.remove(&peer_id);
                 if !matches!(
                     err,
                     SyncError::Paused { .. }
@@ -1410,13 +1514,14 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                         peer: Some(peer_id.clone()),
                         sentence: format!("Could not finish syncing with '{peer_id}': {err}"),
                     };
-                    self.last_pull_errors
+                    self.live()
+                        .last_pull_errors
                         .insert(peer_id.clone(), err_prob.clone());
                     self.persist_peer_pull_error(&peer_id, err_prob, now);
                 }
             }
         }
-        res
+        res.map(|()| report)
     }
 
     fn pull_from_peer_with_options_inner(
@@ -1425,7 +1530,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         page_limit: PageLimit,
         fetch_opts: &FetchOptions,
         now: Timestamp,
-    ) -> Result<PullReport> {
+        report: &mut PullReport,
+    ) -> Result<()> {
         self.last_now = now;
         let meta = self.verify_folder_marker()?;
         if meta.paused {
@@ -1441,7 +1547,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             });
         }
         if peer_id == meta.local_member {
-            return Ok(PullReport::default());
+            return Ok(());
         }
 
         // Refuse syncing with a peer permanently flagged for alternating incarnations, or paused
@@ -1513,7 +1619,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             }) || hs.caller_acked.is_some_and(|v| {
                 view_proves_own_rollback(&self.store, &meta, &v).unwrap_or(false)
             }));
-        if own_rolled_back && self.recover_own_rollback(&peer_id, &meta, now)? {
+        if own_rolled_back && self.recover_own_rollback(&peer_id, &meta, false, now)? {
             meta = self.meta()?;
             initial_cursors = self.store.load_peer_cursors()?;
             hs = self.do_handshake(peer, &peer_id, &meta, &initial_cursors)?;
@@ -1522,7 +1628,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         // Check if the PEER went back in time BEFORE any page moves!
         if let Some(existing_cursor) = initial_cursors.get(&peer_id)
             && existing_cursor.incarnation == hs.incarnation
-            && (existing_cursor.seq > 0 || peer_regressed_below_ack)
+            && (existing_cursor.seen().seq > 0 || peer_regressed_below_ack)
         {
             let peer_went_back = peer_regressed_below_ack
                 || hs.snapshot_seq < existing_cursor.seq
@@ -1557,11 +1663,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
 
         let mut observed_cursor =
             self.observe_peer_incarnation_with(&peer_id, hs.incarnation, initial_cursors)?;
-        let mut cursor_dirty = false;
-        if hs.snapshot_seq > observed_cursor.last_seen_snapshot_seq {
-            observed_cursor.last_seen_snapshot_seq = hs.snapshot_seq;
-            cursor_dirty = true;
-        }
+        let mut cursor_dirty = observed_cursor.saw(hs.snapshot_seq, hs.head_fingerprint);
 
         let mut hs_ack_advanced = false;
         if peer_expected_rejoin {
@@ -1624,16 +1726,26 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         };
 
         let limit = page_limit.clamped();
-        let mut report = PullReport::default();
         let cancel_ref = fetch_opts.cancel.as_deref();
         let mut newly_held_back_this_pull: BTreeSet<String> = BTreeSet::new();
+        let stop_if = |asked: bool| {
+            if !asked {
+                return Ok(());
+            }
+            Err(SyncError::Cancelled {
+                operation: format!("pull from {peer_id}"),
+            })
+        };
+        // Within a page only once something was applied, and else between pages, so that every
+        // pull gets further however often it is asked to stop.
+        let must_stop = |report: &PullReport| {
+            fetch_opts.is_cancelled() || (report.applied > 0 && fetch_opts.should_yield())
+        };
+        let mut pages = 0usize;
 
         loop {
-            if cancel_ref.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err(SyncError::Cancelled {
-                    operation: format!("pull from {peer_id}"),
-                });
-            }
+            stop_if(fetch_opts.is_cancelled() || (pages > 0 && fetch_opts.should_yield()))?;
+            pages += 1;
 
             let mut cursor = match cached_cursor.take() {
                 Some(c) => c,
@@ -1653,15 +1765,15 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             let cursor_before_page = cursor.clone();
 
             let since_inc = cursor.incarnation;
-            let since_seq = cursor.seq;
+            let since_seq = cursor.again_after.unwrap_or(cursor.seq);
 
-            let page = match peer.records_since(since_inc, since_seq, limit, cancel_ref) {
+            let mut page = match peer.records_since(since_inc, since_seq, limit, cancel_ref) {
                 Ok(page) => {
-                    self.unreachable_peers.remove(&peer_id);
+                    self.live().unreachable_peers.remove(&peer_id);
                     page
                 }
                 Err(SyncError::PeerUnavailable { member, detail }) => {
-                    self.unreachable_peers.insert(peer_id.clone());
+                    self.live().unreachable_peers.insert(peer_id.clone());
                     return Err(SyncError::PeerUnavailable { member, detail });
                 }
                 Err(err) => return Err(err),
@@ -1736,7 +1848,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                     fingerprint: page.caller_acked_fingerprint,
                 };
                 if view_proves_own_rollback(&self.store, &local_meta, &page_view)?
-                    && self.recover_own_rollback(&peer_id, &local_meta, now)?
+                    && self.recover_own_rollback(&peer_id, &local_meta, false, now)?
                 {
                     continue;
                 }
@@ -1787,12 +1899,24 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                     (cursor.acked_local_incarnation, cursor.acked_local_seq) != prev_acked;
             }
 
+            // A third member can have them too, and no peer that is here proves the rollback by what
+            // it received. If this one may not say so again yet, its record is refused below.
+            if page
+                .records
+                .iter()
+                .any(|r| shows_lost_change(r, &local_meta))
+                && may_report_rollback(&local_meta, &peer_id, true, now)
+                && self.recover_own_rollback(&peer_id, &local_meta, true, now)?
+            {
+                continue;
+            }
+
             report.records_seen += page.records.len();
 
             if page.records.is_empty() {
                 cursor.incarnation = page.incarnation;
-                cursor.last_seen_snapshot_seq =
-                    cursor.last_seen_snapshot_seq.max(page.snapshot_seq);
+                cursor.again_after = None;
+                cursor.saw(page.snapshot_seq, page.head_fingerprint);
                 cursor.last_synced_at = Some(now);
                 cursor.last_error = None;
                 cursor.last_error_at = None;
@@ -1815,7 +1939,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 if cursor != cursor_before_page || clear_rejoin {
                     self.persist_peer_cursor_and_clear_rejoin(&peer_id, cursor, clear_rejoin)?;
                 }
-                self.active_progress.remove(&peer_id);
+                self.live().active_progress.remove(&peer_id);
                 if ack_advanced || hs_ack_advanced {
                     self.prune_acknowledged_metadata_inner()?;
                 }
@@ -1825,6 +1949,17 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             let page_incarnation = page.incarnation;
             let chain_fps = page.chain_fingerprints;
 
+            // What an earlier pull did of this page before it stopped.
+            let mut seq_results: BTreeMap<u64, bool> = BTreeMap::new();
+            let mut fingerprints: BTreeMap<u64, Hash> = BTreeMap::new();
+            for r in &page.records {
+                let fingerprint = r.head_fingerprint();
+                let done = cursor.done_ahead.get(&r.seq) == Some(&fingerprint);
+                seq_results.insert(r.seq, done);
+                fingerprints.insert(r.seq, fingerprint);
+            }
+            page.records.retain(|r| !seq_results[&r.seq]);
+
             let mut remaining_files = page.records.len() as u64;
             let mut remaining_bytes: u64 = page
                 .records
@@ -1832,7 +1967,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 .filter(|r| !r.deleted && r.kind == EntryKind::File)
                 .map(|r| r.size)
                 .sum();
-            self.active_progress.insert(
+            self.live().active_progress.insert(
                 peer_id.clone(),
                 SyncProgress {
                     files_left: remaining_files,
@@ -1929,20 +2064,32 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                     }
                 }
 
-                let mut distinct_inbound_deletes: BTreeSet<String> = BTreeSet::new();
-                for (p, _) in &cursor.inbound_binned_in_window {
-                    distinct_inbound_deletes.insert(p.clone());
-                }
-                for tomb in &candidate_tombstones {
-                    distinct_inbound_deletes.insert(tomb.path.clone());
+                let by_this_peer = |candidates: &[IndexRecord]| -> BTreeSet<String> {
+                    let earlier = cursor.inbound_binned_in_window.iter().map(|(p, _)| p);
+                    let now = candidates.iter().map(|tomb| &tomb.path);
+                    earlier.chain(now).cloned().collect()
+                };
+                let brake = self.deletion_brake;
+                let mut gone = RecentlyGone::default();
+                let mut going: BTreeSet<String> = BTreeSet::new();
+                if !candidate_tombstones.is_empty() {
+                    let window = cur_meta.deletion_window.as_ref();
+                    gone = recently_gone(&self.store, window, brake, now)?;
+                    going.extend(candidate_tombstones.iter().map(|tomb| tomb.path.clone()));
+                    going.extend(pending_files(&self.store, &cur_meta)?);
+                    gone.paths.extend(going.iter().cloned());
                 }
                 let inbound_baseline = cursor
                     .inbound_window_start_live_files
-                    .max(current_live_files);
-                if !candidate_tombstones.is_empty()
-                    && self
-                        .deletion_brake
-                        .should_trip(distinct_inbound_deletes.len(), inbound_baseline)
+                    .max(current_live_files)
+                    .max(gone.files_before);
+                if brake.should_trip(gone.paths.len(), inbound_baseline)
+                    || brake.would_empty(
+                        gone.paths.len(),
+                        going.len(),
+                        current_live_files,
+                        inbound_baseline,
+                    )
                 {
                     // Count ahead read-only through all remaining pending pages of this peer so
                     // the person sees the full deletion count and confirms ONCE per batch.
@@ -2033,16 +2180,9 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                                 .and_then(|l| l.hash)
                                 .is_none_or(|h| !live_create_hashes.contains(&h))
                         });
-                        distinct_inbound_deletes.clear();
-                        for (p, _) in &cursor.inbound_binned_in_window {
-                            distinct_inbound_deletes.insert(p.clone());
-                        }
-                        for tomb in &candidate_tombstones {
-                            distinct_inbound_deletes.insert(tomb.path.clone());
-                        }
                     }
 
-                    let deleted_count = distinct_inbound_deletes.len();
+                    let deleted_count = by_this_peer(&candidate_tombstones).len();
                     let sample_paths: Vec<String> = candidate_tombstones
                         .iter()
                         .take(10)
@@ -2079,14 +2219,13 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                         },
                     ));
                     self.store.apply_batch(batch)?;
-                    self.active_progress.remove(&peer_id);
+                    self.live().active_progress.remove(&peer_id);
                     return Err(SyncError::Paused {
                         folder_id: local_meta.folder_id,
                     });
                 }
             }
 
-            let mut seq_results: BTreeMap<u64, bool> = BTreeMap::new();
             let mut page_held_back: BTreeMap<(MemberId, String), HeldBackRecord> = BTreeMap::new();
             let mut existing_held_by_key: BTreeMap<(MemberId, String), HeldBackRecord> =
                 if self.store.held_back_count()? > 0 {
@@ -2106,334 +2245,377 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             let mut deferred_bytes = 0u64;
 
             let keep_local_until_seq = cursor.keep_local_files_until_seq;
-            for (del_raw, del_tomb, add_raw, add_target) in rename_pairs {
-                let del_seq = del_raw.seq;
-                let add_seq = add_raw.seq;
-                match apply_local_rename(
-                    &self.fs,
-                    &mut self.store,
-                    &peer_id,
-                    del_tomb,
-                    add_target,
-                    now,
-                )? {
-                    ApplyOutcome::Applied => {
-                        seq_results.insert(del_seq, true);
-                        seq_results.insert(add_seq, true);
-                        report.applied += 2;
-                        report.local_renames += 1;
-                        self.clear_deferred(&peer_id, &del_raw.path)?;
-                        self.clear_deferred(&peer_id, &add_raw.path)?;
-                    }
-                    ApplyOutcome::LocalChangedRetry
-                    | ApplyOutcome::Deferred { .. }
-                    | ApplyOutcome::HoldBackLocal(_) => {
-                        let ok1 = self.process_one_remote(
-                            peer,
-                            &del_raw,
-                            page_incarnation,
-                            prev_chain_fp_for(del_seq, &chain_fps, &cursor),
-                            keep_local_until_seq,
-                            fetch_opts,
-                            now,
-                            &mut report,
-                            &mut page_held_back,
-                            &mut existing_held_by_key,
-                            &mut known_held_keys,
-                            &mut newly_held_back_this_pull,
-                            &mut held_back_full,
-                        )?;
-                        seq_results.insert(del_seq, ok1);
-                        if held_back_full {
-                            any_deferred = true;
-                            break;
+            let stopped = 'phases: {
+                macro_rules! or_stop {
+                    ($result:expr) => {
+                        match $result {
+                            Ok(value) => value,
+                            Err(err) => break 'phases Some(err),
                         }
-                        let ok2 = self.process_one_remote(
-                            peer,
-                            &add_raw,
-                            page_incarnation,
-                            prev_chain_fp_for(add_seq, &chain_fps, &cursor),
-                            keep_local_until_seq,
-                            fetch_opts,
-                            now,
-                            &mut report,
-                            &mut page_held_back,
-                            &mut existing_held_by_key,
-                            &mut known_held_keys,
-                            &mut newly_held_back_this_pull,
-                            &mut held_back_full,
-                        )?;
-                        seq_results.insert(add_seq, ok2);
-                        if !ok1 || !ok2 {
-                            any_deferred = true;
-                            deferred_files += u64::from(!ok1) + u64::from(!ok2);
-                        }
-                        if held_back_full {
-                            break;
-                        }
-                    }
-                    ApplyOutcome::DirKeptLocalFiles(_) => {
-                        seq_results.insert(del_seq, true);
-                        seq_results.insert(add_seq, true);
-                    }
+                    };
                 }
-                remaining_files = remaining_files.saturating_sub(2);
-            }
-
-            // Phase 1: apply deletions first.
-            if !held_back_full {
-                for remote in delete_records {
-                    if cancel_ref.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        return Err(SyncError::Cancelled {
-                            operation: format!("pull from {peer_id}"),
-                        });
-                    }
-                    let remote_seq = remote.seq;
-                    let was_live_file = self.deletion_brake.is_enabled()
-                        && remote_seq > cursor.allow_inbound_mass_deletion_until_seq
-                        && remote_seq > keep_local_until_seq
-                        && self
-                            .store
-                            .get_record(&remote.path)?
-                            .is_some_and(|r| !r.deleted && r.kind == EntryKind::File);
-                    let completed = self.process_one_remote(
-                        peer,
-                        &remote,
-                        page_incarnation,
-                        prev_chain_fp_for(remote_seq, &chain_fps, &cursor),
-                        keep_local_until_seq,
-                        fetch_opts,
-                        now,
-                        &mut report,
-                        &mut page_held_back,
-                        &mut existing_held_by_key,
-                        &mut known_held_keys,
-                        &mut newly_held_back_this_pull,
-                        &mut held_back_full,
-                    )?;
-                    if was_live_file
-                        && completed
-                        && self
-                            .store
-                            .get_record(&remote.path)?
-                            .is_some_and(|r| r.deleted)
-                        && !cursor
-                            .inbound_binned_in_window
-                            .iter()
-                            .any(|(p, _)| p == &remote.path)
-                    {
-                        cursor
-                            .inbound_binned_in_window
-                            .push((remote.path.clone(), now));
-                    }
-                    seq_results.insert(remote_seq, completed);
-                    if !completed {
-                        any_deferred = true;
-                        deferred_files += 1;
-                    }
-                    remaining_files = remaining_files.saturating_sub(1);
-                    self.update_progress(
+                for (del_raw, del_tomb, add_raw, add_target) in rename_pairs {
+                    let del_seq = del_raw.seq;
+                    let add_seq = add_raw.seq;
+                    match apply_local_rename(
+                        &self.fs,
+                        &mut self.store,
                         &peer_id,
-                        remaining_files + deferred_files,
-                        remaining_bytes + deferred_bytes,
-                    );
-                    if held_back_full {
-                        break;
-                    }
-                }
-            }
-
-            // Phase 2: apply live directory records shallowest-first before child files.
-            if !held_back_full {
-                for remote in live_dir_records {
-                    if cancel_ref.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        return Err(SyncError::Cancelled {
-                            operation: format!("pull from {peer_id}"),
-                        });
-                    }
-                    let remote_seq = remote.seq;
-                    let completed = self.process_one_remote(
-                        peer,
-                        &remote,
-                        page_incarnation,
-                        prev_chain_fp_for(remote_seq, &chain_fps, &cursor),
-                        keep_local_until_seq,
-                        fetch_opts,
+                        del_tomb,
+                        add_target,
                         now,
-                        &mut report,
-                        &mut page_held_back,
-                        &mut existing_held_by_key,
-                        &mut known_held_keys,
-                        &mut newly_held_back_this_pull,
-                        &mut held_back_full,
-                    )?;
-                    seq_results.insert(remote_seq, completed);
-                    if !completed {
-                        any_deferred = true;
-                        deferred_files += 1;
-                    }
-                    remaining_files = remaining_files.saturating_sub(1);
-                    self.update_progress(
-                        &peer_id,
-                        remaining_files + deferred_files,
-                        remaining_bytes + deferred_bytes,
-                    );
-                    if held_back_full {
-                        break;
-                    }
-                }
-            }
-
-            // Phase 3: partition clean brand-new regular files and commit in ONE group-commit
-            // transaction BEFORE Phase 4 processes any remaining live records.
-            let mut batch_new_files: Vec<IndexRecord> = Vec::new();
-            let mut batch_raw_by_seq: HashMap<u64, IndexRecord> = HashMap::new();
-            let mut other_live_records: Vec<IndexRecord> = Vec::new();
-            if !held_back_full {
-                let cur_meta = self.meta()?;
-                let caps = self.fs.capabilities();
-                let view = StoreIndexView::new(&self.store);
-                let mut seen_batch_paths: BTreeSet<String> = BTreeSet::new();
-                let mut seen_batch_equiv: BTreeSet<String> = BTreeSet::new();
-                let mut seen_batch_dir_equiv: BTreeSet<String> = BTreeSet::new();
-                for remote in live_non_dir_records {
-                    if remote.kind == EntryKind::File
-                        && !self.is_blocked_by_skipped(&remote.path)
-                        && !seen_batch_paths.contains(&remote.path)
-                    {
-                        let decision = reconcile_record(
-                            &view,
-                            &remote,
-                            &peer_id,
-                            &cur_meta,
-                            &caps,
-                            &self.ignore,
-                        );
-                        if let ReconcileDecision::Fetch {
-                            mut record,
-                            bump_clock: false,
-                            ..
-                        } = decision
-                        {
-                            let local_absent =
-                                view.get_record(&record.path).is_none_or(|r| r.deleted);
-                            let leaf_equiv = crate::path::fs_equivalence_key(&record.path, &caps);
-                            let mut anc_clash = seen_batch_equiv.contains(&leaf_equiv)
-                                || seen_batch_dir_equiv.contains(&leaf_equiv);
-                            let mut anc_keys = Vec::new();
-                            for anc in crate::path::ancestors(&record.path) {
-                                let k = crate::path::fs_equivalence_key(anc, &caps);
-                                if seen_batch_equiv.contains(&k) {
-                                    anc_clash = true;
-                                }
-                                if seen_batch_dir_equiv.contains(&k)
-                                    && !seen_batch_paths.contains(anc)
-                                {
-                                    anc_clash = true;
-                                }
-                                anc_keys.push((anc.to_string(), k));
-                            }
-                            if local_absent && !anc_clash && self.definitely_absent(&record.path)? {
-                                record.seq = remote.seq;
-                                batch_raw_by_seq.insert(remote.seq, remote.for_wire());
-                                seen_batch_paths.insert(record.path.clone());
-                                seen_batch_equiv.insert(leaf_equiv);
-                                for (anc_exact, anc_k) in anc_keys {
-                                    seen_batch_paths.insert(anc_exact);
-                                    seen_batch_dir_equiv.insert(anc_k);
-                                }
-                                batch_new_files.push(record);
-                                continue;
-                            }
+                    )? {
+                        ApplyOutcome::Applied => {
+                            seq_results.insert(del_seq, true);
+                            seq_results.insert(add_seq, true);
+                            report.applied += 2;
+                            report.local_renames += 1;
+                            self.clear_deferred(&peer_id, &del_raw.path)?;
+                            self.clear_deferred(&peer_id, &add_raw.path)?;
                         }
-                    }
-                    other_live_records.push(remote);
-                }
-            }
-
-            if !held_back_full && !batch_new_files.is_empty() {
-                let batch_len = batch_new_files.len() as u64;
-                let batch_bytes: u64 = batch_new_files.iter().map(|r| r.size).sum();
-                let batch_res = apply_new_files_group_commit(
-                    &self.fs,
-                    &mut self.store,
-                    peer,
-                    batch_new_files,
-                    fetch_opts,
-                    now,
-                )?;
-                let mut remove_deferrals = Vec::new();
-                if !batch_res.applied_seqs.is_empty() {
-                    let peer_def_paths: BTreeSet<String> = self
-                        .store
-                        .list_deferrals()?
-                        .into_iter()
-                        .filter(|d| d.peer == peer_id)
-                        .map(|d| d.path)
-                        .collect();
-                    for seq in batch_res.applied_seqs {
-                        seq_results.insert(seq, true);
-                        report.applied += 1;
-                        if !peer_def_paths.is_empty()
-                            && let Some(raw) = batch_raw_by_seq.get(&seq)
-                            && peer_def_paths.contains(&raw.path)
-                        {
-                            remove_deferrals.push((peer_id.clone(), raw.path.clone()));
-                        }
-                    }
-                    if !remove_deferrals.is_empty() {
-                        self.store.apply_batch(StoreBatch {
-                            remove_deferrals,
-                            ..StoreBatch::default()
-                        })?;
-                    }
-                }
-                for (seq, path, problem) in batch_res.held_back_local {
-                    if let Some(raw) = batch_raw_by_seq.get(&seq) {
-                        if !self.queue_held_back_bounded(
-                            &peer_id,
-                            raw.for_wire(),
-                            page_incarnation,
-                            seq,
-                            prev_chain_fp_for(seq, &chain_fps, &cursor),
-                            problem,
-                            false,
-                            &mut page_held_back,
-                            &mut existing_held_by_key,
-                            &mut known_held_keys,
-                        )? {
-                            held_back_full = true;
-                            seq_results.insert(seq, false);
-                            any_deferred = true;
-                            deferred_files += 1;
-                            break;
-                        }
-                        newly_held_back_this_pull.insert(path);
-                        report.held_back += 1;
-                        self.clear_deferred(&peer_id, &raw.path)?;
-                        seq_results.insert(seq, true);
-                    } else {
-                        seq_results.insert(seq, false);
-                        any_deferred = true;
-                        deferred_files += 1;
-                    }
-                }
-                if !held_back_full {
-                    for (seq, path, reason) in batch_res.deferred {
-                        if let Some(raw) = batch_raw_by_seq.get(&seq) {
-                            let completed = self.record_deferral(
-                                &peer_id,
-                                raw,
+                        ApplyOutcome::LocalChangedRetry
+                        | ApplyOutcome::Deferred { .. }
+                        | ApplyOutcome::HoldBackLocal(_) => {
+                            let ok1 = or_stop!(self.process_one_remote(
+                                peer,
+                                &del_raw,
                                 page_incarnation,
-                                prev_chain_fp_for(seq, &chain_fps, &cursor),
-                                reason,
-                                &mut report,
+                                prev_chain_fp_for(del_seq, &chain_fps, &cursor),
+                                keep_local_until_seq,
+                                fetch_opts,
+                                now,
+                                report,
                                 &mut page_held_back,
                                 &mut existing_held_by_key,
                                 &mut known_held_keys,
+                                &mut newly_held_back_this_pull,
                                 &mut held_back_full,
-                            )?;
-                            seq_results.insert(seq, completed);
+                            ));
+                            seq_results.insert(del_seq, ok1);
+                            if held_back_full {
+                                any_deferred = true;
+                                break;
+                            }
+                            let ok2 = or_stop!(self.process_one_remote(
+                                peer,
+                                &add_raw,
+                                page_incarnation,
+                                prev_chain_fp_for(add_seq, &chain_fps, &cursor),
+                                keep_local_until_seq,
+                                fetch_opts,
+                                now,
+                                report,
+                                &mut page_held_back,
+                                &mut existing_held_by_key,
+                                &mut known_held_keys,
+                                &mut newly_held_back_this_pull,
+                                &mut held_back_full,
+                            ));
+                            seq_results.insert(add_seq, ok2);
+                            if !ok1 || !ok2 {
+                                any_deferred = true;
+                                deferred_files += u64::from(!ok1) + u64::from(!ok2);
+                            }
+                            if held_back_full {
+                                break;
+                            }
+                        }
+                        ApplyOutcome::DirKeptLocalFiles(_) => {
+                            seq_results.insert(del_seq, true);
+                            seq_results.insert(add_seq, true);
+                        }
+                    }
+                    remaining_files = remaining_files.saturating_sub(2);
+                }
+
+                // Phase 1: apply deletions first.
+                if !held_back_full {
+                    for remote in delete_records {
+                        or_stop!(stop_if(must_stop(report)));
+                        let remote_seq = remote.seq;
+                        let was_live_file = self.deletion_brake.is_enabled()
+                            && remote_seq > cursor.allow_inbound_mass_deletion_until_seq
+                            && remote_seq > keep_local_until_seq
+                            && self
+                                .store
+                                .get_record(&remote.path)?
+                                .is_some_and(|r| !r.deleted && r.kind == EntryKind::File);
+                        let completed = or_stop!(self.process_one_remote(
+                            peer,
+                            &remote,
+                            page_incarnation,
+                            prev_chain_fp_for(remote_seq, &chain_fps, &cursor),
+                            keep_local_until_seq,
+                            fetch_opts,
+                            now,
+                            report,
+                            &mut page_held_back,
+                            &mut existing_held_by_key,
+                            &mut known_held_keys,
+                            &mut newly_held_back_this_pull,
+                            &mut held_back_full,
+                        ));
+                        // What a person confirmed is not asked about again.
+                        if was_live_file
+                            && completed
+                            && self
+                                .store
+                                .get_record(&remote.path)?
+                                .is_some_and(|r| r.deleted)
+                            && !cursor
+                                .inbound_binned_in_window
+                                .iter()
+                                .any(|(p, _)| p == &remote.path)
+                        {
+                            cursor
+                                .inbound_binned_in_window
+                                .push((remote.path.clone(), now));
+                        }
+                        seq_results.insert(remote_seq, completed);
+                        if !completed {
+                            any_deferred = true;
+                            deferred_files += 1;
+                        }
+                        remaining_files = remaining_files.saturating_sub(1);
+                        self.update_progress(
+                            &peer_id,
+                            remaining_files + deferred_files,
+                            remaining_bytes + deferred_bytes,
+                        );
+                        if held_back_full {
+                            break;
+                        }
+                    }
+                }
+
+                // Phase 2: apply live directory records shallowest-first before child files.
+                if !held_back_full {
+                    for remote in live_dir_records {
+                        or_stop!(stop_if(must_stop(report)));
+                        let remote_seq = remote.seq;
+                        let completed = or_stop!(self.process_one_remote(
+                            peer,
+                            &remote,
+                            page_incarnation,
+                            prev_chain_fp_for(remote_seq, &chain_fps, &cursor),
+                            keep_local_until_seq,
+                            fetch_opts,
+                            now,
+                            report,
+                            &mut page_held_back,
+                            &mut existing_held_by_key,
+                            &mut known_held_keys,
+                            &mut newly_held_back_this_pull,
+                            &mut held_back_full,
+                        ));
+                        seq_results.insert(remote_seq, completed);
+                        if !completed {
+                            any_deferred = true;
+                            deferred_files += 1;
+                        }
+                        remaining_files = remaining_files.saturating_sub(1);
+                        self.update_progress(
+                            &peer_id,
+                            remaining_files + deferred_files,
+                            remaining_bytes + deferred_bytes,
+                        );
+                        if held_back_full {
+                            break;
+                        }
+                    }
+                }
+
+                // Phase 3: partition clean brand-new regular files and commit in ONE group-commit
+                // transaction BEFORE Phase 4 processes any remaining live records.
+                let mut batch_new_files: Vec<IndexRecord> = Vec::new();
+                let mut batch_raw_by_seq: HashMap<u64, IndexRecord> = HashMap::new();
+                let mut other_live_records: Vec<IndexRecord> = Vec::new();
+                if !held_back_full {
+                    let cur_meta = self.meta()?;
+                    let caps = self.fs.capabilities();
+                    let view = StoreIndexView::new(&self.store);
+                    let mut seen_batch_paths: BTreeSet<String> = BTreeSet::new();
+                    let mut seen_batch_equiv: BTreeSet<String> = BTreeSet::new();
+                    let mut seen_batch_dir_equiv: BTreeSet<String> = BTreeSet::new();
+                    for remote in live_non_dir_records {
+                        if remote.kind == EntryKind::File
+                            && !self.is_blocked_by_skipped(&remote.path)
+                            && !seen_batch_paths.contains(&remote.path)
+                        {
+                            let decision = reconcile_record(
+                                &view,
+                                &remote,
+                                &peer_id,
+                                &cur_meta,
+                                &caps,
+                                &self.ignore,
+                            );
+                            if let ReconcileDecision::Fetch {
+                                mut record,
+                                bump_clock: false,
+                                ..
+                            } = decision
+                            {
+                                let local_absent =
+                                    view.get_record(&record.path).is_none_or(|r| r.deleted);
+                                let leaf_equiv =
+                                    crate::path::fs_equivalence_key(&record.path, &caps);
+                                let mut anc_clash = seen_batch_equiv.contains(&leaf_equiv)
+                                    || seen_batch_dir_equiv.contains(&leaf_equiv);
+                                let mut anc_keys = Vec::new();
+                                for anc in crate::path::ancestors(&record.path) {
+                                    let k = crate::path::fs_equivalence_key(anc, &caps);
+                                    if seen_batch_equiv.contains(&k) {
+                                        anc_clash = true;
+                                    }
+                                    if seen_batch_dir_equiv.contains(&k)
+                                        && !seen_batch_paths.contains(anc)
+                                    {
+                                        anc_clash = true;
+                                    }
+                                    anc_keys.push((anc.to_string(), k));
+                                }
+                                if local_absent
+                                    && !anc_clash
+                                    && self.definitely_absent(&record.path)?
+                                {
+                                    record.seq = remote.seq;
+                                    batch_raw_by_seq.insert(remote.seq, remote.for_wire());
+                                    seen_batch_paths.insert(record.path.clone());
+                                    seen_batch_equiv.insert(leaf_equiv);
+                                    for (anc_exact, anc_k) in anc_keys {
+                                        seen_batch_paths.insert(anc_exact);
+                                        seen_batch_dir_equiv.insert(anc_k);
+                                    }
+                                    batch_new_files.push(record);
+                                    continue;
+                                }
+                            }
+                        }
+                        other_live_records.push(remote);
+                    }
+                }
+
+                if !held_back_full && !batch_new_files.is_empty() {
+                    let batch_len = batch_new_files.len() as u64;
+                    let batch_bytes: u64 = batch_new_files.iter().map(|r| r.size).sum();
+                    let batch_res = apply_new_files_group_commit(
+                        &self.fs,
+                        &mut self.store,
+                        peer,
+                        batch_new_files,
+                        fetch_opts,
+                        now,
+                    )?;
+                    let mut remove_deferrals = Vec::new();
+                    if !batch_res.applied_seqs.is_empty() {
+                        let peer_def_paths: BTreeSet<String> = self
+                            .store
+                            .list_deferrals()?
+                            .into_iter()
+                            .filter(|d| d.peer == peer_id)
+                            .map(|d| d.path)
+                            .collect();
+                        for seq in batch_res.applied_seqs {
+                            seq_results.insert(seq, true);
+                            report.applied += 1;
+                            if !peer_def_paths.is_empty()
+                                && let Some(raw) = batch_raw_by_seq.get(&seq)
+                                && peer_def_paths.contains(&raw.path)
+                            {
+                                remove_deferrals.push((peer_id.clone(), raw.path.clone()));
+                            }
+                        }
+                        if !remove_deferrals.is_empty() {
+                            self.store.apply_batch(StoreBatch {
+                                remove_deferrals,
+                                ..StoreBatch::default()
+                            })?;
+                        }
+                    }
+                    for (seq, path, problem) in batch_res.held_back_local {
+                        if let Some(raw) = batch_raw_by_seq.get(&seq) {
+                            if !self.queue_held_back_bounded(
+                                &peer_id,
+                                raw.for_wire(),
+                                page_incarnation,
+                                seq,
+                                prev_chain_fp_for(seq, &chain_fps, &cursor),
+                                problem,
+                                false,
+                                &mut page_held_back,
+                                &mut existing_held_by_key,
+                                &mut known_held_keys,
+                            )? {
+                                held_back_full = true;
+                                seq_results.insert(seq, false);
+                                any_deferred = true;
+                                deferred_files += 1;
+                                break;
+                            }
+                            newly_held_back_this_pull.insert(path);
+                            report.held_back += 1;
+                            self.clear_deferred(&peer_id, &raw.path)?;
+                            seq_results.insert(seq, true);
+                        } else {
+                            seq_results.insert(seq, false);
+                            any_deferred = true;
+                            deferred_files += 1;
+                        }
+                    }
+                    if !held_back_full {
+                        for (seq, path, reason) in batch_res.deferred {
+                            if let Some(raw) = batch_raw_by_seq.get(&seq) {
+                                let completed = self.record_deferral(
+                                    &peer_id,
+                                    raw,
+                                    page_incarnation,
+                                    prev_chain_fp_for(seq, &chain_fps, &cursor),
+                                    reason,
+                                    report,
+                                    &mut page_held_back,
+                                    &mut existing_held_by_key,
+                                    &mut known_held_keys,
+                                    &mut held_back_full,
+                                )?;
+                                seq_results.insert(seq, completed);
+                                if !completed {
+                                    any_deferred = true;
+                                    deferred_files += 1;
+                                }
+                                if held_back_full {
+                                    break;
+                                }
+                            } else {
+                                seq_results.insert(seq, false);
+                                any_deferred = true;
+                                deferred_files += 1;
+                                let _ = path;
+                            }
+                        }
+                    }
+                    if batch_res.stopped.is_some() {
+                        break 'phases batch_res.stopped;
+                    }
+                    if !held_back_full {
+                        for fallback in batch_res.fallback_records {
+                            let remote_seq = fallback.seq;
+                            let completed = or_stop!(self.process_one_remote(
+                                peer,
+                                &fallback,
+                                page_incarnation,
+                                prev_chain_fp_for(remote_seq, &chain_fps, &cursor),
+                                keep_local_until_seq,
+                                fetch_opts,
+                                now,
+                                report,
+                                &mut page_held_back,
+                                &mut existing_held_by_key,
+                                &mut known_held_keys,
+                                &mut newly_held_back_this_pull,
+                                &mut held_back_full,
+                            ));
+                            seq_results.insert(remote_seq, completed);
                             if !completed {
                                 any_deferred = true;
                                 deferred_files += 1;
@@ -2441,99 +2623,85 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                             if held_back_full {
                                 break;
                             }
-                        } else {
-                            seq_results.insert(seq, false);
-                            any_deferred = true;
-                            deferred_files += 1;
-                            let _ = path;
                         }
                     }
-                }
-                if !held_back_full {
-                    for fallback in batch_res.fallback_records {
-                        let remote_seq = fallback.seq;
-                        let completed = self.process_one_remote(
-                            peer,
-                            &fallback,
-                            page_incarnation,
-                            prev_chain_fp_for(remote_seq, &chain_fps, &cursor),
-                            keep_local_until_seq,
-                            fetch_opts,
-                            now,
-                            &mut report,
-                            &mut page_held_back,
-                            &mut existing_held_by_key,
-                            &mut known_held_keys,
-                            &mut newly_held_back_this_pull,
-                            &mut held_back_full,
-                        )?;
-                        seq_results.insert(remote_seq, completed);
-                        if !completed {
-                            any_deferred = true;
-                            deferred_files += 1;
-                        }
-                        if held_back_full {
-                            break;
-                        }
-                    }
-                }
-                remaining_files = remaining_files.saturating_sub(batch_len);
-                remaining_bytes = remaining_bytes.saturating_sub(batch_bytes);
-                self.update_progress(
-                    &peer_id,
-                    remaining_files + deferred_files,
-                    remaining_bytes + deferred_bytes,
-                );
-            }
-
-            // Phase 4: apply remaining live records.
-            if !held_back_full {
-                for remote in other_live_records {
-                    if cancel_ref.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        return Err(SyncError::Cancelled {
-                            operation: format!("pull from {peer_id}"),
-                        });
-                    }
-                    let remote_seq = remote.seq;
-                    let remote_bytes = if !remote.deleted && remote.kind == EntryKind::File {
-                        remote.size
-                    } else {
-                        0
-                    };
-
-                    let completed = self.process_one_remote(
-                        peer,
-                        &remote,
-                        page_incarnation,
-                        prev_chain_fp_for(remote_seq, &chain_fps, &cursor),
-                        keep_local_until_seq,
-                        fetch_opts,
-                        now,
-                        &mut report,
-                        &mut page_held_back,
-                        &mut existing_held_by_key,
-                        &mut known_held_keys,
-                        &mut newly_held_back_this_pull,
-                        &mut held_back_full,
-                    )?;
-                    seq_results.insert(remote_seq, completed);
-                    if !completed {
-                        any_deferred = true;
-                        deferred_files += 1;
-                        deferred_bytes += remote_bytes;
-                    }
-
-                    remaining_files = remaining_files.saturating_sub(1);
-                    remaining_bytes = remaining_bytes.saturating_sub(remote_bytes);
+                    remaining_files = remaining_files.saturating_sub(batch_len);
+                    remaining_bytes = remaining_bytes.saturating_sub(batch_bytes);
                     self.update_progress(
                         &peer_id,
                         remaining_files + deferred_files,
                         remaining_bytes + deferred_bytes,
                     );
-                    if held_back_full {
-                        break;
+                }
+
+                // Phase 4: apply remaining live records.
+                if !held_back_full {
+                    for remote in other_live_records {
+                        or_stop!(stop_if(must_stop(report)));
+                        let remote_seq = remote.seq;
+                        let remote_bytes = if !remote.deleted && remote.kind == EntryKind::File {
+                            remote.size
+                        } else {
+                            0
+                        };
+
+                        let completed = or_stop!(self.process_one_remote(
+                            peer,
+                            &remote,
+                            page_incarnation,
+                            prev_chain_fp_for(remote_seq, &chain_fps, &cursor),
+                            keep_local_until_seq,
+                            fetch_opts,
+                            now,
+                            report,
+                            &mut page_held_back,
+                            &mut existing_held_by_key,
+                            &mut known_held_keys,
+                            &mut newly_held_back_this_pull,
+                            &mut held_back_full,
+                        ));
+                        seq_results.insert(remote_seq, completed);
+                        if !completed {
+                            any_deferred = true;
+                            deferred_files += 1;
+                            deferred_bytes += remote_bytes;
+                        }
+
+                        remaining_files = remaining_files.saturating_sub(1);
+                        remaining_bytes = remaining_bytes.saturating_sub(remote_bytes);
+                        self.update_progress(
+                            &peer_id,
+                            remaining_files + deferred_files,
+                            remaining_bytes + deferred_bytes,
+                        );
+                        if held_back_full {
+                            break;
+                        }
                     }
                 }
+
+                None
+            };
+            if let Some(err) = stopped {
+                // The next pull starts with this page again. It needs to know what of it is done,
+                // and how much this peer deleted, or a mass deletion in many short pulls would
+                // pass the brake.
+                if matches!(
+                    err,
+                    SyncError::Cancelled { .. }
+                        | SyncError::Timeout { .. }
+                        | SyncError::PeerUnavailable { .. }
+                ) {
+                    fingerprints.retain(|seq, _| seq_results.get(seq) == Some(&true));
+                    cursor.saw(page.snapshot_seq, page.head_fingerprint);
+                    cursor.done_ahead.extend(fingerprints);
+                    self.store.apply_batch(StoreBatch {
+                        upsert_held_back: page_held_back.into_values().collect(),
+                        set_peer_cursors: BTreeMap::from([(peer_id, cursor)]),
+                        ..StoreBatch::default()
+                    })?;
+                }
+                return Err(err);
             }
 
             // Flush any batched held-back records from this page in ONE transaction!
@@ -2561,11 +2729,15 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             let defs_now = self.store.list_deferrals()?;
 
             cursor.incarnation = page_incarnation;
-            cursor.last_seen_snapshot_seq = cursor.last_seen_snapshot_seq.max(page.snapshot_seq);
+            cursor.saw(page.snapshot_seq, page.head_fingerprint);
             cursor.last_synced_at = Some(now);
             cursor.last_error = None;
             cursor.last_error_at = None;
+            cursor.again_after = Some(contiguous_seq).filter(|again| *again < cursor.seq);
+            cursor.done_ahead = cursor.done_ahead.split_off(&(contiguous_seq + 1));
             if all_done && !page.has_more {
+                cursor.again_after = None;
+                cursor.done_ahead.clear();
                 cursor.seq = cursor.seq.max(page.snapshot_seq);
                 if let Some(&fp) = chain_fps.get(&cursor.seq) {
                     cursor.head_fingerprint = Some(fp);
@@ -2575,7 +2747,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 recompute_peer_applied_ack(&peer_id, &mut cursor, &held_now, &defs_now);
                 let clear_rejoin = self.peer_caught_up_for_rejoin(&local_meta, &cursor)?;
                 self.persist_peer_cursor_and_clear_rejoin(&peer_id, cursor, clear_rejoin)?;
-                self.active_progress.remove(&peer_id);
+                self.live().active_progress.remove(&peer_id);
                 self.prune_acknowledged_metadata_inner()?;
                 break;
             } else {
@@ -2597,7 +2769,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
 
         report.held_back_resolved +=
             self.retry_held_back_for_peer(peer, fetch_opts, &newly_held_back_this_pull, now)?;
-        Ok(report)
+        Ok(())
     }
 
     fn do_handshake(
@@ -2610,11 +2782,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         let cursor = all_cursors.get(peer_id);
         let (peer_pulled, peer_acked) = match cursor.filter(|c| c.incarnation != 0) {
             Some(c) => (
-                Some(PeerAckView {
-                    incarnation: c.incarnation,
-                    seq: c.seq,
-                    fingerprint: c.head_fingerprint,
-                }),
+                Some(c.seen()),
                 Some(PeerAckView {
                     incarnation: c.incarnation,
                     seq: c.applied_ack_seq,
@@ -2637,11 +2805,11 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         };
         let hs = match peer.handshake(&hello) {
             Ok(hs) => {
-                self.unreachable_peers.remove(peer_id);
+                self.live().unreachable_peers.remove(peer_id);
                 hs
             }
             Err(SyncError::PeerUnavailable { member, detail }) => {
-                self.unreachable_peers.insert(peer_id.to_string());
+                self.live().unreachable_peers.insert(peer_id.to_string());
                 return Err(SyncError::PeerUnavailable { member, detail });
             }
             Err(err) => return Err(err),
@@ -3572,7 +3740,13 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 cursor.prior_incarnations.remove(0);
             }
         }
+        // All but what it deleted here: that is as gone as before, and the brakes count it.
+        let mut meta = self.meta()?;
+        keep_recently_gone(&mut meta, [&cursor]);
         cursor.incarnation = new_inc;
+        cursor.done_ahead.clear();
+        cursor.last_seen_fingerprint = None;
+        cursor.again_after = None;
         cursor.seq = 0;
         cursor.applied_ack_seq = 0;
         cursor.acked_local_incarnation = 0;
@@ -3605,13 +3779,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             .map(|d| (d.peer, d.path))
             .collect();
 
-        let needs_rollback_confirm = self
-            .meta()
-            .ok()
-            .and_then(|m| m.rollback_claims_by_peer.get(peer_id).cloned())
-            .is_some_and(|s| {
-                !s.ignored && s.rotations_since_confirm >= MAX_FORCED_ROTATIONS_BEFORE_CONFIRM
-            });
+        let claims = meta.rollback_claims_by_peer.get(peer_id);
+        let needs_rollback_confirm = claims.is_some_and(|s| s.needs_confirm());
         let mut remove_problems = vec![
             peer_problem_key(peer_id, ProblemKind::DuplicateMemberId, ""),
             peer_problem_key(peer_id, ProblemKind::HeldBackLimitReached, ""),
@@ -3628,6 +3797,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         }
 
         let mut batch = StoreBatch {
+            folder_meta: Some(meta),
             remove_held_back,
             remove_deferrals,
             remove_problems,
@@ -3637,9 +3807,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             .set_peer_cursors
             .insert(peer_id.to_string(), cursor.clone());
         self.store.apply_batch(batch)?;
-        if let Ok(mut refusals) = self.peer_refusals_from_serve.lock() {
-            refusals.remove(peer_id);
-        }
+        self.live().peer_refusals_from_serve.remove(peer_id);
         Ok(cursor)
     }
 
@@ -3681,6 +3849,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         &mut self,
         peer_id: &str,
         meta: &FolderMeta,
+        by_record: bool,
         now: Timestamp,
     ) -> Result<bool> {
         let claim_state = meta
@@ -3693,7 +3862,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             return Ok(false);
         }
 
-        if claim_state.rotations_since_confirm >= MAX_FORCED_ROTATIONS_BEFORE_CONFIRM {
+        if rotations_of(&claim_state, by_record).0 >= MAX_FORCED_ROTATIONS_BEFORE_CONFIRM {
             let sentence = peer_rollback_confirm_sentence(peer_id);
             self.record_peer_problem(
                 peer_id,
@@ -3710,10 +3879,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             });
         }
 
-        let peer_within_day = claim_state.last_rotation_at.is_some_and(|ts| {
-            now.secs >= ts.secs && (now.secs - ts.secs) < FORCED_ROTATION_COOLDOWN_SECS as i64
-        });
-        if peer_within_day {
+        if !may_report_rollback(meta, peer_id, by_record, now) {
             let sentence = format!(
                 "{peer_id} reported again within a day that this machine's copy went back in time; ignoring the repeat claim."
             );
@@ -3733,11 +3899,14 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         }
 
         let mut updated_state = claim_state;
-        updated_state.last_rotation_at = Some(now);
-        updated_state.rotations_since_confirm =
-            updated_state.rotations_since_confirm.saturating_add(1);
-        let reached_confirm_threshold =
-            updated_state.rotations_since_confirm >= MAX_FORCED_ROTATIONS_BEFORE_CONFIRM;
+        if by_record {
+            updated_state.last_rotation_by_record_at = Some(now);
+            updated_state.rotations_by_record += 1;
+        } else {
+            updated_state.last_rotation_at = Some(now);
+            updated_state.rotations_since_confirm += 1;
+        }
+        let reached_confirm_threshold = updated_state.needs_confirm();
 
         // Decision 2: rotate to a fresh incarnation and token while keeping every record, every
         // deletion, and every acknowledged version vector intact (never entering join mode). Any
@@ -3749,7 +3918,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             &mut self.store,
             &*self.token_store,
             &self.config,
-            None,
+            false,
             true,
             Some((peer_id.to_string(), updated_state)),
         )?;
@@ -3827,7 +3996,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
 
     fn update_progress(&mut self, peer_id: &str, files_left: u64, bytes_left: u64) {
         if files_left > 0 || bytes_left > 0 {
-            self.active_progress.insert(
+            self.live().active_progress.insert(
                 peer_id.to_string(),
                 SyncProgress {
                     files_left,
@@ -3835,7 +4004,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 },
             );
         } else {
-            self.active_progress.remove(peer_id);
+            self.live().active_progress.remove(peer_id);
         }
     }
 
@@ -3897,9 +4066,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             .meta()
             .ok()
             .and_then(|m| m.rollback_claims_by_peer.get(peer_id).cloned())
-            .is_some_and(|s| {
-                !s.ignored && s.rotations_since_confirm >= MAX_FORCED_ROTATIONS_BEFORE_CONFIRM
-            });
+            .is_some_and(|s| s.needs_confirm());
         if !needs_rollback_confirm && existing.iter().any(|(k, _)| k == &rate_key) {
             batch.remove_problems.push(rate_key);
         }
@@ -3912,17 +4079,15 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 if !unchanged {
                     batch.upsert_problems.push((refused_key, prob));
                 }
-                if let Ok(mut map) = self.peer_refusals_from_serve.lock() {
-                    map.insert(peer_id.to_string(), summary.clone());
-                }
+                self.live()
+                    .peer_refusals_from_serve
+                    .insert(peer_id.to_string(), summary.clone());
             }
             None => {
                 if existing.iter().any(|(k, _)| k == &refused_key) {
                     batch.remove_problems.push(refused_key);
                 }
-                if let Ok(mut map) = self.peer_refusals_from_serve.lock() {
-                    map.remove(peer_id);
-                }
+                self.live().peer_refusals_from_serve.remove(peer_id);
             }
         }
         if !batch.is_empty() {
@@ -3991,25 +4156,18 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         caller: &HandshakeHello,
     ) -> Result<PeerHandshake> {
         let meta = self.check_serve_allowed(caller_member)?;
-        if let Ok(mut map) = self.peer_refusals_from_serve.lock() {
-            match &caller.refused_from_peer {
-                Some(summary) => {
-                    map.insert(caller_member.to_string(), summary.clone());
-                }
-                None => {
-                    map.remove(caller_member);
-                }
-            }
-        }
+        match &caller.refused_from_peer {
+            Some(summary) => self
+                .live()
+                .peer_refusals_from_serve
+                .insert(caller_member.to_string(), summary.clone()),
+            None => self.live().peer_refusals_from_serve.remove(caller_member),
+        };
         let cursors = self.store.load_peer_cursors()?;
         let caller_cursor = cursors.get(caller_member);
         let (caller_pulled, caller_acked) = match caller_cursor.filter(|c| c.incarnation != 0) {
             Some(c) => (
-                Some(PeerAckView {
-                    incarnation: c.incarnation,
-                    seq: c.seq,
-                    fingerprint: c.head_fingerprint,
-                }),
+                Some(c.seen()),
                 Some(PeerAckView {
                     incarnation: c.incarnation,
                     seq: c.applied_ack_seq,
@@ -4098,7 +4256,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         self.guard_ref("serve_fetch_file_range", |e| {
             let _meta = e.check_serve_allowed(caller_member)?;
             let clean = validate_sync_path(path)?;
-            if is_internal_sync_path(&clean) || e.ignore.is_path_or_ancestor_ignored(&clean, false)
+            if is_internal_sync_path(&clean)
+                || e.live().ignore.is_path_or_ancestor_ignored(&clean, false)
             {
                 return Err(SyncError::Denied {
                     member: caller_member.to_string(),
@@ -4158,7 +4317,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         self.guard_mut("serve_fetch_file_range_checked", |e| {
             let _meta = e.check_serve_allowed(caller_member)?;
             let clean = validate_sync_path(path)?;
-            if is_internal_sync_path(&clean) || e.ignore.is_path_or_ancestor_ignored(&clean, false)
+            if is_internal_sync_path(&clean)
+                || e.live().ignore.is_path_or_ancestor_ignored(&clean, false)
             {
                 return Err(SyncError::Denied {
                     member: caller_member.to_string(),
@@ -4197,23 +4357,15 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 reason: "caller is not a member of this sync folder".to_string(),
             });
         }
-        if self.folder_problem.is_some() {
+        if self.live().folder_problem.is_some() {
             return Err(SyncError::FolderUnavailable {
                 folder_id: meta.folder_id.clone(),
                 sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
             });
         }
-        // Check folder marker on disk when index is non-empty so an unmounted drive is never served.
-        if self.store.record_count()? > 0 {
-            match self.fs.read_marker()? {
-                Some(m) if m.folder_id == meta.folder_id && m.member_id == meta.local_member => {}
-                _ => {
-                    return Err(SyncError::FolderUnavailable {
-                        folder_id: meta.folder_id.clone(),
-                        sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
-                    });
-                }
-            }
+        // So that an unmounted drive is never served.
+        if marker_of_index(&self.fs, &self.store, &meta, false)?.is_none() {
+            return Err(folder_unavailable(&meta.folder_id));
         }
         Ok(meta)
     }
@@ -4226,45 +4378,28 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
     /// also cleans temporary files when there is no interrupted operation.
     fn verify_and_recover(&mut self, clean_tmp: bool) -> Result<(FolderMeta, RecoveryReport)> {
         let meta = self.meta()?;
-        let marker_inc = match self.fs.read_marker()? {
-            Some(m) if m.folder_id == meta.folder_id && m.member_id == meta.local_member => {
-                m.incarnation
-            }
-            None if self.store.record_count()? == 0 && self.store.load_pending_op()?.is_none() => {
-                self.fs.ensure_internal_dirs()?;
-                self.fs.write_marker(&FolderMarker::new(
-                    meta.folder_id.clone(),
-                    meta.local_member.clone(),
-                    meta.incarnation,
-                ))?;
-                meta.incarnation
-            }
-            _ => {
-                self.folder_problem = Some(SyncProblem {
-                    path: String::new(),
-                    kind: ProblemKind::FolderMarkerMissing,
-                    peer: None,
-                    sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
-                });
-                return Err(SyncError::FolderUnavailable {
-                    folder_id: meta.folder_id,
-                    sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
-                });
-            }
+        let Some(marker) = marker_of_index(&self.fs, &self.store, &meta, false)? else {
+            self.live().folder_problem = Some(SyncProblem {
+                path: String::new(),
+                kind: ProblemKind::FolderMarkerMissing,
+                peer: None,
+                sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
+            });
+            return Err(folder_unavailable(&meta.folder_id));
         };
 
         // Open may have deferred a token-loss rotation until this drive returned.
-        let token_changed = self.folder_problem.is_some()
+        let token_changed = self.live().folder_problem.is_some()
             && self.token_store.read_token(&meta.folder_id)?.as_deref()
                 != Some(meta.instance_token.as_str());
-        let result = if marker_inc != meta.incarnation || token_changed {
+        let result = if marker.incarnation != meta.incarnation || token_changed {
             self.fs.ensure_internal_dirs()?;
             let report = rotate_preserving_history(
                 &self.fs,
                 &mut self.store,
                 &*self.token_store,
                 &self.config,
-                Some(marker_inc),
+                false,
                 false,
                 None,
             )?;
@@ -4275,7 +4410,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         } else {
             (meta, RecoveryReport::default())
         };
-        self.folder_problem = None;
+        self.live().folder_problem = None;
         Ok(result)
     }
 
@@ -4295,10 +4430,12 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
 
     /// Removes entries from `.legion-sync/bin` whose age at `now` meets or exceeds the folder's
     /// configured bin retention (30 days by default), refusing to run when `now` is implausible.
+    /// Also removes large downloads that were begun and not continued for a week.
     pub fn expire_bin(&mut self, now: Timestamp) -> Result<Vec<BinEntry>> {
         self.guard_mut("expire_bin", |e| {
             e.last_now = now;
             e.verify_folder_marker()?;
+            remove_old_partials(&e.fs, &mut e.store, now)?;
             expire_bin(&e.fs, &mut e.store, e.bin_retention_secs, now)
         })
     }
@@ -4362,7 +4499,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
     }
 
     fn persist_peer_pull_error(&mut self, peer_id: &str, err_prob: SyncProblem, now: Timestamp) {
-        if self.index_damaged {
+        if self.live().index_damaged {
             return;
         }
         let Ok(Some(meta)) = self.store.load_meta() else {
@@ -4384,6 +4521,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
 
     fn damaged_status(&self) -> FolderStatus {
         let prob = self
+            .live()
             .folder_problem
             .clone()
             .unwrap_or_else(index_damaged_problem);
@@ -4438,7 +4576,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
     /// Returns the complete [`FolderStatus`] with relative ages in [`FolderStatus::summary`]
     /// formatted against `now`.
     pub fn status_at(&self, now: Timestamp) -> Result<FolderStatus> {
-        if self.index_damaged {
+        if self.live().index_damaged {
             return Ok(self.damaged_status());
         }
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.status_inner(now))) {
@@ -4465,14 +4603,11 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         let conflicts = self.list_conflicts()?;
         let bin = self.list_bin()?;
 
-        let serve_refusals: BTreeMap<MemberId, PeerRefusalSummary> = self
-            .peer_refusals_from_serve
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
+        let live = self.live().clone();
+        let serve_refusals = &live.peer_refusals_from_serve;
 
         let mut all_problems: Vec<SyncProblem> = Vec::new();
-        if let Some(ref fp) = self.folder_problem {
+        if let Some(ref fp) = live.folder_problem {
             all_problems.push(fp.clone());
         }
         if let Some(ref brake) = meta.pending_brake {
@@ -4481,14 +4616,14 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 kind: ProblemKind::DeletionBrakeTripped,
                 peer: None,
                 sentence: format!(
-                    "Sync paused because {} of {} files disappeared at once; confirm whether they were really deleted or rescan.",
+                    "Sync paused because {} of {} files disappeared at once; confirm that they were really deleted, rescan, or bring them back from the other members.",
                     brake.deleted_count, brake.total_live_files
                 ),
             });
         }
         all_problems.extend(stored_problems.iter().cloned());
         all_problems.extend(held.iter().map(|h| h.problem.clone()));
-        for (member, summary) in &serve_refusals {
+        for (member, summary) in serve_refusals {
             if meta.members.contains(member)
                 && !all_problems.iter().any(|p| {
                     p.kind == ProblemKind::PeerRefusedRecords
@@ -4498,7 +4633,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 all_problems.push(peer_refused_problem(member, summary));
             }
         }
-        for (member, err_prob) in &self.last_pull_errors {
+        for (member, err_prob) in &live.last_pull_errors {
             if meta.members.contains(member)
                 && !all_problems
                     .iter()
@@ -4565,8 +4700,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         let oldest_pending_del_at = meta.pending_deletions.values().map(|p| p.detected_at).min();
 
         let mut peer_statuses: BTreeMap<MemberId, MemberStatus> = BTreeMap::new();
-        let mut total_files_left: u64 = self.active_progress.values().map(|p| p.files_left).sum();
-        let total_bytes_left: u64 = self.active_progress.values().map(|p| p.bytes_left).sum();
+        let mut total_files_left: u64 = live.active_progress.values().map(|p| p.files_left).sum();
+        let total_bytes_left: u64 = live.active_progress.values().map(|p| p.bytes_left).sum();
 
         for member in &meta.members {
             if member == &meta.local_member {
@@ -4605,13 +4740,13 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 });
             }
             let persisted_err = cursor_opt.and_then(|c| c.last_error.as_ref());
-            let last_error_str = self
+            let last_error_str = live
                 .last_pull_errors
                 .get(member)
                 .or(persisted_err)
                 .map(|p| p.sentence.clone());
             if peer_problems.is_empty()
-                && let Some(err_prob) = self.last_pull_errors.get(member).or(persisted_err)
+                && let Some(err_prob) = live.last_pull_errors.get(member).or(persisted_err)
             {
                 peer_problems.push(err_prob.clone());
             }
@@ -4687,12 +4822,12 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             let seq_unapplied = cursor_opt.map_or(0, |c| {
                 c.last_seen_snapshot_seq
                     .max(c.seq)
-                    .saturating_sub(c.applied_ack_seq)
+                    .saturating_sub(c.again_after.unwrap_or(c.applied_ack_seq))
             });
             let pending_incoming =
                 seq_unapplied.max(peer_held_count.saturating_add(peer_deferred_count));
 
-            let has_active = self
+            let has_active = live
                 .active_progress
                 .get(member)
                 .is_some_and(|p| p.files_left > 0 || p.bytes_left > 0);
@@ -4711,7 +4846,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 }
             } else if meta.paused {
                 MemberState::Paused
-            } else if let Some(prog) = self.active_progress.get(member)
+            } else if let Some(prog) = live.active_progress.get(member)
                 && (prog.files_left > 0 || prog.bytes_left > 0)
             {
                 MemberState::Syncing {
@@ -4723,7 +4858,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                     files_left: peer_deferred_count.max(pending_incoming),
                     bytes_left: 0,
                 }
-            } else if self.unreachable_peers.contains(member) {
+            } else if live.unreachable_peers.contains(member) {
                 MemberState::WaitingForMember {
                     members: vec![member.clone()],
                 }
@@ -4782,7 +4917,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 bytes_left: total_bytes_left,
             }
         } else if all_others_never_reached
-            && self.unreachable_peers.is_empty()
+            && live.unreachable_peers.is_empty()
             && total_pending_outgoing == 0
         {
             MemberState::NeverReached
@@ -4844,9 +4979,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             .members
             .iter()
             .filter(|m| {
-                meta.rollback_claims_by_peer.get(*m).is_some_and(|s| {
-                    !s.ignored && s.rotations_since_confirm >= MAX_FORCED_ROTATIONS_BEFORE_CONFIRM
-                })
+                let claims = meta.rollback_claims_by_peer.get(*m);
+                claims.is_some_and(|s| s.needs_confirm())
             })
             .cloned()
             .collect();
@@ -4911,11 +5045,14 @@ fn recompute_peer_applied_ack(
         return;
     }
 
+    // What was acknowledged and is fetched again does not count: an acknowledgement that went back
+    // would look like a restored backup.
+    let acked = cursor.applied_ack_seq;
     let mut oldest: Option<(u64, Option<Hash>)> = None;
     for h in held_back {
         if h.from_peer == peer_id
             && h.peer_incarnation == cursor.incarnation
-            && h.peer_seq > 0
+            && h.peer_seq > acked
             && oldest.is_none_or(|(min_seq, _)| h.peer_seq < min_seq)
         {
             oldest = Some((h.peer_seq, h.prev_chain_fingerprint));
@@ -4924,7 +5061,7 @@ fn recompute_peer_applied_ack(
     for d in deferrals {
         if d.peer == peer_id
             && d.peer_incarnation == cursor.incarnation
-            && d.peer_seq > 0
+            && d.peer_seq > acked
             && oldest.is_none_or(|(min_seq, _)| d.peer_seq < min_seq)
         {
             oldest = Some((d.peer_seq, d.prev_chain_fingerprint));
@@ -5107,6 +5244,57 @@ fn uninitialized_store_err() -> SyncError {
     }
 }
 
+fn marker_of(meta: &FolderMeta) -> FolderMarker {
+    FolderMarker::new(
+        meta.folder_id.clone(),
+        meta.local_member.clone(),
+        meta.incarnation,
+    )
+}
+
+/// The marker, if the folder is the one that the index describes, and not another one in its place.
+/// With a `copied` index it can name another member. Pending operations belong to that index, never
+/// to an unidentified tree.
+fn marker_of_index<F: SyncFs, S: IndexStore>(
+    fs: &F,
+    store: &S,
+    meta: &FolderMeta,
+    copied: bool,
+) -> Result<Option<FolderMarker>> {
+    let Some(marker) = fs.read_marker()? else {
+        return Ok(None);
+    };
+    let fits = marker.folder_id == meta.folder_id
+        && (marker.member_id == meta.local_member
+            || (copied && store.load_pending_op()?.is_none()));
+    Ok(fits.then_some(marker))
+}
+
+fn folder_unavailable(folder_id: &str) -> SyncError {
+    SyncError::FolderUnavailable {
+        folder_id: folder_id.to_string(),
+        sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
+    }
+}
+
+/// Gives a new folder its marker and this install its token. The index comes first and says so
+/// until both are there, so an index that does not say it and has no marker has lost its folder.
+fn finish_setting_up<F: SyncFs, S: IndexStore>(
+    fs: &F,
+    store: &mut S,
+    token_store: &dyn InstanceTokenStore,
+    mut meta: FolderMeta,
+) -> Result<()> {
+    fs.ensure_internal_dirs()?;
+    fs.write_marker(&marker_of(&meta))?;
+    token_store.write_token(&meta.folder_id, &meta.instance_token)?;
+    meta.setting_up = false;
+    store.apply_batch(StoreBatch {
+        folder_meta: Some(meta),
+        ..StoreBatch::default()
+    })
+}
+
 /// Decision 2 rotation: mints a fresh incarnation and machine-local instance token while keeping
 /// every record, every deletion, every version vector, and every bin entry intact. Never enters
 /// join mode and never discards history.
@@ -5121,20 +5309,25 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
     store: &mut S,
     token_store: &dyn InstanceTokenStore,
     config: &FolderConfig,
-    extra_avoid_inc: Option<u64>,
+    copied: bool,
     rekey_unacked_fork: bool,
-    rollback_claim_update: Option<(MemberId, crate::model::PeerRollbackClaimState)>,
+    rollback_claim_update: Option<(MemberId, PeerRollbackClaimState)>,
 ) -> Result<RecoveryReport> {
+    // The folder can have changed since it was last looked at. In an empty place where a drive was,
+    // everything would seem deleted, and another folder would lose its marker.
+    let Some(marker) = marker_of_index(fs, store, &load_folder_meta(store)?, copied)? else {
+        return Err(folder_unavailable(&config.id));
+    };
     // Resolve the old incarnation's journal before touching either identity.
     // Recovery can commit records and advance the clock, so read the snapshot afterwards.
     let report = recover_pending(fs, store)?;
     let mut meta = load_folder_meta(store)?;
     let old_member = meta.local_member.clone();
     let old_inc = meta.incarnation;
-    let old_own_key = VersionKey::new(old_member.clone(), old_inc);
+    let old_own_key = meta.version_key();
 
     let mut new_inc = choose_fresh_incarnation(None, Some(old_inc))?;
-    while Some(new_inc) == extra_avoid_inc || new_inc == old_inc {
+    while new_inc == marker.incarnation || new_inc == old_inc {
         new_inc = random_incarnation_id()?;
     }
     let new_token = random_instance_token()?;
@@ -5150,6 +5343,7 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
         .map(|c| c.acked_local_seq)
         .max()
         .unwrap_or(0);
+    keep_recently_gone(&mut meta, cursors.values());
     let all_peers: Vec<MemberId> = cursors.into_keys().collect();
 
     let mut records = Vec::new();
@@ -5173,6 +5367,8 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
     meta.instance_token = new_token;
     meta.local_seq = 0;
     meta.local_clock = 0;
+    meta.version_incarnation = None;
+    meta.session = random_incarnation_id()?;
     meta.join_mode = false;
     meta.head_fingerprint = None;
     meta.unacked_change_marks.clear();
@@ -5198,6 +5394,9 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
             meta.bump_version(vv);
             rec.modified_by = meta.local_member.clone();
         }
+        // A full list may hide that we never saw a version, and then the counters decide. They cannot
+        // be trusted now, so what such a list does not name counts as not seen.
+        rec.edits.truncate(MAX_ANCESTRY_HASHES - 1);
         let seq = meta.next_seq();
         meta.record_change_mark(seq, rec.mtime);
         rec.seq = seq;
@@ -5209,6 +5408,28 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
     batch.folder_meta = Some(meta);
     store.apply_batch(batch)?;
     Ok(report)
+}
+
+/// How often a peer had this member rotate until a person confirmed it, and when it last did, by
+/// records of it or by what it says that it received.
+fn rotations_of(s: &PeerRollbackClaimState, by_record: bool) -> (u32, Option<Timestamp>) {
+    if by_record {
+        (s.rotations_by_record, s.last_rotation_by_record_at)
+    } else {
+        (s.rotations_since_confirm, s.last_rotation_at)
+    }
+}
+
+/// Whether `peer_id` may have this member rotate now: once a day, three times until a person
+/// confirms it, and never if its reports are ignored.
+fn may_report_rollback(meta: &FolderMeta, peer_id: &str, by_record: bool, now: Timestamp) -> bool {
+    meta.rollback_claims_by_peer.get(peer_id).is_none_or(|s| {
+        let (rotations, last) = rotations_of(s, by_record);
+        let within_a_day = last.is_some_and(|at| {
+            now.secs >= at.secs && now.secs - at.secs < FORCED_ROTATION_COOLDOWN_SECS as i64
+        });
+        !s.ignored && rotations < MAX_FORCED_ROTATIONS_BEFORE_CONFIRM && !within_a_day
+    })
 }
 
 fn duplicate_member_sentence(peer_id: &str) -> String {

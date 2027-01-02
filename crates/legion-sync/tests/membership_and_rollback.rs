@@ -562,6 +562,83 @@ fn m7_restored_backup_edit_first_then_more() {
     }
 }
 
+/// The last pull before the restore skipped a file that was being saved, and so confirmed only what
+/// came before it. It took later changes all the same, and pi learns from them that it is older.
+#[test]
+fn a_skipped_file_does_not_hide_that_a_member_was_restored() {
+    for skipped in 0..5 {
+        let tmp = scratch();
+        let t = tmp.path();
+        let all = ["tower", "pi"];
+        let open = |member: &str| {
+            open_real(
+                &t.join(member),
+                &t.join(format!("{member}.redb")),
+                member,
+                &all,
+            )
+        };
+        let write_all = |text: &str| {
+            for i in 0..5 {
+                fs::write(t.join(format!("pi/f{i}")), format!("{text} {i}")).unwrap();
+            }
+        };
+        let (mut tower, mut pi) = (open("tower"), open("pi"));
+        write_all("base");
+        pi.scan(ts(0)).unwrap();
+        tower
+            .pull_from_peer(&EnginePeer::new(&pi, "tower"), ts(1))
+            .unwrap();
+        pi.pull_from_peer(&EnginePeer::new(&tower, "pi"), ts(1))
+            .unwrap();
+        drop(pi);
+        copy_folder_while_stopped(&t.join("pi"), &t.join("backup"));
+        fs::copy(t.join("pi.redb"), t.join("backup.redb")).unwrap();
+
+        let mut pi = open("pi");
+        write_all("after the backup");
+        pi.scan(ts(10)).unwrap();
+        write_all("and once more");
+        pi.scan(ts(11)).unwrap();
+        fs::write(t.join(format!("pi/f{skipped}")), "in the middle of a save").unwrap();
+        let pulled = tower
+            .pull_from_peer(&EnginePeer::new(&pi, "tower"), ts(12))
+            .unwrap();
+        assert_eq!((pulled.applied, pulled.deferred), (4, 1));
+        drop(pi);
+
+        fs::remove_dir_all(t.join("pi")).unwrap();
+        copy_folder_while_stopped(&t.join("backup"), &t.join("pi"));
+        fs::copy(t.join("backup.redb"), t.join("pi.redb")).unwrap();
+        let mut pi = open("pi");
+        write_all("today's work");
+        pi.scan(ts(20)).unwrap();
+        // More than there was before the restore, so the numbers alone do not show it.
+        for i in 0..10 {
+            fs::write(t.join(format!("pi/extra{i}")), format!("extra {i}")).unwrap();
+        }
+        pi.scan(ts(21)).unwrap();
+        for at in 30..33 {
+            let _ = tower.pull_from_peer(&EnginePeer::new(&pi, "tower"), ts(at));
+            let _ = pi.pull_from_peer(&EnginePeer::new(&tower, "pi"), ts(at));
+        }
+        for member in ["tower", "pi"] {
+            let files = all_bytes(&t.join(member)).into_iter();
+            let live: Vec<_> = files
+                .filter(|(path, _)| !path.starts_with(".legion-sync"))
+                .collect();
+            for i in 0..5 {
+                let want = format!("today's work {i}").into_bytes();
+                assert!(
+                    live.iter().any(|(_, bytes)| *bytes == want),
+                    "skipped f{skipped}, today's f{i} is not at {member}: {}",
+                    dump(&t.join(member))
+                );
+            }
+        }
+    }
+}
+
 /// A newly joining member stopping mid-page (due to a deferral or page limit) on a peer that
 /// already ran tombstone/fingerprint pruning must still receive valid chained fingerprints and
 /// never trip false duplicate-member detection or self-rotation.
