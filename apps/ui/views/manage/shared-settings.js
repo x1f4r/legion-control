@@ -6,7 +6,7 @@ import { plainErrorMessage } from '../../lib/errors.js';
 import { agreedSends, describePlan, describeRename, failedCopy, joinNames, planRow, planSync, readCopies, readFrom, settleCopies, summarizeSync, syncArgs } from '../../lib/manage.js';
 import { Notice, Sheet, UnreadNotice } from '../common.js';
 import { Lines, Outcome } from '../connection-parts.js';
-import { keepState, readAgain, sayLate } from '../kept.js';
+import { keepState, readAgain, say } from '../kept.js';
 import { Gaps, Headline, Waiting } from './parts.js';
 
 /** By machine, how it stands and what runs: `{ sum, error, said, busy }`. */
@@ -50,7 +50,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
     });
     const results = settleCopies(copies, now);
     const why = broke || results.find((r) => r.bad)?.error;
-    if (why && id !== 'look' && !works.watched(node)) sayLate(now ? 'The settings were not made the same.' : 'It is not known whether the settings are the same now.', why);
+    if (why && id !== 'look' && !works.watched(node)) say(now ? 'The settings were not made the same.' : 'It is not known whether the settings are the same now.', why);
     // A look that was under way when something else began has nothing more to say.
     // Without a fresh comparison nobody knows how things stand, so the last one is not shown either.
     if (works.get(node).busy === id) put({ busy: null, error: broke, said: results, ...(now ? {} : { sum: null }) });
@@ -112,7 +112,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
       });
     const lines = describePlan(plan, sum);
     if (!lines.length) return work();
-    return onRequestConfirm({ title, summary: html`<${Lines} of=${lines} />`, confirmLabel: label, danger: false, onConfirm: work });
+    return onRequestConfirm({ title, doing: 'Sharing settings', summary: html`<${Lines} of=${lines} />`, confirmLabel: label, danger: false, onConfirm: work });
   }
   function settle(machine, row) {
     const title = `${ROW_LABELS[row.move]} ${row.title.toLowerCase()}${row.move === 'send' ? ` to ${machine}` : row.move === 'get' ? ` from ${machine}` : ''}?`;

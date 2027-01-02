@@ -202,7 +202,7 @@ browserTest('two long commands that differ in the middle are told apart with Tec
   await page.getByRole('button', { name: /2025.*press again/ }).click();
   const notice = page.locator('.notice');
   await notice.getByText('It is still running.').waitFor();
-  assert.match(await notice.textContent(), /Could not stop rsync .*2025.* on tower\./);
+  assert.match(await notice.textContent(), /Stopping rsync .*2025.* on tower did not work\./);
 });
 
 browserTest('a name stays whole lines when Stop takes more room, and two of one name are heard apart', async (t) => {

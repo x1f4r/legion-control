@@ -7,13 +7,15 @@ import { friendlyJobName } from '../lib/activity.js';
 import { ACTION_TIMEOUT_MS, callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { formatDurationMs } from '../lib/format.js';
 import { unavailableReason } from '../lib/schema.js';
-import { isWatched } from '../lib/wake.js';
+import { isWatched, mayWake } from '../lib/wake.js';
 
 /** Output closer to its end than this keeps following new lines. */
 const FOLLOW_PX = 48;
 
 /** The command that runs on each machine. Whichever line is open there can stop it. */
 const aborts = new Map();
+
+const short = (cmd) => (cmd.length > 48 ? `${cmd.slice(0, 47)}…` : cmd);
 
 const ENDINGS = { timed_out: 'Timed out', cancelled: 'Stopped' };
 
@@ -108,7 +110,7 @@ export function CommandComposer({
       return true;
     } catch (err) {
       onStateChange({ running: false, starting: false, error: err });
-      if (!isWatched(key)) sayLate(`The command did not start on ${on}.`, err);
+      if (!isWatched(key)) sayLate(`Starting ${short(trimmed)} on ${on}`, err);
       return false;
     }
   }
@@ -170,7 +172,7 @@ export function CommandComposer({
       update((prev) =>
         err?.code === 'cancelled' ? { ...prev, status: 'cancelled' } : { ...prev, status: 'error', error: err },
       );
-      if (err?.code !== 'cancelled' && !isWatched(key)) sayLate(`The command did not run on ${on}.`, err);
+      if (err?.code !== 'cancelled' && !isWatched(key)) sayLate(`Running ${short(trimmed)} on ${on}`, err);
       return false;
     } finally {
       // One that was stopped for the next must not end that one.
@@ -196,11 +198,10 @@ export function CommandComposer({
     historyRef.current = { at: 0, typed: '' };
 
     if (!machine.reachable && onEnsureAwake) {
-      const shortCmd = trimmed.length > 48 ? `${trimmed.slice(0, 47)}…` : trimmed;
       const res = await onEnsureAwake(machine, {
         kind: 'command',
         key,
-        label: `run ${shortCmd}`,
+        label: `run ${short(trimmed)}`,
         onContinue: ({ inBackground }) =>
           asJob || (inBackground && canJob) ? startJob(trimmed, jobName) : execute(trimmed),
       });
@@ -355,6 +356,9 @@ function Run({ entry, machine, technical, onOpenJob }) {
     </div>
   `;
 }
+
+/** Whether `machine` has a line to type on. One that runs something keeps it: without the line, what runs is stopped. */
+export const hasCommandLine = (machine, allowedSet, draft) => machine.reachable || mayWake(machine, allowedSet) || Boolean(draft?.running);
 
 /** Whether this device may run anything on a command line here. */
 export function mayCommand(allowedSet) {

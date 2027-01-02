@@ -2383,8 +2383,8 @@ filesTabTest('a machine that never answers holds up no sheet, no list and no lat
 
   // A deletion can be left after a moment. What came of it is said later, also that nobody knows.
   for (const [end, said] of [
-    [() => page.evaluate(() => window.refuse()), '“Delete notes.txt” did not work. The disk is full.'],
-    [() => page.clock.fastForward(15 * 60_000), 'Could not confirm the deletion.'],
+    [() => page.evaluate(() => window.refuse()), 'Deleting notes.txt from tower did not work. The disk is full.'],
+    [() => page.clock.fastForward(15 * 60_000), 'It is not known whether notes.txt was deleted from tower.'],
   ]) {
     await row.click({ button: 'right' });
     await sheetButton('Delete').click();
@@ -2517,7 +2517,7 @@ browserTest('Files tab: a refresh waits for the new answers, and what failed is 
     });
     await pause.waitFor({ state: 'detached' });
     await page.evaluate(() => window.refuse());
-    await page.getByText('Documents was not resumed.').waitFor();
+    await page.getByText('Resuming Documents did not work. The disk is full.').waitFor();
   } finally {
     await browser.close();
     await server.stop();

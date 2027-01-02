@@ -627,7 +627,7 @@ manageTest('a repair that fails after its screen was left is said', {}, async ({
   await page.locator('.manage').waitFor({ state: 'detached' });
   await fail(page, 'svc.start');
   await letAnswer(page);
-  await page.locator('.toast-banner.error', { hasText: 'Browser access on tower was not repaired.' }).waitFor();
+  await page.locator('.toast-banner.error', { hasText: 'Repairing Browser access on tower did not work.' }).waitFor();
 });
 
 manageTest('a failed save is said where the person is, not a screen above', {}, async ({ page, open, button }) => {

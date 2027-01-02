@@ -8,10 +8,14 @@ import { ACTION_TIMEOUT_MS, callWithTimeout } from '../lib/fleet.js';
 import { formatBusyReasonLines } from '../lib/format.js';
 import { formatPendingPower } from '../lib/machine-monitor.js';
 import { describePowerConfirm } from '../lib/schema.js';
+import { keepState } from './kept.js';
 import { Menu } from './menu.js';
 
 const OPEN_EVENT = 'legion:open-power';
 const PENDING_VERBS = { restart: 'restarts', shutdown: 'shuts down', sleep: 'goes to sleep' };
+
+/** What is being sent to each machine, `{ doing }`. Until it has answered, nothing else is. */
+const sending = keepState();
 
 /** Calls `open(machineName)` when any power button is pressed. Returns the unsubscribe. */
 export function onOpenPower(open) {
@@ -44,8 +48,17 @@ export function powerRequest({ machine, choice, link, onDone }) {
   const jobs = Array.isArray(machine.jobs) ? machine.jobs : [];
   const copy = describePowerConfirm(tool, machine.name, args, jobs, machine.busyReasons || []);
   const call = (more) => callWithTimeout(link, tool, { ...args, ...more }, { on: machine.name }, ACTION_TIMEOUT_MS);
+  const send = async (more) => {
+    sending.patch(machine.name, { doing: copy.doing });
+    try {
+      onDone(await call(more));
+    } finally {
+      sending.patch(machine.name, { doing: null });
+    }
+  };
   return {
     title: copy.title,
+    doing: copy.doing,
     summary: copy.summary,
     jobs,
     target: machine.name,
@@ -56,13 +69,9 @@ export function powerRequest({ machine, choice, link, onDone }) {
     confirmLabel: copy.confirmLabel,
     canDryRun: true,
     onDryRun: () => call({ dry_run: true }),
-    async onConfirm() {
-      onDone(await call({ dry_run: false }));
-    },
+    onConfirm: () => send({ dry_run: false }),
     forceLabel: describePowerConfirm(tool, machine.name, { ...args, into: undefined, force: true }).confirmLabel,
-    async onForce() {
-      onDone(await call({ force: true }));
-    },
+    onForce: () => send({ force: true }),
   };
 }
 
@@ -78,6 +87,7 @@ export function PowerMenu({ machine, link, allowedSet, whoami, technical, wakePe
   const [status, setStatus] = useState(null);
   const aliveRef = useRef(true);
   const reachable = Boolean(machine.reachable);
+  const { doing = null } = sending.use(machine.name, (state) => Boolean(state.doing));
 
   useEffect(() => {
     aliveRef.current = true;
@@ -117,7 +127,7 @@ export function PowerMenu({ machine, link, allowedSet, whoami, technical, wakePe
   const list = items.map((c) => ({
     key: c.key,
     label: c.label,
-    disabled: Boolean(c.reason),
+    disabled: Boolean(c.reason || doing),
     onSelect: () => onChoose(machine, c),
   }));
   if (pending && canCancel) {
@@ -132,6 +142,7 @@ export function PowerMenu({ machine, link, allowedSet, whoami, technical, wakePe
       onClose=${onClose}
       note=${reasons.length > 0 ? reasons.join('. ') : null}
     >
+      ${doing ? html`<p class="menu-state" role="status">${doing}…</p>` : null}
       ${state === 'refused'
         ? html`<p class="menu-state">Refused this device</p>`
         : state === 'asking'

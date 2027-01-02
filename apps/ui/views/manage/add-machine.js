@@ -1,12 +1,12 @@
 // Add a machine: the ones Tailscale knows first, then any address. Also where a machine's address
 // and wake address are changed, and where it leaves the fleet.
 
-import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
+import { html, useEffect, useLayoutEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { canJoinFleet, LONG_MS, machineProblems, makeSure, nameFromAddress, readFrom, readMachineEntry, toMachineName } from '../../lib/manage.js';
 import { leaveScreen } from '../../lib/history.js';
 import { routeHref } from '../../lib/route.js';
 import { MachineName, Notice, Sheet, UnreadNotice, useCutOff } from '../common.js';
-import { change, sayLate, useChanges, useReadAgain } from '../kept.js';
+import { change, keepState, say, useChanges, useReadAgain } from '../kept.js';
 import { FormSheet, TextField, Waiting } from './parts.js';
 
 const MACHINE_ACTION = 'add-machine';
@@ -20,6 +20,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
   const [error, setError] = useState(null);
   const [form, setForm] = useState(null);
   const [joining, setJoining] = useState(null);
+  const joined = joins.use(HERE, (all) => Object.values(all).some(isJoining));
   const cutOff = useCutOff();
   const alive = useRef(true);
   // The machine pressed last, which is the one whose sheet opens.
@@ -109,6 +110,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
   function remove(name) {
     onRequestConfirm({
       title: `Remove ${name} from the fleet?`,
+      doing: `Removing ${name} from the fleet`,
       summary: `${node} no longer lists it. ${taken.length > 2 ? 'Your other machines do until you share settings. ' : ''}Nothing on ${name} is deleted, and it can be added again.`,
       confirmLabel: 'Remove',
       async onConfirm() {
@@ -173,11 +175,11 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
                 const body = html`
                   <span class="body">
                     <span class="title"><${MachineName} name=${m.name} /></span>
-                    <span class="sub">${describeEntry(m)}</span>
+                    <span class="sub">${joined[m.name] ? joinTitle(m.name, joined[m.name]) : describeEntry(m)}</span>
                   </span>
                 `;
                 return mayAdd || may('fleet.remove')
-                  ? html`<button key=${m.name} type="button" class=${isChanging(m.name) || opening === m.name ? 'row off' : 'row'} aria-busy=${opening === m.name ? 'true' : undefined} disabled=${isChanging(m.name)} onClick=${() => edit(m)}>${body}</button>`
+                  ? html`<button key=${m.name} type="button" class=${isChanging(m.name) || opening === m.name ? 'row off' : 'row'} aria-busy=${opening === m.name ? 'true' : undefined} disabled=${isChanging(m.name)} onClick=${() => (joined[m.name] ? setJoining(m.name) : edit(m))}>${body}</button>`
                   : html`<div key=${m.name} class="row">${body}</div>`;
               })}
             </div>
@@ -191,11 +193,12 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
             onClose=${closeForm} onSave=${join}
             onDone=${(name) => {
               setForm(null);
+              if (!isJoining(joined[name])) joins.patch(HERE, { [name]: undefined });
               setJoining(name);
             }} />`
         : null}
       ${joining
-        ? html`<${JoinSheet} key=${joining} name=${joining} link=${link} node=${node} mayInstall=${may('fleet.install')} maySync=${may('fleet.sync')}
+        ? html`<${JoinSheet} key=${joining} name=${joining} state=${joined[joining]} link=${link} node=${node} mayInstall=${may('fleet.install')} maySync=${may('fleet.sync')}
             onClose=${() => {
               setJoining(null);
               if (item) leaveScreen(LIST);
@@ -258,7 +261,7 @@ function MachineForm({ form, taken, mayAdd, locked, onRemove, onClose, onSave, o
     return onSave(args);
   }
   return html`
-    <${FormSheet} title=${machine ? machine.name : 'Add a machine'} submit=${machine ? 'Save' : 'Add'}
+    <${FormSheet} title=${machine ? machine.name : 'Add a machine'} doing=${`${machine ? 'Saving' : 'Adding'} ${name}`} submit=${machine ? 'Save' : 'Add'}
       onSubmit=${save} onClose=${onClose} onDone=${() => onDone(name)} locked=${locked}>
       <${TextField} label="Address" value=${address} placeholder="me@studio.example" inputmode="url" problem=${show.address}
         onInput=${(v) => {
@@ -279,56 +282,70 @@ function MachineForm({ form, taken, mayAdd, locked, onRemove, onClose, onSave, o
   `;
 }
 
+/**
+ * How far each new machine got since it was added: `{ phase, version, note, problems, error, tried, unasked }`
+ * by name, and whose sheet is `open`. It goes on when that one is closed.
+ */
+const joins = keepState();
+const HERE = 'joins';
+const isJoining = (state) => state?.phase === 'ping' || state?.phase === 'install';
+
+function joinTitle(name, { phase, tried, unasked, error }) {
+  if (phase === 'ping') return `Reaching ${name}…`;
+  if (phase === 'install') return `Installing Legion on ${name}…`;
+  if (phase === 'ready') return `${name} is ready`;
+  // What this device's machine did not do or say is no word about the new one.
+  if (unasked || error?.unsure) return `${name} is added`;
+  return tried ? `Legion was not installed on ${name}` : `${name} is added but does not answer`;
+}
+
+function putJoin(name, state) {
+  joins.patch(HERE, { [name]: state });
+  if (!state || isJoining(state) || joins.get(HERE).open === name) return;
+  say(`${joinTitle(name, state)}.`, state.error);
+}
+
+const probe = async (link, node, name) =>
+  (await readFrom(link, node, 'fleet.ping', { machines: [name], timeout_s: 15 }))?.results?.[0];
+
+async function pingNew(link, node, name) {
+  putJoin(name, { phase: 'ping' });
+  try {
+    const answer = await probe(link, node, name);
+    putJoin(name, answer?.reachable ? { phase: 'ready', version: answer.version } : { phase: 'silent', error: answer?.error });
+  } catch (error) {
+    putJoin(name, { phase: 'silent', error, unasked: true });
+  }
+}
+
+async function installOn(link, node, name) {
+  putJoin(name, { phase: 'install' });
+  try {
+    const result = await makeSure(node, () => link.call('fleet.install', { machine: name }, { on: node }), async () => {
+      const answer = await probe(link, node, name);
+      return answer?.reachable && { installed_version: answer.version };
+    }, LONG_MS);
+    putJoin(name, { phase: 'ready', version: result?.installed_version, note: result?.note, problems: result?.problems });
+  } catch (error) {
+    putJoin(name, { phase: 'silent', error, tried: true });
+  }
+}
+
 // After a machine is added: does it answer, is Legion on it, and what is left to do.
-function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
-  const [state, setState] = useState({ phase: 'ping' });
-  const alive = useRef(true);
-  const titleOf = ({ phase, tried, unasked, error }) => {
-    if (phase === 'ping') return `Reaching ${name}…`;
-    if (phase === 'install') return `Installing Legion on ${name}…`;
-    if (phase === 'ready') return `${name} is ready`;
-    // What `node` did not do or say is no word about the new machine.
-    if (unasked || error?.unsure) return `${name} is added`;
-    return tried ? `Legion was not installed on ${name}` : `${name} is added but does not answer`;
-  };
-  function put(next) {
-    if (alive.current) setState(next);
-    else if (next.phase === 'ready') sayLate(`${name} is ready.`);
-    else if (next.phase === 'silent') sayLate(`${titleOf(next)}.`, next.error);
-  }
-  const probe = async () =>
-    (await readFrom(link, node, 'fleet.ping', { machines: [name], timeout_s: 15 }))?.results?.[0];
-  async function ping() {
-    put({ phase: 'ping' });
-    try {
-      const answer = await probe();
-      put(answer?.reachable ? { phase: 'ready', version: answer.version } : { phase: 'silent', error: answer?.error });
-    } catch (error) {
-      put({ phase: 'silent', error, unasked: true });
-    }
-  }
-  async function install() {
-    put({ phase: 'install' });
-    try {
-      const result = await makeSure(node, () => link.call('fleet.install', { machine: name }, { on: node }), async () => {
-        const answer = await probe();
-        return answer?.reachable && { installed_version: answer.version };
-      }, LONG_MS);
-      put({ phase: 'ready', version: result?.installed_version, note: result?.note, problems: result?.problems || [] });
-    } catch (error) {
-      put({ phase: 'silent', error, tried: true });
-    }
-  }
-  useEffect(() => {
-    ping();
+function JoinSheet({ name, state = { phase: 'ping' }, link, node, mayInstall, maySync, onClose }) {
+  const ping = () => pingNew(link, node, name);
+  useLayoutEffect(() => {
+    joins.patch(HERE, { open: name });
+    if (!joins.get(HERE)[name]) ping();
     return () => {
-      alive.current = false;
+      const isOver = !isJoining(joins.get(HERE)[name]);
+      joins.patch(HERE, { open: null, ...(isOver ? { [name]: undefined } : {}) });
     };
   }, []);
 
-  const busy = state.phase === 'ping' || state.phase === 'install';
+  const busy = isJoining(state);
   return html`
-    <${Sheet} title=${titleOf(state)} onClose=${onClose} className="manage-sheet">
+    <${Sheet} title=${joinTitle(name, state)} onClose=${onClose} className="manage-sheet">
       <div class="manage-join" role="status">
         ${busy ? html`<p>${state.phase === 'install' ? 'This can take a minute.' : 'Up to 15 seconds.'}</p>` : null}
         ${state.phase === 'ready' ? html`<p>It runs Legion ${state.version}.${maySync ? ' Share your settings so the other machines know it too.' : ''}</p>` : null}
@@ -345,7 +362,7 @@ function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
         <button type="button" class="btn" onClick=${onClose}>${busy ? 'Continue in the background' : 'Done'}</button>
         ${state.phase === 'silent' ? html`<button type="button" class="btn" onClick=${ping}>Try again</button>` : null}
         ${state.phase === 'silent' && mayInstall
-          ? html`<button type="button" class="btn primary" onClick=${install}>Install Legion</button>`
+          ? html`<button type="button" class="btn primary" onClick=${() => installOn(link, node, name)}>Install Legion</button>`
           : null}
         ${state.phase === 'ready' && maySync
           ? html`<a class="btn primary" href=${routeHref({ section: 'actions', action: 'sync' })}>Share settings</a>`

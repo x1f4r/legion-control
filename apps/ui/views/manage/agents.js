@@ -40,6 +40,7 @@ export function AgentsScreen(props) {
   function disconnect(machine, agent) {
     onRequestConfirm({
       title: `Disconnect ${agentTitle(agent)} on ${machine}?`,
+      doing: `Disconnecting ${agentTitle(agent)} on ${machine}`,
       summary: 'It can no longer use Legion. Sessions that are open keep it until they end.',
       confirmLabel: 'Disconnect',
       onConfirm: () => change(machine, `agent ${agent}`, () => register(link, machine, 'agent.remove', { agent })),
@@ -125,6 +126,7 @@ function ConnectSheet({ machine, agent, machines, link, tools, onClose }) {
   return html`
     <${FormSheet}
       title=${`What may ${title} do?`}
+      doing=${`Connecting ${title} on ${machine}`}
       submit="Connect"
       ready=${Boolean(chosen && isKnown && !waiting && (!strong || allowOwner))}
       onClose=${onClose}

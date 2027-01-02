@@ -5,8 +5,8 @@
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Choices, MachineName, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace, UnreadNotice, useCutOff } from './common.js';
-import { ActivityRow, jobTitle, notStopped, useAction } from './activity.js';
-import { sayLate, useLastSaid, useSlow } from './kept.js';
+import { ActivityRow, jobTitle, stoppingJob, useAction } from './activity.js';
+import { useLastSaid, useSending } from './kept.js';
 import { formatFriendlyRelativeTime } from '../lib/activity.js';
 import { createAttentionTracker } from '../lib/attention.js';
 import { isSealRefusal } from '../lib/errors.js';
@@ -217,19 +217,9 @@ function ProgramSheet({
   const [step, setStep] = useState(startAt);
   // What Stop acts on is fixed when the question is asked; a refresh only updates the figures.
   const [asked, setAsked] = useState(() => (startAt === 'confirm' ? stopSnapshot(program) : null));
-  const [sending, setSending] = useState(false);
-  const slow = useSlow(sending);
+  const { busy: sending, slow, error, isOpen, send } = useSending();
   const [stillTargets, setStillTargets] = useState([]);
   const [refusals, setRefusals] = useState([]);
-  const [error, setError] = useState(null);
-  // A reply that lands after the sheet has gone (another machine, another screen) changes nothing.
-  const mountedRef = useRef(true);
-  useEffect(
-    () => () => {
-      mountedRef.current = false;
-    },
-    [],
-  );
 
   if (!program) return null;
 
@@ -268,57 +258,51 @@ function ProgramSheet({
 
   async function sendStop(targets, force) {
     if (targets.length === 0) return;
-    setSending(true);
-    setError(null);
-    const late = (err = null) => sayLate(`${shown.name} on ${machine.name} did not stop.`, err);
-    try {
+    const done = await send(`Stopping ${shown.name} on ${machine.name}`, async () => {
       const args = { targets, force };
       const res = capsStore
         ? (await callWithTimeout(capsStore, 'sys.kill', args, { on }, ACTION_TIMEOUT_MS)).value
         : await callWithTimeout(link, 'sys.kill', args, { on }, ACTION_TIMEOUT_MS);
       const items = Array.isArray(res?.results) ? res.results : [];
-      if (!mountedRef.current) {
-        if (res?.stopped === false || items.some((i) => i.status === 'still_running' || i.status === 'refused')) late();
-        return;
-      }
-      if (items.length === 0) {
-        if (res?.stopped === false) {
-          setStillTargets(targets);
-          setStep('still_running');
-        } else {
-          finishStopped();
-        }
-        return;
-      }
-
-      const targetByPid = new Map(targets.map((t) => [t.pid, t]));
-      const remaining = [];
-      const refusedMsgs = [];
-      for (const item of items) {
-        if (item.status === 'still_running') {
-          const matched = targetByPid.get(item.pid);
-          if (matched) remaining.push(matched);
-        } else if (item.status === 'refused') {
-          const msg = item.message || 'This program could not be stopped.';
-          if (!refusedMsgs.includes(msg)) refusedMsgs.push(msg);
-        }
-        // stopped, gone and reused all mean nothing of this program is left to stop.
-      }
-
-      setRefusals(refusedMsgs);
-      if (remaining.length > 0) {
-        setStillTargets(remaining);
+      const isLeft = res?.stopped === false || items.some((i) => i.status === 'still_running' || i.status === 'refused');
+      if (isLeft && !isOpen()) throw { code: 'failed', message: 'It is still running.', hint: null, machine: machine.name };
+      return { res, items };
+    });
+    // A reply that lands after the sheet has gone (another machine, another screen) changes nothing.
+    if (!done || !isOpen()) return;
+    const { res, items } = done.result;
+    if (items.length === 0) {
+      if (res?.stopped === false) {
+        setStillTargets(targets);
         setStep('still_running');
-      } else if (refusedMsgs.length > 0) {
-        setStep('refused');
       } else {
         finishStopped();
       }
-    } catch (err) {
-      if (mountedRef.current) setError(err);
-      else late(err);
-    } finally {
-      if (mountedRef.current) setSending(false);
+      return;
+    }
+
+    const targetByPid = new Map(targets.map((t) => [t.pid, t]));
+    const remaining = [];
+    const refusedMsgs = [];
+    for (const item of items) {
+      if (item.status === 'still_running') {
+        const matched = targetByPid.get(item.pid);
+        if (matched) remaining.push(matched);
+      } else if (item.status === 'refused') {
+        const msg = item.message || 'This program could not be stopped.';
+        if (!refusedMsgs.includes(msg)) refusedMsgs.push(msg);
+      }
+      // stopped, gone and reused all mean nothing of this program is left to stop.
+    }
+
+    setRefusals(refusedMsgs);
+    if (remaining.length > 0) {
+      setStillTargets(remaining);
+      setStep('still_running');
+    } else if (refusedMsgs.length > 0) {
+      setStep('refused');
+    } else {
+      finishStopped();
     }
   }
 
@@ -1349,7 +1333,7 @@ export function OverviewTab({
                     act(async () => {
                       await onStopJob(j);
                       pollerRef.current?.refreshNow({ full: true });
-                    }, notStopped(j, machine.name, technical))}
+                    }, stoppingJob(j, machine.name, technical))}
                 />
               `,
             )}
