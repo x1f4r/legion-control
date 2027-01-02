@@ -1086,7 +1086,7 @@ fn a_hash_that_is_none_names_no_file() {
 fn the_newest_lists_are_kept_and_each_is_whole() {
     let dir = tempfile::tempdir().unwrap();
     let (files, _) = files_in(dir.path());
-    let lists: Vec<Value> = (0..20).map(|n| tools(&format!("v{n}"))).collect();
+    let lists: Vec<Value> = (0..12).map(|n| tools(&format!("v{n}"))).collect();
     for (n, list) in lists.iter().enumerate() {
         files.put(&hash_of(list), list);
         // So that their order does not depend on how finely the disk tells the time.

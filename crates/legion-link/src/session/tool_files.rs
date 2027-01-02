@@ -14,7 +14,7 @@ use super::ToolCache;
 
 /// How many lists are kept. A machine has a new one after an update of legion or a change of its
 /// plugins, and the oldest go first.
-const MOST_LISTS: usize = 16;
+const MOST_LISTS: usize = 8;
 /// The largest list that is kept.
 const LARGEST: usize = 4 * 1024 * 1024;
 /// After this time a file that never got its name was left behind by a program that was killed.
