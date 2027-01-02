@@ -44,6 +44,17 @@ pub fn spawn_bound(command: Command) -> Result<BoundChild> {
     Err(OsError::not_yet("a child that ends with its parent"))
 }
 
+/// Runs this program once more with `args`, bound to this process and without the rights of an
+/// administrator, and waits for its exit code. `None` if this process has no such rights to give
+/// up, which is always so outside of Windows: then the caller goes on by itself.
+///
+/// A task of Windows that runs without a password has all the rights of its account, whatever its
+/// run level says, so the guard has to give them up by itself.
+pub fn run_limited(args: &[OsString]) -> Result<Option<i32>> {
+    let _ = args;
+    Ok(None)
+}
+
 /// In such a child: reads the lines of the parent from stdin on a thread of its own and hands them
 /// to `lines`. When the parent is gone it calls `stop`, and ends the process
 /// [`NODE_STOP`](crate::service_install::NODE_STOP) later in any case. Fails if the child could not
@@ -88,5 +99,6 @@ mod tests {
         ));
         assert!(same_process(std::process::id(), 0).is_none());
         assert!(end_with_parent(|_| (), || ()).is_err());
+        assert_eq!(run_limited(&["--version".into()]).unwrap(), None);
     }
 }

@@ -11,6 +11,8 @@ use std::path::Path;
 // be made for that system.
 use getrandom as _;
 use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeClient;
 
 /// The reading half of a byte stream.
 pub type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
@@ -27,6 +29,14 @@ impl LocalListener {
     /// Opens the socket at `place` and makes its directory private.
     pub fn bind(place: &Path) -> io::Result<LocalListener> {
         let _ = place;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Opens the pipe with exactly this name behind `\\.\pipe\`, for programs that expect it there. It
+    /// is as private as any other socket here, and a name that is taken is an error.
+    #[cfg(windows)]
+    pub fn bind_pipe(name: &str) -> io::Result<LocalListener> {
+        let _ = name;
         Err(io::ErrorKind::Unsupported.into())
     }
 
@@ -51,6 +61,9 @@ impl LocalStream {
     }
 
     /// The two halves of it.
+    ///
+    /// `shutdown` of the writer only flushes: a pipe of Windows cannot be closed in one direction.
+    /// Whoever wants to say that no more will come says it in what he writes.
     pub fn split(self) -> (BoxRead, BoxWrite) {
         match self.none {}
     }
@@ -63,6 +76,21 @@ pub struct LocalPeer {
     pub pid: Option<u32>,
     /// On Windows, whether it has the rights of an administrator.
     pub elevated: bool,
+}
+
+/// Whether the program behind this pipe writes messages and not bytes. Then an empty one is its way
+/// to say that no more will come.
+#[cfg(windows)]
+pub fn pipe_is_message(pipe: &NamedPipeClient) -> io::Result<bool> {
+    let _ = pipe;
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Writes an empty message, which says to such a program that no more will come.
+#[cfg(windows)]
+pub async fn write_empty_message(pipe: &NamedPipeClient) -> io::Result<()> {
+    let _ = pipe;
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(test)]

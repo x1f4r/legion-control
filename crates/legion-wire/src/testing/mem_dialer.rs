@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use crate::BoxFuture;
 use crate::code::{Code, Ended};
 use crate::dial::{
-    DialError, Dialer, Kind, Opened, PathInfo, PeerDatagrams, PeerFacts, PeerRef, ResetCode,
+    DialError, Dialer, Kind, Opened, PathInfo, PeerDatagrams, PeerFacts, PeerRef, ResetCode, Sent,
     StreamIo,
 };
 use crate::mem::{self, Delay, Shared};
@@ -277,29 +277,34 @@ impl PeerDatagrams for MemDatagrams {
         *lock(&self.limit)
     }
 
-    fn send(&self, packet: Bytes) -> bool {
-        if self.max().is_none_or(|max| packet.len() > max) {
-            return false;
-        }
-        let number = self.sent.fetch_add(1, Ordering::Relaxed);
-        let lost = lock(&self.lose).as_ref().is_some_and(|lose| lose(number));
+    fn send(&self, pieces: &[Bytes]) -> Sent {
         let mut queue = lock(&self.out.queue);
         if queue.closed {
-            return false;
+            return Sent::Gone;
         }
-        // Who sends a packet that is lost on the way does not hear of it.
-        if lost {
-            return true;
+        let max = self.max();
+        if max.is_none_or(|max| pieces.iter().any(|piece| piece.len() > max)) {
+            return Sent::TooLarge;
         }
-        queue.bytes += packet.len();
-        queue.packets.push_back(packet);
+        let lose = lock(&self.lose);
+        for piece in pieces {
+            let number = self.sent.fetch_add(1, Ordering::Relaxed);
+            // Who sends a piece that is lost on the way does not hear of it.
+            if !lose.as_ref().is_some_and(|lose| lose(number)) {
+                queue.bytes += piece.len();
+                queue.packets.push_back(piece.clone());
+            }
+        }
+        drop(lose);
+        let mut full = false;
         while queue.bytes > WAITING {
             let oldest = queue.packets.pop_front().map_or(0, |packet| packet.len());
             queue.bytes -= oldest;
+            full = true;
         }
         drop(queue);
         self.out.filled.notify_one();
-        true
+        Sent::Ok { full }
     }
 
     fn recv<'a>(&'a self, out: &'a mut Vec<Bytes>) -> BoxFuture<'a, bool> {
@@ -473,30 +478,39 @@ mod tests {
         let (near, far) = MemDialer::datagrams(4);
         assert!(near.dialled() && !far.dialled());
         assert_ne!(near.conn(), far.conn());
-        assert!(!near.send(Bytes::from_static(b"12345")));
-        near.lose(|number| number % 2 == 1);
-        for packet in [&b"a"[..], b"b", b"c"] {
-            assert!(near.send(Bytes::copy_from_slice(packet)));
-        }
+        let ok = Sent::Ok { full: false };
         let mut got = Vec::new();
+        // One piece is too large, so none of them goes.
+        let pieces = [&b"1234"[..], b"12345"].map(Bytes::from_static);
+        assert_eq!(near.send(&pieces), Sent::TooLarge);
+        assert_eq!(near.send(&pieces[..1]), ok);
+        assert!(far.recv(&mut got).await);
+        assert_eq!(got, [&b"1234"[..]]);
+        got.clear();
+        near.lose(|number| number % 2 == 1);
+        assert_eq!(
+            near.send(&[&b"a"[..], b"b", b"c"].map(Bytes::from_static)),
+            ok
+        );
         assert!(far.recv(&mut got).await);
         assert_eq!(got, [&b"a"[..], b"c"]);
         far.set_limit(Some(5));
         assert_eq!(near.max(), Some(5));
-        assert!(far.send(Bytes::from_static(b"12345")));
+        assert_eq!(far.send(&pieces), ok);
         drop(far);
         got.clear();
         assert!(near.recv(&mut got).await);
         assert!(!near.recv(&mut got).await);
-        assert!(!near.send(Bytes::from_static(b"d")));
-        assert_eq!(got.len(), 1);
+        assert_eq!(near.send(&[Bytes::from_static(b"d")]), Sent::Gone);
+        assert_eq!(got.len(), 2);
 
         // Nobody reads: the newest megabyte stays.
         let (near, far) = MemDialer::datagrams(1024);
         for number in 0..2000u32 {
             let mut packet = vec![0; 1024];
             packet[..4].copy_from_slice(&number.to_be_bytes());
-            assert!(near.send(packet.into()));
+            let full = number >= 1024;
+            assert_eq!(near.send(&[packet.into()]), Sent::Ok { full });
         }
         got.clear();
         assert!(far.recv(&mut got).await);

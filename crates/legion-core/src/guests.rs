@@ -5,10 +5,12 @@
 use jiff::Timestamp;
 use legion_proto::ErrorBody;
 use legion_wire::hold::Mode;
+use legion_wire::peers::KeyUntil;
 use legion_wire::{PeerKey, not_yet};
 
 use crate::config::ConfigStore;
 use crate::pinned::Pinned;
+use crate::reach::Reach;
 
 /// One guest and his one right.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,10 +42,8 @@ pub enum GuestRight {
     Term {
         /// Its id.
         id: String,
-        /// Whether he only watches.
+        /// Whether he only watches. What was there before the invitation he never sees.
         mode: Mode,
-        /// Whether he sees what was there before the invitation.
-        history: bool,
     },
 }
 
@@ -113,15 +113,17 @@ impl Guests {
         false
     }
 
-    /// The keys a relay must not let through any more, and until when it has to know.
-    pub fn void(&self, now: Timestamp) -> Vec<(PeerKey, i64)> {
+    /// The keys a relay has to let through for this machine, and until when: of every guest whose
+    /// access lasts, and of every invitation that can still be used.
+    pub fn until(&self, now: Timestamp) -> Vec<KeyUntil> {
         let _ = now;
         Vec::new()
     }
 
-    /// Whether this guest still has the right he came with.
-    pub fn still(&self, who: &Pinned, now: Timestamp) -> bool {
-        let _ = (who, now);
+    /// Whether this guest still has the right he came with. It ends with his time, and also when the
+    /// service he may reach is gone or leads somewhere else.
+    pub fn still(&self, who: &Pinned, reach: &Reach, now: Timestamp) -> bool {
+        let _ = (who, reach, now);
         false
     }
 

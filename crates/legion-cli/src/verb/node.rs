@@ -10,9 +10,10 @@ use crate::args::UsageError;
 /// `legion help node`.
 pub const HELP: &str = "\
 Usage:
-  legion node install [--elevated | --full-disk] [--allow-lan CIDR]...
+  legion node install [--elevated]
   legion node status
-  legion node restart | stop | start | remove
+  legion node restart [--new-key]
+  legion node stop | start | remove
   legion node run
 
 The node is the process through which the machines of a fleet reach this one. `install` sets it up so
@@ -21,10 +22,10 @@ is opened before that.
 
   install             set the node up, or bring an installed one up to date
     --elevated        on Windows: let it do what an administrator can
-    --full-disk       on macOS: let it open all files, once you allow it in the system settings
-    --allow-lan CIDR  on macOS: let it reach these networks without a question on the screen
   status              say whether it runs, and how it reaches the other machines
   restart             end it and start it again; terminals and commands go on
+    --new-key         with a new key for this machine, which then has to join the fleet again; for a
+                      machine that was removed, or that somebody else could run programs on
   stop                end it, and keep it from starting until `legion node start`
   start               start it again after `legion node stop`
   remove              stop it and take away what the installation made

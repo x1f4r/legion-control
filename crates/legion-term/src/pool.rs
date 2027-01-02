@@ -14,16 +14,13 @@ use crate::store::HoldInfo;
 #[derive(Debug)]
 pub struct Starter {
     state: PathBuf,
-    program: PathBuf,
 }
 
 impl Starter {
-    /// Keeps the directories of holders under `state`, the state directory of the node, and runs
-    /// them from `program`, the file of `legion`.
-    pub fn new(state: &Path, program: &Path) -> Starter {
+    /// Keeps the directories of holders under `state`, the state directory of the node.
+    pub fn new(state: &Path) -> Starter {
         Starter {
             state: state.to_owned(),
-            program: program.to_owned(),
         }
     }
 
@@ -32,25 +29,26 @@ impl Starter {
         &self.state
     }
 
-    /// The program holders run.
-    pub fn program(&self) -> &Path {
-        &self.program
+    /// Makes sure that one is ready that runs `program`, and ends one that runs an older file. Comes
+    /// back at once.
+    pub fn warm(&self, program: &Path) {
+        let _ = program;
     }
-
-    /// Makes sure that one is ready. Comes back at once.
-    pub fn warm(&self) {}
 
     /// Starts a terminal or a program for the principal `owner`, or gives the one that this viewer
     /// started before, whether it runs or has ended: a start that is repeated after a cut never runs
-    /// a command twice. `by` are the machines and devices it came from.
+    /// a command twice. `program` is the file of `legion` that the holder runs; it is asked for at
+    /// each start, because an update changes it while the node goes on. `by` are the machines and
+    /// devices it came from.
     pub async fn start(
         &self,
+        program: &Path,
         start: HoldStart,
         owner: &str,
         viewer: &str,
         by: &[PeerKey],
     ) -> Result<HoldInfo, ErrorBody> {
-        let _ = (start, owner, viewer, by);
+        let _ = (program, start, owner, viewer, by);
         Err(not_yet())
     }
 }

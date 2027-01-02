@@ -27,13 +27,14 @@ pub mod codes;
 pub mod control;
 pub mod datagram;
 pub mod dial;
+pub mod fleet_code;
 pub mod frame;
 pub mod guest_code;
 mod hex;
 pub mod hold;
 pub mod inbox;
 pub mod key;
-mod line;
+pub mod line;
 mod lines;
 pub mod local;
 mod mem;
@@ -43,7 +44,6 @@ pub mod peers;
 pub mod pipe;
 mod progress;
 pub mod range;
-pub mod relay_token;
 pub mod secret;
 pub mod tape;
 #[cfg(feature = "testing")]
@@ -51,7 +51,7 @@ pub mod testing;
 
 pub use code::{Code, Ended, ended};
 pub use dial::{
-    DialError, Dialer, Kind, Opened, PathInfo, PeerDatagrams, PeerFacts, PeerRef, ResetCode,
+    DialError, Dialer, Kind, Opened, PathInfo, PeerDatagrams, PeerFacts, PeerRef, ResetCode, Sent,
     StreamIo, Via,
 };
 pub use frame::{Frame, FrameReader, FrameWriter, WireError, Zip, tag};
@@ -62,8 +62,6 @@ pub use range::Range;
 pub const ALPN: &[u8] = b"legion/1";
 /// UDP forwards between the same two keys, on a connection of their own.
 pub const ALPN_UDP: &[u8] = b"legion-udp/1";
-/// The one stream of an invited machine, while an invite is open.
-pub const ALPN_JOIN: &[u8] = b"legion-join/1";
 /// The guest door, an endpoint of its own.
 pub const ALPN_GUEST: &[u8] = b"legion-guest/1";
 /// UDP forwards of a guest.
@@ -73,7 +71,7 @@ pub const ALPN_GUEST_UDP: &[u8] = b"legion-guest-udp/1";
 pub const DEFAULT_PORT: u16 = 41414;
 /// The most an OPEN or START may hold: a long command line with its environment fits.
 pub const MAX_OPEN: usize = 256 * 1024;
-/// The most an opening frame of a stranger may hold: of an invited machine, or a guest's claim.
+/// The most the claim of a stranger may hold, who has nothing but the line of an invitation.
 pub const MAX_JOIN: usize = 4 * 1024;
 /// The most any other JSON frame may hold.
 pub const MAX_CONTROL: usize = 64 * 1024;

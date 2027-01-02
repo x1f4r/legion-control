@@ -1,13 +1,15 @@
-//! Invites for machines that are not on the list yet, and joining another fleet by one.
+//! Invitations for machines and phones that are not on the list yet. The key in the line of one lets
+//! its holder ask, over this machine, to be put on the list; a person decides that, and not the line.
 //!
 //! Only the seam.
 
 use std::sync::Arc;
 
-use legion_core::Paths;
+use legion_core::{CancellationToken, Paths};
+use legion_mesh::Peer;
 use legion_proto::ErrorBody;
 use legion_wire::local::SelfOp;
-use legion_wire::{PeerKey, StreamIo, not_yet};
+use legion_wire::{Code, PeerKey, StreamIo, not_yet};
 use serde_json::Value;
 
 use crate::ctx::NodeCtx;
@@ -26,16 +28,28 @@ impl Invites {
         ctx.drain.cancelled().await;
     }
 
-    /// `invite`, `uninvite` and `join`.
+    /// `invite` and `uninvite`.
     pub(crate) async fn op(ctx: Arc<NodeCtx>, op: SelfOp) -> Result<Value, ErrorBody> {
         let _ = (ctx, op);
-        Err(not_yet("invite machines or join by an invite"))
+        Err(not_yet("invite machines"))
+    }
+
+    /// Whether this is the key of an invitation that is open. Such a key is let in to make its claim,
+    /// and for nothing else.
+    pub(crate) fn knows(&self, key: &PeerKey) -> bool {
+        let _ = key;
+        false
     }
 }
 
-/// Serves the one stream of a machine that is not on the list and has to show that it was invited.
-/// `binding` is the value only the two ends of this connection know. The stream is closed unread:
-/// nobody is invited yet, and a stranger learns nothing from us.
-pub(crate) async fn serve(ctx: Arc<NodeCtx>, key: PeerKey, binding: [u8; 32], io: StreamIo) {
-    let _ = (ctx, key, binding, io);
+/// Serves a stream of [`Kind::Claim`](legion_wire::Kind::Claim) that came with the key of an
+/// invitation. Such a key is nobody, so there is no `who`.
+pub(crate) async fn serve(
+    ctx: Arc<NodeCtx>,
+    peer: Arc<Peer>,
+    io: StreamIo,
+    gone: CancellationToken,
+) -> Result<(), Code> {
+    let _ = (ctx, peer, io, gone);
+    Err(Code::Unsupported)
 }

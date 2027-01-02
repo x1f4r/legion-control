@@ -13,8 +13,8 @@ use crate::{OsError, Result};
 pub enum LoginRun {
     /// The login shell, for a person.
     Shell,
-    /// A line for the login shell.
-    Line(String),
+    /// A line for the login shell. On Unix it need not be UTF-8.
+    Line(OsString),
     /// A program with its arguments and no shell around it.
     Argv(Vec<OsString>),
 }
@@ -28,6 +28,9 @@ pub struct LoginCommand {
     pub arg0: Option<OsString>,
     /// Its arguments.
     pub args: Vec<OsString>,
+    /// On Windows, the rest of the command line behind the arguments, as it is. A shell there takes
+    /// its line apart by rules of its own, so quoting it like an argument would change it.
+    pub raw: Option<OsString>,
     /// Its whole environment. Nothing else is inherited.
     pub env: Vec<(OsString, OsString)>,
     /// The directory it starts in.
@@ -35,12 +38,14 @@ pub struct LoginCommand {
 }
 
 /// Works out the program for `run`. `viewer_env` is what the person's own terminal says of itself;
-/// only what sshd would take over is taken over. Without `cwd` it starts in the home directory.
+/// only what sshd would take over is taken over. Without `cwd` it starts in the home directory. `ssh`
+/// says that an ssh program asked: then it gets what sshd would give it.
 pub fn login_command(
     run: &LoginRun,
     viewer_env: &[(String, String)],
     cwd: Option<&Path>,
+    ssh: bool,
 ) -> Result<LoginCommand> {
-    let _ = (run, viewer_env, cwd);
+    let _ = (run, viewer_env, cwd, ssh);
     Err(OsError::not_yet("logging in without sshd"))
 }

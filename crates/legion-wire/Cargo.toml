@@ -14,7 +14,7 @@ testing = []
 
 [dependencies]
 base64.workspace = true
-blake3.workspace = true
+blake3 = { workspace = true, features = ["zeroize"] }
 bytes.workspace = true
 ed25519-dalek = { workspace = true, features = ["zeroize"] }
 getrandom.workspace = true

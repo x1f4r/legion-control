@@ -13,7 +13,8 @@ pub fn enter_subgroup(name: &str) -> Option<()> {
     None
 }
 
-/// A new group beside the one of this process. `None` where we may make none.
+/// A group beside the one of this process: a new one, or the one with this name that is there
+/// already, so that a node that started again finds what it had. `None` where we may make none.
 pub fn own_subgroup(name: &str) -> Option<Subgroup> {
     let _ = name;
     None

@@ -6,14 +6,17 @@ use legion_core::Paths;
 
 /// `legion help join`.
 pub const HELP: &str = "\
-Usage: legion join [--merge]
+Usage: legion join [--replace]
 
-Makes this machine one of a fleet, with an invitation that `legion fleet.invite` prints on a machine
+Asks to become a machine of a fleet, with an invitation that `legion fleet.invite` prints on a machine
 that is in it already. It asks for the invitation, so that it stands neither in the history of the
-shell nor in the list of running programs. Every machine of that fleet will be able to do everything
-on this computer, and `legion join` asks whether you want that.
+shell nor in the list of running programs. Then it shows a short key, which a person compares on the
+other machine before signing this one in with `legion sign`.
 
-  --merge    join although this machine has other machines already, and bring the two fleets together";
+The machines of that fleet will be able to do everything on this computer that its owner allows them,
+and `legion join` asks whether you want that.
+
+  --replace  leave the fleet that this machine is in";
 
 /// Runs `legion join`.
 pub async fn run(_args: Vec<String>, _paths: Paths) -> ExitCode {

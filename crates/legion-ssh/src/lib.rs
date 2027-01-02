@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use legion_proto::ErrorBody;
 use legion_wire::{BoxRead, BoxWrite, Dialer, PeerRef, not_yet};
@@ -23,20 +24,23 @@ pub struct SshTarget {
     pub dialer: Arc<dyn Dialer>,
     /// The machine the client wants.
     pub to: PeerRef,
-    /// The account legion runs as there, the only one a client can log in as.
-    pub account: String,
     /// The principal everything is opened as.
     pub as_principal: String,
     /// The secret half of the host key this server shows. It follows from the key of this machine.
     pub host_seed: Zeroizing<[u8; 32]>,
+    /// How long a session may be cut before the client is told that it is over.
+    pub away_max: Duration,
+    /// Say nothing about a cut in the error output of the client.
+    pub quiet: bool,
 }
 
 impl std::fmt::Debug for SshTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SshTarget")
             .field("to", &self.to)
-            .field("account", &self.account)
             .field("as_principal", &self.as_principal)
+            .field("away_max", &self.away_max)
+            .field("quiet", &self.quiet)
             .finish_non_exhaustive()
     }
 }

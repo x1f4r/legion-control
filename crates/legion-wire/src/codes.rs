@@ -1,74 +1,97 @@
-//! The line with which a new machine joins the fleet, and the proof that it was read.
+//! The line with which a new machine asks to come in, and what whoever holds a line says first.
 //!
-//! The line holds a secret of 16 bytes. The joiner shows that it knows it without sending it, bound
-//! to this one connection and to its own key, so that nobody in between can use the proof.
+//! The line lets nobody in. It holds the seed of a temporary key, and a connection with that key may
+//! open one stream, in which its holder asks with his own key. A person then decides.
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde_json::Value;
+use zeroize::Zeroizing;
 
-use crate::{PeerKey, VERSION, hex, line};
+use crate::{PeerKey, VERSION, hex, line, sign, verify};
 
 const PREFIX: &str = "legion-join-1.";
+/// The label of the signature in a [`Claim`], and of the secret of the connection it is bound to.
+const CLAIM: &str = "legion-claim-1";
 
-/// A relay that the joiner goes through.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JoinRelay {
-    /// Its URL.
-    pub url: String,
-    /// The token that lets one unknown key in, for as long as the invite is open.
-    pub rt: String,
+/// The seed of a temporary key, written in hex. Wiped when it is dropped.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Seed(Zeroizing<[u8; 32]>);
+
+impl Seed {
+    pub(crate) fn new(seed: &[u8; 32]) -> Seed {
+        Seed(Zeroizing::new(*seed))
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
-/// An invite for one new machine.
+impl Serialize for Seed {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&Zeroizing::new(hex::encode(self.0.as_slice())))
+    }
+}
+
+impl<'de> Deserialize<'de> for Seed {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = Zeroizing::new(String::deserialize(deserializer)?);
+        hex::decode(&text)
+            .map(|seed| Seed(Zeroizing::new(seed)))
+            .ok_or_else(|| de::Error::custom("a seed is 64 lower case hex digits"))
+    }
+}
+
+/// An invitation to ask. Several machines may use one while it is open.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinCode {
     /// The version of the line.
     pub v: u32,
+    /// The fleet key. Whoever joins trusts this one and no other.
+    pub fleet: PeerKey,
     /// The key of the machine that invites.
     pub by: PeerKey,
-    #[serde(rename = "s")]
-    secret: String,
+    seed: Seed,
     /// Until when it is good, in unix seconds.
     pub exp: u64,
     /// The relays at which the inviting machine can be found, its own first.
     #[serde(default)]
-    pub relays: Vec<JoinRelay>,
+    pub relays: Vec<String>,
     /// Where it may be reached directly.
     #[serde(default)]
     pub addrs: Vec<String>,
-    /// The name the new machine gets.
-    pub name: String,
 }
 
 impl fmt::Debug for JoinCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JoinCode")
+            .field("fleet", &self.fleet)
             .field("by", &self.by)
-            .field("name", &self.name)
             .field("exp", &self.exp)
             .finish_non_exhaustive()
     }
 }
 
 impl JoinCode {
-    /// An invite by `by` with this secret.
+    /// An invitation by the machine `by`, with the temporary key of `seed`.
     pub fn new(
+        fleet: PeerKey,
         by: PeerKey,
-        secret: &[u8; 16],
+        seed: &[u8; 32],
         exp: u64,
-        relays: Vec<JoinRelay>,
+        relays: Vec<String>,
         addrs: Vec<String>,
-        name: String,
     ) -> JoinCode {
         JoinCode {
             v: VERSION,
+            fleet,
             by,
-            secret: hex::encode(secret),
+            seed: Seed::new(seed),
             exp,
             relays,
             addrs,
-            name,
         }
     }
 
@@ -79,122 +102,82 @@ impl JoinCode {
 
     /// Reads a pasted line. Whether it has expired is for the one who knows the time.
     pub fn parse(text: &str) -> Option<JoinCode> {
-        line::read::<JoinCode>(PREFIX, text)
-            .filter(|code| code.v == VERSION && code.secret().is_some())
+        line::read::<JoinCode>(PREFIX, text).filter(|code| code.v == VERSION)
     }
 
-    /// The secret.
-    pub fn secret(&self) -> Option<[u8; 16]> {
-        hex::decode(&self.secret)
+    /// The seed of the temporary key.
+    pub fn seed(&self) -> &[u8; 32] {
+        self.seed.bytes()
     }
 }
 
-/// What the inviting machine keeps in place of the secret, as 64 hex digits.
-pub fn secret_hash(secret: &[u8; 16]) -> String {
-    blake3::hash(secret).to_hex().to_string()
+/// What the new machine says of itself. The name is used only if the invitation has none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimMachine {
+    /// Its name.
+    pub name: String,
+    /// Which of its systems this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    /// The key of its guest door.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door: Option<PeerKey>,
+    /// Where it can be reached.
+    #[serde(default)]
+    pub addrs: Vec<String>,
 }
 
-/// How the joiner names the invite without giving the secret away: the first 16 digits of
-/// [`secret_hash`].
-pub fn invite_id(secret: &[u8; 16]) -> String {
-    let mut hash = secret_hash(secret);
-    hash.truncate(16);
-    hash
+/// The first message of whoever holds a line: the OPEN of a stream of the kind
+/// [`Claim`](crate::Kind::Claim). A machine sends `machine`, a phone `enrol`, a guest neither.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Claim {
+    /// The version of this message.
+    pub v: u32,
+    /// The own key of whoever asks.
+    pub key: PeerKey,
+    /// The signature of that key, see [`claim_sign`], in hex.
+    pub sig: String,
+    /// What a machine says of itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<ClaimMachine>,
+    /// What a phone sends to `legion gate --enrol`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrol: Option<Value>,
 }
 
-/// The proof that `key` has the line, for the connection that `binding` belongs to.
-pub fn join_proof(secret: &[u8; 16], binding: &[u8; 32], key: &PeerKey) -> [u8; 32] {
-    proof(secret, binding, key).into()
-}
-
-/// Whether `given` is the proof of [`join_proof`]. Takes the same time for any wrong one.
-pub fn proof_ok(secret: &[u8; 16], binding: &[u8; 32], key: &PeerKey, given: &[u8; 32]) -> bool {
-    proof(secret, binding, key) == *given
-}
-
-fn proof(secret: &[u8; 16], binding: &[u8; 32], key: &PeerKey) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new_keyed(&blake3::derive_key("legion join v1", secret));
-    hasher.update(binding);
-    hasher.update(&key.0);
-    // Two hashes, and a hash and bytes, are compared in constant time.
-    hasher.finalize()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::secret::contains_secret;
-
-    fn code() -> JoinCode {
-        JoinCode::new(
-            PeerKey::from_seed(&[1; 32]),
-            &[0xAB; 16],
-            1_800_000_000,
-            vec![JoinRelay {
-                url: "https://relay.example".to_owned(),
-                rt: "lr1.token".to_owned(),
-            }],
-            vec!["192.0.2.10:41414".to_owned()],
-            "laptop".to_owned(),
-        )
-    }
-
-    #[test]
-    fn a_line_survives_being_pasted() {
-        let code = code();
-        let line = code.to_line();
-        assert!(line.starts_with("legion-join-1."));
-        assert!(contains_secret(line.as_bytes()));
-        assert_eq!(JoinCode::parse(&line), Some(code.clone()));
-        let (front, back) = line.split_at(40);
-        assert_eq!(
-            JoinCode::parse(&format!(" {front}\r\n{back}\n")),
-            Some(code.clone())
-        );
-        assert_eq!(code.secret(), Some([0xAB; 16]));
-        assert!(!format!("{code:?}").contains("abab"));
-    }
-
-    #[test]
-    fn other_lines_are_refused() {
-        let line = code().to_line();
-        let newer = JoinCode { v: 2, ..code() }.to_line();
-        let short = JoinCode {
-            secret: "ab".to_owned(),
-            ..code()
-        }
-        .to_line();
-        for wrong in [
-            "",
-            "legion-join-1.",
-            "legion-join-1.!!",
-            &line[..line.len() - 5],
-            &line.replace("legion-join-1.", "legion-guest-1."),
-            &newer,
-            &short,
-            &format!("legion-join-1.{}", "A".repeat(20_000)),
-        ] {
-            assert_eq!(JoinCode::parse(wrong), None, "{wrong}");
+impl Claim {
+    /// The claim of the key of `seed` on the connection that `binding` belongs to, as of a guest.
+    /// Machines and phones add what they are.
+    pub fn new(seed: &[u8; 32], binding: &[u8; 32]) -> Claim {
+        Claim {
+            v: VERSION,
+            key: PeerKey::from_seed(seed),
+            sig: hex::encode(&claim_sign(seed, binding)),
+            machine: None,
+            enrol: None,
         }
     }
 
-    #[test]
-    fn a_proof_belongs_to_one_secret_one_connection_and_one_key() {
-        let key = PeerKey::from_seed(&[2; 32]);
-        let proof = join_proof(&[3; 16], &[4; 32], &key);
-        assert!(proof_ok(&[3; 16], &[4; 32], &key, &proof));
-        assert!(!proof_ok(&[5; 16], &[4; 32], &key, &proof));
-        assert!(!proof_ok(&[3; 16], &[5; 32], &key, &proof));
-        let other = PeerKey::from_seed(&[6; 32]);
-        assert!(!proof_ok(&[3; 16], &[4; 32], &other, &proof));
-        let mut changed = proof;
-        changed[31] ^= 1;
-        assert!(!proof_ok(&[3; 16], &[4; 32], &key, &changed));
+    /// Whether whoever sent it has the key that stands in it.
+    pub fn holds(&self, binding: &[u8; 32]) -> bool {
+        claim_ok(&self.key, binding, &self.sig)
     }
+}
 
-    #[test]
-    fn an_invite_is_named_by_its_hash() {
-        assert_eq!(invite_id(&[3; 16]), secret_hash(&[3; 16])[..16]);
-        assert_ne!(invite_id(&[3; 16]), invite_id(&[4; 16]));
-    }
+fn message(binding: &[u8; 32], key: &PeerKey) -> [u8; 64] {
+    let mut message = [0; 64];
+    message[..32].copy_from_slice(binding);
+    message[32..].copy_from_slice(&key.0);
+    message
+}
+
+/// Says with one's own key, whose seed this is, that it is the one that asks on the connection that
+/// `binding` belongs to. So nobody can ask with the key of another, or with a claim he has seen.
+pub fn claim_sign(seed: &[u8; 32], binding: &[u8; 32]) -> [u8; 64] {
+    sign(seed, CLAIM, &message(binding, &PeerKey::from_seed(seed)))
+}
+
+/// Whether the holder of `key` said so.
+pub fn claim_ok(key: &PeerKey, binding: &[u8; 32], sig: &str) -> bool {
+    hex::decode(sig).is_some_and(|sig| verify(key, CLAIM, &message(binding, key), &sig))
 }

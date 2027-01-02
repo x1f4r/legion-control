@@ -11,9 +11,9 @@ Usage:
   legion web open SERVICE [--print]
 
 Lists the web pages that machines offer with `legion service add ... --http`, and opens one in the
-browser, under an address that only this account knows.
+browser, under an address that only this account knows and that stays the same.
 
-  --print    print an address to paste into a browser; it works once and for a minute";
+  --print    only print the address, for a browser on this computer";
 
 /// Runs `legion web`.
 pub async fn run(_args: Vec<String>, _paths: Paths) -> ExitCode {

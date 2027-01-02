@@ -10,7 +10,7 @@ use std::time::Duration;
 use legion_wire::control::{Bye, Note};
 use legion_wire::{
     BoxFuture, Code, DEFAULT_PORT, DialError, Dialer, Kind, Opened, PathInfo, PeerKey, PeerRef,
-    Range, StreamIo,
+    Range,
 };
 use zeroize::Zeroizing;
 
@@ -19,6 +19,11 @@ use zeroize::Zeroizing;
 use iroh as _;
 
 use crate::{Admission, LinkStatus, StreamHandler};
+
+/// What iroh and its helpers may log: they write keys and addresses in masses below that. Every
+/// program that logs puts this behind its own filter.
+pub const LOG_FILTER: &str = "iroh=warn,iroh_relay=warn,iroh_dns=warn,noq=warn,noq_proto=warn,\
+                              netwatch=warn,portmapper=warn";
 
 /// What an endpoint is made from.
 #[derive(Clone)]
@@ -29,6 +34,9 @@ pub struct MeshConfig {
     pub guest_door: bool,
     /// The UDP port. 0 for any.
     pub port: u16,
+    /// The port that was used last time the other one was taken, to be tried before any. What was
+    /// bound in the end is [`MeshEndpoint::port`].
+    pub fallback_port: Option<u16>,
     /// Listen on the loopback only, as every test does.
     pub loopback_only: bool,
     /// The relays there are.
@@ -58,6 +66,7 @@ impl MeshConfig {
             seed,
             guest_door: false,
             port: DEFAULT_PORT,
+            fallback_port: None,
             loopback_only: false,
             relays: Vec::new(),
             relay_roots: Vec::new(),
@@ -86,27 +95,12 @@ impl fmt::Debug for MeshConfig {
 
 /// A relay: the machines meet there when they do not reach each other, and it cannot read what
 /// passes.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelaySpec {
     /// Its address, as `https://relay.example`.
     pub url: String,
     /// The port on which it says what our address looks like from outside. 0 if it does not.
     pub quic_port: u16,
-    /// Use it only when no other is there.
-    pub standby: bool,
-    /// What lets us in if our key is not in its list yet.
-    pub token: Option<String>,
-}
-
-impl fmt::Debug for RelaySpec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RelaySpec")
-            .field("url", &self.url)
-            .field("quic_port", &self.quic_port)
-            .field("standby", &self.standby)
-            .field("token", &self.token.is_some())
-            .finish()
-    }
 }
 
 /// How much of everything there may be. The defaults are those of a machine; its guest door has
@@ -131,10 +125,6 @@ pub struct Limits {
     pub attempts_per_second: u32,
     /// How many addresses are remembered for that.
     pub addresses: usize,
-    /// Handshakes at once of unknown keys through a relay, while an invite is open.
-    pub join_handshakes: u32,
-    /// How many of those may begin in a second.
-    pub joins_per_second: u32,
     /// How long a connection without a stream stays.
     pub idle: Duration,
     /// The least a peer may send before somebody reads it, over all its streams.
@@ -159,8 +149,6 @@ impl Default for Limits {
             attempts: 20,
             attempts_per_second: 10,
             addresses: 4096,
-            join_handshakes: 4,
-            joins_per_second: 2,
             idle: Duration::from_secs(120),
             window_min: 32 << 20,
             window_max: 1 << 30,
@@ -244,6 +232,17 @@ impl MeshEndpoint {
         let _ = (key, kind, wait);
         match self.none {}
     }
+
+    /// The UDP port that was bound.
+    pub fn port(&self) -> u16 {
+        match self.none {}
+    }
+
+    /// Replaces the sockets and every connection by new ones with the same key, for one that no
+    /// longer works. Whoever holds this endpoint goes on with it.
+    pub async fn renew(&self) {
+        match self.none {}
+    }
 }
 
 impl Dialer for MeshEndpoint {
@@ -292,31 +291,14 @@ pub trait MeshControl: Send + Sync + 'static {
         wait: Duration,
     ) -> BoxFuture<'a, Result<Opened, DialError>>;
 
-    /// Opens the one stream by which an invited machine joins, and gives it with the value that
-    /// only the two ends of its connection know.
-    fn dial_join<'a>(
-        &'a self,
-        key: &'a PeerKey,
-        addrs: &'a [String],
-        relays: &'a [RelaySpec],
-        wait: Duration,
-    ) -> BoxFuture<'a, Result<(StreamIo, [u8; 32]), DialError>>;
-
     /// Asks [`Admission::admit`] again for every connection, and closes those that are refused now.
     fn readmit(&self);
-
-    /// Lets machines in that are not in the list yet, for the one stream by which they join.
-    fn set_join(&self, open: bool);
 
     /// Replaces the list of relays.
     fn set_relays(&self, relays: Vec<RelaySpec>);
 
     /// Tells a peer what changed here, or all of them that may know addresses.
     fn note(&self, key: Option<&PeerKey>, note: Note);
-
-    /// Says whether a terminal is attached anywhere on this machine, for which the queue in the
-    /// network has to stay short.
-    fn terminal_attached(&self, now: bool);
 
     /// Looks at the network again, as after a wake.
     fn network_changed(&self) -> BoxFuture<'_, ()>;
@@ -364,21 +346,7 @@ impl MeshControl for MeshEndpoint {
         match self.none {}
     }
 
-    fn dial_join<'a>(
-        &'a self,
-        _: &'a PeerKey,
-        _: &'a [String],
-        _: &'a [RelaySpec],
-        _: Duration,
-    ) -> BoxFuture<'a, Result<(StreamIo, [u8; 32]), DialError>> {
-        match self.none {}
-    }
-
     fn readmit(&self) {
-        match self.none {}
-    }
-
-    fn set_join(&self, _: bool) {
         match self.none {}
     }
 
@@ -387,10 +355,6 @@ impl MeshControl for MeshEndpoint {
     }
 
     fn note(&self, _: Option<&PeerKey>, _: Note) {
-        match self.none {}
-    }
-
-    fn terminal_attached(&self, _: bool) {
         match self.none {}
     }
 
@@ -412,17 +376,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn neither_the_key_nor_a_token_shows_in_a_log() {
+    fn the_key_never_shows_in_a_log() {
         let mut config = MeshConfig::new(Zeroizing::new([0xab; 32]));
         config.relays.push(RelaySpec {
             url: "https://relay.example".to_owned(),
             quic_port: 7842,
-            standby: false,
-            token: Some("lr1.abc".to_owned()),
         });
         let text = format!("{config:?}");
         assert!(text.contains("relay.example"));
-        assert!(!text.contains("lr1.") && !text.contains("171") && !text.contains("seed"));
+        assert!(!text.contains("171") && !text.contains("seed"));
     }
 
     #[test]

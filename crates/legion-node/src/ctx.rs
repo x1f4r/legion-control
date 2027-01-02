@@ -1,15 +1,17 @@
 //! What every part of the node shares.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use jiff::Timestamp;
 use legion_core::audit::{AuditPeer, Outcome};
 use legion_core::config::{NodeFile, NodeName};
 use legion_core::policy::Policy;
-use legion_core::{CallPeer, CancellationToken, Node, Paths, PeerTrust, Pinned, Router};
+use legion_core::reach::Reach;
+use legion_core::{CallPeer, CancellationToken, Node, Paths, PeerBook, Pinned, Router};
 use legion_mesh::{MeshControl, Peer};
 use legion_wire::{Dialer, PeerKey, PeerRef};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
     attach, children, confirm, devices, exchange, forwards, front, guests, join, lease, listen,
@@ -26,7 +28,7 @@ pub(crate) struct NodeCtx {
     /// Where its files are.
     pub paths: Paths,
     /// Who the other machines are.
-    pub book: Arc<dyn PeerTrust>,
+    pub book: PeerBook,
     /// Runs calls here and on other machines.
     pub router: Arc<dyn Router>,
     /// Opens streams to other machines.
@@ -71,7 +73,7 @@ impl NodeCtx {
     /// A node with every part at rest.
     pub(crate) fn new(
         node: Node,
-        book: Arc<dyn PeerTrust>,
+        book: PeerBook,
         router: Arc<dyn Router>,
         dialer: Arc<dyn Dialer>,
         mesh: Arc<dyn MeshControl>,
@@ -118,8 +120,16 @@ impl NodeCtx {
         if who.local().is_some() {
             true
         } else if who.guest().is_some() {
-            legion_core::guests::Guests::load(self.node.config())
-                .is_ok_and(|guests| guests.still(who, Timestamp::now()))
+            // His right ends also with the service, so both files count. One that cannot be read
+            // gives nobody a right.
+            let config = self.node.config();
+            match (
+                legion_core::guests::Guests::load(config),
+                Reach::load(config),
+            ) {
+                (Ok(guests), Ok(reach)) => guests.still(who, &reach, Timestamp::now()),
+                _ => false,
+            }
         } else if who.device().is_some() {
             self.devices.still(who)
         } else {
@@ -168,6 +178,83 @@ impl NodeCtx {
                 .event(tool, peer, principal.as_deref(), outcome, args);
         })
         .await;
+    }
+
+    /// Writes down that something began, such as `term.open`, and gives what writes down its end, as
+    /// `close`, when it is dropped.
+    pub(crate) async fn audit_open(
+        &self,
+        open: &'static str,
+        close: &'static str,
+        peer: Option<&Peer>,
+        principal: Option<&str>,
+        args: Value,
+    ) -> AuditSpan {
+        // Made first: a task that is cancelled while the first line is written leaves both.
+        let span = AuditSpan {
+            node: self.node.clone(),
+            close,
+            peer: peer.map(|peer| AuditPeer::from(&call_peer(peer))),
+            principal: principal.map(str::to_owned),
+            args: args.clone(),
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            end: OnceLock::new(),
+        };
+        self.audit(open, peer, principal, Outcome::Ok, args).await;
+        span
+    }
+}
+
+/// Something that was written down when it began. The line about its end comes when this is dropped,
+/// so also for a stream that was cut and a task that was cancelled.
+pub(crate) struct AuditSpan {
+    node: Node,
+    close: &'static str,
+    peer: Option<AuditPeer>,
+    principal: Option<String>,
+    args: Value,
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
+    end: OnceLock<(Outcome, String)>,
+}
+
+impl AuditSpan {
+    /// Counts what came from the peer and what went to it.
+    pub(crate) fn moved(&self, from_peer: u64, to_peer: u64) {
+        self.bytes_in.fetch_add(from_peer, Ordering::Relaxed);
+        self.bytes_out.fetch_add(to_peer, Ordering::Relaxed);
+    }
+
+    /// Says how it ended. Only the first time counts, and without it the line says that it was cut.
+    pub(crate) fn end(&self, outcome: Outcome, reason: &str) {
+        let _ = self.end.set((outcome, reason.to_owned()));
+    }
+}
+
+impl Drop for AuditSpan {
+    fn drop(&mut self) {
+        let (outcome, reason) = self
+            .end
+            .take()
+            .unwrap_or_else(|| (Outcome::Ok, "cut".to_owned()));
+        let mut args = self.args.take();
+        if let Value::Object(args) = &mut args {
+            args.insert("in".to_owned(), json!(*self.bytes_in.get_mut()));
+            args.insert("out".to_owned(), json!(*self.bytes_out.get_mut()));
+            args.insert("reason".to_owned(), json!(reason));
+        }
+        let (node, close) = (self.node.clone(), self.close);
+        let (peer, principal) = (self.peer.take(), self.principal.take());
+        let write = move || {
+            node.audit_log()
+                .event(close, peer, principal.as_deref(), outcome, args);
+        };
+        // As in `audit`, but without anybody who waits for it.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(write)),
+            Err(_) => write(),
+        }
     }
 }
 
@@ -230,6 +317,7 @@ mod testing {
             let key = PeerKey::from_seed(&[0x11; 32]);
             let mesh = Arc::new(FakeControl::new(key, dialer.clone()));
             let node = Node::new(paths, Registry::new());
+            let book = PeerBook::in_memory(book);
             Arc::new(NodeCtx::new(node, book, Arc::new(Local), dialer, mesh))
         }
     }
@@ -322,5 +410,60 @@ mod tests {
             line["peer"],
             json!({"name": "tower", "key": "ababababab", "conn": 7})
         );
+    }
+
+    #[tokio::test]
+    async fn the_end_is_written_down_though_nobody_says_it() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = NodeCtx::testing(Paths::under(home.path()), nowhere());
+        let lines = || -> Vec<Value> {
+            let text = std::fs::read_to_string(ctx.node.audit_log().path()).unwrap();
+            let lines = text.lines();
+            lines
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+        let args = json!({"program": "bash"});
+        let open = ctx.audit_open("term.open", "term.close", None, Some("owner"), args.clone());
+        let span = open.await;
+        assert_eq!(lines().len(), 1, "the end was written before it came");
+
+        // A task that is cancelled says nothing, and still leaves its line.
+        let task = tokio::spawn(async move {
+            span.moved(3, 70_000);
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        task.abort();
+        while lines().len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let said = &lines()[1];
+        assert_eq!(
+            (&said["tool"], &said["principal"]),
+            (&json!("term.close"), &json!("owner"))
+        );
+        let text = said["args"].to_string();
+        assert!(
+            text.contains("70000") && text.contains("bash") && text.contains("cut"),
+            "{text}"
+        );
+
+        // One that knows how it ended says that, and only the first word counts.
+        let span = ctx
+            .audit_open("pipe.open", "pipe.close", None, None, args)
+            .await;
+        span.end(
+            Outcome::Error(legion_proto::ErrorCode::Denied),
+            "the right ended",
+        );
+        span.end(Outcome::Ok, "cut");
+        drop(span);
+        while lines().len() < 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let said = &lines()[3];
+        assert_eq!(said["outcome"], "denied");
+        assert!(said["args"].to_string().contains("the right ended"));
     }
 }

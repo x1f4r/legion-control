@@ -21,14 +21,16 @@ pub(crate) enum Load {
 }
 
 /// The controller for a connection whose load is known, as it is for one that this side dials.
-/// `terminal` says whether a terminal is attached anywhere on this machine.
+/// `terminal` says whether a terminal is attached anywhere on this machine, and `relay` whether the
+/// packets of this connection go through a relay right now. Both may change while it lives.
 pub(crate) fn controller(
     load: Load,
     terminal: Arc<AtomicBool>,
+    relay: Arc<AtomicBool>,
 ) -> Arc<dyn ControllerFactory + Send + Sync> {
     match load {
         Load::Streams => low_queue::controller(terminal),
-        Load::Packets => steady::controller(),
+        Load::Packets => steady::controller(relay),
     }
 }
 
@@ -41,10 +43,11 @@ mod tests {
     #[test]
     fn every_load_has_a_controller_that_lets_something_through() {
         for load in [Load::Streams, Load::Packets] {
-            for terminal in [false, true] {
-                let factory = controller(load, Arc::new(AtomicBool::new(terminal)));
+            for (terminal, relay) in [(false, false), (false, true), (true, false), (true, true)] {
+                let flag = |on| Arc::new(AtomicBool::new(on));
+                let factory = controller(load, flag(terminal), flag(relay));
                 let built = factory.build(Instant::now(), 1200);
-                assert!(built.window() >= 2 * 1200, "{load:?} {terminal}");
+                assert!(built.window() >= 2 * 1200, "{load:?} {terminal} {relay}");
             }
         }
     }

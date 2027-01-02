@@ -24,17 +24,17 @@ impl RelayKeys {
         }
     }
 
-    /// Takes from the list of the machine `from` what that machine may say: another owner's machine
-    /// names everybody, any other only its own guests. Gives the keys that never come back, which
-    /// tells the machine that they were taken.
+    /// Takes a list that was opened with the key of the fleet, if it ranks above the one that is
+    /// here, and the guests and temporary keys that the machine `from` lets in for a while. Gives the
+    /// keys that never come back, which tells the machine that they were taken.
     pub(crate) fn take(&self, list: RelayList, from: &PeerKey) -> Result<Vec<PeerKey>, ErrorBody> {
         let _ = (list, from);
         Err(not_yet("run a relay"))
     }
 
-    /// Whether this key may connect, with the token it brought if it is on no list.
-    pub(crate) fn admits(&self, key: &PeerKey, token: Option<&str>) -> bool {
-        let _ = (key, token);
+    /// Whether this key may connect.
+    pub(crate) fn admits(&self, key: &PeerKey) -> bool {
+        let _ = key;
         false
     }
 
@@ -53,8 +53,14 @@ mod tests {
     fn nobody_gets_through_without_a_list() {
         let keys = RelayKeys::new();
         let key = PeerKey([1; 32]);
-        assert!(!keys.admits(&key, None) && !keys.admits(&key, Some("lr1.abc")));
-        assert!(keys.take(RelayList::default(), &key).is_err());
+        assert!(!keys.admits(&key));
+        let list = RelayList {
+            v: 1,
+            relay: String::new(),
+            relay_sig: String::new(),
+            until: Vec::new(),
+        };
+        assert!(keys.take(list, &key).is_err());
         assert!(!keys.changed().has_changed().unwrap());
     }
 }

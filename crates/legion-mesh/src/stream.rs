@@ -44,8 +44,4 @@ pub trait StreamHandler: Send + Sync + 'static {
         io: StreamIo,
         gone: CancellationToken,
     ) -> BoxFuture<'static, Result<(), Code>>;
-
-    /// Serves the one stream of a machine that was invited and is not in the list yet. The endpoint
-    /// closes the connection only after the other side did, or 3 s after this has returned.
-    fn join(&self, key: PeerKey, binding: [u8; 32], io: StreamIo) -> BoxFuture<'static, ()>;
 }

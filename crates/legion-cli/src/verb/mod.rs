@@ -7,7 +7,6 @@ use std::process::ExitCode;
 
 use legion_core::Paths;
 
-pub mod bridge;
 pub mod connect;
 pub mod exec;
 pub mod fwd;
@@ -20,6 +19,7 @@ pub mod proxy;
 pub mod relay;
 pub mod service;
 pub mod sftp;
+pub mod sign;
 pub mod ssh_config;
 pub mod term;
 pub mod web;

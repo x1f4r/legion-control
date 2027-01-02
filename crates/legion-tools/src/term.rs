@@ -65,7 +65,7 @@ pub fn register(registry: &mut Registry) {
     registry.add_fn(
         "term.share",
         Effect::Admin,
-        "Let another principal watch a terminal (`mode: \"watch\"`) or type into it too (`mode: \"control\"`) for some minutes. Whoever types into it can do everything its owner can. `mode: \"none\"` ends a share, which closes the views of that principal within 2 seconds. A watcher sees what happens from now on and nothing from before, unless `history: true` is given; the reply says which. A caller whose own access ends gives no more time than it has left.",
+        "Let another principal watch a terminal (`mode: \"watch\"`) or type into it too (`mode: \"control\"`) for some minutes. Whoever types into it can do everything its owner can. `mode: \"none\"` ends a share, which closes the views of that principal within 2 seconds. A watcher sees the screen as it is now and what follows, and nothing that has left it before. A caller whose own access ends gives no more time than it has left.",
         share,
     );
 }
@@ -224,9 +224,6 @@ struct ShareArgs {
     /// For how many minutes. Required unless the share ends.
     #[serde(default)]
     minutes: Option<u32>,
-    /// Show a watcher what was printed before the share too. Off unless given as true.
-    #[serde(default)]
-    history: bool,
 }
 
 /// What every tool of the family answers as long as nothing keeps a terminal.

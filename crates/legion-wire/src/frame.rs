@@ -104,9 +104,10 @@ pub mod tag {
     pub const BYE_OK: u8 = 0x3A;
     /// On the control stream: not yet, a stream is open here.
     pub const STAY: u8 = 0x3B;
-    /// Are you there? Normally a datagram, see [`control`](crate::control).
+    /// Are you there? Only in a datagram of association 0, see [`control`](crate::control). As a
+    /// frame it has no meaning, and the number stays taken.
     pub const PING: u8 = 0x3C;
-    /// The answer to PING.
+    /// The answer to PING, in the same way.
     pub const PONG: u8 = 0x3D;
     /// On the control stream: something about us changed. May be skipped.
     pub const NOTE: u8 = 0x3E;
@@ -166,9 +167,7 @@ fn limit(tag: u8) -> Option<Limit> {
         | tag::STOP
         | tag::INPUT_ACK
         | tag::PIPE_ACK
-        | tag::STAY
-        | tag::PING
-        | tag::PONG => Limit::both(MAX_NUMBERS),
+        | tag::STAY => Limit::both(MAX_NUMBERS),
         tag::END
         | tag::FAIL
         | tag::OK

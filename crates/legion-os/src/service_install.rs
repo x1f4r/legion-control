@@ -29,19 +29,15 @@ pub enum Form {
     Limited,
     /// Those of an administrator, on Windows. Only administrators can replace the program.
     Elevated,
-    /// Those of the account and access to all its folders, on macOS. Only administrators can replace
-    /// the program.
-    FullDisk,
 }
 
 impl Form {
-    const ALL: [Form; 3] = [Form::Limited, Form::Elevated, Form::FullDisk];
+    const ALL: [Form; 2] = [Form::Limited, Form::Elevated];
 
     fn as_str(self) -> &'static str {
         match self {
             Form::Limited => "limited",
             Form::Elevated => "elevated",
-            Form::FullDisk => "full-disk",
         }
     }
 }
@@ -68,8 +64,6 @@ pub struct ServicePlan {
     pub system: bool,
     /// What rights the node has.
     pub form: Form,
-    /// Networks the node may use on macOS without a question, such as `192.168.1.0/24`.
-    pub allow_lan: Vec<String>,
 }
 
 impl ServicePlan {
@@ -102,9 +96,6 @@ impl ServicePlan {
             if self.system { "system" } else { "account" }.as_ref(),
         );
         put("--form", self.form.as_str().as_ref());
-        for network in &self.allow_lan {
-            put("--allow-lan", network.as_ref());
-        }
         args
     }
 
@@ -136,7 +127,6 @@ impl ServicePlan {
                     .find(|known| known.as_str() == form)
                     .ok_or_else(|| wrong("--form is none that this version knows"))?
             },
-            allow_lan: std::mem::take(&mut given.networks),
         };
         match given.values.first() {
             None => Ok(plan),
@@ -148,7 +138,6 @@ impl ServicePlan {
 /// The arguments of a plan that were not looked at yet.
 struct Given<'a> {
     values: Vec<(&'a OsStr, &'a OsStr)>,
-    networks: Vec<String>,
 }
 
 impl<'a> Given<'a> {
@@ -157,14 +146,9 @@ impl<'a> Given<'a> {
         if !rest.is_empty() {
             return Err(wrong("the last argument has no value"));
         }
-        let mut given = Given {
-            values: Vec::new(),
-            networks: Vec::new(),
-        };
+        let mut given = Given { values: Vec::new() };
         for [name, value] in pairs {
-            if name == "--allow-lan" {
-                given.networks.push(text(name, value)?);
-            } else if given.values.iter().any(|(known, _)| known == name) {
+            if given.values.iter().any(|(known, _)| known == name) {
                 return Err(wrong(&format!("{} is there twice", name.display())));
             } else {
                 given.values.push((name, value));
@@ -218,6 +202,9 @@ pub enum ServiceState {
     Missing,
     /// It is installed and does not run.
     Stopped,
+    /// It is installed and waits for somebody to sign in, which Windows wants once after a start of
+    /// the machine.
+    Queued,
     /// It runs.
     Running {
         /// The process of the guard.
@@ -270,7 +257,8 @@ pub fn start() -> Result<()> {
 /// Where the programs of an installation are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Places {
-    /// The guard.
+    /// The guard. On macOS this is the program inside the app that is installed for it, because full
+    /// access to the disk is given to an app.
     pub guard: PathBuf,
     /// The program.
     pub program: PathBuf,
@@ -327,8 +315,7 @@ mod tests {
             program: home.join("bin").join("legion"),
             home,
             system: true,
-            form: Form::FullDisk,
-            allow_lan: vec!["192.168.1.0/24".to_owned(), "10.0.0.0/24".to_owned()],
+            form: Form::Limited,
         }
     }
 
@@ -341,7 +328,6 @@ mod tests {
             plan.system = !plan.system;
             plan.uid = None;
             plan.sid = Some("S-1-5-21-1-2-3-1001".to_owned());
-            plan.allow_lan.clear();
             assert_eq!(ServicePlan::from_args(&plan.to_args()).unwrap(), plan);
         }
     }
@@ -353,7 +339,7 @@ mod tests {
         // Without each of its arguments in turn, but for those that may be missing.
         for at in (0..args.len()).step_by(2) {
             let name = args[at].to_str().unwrap();
-            if ["--uid", "--allow-lan"].contains(&name) {
+            if name == "--uid" {
                 continue;
             }
             let mut less = args.clone();
@@ -361,7 +347,11 @@ mod tests {
             let error = ServicePlan::from_args(&less).unwrap_err();
             assert!(error.to_string().contains(name), "{error}");
         }
-        for more in [&["--uid"][..], &["--home", "/home/me"], &["--later", "1"]] {
+        for more in [
+            &["--uid"][..],
+            &["--home", "/home/me"],
+            &["--allow-lan", "192.168.1.0/24"],
+        ] {
             let mut args = args.clone();
             args.extend(more.iter().map(OsString::from));
             assert!(ServicePlan::from_args(&args).is_err(), "{more:?}");

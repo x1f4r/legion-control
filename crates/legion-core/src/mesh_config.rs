@@ -3,11 +3,14 @@
 //! Only the seam: this version neither reads nor writes the file, and a node that cannot read it
 //! opens nothing to the network.
 
+use std::collections::BTreeMap;
+
 use legion_proto::ErrorBody;
 use legion_wire::{DEFAULT_PORT, Range, not_yet};
 
 use crate::config::ConfigStore;
 use crate::paths::Paths;
+use crate::policy::Principal;
 
 // Changes the file and keeps its comments, once it is written.
 use toml_edit as _;
@@ -38,6 +41,18 @@ pub struct MeshFile {
     pub proxy_login: bool,
     /// Whether frames are packed where that is worth it.
     pub compress: bool,
+    /// Whom this machine gives less than the list of the fleet does.
+    pub principals: LowerPrincipals,
+}
+
+/// The part `[principals]`: what machines may do here, if that is less than the list says. The list
+/// alone decides who comes in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LowerPrincipals {
+    /// What every machine with the owner role gets here in its place.
+    pub default: Option<Principal>,
+    /// What one machine gets, by its name in the list.
+    pub machines: BTreeMap<String, Principal>,
 }
 
 impl Default for MeshFile {
@@ -56,6 +71,7 @@ impl Default for MeshFile {
             proxy_port: 0,
             proxy_login: true,
             compress: true,
+            principals: LowerPrincipals::default(),
         }
     }
 }

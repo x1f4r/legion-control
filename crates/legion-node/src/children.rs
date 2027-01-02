@@ -3,6 +3,7 @@
 //!
 //! Only the seam.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use legion_core::{CancellationToken, Paths, Pinned};
@@ -32,6 +33,13 @@ impl Children {
     pub(crate) async fn op(ctx: Arc<NodeCtx>, op: SelfOp) -> Result<Value, ErrorBody> {
         let _ = (ctx, op);
         Err(not_yet("answer calls of other machines"))
+    }
+
+    /// The file that children and holders are started from: that of this program, or a copy of it if
+    /// an update has replaced it while this node goes on. `None` if there is neither, and then a new
+    /// start is turned away until the node has started again.
+    pub(crate) fn program(&self) -> Option<PathBuf> {
+        None
     }
 
     /// Whether a call runs or a transfer moved lately, but for the child `but`, whose call is the

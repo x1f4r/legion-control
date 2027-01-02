@@ -35,7 +35,8 @@ impl Guests {
     }
 }
 
-/// Serves a stream of [`Kind::Claim`](legion_wire::Kind::Claim).
+/// Serves a stream of a guest. He comes through the door and never through the node's own endpoint, so
+/// this is called from here.
 pub(crate) async fn serve(
     ctx: Arc<NodeCtx>,
     who: Arc<Pinned>,

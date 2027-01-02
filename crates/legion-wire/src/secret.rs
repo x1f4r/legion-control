@@ -1,13 +1,11 @@
 //! How known secrets begin. The audit log leaves out what holds one, and no frame that holds one is
 //! packed, since the length of a packed message tells something about what stands in it.
 
-use std::fmt;
-
-use serde::{Deserialize, Serialize};
+use crate::fleet_code;
 
 /// How a token from a well-known service starts, as a word: GitHub, GitLab, OpenAI, Slack, AWS,
-/// Google, npm, PyPI, Hugging Face, Stripe, and Legion's own HTTP tokens, pairing invites, join
-/// invites, guest invitations and relay tokens.
+/// Google, npm, PyPI, Hugging Face, Stripe, and Legion's own HTTP tokens and lines of invitations
+/// for phones, machines and guests.
 pub const PREFIXES: &[&str] = &[
     "ghp_",
     "gho_",
@@ -36,7 +34,6 @@ pub const PREFIXES: &[&str] = &[
     "legion-invite-1.",
     "legion-join-1.",
     "legion-guest-1.",
-    "lr1.",
 ];
 
 /// The first bytes of [`PREFIXES`], so that long data is looked through at speed.
@@ -50,12 +47,17 @@ const FIRST: [bool; 256] = {
     first
 };
 
-/// Whether a word in these bytes starts like a known secret. A word is what the audit log takes for
+/// Whether these bytes hold a known secret: a word that starts like one, or a whole fleet code in any
+/// way of writing it that is read as one. A word is what the audit log takes for
 /// one: letters, digits, `_`, `-` and `.`. So `sk-` in `task-list` is none.
 ///
 /// A secret right behind an escape such as `\n` in JSON stands behind a letter there, so the last
 /// letter of an escape ends a word as well.
 pub fn contains_secret(bytes: &[u8]) -> bool {
+    has_word(bytes) || fleet_code::stands_in(bytes)
+}
+
+fn has_word(bytes: &[u8]) -> bool {
     let in_word = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.');
     bytes.iter().enumerate().any(|(at, byte)| {
         FIRST[usize::from(*byte)]
@@ -68,17 +70,6 @@ pub fn contains_secret(bytes: &[u8]) -> bool {
                 .iter()
                 .any(|prefix| bytes[at..].starts_with(prefix.as_bytes()))
     })
-}
-
-/// Text that must never reach a log: shown as `[hidden]` wherever it is printed for debugging.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Hidden(pub String);
-
-impl fmt::Debug for Hidden {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[hidden]")
-    }
 }
 
 #[cfg(test)]
@@ -101,15 +92,5 @@ mod tests {
         for text in ["task-list", "disk-usage", "{\"a\":1}", "", "l", "url1."] {
             assert!(!contains_secret(text.as_bytes()), "{text}");
         }
-    }
-
-    #[test]
-    fn hidden_text_is_not_printed() {
-        let line = Hidden("legion-join-1.abc".to_owned());
-        assert_eq!(format!("{line:?}"), "[hidden]");
-        assert_eq!(
-            serde_json::to_string(&line).unwrap(),
-            "\"legion-join-1.abc\""
-        );
     }
 }

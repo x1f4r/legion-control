@@ -5,10 +5,10 @@ use std::sync::{Arc, OnceLock, Weak};
 use legion_core::policy::NOBODY;
 use legion_core::{CancellationToken, Pinned};
 use legion_mesh::{Peer, StreamHandler};
-use legion_wire::{BoxFuture, Code, Kind, PeerKey, StreamIo};
+use legion_wire::{BoxFuture, Code, Kind, StreamIo};
 
 use crate::ctx::NodeCtx;
-use crate::{attach, children, confirm, exchange, guests, join, listen, pipes, udp};
+use crate::{attach, children, confirm, exchange, join, listen, pipes, udp};
 
 /// What the endpoint hands its streams to. The endpoint is made first and the node around it, so
 /// this learns of the node only then.
@@ -40,16 +40,23 @@ impl StreamHandler for NodeHandler {
         Box::pin(async move {
             let ctx = ctx.ok_or(Code::Busy)?;
             ctx.leases.refresh().await;
-            let who = ctx.who(&peer.key).ok_or(Code::Removed)?;
-            serve(ctx, who, peer, kind, io, gone).await
-        })
-    }
-
-    fn join(&self, key: PeerKey, binding: [u8; 32], io: StreamIo) -> BoxFuture<'static, ()> {
-        let ctx = self.ctx();
-        Box::pin(async move {
-            if let Some(ctx) = ctx {
-                join::serve(ctx, key, binding, io).await;
+            match Kind::from_u8(kind) {
+                // The key of an invitation is nobody. It may ask to be let in and nothing else.
+                Some(Kind::Claim) if ctx.invites.knows(&peer.key) => {
+                    return join::serve(ctx, peer, io, gone).await;
+                }
+                // These never wait, or two machines that were both away would wait for each other.
+                Some(Kind::Peers | Kind::Probe) => {}
+                // Our list may be old, and say more about this key than is true by now.
+                _ => ctx.exchange.settled(&peer.key).await,
+            }
+            match ctx.who(&peer.key) {
+                Some(who) => serve(ctx, who, peer, kind, io, gone).await,
+                // Somebody we block could be right about us, so his list is looked at.
+                None if kind == Kind::Peers as u8 && ctx.book.may_offer(&peer.key) => {
+                    exchange::serve(ctx, None, peer, io, gone).await
+                }
+                None => Err(Code::Removed),
             }
         })
     }
@@ -77,9 +84,10 @@ pub(crate) async fn serve(
         Kind::Pipe => pipes::serve(ctx, who, peer, io, gone).await,
         Kind::Listen => listen::serve(ctx, who, peer, io, gone).await,
         Kind::Dgram => udp::serve(ctx, who, peer, io, gone).await,
-        Kind::Peers => exchange::serve(ctx, who, peer, io, gone).await,
+        Kind::Peers => exchange::serve(ctx, Some(who), peer, io, gone).await,
         Kind::Probe => confirm::serve(ctx, who, peer, io, gone).await,
-        Kind::Claim => guests::serve(ctx, who, peer, io, gone).await,
+        // Whoever is known already has nothing to claim.
+        Kind::Claim => Err(Code::Unsupported),
     }
 }
 
@@ -88,6 +96,7 @@ mod tests {
     use legion_core::Paths;
     use legion_core::peers::testing::MemoryTrust;
     use legion_core::policy::Principal;
+    use legion_wire::PeerKey;
 
     use super::*;
     use crate::ctx::nowhere;

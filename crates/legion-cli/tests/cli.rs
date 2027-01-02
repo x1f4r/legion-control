@@ -673,7 +673,7 @@ const BETWEEN_MACHINES: &[(&str, &str, &str)] = &[
     (
         "term.share",
         "admin",
-        r#"{"id":"t1","principal":"agent:claude","mode":"watch","minutes":5,"history":true}"#,
+        r#"{"id":"t1","principal":"agent:claude","mode":"watch","minutes":5}"#,
     ),
     (
         "net.publish",
@@ -707,23 +707,53 @@ const BETWEEN_MACHINES: &[(&str, &str, &str)] = &[
     (
         "guest.invite",
         "admin",
-        r#"{"name":"anna","term":"build","mode":"control","valid":"8h","history":true,"allow_owner":true}"#,
+        r#"{"name":"anna","term":"build","mode":"control","valid":"8h","allow_owner":true}"#,
     ),
     ("guest.list", "admin", "{}"),
     ("guest.remove", "admin", r#"{"name":"anna"}"#),
     ("node.hostkeys", "read", "{}"),
-    ("fleet.peers", "read", "{}"),
+    ("fleet.peers", "read", r#"{"signed":true}"#),
     (
         "fleet.join",
         "admin",
-        r#"{"machine":"tower","system":"linux","principal":"agent:claude","allow_owner":true,"replace":true}"#,
+        r#"{"machine":"tower","system":"linux","principal":"agent:claude","replace":true}"#,
     ),
     (
         "fleet.invite",
         "admin",
-        r#"{"name":"laptop","principal":"agent:claude","valid":"15m","allow_owner":true}"#,
+        r#"{"name":"laptop","system":"linux","principal":"agent:claude","valid":"15m"}"#,
     ),
-    ("fleet.accept", "admin", r#"{"merge":true}"#),
+    ("fleet.invite", "admin", r#"{"off":true}"#),
+    (
+        "fleet.set",
+        "admin",
+        r#"{"machine":"pi","system":"linux","principal":"operator","name":"shed","addrs":["192.0.2.10:41414"]}"#,
+    ),
+    (
+        "fleet.relay",
+        "admin",
+        r#"{"url":"https://relay.example","key":"0101010101010101010101010101010101010101010101010101010101010101","quic_port":7842}"#,
+    ),
+    (
+        "fleet.relay",
+        "admin",
+        r#"{"url":"https://relay.example","remove":true}"#,
+    ),
+    (
+        "fleet.block",
+        "admin",
+        r#"{"name":"laptop","stolen":true,"ssh":["ssh-ed25519 AAAA me@laptop"]}"#,
+    ),
+    (
+        "fleet.block",
+        "admin",
+        r#"{"key":"0101010101010101010101010101010101010101010101010101010101010101","off":true}"#,
+    ),
+    (
+        "fleet.accept",
+        "admin",
+        r#"{"list":{"v":1,"list":"{}","sig":"00","relay":"{}","relay_sig":"00"},"fleet":"0101010101010101010101010101010101010101010101010101010101010101","replace":true}"#,
+    ),
     ("fleet.identity", "admin", r#"{"nonce":"00"}"#),
 ];
 
@@ -752,8 +782,42 @@ fn the_tools_between_machines_are_there_and_say_that_they_cannot_yet() {
     }
 
     // New arguments of tools that were there before.
-    let forced = home.run(&["fleet.remove", "name=tower", "force=true"]);
-    assert_eq!(forced.json()["code"], json!("unsupported"));
+    for words in [
+        &["fleet.remove", "name=tower", "stolen=true"][..],
+        &["fleet.remove", "name=tower", r#"ssh=["ssh-ed25519 AAAA"]"#],
+        &["device.remove", "name=phone", "stolen=true"],
+    ] {
+        assert_eq!(
+            home.run(words).json()["code"],
+            json!("unsupported"),
+            "{words:?}"
+        );
+    }
+
+    // What the version before had and this one does not: no answer may come from an argument that
+    // nobody looks at any more.
+    for words in [
+        &["fleet.remove", "name=tower", "force=true"][..],
+        &["fleet.peers", "set=tower", "principal=owner"],
+        &["fleet.join", "machine=tower", "allow_owner=true"],
+        &[
+            "term.share",
+            "id=t1",
+            "principal=owner",
+            "mode=watch",
+            "history=true",
+        ],
+        &["guest.invite", "name=anna", "term=build", "history=true"],
+    ] {
+        assert_eq!(
+            home.run(words).json()["code"],
+            json!("invalid_args"),
+            "{words:?}"
+        );
+    }
+    // A key that is none is named before anything is asked.
+    let short = home.run(&["fleet.block", "key=0101"]);
+    assert_eq!(short.json()["code"], json!("invalid_args"));
 }
 
 #[test]
@@ -776,7 +840,7 @@ fn commands_that_are_not_tools_are_listed_explained_and_say_that_they_cannot_yet
         ("web", true, false),
         ("guest list", true, false),
         ("join", true, false),
-        ("bridge", false, true),
+        ("sign", true, false),
         ("sftp --as owner", false, true),
         ("guard", false, true),
         ("hold holder", false, true),
@@ -807,7 +871,7 @@ fn commands_that_are_not_tools_are_listed_explained_and_say_that_they_cannot_yet
             assert_eq!(run.json()["code"], json!("unsupported"), "{words}");
         }
     }
-    for wrong in ["node", "node fly", "hold", "hold --help-me"] {
+    for wrong in ["node", "node fly", "hold", "hold --help-me", "bridge"] {
         let run = home.run(&wrong.split(' ').collect::<Vec<_>>());
         assert_eq!(run.code, 2, "{wrong}: {}", run.stderr);
         assert_eq!(run.stdout, "", "{wrong}");
@@ -820,7 +884,7 @@ fn sys_and_doctor_new_args_fields_tool_count_and_legacy_call_shapes() {
 
     let home = Home::new();
 
-    // Built-in tool count stays at 114 (excluding test.* fixtures built under testing feature).
+    // Built-in tool count stays at 117 (excluding test.* fixtures built under testing feature).
     let tools = home.run(&["tools", "--json"]);
     assert_eq!(tools.code, 0, "{}", tools.stderr);
     let builtin_count = tools.json()["tools"]
@@ -829,7 +893,7 @@ fn sys_and_doctor_new_args_fields_tool_count_and_legacy_call_shapes() {
         .iter()
         .filter(|spec| !spec["name"].as_str().unwrap().starts_with("test."))
         .count();
-    assert_eq!(builtin_count, 114, "built-in tool count must stay at 114");
+    assert_eq!(builtin_count, 117, "built-in tool count must stay at 117");
 
     // Old call shape: `sys.info` with no args returns the full shape as before.
     let full_info = home.run(&["sys.info"]);

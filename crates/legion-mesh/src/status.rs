@@ -53,6 +53,9 @@ pub struct LinkStatus {
     /// Since when it is in this state, in unix seconds.
     #[serde(default)]
     pub since: u64,
+    /// The account the peer named is no account name, so it is treated as if there were none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_refused: bool,
 }
 
 #[cfg(test)]
@@ -72,6 +75,7 @@ mod tests {
             streams: 3,
             unread: 4,
             since: 1_767_225_600,
+            account_refused: false,
         };
         let value = serde_json::to_value(&link).unwrap();
         assert_eq!(

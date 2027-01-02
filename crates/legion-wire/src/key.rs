@@ -165,10 +165,8 @@ mod tests {
     #[test]
     fn a_signature_under_one_label_fails_under_every_other() {
         let labels = [
-            "legion peer grant v1",
-            "legion peer removed v1",
-            "legion relay entry v1",
-            "legion relay token v1",
+            "legion fleet list v1",
+            "legion fleet relay v1",
             "legion identity v1",
             "legion-claim-1",
         ];

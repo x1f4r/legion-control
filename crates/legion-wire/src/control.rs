@@ -49,9 +49,20 @@ pub struct HelloMsg {
     /// What a guest is shown instead of a name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Said to a guest whose service is a web page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<GuestHttp>,
     /// Set by [`HelloMsg::read`] if the peer sent an account that is no account name.
     #[serde(skip)]
     pub account_refused: bool,
+}
+
+/// How a guest asks for the web page that is his service.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestHttp {
+    /// The host name the service wants in its requests, if it insists on one.
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 impl HelloMsg {
@@ -74,7 +85,8 @@ impl HelloMsg {
                 .chain(&mut hello.addrs)
                 .chain(&mut hello.relay)
                 .chain(&mut hello.peers_rev)
-                .chain(&mut hello.label),
+                .chain(&mut hello.label)
+                .chain(hello.http.iter_mut().filter_map(|http| http.host.as_mut())),
         );
         if let Some(result) = &mut hello.hello {
             clean_all(
@@ -287,6 +299,7 @@ mod tests {
             elevated: false,
             single: false,
             label: Some(text()),
+            http: Some(GuestHttp { host: Some(text()) }),
             account_refused: false,
         };
         let read = HelloMsg::read(&hello.frame()).unwrap();
@@ -334,6 +347,9 @@ mod tests {
         let hello = HelloMsg::read(&newer).unwrap();
         assert_eq!(hello.label.as_deref(), Some("note"));
         assert!(HelloMsg::read(&Frame::new(tag::NOTE, &b"{\"v\":1}"[..])).is_err());
+        let web: HelloMsg =
+            serde_json::from_str(r#"{"v":1,"label":"notes","http":{"host":null}}"#).unwrap();
+        assert_eq!(web.http, Some(GuestHttp { host: None }));
         // Nothing that this side does not say is written.
         let text = serde_json::to_string(&HelloMsg {
             v: 1,

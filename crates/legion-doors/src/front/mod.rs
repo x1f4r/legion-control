@@ -12,6 +12,9 @@ use legion_core::proto::ErrorBody;
 use legion_wire::{BoxFuture, BoxRead, BoxWrite, not_yet};
 use tokio::net::TcpListener;
 
+pub mod gate;
+pub mod rule;
+
 /// A web service somewhere in the fleet.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FrontEntry {
@@ -23,8 +26,6 @@ pub struct FrontEntry {
     pub address: String,
     /// The host name it wants to be called by, if that is another one.
     pub host: Option<String>,
-    /// It speaks TLS.
-    pub tls: bool,
 }
 
 /// What a front stands on.
@@ -39,34 +40,19 @@ pub trait Backend: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<(BoxRead, BoxWrite), ErrorBody>>;
 }
 
-/// What a browser has to show before it gets anything.
-#[derive(Clone, PartialEq, Eq)]
-pub enum FrontLock {
-    /// A cookie, which it gets for a ticket that is good for one use. The secret makes the cookies
-    /// and the second part of every host name, so both stay the same as long as it does.
-    Ticket {
-        /// The secret.
-        secret: [u8; 32],
-    },
-    /// Only this host name, which nobody else was told.
-    HostName(String),
-}
-
-impl fmt::Debug for FrontLock {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Never the secret, and the name is one too.
-        f.write_str(match self {
-            FrontLock::Ticket { .. } => "Ticket",
-            FrontLock::HostName(_) => "HostName",
-        })
-    }
-}
-
 /// How a front behaves.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FrontOptions {
-    /// What keeps other programs and web pages out.
-    pub lock: FrontLock,
+    /// What the second label of every host name is made from. Whoever knows the whole name of a
+    /// service gets in, and nobody else, so the names stay the same as long as this does.
+    pub secret: [u8; 32],
+}
+
+impl fmt::Debug for FrontOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never the secret.
+        f.debug_struct("FrontOptions").finish_non_exhaustive()
+    }
 }
 
 /// Serves the services of `backend` on these sockets, which listen on the loopback, until `stop` is
@@ -87,8 +73,7 @@ mod tests {
 
     #[test]
     fn what_keeps_others_out_shows_in_no_log() {
-        let secret = FrontLock::Ticket { secret: [0xab; 32] };
-        let name = FrontLock::HostName("notes-tower.0011.localhost".to_owned());
-        assert_eq!(format!("{secret:?} {name:?}"), "Ticket HostName");
+        let options = FrontOptions { secret: [0xab; 32] };
+        assert_eq!(format!("{options:?}"), "FrontOptions { .. }");
     }
 }

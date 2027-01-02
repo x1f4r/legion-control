@@ -46,8 +46,6 @@ fn every_type() -> Vec<Frame> {
         tag::HOLD_CLOSE,
         tag::PIPE_ACK,
         tag::INPUT_ACK,
-        tag::PING,
-        tag::PONG,
     ] {
         frames.push(Frame::number(number, 70_000));
     }
@@ -102,7 +100,7 @@ fn split(bytes: &[u8], cut: usize) -> impl AsyncRead + Unpin {
 async fn every_type_arrives_however_the_stream_is_cut() {
     let frames = every_type();
     // No type is missing above: the numbers are the ones of the design, without the ones it leaves
-    // free.
+    // free and the two that only a datagram has.
     let mut types: Vec<u8> = frames.iter().map(|frame| frame.tag).collect();
     types.sort_unstable();
     types.dedup();
@@ -111,9 +109,14 @@ async fn every_type_arrives_however_the_stream_is_cut() {
         .chain(0x20..=0x26)
         .chain([0x28])
         .chain(0x30..=0x33)
-        .chain(0x38..=0x3E)
+        .chain(0x38..=0x3B)
+        .chain([0x3E])
         .collect();
     assert_eq!(types, expected);
+    for datagram in [tag::PING, tag::PONG] {
+        let error = read(&[datagram, 0][..]).await.unwrap_err();
+        assert!(matches!(error, WireError::Unknown { tag } if tag == datagram));
+    }
 
     for zip in [Zip::Off, Zip::Auto] {
         let bytes = written(&frames, zip).await;

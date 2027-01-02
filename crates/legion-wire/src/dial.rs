@@ -185,8 +185,6 @@ pub enum Via {
     Relay,
     /// From machine to machine, over a network that is to be avoided, such as another VPN.
     Avoided,
-    /// Through an ssh connection.
-    Ssh,
     /// The other machine is this one.
     Local,
 }
@@ -213,7 +211,7 @@ pub struct PathInfo {
 /// What is known of a peer once its HELLO has come.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PeerFacts {
-    /// Its key. Absent over ssh, which knows machines by other keys.
+    /// Its key. Absent only for this machine itself, before it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<PeerKey>,
     /// Its name in our list.
@@ -273,6 +271,21 @@ impl fmt::Debug for Opened {
     }
 }
 
+/// What became of the pieces of a packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// All of them are on their way, as far as this side knows.
+    Ok {
+        /// There was no room left, and older ones were dropped for them.
+        full: bool,
+    },
+    /// The way carries only smaller pieces by now. None was sent: ask for
+    /// [`max`](PeerDatagrams::max) and split the packet again.
+    TooLarge,
+    /// The connection has ended.
+    Gone,
+}
+
 /// The datagrams of the connection on which a [`Kind::Dgram`] stream stands. All such streams of
 /// one connection share them, so one reader has to hand them out.
 pub trait PeerDatagrams: Send + Sync + 'static {
@@ -286,8 +299,8 @@ pub trait PeerDatagrams: Send + Sync + 'static {
     /// The largest packet that fits right now. It changes with the path, so ask for each packet.
     fn max(&self) -> Option<usize>;
 
-    /// Sends a packet and never waits. `false` if it was dropped.
-    fn send(&self, packet: Bytes) -> bool;
+    /// Sends the pieces of one packet, all of them or none, and never waits.
+    fn send(&self, pieces: &[Bytes]) -> Sent;
 
     /// Waits for packets and appends them to `out`. `false` if the connection is gone.
     fn recv<'a>(&'a self, out: &'a mut Vec<Bytes>) -> BoxFuture<'a, bool>;
@@ -352,7 +365,7 @@ impl DialError {
                 format!("This machine has no mesh key of {machine}."),
             )
             .with_hint(format!(
-                "Run `legion fleet.join {machine}` while ssh still reaches it, or invite it with `legion fleet.invite`."
+                "Run `legion fleet.join machine={machine}` while ssh still reaches it, or invite it with `legion fleet.invite`."
             )),
             DialError::Unreachable { tried, waited_ms } => {
                 let error = ErrorBody::new(

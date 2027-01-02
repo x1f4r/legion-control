@@ -35,9 +35,7 @@ impl Local {
                 status::op(ctx, op).await
             }
             SelfOp::Reload => lease::Leases::op(ctx, op).await,
-            SelfOp::Invite { .. } | SelfOp::Uninvite { .. } | SelfOp::Join { .. } => {
-                join::Invites::op(ctx, op).await
-            }
+            SelfOp::Invite { .. } | SelfOp::Uninvite { .. } => join::Invites::op(ctx, op).await,
             SelfOp::FwdAdd(_) | SelfOp::FwdList | SelfOp::FwdRemove { .. } => {
                 forwards::Forwards::op(ctx, op).await
             }
@@ -80,9 +78,7 @@ mod tests {
             SelfOp::Status,
             SelfOp::Reload,
             SelfOp::FwdList,
-            SelfOp::Uninvite {
-                id: "0011".to_owned(),
-            },
+            SelfOp::Uninvite { key: None },
             SelfOp::Permissions { ask: false },
             SelfOp::Watch,
             drain,

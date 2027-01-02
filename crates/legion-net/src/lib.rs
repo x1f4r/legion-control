@@ -20,7 +20,7 @@ pub mod power;
 mod reuse;
 pub mod rollout;
 pub mod session;
-pub mod ssh_bridge;
+pub mod sign;
 mod state;
 pub mod stream;
 mod stream_relay;
@@ -35,8 +35,6 @@ pub use config::{
     validate_machine_entry, validate_machine_name, validate_program, validate_ssh_target,
 };
 pub use connector::{Pipe, PipeHandle, StderrTail, Subcommand, remote_command, ssh_args};
-pub use mesh::FleetDialer;
 pub use pool::{Fleet, MAX_HOPS, PingOutcome};
 pub use session::{CallError, Session, SessionInfo};
-pub use ssh_bridge::SshBridge;
 pub use tools::{DiscoveredMachine, parse_tailscale_status, register};

@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 use crate::dial::{DialError, Kind, PeerFacts, PeerRef};
 use crate::frame::{Frame, WireError, tag};
 use crate::pipe::Target;
-use crate::secret::Hidden;
 use crate::{PeerKey, VERSION};
 
 /// Opens a stream to a peer.
@@ -28,10 +27,6 @@ pub struct OpenReq {
     pub kind: u8,
     /// How long the node may try, in milliseconds.
     pub wait_ms: u64,
-    /// The program at the far end of an ssh session asks, so a socket that closes says nothing about
-    /// it: the stream ends as a cut and not as given up.
-    #[serde(default)]
-    pub bridge: bool,
 }
 
 impl OpenReq {
@@ -42,7 +37,6 @@ impl OpenReq {
             to,
             kind: kind as u8,
             wait_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
-            bridge: false,
         }
     }
 }
@@ -141,34 +135,21 @@ pub enum SelfOp {
     },
     /// A file of the configuration changed: read them again now.
     Reload,
-    /// Keep an invite for a new machine open.
+    /// Keep an invitation open. The answer is [`Invited`], and comes once a relay lets the key
+    /// through, or after 3 seconds.
     Invite {
-        /// The hash of its secret, as 64 hex digits. The secret itself stays in the line.
-        secret_hash: String,
-        /// The first 8 bytes of that hash, by which the joiner names it.
-        id: String,
-        /// The name the new machine gets.
-        name: String,
-        /// What it may do.
-        principal: String,
-        /// On whose behalf it was made.
-        #[serde(default, rename = "for")]
-        behalf: Vec<PeerKey>,
+        /// The public half of its temporary key. The secret half stands only in the line.
+        key: PeerKey,
+        /// What whoever comes with it asks for.
+        ask: InviteAsk,
         /// Until when, in unix seconds.
         exp: u64,
     },
-    /// Close an invite.
+    /// End an invitation.
     Uninvite {
-        /// Which.
-        id: String,
-    },
-    /// Join another fleet with the node's own endpoint.
-    Join {
-        /// The line of the invite. Never logged.
-        line: Hidden,
-        /// Go on although this machine has peers of its own.
-        #[serde(default)]
-        merge: bool,
+        /// The one with this key, or every one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<PeerKey>,
     },
     /// Serve a forward from now on.
     FwdAdd(Forward),
@@ -200,6 +181,47 @@ pub enum SelfOp {
     },
     /// Look at the network again, as after a wake.
     NetworkChanged,
+}
+
+/// What an invitation is for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteAsk {
+    /// New machines. Each of them asks to come into the list, and a person decides.
+    Machine {
+        /// The name it gets, in place of the one it gives itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// The same for its system.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system: Option<String>,
+        /// What it may do once it is in.
+        principal: String,
+        /// On whose behalf the invitation was made.
+        #[serde(default)]
+        by: Vec<PeerKey>,
+    },
+    /// One phone, which then pairs.
+    Device {
+        /// The id of its pairing invite.
+        id: String,
+    },
+    /// One guest.
+    Guest {
+        /// The id of his entry in guests.toml.
+        id: String,
+    },
+}
+
+/// The answer to [`SelfOp::Invite`]: where the node can be reached, for the line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invited {
+    /// The relays, the nearest first.
+    #[serde(default)]
+    pub relays: Vec<String>,
+    /// Its own addresses.
+    #[serde(default)]
+    pub addrs: Vec<String>,
 }
 
 /// Why a node drains.
@@ -318,7 +340,7 @@ mod tests {
 
     #[test]
     fn a_stream_and_a_question_to_the_node_are_told_apart() {
-        let open = br#"{"v":1,"to":{"machine":"tower","system":"linux"},"kind":1,"wait_ms":2500,"bridge":false}"#;
+        let open = br#"{"v":1,"to":{"machine":"tower","system":"linux"},"kind":1,"wait_ms":2500}"#;
         let frame = Frame::new(tag::OPEN, &open[..]);
         let read = LocalOpen::read(&frame).unwrap();
         let request = OpenReq::new(
@@ -351,6 +373,7 @@ mod tests {
                 r#"{"op":"drain","why":"restart","finish":3}"#,
             ),
             (SelfOp::NetworkChanged, r#"{"op":"network_changed"}"#),
+            (SelfOp::Uninvite { key: None }, r#"{"op":"uninvite"}"#),
         ];
         for (op, text) in ops {
             let open = LocalOpen::Node(Box::new(op));
@@ -393,17 +416,43 @@ mod tests {
     }
 
     #[test]
-    fn the_line_of_an_invite_never_shows_in_a_log() {
-        let op = SelfOp::Join {
-            line: Hidden("legion-join-1.abc".to_owned()),
-            merge: false,
+    fn an_invitation_names_its_key_and_what_it_is_for() {
+        let key = PeerKey::from_seed(&[7; 32]);
+        let machine = InviteAsk::Machine {
+            name: Some("laptop".to_owned()),
+            system: None,
+            principal: "owner".to_owned(),
+            by: Vec::new(),
         };
-        assert!(!format!("{op:?}").contains("abc"));
-        assert!(
-            serde_json::to_string(&op)
-                .unwrap()
-                .contains("legion-join-1.abc")
-        );
+        for (ask, text) in [
+            (
+                machine,
+                r#"{"machine":{"name":"laptop","principal":"owner","by":[]}}"#,
+            ),
+            (
+                InviteAsk::Device {
+                    id: "0011".to_owned(),
+                },
+                r#"{"device":{"id":"0011"}}"#,
+            ),
+            (
+                InviteAsk::Guest {
+                    id: "anna".to_owned(),
+                },
+                r#"{"guest":{"id":"anna"}}"#,
+            ),
+        ] {
+            let op = SelfOp::Invite {
+                key,
+                ask,
+                exp: 1_800_000_000,
+            };
+            let text = format!(r#"{{"op":"invite","key":"{key}","ask":{text},"exp":1800000000}}"#);
+            assert_eq!(serde_json::to_string(&op).unwrap(), text);
+            assert_eq!(serde_json::from_str::<SelfOp>(&text).unwrap(), op);
+        }
+        let without = r#"{"op":"invite","key":"00","ask":{"device":{"id":"0011"}},"exp":1}"#;
+        assert!(serde_json::from_str::<SelfOp>(without).is_err());
     }
 
     #[test]

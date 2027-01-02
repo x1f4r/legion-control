@@ -3,12 +3,13 @@
 //! Only the seam.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use legion_core::{CancellationToken, Paths, Pinned};
 use legion_mesh::Peer;
 use legion_proto::ErrorBody;
 use legion_wire::local::SelfOp;
-use legion_wire::{Code, StreamIo, not_yet};
+use legion_wire::{Code, PeerKey, StreamIo, not_yet};
 use serde_json::Value;
 
 use crate::ctx::NodeCtx;
@@ -32,12 +33,27 @@ impl Exchange {
         let _ = (ctx, op);
         Err(not_yet("exchange the list of machines"))
     }
+
+    /// Comes back when another machine than `from` has told us its list since this one was away, or
+    /// after a second. Asked before a stream of `from` is served, which could have been removed in
+    /// the meantime. There is no list yet and so nobody to wait for.
+    pub(crate) async fn settled(&self, from: &PeerKey) {
+        let _ = from;
+    }
+
+    /// Tells the relays which temporary keys they let through for this machine, and waits no longer
+    /// than `wait` until one of them has. Whether one has.
+    pub(crate) async fn push_relays(&self, wait: Duration) -> bool {
+        let _ = wait;
+        false
+    }
 }
 
-/// Serves a stream of [`Kind::Peers`](legion_wire::Kind::Peers).
+/// Serves a stream of [`Kind::Peers`](legion_wire::Kind::Peers). Without `who`, the machine is blocked
+/// here and may hand over a list, but is told nothing.
 pub(crate) async fn serve(
     ctx: Arc<NodeCtx>,
-    who: Arc<Pinned>,
+    who: Option<Arc<Pinned>>,
     peer: Arc<Peer>,
     io: StreamIo,
     gone: CancellationToken,

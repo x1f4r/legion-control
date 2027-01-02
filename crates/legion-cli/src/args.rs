@@ -42,6 +42,13 @@ pub const VERBS: &[(&str, Verb)] = &[
         },
     ),
     (
+        "sign",
+        Verb {
+            help: verb::sign::HELP,
+            run: |args, paths| Box::pin(verb::sign::run(args, paths)),
+        },
+    ),
+    (
         "term",
         Verb {
             help: verb::term::HELP,
@@ -109,13 +116,6 @@ pub const VERBS: &[(&str, Verb)] = &[
         Verb {
             help: verb::join::HELP,
             run: |args, paths| Box::pin(verb::join::run(args, paths)),
-        },
-    ),
-    (
-        "bridge",
-        Verb {
-            help: verb::bridge::HELP,
-            run: |args, paths| Box::pin(verb::bridge::run(args, paths)),
         },
     ),
     (
@@ -345,11 +345,12 @@ Usage:
 
 Between the machines of a fleet, without ssh:
   legion node install | status | restart | stop | start | remove | run
-  legion join [--merge]
+  legion sign [--new-code]
+  legion join [--replace]
   legion term [MACHINE [NAME] [--watch] [--new] [-- COMMAND...]]
   legion exec MACHINE [-t] [--cwd DIR] [--argv] [--json] [--] COMMAND...
-  legion connect [--sshd] [--as PRINCIPAL] MACHINE
-  legion ssh-config [--sshd] [--remove]
+  legion connect [--sshd] [--as PRINCIPAL] [--away-max SECONDS] [--quiet] MACHINE
+  legion ssh-config [--sshd MACHINE... | --sshd all] [--remove]
   legion fwd MACHINE/SERVICE [PORT] | MACHINE:PORT [PORT] | list | remove ID
   legion service list | add NAME ADDRESS [--http] | remove NAME | allow PRINCIPAL MACHINE/NAME | deny PRINCIPAL MACHINE/NAME
   legion proxy [PORT]
@@ -1655,7 +1656,7 @@ mod tests {
     #[test]
     fn the_summary_names_every_command_that_a_person_types() {
         // Legion starts these itself.
-        let own = ["guard", "hold", "bridge", "sftp"];
+        let own = ["guard", "hold", "sftp"];
         for (name, verb) in VERBS {
             let listed = USAGE
                 .lines()

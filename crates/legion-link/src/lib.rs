@@ -99,7 +99,7 @@ pub mod link;
 #[cfg(feature = "local")]
 pub mod local;
 #[cfg(feature = "mesh")]
-pub mod mesh;
+pub mod phone_mesh;
 pub mod put;
 pub mod relay_gate;
 pub mod session;

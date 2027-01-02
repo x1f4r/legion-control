@@ -2,7 +2,8 @@
 //!
 //! Only the seam.
 
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use legion_core::{CancellationToken, Paths, Pinned};
@@ -11,6 +12,8 @@ use legion_proto::ErrorBody;
 use legion_wire::local::SelfOp;
 use legion_wire::{Code, PeerKey, StreamIo, not_yet};
 use serde_json::Value;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 
 use crate::ctx::NodeCtx;
 
@@ -39,6 +42,17 @@ impl Listens {
         let _ = (peer, listen);
         None
     }
+}
+
+/// Listens on a unix socket at exactly this path, which somebody chose, for this account alone. What
+/// lies there is replaced only if it is a dead socket of this account.
+#[cfg(unix)]
+pub(crate) fn bind_unix(path: &Path) -> io::Result<UnixListener> {
+    let _ = path;
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        not_yet("listen on a socket at a path that was chosen").message,
+    ))
 }
 
 /// Serves a stream of [`Kind::Listen`](legion_wire::Kind::Listen).

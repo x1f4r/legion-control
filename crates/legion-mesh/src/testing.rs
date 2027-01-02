@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use legion_wire::control::{Bye, Note};
-use legion_wire::{BoxFuture, Code, DialError, Dialer, Kind, Opened, PeerKey, PeerRef, StreamIo};
+use legion_wire::{BoxFuture, Code, DialError, Dialer, Kind, Opened, PeerKey, PeerRef};
 
 use crate::{LinkStatus, MeshControl, RelaySpec};
 
@@ -16,14 +16,10 @@ pub enum Asked {
     ClosePeer(PeerKey, Code),
     /// [`MeshControl::readmit`].
     Readmit,
-    /// [`MeshControl::set_join`].
-    SetJoin(bool),
     /// [`MeshControl::set_relays`].
     SetRelays(Vec<RelaySpec>),
     /// [`MeshControl::note`].
     Note(Option<PeerKey>, Note),
-    /// [`MeshControl::terminal_attached`].
-    TerminalAttached(bool),
     /// [`MeshControl::network_changed`].
     NetworkChanged,
     /// [`MeshControl::bye`].
@@ -113,27 +109,8 @@ impl MeshControl for FakeControl {
         Box::pin(self.open(key, kind, wait))
     }
 
-    fn dial_join<'a>(
-        &'a self,
-        key: &'a PeerKey,
-        addrs: &'a [String],
-        relays: &'a [RelaySpec],
-        wait: Duration,
-    ) -> BoxFuture<'a, Result<(StreamIo, [u8; 32]), DialError>> {
-        let _ = (addrs, relays);
-        Box::pin(async move {
-            // Joining has no kind byte on the wire; the dialer needs one to be asked at all.
-            let opened = self.open(key, Kind::Peers, wait).await?;
-            Ok((opened.io, opened.binding))
-        })
-    }
-
     fn readmit(&self) {
         self.keep(Asked::Readmit);
-    }
-
-    fn set_join(&self, open: bool) {
-        self.keep(Asked::SetJoin(open));
     }
 
     fn set_relays(&self, relays: Vec<RelaySpec>) {
@@ -142,10 +119,6 @@ impl MeshControl for FakeControl {
 
     fn note(&self, key: Option<&PeerKey>, note: Note) {
         self.keep(Asked::Note(key.copied(), note));
-    }
-
-    fn terminal_attached(&self, now: bool) {
-        self.keep(Asked::TerminalAttached(now));
     }
 
     fn network_changed(&self) -> BoxFuture<'_, ()> {
@@ -189,9 +162,8 @@ mod tests {
         let wait = Duration::from_secs(1);
         let opened = control.open_fresh(&far, Kind::Probe, wait).await.unwrap();
         assert_eq!(opened.facts.machine, "tower");
-        let (_io, binding) = control.dial_join(&far, &[], &[], wait).await.unwrap();
-        assert_eq!(binding, MemDialer::BINDING);
-        assert_eq!(dialer.opened(), 2);
+        assert_eq!(opened.binding, MemDialer::BINDING);
+        assert_eq!(dialer.opened(), 1);
         dialer.refuse(Some(DialError::Busy));
         let refused = control.open_fresh(&far, Kind::Probe, wait).await;
         assert!(matches!(refused, Err(DialError::Busy)));
@@ -201,13 +173,13 @@ mod tests {
             back_ms: 3000,
         };
         control.close_peer(&far, Code::Removed);
-        control.set_join(true);
+        control.readmit();
         control.bye(bye.clone(), wait).await;
         assert_eq!(
             control.asked(),
             [
                 Asked::ClosePeer(far, Code::Removed),
-                Asked::SetJoin(true),
+                Asked::Readmit,
                 Asked::Bye(bye),
             ]
         );

@@ -106,8 +106,6 @@ fn a_body_over_its_limit() {
                 tag::INPUT_ACK,
                 tag::PIPE_ACK,
                 tag::STAY,
-                tag::PING,
-                tag::PONG,
             ],
             1024,
             1024,

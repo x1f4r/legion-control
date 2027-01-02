@@ -53,15 +53,17 @@ pub enum PipeEnd {
 }
 
 impl NearPipe {
-    /// Opens a pipe to `target` on the machine `to`, as `as_principal`.
+    /// Opens a pipe to `target` on the machine `to`, as `as_principal`. `ssh` says that it belongs to
+    /// an ssh program.
     pub async fn open(
         dialer: Arc<dyn Dialer>,
         to: PeerRef,
         target: Target,
         as_principal: String,
+        ssh: bool,
         wait: Duration,
     ) -> Result<NearPipe, ErrorBody> {
-        let _ = (dialer, to, target, as_principal, wait);
+        let _ = (dialer, to, target, as_principal, ssh, wait);
         Err(not_yet("open a pipe to another machine"))
     }
 
@@ -84,16 +86,24 @@ pub struct NearListen {
 }
 
 impl NearListen {
-    /// Lets the machine `to` listen at `at`, as `as_principal`.
+    /// Lets the machine `to` listen at `at`, as `as_principal`. With the same `id` as before it takes
+    /// over the socket that it had there, and without one it gets a random one. `ssh` says that it
+    /// belongs to an ssh program.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each of them is a part of what the far machine has to know, and there is one caller for each kind of listener"
+    )]
     pub async fn open(
         dialer: Arc<dyn Dialer>,
         to: PeerRef,
         at: ListenAt,
         label: &str,
+        id: Option<String>,
         as_principal: String,
+        ssh: bool,
         wait: Duration,
     ) -> Result<NearListen, ErrorBody> {
-        let _ = (dialer, to, at, label, as_principal, wait);
+        let _ = (dialer, to, at, label, id, as_principal, ssh, wait);
         Err(not_yet("listen on another machine"))
     }
 

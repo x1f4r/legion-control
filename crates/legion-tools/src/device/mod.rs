@@ -89,7 +89,7 @@ pub fn register(registry: &mut Registry) {
     registry.add_fn(
         "device.remove",
         Effect::Admin,
-        "Remove a paired device by name or pairing id, or revoke a pending pairing invite by id, for a principal the caller could act as. Records a permanent tombstone in devices.toml, reconciles authorized_keys, and immediately ends live sessions and same-account SSH connections on this node. A removed device is still accepted by any other machine in the fleet that has not yet synced the removal; unreachable machines are named in `still_trusted_by`. Detached background jobs the device started keep running and are listed in `jobs_left_running` (stop them separately with `job.cancel` if needed). Pass `foreign=true` (owner role only) to remove a Legion line belonging to another or missing Legion home; for foreign devices this removes the key without ending sessions tracked under that other home and reports `sessions_not_ended: true`.",
+        "Remove a paired device by name or pairing id, or revoke a pending pairing invite by id, for a principal the caller could act as. Records a permanent tombstone in devices.toml, reconciles authorized_keys, and immediately ends live sessions and same-account SSH connections on this node. A removed device is still accepted by any other machine in the fleet that has not yet synced the removal; unreachable machines are named in `still_trusted_by`. Detached background jobs the device started keep running and are listed in `jobs_left_running` (stop them separately with `job.cancel` if needed). Pass `foreign=true` (owner role only) to remove a Legion line belonging to another or missing Legion home; for foreign devices this removes the key without ending sessions tracked under that other home and reports `sessions_not_ended: true`. Pass `stolen=true` if somebody else had the phone: what it made on any machine of the fleet, which is guests, grants, forwards, terminals and jobs, then ends too, and its key is refused for good.",
         remove,
     );
     registry.add_fn(
@@ -1773,6 +1773,10 @@ struct RemoveArgs {
     /// role only). Off unless given as true.
     #[serde(default)]
     foreign: bool,
+    /// Somebody else had the phone: what it made on the machines of the fleet ends too, and its key
+    /// is refused for good. Off unless given as true.
+    #[serde(default)]
+    stolen: bool,
 }
 
 /// What `device.remove` returns.
@@ -1799,6 +1803,10 @@ struct Removed {
 }
 
 async fn remove(ctx: &Ctx, args: RemoveArgs) -> Result<Removed, ToolError> {
+    // Said before anything is done: a removal that leaves what a thief made would look complete.
+    if args.stolen {
+        return Err(legion_wire::not_yet("end what a stolen phone has made"));
+    }
     let target_item = match (args.name, args.id) {
         (Some(name), None) => {
             if name.trim().is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace()) {

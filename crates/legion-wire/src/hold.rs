@@ -7,6 +7,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize, Serializer};
@@ -44,11 +46,28 @@ pub enum Run {
     Shell,
     /// That shell with this line, as `ssh host 'line'` does.
     Line(String),
+    /// The same with a line that is no UTF-8. Every byte arrives as it is.
+    #[serde(rename = "line_b64", with = "in_base64")]
+    LineBytes(Vec<u8>),
     /// A program with its arguments and no shell in between.
     Argv(Vec<String>),
     /// Legion's own file server for sftp. The node fills in the program.
     #[serde(with = "only_true")]
     Sftp,
+}
+
+mod in_base64 {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD
+            .decode(String::deserialize(from)?)
+            .map_err(|_| de::Error::custom("these bytes are not in base64"))
+    }
 }
 
 /// A terminal or command that an ssh program asked for.
@@ -107,12 +126,37 @@ pub struct HoldStart {
     /// Its height.
     #[serde(default = "twenty_four")]
     pub rows: u16,
+    /// Its width in pixels, if the viewer knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xpixel: Option<u16>,
+    /// Its height in pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ypixel: Option<u16>,
+    /// The modes of the terminal, as numbers and values of RFC 4254, section 8. They are set before
+    /// the program starts.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "few_modes"
+    )]
+    pub modes: Vec<(u8, u32)>,
     /// A name to find it by.
     #[serde(default)]
     pub name: Option<String>,
     /// Set if an ssh program asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshEnv>,
+}
+
+/// More modes than any system has.
+const MAX_MODES: usize = 64;
+
+fn few_modes<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<(u8, u32)>, D::Error> {
+    let modes = Vec::deserialize(from)?;
+    if modes.len() > MAX_MODES {
+        return Err(de::Error::custom("a terminal has at most 64 modes"));
+    }
+    Ok(modes)
 }
 
 fn eighty() -> u16 {
@@ -138,6 +182,12 @@ pub struct HoldOpen {
     pub viewer: String,
     /// Grows by one with each stream of this viewer.
     pub epoch: u64,
+    /// The width of its terminal now, for the first picture of one that was there before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    /// Its height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
     /// What it wants to do.
     pub mode: Mode,
     /// The offset of the output it wants next, or the whole screen.
@@ -220,7 +270,8 @@ pub struct Attach {
     pub from: Option<u64>,
 }
 
-/// Somebody else who may look. SHARE carries the whole list of them.
+/// Somebody else who may look. SHARE carries the whole list of them. He never gets what was there
+/// before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Share {
     /// Who.
@@ -229,9 +280,6 @@ pub struct Share {
     pub mode: Mode,
     /// Until when (RFC 3339).
     pub until: String,
-    /// He also sees what was there before.
-    #[serde(default)]
-    pub history: bool,
     /// The offset of the output at which the sharing began. The holder fills it in.
     #[serde(default)]
     pub from: Option<u64>,
@@ -582,24 +630,62 @@ pub struct Resize {
     pub cols: u16,
     /// Its height.
     pub rows: u16,
+    /// Width and height in pixels, if the viewer knows them.
+    pub pixels: Option<(u16, u16)>,
 }
 
 impl Resize {
     /// As a frame.
     pub fn frame(&self) -> Frame {
-        with_numbers(
-            tag::RESIZE,
-            &[u64::from(self.cols), u64::from(self.rows)],
-            &[],
-        )
+        let (cols, rows) = (u64::from(self.cols), u64::from(self.rows));
+        match self.pixels {
+            None => with_numbers(tag::RESIZE, &[cols, rows], &[]),
+            Some((x, y)) => {
+                with_numbers(tag::RESIZE, &[cols, rows, u64::from(x), u64::from(y)], &[])
+            }
+        }
     }
 
     /// From a frame.
     pub fn read(frame: &Frame) -> Result<Resize, WireError> {
-        let ([cols, rows], _) = numbers(frame)?;
+        let ([cols, rows], rest) = numbers(frame)?;
+        let pixels = if rest.is_empty() {
+            None
+        } else {
+            let ([_, _, x, y], _) = numbers(frame)?;
+            Some((cells(x)?, cells(y)?))
+        };
         Ok(Resize {
             cols: cells(cols)?,
             rows: cells(rows)?,
+            pixels,
+        })
+    }
+}
+
+/// CLOSE: end the program. Done once, however often it arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Close {
+    /// Grows by one for each signal and CLOSE of a viewer. 0 is the node's own.
+    pub number: u64,
+    /// Whatever the program started ends too, at once. Only a node may say so, when a right is gone.
+    pub everything: bool,
+}
+
+impl Close {
+    /// As a frame.
+    pub fn frame(&self) -> Frame {
+        let numbers = [self.number, 1];
+        let count = if self.everything { 2 } else { 1 };
+        with_numbers(tag::HOLD_CLOSE, &numbers[..count], &[])
+    }
+
+    /// From a frame.
+    pub fn read(frame: &Frame) -> Result<Close, WireError> {
+        let ([number], rest) = numbers(frame)?;
+        Ok(Close {
+            number,
+            everything: get_varint(&mut &rest[..]) == Some(1),
         })
     }
 }
@@ -786,8 +872,23 @@ mod tests {
             bytes,
         };
         assert_eq!(Snapshot::read(&snapshot.frame()).unwrap(), snapshot);
-        let resize = Resize { cols: 80, rows: 24 };
-        assert_eq!(Resize::read(&resize.frame()).unwrap(), resize);
+        for (pixels, length) in [(None, 3), (Some((1600, 480)), 7)] {
+            let resize = Resize {
+                cols: 80,
+                rows: 24,
+                pixels,
+            };
+            assert_eq!(resize.frame().body.len(), length);
+            assert_eq!(Resize::read(&resize.frame()).unwrap(), resize);
+        }
+        for (everything, body) in [(false, &[9][..]), (true, &[9, 1])] {
+            let close = Close {
+                number: 9,
+                everything,
+            };
+            assert_eq!(close.frame().body, body);
+            assert_eq!(Close::read(&close.frame()).unwrap(), close);
+        }
         let ack = InputAck { at: 64, signal: 2 };
         assert_eq!(InputAck::read(&ack.frame()).unwrap(), ack);
         for name in SignalName::ALL {

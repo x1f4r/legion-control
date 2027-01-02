@@ -8,13 +8,17 @@ use std::io::{Read, Write};
 use crate::login::LoginCommand;
 use crate::{OsError, Result};
 
-/// The size of a terminal in characters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// The size of a terminal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Size {
     /// Characters in a line.
     pub cols: u16,
     /// Lines.
     pub rows: u16,
+    /// Its width in pixels, or 0 if nobody knows it.
+    pub xpixel: u16,
+    /// Its height in pixels, or 0.
+    pub ypixel: u16,
 }
 
 /// A program that was started, and its streams.
@@ -29,9 +33,10 @@ pub struct Spawned {
     pub stderr: Option<Box<dyn Read + Send>>,
 }
 
-/// Starts a program in a new terminal of this size.
-pub fn spawn_tty(command: &LoginCommand, size: Size) -> Result<Spawned> {
-    let _ = (command, size);
+/// Starts a program in a new terminal of this size. `modes` are set before it starts, as numbers and
+/// values of RFC 4254, section 8; a console of Windows has none.
+pub fn spawn_tty(command: &LoginCommand, size: Size, modes: &[(u8, u32)]) -> Result<Spawned> {
+    let _ = (command, size, modes);
     Err(OsError::not_yet("a terminal for a program"))
 }
 

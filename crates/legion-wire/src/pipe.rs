@@ -85,6 +85,9 @@ pub struct PipeOpen {
     /// The principal it is opened as.
     #[serde(rename = "as")]
     pub as_principal: String,
+    /// It belongs to an ssh program. Other rights are asked for then, never more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssh: bool,
 }
 
 /// The answer to [`PipeOpen`].
@@ -158,6 +161,9 @@ pub struct ListenOpen {
     /// The principal it is opened as.
     #[serde(rename = "as")]
     pub as_principal: String,
+    /// As in [`PipeOpen`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssh: bool,
 }
 
 /// The answer to [`ListenOpen`].

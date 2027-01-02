@@ -39,7 +39,8 @@ pub fn probe(folder: &Path, wait: Duration) -> FolderState {
     FolderState::Open
 }
 
-/// Whether the local network can be used, found out by sending something into it.
+/// Whether the local network can be used, found out by sending something to everybody in it. What
+/// goes to the gateway alone is let through without a permission and would prove nothing.
 pub fn lan_state() -> LanState {
     LanState::Open
 }

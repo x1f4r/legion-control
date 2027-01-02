@@ -16,7 +16,7 @@ pub fn register(registry: &mut Registry) {
     registry.add_fn(
         "guest.invite",
         Effect::Admin,
-        "Let somebody outside the fleet reach one published service (`service`) or one running terminal (`term`) of this machine, and nothing else. Returns one line to send to that person, who runs `legion guest` with it. The line works for the first computer that uses it, within 24 hours; the access ends after `valid`, at most 30 days, and never later than the caller's own. A guest of a terminal watches what happens from now on; `mode: \"control\"` lets him type, which hands over the whole account and needs `allow_owner: true`. The line is shown once and never logged.",
+        "Let somebody outside the fleet reach one published service (`service`) or one running terminal (`term`) of this machine, and nothing else. Returns one line to send to that person, who runs `legion guest` with it. The line works for the first computer that uses it, within 24 hours; the access ends after `valid`, at most 30 days, and never later than the caller's own. A guest of a terminal sees the screen as it is now and what follows, and nothing that has left it before; `mode: \"control\"` lets him type, which hands over the whole account and needs `allow_owner: true`. The line is shown once and never logged.",
         invite,
     );
     registry.add_fn(
@@ -63,10 +63,6 @@ struct InviteArgs {
     /// A day when absent.
     #[serde(default)]
     valid: Option<String>,
-    /// Show him what was printed in the terminal before the invitation too. Off unless given as
-    /// true.
-    #[serde(default)]
-    history: bool,
     /// Allow an invitation that hands over the account, which `mode: "control"` does. Off unless
     /// given as true.
     #[serde(default)]

@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use jiff::Timestamp;
 use legion_core::{CancellationToken, Paths, Pinned};
 use legion_mesh::Peer;
 use legion_proto::ErrorBody;
@@ -36,11 +35,11 @@ impl Holders {
     }
 
     /// Ends every terminal and program whose start came, here or through others, from a key that was
-    /// stolen. `stolen` is asked with the keys and the time of each start. Gives the ids of those
-    /// that were ended.
+    /// stolen. `stolen` is asked with the keys each start came from. Gives the ids of those that were
+    /// ended.
     pub(crate) async fn end_from(
         &self,
-        stolen: &(dyn Fn(&[PeerKey], Timestamp) -> bool + Sync),
+        stolen: &(dyn Fn(&[PeerKey]) -> bool + Sync),
     ) -> Vec<String> {
         let _ = stolen;
         Vec::new()

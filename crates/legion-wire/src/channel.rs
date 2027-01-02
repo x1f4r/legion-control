@@ -228,8 +228,9 @@ pub fn channel(
     });
     let (data, ready) = mpsc::channel(1);
     let (pieces, waiting) = mpsc::channel(PIECES);
+    let of_lines = matches!(gather, Gather::Line);
     let dropped = CancellationToken::new();
-    tokio::spawn(read_all(io.recv, data, Arc::clone(&shared)));
+    tokio::spawn(read_all(io.recv, data, of_lines, Arc::clone(&shared)));
     tokio::spawn(write_all(
         FrameWriter::new(io.send, zip),
         Gatherer::new(gather),
@@ -256,13 +257,22 @@ pub fn channel(
 }
 
 /// Reads the frames of the far side until the stream ends.
-async fn read_all(recv: BoxRead, data: mpsc::Sender<Bytes>, shared: Arc<Shared>) {
+async fn read_all(recv: BoxRead, data: mpsc::Sender<Bytes>, of_lines: bool, shared: Arc<Shared>) {
     let mut data = Some(data);
     let end = tokio::select! {
         biased;
         () = shared.aborted.cancelled() => End::Cut("the stream was given up".to_owned()),
         end = read_frames(recv, &mut data, &shared) => end,
     };
+    if of_lines && end == (End::Clean { code: 0 }) {
+        shared.kept().nothing_ran.get_or_insert_with(|| {
+            ErrorBody::new(
+                ErrorCode::Unreachable,
+                "The other machine ended the stream before it took this request.",
+            )
+            .with_hint("Try again.")
+        });
+    }
     // Before the last sender goes, so that the reader finds it.
     shared.finish(end);
 }
@@ -587,8 +597,13 @@ impl fmt::Debug for ChannelWriter {
 pub struct ChannelEnd(Arc<Handle>);
 
 impl ChannelEnd {
-    /// The reason of the far side, if it said that nothing of this stream was run: then the request
-    /// may be made once more, or over another way.
+    /// The reason of the far side, if nothing was run: then a request may be made once more, or over
+    /// another way.
+    ///
+    /// Either it said so of the whole stream, or its program ended by itself without an error. Such
+    /// a program answers every line that it has read before it goes, so on a channel of lines that
+    /// speaks of each request which has no answer yet. It says nothing of those that have one, and
+    /// nothing on a channel of blocks.
     pub fn nothing_ran(&self) -> Option<ErrorBody> {
         self.0.0.kept().nothing_ran.clone()
     }

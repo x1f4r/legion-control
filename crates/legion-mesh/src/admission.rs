@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use legion_wire::control::{Bye, HelloMsg, Note};
-use legion_wire::{BoxFuture, Code, PeerFacts, PeerKey, PeerRef};
+use legion_wire::{BoxFuture, Code, Kind, PeerFacts, PeerKey, PeerRef};
 
 /// A key that may connect.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,9 +12,11 @@ pub struct Admitted {
     pub name: String,
     /// How many streams it may have open at once.
     pub max_streams: u32,
-    /// It has no right at all, as a relay host: it may open the stream for the list of machines and
-    /// no other, and its HELLO says nothing about this machine.
-    pub only_peers: bool,
+    /// The one kind of stream that is served for it, if it may not open every kind:
+    /// [`Kind::Claim`] for the temporary key of an invitation, and [`Kind::Peers`] for one without a
+    /// right, such as a relay host, or a blocked one that may still hand over a list. Its HELLO says
+    /// nothing about this machine then.
+    pub only: Option<Kind>,
 }
 
 /// What happened around a peer.
@@ -26,6 +28,8 @@ pub enum Heard {
         conn: u64,
         /// What the HELLO said.
         facts: Arc<PeerFacts>,
+        /// Which list of machines the peer has. `None` if it says nothing of it.
+        peers_rev: Option<String>,
     },
     /// The peer was reached at this address.
     Addr(String),

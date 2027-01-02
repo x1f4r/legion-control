@@ -60,8 +60,10 @@ pub async fn resized(last: &mut Option<Size>) -> Size {
     std::future::pending().await
 }
 
-/// What this program reads, writes, and writes of errors, as bytes that nobody converts. Each use
-/// of them fails for now.
+/// What this program reads, writes, and writes of errors, as bytes that nobody converts. A thread for
+/// each direction moves them with a buffer of 256 KiB and blocks in the system: the flag that would
+/// spare the threads belongs to the terminal and would hit every other program that uses it too. Each
+/// use of them fails for now.
 pub fn binary_stdio() -> (BoxRead, BoxWrite, BoxWrite) {
     (Box::new(Nothing), Box::new(Nothing), Box::new(Nothing))
 }

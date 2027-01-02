@@ -38,6 +38,13 @@ impl Leases {
         Lease {}
     }
 
+    /// A lease without a stream, which never ends by itself: as long as somebody holds one, the
+    /// configuration is looked at every second. For a program that runs on although nobody is
+    /// connected, and that ends when the right it was started under does.
+    pub(crate) fn background(&self) -> Lease {
+        Lease {}
+    }
+
     /// Looks at the configuration again if the last look is older than a second. Before a stream is
     /// served and before a machine is let in.
     pub(crate) fn refresh(&self) -> BoxFuture<'_, ()> {
@@ -69,5 +76,6 @@ mod tests {
         let leases = Leases::new(&Paths::under(home.path()));
         leases.refresh().await;
         leases.take(Vec::new(), None, |_| true).lost().await;
+        leases.background().lost().await;
     }
 }
