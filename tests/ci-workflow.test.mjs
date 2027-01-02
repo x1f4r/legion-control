@@ -364,7 +364,7 @@ test('the sealed-session interop test runs on Linux against a pinned pre-sealed 
 });
 
 test('the shipped program holds neither the in-process SSH client nor the test switch', () => {
-  assert.match(job('rust'), /cargo tree -p legion-cli -e normal,build,features --locked[\s\S]*for unwanted in russh 'feature "testing"'/);
+  assert.match(job('rust'), /cargo tree -p legion-cli -e normal,build,features --locked[\s\S]*for unwanted in 'legion-link feature "ssh"' 'feature "testing"'/);
 });
 
 test('only private-data reads a repository secret in checks.yml', () => {

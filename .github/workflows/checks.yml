@@ -264,7 +264,7 @@ jobs:
           # Search the captured tree: with pipefail, `grep -q` leaving the pipe at its first
           # match can kill `cargo tree` and make the test read as "not found".
           tree="$(cargo tree -p legion-cli -e normal,build,features --locked)"
-          for unwanted in russh 'feature "testing"'; do
+          for unwanted in 'legion-link feature "ssh"' 'feature "testing"'; do
             if grep -qi "$unwanted" <<<"$tree"; then
               echo "$unwanted must not be in legion-cli's dependency tree" >&2
               exit 1
