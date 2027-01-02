@@ -14,6 +14,7 @@ import {
   machineMetrics,
   osLabel,
   realDisks,
+  shortName,
 } from './format.js';
 import { formatFriendlyUptime, machineRefused } from './activity.js';
 
@@ -772,17 +773,17 @@ export function describeUnreported(sysInfo, { machine = 'This machine', timedOut
         sentence = notExposedSentence(osFamily);
         break;
       case 'no_sensor':
-        sentence = `${machine} has no sensor for this that Legion can read.`;
+        sentence = `${shortName(machine)} has no sensor for this that Legion can read.`;
         break;
       case 'needs_vendor_tool':
-        sentence = `Install the graphics driver's tools on ${machine} to see this.`;
+        sentence = `Install the graphics driver's tools on ${shortName(machine)} to see this.`;
         tech = hasNvidia ? 'nvidia-smi was not found.' : null;
         break;
       case 'asleep':
         sentence = 'The graphics card is asleep to save power. Legion does not wake it just to look.';
         break;
       case 'not_permitted':
-        sentence = `The account Legion uses on ${machine} is not allowed to read this.`;
+        sentence = `The account Legion uses on ${shortName(machine)} is not allowed to read this.`;
         break;
       case 'timed_out':
         sentence = 'This took too long to answer.';
@@ -1088,24 +1089,25 @@ export function stopSnapshot(program) {
 }
 
 /** The confirm step's sentence and button for stopping one program or a group of them. */
-export function stopConfirmText(program, machine) {
+export function stopConfirmText(program, machineName) {
+  const [name, machine] = [program.name, machineName].map((each) => shortName(each));
   const count = Number.isFinite(program?.count) && program.count > 1 ? program.count : 1;
   const targeted = Array.isArray(program?.targets) ? program.targets.length : count;
   if (targeted < count) {
     return {
-      question: `Stop ${targeted} of the ${count} ${program.name} programs on ${machine}? Anything unsaved in them is lost.`,
+      question: `Stop ${targeted} of the ${count} ${name} programs on ${machine}? Anything unsaved in them is lost.`,
       button: `Stop ${targeted}`,
     };
   }
   if (count > 1) {
     return {
-      question: `Stop all ${count} ${program.name} programs on ${machine}? Anything unsaved in them is lost.`,
+      question: `Stop all ${count} ${name} programs on ${machine}? Anything unsaved in them is lost.`,
       button: `Stop all ${count}`,
     };
   }
   return {
-    question: `Stop ${program.name} on ${machine}? Anything unsaved in it is lost.`,
-    button: `Stop ${program.name}`,
+    question: `Stop ${name} on ${machine}? Anything unsaved in it is lost.`,
+    button: `Stop ${name}`,
   };
 }
 
@@ -1115,7 +1117,7 @@ export function protectionSentence(protection, { machine, user = null, osFamily 
     return { title: 'Legion cannot stop this program.', detail: 'Legion is running inside it.' };
   }
   if (protection === 'system') {
-    return { title: `${machine} needs this program to run, so Legion will not stop it.`, detail: null };
+    return { title: `${shortName(machine)} needs this program to run, so Legion will not stop it.`, detail: null };
   }
   if (protection === 'other_user' && osFamily === 'windows') {
     // Windows also marks a program started "as administrator" this way, even under the same account.
@@ -1126,7 +1128,7 @@ export function protectionSentence(protection, { machine, user = null, osFamily 
   }
   if (protection === 'other_user') {
     return {
-      title: `This program belongs to another account${user ? ` (${user})` : ''}, so Legion is not allowed to stop it.`,
+      title: `This program belongs to another account${user ? ` (${shortName(user)})` : ''}, so Legion is not allowed to stop it.`,
       detail: null,
     };
   }

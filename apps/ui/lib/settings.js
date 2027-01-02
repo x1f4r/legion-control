@@ -1,6 +1,6 @@
 // Persistent UI preferences: appearance, density, machine card options, technical mode, refreshing.
 
-import { joinNames } from './format.js';
+import { joinNames, shortName } from './format.js';
 
 export const SETTINGS_KEY = 'legion.settings.v1';
 const LEGACY_THEME_KEY = 'legion.theme';
@@ -702,8 +702,8 @@ export function formatPairSyncNotice(lastPaired, technical = false) {
   const syncedNames = joinNames(synced);
   const title =
     synced.length > 0
-      ? `Paired with ${node || 'this machine'} and shared with ${syncedNames}.`
-      : `Paired with ${node || 'this machine'}.`;
+      ? `Paired with ${shortName(node) || 'this machine'} and shared with ${syncedNames}.`
+      : `Paired with ${shortName(node) || 'this machine'}.`;
 
   if (partialPeers.length === 0 && unreachedPeers.length === 0) {
     return {
@@ -756,7 +756,7 @@ export function formatDisagreementNotice(disagreement, technical = false) {
   const reports = Array.isArray(disagreement.reports) ? disagreement.reports : [];
   const reporters = reports.map((r) => String(r?.reported_by || '').trim()).filter(Boolean);
   const who = joinNames(reporters) || 'Paired machines';
-  const title = `${who} describe ${disagreement.machine} differently; not connecting to it directly`;
+  const title = `${who} describe ${shortName(disagreement.machine)} differently; not connecting to it directly`;
   const details = technical
     ? reports.map((r) => {
         const hosts = Array.isArray(r?.hosts) && r.hosts.length > 0 ? r.hosts.join(', ') : 'unknown';
@@ -803,12 +803,12 @@ export function describeConnectionRoute(entry, technical = false) {
     };
   }
 
-  const node = entry?.node || 'this machine';
+  const node = shortName(entry?.node) || 'this machine';
   const idChanged = entry?.identity_changed || null;
   const route = idChanged ? 'identity_changed' : entry?.route || 'direct';
 
   if (route === 'identity_changed') {
-    const reporter = idChanged?.reported_by || entry?.route_via || entry?.learned_from || 'another machine';
+    const reporter = shortName(idChanged?.reported_by || entry?.route_via || entry?.learned_from) || 'another machine';
     const isPaired = Boolean(idChanged?.is_paired || entry?.origin === 'paired');
     const hasConflicts = Array.isArray(idChanged?.conflicts) && idChanged.conflicts.length > 0;
     const hint = isPaired
@@ -840,7 +840,7 @@ export function describeConnectionRoute(entry, technical = false) {
     const via = entry?.route_via || 'another machine';
     return {
       kind: 'relay',
-      short: `Through ${via}`,
+      short: `Through ${shortName(via)}`,
       hint: null,
       isIdentityChanged: false,
     };

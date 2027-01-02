@@ -8,6 +8,7 @@ import {
   formatBytes,
   formatDuration,
   formatRelativeTime,
+  shortName,
 } from './format.js';
 
 const SHELL_WORDS = new Set(['for', 'while', 'until', 'if', 'case', 'function', 'exec', 'set', 'export', 'cd']);
@@ -196,7 +197,7 @@ export function isActiveJob(job) {
  * (always, in technical mode). "14:05 on tower, took 2 min", or "14:05 from tower" for a transfer.
  */
 export function formatPastLine(job, { includeMachine = true, technical = false } = {}) {
-  const place = includeMachine && job?.machine ? `${job.kind === 'transfer' ? 'from' : 'on'} ${job.machine}` : '';
+  const place = includeMachine && job?.machine ? `${job.kind === 'transfer' ? 'from' : 'on'} ${shortName(job.machine)}` : '';
   const dur = jobDurationSeconds(job);
   const cutShort = job?.state === 'cancelled' || job?.state === 'interrupted';
   let more = '';
@@ -524,7 +525,7 @@ export function deviceTransferProblem(transfer, { deviceNoun = 'phone', technica
 
 /** The line under a past device-side transfer: "14:16 from tower, 310 KB", "14:16, 18 of 40 sent". */
 export function formatPastTransferLine(transfer, technical = false) {
-  const place = transfer?.direction !== 'upload' && transfer?.machine ? `from ${transfer.machine}` : '';
+  const place = transfer?.direction !== 'upload' && transfer?.machine ? `from ${shortName(transfer.machine)}` : '';
   const when = [formatClock(transfer?.finished || transfer?.created), place].filter(Boolean).join(' ');
   if (transfer?.state !== 'done') {
     const { unsent, unsure } = transfer || {};
@@ -548,7 +549,7 @@ export function formatPastTransferLine(transfer, technical = false) {
  */
 export function friendlyDeviceTransferState(transfer, technical = false) {
   const st = transfer?.state || '';
-  if (transfer?.waiting && transfer.machine) return { label: `Waiting for ${transfer.machine}`, cls: '' };
+  if (transfer?.waiting && transfer.machine) return { label: `Waiting for ${shortName(transfer.machine)}`, cls: '' };
   if (st === 'running') return { label: transferProgressWord(transfer) || 'Starting', cls: 'running' };
   if (st === 'queued') return { label: 'Waiting', cls: '' };
   if (st === 'paused') return { label: 'Paused', cls: '' };

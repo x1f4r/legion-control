@@ -3,7 +3,7 @@
 // CLI commands, backticks, config file paths, and dotted tool names only appear when
 // Technical details is on.
 
-import { busyReasonLabel } from './format.js';
+import { busyReasonLabel, shortName } from './format.js';
 
 const TOOL_NAME_RE =
   /\b(?:agent|audit|config|device|env|exec|ext|fav|fleet|fs|job|meta|net|power|proj|svc|sync|sys|token|update)\.[a-z_]+\b/;
@@ -56,8 +56,8 @@ export function containsTechnicalText(text) {
  * and the raw message would expose technical details (or for codes that always need plain wording).
  */
 export function plainMessageForCode(code, { machine = null, deviceNoun = 'device' } = {}) {
-  const target = machine || 'This machine';
-  const named = machine || 'this machine';
+  const target = shortName(machine) || 'This machine';
+  const named = shortName(machine) || 'this machine';
   switch (String(code || '').toLowerCase()) {
     case 'needs_newer_legion':
     case 'unknown_tool':
@@ -331,7 +331,7 @@ export function formatErrorForDisplay({
   if (!title && error) {
     if (code === 'denied' && reason === 'device_removed_or_unknown') {
       return {
-        heading: `${rawMachine || 'This machine'} no longer lets this ${deviceNoun} in.`,
+        heading: `${shortName(rawMachine) || 'This machine'} no longer lets this ${deviceNoun} in.`,
         detail: null,
         machinePrefix: '',
         canRepair,
@@ -340,7 +340,7 @@ export function formatErrorForDisplay({
 
     if (code === 'denied' && reason === 'auth_failed') {
       return {
-        heading: `${rawMachine || 'This machine'} did not accept this ${deviceNoun}.`,
+        heading: `${shortName(rawMachine) || 'This machine'} did not accept this ${deviceNoun}.`,
         detail: null,
         machinePrefix: '',
         canRepair,
@@ -369,7 +369,7 @@ export function formatErrorForDisplay({
     // Names only: what each of them is doing is for Technical details.
     if (code === 'busy' && (error.details?.state || error.details?.reasons)) {
       const names = (error.details.reasons || []).map(busyReasonLabel).filter(Boolean);
-      const who = rawMachine || 'This machine';
+      const who = shortName(rawMachine) || 'This machine';
       return {
         heading: names.length > 0 ? `${who} is busy: ${names.join(', ')}.` : `Nothing says whether ${who} is busy.`,
         detail: null,
@@ -435,7 +435,7 @@ export function formatErrorForDisplay({
     heading &&
     !heading.toLowerCase().includes(rawMachine.toLowerCase())
   ) {
-    machinePrefix = `${rawMachine}: `;
+    machinePrefix = `${shortName(rawMachine)}: `;
   }
 
   let detail = suppressHint ? null : rawDetail || null;

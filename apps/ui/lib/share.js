@@ -4,7 +4,7 @@
 import { plainErrorMessage } from './errors.js';
 import { categoryFromName, entryIconName, folderDisplayName, isUnixPath } from './files.js';
 import { normalizeFolderPath } from './folder-changes.js';
-import { formatBytePair, formatBytes } from './format.js';
+import { formatBytePair, formatBytes, shortName } from './format.js';
 import { pathMatchesTarget } from './path-change.js';
 import { shortAccess } from './settings.js';
 
@@ -403,7 +403,7 @@ function progressLine(state) {
  * `screen` is `{ kind, ... }`: choose, reading, empty, no_machines, no_writable, or a send state.
  */
 export function shareView(screen, ctx = {}) {
-  const machine = ctx.machine || '';
+  const machine = shortName(ctx.machine);
   const noun = ctx.deviceNoun || 'phone';
   const folder = folderDisplayName(ctx.dir || DEFAULT_SHARE_FOLDER, { technical: false });
   const view = {
@@ -445,7 +445,7 @@ export function shareView(screen, ctx = {}) {
       return Object.assign(view, {
         back: 'cancel',
         closeLabel: 'Cancel',
-        bar: [{ action: 'send', label: machine ? `Send to ${machine}` : 'Send', primary: true, disabled: !machine }],
+        bar: [{ action: 'send', label: machine ? `Send to ${shortName(machine)}` : 'Send', primary: true, disabled: !machine }],
       });
     case 'empty': {
       let why = "The app you shared from didn't give Legion access to that.";

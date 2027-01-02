@@ -1,5 +1,7 @@
 // Pure formatting, cadence, and auto-install safety helpers for Legion's Updates section.
 
+import { shortName } from './format.js';
+
 export const RESUME_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 export const PERIODIC_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 export const ERROR_RETRY_INTERVAL_MS = 5 * 60 * 1000;
@@ -95,7 +97,7 @@ export function formatDownloadPercent(progress) {
  */
 export function describeUpdateSummary(updateState, { doorKind = 'app', nodeName = '' } = {}) {
   if (doorKind !== 'app' && !updateState) {
-    const host = nodeName || 'the machine serving it';
+    const host = shortName(nodeName) || 'the machine serving it';
     return {
       line: 'Always up to date',
       detail: `The browser interface is always as new as ${host}.`,
