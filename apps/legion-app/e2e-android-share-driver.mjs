@@ -545,6 +545,18 @@ function notificationsOfApp() {
     });
 }
 
+/**
+ * Removes what earlier steps left. Android folds many notifications of one app into a group, and a
+ * tap on the folded group opens the app and not the notification.
+ */
+function clearNotifications() {
+  const had = notificationsOfApp().length;
+  const said = shell(`su 0 service call notification 1 s16 ${APP_ID} i32 0`);
+  const left = notificationsOfApp().filter((n) => !n.ongoing);
+  log(`cleared notifications: ${had}, then ${left.length}`);
+  assert.deepEqual(left, [], `Android kept the notifications: ${said}`);
+}
+
 // ---------------------------------------------------------------------------
 // Phone suite
 // ---------------------------------------------------------------------------
@@ -1080,32 +1092,38 @@ async function stoppedWithoutAnAnswer(page) {
   if (active(await state(id))) await control(id, 'cancel');
   await honest('paused, then cancelled', file, await ended(id));
 
-  // The phone loses its network, tower finishes, the upload fails, then it is cancelled.
-  file = path.join(dir, 'failed.bin');
-  ({ id, go } = await heldAtTheEnd(page, file, size));
-  shell('cmd connectivity airplane-mode enable');
-  try {
-    await sleep(1000);
-    go();
-    for (const until = Date.now() + 15000; !fs.existsSync(file) && Date.now() < until; ) await sleep(200);
-    log(`cut off: file ${fs.existsSync(file) ? 'there' : 'not there'}`);
-    const failed = await ended(id, 400000);
-    log(`cut off: ${failed.state}${failed.unsure ? ', unsure' : ''} after ${failed.took} ms`);
-    assert.equal(failed.state, 'failed');
-    assert.equal(Boolean(failed.unsure), true, 'a failure without an answer does not say that the file may be there');
-    await page.evaluate(() => { window.location.hash = '#/activity'; });
-    await sleep(1000);
-    await shots(page, 'failed-at-the-end');
-  } finally {
-    go();
-    shell('cmd connectivity airplane-mode disable');
+  // The phone loses its network and tower finishes. The upload waits; then it is cancelled, or the network is back.
+  for (const then of ['cancelled', 'back']) {
+    file = path.join(dir, `cut-off-${then}.bin`);
+    ({ id, go } = await heldAtTheEnd(page, file, size));
+    shell('cmd connectivity airplane-mode enable');
+    try {
+      await sleep(1000);
+      go();
+      for (const until = Date.now() + 15000; !fs.existsSync(file) && Date.now() < until; ) await sleep(200);
+      log(`cut off: file ${fs.existsSync(file) ? 'there' : 'not there'}`);
+      const waits = await waitTransfer(page, path.basename(file), (t) => t.id === id && t.state === 'queued' && t.waiting, 400000, 'does not wait');
+      log(`cut off: waits${waits.unsure ? ', unsure' : ''}`);
+      await page.evaluate(() => { window.location.hash = '#/activity'; });
+      await sleep(1000);
+      await shots(page, `cut-off-${then}`);
+      if (then === 'cancelled') {
+        await control(id, 'cancel');
+        const t = await ended(id, 30000);
+        log(`cancelled while it waits: ${t.state}${t.unsure ? ', unsure' : ''} after ${t.took} ms`);
+        assert.equal(t.state, 'cancelled');
+        assert.equal(Boolean(t.unsure), fs.existsSync(file), 'the file is there, and nothing says that it may be');
+      }
+    } finally {
+      go();
+      shell('cmd connectivity airplane-mode disable');
+    }
+    await page.evaluate(() => { window.location.hash = '#/machines'; });
+    const notice = page.getByText('No machine can be reached right now.');
+    for (const until = Date.now() + 60000; (await notice.count()) && Date.now() < until; ) await sleep(250);
+    if (then === 'back') await honest('the network is back', file, await ended(id, 90000));
   }
-  await page.evaluate(() => { window.location.hash = '#/machines'; });
-  const notice = page.getByText('No machine can be reached right now.');
-  for (const until = Date.now() + 60000; (await notice.count()) && Date.now() < until; ) await sleep(250);
-  await sleep(3000);
-  if ((await state(id)).state === 'failed') await control(id, 'cancel');
-  await honest('failed, then cancelled', file, await ended(id));
+  assert.deepEqual(listNames('tower', 'answer').filter((n) => / \(\d+\)/.test(n)), [], 'a file was sent twice');
 
   // Cancelled while tower says nothing at all.
   file = path.join(dir, 'silent.bin');
@@ -1188,7 +1206,7 @@ async function buttonsAfterAndroidEndedLegion(page) {
   log('The buttons of a notification after Android ended Legion');
   launchApp();
   // Only the notifications of this step.
-  shell('service call notification 1');
+  clearNotifications();
   const dir = landed('tower', 'ended');
   fs.mkdirSync(dir);
   for (const button of ['Resume', 'Cancel']) {
@@ -1751,6 +1769,100 @@ async function silentMachineHoldsNobodyUp(page) {
   assert.ok(!listNames('pi', 'both').includes('d.bin'), 'the cancelled file arrived');
 }
 
+async function silentForLong(page) {
+  log('pi says nothing for minutes: Legion waits without its service, and goes on at once when it is opened or the network changes');
+  launchApp();
+  clearNotifications();
+  const dir = landed('pi', 'long');
+  fs.mkdirSync(dir, { recursive: true });
+  const size = 80 * MB;
+  const list = async (ids) => (await invoke(page, 'transfers')).filter((t) => ids.includes(t.id));
+  const service = () => /TransferForegroundService[\s\S]{0,1500}isForeground=true/.test(shell(`dumpsys activity services ${APP_ID}`));
+  const sizeOf = (file) => fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+  const asks = (n) => n.text === 'Open Legion to go on.';
+  const frozen = () => {
+    const lines = shell('logcat -d -b events').split('\n').filter((l) => /am_(un)?freeze/.test(l) && l.includes(APP_ID));
+    return /am_freeze/.test(lines.at(-1) || '');
+  };
+  for (const how of ['tapped', 'ended', 'network']) {
+    shell('logcat -c');
+    const names = [1, 2, 3].map((n) => `${how}-${n}.bin`);
+    const arrived = () => names.slice(0, 2).map((name) => path.join(dir, name)).reduce((sum, file) => sum + Math.max(sizeOf(file), sizeOf(`${file}.legion-part`)), 0);
+    const all = () => names.slice(0, 2).every((name) => fs.existsSync(path.join(dir, name)));
+    const ids = await uploadMadeUp(page, dir, names, size, { machine: 'pi' });
+    for (const from = Date.now(); arrived() < 2 * MB; await sleep(100)) assert.ok(Date.now() - from < 120000, 'pi got nothing');
+    // The last one is paused by the person, and stays so.
+    await invoke(page, 'transfer_control', { id: ids[2], action: 'pause' });
+    const go = holdMachine('pi');
+    try {
+      if (how !== 'network') shell('input keyevent KEYCODE_HOME');
+      const from = Date.now();
+      await sleep(4000);
+      const sending = notificationsOfApp().find((n) => n.ongoing);
+      log(`${how}: service ${service()}, ${JSON.stringify(sending)}`);
+      assert.match(sending?.title || '', /^Sending 2 items to pi$/, 'the one that is paused is counted');
+      while (service()) {
+        assert.ok(Date.now() - from < 240000, 'the service never ended');
+        await sleep(2000);
+      }
+      const waits = await waitNotification(asks, 10000, 'does not ask to open Legion');
+      log(`the service ended after ${Date.now() - from} ms: ${JSON.stringify(waits)}`);
+      shell('cmd statusbar expand-notifications');
+      await sleep(1500);
+      adbShot(`silent-${how}`);
+      shell('cmd statusbar collapse');
+      if (how === 'ended') await endInTheBackground();
+      if (how === 'tapped') {
+        // Android freezes it a while after the service ended; until then Legion goes on by itself.
+        for (const until = Date.now() + 90000; !frozen() && Date.now() < until;) await sleep(1000);
+        log(`${frozen() ? 'frozen' : 'still not frozen'} ${Date.now() - from} ms after Legion was left`);
+      }
+    } finally {
+      go();
+    }
+    const had = arrived();
+    if (how === 'tapped') {
+      await sleep(5000);
+      const more = arrived() - had;
+      const asking = notificationsOfApp().find(asks);
+      log(`5 s after pi was back: ${more} bytes more, frozen ${frozen()}, ${JSON.stringify(asking)}`);
+      // It may have gone on by itself. Then there is nothing to ask for.
+      assert.ok(asking || more > 0, 'nothing goes on and nothing asks to open Legion');
+      if (asking) await pressInDrawer('Open Legion to go on.', asking.title);
+      else launchApp();
+    } else if (how === 'ended') {
+      launchApp();
+    } else {
+      shell('svc wifi disable');
+    }
+    const from = Date.now();
+    while (arrived() <= had && !all()) {
+      assert.ok(Date.now() - from < 45000, `${how}: nothing goes on`);
+      await sleep(50);
+    }
+    const first = Date.now() - from;
+    while (!all()) {
+      assert.ok(Date.now() - from < 180000, `${how}: never done`);
+      await sleep(200);
+    }
+    log(`${how}: went on after ${first} ms, was done after ${Date.now() - from} ms`);
+    if (how === 'network') shell('svc wifi enable');
+    assert.ok(first < 12000, `${how}: went on only after ${first} ms`);
+    if (how !== 'network') page = await reconnect();
+    await sleep(1500);
+    assert.ok(!notificationsOfApp().some(asks), 'still asks to open Legion');
+    const refused = shell('logcat -d').split('\n').filter((l) => /ForegroundServiceStartNotAllowed|startForegroundService\(\) not allowed/.test(l));
+    assert.deepEqual(refused, [], 'Android refused the service');
+    for (const name of names.slice(0, 2)) assertHelperItem('pi', `long/${name}`, 0, size);
+    const [third] = await list([ids[2]]);
+    assert.equal(third.state, 'paused', 'what the person paused did not stay paused');
+    await invoke(page, 'transfer_control', { id: ids[2], action: 'cancel' });
+    launchApp();
+    await sleep(3000);
+  }
+  return page;
+}
+
 async function cancelWhileAStreamIsSkipped(page) {
   log('Cancel while a resumed upload reads past what the machine has already');
   launchApp();
@@ -1873,9 +1985,9 @@ async function musicFromOutside(page) {
     key('next');
     await sleep(300);
     key('pause');
-    log(`paused while song 3 loads: ${JSON.stringify(music())}`);
-    await sleep(3000);
-    log(`3 s later: ${JSON.stringify(music())}`);
+    await until((m) => m.state === 'paused' && /song-3/.test(m.title) && m.position < 1000, 1500, 'paused while song 3 loads');
+    await sleep(2500);
+    log(`later: ${JSON.stringify(music())}`);
   } finally {
     go();
   }
@@ -1897,12 +2009,14 @@ async function musicFromOutside(page) {
   go = holdMachine('tower');
   try {
     key('next');
-    await sleep(300);
-    if (x1 !== undefined) seekTo(0.5);
-    log(`half way while song 5 loads: ${JSON.stringify(music())}`);
+    await until((m) => ['playing', 'loading'].includes(m.state) && /song-5/.test(m.title) && m.position < 1000, 1500, 'song 5 loads');
     adbShot('music-loads');
-    await sleep(3000);
-    log(`3 s later: ${JSON.stringify(music())}`);
+    if (x1 !== undefined) {
+      seekTo(0.5);
+      await until((m) => /song-5/.test(m.title) && m.position > 60000 && m.position < 110000, 1500, 'half way while song 5 loads');
+    }
+    await sleep(2000);
+    log(`later: ${JSON.stringify(music())}`);
     adbShot('music-waits');
   } finally {
     go();
@@ -1935,7 +2049,7 @@ async function musicFromOutside(page) {
 async function notificationOpensItsPlace(page) {
   log('Legion is not running: a tap on "Sent to tower" opens the folder it was sent to');
   launchApp();
-  shell('service call notification 1');
+  clearNotifications();
   await page.evaluate(() => { window.location.hash = '#/settings'; });
   shareFiles({ count: 2, size: 60000, prefix: 'place' });
   await waitChoose(page);
@@ -1993,6 +2107,7 @@ async function runPhoneSuite() {
     musicFromOutside,
     notificationOpensItsPlace,
     silentMachineHoldsNobodyUp,
+    silentForLong,
   ];
   // E2E_ONLY="airplaneMode,cancelNearTheEnd" runs only these, after pairing.
   const only = (process.env.E2E_ONLY || '').split(',').filter(Boolean);
