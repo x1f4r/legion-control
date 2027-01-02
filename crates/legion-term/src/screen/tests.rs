@@ -138,13 +138,9 @@ fn state(screen: &Screen, history: bool) -> Vec<String> {
     all.push(format!("last {:?}", canvas.last));
     all.push(format!("rest {:?}", screen.scan.rest()));
     if history {
-        let mut lines = canvas.history.last(usize::MAX, usize::MAX);
-        if let Some(line) = lines.last_mut() {
-            let main = canvas.main.as_ref().unwrap_or(&canvas.page);
-            let next = &main.grid[Line(0)][Column(0)];
-            line.bytes.extend(canvas.history.missing(Some(next)));
-        }
-        for line in lines {
+        let main = canvas.main.as_ref().unwrap_or(&canvas.page);
+        let missing = canvas.history.missing(Some(&main.grid[Line(0)][Column(0)]));
+        for line in canvas.history.last(usize::MAX, usize::MAX).ending(missing) {
             for row in Replay::new(line.width).rows(&line) {
                 let cells: Vec<String> = row[..].iter().map(|one| cell(one, None)).collect();
                 all.push(format!("history {} {}", line.runs_on, cells.join("|")));
@@ -208,11 +204,11 @@ fn same(one: &Screen, other: &Screen, history: bool, what: &str) {
 }
 
 /// Text that every terminal paints alike.
-const PLAIN: [&str; 12] = [
+pub(super) const PLAIN: [&str; 12] = [
     "a", "bc", "def ", "0123456", "  ", "é", "│", "\r\n", "\r\n", "\n", "\r", "\x08",
 ];
 /// Characters that take two cells or none.
-const WIDE: [&str; 7] = [
+pub(super) const WIDE: [&str; 7] = [
     "世",
     "世界",
     "😀",
@@ -221,7 +217,7 @@ const WIDE: [&str; 7] = [
     "x世",
     "\u{308}",
 ];
-const LOOKS: [&str; 18] = [
+pub(super) const LOOKS: [&str; 18] = [
     "\x1b[m",
     "\x1b[1m",
     "\x1b[22m",
@@ -241,13 +237,13 @@ const LOOKS: [&str; 18] = [
     "\x1b[58:5:7m",
     "\x1b]8;id=n;http://tower.example/a\x1b\\",
 ];
-const LINKS: [&str; 3] = [
+pub(super) const LINKS: [&str; 3] = [
     "\x1b]8;;http://nas.example/b\x07",
     "\x1b]8;;\x1b\\",
     "\x1b]8;;\x1b\\",
 ];
 /// What moves, clears and scrolls.
-const EDITS: [&str; 34] = [
+pub(super) const EDITS: [&str; 34] = [
     "\x1b[H",
     "\x1b[3;5H",
     "\x1b[2;99H",
@@ -372,7 +368,7 @@ const OTHERS_TOO: [&str; 84] = [
 ];
 
 /// Random output. Most of it is text, as in real output.
-fn output(chance: &mut Chance, length: usize, kinds: &[&[&str]]) -> Vec<u8> {
+pub(super) fn output(chance: &mut Chance, length: usize, kinds: &[&[&str]]) -> Vec<u8> {
     let mut out = Vec::new();
     for _ in 0..length {
         let kind = kinds[chance.below(kinds.len())];

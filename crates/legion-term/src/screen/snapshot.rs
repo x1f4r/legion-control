@@ -155,11 +155,11 @@ impl Canvas {
             left /= 2;
         }
         let shown = rows(first, continued, left);
-        let mut history = self.history.last(lines, left.saturating_sub(shown.len()));
-        if let Some(past) = history.last_mut() {
-            let next = &first.grid[line(0)][Column(0)];
-            past.bytes.extend(self.history.missing(Some(next)));
-        }
+        let next = &first.grid[line(0)][Column(0)];
+        let history = self
+            .history
+            .last(lines, left.saturating_sub(shown.len()))
+            .ending(self.history.missing(Some(next)));
 
         if second.is_none() {
             sketch.prepare(first);

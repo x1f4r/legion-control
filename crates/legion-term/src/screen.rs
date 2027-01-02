@@ -47,7 +47,7 @@ impl fmt::Debug for Screen {
 }
 
 impl Screen {
-    /// An empty screen of this size that keeps about `scrollback_bytes` of lines above it.
+    /// An empty screen of this size that keeps at most `scrollback_bytes` of lines above it.
     ///
     /// A size that no terminal has is brought into bounds: at least 2 columns and 1 row, at most
     /// 4,096 columns and 262,144 cells. [`Screen::size`] says what came of it, and that is the size

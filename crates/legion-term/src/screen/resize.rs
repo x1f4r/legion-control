@@ -94,10 +94,11 @@ fn take_back(history: &mut History, below: &Row<Cell>, most: usize) -> Vec<Row<C
         keeper.store(&cells, Some(taken.last().unwrap_or(below)), history);
     }
     // What is the last line now has the screen below it, with the same rules as any other.
-    if let Some(line) = history.last(1, usize::MAX).pop() {
-        if line.width != below.len() {
+    let last = history.last(1, usize::MAX).next();
+    if let Some(line) = last.map(|line| (line.width, replay.rows(&line).pop())) {
+        if line.0 != below.len() {
             history.close();
-        } else if let Some(mut cells) = replay.rows(&line).pop() {
+        } else if let Some(mut cells) = line.1 {
             make_room(&mut cells, &taken.last().unwrap_or(below)[Column(0)]);
             let last = &cells[Column(cells.len() - 1)];
             if last.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
@@ -229,7 +230,7 @@ impl Replay {
     }
 
     /// The rows of a line: one, or as many as a line from a wider screen takes.
-    pub(super) fn rows(&mut self, line: &history::Line) -> Vec<Row<Cell>> {
+    pub(super) fn rows(&mut self, line: &history::Line<'_>) -> Vec<Row<Cell>> {
         let columns = self.columns();
         let most = match line.width.cmp(&columns) {
             Ordering::Greater => line.width.div_ceil(columns - 1) + 1,

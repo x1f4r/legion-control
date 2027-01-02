@@ -478,8 +478,12 @@ fn nothing_that_a_program_prints_fills_the_memory() {
     let long = |front: &str, text: &str, count: usize| -> Vec<u8> {
         [front, &text.repeat(count)].concat().into_bytes()
     };
-    let cases: [(&str, Vec<u8>); 17] = [
+    let log = "2027-01-01 10:00:00 tower packet was sent on to the other side";
+    let cases: [(&str, Vec<u8>); 20] = [
         ("lines", numbered("", " text\r\n", 300_000)),
+        ("lines of a log", numbered(log, "\r\n", 100_000)),
+        ("empty and full lines", numbered("\n\n\n", log, 60_000)),
+        ("lines of one character", long("", "a\r\n", 600_000)),
         ("empty lines", vec![b'\n'; 600_000]),
         ("a text without an end", long("\x1b]2;", "title", 300_000)),
         ("an image without an end", long("\x1bPq", "~~$-", 300_000)),
@@ -521,9 +525,9 @@ fn nothing_that_a_program_prints_fills_the_memory() {
         let most = peak_bytes() - before;
         set_memory_cap(0);
         println!("{what}: {} KiB, {:?}", most / 1024, start.elapsed());
-        // The lines above the screen, the cells of two screens, the links, and the room that
-        // vectors take in advance.
-        assert!(most < 16 << 20, "{what} took {most} bytes");
+        // The lines above the screen take what they are given and no more. Beside them there are
+        // 1 MiB for what passes, the cells of two screens, and the links.
+        assert!(most < SCROLLBACK + (2 << 20), "{what} took {most} bytes");
         drop((screen, filter, out, answers));
     }
 }
@@ -693,6 +697,41 @@ fn no_sequence_takes_long() {
         println!("{sequence:?} {each:?}");
         // Far more than any of them takes, and far less than one that is done so many times.
         assert!(each < Duration::from_secs(5), "{sequence:?} took {each:?}");
+    }
+}
+
+/// An agent may ask for all the lines again and again while a program prints.
+#[test]
+fn no_lines_take_long_to_read() {
+    let _turn = alone();
+    for (what, size, bytes) in [
+        ("empty lines", (80, 24), vec![b'\n'; 600_000]),
+        ("empty wide lines", (1000, 1), vec![b'\n'; 100_000]),
+        ("short lines", (80, 24), b"ab\r\n".repeat(400_000)),
+        (
+            "coloured lines",
+            (80, 24),
+            b"\x1b[31mab\x1b[m\r\n".repeat(300_000),
+        ),
+        (
+            "hidden lines",
+            (80, 24),
+            "\x1b[8m\u{4e16}\r\n".repeat(300_000).into_bytes(),
+        ),
+        (
+            "one long line",
+            (1000, 1),
+            "\u{4e16} a".repeat(1 << 20).into_bytes(),
+        ),
+    ] {
+        let mut screen = Screen::new(size.0, size.1, SCROLLBACK);
+        screen.feed(&bytes);
+        let start = Instant::now();
+        let text = screen.text(ALL);
+        let took = start.elapsed();
+        println!("{what}: {} bytes, {took:?}", text.len());
+        // Far more than any of them takes, and far less than painting each line again.
+        assert!(took < Duration::from_secs(3), "{what} took {took:?}");
     }
 }
 

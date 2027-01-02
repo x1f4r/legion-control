@@ -52,8 +52,7 @@ impl Keeper {
             self.bytes.clear();
             plain(cells, skips, &mut self.bytes);
         }
-        history.push(&self.bytes, cells.len(), runs_on(cells));
-        if skips {
+        if history.push(&self.bytes, cells.len(), runs_on(cells)) && skips {
             history.leave_out(last.clone());
         }
     }
