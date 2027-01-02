@@ -4,6 +4,11 @@
 //! shell profile output). Once open, concurrent calls share one pipe keyed by request id, events
 //! route to the matching call's [`EventSink`], cancellation sends `cancel` and waits boundedly for
 //! the remote reply, and pipe death fails every in-flight call with `unreachable`.
+//!
+//! A transport that has already said what `hello` answers opens with [`Session::open_known`], and
+//! the first request is then the first thing the far side reads. Such a transport can also know that
+//! the far side never took a request ([`TransportHandle::nothing_ran`]), so a call that broke off is
+//! only reported as lost when it may really have run.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -52,6 +57,10 @@ pub fn cancel_reply_timeout(hops: u32) -> Duration {
 const CLOSE_GRACE: Duration = Duration::from_millis(500);
 /// Bounded wait for process exit + stderr drain when a pipe closes unexpectedly.
 pub(crate) const EXIT_COLLECT_WAIT: Duration = Duration::from_secs(1);
+/// How long a request that broke off waits for the far side's last word, which says whether it was
+/// taken at all: a refusal can still be on its way when writing the request fails. Only for a
+/// session opened with [`Session::open_known`], as no other transport knows such a word.
+const LAST_WORD_WAIT: Duration = Duration::from_secs(2);
 
 /// Lifecycle handle for the underlying transport backing a [`Session`] (such as a child process
 /// pipe in `legion-net` or an in-process SSH exec channel).
@@ -75,6 +84,14 @@ pub trait TransportHandle: Send + 'static {
     /// Returns a factory for opening independent `legion stream` channels over this transport
     /// (for example a new exec channel on an existing SSH connection or a local child process).
     fn stream_opener(&self) -> Option<Arc<dyn crate::content::StreamOpener>> {
+        None
+    }
+
+    /// Why the far side did nothing of what has no answer yet, if the transport knows that for
+    /// certain. Asked once the session has ended, after
+    /// [`collect_exit_info`](Self::collect_exit_info). Calls that were written then become
+    /// [`CallError::NotWritten`] with this error, and may be made once more.
+    fn nothing_ran(&self) -> Option<ErrorBody> {
         None
     }
 }
@@ -148,6 +165,8 @@ impl OpenError {
 struct PendingCall {
     reply: oneshot::Sender<Result<Value, CallError>>,
     events: EventSink,
+    /// An event of this call has arrived, so it did run.
+    ran: bool,
 }
 
 type BoxWriter = Box<dyn AsyncWrite + Unpin + Send>;
@@ -166,6 +185,11 @@ pub struct Session {
     transport: Arc<tokio::sync::Mutex<Option<BoxHandle>>>,
     stream_opener: Option<Arc<dyn crate::content::StreamOpener>>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
+    /// Cancelled once the far side says nothing more, so that nobody goes on writing to it.
+    silent: CancellationToken,
+    /// Why the far side took nothing of what had no answer when it ended.
+    refusal: Arc<Mutex<Option<ErrorBody>>>,
+    last_word_wait: Duration,
     tools_cache: tokio::sync::Mutex<HashMap<String, Effect>>,
 }
 
@@ -363,32 +387,88 @@ impl Session {
             }
         };
 
-        let stdin: Arc<tokio::sync::Mutex<Option<BoxWriter>>> =
-            Arc::new(tokio::sync::Mutex::new(Some(Box::new(writer))));
+        Ok(Session::start(
+            buf_reader,
+            Box::new(writer),
+            handle,
+            stderr,
+            machine,
+            SessionInfo {
+                hello: hello_result,
+                system,
+            },
+            Duration::ZERO,
+        ))
+    }
+
+    /// Opens a session to a far side whose `hello` the transport already knows, so none is sent and
+    /// the first request is the first thing it reads. The caller has made sure that it speaks
+    /// [`PROTOCOL`].
+    ///
+    /// # Panics
+    ///
+    /// If it is called outside of a Tokio runtime.
+    pub fn open_known<R, W>(
+        reader: R,
+        writer: W,
+        handle: Box<dyn TransportHandle>,
+        machine: &str,
+        system: Option<String>,
+        hello: HelloResult,
+    ) -> Session
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let stderr = handle.stderr_tail();
+        Session::start(
+            BufReader::new(reader),
+            Box::new(writer),
+            Some(handle),
+            stderr,
+            machine,
+            SessionInfo { hello, system },
+            LAST_WORD_WAIT,
+        )
+    }
+
+    /// The session itself, once it is known who is at the other end.
+    fn start<R: AsyncBufRead + Unpin + Send + 'static>(
+        reader: R,
+        writer: BoxWriter,
+        handle: Option<BoxHandle>,
+        stderr: Option<Arc<StderrTail>>,
+        machine: &str,
+        info: SessionInfo,
+        last_word_wait: Duration,
+    ) -> Session {
+        let stdin = Arc::new(tokio::sync::Mutex::new(Some(writer)));
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let death_error = Arc::new(Mutex::new(None));
         let stream_opener = handle.as_ref().and_then(|h| h.stream_opener());
         let transport_arc = Arc::new(tokio::sync::Mutex::new(handle));
+        let silent = CancellationToken::new();
+        let refusal = Arc::default();
 
         let reader_handle = tokio::spawn(reader_loop(
-            buf_reader,
+            reader,
             machine.to_owned(),
-            hello_result.version.clone(),
+            info.hello.version.clone(),
             Arc::clone(&stdin),
             Arc::clone(&pending),
             Arc::clone(&alive),
             stderr.clone(),
             Arc::clone(&death_error),
             Arc::clone(&transport_arc),
+            silent.clone(),
+            Arc::clone(&refusal),
+            last_word_wait.max(EXIT_COLLECT_WAIT),
         ));
 
-        Ok(Session {
+        Session {
             machine: machine.to_owned(),
-            info: SessionInfo {
-                hello: hello_result,
-                system,
-            },
+            info,
             stdin,
             pending,
             alive,
@@ -398,8 +478,11 @@ impl Session {
             transport: transport_arc,
             stream_opener,
             reader_task: Mutex::new(Some(reader_handle)),
+            silent,
+            refusal,
+            last_word_wait,
             tools_cache: tokio::sync::Mutex::default(),
-        })
+        }
     }
 
     /// Information reported by the remote node during `hello`.
@@ -638,6 +721,7 @@ impl Session {
                 PendingCall {
                     reply: reply_tx,
                     events,
+                    ran: false,
                 },
             );
         }
@@ -671,7 +755,14 @@ impl Session {
             Some(gate) => gate.frame(encoded.into_bytes()),
             None => Frame::direct(encoded.into_bytes()),
         };
-        match write_line_tracking(writer.as_mut(), &mut frame).await {
+        let status = tokio::select! {
+            biased;
+            status = write_line_tracking(writer.as_mut(), &mut frame) => status,
+            () = self.silent.cancelled() => {
+                WriteStatus::FailedAfterWrite(io::ErrorKind::BrokenPipe.into())
+            }
+        };
+        match status {
             WriteStatus::Written => {
                 drop(stdin_guard);
             }
@@ -685,19 +776,28 @@ impl Session {
                 *stdin_guard = None;
                 self.alive.store(false, Ordering::Release);
                 drop(stdin_guard);
+                let last_word = self.last_word(&mut reply_rx).await;
                 drop(guard);
-                return Err(CallError::NotWritten(
-                    self.write_failure_error(&io_err, false),
-                ));
+                return Err(CallError::NotWritten(match last_word {
+                    Some(Err(CallError::NotWritten(reason))) => reason,
+                    _ => self.write_failure_error(&io_err, false),
+                }));
             }
             WriteStatus::FailedAfterWrite(io_err) => {
                 *stdin_guard = None;
                 self.alive.store(false, Ordering::Release);
                 drop(stdin_guard);
+                let last_word = self.last_word(&mut reply_rx).await;
                 drop(guard);
-                return Err(CallError::LostInFlight(
-                    self.write_failure_error(&io_err, true),
-                ));
+                return match last_word {
+                    Some(Ok(reply)) => Ok(reply),
+                    Some(Err(error @ (CallError::NotWritten(_) | CallError::Remote(_)))) => {
+                        Err(error)
+                    }
+                    _ => Err(CallError::LostInFlight(
+                        self.write_failure_error(&io_err, true),
+                    )),
+                };
             }
         }
 
@@ -738,6 +838,15 @@ impl Session {
         };
         drop(guard);
         outcome
+    }
+
+    /// What the reader still finds out about a request that could not be written.
+    async fn last_word(
+        &self,
+        reply: &mut oneshot::Receiver<Result<Value, CallError>>,
+    ) -> Option<Result<Value, CallError>> {
+        let waited = tokio::time::timeout(self.last_word_wait, reply).await;
+        waited.ok()?.ok()
     }
 
     async fn send_cancel(&self, target_id: &Id) {
@@ -799,6 +908,15 @@ impl Session {
                 .clone()
         {
             return existing;
+        }
+        if !after_write
+            && let Some(reason) = self
+                .refusal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        {
+            return reason;
         }
         let msg = if after_write {
             format!(
@@ -1116,6 +1234,9 @@ async fn reader_loop<R: AsyncBufRead + Unpin>(
     stderr: Option<Arc<StderrTail>>,
     death_error: Arc<Mutex<Option<ErrorBody>>>,
     transport: Arc<tokio::sync::Mutex<Option<BoxHandle>>>,
+    silent: CancellationToken,
+    refusal: Arc<Mutex<Option<ErrorBody>>>,
+    exit_wait: Duration,
 ) {
     enum ReaderEnd {
         Eof,
@@ -1139,11 +1260,13 @@ async fn reader_loop<R: AsyncBufRead + Unpin>(
     };
 
     alive.store(false, Ordering::Release);
+    silent.cancel();
     {
         let mut guard = stdin.lock().await;
         guard.take();
     }
 
+    let mut nothing_ran = None;
     let err = match ended {
         ReaderEnd::TooLong => {
             let trimmed_ver = remote_version.trim();
@@ -1180,7 +1303,9 @@ async fn reader_loop<R: AsyncBufRead + Unpin>(
             let (exit_code, stderr_text) = {
                 let mut handle_guard = transport.lock().await;
                 if let Some(h) = handle_guard.as_mut() {
-                    h.collect_exit_info(EXIT_COLLECT_WAIT).await
+                    let exit = h.collect_exit_info(exit_wait).await;
+                    nothing_ran = h.nothing_ran();
+                    exit
                 } else {
                     let text = stderr.as_ref().map_or_else(String::new, |s| s.text());
                     (None, text)
@@ -1210,9 +1335,15 @@ async fn reader_loop<R: AsyncBufRead + Unpin>(
         }
     };
 
+    // The reason is the peer's word; like a reply, it says nothing that only this device may say.
+    let nothing_ran = nothing_ran.map(|err| crate::strip_remote_sent(err).with_machine(&machine));
     *death_error
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(err.clone());
+    refusal
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone_from(&nothing_ran);
 
     let stranded: Vec<PendingCall> = {
         let mut map = pending
@@ -1221,7 +1352,11 @@ async fn reader_loop<R: AsyncBufRead + Unpin>(
         map.drain().map(|(_, call)| call).collect()
     };
     for call in stranded {
-        let _ = call.reply.send(Err(CallError::LostInFlight(err.clone())));
+        let error = match &nothing_ran {
+            Some(err) if !call.ran => CallError::NotWritten(err.clone()),
+            _ => CallError::LostInFlight(err.clone()),
+        };
+        let _ = call.reply.send(Err(error));
     }
 }
 
@@ -1241,10 +1376,13 @@ fn dispatch_incoming(
             && let Ok(event) = serde_json::from_value::<EventParams>(notification.params)
         {
             let sink = {
-                let map = pending
+                let mut map = pending
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                map.get(&event.id).map(|entry| entry.events.clone())
+                map.get_mut(&event.id).map(|entry| {
+                    entry.ran = true;
+                    entry.events.clone()
+                })
             };
             if let Some(sink) = sink {
                 sink.emit_event(Event {

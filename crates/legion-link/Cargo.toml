@@ -38,6 +38,7 @@ tokio-util.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+legion-wire.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 
@@ -45,6 +46,10 @@ tokio = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thr
 name = "link"
 path = "examples/link.rs"
 required-features = ["ssh"]
+
+[[test]]
+name = "session_seam"
+path = "tests/session_seam.rs"
 
 [[test]]
 name = "resume"
