@@ -396,6 +396,11 @@ browserTest(
       // The machine is still waking, so nothing asks whether to wake it.
       await page.getByRole('button', { name: 'Run', exact: true }).click();
       await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
+      await sheet.getByRole('button', { name: 'Stop waiting' }).click();
+      await sheet.waitFor({ state: 'hidden' });
+      await page.evaluate(() => { window.location.hash = '#/files'; });
+      await page.locator('main .row', { hasText: 'laptop' }).last().click();
+      await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
 
       await ctx.close();
     }

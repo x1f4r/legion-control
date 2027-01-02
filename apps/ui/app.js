@@ -2078,6 +2078,8 @@ function App() {
         // What waited runs right after this, and the refresh starts from here: neither may still find it off.
         snapshotRef.current = next;
         setSnapshot(next);
+        // The screen that opens now would ask what it can do before this was forgotten, and then again.
+        capsStore.syncMachineMeta(machineName, { reachable: true });
         refreshFleet(nodeInfoRef.current, { forceOffline: true });
       },
       onBackgroundComplete({ machine, kind }) {
@@ -2089,7 +2091,7 @@ function App() {
       },
     });
     return ctrl;
-  }, [link, markWakeSent, refreshFleet, showToast]);
+  }, [link, capsStore, markWakeSent, refreshFleet, showToast]);
 
   wakeControllerRef.current = wakeController;
 
@@ -2232,6 +2234,7 @@ function App() {
             if (targetMachine && !targetMachine.reachable && mayWake(targetMachine, allowedSetRef.current)) {
               wakeControllerRef.current?.ensureAwake(targetMachine, {
                 kind: 'files',
+                immediate: wakePendingRef.current.has(targetMachine.name),
                 label: target && target !== '~' ? `open ${folderDisplayName(target)}` : 'open its files',
                 onContinue: () => pushDirect(href),
               });
