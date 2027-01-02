@@ -659,6 +659,7 @@ fn review5_s_and_s7_honest_status_never_falsely_up_to_date() {
             modified_by: "pi".to_string(),
             seq,
             recent_hashes: Vec::new(),
+            edits: Vec::new(),
             conflict_of: None,
             conflict_dismissed: false,
         };
@@ -688,6 +689,7 @@ fn review5_s_and_s7_honest_status_never_falsely_up_to_date() {
         modified_by: "laptop".to_string(),
         seq: relay_seq,
         recent_hashes: Vec::new(),
+        edits: Vec::new(),
         conflict_of: None,
         conflict_dismissed: false,
     };
