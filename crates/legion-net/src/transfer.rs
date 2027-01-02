@@ -3018,21 +3018,18 @@ impl Transfer<'_> {
         if caseless {
             conflicts.extend(hold_back_case_collisions(&mut plan, &listed, &to.machine));
         }
-        self.check_source_is_kept(
-            &Tree {
-                end: from,
-                stat: source_stat,
-                listing: &source,
-            },
-            &Tree {
-                end: to,
-                stat: &there,
-                listing: &dest,
-            },
-            &plan,
-            args,
-        )
-        .await?;
+        let from_tree = Tree {
+            end: from,
+            stat: source_stat,
+            listing: &source,
+        };
+        let to_tree = Tree {
+            end: to,
+            stat: &there,
+            listing: &dest,
+        };
+        self.check_source_is_kept(&from_tree, &to_tree, &plan, args)
+            .await?;
         // The ways the caller named may lead through a link that gives way to an entry of its name
         // at the destination, or that a move takes from the source, and then lead to another folder.
         // So where there may be one, also one that is not listed, both folders are gone by where they
@@ -3051,15 +3048,10 @@ impl Transfer<'_> {
             real.map(|path| end.with_path(path.clone()))
         };
         let (real_from, real_to) = (really(from, source_stat), really(to, &there));
-        // What a copy deletes at the destination, or a link it replaces there, may be on a way. What
-        // was skipped may be a link, too.
-        let links = dest.entries.iter().filter(|e| e.kind == EntryKind::Symlink);
-        let links: HashSet<&str> = (links.map(|entry| entry.path.as_str()))
-            .chain(dest.skipped.iter().map(|entry| entry.path.as_str()))
-            .collect();
+        // What a copy deletes at the destination, or a link it replaces there, may be on a way.
         let takes = !plan.delete.is_empty()
             || (if_exists == IfExists::Replace
-                && plan.send.iter().any(|path| links.contains(path.as_str())));
+                && may_replace_link(&from_tree, &to_tree, &plan, &args.exclude));
         // A node from before the releases does not say where a folder is. Copies go on with it.
         let unknown = |real: &Option<End>, stat: &StatReply| {
             real.is_none() && (args.move_source || (takes && stat.resolved_path.is_some()))
@@ -4208,31 +4200,10 @@ fn lost_from_source(
         let mut folders = to.folders();
         way.is_empty() || folders.any(|folder| fold_names(folder, names) == *way)
     });
-    // A folder without a letter in its names does not tell, and then the one it is in does.
-    let case = |stat: &StatReply| stat.case_insensitive.or(stat.parent_case_insensitive);
-    let names = names_at(
-        [case(from.stat), case(to.stat)],
-        [from.stat.unicode_normalizing, to.stat.unicode_normalizing],
-    );
+    let names = names_in_both(from, to);
     let there = to.holds(names);
-    let skipped: HashSet<String> = to.skipped().map(|path| fold_names(path, names)).collect();
-    let folded: Vec<String> = exclude
-        .iter()
-        .map(|pattern| fold_names(pattern, names))
-        .collect();
-    // A pattern such as `[Z-a]` is none any more when it is folded, and may hide anything.
-    let excluded = ExcludeMatcher::compile(&folded).ok();
-    let may_hide = |path: &str| {
-        blind
-            || skipped.contains(NOT_ALL_NAMED)
-            || path
-                .match_indices('/')
-                .any(|(at, _)| skipped.contains(&path[..at]))
-            || excluded
-                .as_ref()
-                .is_none_or(|excluded| excluded.leaves_out(path, false))
-            || path.split('/').any(legion_xfer::is_legion_internal_name)
-    };
+    let unlisted = Unlisted::of(to, exclude, names);
+    let may_hide = |path: &str| blind || unlisted.may_hold(path);
     // A folder only adds to what is there, unless the plan removes something for it.
     let folders: HashSet<&str> = from.folders().collect();
     let sent = plan
@@ -4261,6 +4232,69 @@ fn lost_from_source(
         unseen,
         because,
     }))
+}
+
+/// Whether the plan may replace a link at the destination: one that is listed, or one that may be
+/// there without being listed.
+fn may_replace_link(from: &Tree<'_>, to: &Tree<'_>, plan: &Plan, exclude: &[String]) -> bool {
+    let names = names_in_both(from, to);
+    let unlisted = Unlisted::of(to, exclude, names);
+    let entries = || to.listing.entries.iter();
+    let listed: HashSet<&str> = entries().map(|entry| entry.path.as_str()).collect();
+    let links: HashSet<String> = entries()
+        .filter(|entry| entry.kind == EntryKind::Symlink)
+        .map(|entry| fold_names(&entry.path, names))
+        .collect();
+    plan.send.iter().any(|path| {
+        let folded = fold_names(path, names);
+        links.contains(&folded) || (!listed.contains(path.as_str()) && unlisted.may_hold(&folded))
+    })
+}
+
+/// What may be in a tree although its listing does not name it.
+struct Unlisted {
+    skipped: HashSet<String>,
+    /// None when what is left out cannot be told.
+    excluded: Option<ExcludeMatcher>,
+}
+
+impl Unlisted {
+    fn of(tree: &Tree<'_>, exclude: &[String], names: FsNameBehavior) -> Self {
+        let folded: Vec<String> = exclude
+            .iter()
+            .map(|pattern| fold_names(pattern, names))
+            .collect();
+        Self {
+            skipped: tree.skipped().map(|path| fold_names(path, names)).collect(),
+            // A pattern such as `[Z-a]` is none any more when it is folded, and may hide anything.
+            excluded: ExcludeMatcher::compile(&folded).ok(),
+        }
+    }
+
+    /// Whether `path`, in folded names, may be there: skipped itself or in a folder that was, not
+    /// named by a list that was cut short, or left out in silence.
+    fn may_hold(&self, path: &str) -> bool {
+        self.skipped.contains(NOT_ALL_NAMED)
+            || self.skipped.contains(path)
+            || path
+                .match_indices('/')
+                .any(|(at, _)| self.skipped.contains(&path[..at]))
+            || self
+                .excluded
+                .as_ref()
+                .is_none_or(|excluded| excluded.leaves_out(path, false))
+            || path.split('/').any(legion_xfer::is_legion_internal_name)
+    }
+}
+
+/// Which names may be one in either tree. A folder without a letter in its names does not tell, and
+/// then the one it is in does.
+fn names_in_both(from: &Tree<'_>, to: &Tree<'_>) -> FsNameBehavior {
+    let case = |stat: &StatReply| stat.case_insensitive.or(stat.parent_case_insensitive);
+    names_at(
+        [case(from.stat), case(to.stat)],
+        [from.stat.unicode_normalizing, to.stat.unicode_normalizing],
+    )
 }
 
 /// Which names may be one, by what each folder asked says of letter case and of Unicode forms. One
@@ -6675,6 +6709,23 @@ mod tests {
         exclude: &[&str],
         folds: Option<bool>,
     ) -> Option<(Vec<String>, bool)> {
+        let lost = |from: &Tree<'_>, to: &Tree<'_>, plan: &Plan, exclude: &[String]| {
+            lost_from_source(from, to, plan, true, exclude).unwrap()
+        };
+        planned(from, sent, there, skipped, exclude, folds, lost)
+            .map(|lost| (lost.paths, lost.unseen))
+    }
+
+    /// What `say` says of that copy. Of the names `there`, one that ends in `@` is a link.
+    fn planned<T>(
+        from: &str,
+        sent: &str,
+        there: &[&str],
+        skipped: &[&str],
+        exclude: &[&str],
+        folds: Option<bool>,
+        say: impl Fn(&Tree<'_>, &Tree<'_>, &Plan, &[String]) -> T,
+    ) -> T {
         let entry = |path: &str, kind| Entry {
             path: path.to_owned(),
             kind,
@@ -6698,7 +6749,10 @@ mod tests {
         let dest = Manifest {
             entries: there
                 .iter()
-                .map(|path| entry(path, EntryKind::Dir))
+                .map(|path| match path.strip_suffix('@') {
+                    Some(link) => entry(link, EntryKind::Symlink),
+                    None => entry(path, EntryKind::Dir),
+                })
                 .collect(),
             skipped: skipped.iter().map(skip).collect(),
             ..Manifest::default()
@@ -6723,15 +6777,38 @@ mod tests {
             listing,
         };
         let exclude: Vec<String> = exclude.iter().map(|text| (*text).to_owned()).collect();
-        lost_from_source(
-            &side(&from, &source),
-            &side(&to, &dest),
-            &plan,
-            true,
-            &exclude,
-        )
-        .unwrap()
-        .map(|lost| (lost.paths, lost.unseen))
+        say(&side(&from, &source), &side(&to, &dest), &plan, &exclude)
+    }
+
+    #[test]
+    fn a_link_that_may_give_way_is_found_also_where_it_is_not_listed() {
+        let exact = Some(false);
+        let replaced = |sent, there: &[&str], skipped: &[&str], exclude: &[&str], folds| {
+            planned("/s", sent, there, skipped, exclude, folds, may_replace_link)
+        };
+        assert!(replaced("z", &["z@"], &[], &[], exact));
+        assert!(replaced("z/", &["z@"], &[], &[], exact));
+        assert!(!replaced("z", &["y@"], &[], &[], exact));
+        assert!(!replaced("z", &[], &[], &["y"], exact));
+        // Skipped itself, in a folder that was, or in a list that does not name them all.
+        assert!(replaced("z", &[], &["z"], &[], exact));
+        assert!(replaced("d/z", &["d"], &["d"], &[], exact));
+        assert!(replaced("z", &[], &["a", NOT_ALL_NAMED], &[], exact));
+        assert!(!replaced("z", &[], &["a"], &[], exact));
+        // What is listed as something else is no link, whatever else was skipped.
+        assert!(!replaced("z", &["z"], &[NOT_ALL_NAMED], &[], exact));
+        // Listed or left out in other letters, where those do not count.
+        for folds in [None, Some(true)] {
+            assert!(replaced("z", &["Z@"], &[], &[], folds), "{folds:?}");
+            assert!(replaced("z", &[], &[], &["Z"], folds), "{folds:?}");
+            assert!(
+                replaced("caf\u{e9}", &[], &[], &["cafe\u{301}"], folds),
+                "{folds:?}"
+            );
+            assert!(!replaced("z", &[], &[], &["y"], folds), "{folds:?}");
+        }
+        assert!(!replaced("z", &["Z@"], &[], &[], exact));
+        assert!(!replaced("z", &[], &[], &["Z"], exact));
     }
 
     #[test]

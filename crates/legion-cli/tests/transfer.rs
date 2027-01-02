@@ -1998,10 +1998,17 @@ fn a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost() {
         fs::remove_file(root.join("p\u{fffd}/self")).unwrap();
         let itself = std::ffi::OsStr::from_bytes(b"odd\xff/..");
         std::os::unix::fs::symlink(itself, root.join("p\u{fffd}/self")).unwrap();
-        let args = json!({"from": "~/self/s", "to": "~/self/alias"});
-        let error = refused(&rpc.transfer(args));
-        let message = error["message"].as_str().unwrap();
-        assert!(message.contains("cannot be written as text"), "{error}");
+        // Also when so many cannot be that the listing does not name it.
+        for others in [0, 2000] {
+            for n in 0..others {
+                let name = format!("p\u{fffd}/a{n:0200}");
+                std::os::unix::fs::symlink(itself, root.join(name)).unwrap();
+            }
+            let args = json!({"from": "~/self/s", "to": "~/self/alias"});
+            let error = refused(&rpc.transfer(args));
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("cannot be written as text"), "{error}");
+        }
     }
 
     // Into a new folder inside itself, where nothing is that a pattern in other letters could hide,
