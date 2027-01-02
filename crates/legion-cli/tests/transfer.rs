@@ -784,7 +784,8 @@ fn helper(args: &[String]) -> ExitCode {
             common::stream_before_blocks(command)
         }
         // Simulates an older v1 peer (before stream capabilities) by stripping `capabilities` from
-        // the greeting line while forwarding everything else unchanged.
+        // the greeting line, and the real path from the answer after it, while forwarding everything
+        // else unchanged.
         "legacy-v1" if subcommand == "stream" => {
             let mut child = command
                 .stdin(Stdio::piped())
@@ -812,6 +813,16 @@ fn helper(args: &[String]) -> ExitCode {
                 }
                 stdout.flush().unwrap();
             }
+            let mut answer = Vec::new();
+            child_out.read_until(b'\n', &mut answer).unwrap();
+            if let Ok(mut stat) = serde_json::from_slice::<Value>(&answer)
+                && let Some(obj) = stat.as_object_mut()
+                && obj.remove("resolved_path").is_some()
+            {
+                answer = format!("{stat}\n").into_bytes();
+            }
+            stdout.write_all(&answer).unwrap();
+            stdout.flush().unwrap();
             let _ = std::io::copy(&mut child_out, &mut stdout);
             stdout.flush().unwrap();
             exit_of(child.wait().unwrap())
@@ -1982,6 +1993,15 @@ fn a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost() {
         }
         let arrived = fs::read_to_string(root.join("p\u{fffd}/new")).unwrap();
         assert!(arrived.contains("exclude"), "{arrived}");
+        // A link that cannot be listed gives way like any other.
+        use std::os::unix::ffi::OsStrExt;
+        fs::remove_file(root.join("p\u{fffd}/self")).unwrap();
+        let itself = std::ffi::OsStr::from_bytes(b"odd\xff/..");
+        std::os::unix::fs::symlink(itself, root.join("p\u{fffd}/self")).unwrap();
+        let args = json!({"from": "~/self/s", "to": "~/self/alias"});
+        let error = refused(&rpc.transfer(args));
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("cannot be written as text"), "{error}");
     }
 
     // Into a new folder inside itself, where nothing is that a pattern in other letters could hide,
@@ -5610,6 +5630,19 @@ fn older_v1_peer_copies_work_and_new_features_are_refused() {
         fs::read(old_pi.home().join("plain_dir/a.txt")).unwrap(),
         b"tree-a"
     );
+
+    // Also where a link goes, though the peer does not say where its folders really are.
+    #[cfg(unix)]
+    for (from, to, target) in [
+        ("~/plain_dir", "old_pi:~/with_link", &old_pi),
+        ("old_pi:~/plain_dir", "~/with_link", &laptop),
+    ] {
+        let there = target.home().join("with_link");
+        fs::create_dir(&there).unwrap();
+        std::os::unix::fs::symlink("nowhere", there.join("link")).unwrap();
+        ok(&laptop_rpc.transfer(json!({"from": from, "to": to, "delete": true})));
+        assert_eq!(names_in(&there), ["a.txt"], "{to}");
+    }
 
     // 2. Every `if_exists` mode other than `replace` is refused with `unsupported`, naming `old_pi`.
     fs::write(laptop.home().join("updated.txt"), b"new-body").unwrap();

@@ -3051,18 +3051,23 @@ impl Transfer<'_> {
             real.map(|path| end.with_path(path.clone()))
         };
         let (real_from, real_to) = (really(from, source_stat), really(to, &there));
-        // What a copy deletes at the destination, or a link it replaces there, may be on a way.
+        // What a copy deletes at the destination, or a link it replaces there, may be on a way. What
+        // was skipped may be a link, too.
+        let links = dest.entries.iter().filter(|e| e.kind == EntryKind::Symlink);
+        let links: HashSet<&str> = (links.map(|entry| entry.path.as_str()))
+            .chain(dest.skipped.iter().map(|entry| entry.path.as_str()))
+            .collect();
         let takes = !plan.delete.is_empty()
             || (if_exists == IfExists::Replace
-                && plan.send.iter().any(|path| {
-                    let there = dest_listed.get(path.as_str());
-                    there.is_some_and(|entry| entry.kind == EntryKind::Symlink)
-                }));
-        if (args.move_source || takes)
-            && ways_may_change
-            && let Some(end) = [(from, &real_from), (to, &real_to)]
+                && plan.send.iter().any(|path| links.contains(path.as_str())));
+        // A node from before the releases does not say where a folder is. Copies go on with it.
+        let unknown = |real: &Option<End>, stat: &StatReply| {
+            real.is_none() && (args.move_source || (takes && stat.resolved_path.is_some()))
+        };
+        if ways_may_change
+            && let Some((end, ..)) = [(from, &real_from, source_stat), (to, &real_to, &there)]
                 .iter()
-                .find_map(|(end, real)| real.is_none().then_some(end))
+                .find(|(_, real, stat)| unknown(real, stat))
         {
             return Err(ErrorBody::new(
                 ErrorCode::InvalidArgs,
