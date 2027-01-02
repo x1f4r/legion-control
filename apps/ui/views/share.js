@@ -293,6 +293,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     dir,
     deviceNoun,
     ownFiles: Boolean(share.ownFiles),
+    mustStayOpen: Boolean(share.mustStayOpen),
     technical,
     role: targetWhoami?.role || '',
     firstName,

@@ -440,6 +440,12 @@ test('sending strings: preparing, sending, waiting, notifications off', () => {
   const quiet = shareView({ ...base, kind: 'sending' }, { machine: 'tower', notifications: false });
   assert.equal(quiet.detail, 'You can leave. Progress is in Activity.');
 
+  // Where nothing is sent without Legion, nobody is told to leave.
+  for (const preparing of [true, false]) {
+    const held = shareView({ ...base, kind: 'sending', preparing }, { machine: 'tower', mustStayOpen: true });
+    assert.equal(held.detail, 'Keep Legion open until it is sent.');
+  }
+
   const stopping = shareView({ ...base, kind: 'sending', stopping: true }, { machine: 'tower' });
   assert.deepEqual([stopping.title, stopping.detail, stopping.bar[0].disabled], ['Stopping', '', true]);
 });
