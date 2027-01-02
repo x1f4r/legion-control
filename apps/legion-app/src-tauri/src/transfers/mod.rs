@@ -11943,7 +11943,7 @@ mod tests {
     async fn updater_close_path_tears_down_relayed_stream_and_resumes_or_verifies_relayed_uploads_on_restart()
      {
         use crate::backend::NodeRouteIdentity;
-        use crate::content::{AppContentServer, ContentMountMode};
+        use crate::content::AppContentServer;
         use legion_content::TicketConfig;
         use legion_link::proto::{
             ErrorBody, ErrorCode as ProtoCode, HelloResult, PROTOCOL, Response as ProtoResp,
@@ -12454,7 +12454,6 @@ mod tests {
         // concurrently, then invoke the updater's real close path (`quiesce_for_update_exit`).
         let content_a = Arc::new(AppContentServer::with_config(
             Arc::clone(&backend),
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],
@@ -12623,7 +12622,6 @@ mod tests {
 
         let content_b = Arc::new(AppContentServer::with_config(
             Arc::clone(&backend),
-            ContentMountMode::Loopback,
             TicketConfig::default(),
             Duration::from_secs(30),
             vec!["http://tauri.localhost".to_owned()],

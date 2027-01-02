@@ -340,8 +340,8 @@ optimisation. Once a week, and when started by hand, everything runs and is pack
 - **Android:** builds the universal debug APK (`x86_64`, and `arm64-v8a` where a phone's build is at
   stake), boots an x86_64 Android
   emulator under KVM, installs and launches the APK against a throwaway loopback SSH node, waits for
-  `legion-app: interface ready` and `legion-app: media check ok` (PNG + WebM decoded through the
-  `legion-content` custom scheme) in `adb logcat`, captures dark and light screenshots, and uploads
+  `legion-app: interface ready` and `legion-app: media check ok` (PNG + WebM decoded through
+  content addresses) in `adb logcat`, captures dark and light screenshots, and uploads
   the APK and screenshots.
 - **iOS and iPadOS:** builds the `aarch64-sim` `.app`, boots a current iPhone simulator (in pull
   requests), a current iPad simulator (on `main`, unless the pull request tried no iPhone) or both
