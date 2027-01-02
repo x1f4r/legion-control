@@ -284,10 +284,12 @@ function MachineForm({ form, taken, mayAdd, locked, onRemove, onClose, onSave, o
 
 /**
  * How far each new machine got since it was added: `{ phase, version, note, problems, error, tried, unasked }`
- * by name, and whose sheet is `open`. It goes on when that one is closed.
+ * by name. It goes on when its sheet is closed.
  */
 const joins = keepState();
 const HERE = 'joins';
+/** The machine whose sheet is open. */
+let openJoin = null;
 const isJoining = (state) => state?.phase === 'ping' || state?.phase === 'install';
 
 function joinTitle(name, { phase, tried, unasked, error }) {
@@ -301,7 +303,7 @@ function joinTitle(name, { phase, tried, unasked, error }) {
 
 function putJoin(name, state) {
   joins.patch(HERE, { [name]: state });
-  if (!state || isJoining(state) || joins.get(HERE).open === name) return;
+  if (!state || isJoining(state) || openJoin === name) return;
   say(`${joinTitle(name, state)}.`, state.error);
 }
 
@@ -335,11 +337,11 @@ async function installOn(link, node, name) {
 function JoinSheet({ name, state = { phase: 'ping' }, link, node, mayInstall, maySync, onClose }) {
   const ping = () => pingNew(link, node, name);
   useLayoutEffect(() => {
-    joins.patch(HERE, { open: name });
+    openJoin = name;
     if (!joins.get(HERE)[name]) ping();
     return () => {
-      const isOver = !isJoining(joins.get(HERE)[name]);
-      joins.patch(HERE, { open: null, ...(isOver ? { [name]: undefined } : {}) });
+      openJoin = null;
+      if (!isJoining(joins.get(HERE)[name])) joins.patch(HERE, { [name]: undefined });
     };
   }, []);
 
