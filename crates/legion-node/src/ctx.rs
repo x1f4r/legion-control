@@ -126,7 +126,11 @@ impl NodeCtx {
     pub(crate) fn still(&self, who: &Pinned) -> bool {
         if who.local().is_some() {
             true
-        } else if who.guest().is_some() {
+        } else if let Some(guest) = who.guest() {
+            // What a stolen machine or phone has made ends with it.
+            if self.book.stolen(&guest.by) {
+                return false;
+            }
             // His right ends also with the service, so both files count. One that cannot be read
             // gives nobody a right.
             let config = self.node.config();
