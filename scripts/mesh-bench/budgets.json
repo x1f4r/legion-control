@@ -1,0 +1,42 @@
+{
+  "about": "Section 21 of the design of the mesh, as far as the bench can measure it. compare.py holds results against it; README.md says what each field means and how the cases measure.",
+  "budgets": [
+    {"case": "mesh-call", "profile": ["lan", "wan", "far"], "metric": "open", "unit": "ms", "stat": "p50", "round_trips": 1, "plus": 15, "why": "legion meta.version on=tower on an open connection, from a new process"},
+    {"case": "mesh-call", "profile": ["lan", "wan", "far"], "metric": "first", "unit": "ms", "stat": "p50", "round_trips": 4, "plus": 30, "why": "the first call to a machine"},
+    {"case": "mesh-terminal", "profile": ["lan", "wan", "far"], "metric": "echo", "unit": "ms", "stat": "p50", "round_trips": 1, "plus": 2, "why": "from a key to its echo"},
+    {"case": "mesh-terminal", "profile": ["wan", "far"], "metric": "attach", "unit": "ms", "stat": "p50", "round_trips": 2, "why": "the current screen of a session"},
+    {"case": "mesh-terminal", "profile": ["wan", "far"], "metric": "attach-in", "unit": "B", "stat": "p50", "max": 6600, "why": "about 6 KB for a full coloured screen of 200 by 50"},
+    {"case": "mesh-ctrl-c", "profile": "dsl", "metric": "prompt", "unit": "ms", "stat": "p95", "max": 250, "runs": 100, "why": "from Ctrl-C to the prompt while `yes` runs"},
+    {"case": "mesh-ctrl-c", "profile": "dsl", "metric": "prompt-beside-copy", "unit": "ms", "stat": "p95", "max": 250, "runs": 100, "why": "the same while a file is copied"},
+    {"case": "beside", "profile": ["lan", "dsl", "far"], "metric": "call-exec", "unit": "ms", "stat": "p50", "round_trips": 1, "plus": 50, "why": "a call beside an endless output of a program"},
+    {"case": "beside", "profile": ["lan", "dsl", "far"], "metric": "call-hold", "unit": "ms", "stat": "p50", "round_trips": 1, "plus": 50, "why": "a call beside a folder that is copied through a program"},
+    {"case": "beside", "profile": ["lan", "dsl", "far"], "metric": "call-copy", "unit": "ms", "stat": "p50", "round_trips": 1, "plus": 50, "why": "a call beside a file that is copied"},
+    {"case": "beside", "profile": ["lan", "dsl", "far"], "metric": "transfer", "unit": "ms", "stat": "p50", "times": 3.33, "of": {"case": "beside", "metric": "transfer-alone"}, "why": "a transfer beside another one gets at least 30 % of the line"},
+    {"case": "mesh-back", "profile": ["move", "sleep"], "metric": "terminal", "unit": "ms", "stat": "max", "max": 3000, "why": "a terminal goes on once the network is up again"},
+    {"case": "mesh-back", "profile": ["move", "sleep"], "metric": "pipe", "unit": "ms", "stat": "max", "max": 5000, "why": "a pipe goes on once the network is up again"},
+    {"case": "mesh-exec", "profile": ["dsl", "far"], "metric": "output", "unit": "ms", "stat": "p50", "times": 1.25, "of": {"case": "mesh-exec", "metric": "copy-down"}, "why": "100 MB from a program at 80 % of the rate of a copy"},
+    {"case": "mesh-exec", "profile": ["dsl", "far"], "metric": "input", "unit": "ms", "stat": "p50", "times": 1.25, "of": {"case": "mesh-exec", "metric": "copy-up"}, "why": "100 MB into a program, the same way"},
+    {"case": "mesh-udp", "profile": ["lan", "wan", "loss"], "metric": "down-lost", "unit": "%", "stat": "max", "times": 1.05, "of": {"case": "udp", "metric": "down-lost"}, "why": "20 Mbit/s for 5 minutes lose what the line loses, give or take the chance"},
+    {"case": "mesh-udp", "profile": ["lan", "wan", "loss"], "metric": "up-lost", "unit": "%", "stat": "max", "times": 1.05, "of": {"case": "udp", "metric": "up-lost"}, "why": "the same the other way"},
+    {"case": "mesh-udp", "profile": ["lan", "wan", "loss"], "metric": "down-delay-p99", "unit": "ms", "stat": "max", "times": 1, "plus": 10, "of": {"case": "udp", "metric": "down-delay-p99"}, "why": "99 % of the packets are at most 10 ms later than plain ones"},
+    {"case": "mesh-udp", "profile": ["lan", "wan", "loss"], "metric": "up-delay-p99", "unit": "ms", "stat": "max", "times": 1, "plus": 10, "of": {"case": "udp", "metric": "up-delay-p99"}, "why": "the same the other way"},
+    {"case": "wakeups", "profile": "wan", "metric": "mesh-voluntary", "unit": "1/min", "stat": "p50", "times": 1, "of": {"case": "wakeups", "metric": "tailscaled-voluntary"}, "why": "guard and node wake up less often than Tailscale on the same host at the same time"},
+    {"case": "mesh-idle", "profile": "wan", "metric": "closed", "unit": "s", "stat": "max", "max": 121, "why": "no connection to a machine after two minutes without use; a second for the goodbye"},
+    {"case": "mesh-bytes", "profile": "lan", "metric": "sys-info-in", "unit": "B", "stat": "p50", "max": 600, "why": "the reply of sys.info"},
+    {"case": "mesh-bytes", "profile": "lan", "metric": "listing-in", "unit": "B", "stat": "p50", "max": 40000, "why": "a folder of 2,000 entries"},
+    {"case": "mesh-copy", "profile": "lan", "metric": "tiny-out", "unit": "B", "stat": "p50", "max": 900000, "why": "10,000 tiny files"},
+    {"case": "mesh-copy", "profile": "lan", "metric": "tiny-in", "unit": "B", "stat": "p50", "max": 1000, "why": "the reply to that"},
+    {"case": "mesh-copy", "profile": "lan", "metric": "tree", "unit": "ms", "stat": "p50", "max": 700, "why": "24 MB of source code at 100 Mbit/s"},
+    {"case": "mesh-copy", "profile": "lan", "metric": "video-growth", "unit": "%", "stat": "p50", "max": 1, "why": "a file that does not compress"},
+    {"case": "mesh-copy", "profile": ["lan", "wan", "dsl", "far", "loss"], "metric": "big", "unit": "ms", "stat": "p50", "times": 1.02, "of": {"case": "tar", "metric": "big"}, "why": "a big file is as fast as through ssh; 2 % is what two runs differ by"}
+  ],
+  "elsewhere": [
+    {"budget": "a restart of the node takes less than 2 s on a local network", "measured_by": "acceptance on real machines"},
+    {"budget": "guard and node use at most 30 MB when idle, a holder 5 MB and 4 MB of scrollback", "measured_by": "legion node status"},
+    {"budget": "at most 0.1 % of a CPU when idle", "measured_by": "the case wakeups with TIME=3600, as mesh-cpu"},
+    {"budget": "at most 2 MB a day for the link to the relay", "measured_by": "a sample of 24 hours"},
+    {"budget": "a request of 100 bytes grows by at most 5", "measured_by": "unit test"},
+    {"budget": "the list of tools once for each version", "measured_by": "unit test"},
+    {"budget": "an update is at most 11 MB", "measured_by": "acceptance on real machines"}
+  ]
+}
