@@ -28,6 +28,13 @@ const FOR_OTHER = ['svc.restart', 'svc.start', 'svc.stop'];
 const seen = new Map();
 /** The filter and the open log: a phone that is turned builds this screen anew. */
 const view = keepState();
+/**
+ * What happens on each machine: `{ busy, failure, listError, answer }`. `answer` is what a search
+ * brought, `{ needle, services }` or `{ needle, error }`.
+ */
+const works = keepState();
+/** The newest reading of each machine. What an earlier one still brings is older and dropped. */
+const reading = new Map();
 
 const keyOf = (svc) => `${svc.scope}:${svc.name}`;
 
@@ -42,6 +49,46 @@ export function orderServices(services, known = []) {
     .map((svc, i) => ({ svc, i, rank: rank(svc) }))
     .sort((a, b) => a.rank - b.rank || a.i - b.i)
     .map((entry) => entry.svc);
+}
+
+/** Every row is a service; only who reads unit names needs the ending. */
+const nameOf = (svc, technical) => (technical ? svc.name : svc.name.replace(/\.service$/, ''));
+
+async function load(link, on) {
+  const turn = Symbol(on);
+  reading.set(on, turn);
+  let listError = null;
+  try {
+    const res = await link.call('svc.list', { limit: LIST_LIMIT }, { on });
+    if (reading.get(on) !== turn) return;
+    const services = Array.isArray(res?.services) ? res.services : [];
+    seen.set(on, { services: orderServices(services, seen.get(on)?.services), truncated: Boolean(res?.truncated) });
+  } catch (error) {
+    listError = error;
+  }
+  if (reading.get(on) === turn) works.patch(on, { listError });
+}
+
+/** Starts, restarts or stops a service. It goes on when its screen is left. */
+async function act({ link, on, technical, tool, svc }) {
+  if (works.get(on).busy) return;
+  const key = keyOf(svc);
+  works.patch(on, { busy: { key, tool }, failure: null });
+  try {
+    const updated = await link.call(tool, { name: svc.name, scope: svc.scope }, { on });
+    const merge = (held) =>
+      held?.services
+        ? { ...held, services: held.services.map((s) => (keyOf(s) === key ? { ...s, state: updated?.state || s.state } : s)) }
+        : held;
+    if (seen.has(on)) seen.set(on, merge(seen.get(on)));
+    works.patch(on, { answer: merge(works.get(on).answer) });
+  } catch (error) {
+    if (works.watched(on)) works.patch(on, { failure: { key, error } });
+    else sayLate(`Could not ${ACTIONS[tool].label.toLowerCase()} ${nameOf(svc, technical)} on ${on}.`, error);
+  }
+  // Also after a failure: a restart that failed can leave it stopped.
+  await load(link, on);
+  works.patch(on, { busy: null });
 }
 
 function ServiceLog({ machine, service, link, reloadRef }) {
@@ -79,46 +126,23 @@ function ServiceLog({ machine, service, link, reloadRef }) {
 }
 
 export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRefresh = null }) {
-  const [list, setList] = useState(() => seen.get(machine.name) || null);
-  const [answer, setAnswer] = useState(null); // what a search brought: { needle, services } or { needle, error }
   const { filter = '', openKey = null } = view.use(machine.name);
   const setOpenKey = (key) => view.patch(machine.name, { openKey: key });
-  const [busy, setBusy] = useState(null);
-  // Apart from each other: a list that loaded says nothing about the action that failed on a row.
-  const [failure, setFailure] = useState(null);
-  const [listError, setListError] = useState(null);
+  const on = machine.name;
+  // Failures apart from each other: a list that loaded says nothing about the action that failed on a row.
+  const { busy = null, failure = null, listError = null, answer = null } = works.use(on, (w) => Boolean(w.busy));
+  const list = seen.get(on) || null;
   const [menu, setMenu] = useState(null);
   const logReloadRef = useRef(null);
-  const aliveRef = useRef(true);
-  const on = machine.name;
   const may = (tool) => (allowedSet ? allowedSet.has(tool) : true);
   const canAct = Object.keys(ACTIONS).some(may);
   const needle = filter.trim().toLowerCase();
 
-  async function load() {
-    try {
-      const res = await link.call('svc.list', { limit: LIST_LIMIT }, { on });
-      const services = Array.isArray(res?.services) ? res.services : [];
-      const next = {
-        services: orderServices(services, seen.get(on)?.services),
-        truncated: Boolean(res?.truncated),
-      };
-      seen.set(on, next);
-      if (!aliveRef.current) return;
-      setList(next);
-      setListError(null);
-    } catch (err) {
-      if (aliveRef.current) setListError(err);
-    }
-  }
-
   useEffect(() => {
-    aliveRef.current = true;
-    load();
-    return () => {
-      aliveRef.current = false;
-    };
+    load(link, on);
   }, [on]);
+
+  const matches = (s) => `${s.name} ${s.description || ''}`.toLowerCase().includes(needle);
 
   // The list holds the first services only. Past that, the machine does the searching, again each
   // time the list was read.
@@ -128,10 +152,15 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
     const timer = window.setTimeout(() => {
       link
         .call('svc.list', { limit: LIST_LIMIT, filter: needle }, { on })
-        .then((res) => ({ needle, services: Array.isArray(res?.services) ? res.services : [] }))
+        .then((res) => {
+          // Rows that are on the screen keep their places. What only the machine found goes below.
+          const held = works.get(on).answer;
+          const known = held?.needle === needle && held.services ? held.services : list.services.filter(matches);
+          return { needle, services: orderServices(Array.isArray(res?.services) ? res.services : [], known) };
+        })
         .catch((error) => ({ needle, error }))
         .then((next) => {
-          if (alive) setAnswer(next);
+          if (alive) works.patch(on, { answer: next });
         });
     }, FILTER_WAIT_MS);
     return () => {
@@ -142,41 +171,17 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
 
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function') return undefined;
-    return onRegisterRefresh(() => Promise.all([load(), logReloadRef.current?.()]));
+    return onRegisterRefresh(() => Promise.all([load(link, on), logReloadRef.current?.()]));
   }, [onRegisterRefresh, on]);
-
-  async function act(tool, svc) {
-    if (busy) return;
-    const key = keyOf(svc);
-    setBusy({ key, tool });
-    setFailure(null);
-    try {
-      const updated = await link.call(tool, { name: svc.name, scope: svc.scope }, { on });
-      const merge = (s) => (keyOf(s) === key ? { ...s, state: updated?.state || s.state } : s);
-      setList((prev) => (prev ? { ...prev, services: prev.services.map(merge) } : prev));
-      setAnswer((prev) => (prev?.services ? { ...prev, services: prev.services.map(merge) } : prev));
-      await load();
-    } catch (error) {
-      if (aliveRef.current) setFailure({ key, error });
-      else sayLate(`Could not ${ACTIONS[tool].label.toLowerCase()} ${nameOf(svc)} on ${on}.`, error);
-      // A restart that failed can leave it stopped.
-      await load();
-    } finally {
-      setBusy(null);
-    }
-  }
 
   const all = list?.services || [];
   const asked = needle && list?.truncated;
   const hits = asked && answer?.needle === needle ? answer : null;
   const shown = !needle
     ? all
-    : hits?.services || all.filter((s) => `${s.name} ${s.description || ''}`.toLowerCase().includes(needle));
+    : hits?.services || all.filter(matches);
 
   const loadError = listError || hits?.error;
-
-  // Every row here is a service; only who reads unit names needs the ending.
-  const nameOf = (svc) => (technical ? svc.name : svc.name.replace(/\.service$/, ''));
 
   return html`
     <div class="section">
@@ -192,7 +197,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
             />
           `
         : null}
-      ${loadError ? html`<${UnreadNotice} error=${loadError} onRetry=${load} />` : null}
+      ${loadError ? html`<${UnreadNotice} error=${loadError} onRetry=${() => load(link, on)} />` : null}
       ${list === null
         ? loadError
           ? null
@@ -229,7 +234,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
                         >
                           <span class=${DOTS[svc.state] || 'dot asking'} aria-hidden="true"></span>
                           <span class="body">
-                            <span class="title">${nameOf(svc)}</span>
+                            <span class="title">${nameOf(svc, technical)}</span>
                             <span class="sub">${facts.join(', ')}</span>
                           </span>
                         </button>
@@ -241,24 +246,24 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
                                       <button
                                         type="button"
                                         class=${svc.state === 'running' ? 'btn small quiet' : 'btn small'}
-                                        aria-label=${`${ACTIONS[main].label} ${nameOf(svc)}`}
+                                        aria-label=${`${ACTIONS[main].label} ${nameOf(svc, technical)}`}
                                         disabled=${Boolean(busy) && !working}
                                         aria-busy=${working ? 'true' : undefined}
-                                        onClick=${() => act(main, svc)}
+                                        onClick=${() => act({ link, on, technical, tool: main, svc })}
                                       >
                                         ${ACTIONS[main].label}
                                       </button>
                                     `
                                   : null}
                                 <${MoreButton}
-                                  label=${`More for ${nameOf(svc)}`}
+                                  label=${`More for ${nameOf(svc, technical)}`}
                                   onOpen=${(anchor) => setMenu({ anchor, svc, rest })}
                                 />
                               </span>
                             `
                           : null}
                       </div>
-                      ${failure?.key === key ? html`<${Notice} error=${failure.error} onDismiss=${() => setFailure(null)} />` : null}
+                      ${failure?.key === key ? html`<${Notice} error=${failure.error} onDismiss=${() => works.patch(on, { failure: null })} />` : null}
                       ${open
                         ? html`
                             <div class="item-more">
@@ -277,7 +282,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
       ${menu
         ? html`
             <${Menu}
-              title=${nameOf(menu.svc)}
+              title=${nameOf(menu.svc, technical)}
               anchor=${menu.anchor}
               items=${[
                 {
@@ -289,7 +294,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
                   key: tool,
                   label: ACTIONS[tool].label,
                   disabled: Boolean(busy),
-                  onSelect: () => act(tool, menu.svc),
+                  onSelect: () => act({ link, on, technical, tool, svc: menu.svc }),
                 })),
               ]}
               onClose=${() => setMenu(null)}

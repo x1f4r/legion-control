@@ -100,6 +100,22 @@ export function sortMachines(machines) {
   });
 }
 
+/**
+ * The machine a wide window shows beside its list until one is opened, as `{ name, settled }`. `held`
+ * is the one it shows now: that one stays while it is listed, unless it turned out to be off before
+ * it ever answered.
+ */
+export function pickShown(machines, held = null) {
+  const isAsked = (m) => !m.reachable && (m.status === 'asking' || Boolean(m.asking));
+  const kept = held ? machines.find((m) => m.name === held.name) : null;
+  if (kept && (held.settled || kept.reachable || isAsked(kept))) {
+    return { name: kept.name, settled: held.settled || !isAsked(kept) };
+  }
+  const next =
+    machines.find((m) => m.thisNode && (m.reachable || isAsked(m))) || machines.find((m) => m.reachable) || machines[0];
+  return next ? { name: next.name, settled: !isAsked(next) } : null;
+}
+
 export function collectRunningJobs(machines) {
   const jobs = [];
   for (const m of machines) {
@@ -768,7 +784,13 @@ export async function refreshFleetProgressive({
   if (fatalError) throw fatalError;
 
   if (answers === 0) {
-    throw { code: 'unreachable', message: 'No machine can be reached right now.', hint: null, machine: null };
+    throw {
+      code: 'unreachable',
+      message: 'No machine can be reached right now.',
+      hint: null,
+      machine: null,
+      details: { reason: 'cut_off' },
+    };
   }
   // Silence says that a machine is off only while another one is heard.
   for (const { name, before, error } of unsure) {

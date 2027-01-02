@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   callWithTimeout,
   hydrateFleetCache,
+  pickShown,
   refreshFleetProgressive,
   serializeFleetCache,
 } from '../fleet.js';
@@ -266,7 +267,7 @@ test('a device that reaches nothing keeps what it knew, says so, and sees every 
     const before = [known('tower'), known('pi', { canWake: true }), known('nas')];
     await assert.rejects(
       refreshFleetProgressive({ link, localNode: 'tower', initialMachines: before, onUpdate: (snap) => { last = snap; } }),
-      { code: 'unreachable', message: 'No machine can be reached right now.' },
+      { code: 'unreachable', message: 'No machine can be reached right now.', details: { reason: 'cut_off' } },
     );
     await new Promise((r) => setTimeout(r, 120));
     assert.deepEqual(states(last), ['nas on', 'pi on', 'tower on']);
@@ -327,6 +328,21 @@ test('refreshFleetProgressive shows a new machine at once and passes newer figur
   const second = await refresh(first.last.machines);
   assert.ok(second.shown.length <= 2, `a refresh of known machines drew ${second.shown.length} times`);
   assert.ok(second.last.machines.every((m) => m.sys.cpu.usage_pct === 90));
+});
+
+test('the machine shown beside the list stays until it leaves the list', () => {
+  const off = (name) => known(name, { reachable: false, status: 'offline' });
+  const asked = (name) => known(name, { reachable: false, status: 'asking' });
+  let held = pickShown([asked('tower'), known('pi')]);
+  assert.equal(held.name, 'tower', 'a machine that answers first does not take the place');
+  assert.equal(pickShown([off('tower'), known('pi')], held).name, 'pi', 'one that was off from the start gives way');
+  held = pickShown([known('tower'), known('pi')], held);
+  held = pickShown([asked('tower'), known('pi')], held);
+  assert.equal(pickShown([off('tower'), known('pi')], held).name, 'tower');
+  assert.equal(pickShown([known('pi')], held).name, 'pi');
+  held = pickShown([off('tower'), off('pi')]);
+  assert.equal(pickShown([off('tower'), known('pi')], held).name, 'tower', 'waking another one moves nothing');
+  assert.equal(pickShown([]), null);
 });
 
 test('callWithTimeout aborts a slow call independently without hanging', async () => {

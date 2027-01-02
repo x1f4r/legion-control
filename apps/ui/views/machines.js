@@ -2,7 +2,7 @@
 // floor of its row; a machine that is off has no line.
 
 import { html } from '../vendor/preact-htm.js';
-import { Empty, MachineName, Notice, PassingNote, Trace } from './common.js';
+import { Empty, MachineName, Notice, PassingNote, Trace, UnreadNotice } from './common.js';
 import {
   formatMachineRowState,
   isSampleCurrent,
@@ -12,6 +12,8 @@ import {
   traceSpan,
 } from '../lib/machine-monitor.js';
 import { machineRefused } from '../lib/activity.js';
+import { isCutOff } from '../lib/errors.js';
+import { formatRelativeTime } from '../lib/format.js';
 import { routeHref } from '../lib/route.js';
 import { formatPairSyncNotice } from '../lib/settings.js';
 import { mayWake } from '../lib/wake.js';
@@ -41,13 +43,17 @@ function byNodeThenName(a, b) {
  * A machine that is on, or being asked. Both have the same shape, so an answer fills the row in
  * and moves nothing.
  */
-function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now }) {
+function OnRow({ machine, selected, cutOff, showMetrics, samples, windowMs, stepMs, now }) {
   const asking = isAskingMachine(machine);
   const figures = asking ? null : machineFigures(machine.sys);
   const look = asking ? null : machineLook(machine.sys, { figures: showMetrics });
   // The words, the dot and the line age together: all three ask how long the last sample counts.
   const newest = samples.length > 0 ? samples[samples.length - 1] : null;
   const old = !asking && newest !== null && !isSampleCurrent(newest, now);
+  const seen = machine.lastSeenAt ? formatRelativeTime(machine.lastSeenAt, now) : '';
+  const words = asking && cutOff
+    ? seen && `Last seen ${seen}`
+    : formatMachineRowState(machine, now, { seenAt: old ? newest.t : null });
   const cls = ['machine', asking ? 'asking' : '', old ? 'old' : '', showMetrics ? '' : 'plain', selected ? 'selected' : '']
     .filter(Boolean)
     .join(' ');
@@ -62,7 +68,7 @@ function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now 
         ${look ? html`<span class="machine-look">${look}</span>` : null}
       </span>
       <span class="machine-line">
-        <span class="machine-word">${formatMachineRowState(machine, now, { seenAt: old ? newest.t : null })}</span>
+        <span class="machine-word">${words}</span>
         ${showMetrics && figures
           ? html`
               <span class="machine-figures">
@@ -150,6 +156,7 @@ function FleetRows({
   onLabel,
   offLabel,
   selectedName,
+  cutOff,
   showMetrics,
   refreshMs,
   allowedSet,
@@ -173,6 +180,7 @@ function FleetRows({
                   key=${m.name}
                   machine=${m}
                   selected=${m.name === selectedName}
+                  cutOff=${cutOff}
                   showMetrics=${showMetrics}
                   samples=${series[i]}
                   windowMs=${windowMs}
@@ -239,6 +247,7 @@ export function MachinesView({
   onOpenWhatIsNew,
   onDismissUpdateNotice,
   loading,
+  shownName = null,
   wide,
   route,
   link,
@@ -255,6 +264,7 @@ export function MachinesView({
   wakePendingSet,
   onEnsureAwake,
   onRefresh,
+  onAskAgain,
   onUpdateMachineSys,
   commandRuns,
   onCommandRunsChange,
@@ -278,24 +288,28 @@ export function MachinesView({
   const away = offMachines.filter((m) => !machineRefused(m));
   const shownOff = showOffline ? away : [];
 
-  const selectedName = wide
-    ? route.machine || machines.find((m) => m.reachable)?.name || machines[0]?.name || null
-    : route.machine || null;
+  const selectedName = route.machine || shownName;
   const selectedMachine = machines.find((m) => m.name === selectedName) || null;
   const unknown =
     route.machine && !selectedMachine && machines.length > 0
       ? html`<${Empty}>There is no machine called ${route.machine}.<//>`
       : null;
+  const cutOff = isCutOff(error);
+  const errorNotice = !error
+    ? null
+    : cutOff
+      ? html`<${UnreadNotice} error=${error} title=${error.message} onRetry=${onRefresh} onAsk=${onAskAgain} />`
+      : html`<${Notice} error=${error} />`;
   const hasTopBanner = Boolean(error || rolledBack || justUpdated || syncBanner);
 
-  const onWords = answering > 0 ? `${answering} on` : 'Checking';
+  const onWords = cutOff ? '' : answering > 0 ? `${answering} on` : 'Checking';
   const offWords = `${away.length} off`;
   const legend = showMetrics && onMachines.length > 0 ? html`<${FiguresLegend} />` : null;
   // In the split view the first section's label sits in the pane's own label row.
   const labelInPane = wide && !hasTopBanner;
   const onLabel = labelInPane
     ? null
-    : wide || legend
+    : (wide && onWords) || legend
       ? html`<p class="label label-row">${wide ? html`<span>${onWords}</span>` : html`<span></span>`}${legend}</p>`
       : null;
   const offLabel =
@@ -303,7 +317,7 @@ export function MachinesView({
 
   const listColumn = html`
     <section class="machine-list">
-      ${error ? html`<${Notice} error=${error} />` : null}
+      ${errorNotice}
       ${rolledBack
         ? html`
             <${Notice}
@@ -357,6 +371,7 @@ export function MachinesView({
                 onLabel=${onLabel}
                 offLabel=${offLabel}
                 selectedName=${wide ? selectedName : null}
+                cutOff=${cutOff}
                 showMetrics=${showMetrics}
                 refreshMs=${(settings?.refreshSeconds || 0) * 1000}
                 allowedSet=${allowedSet}
@@ -446,6 +461,8 @@ export function MachinesView({
   }
 
   if (route.machine && selectedMachine) {
+    // Nothing is known of it yet, and nothing can be asked.
+    if (cutOff && isAskingMachine(selectedMachine)) return errorNotice;
     return html`
       <${MachineDetail}
         machine=${selectedMachine}

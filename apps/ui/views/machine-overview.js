@@ -1130,9 +1130,10 @@ export function OverviewTab({
   const jobsSource = !access.known ? snapshotJobs : access.jobs ? liveJobs ?? snapshotJobs : [];
   const unreported = describeUnreported(sys, { machine: machine.name, timedOutStreaks: streaks });
   const notReportedLine = sys && !access.infoDenied ? formatNotReportedLine(unreported) : null;
-  const pendingText = power?.pending
-    ? formatPendingPower(power.pending, { fetchedAt: power.fetchedAt, nowMs: Date.now() })
-    : null;
+  // Both read it, each at its own times. The later answer counts.
+  const powerAt = Math.max(power?.fetchedAt || 0, machine.power?.at || 0);
+  const pendingPower = powerAt === power?.fetchedAt ? power.pending : machine.power?.pending;
+  const pendingText = pendingPower ? formatPendingPower(pendingPower, { fetchedAt: powerAt, nowMs: Date.now() }) : null;
 
   const paused = mode === 'paused';
   const showStale = stale && !paused;

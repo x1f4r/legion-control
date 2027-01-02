@@ -37,7 +37,8 @@ export function MiniPlayer({ musicState, musicController, onOpenScreen }) {
         ? musicState.currentTime
         : 0;
   const progress = duration > 0 ? Math.max(0, Math.min(1, currentTime / duration)) : 0;
-  const hasNext = Boolean(musicState.queue?.next);
+  // It stays on the last song, so that the button beside it does not take its place.
+  const hasQueue = Boolean(musicState.queue?.next || musicState.queue?.prev);
   const busy = Boolean(musicState.stalled || musicState.mediaLoading);
 
   function resetDragVisual() {
@@ -178,12 +179,13 @@ export function MiniPlayer({ musicState, musicController, onOpenScreen }) {
             ? html`<span class="mini-player-spinner" aria-hidden="true"></span>`
             : html`<${Icon} name=${musicState.playing ? 'pause' : 'play'} />`}
         </button>
-        ${hasNext
+        ${hasQueue
           ? html`
               <button
                 type="button"
                 class="btn icon mini-player-btn"
                 aria-label="Next track"
+                disabled=${!musicState.queue.next}
                 onClick=${(e) => {
                   e.stopPropagation();
                   musicController.next();

@@ -151,6 +151,11 @@ export function isRouteError(error) {
   );
 }
 
+/** Whether a refresh of the machines ended because none of them could be reached (see lib/fleet.js). */
+export function isCutOff(error) {
+  return error?.code === 'unreachable' && error.details?.reason === 'cut_off';
+}
+
 /**
  * Whether the call that ended with `error` may have been carried out all the same: it was sent, and
  * its answer never came, or the machine stopped in the middle. A machine that was never reached is

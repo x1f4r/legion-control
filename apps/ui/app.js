@@ -10,9 +10,10 @@ import {
 } from './lib/activity.js';
 import { createCache } from './lib/cache.js';
 import { createCapabilitiesStore } from './lib/capabilities.js';
-import { isAnswerLost, plainErrorMessage } from './lib/errors.js';
+import { isAnswerLost, isCutOff, plainErrorMessage } from './lib/errors.js';
 import {
   hydrateFleetCache,
+  pickShown,
   refreshFleetProgressive,
   serializeFleetCache,
 } from './lib/fleet.js';
@@ -129,6 +130,7 @@ function safeSessionStorage() {
 
 const WAKE_TTL_MS = 120_000;
 const ASK_BEFORE_DRAWING_MS = 30;
+const NO_TOOLS = [];
 const PASSIVE_REFRESH_TOOLS = new Set([
   'fleet.list',
   'fleet.ping',
@@ -383,7 +385,7 @@ function App() {
   const [route, setRoute] = useState(() => parseRoute(window.location.hash));
   const [booting, setBooting] = useState(true);
   const [linkState, setLinkState] = useState(null);
-  const [tools, setTools] = useState([]);
+  const [tools, setTools] = useState(NO_TOOLS);
   // Until the link answers, the Machines screen shows the machines this device knew last.
   const [remembered] = useState(() =>
     typeof link.initialFleetCache === 'function' || extractHashToken(window.location.hash).token
@@ -448,6 +450,8 @@ function App() {
   const nodeInfo = linkState?.nodes?.[0] || null;
   const nodeInfoRef = useRef(nodeInfo);
   nodeInfoRef.current = nodeInfo;
+  // What stands beside the list of a wide window until a machine is opened.
+  const shownRef = useRef(null);
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
   const wideRef = useRef(wide);
@@ -1278,18 +1282,9 @@ function App() {
         nodeInfoRef.current = nextNodes[0] || null;
         return nextState;
       });
-      capsStore
-        .ensure(realName)
-        .then((entry) => {
-          const toolList = entry?.tools;
-          if (Array.isArray(toolList) && toolList.length > 0 && nodeInfoRef.current?.node === realName) {
-            setTools(toolList);
-            sessionCache.set(`tools:${realName}`, toolList);
-          }
-        })
-        .catch(() => {});
+      capsStore.ensure(realName).catch(() => {});
     },
-    [link, applyLocalNodeMigration, capsStore, sessionCache],
+    [link, applyLocalNodeMigration, capsStore],
   );
 
   const refreshFleet = useCallback(
@@ -1319,11 +1314,13 @@ function App() {
           cachedAt: baseSnap?.cachedAt ?? null,
           forceOffline: Boolean(options.forceOffline),
           checkOffline: settingsRef.current.checkOffline !== false,
+          offlineRecheckMs: options.recheckOffline ? 0 : undefined,
           signal: ctrl.signal,
           onLocalNodeResolved: handleLocalNodeResolved,
           onUpdate(next) {
             if (ctrl.signal.aborted) return;
             setSnapshot(next);
+            if (next.heard) setFleetError((prev) => (isCutOff(prev) ? null : prev));
           },
           onSettled(finalSnap) {
             if (ctrl.signal.aborted) return;
@@ -1400,26 +1397,12 @@ function App() {
       }
       setBooting(false);
 
-      const toolsCacheKey = `tools:${primary.node}`;
-      const cachedNodeTools = sessionCache.get(toolsCacheKey)?.value;
-      setTools(Array.isArray(cachedNodeTools) ? cachedNodeTools : []);
       capsStore.syncMachineMeta(primary.node, {
         version: primary.version || null,
         build: primary.build || null,
         reachable: primary.reachable !== false,
       });
-      if (primary.reachable !== false) {
-        capsStore
-          .ensure(primary.node)
-          .then((entry) => {
-            const toolList = entry?.tools;
-            if (Array.isArray(toolList) && toolList.length > 0 && nodeInfoRef.current?.node === primary.node) {
-              setTools(toolList);
-              sessionCache.set(toolsCacheKey, toolList);
-            }
-          })
-          .catch(() => {});
-      }
+      if (primary.reachable !== false) capsStore.ensure(primary.node).catch(() => {});
 
       refreshFleet(primary, { initialSnapshot: cachedSnap });
       triggerLearnInBackground();
@@ -1427,7 +1410,7 @@ function App() {
         checkUpdatesQuietly();
       }
     },
-    [link, capsStore, sessionCache, persistentCache, applyLocalNodeMigration, refreshFleet, triggerLearnInBackground, checkUpdatesQuietly],
+    [link, capsStore, persistentCache, applyLocalNodeMigration, refreshFleet, triggerLearnInBackground, checkUpdatesQuietly],
   );
 
   // Once the first screen is up, load what the other screens need.
@@ -1543,6 +1526,27 @@ function App() {
       }
     }
   }, [capsStore, snapshot]);
+
+  // The tools of the machine used first, as its own list has them; until it answers, those it had
+  // earlier in this session.
+  const toolsNode = nodeInfo?.node || null;
+  useLayoutEffect(() => {
+    const key = `tools:${toolsNode}`;
+    function read() {
+      const listed = capsStore.getTools(toolsNode);
+      if (listed.length > 0 && sessionCache.get(key)?.value !== listed) sessionCache.set(key, listed);
+      setTools(sessionCache.get(key)?.value || NO_TOOLS);
+    }
+    read();
+    return capsStore.subscribe(read);
+  }, [capsStore, sessionCache, toolsNode]);
+
+  // A list that could not be read is asked for again with each refresh the machine answers.
+  useEffect(() => {
+    if (refreshing) return;
+    const here = snapshot?.machines?.find((m) => m.thisNode);
+    if (here?.reachable && !capsStore.isKnown(here.name)) capsStore.ensure(here.name).catch(() => {});
+  }, [capsStore, snapshot, refreshing]);
 
   // Track any user interaction (including wheel/scroll) and subscribe to live updater state.
   // Startup auto-install runs once during boot before the first full screen renders — never on
@@ -1855,6 +1859,10 @@ function App() {
 
     restartPollTimer();
 
+    const onOnline = () => {
+      if (checkVisible()) refreshFleet(nodeInfo, { recheckOffline: true });
+    };
+    window.addEventListener('online', onOnline);
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
@@ -1862,6 +1870,7 @@ function App() {
       resumingRef.current = false;
       unsubNativeResume();
       unsubNativeSuspend();
+      window.removeEventListener('online', onOnline);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
@@ -2462,6 +2471,9 @@ function App() {
       ? machines.find((m) => m.name === route.item)?.name || null
       : null;
   const place = projectsFor ? 'machines' : route.section;
+  const showsFirst = wide && ((place === 'machines' && !projectsFor && !route.machine) || (place === 'files' && route.view === 'home'));
+  shownRef.current = showsFirst ? pickShown(machines, shownRef.current) : null;
+  const shownName = shownRef.current?.name || null;
   const isWideSplitHost =
     wide &&
     (place === 'machines' ||
@@ -2693,18 +2705,14 @@ function App() {
       const primary = nodeInfoRef.current?.node;
       if (primary) {
         capsStore.invalidate(primary);
-        const entry = await capsStore.ensure(primary, { force: true }).catch(() => null);
-        if (Array.isArray(entry?.tools) && entry.tools.length > 0 && nodeInfoRef.current?.node === primary) {
-          setTools(entry.tools);
-          sessionCache.set(`tools:${primary}`, entry.tools);
-        }
+        await capsStore.ensure(primary, { force: true }).catch(() => null);
       }
       await refreshFleet(nodeInfoRef.current, { forceOffline: true });
       return;
     }
     await refreshFleet(nodeInfoRef.current, { forceOffline: true });
     triggerLearnInBackground();
-  }, [link, capsStore, sessionCache, checkUpdatesQuietly, mergeBackendState, refreshFleet, triggerLearnInBackground]);
+  }, [link, capsStore, checkUpdatesQuietly, mergeBackendState, refreshFleet, triggerLearnInBackground]);
 
   const pullDisabled = Boolean(
     confirmRequest ||
@@ -2884,10 +2892,14 @@ function App() {
 
     if (inMachinePhone) {
       const m = selectedMachine;
-      const dot = m?.status === 'asking' || m?.asking ? 'asking' : !m?.reachable ? 'off' : m.busy ? 'busy' : '';
+      const asking = m?.status === 'asking' || m?.asking;
+      const cutOff = isCutOff(fleetError);
+      const dot = asking ? 'asking' : !m?.reachable || cutOff ? 'off' : m.busy ? 'busy' : '';
+      // Of one that was never asked, the page itself says it.
+      const cutOffWords = asking ? null : 'Not reachable right now';
       return subHeader(route.machine, {
         className: 'with-tabs',
-        fact: m ? formatMachineStateLine(m, Date.now(), { wakePending: wakePendingSet.has(m.name) }) : null,
+        fact: m && cutOff ? cutOffWords : m ? formatMachineStateLine(m, Date.now(), { wakePending: wakePendingSet.has(m.name) }) : null,
         before: m || !snapshot ? html`<span class=${`dot ${dot}`.trim()} aria-hidden="true"></span>` : null,
         after: html`
           <${PowerButton} machine=${m} />
@@ -2920,7 +2932,7 @@ function App() {
       return rootHeader('Activity', running > 0 ? `${running} running` : null);
     }
 
-    return rootHeader('Machines', formatMachinesHeaderSubtitle(machines, { cachedAt: snapshot?.cachedAt ?? null }));
+    return rootHeader('Machines', isCutOff(fleetError) ? null : formatMachinesHeaderSubtitle(machines, { cachedAt: snapshot?.cachedAt ?? null }));
   }
 
   function renderDock() {
@@ -3149,6 +3161,7 @@ function App() {
       dialogOpen=${Boolean(jumpOpen || confirmRequest || filesSheet)}
       route=${filesRoute}
       inMachine=${route.section === 'machines'}
+      shownName=${shownName}
       wide=${wide}
       snapshot=${snapshot}
       link=${link}
@@ -3264,6 +3277,7 @@ function App() {
                           onOpenWhatIsNew=${() => setWhatIsNewOpen(true)}
                           onDismissUpdateNotice=${handleDismissUpdateNotice}
                           loading=${refreshing}
+                          shownName=${shownName}
                           wide=${wide}
                           route=${projectsFor ? { section: 'machines', machine: projectsFor, tab: 'projects' } : route}
                           projects=${projectsFor ? manageView : null}
@@ -3284,6 +3298,7 @@ function App() {
                             triggerLearnInBackground();
                             return p;
                           }}
+                          onAskAgain=${() => refreshFleet(nodeInfo, { background: true })}
                           onUpdateMachineSys=${handleUpdateMachineSys}
                           commandRuns=${{ byMachine: commandRunsByMachine, drafts: commandDrafts }}
                           onCommandRunsChange=${commandRunsApi}
@@ -3394,7 +3409,6 @@ function App() {
                                         folderChanges.clearCache();
                                         musicController.dismiss();
                                         setSnapshot(null);
-                                        setTools([]);
                                         await hydrate(next);
                                       }
                                     : null
@@ -3411,7 +3425,6 @@ function App() {
                                   capsStore.invalidate();
                                   folderChanges.clearCache();
                                   setSnapshot(null);
-                                  setTools([]);
                                   await hydrate(st);
                                 }}
                               />

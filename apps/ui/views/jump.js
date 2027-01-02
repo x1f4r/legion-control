@@ -8,8 +8,8 @@ import { routeHref } from '../lib/route.js';
 
 const GROUPS = ['Machines', 'Places', 'Actions'];
 
-/** What Enter opens before anything is typed. A finger has no Enter, so nothing is marked for it. */
-const firstMark = () => (window.matchMedia('(pointer: coarse)').matches ? -1 : 0);
+/** Whether something is marked before anything is typed. A finger has no Enter, so nothing is for it. */
+const marksFirst = () => !window.matchMedia('(pointer: coarse)').matches;
 
 export function jumpShortcut() {
   return navigator.platform?.startsWith('Mac') ? '⌘K' : 'Ctrl K';
@@ -29,23 +29,26 @@ export function JumpList({ index, allowedSet, onChoose, onClose = null, autoFocu
   const input = useRef(null);
   const list = useRef(null);
   const [query, setQuery] = useState('');
-  const [at, setAt] = useState(firstMark);
   const typed = query.trim();
   const found = useMemo(() => searchJump(index, query), [index, query]);
-  const canSearchFiles = typed.length > 0 && (!allowedSet || allowedSet.has('fs.find'));
-  const options = canSearchFiles
-    ? [
-        ...found,
-        {
-          id: 'files-search',
-          title: `Search files for “${typed}”`,
-          icon: 'search',
-          detail: '',
-          href: routeHref({ section: 'files', view: 'search', query: { q: typed } }),
-        },
-      ]
-    : found;
-  const current = Math.min(at, options.length - 1);
+  const withFiles = (entries, words) =>
+    words && (!allowedSet || allowedSet.has('fs.find'))
+      ? [
+          ...entries,
+          {
+            id: 'files-search',
+            title: `Search files for “${words}”`,
+            icon: 'search',
+            detail: '',
+            href: routeHref({ section: 'files', view: 'search', query: { q: words } }),
+          },
+        ]
+      : entries;
+  const options = withFiles(found, typed);
+  // The marked entry by its id: the list can change while it is open, and Enter opens what was
+  // marked or nothing. Null is the first one, until something is typed or marked.
+  const [marked, setMarked] = useState(null);
+  const current = marked === null ? (marksFirst() ? Math.min(0, options.length - 1) : -1) : options.findIndex((e) => e.id === marked);
 
   useLayoutEffect(() => {
     if (autoFocus) input.current.focus({ preventScroll: true });
@@ -59,8 +62,8 @@ export function JumpList({ index, allowedSet, onChoose, onClose = null, autoFocu
     const count = options.length;
     if (e.key === 'Enter') {
       if (options[current]) onChoose(options[current]);
-    } else if (count && e.key === 'ArrowDown') setAt((current + 1) % count);
-    else if (count && e.key === 'ArrowUp') setAt(current > 0 ? current - 1 : count - 1);
+    } else if (count && e.key === 'ArrowDown') setMarked(options[(current + 1) % count].id);
+    else if (count && e.key === 'ArrowUp') setMarked(options[current > 0 ? current - 1 : count - 1].id);
     else return;
     e.preventDefault();
   }
@@ -104,8 +107,9 @@ export function JumpList({ index, allowedSet, onChoose, onClose = null, autoFocu
           placeholder="Machine, place or action"
           onKeyDown=${keyDown}
           onInput=${(e) => {
-            setQuery(e.currentTarget.value);
-            setAt(e.currentTarget.value.trim() ? 0 : firstMark());
+            const text = e.currentTarget.value;
+            setQuery(text);
+            setMarked(text.trim() ? withFiles(searchJump(index, text), text.trim())[0]?.id || '' : null);
           }}
         />
         ${onClose

@@ -12,18 +12,30 @@ const seen = new Map();
 /** What runs on each machine and what came of it: `{ busy, output, failure, ctrl, loadError }`. */
 const works = keepState();
 
+/** The newest reading of each machine. What an earlier one still brings is older and dropped. */
+const reading = new Map();
+
 async function load(link, on) {
+  const turn = Symbol(on);
+  reading.set(on, turn);
+  let loadError = null;
   try {
     const [listed, statuses] = await Promise.all([
       link.call('proj.list', {}, { on }),
-      link.call('proj.status', {}, { on }).catch(() => ({ projects: [] })),
+      link.call('proj.status', {}, { on }).catch((error) => {
+        // A machine that never tells it, or not to this device, has nothing to try again.
+        if (!['denied', 'unknown_tool', 'unsupported'].includes(error?.code)) loadError = error;
+        return null;
+      }),
     ]);
-    const byName = new Map((statuses?.projects || []).map((p) => [p.name, p]));
+    if (reading.get(on) !== turn) return;
+    const known = loadError ? (seen.get(on) || []).map((p) => p.status).filter(Boolean) : statuses?.projects || [];
+    const byName = new Map(known.map((p) => [p.name, p]));
     seen.set(on, (listed?.projects || []).map((p) => ({ ...p, status: byName.get(p.name) || null })));
-    works.patch(on, { loadError: null });
-  } catch (loadError) {
-    works.patch(on, { loadError });
+  } catch (error) {
+    loadError = error;
   }
+  if (reading.get(on) === turn) works.patch(on, { loadError });
 }
 
 /** Runs one thing for a project. */

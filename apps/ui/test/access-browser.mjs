@@ -421,6 +421,89 @@ accessTest('a pull goes on while the person looks elsewhere', DESK, async (page,
   await page.getByText('Already up to date.').waitFor();
 });
 
+accessTest('a device that is cut off says so once and calls no machine off', PHONE, async (page, open) => {
+  const cut = (on) =>
+    page.evaluate((lost) => {
+      window.__LEGION_MOCK_CALL_GATE__ = lost
+        ? async () => {
+            throw { code: 'unreachable', message: 'Could not reach the server.', hint: null, machine: null };
+          }
+        : null;
+    }, on);
+  await open('#/machines', 'multi');
+  const head = page.locator('header h1');
+  await head.getByText('3 are on, 2 are off').waitFor();
+  await cut(true);
+  await page.getByText('No machine can be reached right now.').waitFor({ timeout: 20_000 });
+  assert.equal(await head.innerText(), 'Machines');
+  assert.equal(await page.locator('.machine.off').count(), 2);
+  await cut(false);
+  await head.getByText('3 are on, 2 are off').waitFor({ timeout: 20_000 });
+  assert.equal(await page.locator('.notice').count(), 0);
+});
+
+accessTest('a service goes on starting while the person looks elsewhere', DESK, async (page, open) => {
+  await open('#/machines/tower/services', 'multi');
+  const start = page.getByRole('button', { name: 'Start backup-nightly' });
+  await start.waitFor();
+  await holdAnswer(page, 'svc.start');
+  await start.click();
+  const away = async () => {
+    await page.getByRole('tab', { name: 'Overview' }).click();
+    await page.locator('.overview').waitFor();
+  };
+  await away();
+  await page.getByRole('tab', { name: 'Services' }).click();
+  await page.getByText('Starting…').waitFor();
+  await start.press('Enter');
+  assert.equal(await page.evaluate(() => window.__LEGION_MOCK_CALLS__.filter((c) => c.tool === 'svc.start').length), 1);
+  await letAnswer(page);
+  await page.getByRole('button', { name: 'Restart backup-nightly' }).waitFor();
+});
+
+accessTest('a restart that was called off is gone from the Overview too', PHONE, async (page, open) => {
+  await open('#/machines/pi', 'multi');
+  await page.getByText('Using it now').waitFor();
+  await page.locator('.power-button').click();
+  await page.getByText('Restart', { exact: true }).click();
+  await page.locator('.sheet').getByRole('button', { name: /^Restart/ }).click();
+  await page.getByText(/^Restarting/).first().waitFor();
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await page.getByText('pi stays on').waitFor();
+  await page.getByText(/^Restarting/).first().waitFor({ state: 'detached' });
+});
+
+accessTest('tools that could not be read at the start come once the machine lists them', PHONE, async (page, open) => {
+  await page.addInitScript(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = ['tower:tools'];
+  });
+  await open('#/actions/copy', 'multi');
+  await page.getByText('That action is not available here.').waitFor();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = [];
+  });
+  await page.getByRole('button', { name: 'Run' }).waitFor({ timeout: 20_000 });
+});
+
+accessTest('a machine that stops answering leaves the pane, the selection and the marked result where they are', DESK, async (page, open) => {
+  const towerAway = () =>
+    page.evaluate(() => {
+      // Another machine goes on telling about the fleet.
+      window.__LEGION_MOCK__.setMachineReachable('tower', false);
+    });
+  await open('#/files', 'multi');
+  await page.locator('.split-right [data-entry-path]').first().waitFor();
+  await towerAway();
+  await page.getByText('tower is off.').waitFor({ timeout: 20_000 });
+  await open('#/actions', 'multi');
+  await page.getByRole('combobox').fill('restart');
+  const marked = page.locator('[role=option][aria-selected=true]');
+  while (!/Restart pi/.test(await marked.innerText())) await page.keyboard.press('ArrowDown');
+  await page.evaluate(() => window.__LEGION_MOCK__.setMachineReachable('pi', false));
+  await page.getByRole('option', { name: 'Restart pi' }).waitFor({ state: 'detached', timeout: 20_000 });
+  assert.equal(await marked.count(), 0);
+});
+
 accessTest('the focus comes back to what started the work on a project', DESK, async (page, open) => {
   await open('#/machines/tower/projects', 'multi');
   const run = page.getByRole('button', { name: /^Run check, / }).first();

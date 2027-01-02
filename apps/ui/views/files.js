@@ -4382,6 +4382,7 @@ function SyncFolderView({
 /** `inMachine`: shown in the Files tab of a machine, where the route is that machine's home. */
 export function FilesView({
   inMachine = false,
+  shownName = null,
   folderNote = null,
   dialogOpen = false,
   route,
@@ -4424,16 +4425,20 @@ export function FilesView({
   }, []);
 
   // Determine active machine/folder for wide split detail when on `#/files`.
-  const defaultWideMachine = useMemo(() => {
-    if (link?.mockFlags?.has('emptyright')) return null;
-    return machines.find((m) => m.reachable)?.name || machines[0]?.name || null;
-  }, [machines, link]);
+  const defaultWideMachine = link?.mockFlags?.has('emptyright') ? null : shownName;
   const activeFolderMachine =
     route.view === 'folder' ? route.machine : wide && route.view === 'home' ? defaultWideMachine : null;
   const activeFolderPath = route.view === 'folder' ? route.path || '~' : '~';
   const activeMachineObj = activeFolderMachine
     ? machines.find((m) => m.name === activeFolderMachine) || null
     : null;
+  // What is selected are paths, which another machine can have too. A new address ends it by itself.
+  const selectedOn = useRef(null);
+  useLayoutEffect(() => {
+    const on = route.view === 'home' ? activeFolderMachine : null;
+    if (on && selectedOn.current && selectedOn.current !== on && filesState.selecting) filesActions.endSelect();
+    selectedOn.current = on;
+  }, [route.view, activeFolderMachine]);
   const noSuchMachine =
     !activeMachineObj && machines.length > 0 && activeFolderMachine !== PENDING_LOCAL_MACHINE_NAME;
   const viewerMachine = route.viewer?.machine || null;
