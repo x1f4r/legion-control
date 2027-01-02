@@ -1397,14 +1397,16 @@ longNamesTest(
         const stickyTop = whereEl ? whereEl.getBoundingClientRect().height : 0;
         const visTop = sr.top + padTop + stickyTop;
         const items = [...document.querySelectorAll('.list .vlist-item')];
-        const anchor = items.find((el) => {
-          const r = el.getBoundingClientRect();
-          return r.height > 0 && r.top >= visTop - 0.5 && r.bottom <= sr.bottom - 4;
-        });
-        if (!anchor) return null;
+        // Scrolling goes by whole pixels and rows do not, so of a row right at the edge and the one
+        // below it, either may be the one that is held still.
+        const rows = items
+          .map((el) => ({ key: el.dataset.vlistKey, rect: el.getBoundingClientRect() }))
+          .filter(({ rect }) => rect.height > 0 && rect.top >= visTop - 1.5 && rect.bottom <= sr.bottom - 4);
+        if (!rows.length) return null;
         return {
-          key: anchor.dataset.vlistKey,
-          topBefore: anchor.getBoundingClientRect().top,
+          anchors: rows
+            .slice(0, rows[0].rect.top < visTop + 1.5 ? 2 : 1)
+            .map(({ key, rect }) => ({ key, top: rect.top })),
           scrollTopBefore: scroller.scrollTop,
         };
       });
@@ -1412,17 +1414,17 @@ longNamesTest(
       await waitForLayoutSettled(vPage, 2);
       await checkNoBlankGap(`reverse jump-check step ${step}`);
 
-      if (before && before.key && before.scrollTopBefore > 10) {
-        const after = await vPage.evaluate((k) => {
+      if (before && before.scrollTopBefore > 10) {
+        const after = await vPage.evaluate((anchors) => {
           const scroller = document.querySelector('main.main');
-          const el = document.querySelector(`.list .vlist-item[data-vlist-key="${CSS.escape(k)}"]`);
-          return {
-            topAfter: el ? el.getBoundingClientRect().top : null,
-            scrollTopAfter: scroller ? scroller.scrollTop : 0,
-          };
-        }, before.key);
-        if (after.topAfter !== null) {
-          const drift = Math.abs(after.topAfter - before.topBefore);
+          const drifts = anchors.flatMap(({ key, top }) => {
+            const el = document.querySelector(`.list .vlist-item[data-vlist-key="${CSS.escape(key)}"]`);
+            return el ? [Math.abs(el.getBoundingClientRect().top - top)] : [];
+          });
+          return { drifts, scrollTopAfter: scroller ? scroller.scrollTop : 0 };
+        }, before.anchors);
+        if (after.drifts.length) {
+          const drift = Math.min(...after.drifts);
           if (drift > maxAnchorDriftPx) maxAnchorDriftPx = drift;
           if (after.scrollTopAfter > before.scrollTopBefore + 5) {
             compensatedSteps += 1;
@@ -1430,7 +1432,7 @@ longNamesTest(
           jumpChecks += 1;
           assert.ok(
             drift <= 2.5,
-            `Visible anchor "${before.key}" jumped by ${drift.toFixed(1)}px when estimates above viewport settled (step ${step}, scrollTop ${before.scrollTopBefore} -> ${after.scrollTopAfter})`,
+            `Visible anchor "${before.anchors[0].key}" jumped by ${drift.toFixed(1)}px when estimates above viewport settled (step ${step}, scrollTop ${before.scrollTopBefore} -> ${after.scrollTopAfter})`,
           );
         }
       }
