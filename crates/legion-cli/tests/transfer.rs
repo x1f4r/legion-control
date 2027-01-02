@@ -2382,6 +2382,24 @@ fn a_move_by_a_link_that_gives_way_takes_only_its_source() {
             false,
             &[("data/", ""), ("deep/", ""), ("p/a", "a"), ("p/d", "file")],
         ),
+        // To another link to the same folder.
+        (
+            &[
+                ("data/a", "a"),
+                ("data/x", "-> ../other"),
+                ("other/link", "-> ../data"),
+                ("p/x/link", "-> ../../data"),
+            ],
+            "p/x/link",
+            "p",
+            true,
+            &[
+                ("data/", ""),
+                ("other/link", "-> ../data"),
+                ("p/a", "a"),
+                ("p/x", "-> ../other"),
+            ],
+        ),
         // A backslash is a letter of a name here, also the last one.
         (
             &[
@@ -2475,9 +2493,12 @@ fn a_move_by_a_link_that_gives_way_takes_only_its_source() {
                 let want = owned(if dry_run { before } else { after });
                 assert_eq!(there(), want, "{from}: {moved}");
                 // A link that is kept since it leads elsewhere now is named.
-                let kept =
-                    !dry_run && *from_name == "L" && after.iter().any(|(path, _)| *path == "L");
-                let said = moved["skipped"].to_string().contains("kept the link");
+                let kept = !dry_run
+                    && (*from_name == "p/x/link"
+                        || (*from_name == "L" && after.iter().any(|(path, _)| *path == "L")));
+                let said = moved["skipped"]
+                    .to_string()
+                    .contains("did not remove this link");
                 assert_eq!(said, kept, "{from}: {moved}");
             }
         }

@@ -3582,15 +3582,16 @@ impl Transfer<'_> {
         .with_machine(from.machine.clone()))
     }
 
-    /// Where the link `named` really is, asked before anything changes the way to it. None when it is
-    /// at the destination where one of `arriving` has its place, so it is not the caller's any more.
+    /// Where the link `named` really is, as the folder it is in, that folder's identity and its name,
+    /// asked before anything changes the way to it. None when it is at the destination where one of
+    /// `arriving` has its place, so it is not the caller's any more.
     async fn link_to_remove(
         &self,
         named: &End,
         to: &End,
         there: &StatReply,
         arriving: &[Entry],
-    ) -> Result<Option<End>, ErrorBody> {
+    ) -> Result<Option<(End, Option<FileIdentity>, String)>, ErrorBody> {
         let path = named.path.trim_end_matches(separators(&named.path));
         let name = file_name(path);
         let above = named.with_path(path[..path.len() - name.len()].to_owned());
@@ -3611,29 +3612,34 @@ impl Transfer<'_> {
         {
             return Ok(None);
         }
-        let real = stat.resolved_path.as_ref().unwrap_or(&above.path);
-        Ok(Some(named.with_path(join(real, name))))
+        let real = stat.resolved_path.unwrap_or(above.path);
+        Ok(Some((named.with_path(real), stat.file_id, name.to_owned())))
     }
 
-    /// Removes `link`, by which the caller named a source that has been moved, and says how many
-    /// went. One that does not lead to the source any more is kept.
+    /// Removes the link by which the caller named a source that has been moved, and says how many
+    /// went. What may be another one by now, or does not lead to the source any more, is kept.
     async fn remove_link(
         &self,
         named: &End,
-        link: &End,
+        (above, id, name): &(End, Option<FileIdentity>, String),
         source: &StatReply,
         skipped: &mut Vec<SkippedEntry>,
     ) -> Result<u64, ErrorBody> {
-        if !link.path.contains(char::REPLACEMENT_CHARACTER) {
-            let now: StatReply = self
-                .request(link, json!({"op": "stat", "path": link.path}))
-                .await?;
-            if now.kind == "missing" {
+        let look = |end: End| async move {
+            let stat = json!({"op": "stat", "path": end.path});
+            self.request::<StatReply>(&end, stat).await
+        };
+        if !above.path.contains(char::REPLACEMENT_CHARACTER) {
+            let folder = look(above.clone()).await?;
+            let link = above.with_path(join(&above.path, name));
+            let now = look(link.clone()).await?;
+            let same_folder = id.zip(folder.file_id).is_some_and(|(a, b)| a.same_file(&b));
+            if same_folder && now.kind == "missing" {
                 return Ok(0);
             }
-            if now.is_symlink && now.resolved_path == source.resolved_path {
+            if same_folder && now.is_symlink && now.resolved_path == source.resolved_path {
                 return self
-                    .delete_verified(link, &[], &HashMap::new(), true, None, skipped)
+                    .delete_verified(&link, &[], &HashMap::new(), true, None, skipped)
                     .await;
             }
         }
@@ -3641,7 +3647,7 @@ impl Transfer<'_> {
             &named.machine,
             vec![SkippedEntry {
                 path: named.path.clone(),
-                reason: "kept the link, since it could not be made sure that it still leads to the source, which was moved".to_owned(),
+                reason: "did not remove this link to the source, which was moved: what is there now may be another one".to_owned(),
             }],
         ));
         Ok(0)
