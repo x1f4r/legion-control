@@ -723,7 +723,7 @@ browserTest('a keyboard covers no field that is typed in, upright or on the side
     { width: 915, height: 412, keys: 261, top: 28, left: 50 },
   ];
   try {
-    for (const { width, height, keys, top, left } of phones) {
+    await Promise.all(phones.map(async ({ width, height, keys, top, left }) => {
       const context = await browser.newContext({ viewport: { width, height }, hasTouch: true, isMobile: true });
       for (const [name, section, find] of fields) {
         const page = await context.newPage();
@@ -765,7 +765,7 @@ browserTest('a keyboard covers no field that is typed in, upright or on the side
         await page.close();
       }
       await context.close();
-    }
+    }));
   } finally {
     await browser.close();
     await server.stop();
