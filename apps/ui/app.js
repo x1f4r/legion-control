@@ -2966,10 +2966,12 @@ function App() {
 
     if (inMachinePhone) {
       const m = selectedMachine;
-      return subHeader(route.machine, {
+      // What is wrong with a machine that is off is what its page is about.
+      const isChecked = !m?.unanswered && (m?.asking || m?.status === 'asking');
+      return subHeader(pageName, {
         isName: true,
         className: 'with-tabs',
-        fact: !m || cutOff ? null : formatMachineStateLine(m, Date.now(), { wakePending: wakePendingSet.has(m.name) }),
+        fact: !cutOff && (m?.reachable || (isChecked && route.tab === 'overview')) ? formatMachineStateLine(m) : null,
         before: m || !snapshot ? html`<span class=${machineDot(m)} aria-hidden="true"></span>` : null,
         after: html`
           <${PowerButton} machine=${m} />
