@@ -314,11 +314,6 @@
   color: var(--bad);
 }
 
-/* A first look keeps the room its rows will take. */
-.list-wait {
-  min-height: calc(var(--tap) * 2);
-}
-
 .choices {
   display: grid;
   gap: 2px;

@@ -3,6 +3,7 @@
 
 import { html, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
+import { READ_MS, within } from '../lib/manage.js';
 import { Notice } from './common.js';
 import { CommandLine, PairFlow, usePairing } from './pair-flow.js';
 
@@ -172,8 +173,8 @@ function RepairScreen({ link, repair, onRepaired }) {
       </p>
       ${error ? html`<${Notice} error=${error} />` : null}
       <div class="pair-actions">
-        <button type="button" class="btn primary" disabled=${busy} onClick=${onRepair}>
-          ${busy ? 'Setting the file aside…' : 'Set the file aside and start fresh'}
+        <button type="button" class="btn primary" disabled=${busy} aria-busy=${busy ? 'true' : undefined} onClick=${onRepair}>
+          Set the file aside and start fresh
         </button>
       </div>
     <//>
@@ -192,7 +193,7 @@ function TokenScreen({ link, linkState, onConnected }) {
     setError(null);
     setBusy(true);
     try {
-      const next = await link.setToken(token);
+      const next = await within(READ_MS, node, () => link.setToken(token));
       setToken('');
       window.location.hash = '#/machines';
       onConnected(next);

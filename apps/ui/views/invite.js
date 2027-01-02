@@ -2,11 +2,12 @@
 
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { Choices, CopyButton, Notice, QrCode, UnreadNotice } from './common.js';
+import { Choices, CopyButton, Loading, Notice, QrCode, UnreadNotice } from './common.js';
 import { Facts, LIST_HREF, Outcome, OwnerSwitch, RoleChoice } from './connection-parts.js';
 import { sayLate } from './kept.js';
 import { describeRolePlain } from '../lib/activity.js';
-import { joinNames, makeSure } from '../lib/manage.js';
+import { joinNames, makeSure, readFrom } from '../lib/manage.js';
+import { MAX_QR_BYTES } from '../lib/qr.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import {
   buildDeviceInviteArgs,
@@ -100,10 +101,8 @@ export function InvitePage({
     const kept = made.get(targetNode);
     Promise.all([
       toolsPromise,
-      link
-        .call('meta.whoami', {}, { on: targetNode })
-        .catch(() => null),
-      kept && link.call('device.list', {}, { on: targetNode }).catch(() => null),
+      readFrom(link, targetNode, 'meta.whoami').catch(() => null),
+      kept && readFrom(link, targetNode, 'device.list').catch(() => null),
     ]).then(([toolsRes, whoamiRes, listRes]) => {
       if (!alive) return;
       if (kept && Date.now() < kept.invite.expiresAt && listRes?.invites?.some((inv) => inv?.id === kept.invite.id)) {
@@ -154,8 +153,7 @@ export function InvitePage({
       return;
     }
     let alive = true;
-    link
-      .call('device.list', {}, { on: targetNode })
+    readFrom(link, targetNode, 'device.list')
       .then((res) => {
         if (alive) setTargetDevices(Array.isArray(res?.devices) ? res.devices : []);
       })
@@ -181,7 +179,7 @@ export function InvitePage({
   const [error, setError] = useState(null);
   const [inviteRes, setInviteRes] = useState(null);
   const [pairedDelivery, setPairedDelivery] = useState(null);
-  const [expired, setExpired] = useState(false);
+  const [ended, setEnded] = useState(false);
   const beforeDeviceKeysRef = useRef(new Set());
 
   // Load roles from `device.roles` on the target machine when offered; otherwise fall back to
@@ -201,7 +199,7 @@ export function InvitePage({
     async function loadRoles() {
       if (hasDeviceRolesTool) {
         try {
-          const res = await link.call('device.roles', {}, { on: targetNode });
+          const res = await readFrom(link, targetNode, 'device.roles');
           if (!alive) return;
           const parsed = normalizeNodeRoles(res);
           if (parsed) {
@@ -230,7 +228,7 @@ export function InvitePage({
       }
 
       try {
-        const res = await link.call('config.read', { document: 'policy.toml' }, { on: targetNode });
+        const res = await readFrom(link, targetNode, 'config.read', { document: 'policy.toml' });
         if (!alive) return;
         if (res?.exists && typeof res.content === 'string') {
           setPolicy(parsePolicyForInvite(res.content));
@@ -311,7 +309,7 @@ export function InvitePage({
       if (!alive || checking) return;
       checking = true;
       try {
-        const res = await link.call('device.list', {}, { on: inviteNode });
+        const res = await readFrom(link, inviteNode, 'device.list');
         if (!alive || !res) return;
         const invites = Array.isArray(res.invites) ? res.invites : [];
         const stillPending = invites.some((inv) => inv?.id === inviteRes.id);
@@ -330,7 +328,11 @@ export function InvitePage({
                 (inviteRes.requestedLabel && d?.name === inviteRes.requestedLabel),
             )) ||
           null;
-        if (!added) return;
+        // Cancelled, or run out.
+        if (!added) {
+          if (Array.isArray(res.invites)) setEnded(true);
+          return;
+        }
 
         let summary = null;
         try {
@@ -395,9 +397,9 @@ export function InvitePage({
   }, [inviteRes, canListDevices, targetNode, pairedDelivery, link]);
 
   useEffect(() => {
-    setExpired(false);
+    setEnded(false);
     if (!inviteRes?.expiresAt) return undefined;
-    const check = () => setExpired(Date.now() >= inviteRes.expiresAt);
+    const check = () => Date.now() >= inviteRes.expiresAt && setEnded(true);
     const timer = window.setInterval(check, 5000);
     return () => window.clearInterval(timer);
   }, [inviteRes]);
@@ -418,7 +420,7 @@ export function InvitePage({
     setPairedDelivery(null);
     try {
       beforeDeviceKeysRef.current = new Set((targetDevices || []).map(deviceKey));
-      const list = () => link.call('device.list', {}, { on: targetNode });
+      const list = () => readFrom(link, targetNode, 'device.list');
       let before = null;
       if (canListDevices) {
         try {
@@ -500,16 +502,20 @@ export function InvitePage({
         : until.toLocaleString([], { weekday: 'long', hour: 'numeric', minute: '2-digit' });
     return html`
       <div class="invite-code" data-hold>
-        ${expired
+        ${ended
           ? html`
               <div class="invite-expired" role="status">
-                <strong>This invite has expired</strong>
+                <strong>This invite no longer works</strong>
               </div>
             `
           : html`
-              <p class="invite-how">Scan it with the Legion app on ${inviteRes.requestedLabel}</p>
-              <${QrCode} text=${inviteRes.invite} label="Pairing invite QR code" />
-              <p class="hint">Or paste this line there</p>
+              ${inviteRes.invite.length > MAX_QR_BYTES
+                ? html`<p class="invite-how">Paste this line in the Legion app on ${inviteRes.requestedLabel}</p>`
+                : html`
+                    <p class="invite-how">Scan it with the Legion app on ${inviteRes.requestedLabel}</p>
+                    <${QrCode} text=${inviteRes.invite} label="Pairing invite QR code" />
+                    <p class="hint">Or paste this line there</p>
+                  `}
               <div class="command-line invite-line">
                 <code>${inviteRes.invite}</code>
                 <${CopyButton} text=${inviteRes.invite} label="Copy invite" iconOnly=${true} />
@@ -517,7 +523,7 @@ export function InvitePage({
             `}
         <${Facts}
           rows=${[
-            !expired && ['Works', `Once, until ${untilText}`],
+            !ended && ['Works', `Once, until ${untilText}`],
             ['Access', access.detail ? `${access.title}: ${lowerFirst(access.detail)}` : access.title],
             inviteRes.fleet_peers?.length > 0 && ['Opens', joinNames([inviteRes.targetNode, ...inviteRes.fleet_peers])],
             technical && ['Principal', inviteRes.principal],
@@ -527,7 +533,7 @@ export function InvitePage({
         <div class="page-actions">
           <button
             type="button"
-            class=${expired ? 'btn primary' : 'btn'}
+            class=${ended ? 'btn primary' : 'btn'}
             onClick=${startOver}
           >
             Make a new invite
@@ -640,7 +646,7 @@ export function InvitePage({
                     />
                   `
                 : rolesPending
-                  ? html`<div class="list-wait" aria-hidden="true"></div>`
+                  ? html`<${Loading} label=${`Asking ${where}`} rows=${2} />`
                   : html`
                       <label class="field">
                         <span class="sr">Role</span>
@@ -682,8 +688,9 @@ export function InvitePage({
           type="submit"
           class="btn primary"
           disabled=${busy || rolesPending || !activeLabel.trim() || !targetNode || (wantsOwner && !allowOwner)}
+          aria-busy=${busy ? 'true' : undefined}
         >
-          ${busy ? 'Making invite…' : 'Make invite'}
+          Make invite
         </button>
       </div>
     </form>
