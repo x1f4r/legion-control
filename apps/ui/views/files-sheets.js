@@ -1418,13 +1418,19 @@ export function MissingItemSheet({
   onRemove,
   onClose,
 }) {
+  const [finding, setFinding] = useState(false);
+  const findIt = () => {
+    if (finding) return;
+    setFinding(true);
+    onFindIt();
+  };
   return html`
     <${Sheet} entry=${false} className="files-sheet" title=${title} onClose=${onClose}>
       ${subtitle ? html`<p class="sheet-sub">${subtitle}</p>` : null}
       <div class="list">
         ${showFindIt && onFindIt
           ? html`
-              <${SheetAction} icon="search" label="Find it" onClick=${() => onFindIt()} />
+              <${SheetAction} icon="search" label="Find it" fact=${finding ? 'Looking…' : null} onClick=${findIt} />
             `
           : null}
         ${onRemove

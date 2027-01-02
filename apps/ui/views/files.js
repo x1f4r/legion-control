@@ -51,6 +51,7 @@ import {
   applyPathChange,
   applyPathRemoved,
   buildFindItHref,
+  findNearestExistingParent,
   isFileNotFoundError,
   pathMatchesTarget,
   rewriteMatchedPath,
@@ -105,6 +106,8 @@ const RECENT_STAT_CACHE_TTL_MS = 5 * 60 * 1000;
 const PEER_FAV_CONCURRENCY = 4;
 const RECENT_STAT_CONCURRENCY_PER_MACHINE = 4;
 
+const withFavourites = (caps, kept) => (kept || !caps?.hasFavWrite ? caps : { ...caps, hasFavWrite: false });
+
 function missingReasonSubtitle(item) {
   if (item?.gone === 'bin') return `In the bin on ${item.machine}`;
   if (item?.gone === 'volume') return 'Drive not connected';
@@ -117,28 +120,6 @@ function isFavouriteMissing(item, reachableMap) {
     return false;
   }
   return true;
-}
-
-async function findNearestExistingParent({ link, capsStore, machine, targetPath, maxSteps = 6 }) {
-  if (!machine || !targetPath) return '~';
-  const statCall = (p) =>
-    capsStore
-      ? capsStore.call('fs.stat', { path: p }, { on: machine }).then((r) => r.value)
-      : link.call('fs.stat', { path: p }, { on: machine });
-  let cur = parentFilePath(targetPath);
-  for (let step = 0; step < maxSteps && cur; step += 1) {
-    try {
-      const st = await statCall(cur);
-      if (st) return cur;
-    } catch (err) {
-      // A missing or closed folder leads further up. A machine that does not answer leads nowhere.
-      if (err?.code === 'unreachable' || err?.code === 'timeout') break;
-    }
-    const up = parentFilePath(cur);
-    if (!up || up === cur) break;
-    cur = up;
-  }
-  return '~';
 }
 
 async function runWithConcurrency(items, limit, worker) {
@@ -3044,7 +3025,7 @@ function FolderBrowser({
     }
     let cancelled = false;
     const startPath = path || '~';
-    findNearestExistingParent({ link, capsStore, machine, targetPath: startPath, maxSteps: 6 }).then((found) => {
+    findNearestExistingParent(link, machine, startPath).then((found) => {
       if (!cancelled) {
         setNearestParent(found || '~');
       }
@@ -3052,7 +3033,7 @@ function FolderBrowser({
     return () => {
       cancelled = true;
     };
-  }, [error?.code, reachable, machine, path, capsStore, link]);
+  }, [error?.code, reachable, machine, path, link]);
 
   const handleNearEnd = useCallback(() => {
     if (!isForegroundVisible(link)) return false;
@@ -4492,8 +4473,10 @@ export function FilesView({
     link,
     enabled: Boolean(localNode),
   });
+  // Favourites are kept on this machine, so a star also needs what may be done here.
+  const keepsFavourites = Boolean(localCaps.hasFavWrite);
   const {
-    caps: folderCaps,
+    caps: ownFolderCaps,
     entry: folderCapsEntry,
     missing: folderMissing,
   } = useMachineCaps(capsStore, activeFolderMachine, {
@@ -4502,12 +4485,14 @@ export function FilesView({
     link,
     enabled: Boolean(activeFolderMachine && (!activeMachineObj || activeMachineObj.reachable)),
   });
-  const { caps: viewerCaps, entry: viewerCapsEntry } = useMachineCaps(capsStore, viewerMachine, {
+  const folderCaps = useMemo(() => withFavourites(ownFolderCaps, keepsFavourites), [ownFolderCaps, keepsFavourites]);
+  const { caps: ownViewerCaps, entry: viewerCapsEntry } = useMachineCaps(capsStore, viewerMachine, {
     fallbackTools: tools,
     fallbackAllowedSet: allowedSet,
     link,
     enabled: Boolean(viewerMachine),
   });
+  const viewerCaps = useMemo(() => withFavourites(ownViewerCaps, keepsFavourites), [ownViewerCaps, keepsFavourites]);
   const { caps: scopedSearchCaps } = useMachineCaps(capsStore, searchMachine, {
     fallbackTools: tools,
     fallbackAllowedSet: allowedSet,
@@ -4994,26 +4979,34 @@ export function FilesView({
   const machineCapsFor = useCallback(
     (machine) => {
       if (capsStore && machine) {
-        return capsStore.fileCapabilities(machine, { fallbackAllowedSet: allowedSet });
+        return withFavourites(capsStore.fileCapabilities(machine, { fallbackAllowedSet: allowedSet }), keepsFavourites);
       }
       return folderCaps;
     },
-    [capsStore, allowedSet, folderCaps],
+    [capsStore, allowedSet, folderCaps, keepsFavourites],
   );
 
-  /** One change at a time for each file: until the list is read again, a second tap would repeat the first. */
+  /** One change at a time for each file. `change` gives the words for it, and the favourite as it is now or null. */
   const changeFavourite = useCallback(
     async (machine, entry, fallback, change) => {
       const key = `${machine}\0${entry.path}`;
       if (favBusyRef.current.has(key)) return;
       favBusyRef.current.add(key);
       try {
-        onToast?.(await change(favourites.find((f) => f.machine === machine && f.path === entry.path)));
-        await loadFavourites({ forcePeers: true });
+        const before = favourites.find((f) => f.machine === machine && f.path === entry.path);
+        const [said, now] = await change(before);
+        // Shown at once, and the list that is being read may be older than this change.
+        favLoadSeqRef.current += 1;
+        setFavourites((prev) => {
+          if (!now) return prev.filter((f) => f !== before && f.id !== before?.id);
+          return before ? prev.map((f) => (f.id === now.id ? { ...f, ...now } : f)) : [now, ...prev.filter((f) => f.id !== now.id)];
+        });
+        onToast?.(said);
       } catch (err) {
         onToast?.(plainErrorMessage(err, fallback, { technical, deviceNoun }), { tone: 'error' });
       } finally {
         favBusyRef.current.delete(key);
+        loadFavourites({ forcePeers: true });
       }
     },
     [favourites, loadFavourites, onToast, technical, deviceNoun],
@@ -5025,10 +5018,10 @@ export function FilesView({
         const name = entry.name || baseFileName(entry.path);
         if (existing) {
           await link.call('fav.remove', { id: existing.id }, { on: localNode });
-          return `Removed ${name} from Favourites.`;
+          return [`Removed ${name} from Favourites.`, null];
         }
-        await link.call('fav.add', { machine, path: entry.path, kind: favouriteKind(entry), pinned: false }, { on: localNode });
-        return `Starred ${name}.`;
+        const { entry: now } = await link.call('fav.add', { machine, path: entry.path, kind: favouriteKind(entry), pinned: false }, { on: localNode });
+        return [`Starred ${name}.`, now];
       }),
     [changeFavourite, link, localNode],
   );
@@ -5038,11 +5031,11 @@ export function FilesView({
       changeFavourite(machine, entry, 'Could not update pin.', async (existing) => {
         if (existing) {
           const label = existing.label || baseFileName(existing.path);
-          await link.call('fav.set', { id: existing.id, pinned: !existing.pinned }, { on: localNode });
-          return existing.pinned ? `Unpinned ${label}.` : `Pinned ${label} to Files.`;
+          const { entry: now } = await link.call('fav.set', { id: existing.id, pinned: !existing.pinned }, { on: localNode });
+          return [existing.pinned ? `Unpinned ${label}.` : `Pinned ${label} to Files.`, now];
         }
-        await link.call('fav.add', { machine, path: entry.path, kind: favouriteKind(entry), pinned: true }, { on: localNode });
-        return `Pinned ${entry.name || folderDisplayName(entry.path)} to Files.`;
+        const { entry: now } = await link.call('fav.add', { machine, path: entry.path, kind: favouriteKind(entry), pinned: true }, { on: localNode });
+        return [`Pinned ${entry.name || folderDisplayName(entry.path)} to Files.`, now];
       }),
     [changeFavourite, link, localNode],
   );
@@ -5078,18 +5071,12 @@ export function FilesView({
   const openFindItForMissing = useCallback(
     async (machineName, targetPath) => {
       const asked = sheetRef.current;
-      const searchRoot = await findNearestExistingParent({
-        link,
-        capsStore,
-        machine: machineName,
-        targetPath,
-        maxSteps: 6,
-      });
+      const searchRoot = await findNearestExistingParent(link, machineName, targetPath);
       // Whoever closed the sheet meanwhile does not want to be taken anywhere.
       if (sheetRef.current !== asked) return;
       navigateHref(buildFindItHref(machineName, targetPath, { searchRoot }));
     },
-    [link, capsStore, navigateHref],
+    [link, navigateHref],
   );
 
   const openMissingFavSheet = useCallback(
@@ -5104,10 +5091,10 @@ export function FilesView({
         showFindIt,
         removeLabel: 'Remove from favourites',
         onFindIt: showFindIt ? () => openFindItForMissing(item.machine, item.path) : null,
-        onRemove: () => toggleStar(item.machine, { path: item.path, name: label }),
+        onRemove: keepsFavourites ? () => toggleStar(item.machine, { path: item.path, name: label }) : null,
       });
     },
-    [filesActions, openFindItForMissing, toggleStar],
+    [filesActions, openFindItForMissing, toggleStar, keepsFavourites],
   );
 
   const openMissingRecentSheet = useCallback(
