@@ -137,7 +137,8 @@ The cases the budgets name, for the programs that come with the mesh:
 The base line is what there is without the mesh, each described at the top of its file: `ssh-cold`,
 `ssh-shared`, `ssh-ctrl-c`, `rsync`, `tar`, and `udp`, a plain stream of 20 Mbit/s for 5 minutes in each
 direction. Of that, `down-delay` and `down-delay-p99` are the median and the 99th percentile of the delay
-of all packets of a run, one way, and `down-disordered` counts those that a later one overtook.
+of all packets of a run, one way, and `down-disordered` counts those that a later one overtook. The case fails
+if the sender was too slow for the stream, as a slower one says nothing about 20 Mbit/s.
 
 `wakeups` compares programs that run anyway. It looks at the processes of the host, so the node can be the
 one that is installed there, next to Tailscale, or one that somebody runs in a network of the bench:

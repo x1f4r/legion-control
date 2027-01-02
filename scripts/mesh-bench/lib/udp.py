@@ -6,7 +6,8 @@ udp.py serve <port>
 udp.py measure <up|down> <host> <port> [--mbits N] [--seconds N] [--size BYTES] [--runs N]
     Send a stream to such a server or ask it for one. Each run prints a row with four numbers for
     report.py: the percent of the packets that were lost, how many came after one that was sent
-    later, and the median and the 99th percentile of the delay in milliseconds.
+    later, and the median and the 99th percentile of the delay in milliseconds. If the sender needed
+    a tenth longer for the stream than it should, this fails: a slower one is easier to carry.
 
 All of it goes through that one port, so it can be a forwarded one. The delay is from just before a
 packet is sent to when a program has it, by the clock that all machines of a network share. The rate
@@ -43,6 +44,7 @@ class Arrivals:
     def __init__(self):
         self.seen, self.highest, self.disordered = set(), -1, 0
         self.delays = array.array("d")
+        self.first = self.last = None
 
     def add(self, number, delay):
         if number in self.seen:
@@ -56,14 +58,26 @@ class Arrivals:
     def take(self, packet):
         """Count a packet of the stream; the number it has."""
         _, _, number, sent = PACKET.unpack_from(packet)
+        if number > self.highest:
+            self.first, self.last = self.first or (number, sent), (number, sent)
         self.add(number, (time.monotonic_ns() - sent) / 1e6)
         return number
+
+    def slower(self, interval):
+        """How many times as long as it should the sender has needed, from the first packet here to the last."""
+        (first, began), (last, ended) = self.first, self.last
+        return (ended - began) / 1e9 / ((last - first) * interval) if last > first else 1
 
     def row(self, packets):
         if not self.seen:
             return None
         ordered = sorted(self.delays)
         return [100 * (packets - len(self.seen)) / packets, self.disordered, percentile(ordered, 50), percentile(ordered, 99)]
+
+
+def result(arrivals, packets, interval):
+    """The row of a stream and how much slower it was sent than it should be, or nothing if none of it came."""
+    return arrivals and [arrivals.row(packets), arrivals.slower(interval)]
 
 
 def send_stream(send, stream, packets, interval, size):
@@ -90,8 +104,7 @@ def serve(port):
             asked = json.loads(packet[12:])
             threading.Thread(target=send_stream, args=(lambda data, to=caller: sock.sendto(data, to), stream, *asked), daemon=True).start()
         elif kind == END:
-            result = arrivals.get(stream, Arrivals()).row(json.loads(packet[12:]))
-            sock.sendto(RESULT + stream + json.dumps(result).encode(), caller)
+            sock.sendto(RESULT + stream + json.dumps(result(arrivals.get(stream), *json.loads(packet[12:]))).encode(), caller)
         elif packet[:1] == b"\xc0":
             # Whoever waits for this server asks as if it spoke QUIC.
             sock.sendto(quic_versions(packet), caller)
@@ -142,7 +155,7 @@ def measure_down(sock, stream, packets, interval, size):
                 # The last one. Some that were sent before it may still come.
                 end = min(end, time.monotonic() + 1)
         elif time.monotonic() > end:
-            return arrivals.row(packets)
+            return result(arrivals, packets, interval)
         try:
             packet = sock.recv(head)
         except BlockingIOError:
@@ -157,7 +170,7 @@ def measure_down(sock, stream, packets, interval, size):
 def measure_up(sock, stream, packets, interval, size):
     send_stream(sock.send, stream, packets, interval, size)
     time.sleep(1)
-    packet = ask(sock, END + stream + json.dumps(packets).encode(), stream, RESULT)
+    packet = ask(sock, END + stream + json.dumps([packets, interval]).encode(), stream, RESULT)
     return json.loads(packet[12:]) if packet else None
 
 
@@ -171,9 +184,12 @@ def measure(options):
         sock.connect((socket.gethostbyname(options.host), options.port))
         stream = os.urandom(8)
         with sock:
-            row = {"up": measure_up, "down": measure_down}[options.direction](sock, stream, packets, interval, options.size)
-        if row is None:
+            found = {"up": measure_up, "down": measure_down}[options.direction](sock, stream, packets, interval, options.size)
+        if found is None:
             sys.exit(f"udp: nothing of run {run + 1} arrived")
+        row, slower = found
+        if slower > 1.1:
+            sys.exit(f"udp: to send run {run + 1} took {slower:.2f} times as long as {options.mbits:g} Mbit/s take, so this machine is too slow or too busy")
         print(*row, flush=True)
 
 

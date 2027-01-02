@@ -206,6 +206,11 @@ class Udp(unittest.TestCase):
                         lost, disordered, middle, most = map(float, line.split())
                         self.assertEqual((lost, disordered), (0, 0), direction)
                         self.assertTrue(0 < middle <= most < 1000, line)
+                    # Nothing is lost or late of a stream that no program can send so fast, but it is not that stream.
+                    command = [*client, direction, "127.0.0.1", port, "--mbits", "5000", "--size", "100", "--seconds", "0.01"]
+                    result = subprocess.run(command, capture_output=True, text=True, check=False)
+                    self.assertEqual((result.returncode, result.stdout), (1, ""), direction)
+                    self.assertIn("times as long as 5000 Mbit/s take", result.stderr)
             finally:
                 server.kill()
 
