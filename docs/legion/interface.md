@@ -65,7 +65,8 @@ the tokens; a colour, size or duration written by hand is a mistake.
   them, and what was chosen runs after the menu's own history entry has gone.
 - **A step inside a sheet** (`step` and `onBack` of `Sheet`) has a history entry of its own: Escape,
   Back and the arrow return to the first page with everything as chosen. Who keeps the entry of such a
-  sheet itself leaves it with `leaveEntry` from `lib/history.js`, which takes the step along.
+  sheet itself makes it with `pushOver` and leaves it with `leaveEntry`, both from `lib/history.js`:
+  the step goes along, and the next song below the sheet stays.
 - **Scroll** is remembered per place (`scrollPlace` in `lib/route.js`).
 - **The title bar** of a window that draws its own (`data-titlebar="overlay"`) keeps the top
   `--titlebar` clear at the left for the system's buttons. Headers and the rail carry

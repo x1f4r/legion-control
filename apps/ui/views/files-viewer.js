@@ -578,10 +578,10 @@ export function FilesViewer({
     return () => window.removeEventListener('popstate', onPopState);
   }, [fullscreenController, onRegisterPopState]);
 
-  // Leaving full screen takes the history entries over it along, the menu's too.
+  // Leaving full screen with its history entry takes the entries over it along, the menu's too.
   useEffect(() => {
-    if (!fullscreenState.active) setMoreOpen(false);
-  }, [fullscreenState.active]);
+    if (!fullscreenState.pushedHistory) setMoreOpen(false);
+  }, [fullscreenState.pushedHistory]);
 
   // Picture viewer: hidden viewer bars and hidden system bars are one state owned by the controller.
   useEffect(() => {
