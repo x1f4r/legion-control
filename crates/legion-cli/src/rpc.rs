@@ -16,7 +16,9 @@ use legion_core::proto::{
     INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Id, METHOD_NOT_FOUND, Notification,
     PARSE_ERROR, Request, Response, RpcError, TOOL_ERROR, ToolList, ToolsParams, method,
 };
-use legion_core::{CANCEL_GRACE, Call, CancellationToken, Door, EventSink, Node, Router};
+use legion_core::{
+    CANCEL_GRACE, Call, CallPeer, Caller, CancellationToken, Door, EventSink, Node, Router,
+};
 use legion_wire::PeerKey;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -70,15 +72,29 @@ where
     .await
 }
 
-/// Serves one session until `input` ends, `output` closes, or `shutdown` is cancelled.
+/// Whom a session is for, as the door that opened it found out. Every call in it gets this.
+pub struct Whom {
+    /// [`Door::Rpc`] for a standalone `legion rpc` session, [`Door::Ssh`] behind
+    /// `legion gate --as`, and [`Door::Mesh`] for whoever came over the mesh.
+    pub door: Door,
+    /// The principal the door pinned.
+    pub pinned: Option<String>,
+    /// The name of a paired device.
+    pub device: Option<String>,
+    /// The identifier of its pairing.
+    pub pairing_id: Option<String>,
+    /// Who it is on the mesh, when it came that way.
+    pub peer: Option<CallPeer>,
+    /// For whom every call here is made besides its caller, see [`Call::behalf`].
+    pub carried: Vec<PeerKey>,
+}
+
+/// Serves one session of somebody who did not come over the mesh, as [`serve_for`] does.
 ///
 /// `door` is [`Door::Rpc`] for a standalone `legion rpc` session and [`Door::Ssh`] when served
 /// behind `legion gate --as` (with `device` and `pairing_id` set whenever `--device` /
 /// `--pairing` were passed). `carried` is for whom every call here is made besides its caller, see
 /// [`Call::behalf`].
-///
-/// When `shutdown` fires, every running call is cancelled, drained within [`SHUTDOWN_GRACE`], and
-/// the router is shut down cleanly before returning.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_until<R, W>(
     input: R,
@@ -90,6 +106,33 @@ pub async fn serve_until<R, W>(
     device: Option<String>,
     pairing_id: Option<String>,
     carried: Vec<PeerKey>,
+    shutdown: CancellationToken,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let whom = Whom {
+        door,
+        pinned,
+        device,
+        pairing_id,
+        peer: None,
+        carried,
+    };
+    serve_for(input, output, node, router, whom, shutdown).await
+}
+
+/// Serves one session until `input` ends, `output` closes, or `shutdown` is cancelled.
+///
+/// When `shutdown` fires, every running call is cancelled, drained within [`SHUTDOWN_GRACE`], and
+/// the router is shut down cleanly before returning.
+pub async fn serve_for<R, W>(
+    input: R,
+    output: W,
+    node: Node,
+    router: Arc<dyn Router>,
+    whom: Whom,
     shutdown: CancellationToken,
 ) -> io::Result<()>
 where
@@ -112,11 +155,7 @@ where
     let mut session = Session {
         node,
         router,
-        pinned,
-        door,
-        device,
-        pairing_id,
-        carried,
+        whom,
         out: lines,
         running: Arc::new(Mutex::new(HashMap::new())),
         calls: JoinSet::new(),
@@ -277,11 +316,7 @@ async fn read_line<R: AsyncBufRead + Unpin>(
 struct Session {
     node: Node,
     router: Arc<dyn Router>,
-    pinned: Option<String>,
-    door: Door,
-    device: Option<String>,
-    pairing_id: Option<String>,
-    carried: Vec<PeerKey>,
+    whom: Whom,
     out: Sender<String>,
     running: Arc<Mutex<HashMap<Id, CancellationToken>>>,
     calls: JoinSet<()>,
@@ -362,7 +397,7 @@ impl Session {
         // A call is checked where it runs or is forwarded, and one that is cancelled gives nothing
         // away. What the session answers by itself is checked here.
         if matches!(request.method.as_str(), method::HELLO | method::TOOLS)
-            && let Err(error) = self.node.check_pairing(self.pairing_id.as_deref())
+            && let Err(error) = self.node.check_caller(&self.caller())
         {
             return self
                 .reply(Some(id), Err(RpcError::new(TOOL_ERROR, error)))
@@ -372,7 +407,7 @@ impl Session {
             method::HELLO => {
                 let result = params::<HelloParams>(request.params).and_then(|params| {
                     self.node
-                        .hello_for(&params, self.pinned.as_deref())
+                        .hello_for(&params, self.whom.pinned.as_deref())
                         .map_err(|error| RpcError::new(TOOL_ERROR, error))
                         .and_then(|hello| to_value(&hello))
                 });
@@ -410,6 +445,14 @@ impl Session {
                 )
                 .await;
             }
+        }
+    }
+
+    fn caller(&self) -> Caller {
+        Caller {
+            pinned: self.whom.pinned.clone(),
+            pairing_id: self.whom.pairing_id.clone(),
+            peer: self.whom.peer.clone(),
         }
     }
 
@@ -499,16 +542,16 @@ impl Session {
             tool: params.tool,
             args: params.args,
             as_principal: params.as_principal,
-            door: self.door,
-            pinned: self.pinned.clone(),
-            device: self.device.clone(),
-            pairing_id: self.pairing_id.clone(),
+            door: self.whom.door,
+            pinned: self.whom.pinned.clone(),
+            device: self.whom.device.clone(),
+            pairing_id: self.whom.pairing_id.clone(),
             cancel,
             events,
             hops: params.hops,
             credential_expires: None,
-            peer: None,
-            carried: self.carried.clone(),
+            peer: self.whom.peer.clone(),
+            carried: self.whom.carried.clone(),
         };
         let node = self.node.clone();
         let router = Arc::clone(&self.router);
@@ -992,6 +1035,123 @@ mod tests {
             .unwrap();
         let said: Value = serde_json::from_str(said.trim()).unwrap();
         assert_eq!(said["result"], json!({"for": [phone]}), "{said}");
+    }
+
+    /// Serves these requests to somebody from the door, and returns the reply to each, as it stands
+    /// in the line.
+    async fn replies_to(node: &Node, whom: Whom, requests: &[Value]) -> Vec<String> {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let (input, output) = tokio::io::split(far);
+        let session = tokio::spawn(serve_for(
+            input,
+            output,
+            node.clone(),
+            Arc::new(Local),
+            whom,
+            CancellationToken::new(),
+        ));
+        let mut near = BufReader::new(near);
+        let mut replies = Vec::new();
+        for request in requests {
+            let line = format!("{request}\n");
+            near.get_mut().write_all(line.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            near.read_line(&mut reply).await.unwrap();
+            replies.push(reply);
+        }
+        drop(near);
+        session.await.unwrap().unwrap();
+        replies
+    }
+
+    fn whom(door: Door, pinned: Option<&str>) -> Whom {
+        Whom {
+            door,
+            pinned: pinned.map(str::to_owned),
+            device: None,
+            pairing_id: None,
+            peer: None,
+            carried: Vec::new(),
+        }
+    }
+
+    fn request(id: u32, method: &str, params: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    }
+
+    fn pi() -> CallPeer {
+        CallPeer {
+            name: "pi".to_owned(),
+            key: PeerKey([0xab; 32]),
+            conn: 7,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_over_the_mesh_answers_only_while_its_machine_may_be_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        let mut registry = Registry::new();
+        registry.add_fn("t.echo", Effect::Read, "Echoes.", echo);
+        {
+            let blocked = blocked.clone();
+            registry.set_peer_check(
+                move |peer, principal| {
+                    assert_eq!((peer, principal), (&pi(), "operator"));
+                    if blocked.exists() {
+                        return Err(ErrorBody::new(ErrorCode::Denied, "pi was blocked."));
+                    }
+                    Ok(())
+                },
+                &[],
+            );
+        }
+        let node = Node::new(Paths::under(dir.path()), registry);
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(
+            dir.path().join("config").join("policy.toml"),
+            "[principals]\noperator = { role = \"operator\" }\n[roles.operator]\nallow = [\"effect:read\"]\n",
+        )
+        .unwrap();
+        let from_pi = || {
+            let mut whom = whom(Door::Mesh, Some("operator"));
+            whom.peer = Some(pi());
+            whom
+        };
+        let hello = json!({"client": "test", "version": "0", "protocol": 1});
+        let requests = [
+            request(1, "hello", hello),
+            request(2, "tools", json!({})),
+            request(3, "call", json!({"tool": "t.echo", "as": "owner"})),
+            request(4, "call", json!({"tool": "t.echo", "as": "observer"})),
+        ];
+        let errors = |replies: Vec<String>| -> Vec<Option<String>> {
+            replies
+                .iter()
+                .map(|reply| {
+                    let reply: Value = serde_json::from_str(reply).unwrap();
+                    let message = reply.get("error")?["data"]["message"].as_str();
+                    Some(message.unwrap().to_owned())
+                })
+                .collect()
+        };
+        assert_eq!(
+            errors(replies_to(&node, from_pi(), &requests).await),
+            [
+                None,
+                None,
+                None,
+                Some(
+                    "The machine that asks is operator here and may not act as observer."
+                        .to_owned()
+                )
+            ]
+        );
+        std::fs::write(&blocked, "").unwrap();
+        assert_eq!(
+            errors(replies_to(&node, from_pi(), &requests).await),
+            vec![Some("pi was blocked.".to_owned()); 4]
+        );
     }
 
     async fn lines(input: &[u8], longest: usize) -> Vec<Result<Vec<u8>, &'static str>> {

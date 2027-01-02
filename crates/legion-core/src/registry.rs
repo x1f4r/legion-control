@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::config::{ConfigStore, Document, NodeFile};
+use crate::ctx::CallPeer;
 use crate::paths::Paths;
 use crate::policy::{Grant, Policy};
 use crate::tool::{FnTool, Handler, Tool};
@@ -50,6 +51,11 @@ pub trait ToolSource: Send + Sync + 'static {
 /// an error when it was removed or is held back, or when that cannot be told.
 pub type PairingCheck = fn(&Paths, &ConfigStore, &str) -> Result<(), ErrorBody>;
 
+/// Says whether a machine or device that came over the mesh may still use the session it has open,
+/// as the principal that the session was opened for: an error when its key was removed or blocked,
+/// when it has another principal by now, or when that cannot be told.
+pub(crate) type PeerCheck = Arc<dyn Fn(&CallPeer, &str) -> Result<(), ErrorBody> + Send + Sync>;
+
 /// Every tool a node offers, by name, and every configuration document `meta.doctor` checks.
 ///
 /// Each tool family has a `register(&mut Registry)` that adds its tools here, and the doors read
@@ -59,7 +65,8 @@ pub struct Registry {
     documents: Vec<DocumentInfo>,
     sources: Vec<Arc<dyn ToolSource>>,
     pairing_check: Option<PairingCheck>,
-    finish_unpaired: &'static [&'static str],
+    peer_check: Option<PeerCheck>,
+    finish: Vec<&'static str>,
 }
 
 impl Default for Registry {
@@ -77,7 +84,8 @@ impl Registry {
             documents: Vec::new(),
             sources: Vec::new(),
             pairing_check: None,
-            finish_unpaired: &[],
+            peer_check: None,
+            finish: Vec::new(),
         };
         registry.add_document::<NodeFile>();
         registry.add_document::<Policy>();
@@ -251,22 +259,39 @@ impl Registry {
 
     /// Sets how the node finds out whether a paired device may still use it, which it does for every
     /// call of a session with a pairing identifier
-    /// ([`Node::check_pairing`](crate::Node::check_pairing)) and while the call runs.
+    /// ([`Node::check_caller`](crate::Node::check_caller)) and while the call runs.
     ///
     /// `finish` names the tools whose calls run to their end although the device that made them is
     /// removed meanwhile. That is for the tool that removes devices: cut off in the middle, a
     /// device removing itself would stay trusted by the machines not told yet.
     pub fn set_pairing_check(&mut self, check: PairingCheck, finish: &'static [&'static str]) {
         self.pairing_check = Some(check);
-        self.finish_unpaired = finish;
+        self.finish.extend(finish);
+    }
+
+    /// The same for whoever came over the mesh ([`Call::peer`](crate::Call::peer)). Without such a
+    /// check every call from there is refused. For a paired device that came that way both checks
+    /// must agree, and a tool named in either `finish` runs to its end.
+    pub fn set_peer_check(
+        &mut self,
+        check: impl Fn(&CallPeer, &str) -> Result<(), ErrorBody> + Send + Sync + 'static,
+        finish: &'static [&'static str],
+    ) {
+        self.peer_check = Some(Arc::new(check));
+        self.finish.extend(finish);
     }
 
     pub(crate) fn pairing_check(&self) -> Option<PairingCheck> {
         self.pairing_check
     }
 
-    pub(crate) fn finishes_unpaired(&self, tool: &str) -> bool {
-        self.finish_unpaired.contains(&tool)
+    pub(crate) fn peer_check(&self) -> Option<&PeerCheck> {
+        self.peer_check.as_ref()
+    }
+
+    /// Whether a call of `tool` is left to run although its caller may no longer be here.
+    pub(crate) fn finishes(&self, tool: &str) -> bool {
+        self.finish.contains(&tool)
     }
 
     /// Registers a reloadable source of tools consulted after built-ins.
