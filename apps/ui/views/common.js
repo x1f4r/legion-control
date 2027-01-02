@@ -14,7 +14,7 @@ import { buildTraceGeometry, TRACE_WINDOW_MS } from '../lib/machine-monitor.js';
 import { classifyResult, fanOutEntries, isFanOut } from '../lib/result.js';
 import { routeHref } from '../lib/route.js';
 import { cancelWork, waitingWork, watchWork } from '../lib/wake.js';
-import { sayLate } from './kept.js';
+import { say } from './kept.js';
 
 // Renders text with single-backtick spans turned into inline <code> elements (text nodes only).
 export function CodeText({ text }) {
@@ -532,7 +532,7 @@ export function CopyButton({ text, label = 'Copy', iconOnly = false }) {
   async function onCopy(e) {
     if (e) e.stopPropagation();
     if (!(await writeClipboard(String(text ?? '')))) {
-      sayLate('Could not copy.');
+      say('Could not copy.');
       return;
     }
     setCopied(true);

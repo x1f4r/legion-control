@@ -28,7 +28,7 @@ import { mayWake } from '../lib/wake.js';
 import { useMenu } from './files-menu.js';
 import { Choices, Notice, Sheet, UnreadNotice, writeClipboard } from './common.js';
 import { FileName, FileNameList, FileNameSingle } from './file-name.js';
-import { sayLate, useSlow } from './kept.js';
+import { say, useSending } from './kept.js';
 
 function safeStorage() {
   try {
@@ -38,19 +38,9 @@ function safeStorage() {
   }
 }
 
-/**
- * What a sheet sends to a machine, one thing at a time. The sheet waits for the answer, and can be
- * closed once that takes long. Then a failure is said at the edge of the window, and a sheet opened
- * since is left alone.
- */
+/** `useSending` for these sheets: how they are closed while a machine takes its time. */
 function useCommit(onClose) {
-  const [busy, setBusy] = useState(false);
-  const slow = useSlow(busy);
-  const [error, setError] = useState(null);
-  const shown = useRef(true);
-  useLayoutEffect(() => () => {
-    shown.current = false;
-  }, []);
+  const { busy, slow, error, setError, isOpen, send } = useSending();
   return {
     busy,
     error,
@@ -59,23 +49,9 @@ function useCommit(onClose) {
     cancel: html`
       <button type="button" class="btn" disabled=${busy && !slow} onClick=${onClose}>${slow ? 'Close' : 'Cancel'}</button>
     `,
-    closeIfShown: () => shown.current && onClose(),
-    /** Whether `work` succeeded. `failed` says what did not happen, for when nobody sees the sheet. */
-    async commit(failed, work) {
-      if (busy) return false;
-      setBusy(true);
-      setError(null);
-      try {
-        await work();
-        return true;
-      } catch (err) {
-        if (shown.current) setError(err);
-        else sayLate(failed, err);
-        return false;
-      } finally {
-        setBusy(false);
-      }
-    },
+    closeIfShown: () => isOpen() && onClose(),
+    /** Whether `work` succeeded. `doing` names it for when the sheet is gone. */
+    commit: async (doing, work) => Boolean(await send(doing, work)),
   };
 }
 
@@ -372,7 +348,7 @@ export function SendToSheet({
       failed > 0 && `${which(failed)} ${failed === 1 ? 'was' : 'were'} not ${happened}.`,
     ];
     // A machine that stopped in the middle says only that it did.
-    sayLate(said.filter(Boolean).join(' '), error.code === 'cancelled' || error.unsure ? null : error);
+    say(said.filter(Boolean).join(' '), error.code === 'cancelled' || error.unsure ? null : error);
   }
 
   const isDeviceDest = dest === '__device__';
@@ -744,7 +720,7 @@ export function SendToSheet({
               <button
                 type="button"
                 class="btn primary"
-                disabled=${!dest}
+                disabled=${!dest || isDestOff}
                 onClick=${handleConfirm}
               >
                 ${confirmLabel}
@@ -1045,7 +1021,7 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
       return;
     }
     const target = joinFilePath(parentPath, trimmed);
-    const made = await commit(`${trimmed} was not created on ${machine}.`, () =>
+    const made = await commit(`Creating ${trimmed} on ${machine}`, () =>
       capsStore
         ? capsStore.call('fs.mkdir', { path: target, parents: false }, { on: machine, optional: ['parents'] })
         : link.call('fs.mkdir', { path: target, parents: false }, { on: machine }),
@@ -1104,7 +1080,7 @@ export function RenameSheet({ machine, entry, link, capsStore = null, folderChan
       return;
     }
     const args = { from: entry.path, to: nextPath, overwrite: false };
-    const renamed = await commit(`${entry.name || baseFileName(entry.path)} was not renamed.`, () =>
+    const renamed = await commit(`Renaming ${entry.name || baseFileName(entry.path)}`, () =>
       capsStore
         ? capsStore.call('fs.move', args, { on: machine, optional: ['overwrite'] })
         : link.call('fs.move', args, { on: machine }),
@@ -1221,9 +1197,9 @@ function useSyncFiles({ syncFolder, localNode, link, folderChanges = null, onCha
     };
   }, [syncFolder.id, reads]);
 
-  async function act(file, failed, action, args = {}) {
+  async function act(file, doing, action, args = {}) {
     setBusyOn(`${file.path}\0${args.keep || ''}`);
-    const done = await commit(failed, () =>
+    const done = await commit(doing, () =>
       link.call(action, { id: syncFolder.id, path: file.path, ...args }, { on: localNode }),
     );
     // It may have happened without an answer, and an answer from before this would bring the file back.
@@ -1258,7 +1234,7 @@ export function SyncConflictsSheet(props) {
   const { files, busy, close, act, isBusy, notice } = useSyncFiles(
     props, props.syncFolder.conflicts, 'sync.conflicts', 'conflicts',
   );
-  const resolve = (c, keep) => act(c, `${c.path} still has two versions.`, 'sync.resolve', { keep });
+  const resolve = (c, keep) => act(c, `Settling ${c.path}`, 'sync.resolve', { keep });
 
   return html`
     <${Sheet} entry=${false} className="files-sheet" title="Files with two versions" onClose=${close}>
@@ -1345,7 +1321,7 @@ export function SyncBinSheet(props) {
                       aria-label=${`Restore ${item.path}`}
                       disabled=${busy}
                       aria-busy=${isBusy(item)}
-                      onClick=${() => act(item, `${item.path} was not restored.`, 'sync.restore')}
+                      onClick=${() => act(item, `Restoring ${item.path}`, 'sync.restore')}
                     >
                       Restore
                     </button>
@@ -1368,7 +1344,7 @@ export function SyncAddMachineSheet({ syncFolder, localNode, machines, link, onC
   async function submit(e) {
     e.preventDefault();
     if (!machine || !path.trim()) return;
-    const added = await commit(`${machine} was not added to ${syncFolder.name}.`, () =>
+    const added = await commit(`Adding ${machine} to ${syncFolder.name}`, () =>
       link.call('sync.add', { id: syncFolder.id, machine, path: path.trim() }, { on: localNode }),
     );
     if (!added) return;

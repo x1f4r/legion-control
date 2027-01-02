@@ -27,7 +27,7 @@ import { followTransfers } from '../lib/transfers.js';
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Choices } from './common.js';
 import { FileNameSingle } from './file-name.js';
-import { sayLate } from './kept.js';
+import { say, sayLate } from './kept.js';
 
 function storage() {
   try {
@@ -97,7 +97,7 @@ function ShareIntake({ link, machines = null, capsStore = null, technical = fals
       })().catch((err) => {
         if (pendingRef.current !== flight) return;
         setReading(false);
-        if (fromEvent) sayLate('Legion could not open what you shared.', err);
+        if (fromEvent) say('Legion could not open what you shared.', err);
       });
       pendingRef.current = flight;
     },
@@ -411,7 +411,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
             if (!busy && !unfinished) return;
             // The message would lie behind this screen, if it is still there.
             if (stays && rootRef.current) finish({ hiddenAs: 'sending' });
-            sayLate(`Sending to ${target} was not cancelled.`, err);
+            sayLate(`Cancelling what goes to ${target}`, err);
           });
           if (stays) {
             setCancelled(true);

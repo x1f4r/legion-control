@@ -45,8 +45,9 @@ export function CheckupScreen(props) {
           return !checks.some((c) => findingId(machine, c) === id && checkLevel(c) !== 'ok');
         });
       } catch (error) {
-        failure = { id, title: `${checkTitle(check)} on ${machine} was not repaired.`, error };
-        if (!repairs.watched(HERE)) sayLate(failure.title, error);
+        const what = `${checkTitle(check)} on ${machine}`;
+        failure = { id, title: `${what} was not repaired.`, error };
+        if (!repairs.watched(HERE)) sayLate(`Repairing ${what}`, error);
       }
       readAgain(machine);
       repairs.patch(HERE, { [machine]: { failed: failure } });
@@ -54,6 +55,7 @@ export function CheckupScreen(props) {
     if (action.tool !== 'meta.doctor') return run();
     return onRequestConfirm({
       title: `Clear this on ${machine}?`,
+      doing: `Clearing it on ${machine}`,
       summary: 'Only once you have looked at the roles and the paired devices there.',
       confirmLabel: 'Clear',
       danger: false,

@@ -5,7 +5,7 @@ import { buildToolDefinition, makeSure, parseAsks, readFrom, toCommandLine, tool
 import { Notice, Sheet } from '../common.js';
 import { change, useChanges } from '../kept.js';
 import { ToolDetail } from '../tools.js';
-import { ChoiceList, FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
+import { ChoiceList, FormSheet, Gaps, mayUse, namesNow, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
 
 // The words for what a tool may do decide which roles may run it, so they are said plainly.
 const EFFECTS = [
@@ -81,7 +81,8 @@ export function CustomToolsScreen(props) {
   }
   const open = (machine, tool) =>
     ask(machine, tool.name, async () => {
-      const isKnown = isOffered(capsStore.get(machine).toolMap?.get(tool.name), tool);
+      // One whose meaning was changed since would run as what it was.
+      const isKnown = reads.get(machine).isNow && isOffered(capsStore.get(machine).toolMap?.get(tool.name), tool);
       const entry = await capsStore.ensure(machine, { force: !isKnown });
       return () => setRunning({ machine, tool, spec: entry.toolMap.get(tool.name) || null });
     });
@@ -160,13 +161,14 @@ export function CustomToolsScreen(props) {
         : null}
       ${editing
         ? html`<${ToolForm} key=${editing.shown?.name || 'new'} ...${editing} places=${places} link=${link}
-            taken=${Object.fromEntries(groups.map((g) => [g.machine, g.tools.map((t) => t.name)]))}
+            taken=${(name) => namesNow(reads.get(name), 'tools')}
             locked=${Boolean(editing.shown) && isChanging(editing.machine, editing.shown.name)}
             onClose=${() => setEditing(null)}
             onRemove=${editing.shown && mayUse(props, editing.machine, 'ext.remove')
               ? () =>
                   onRequestConfirm({
                     title: `Remove ${toolDisplayName(editing.shown.name)}?`,
+                    doing: `Removing ${toolDisplayName(editing.shown.name)} from ${editing.machine}`,
                     summary: machines.length > 1
                       ? `It is gone from ${editing.machine}. A copy on another machine stays, and comes back when settings are shared.`
                       : `It is gone from ${editing.machine}.`,
@@ -201,11 +203,12 @@ function ToolForm({ machine: first, shown, places, taken, link, locked, onClose,
   const [asks, setAsks] = useState(Object.keys(shown?.params || {}).join(', '));
   const [effect, setEffect] = useState(shown?.effect || 'exec');
   const name = shown ? shown.name : toToolName(title);
-  const clash = !shown && (taken[machine] || []).includes(name) ? `${machine} already has it` : null;
+  const clash = !shown && taken(machine).includes(name) ? `${machine} already has it` : null;
   const values = parseAsks(asks);
   return html`
     <${FormSheet}
       title=${shown ? `${toolDisplayName(shown.name)} on ${machine}` : 'New tool'}
+      doing=${`Saving ${toolDisplayName(name)} on ${machine}`}
       submit="Save"
       ready=${Boolean(name && description.trim() && command.trim() && !clash)}
       locked=${locked}

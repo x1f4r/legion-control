@@ -3,7 +3,7 @@
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Loading, Notice, UnreadNotice } from './common.js';
 import { FileNameSingle } from './file-name.js';
-import { keepState, sayLate, useReadAgain } from './kept.js';
+import { failedTitle, keepState, sayLate, useReadAgain } from './kept.js';
 import { Menu, MoreButton } from './menu.js';
 import { plainErrorMessage } from '../lib/errors.js';
 import { callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
@@ -41,12 +41,19 @@ async function load(link, on) {
   if (reading.get(on) === turn) works.patch(on, { loadError });
 }
 
-/** Runs one thing for a project. */
-async function work({ link, on, name, doing, run }) {
+/** Keeps `on` for one thing for one project, until `busy` is taken away again. */
+function reserve(on, name, doing) {
+  const { busy } = works.get(on);
+  if (busy) throw { code: 'busy', message: `${on} is still working on ${busy.name}.`, hint: null };
   const ctrl = new AbortController();
   works.patch(on, { ctrl, busy: { name, doing }, failure: null, output: null });
-  const title = `${doing.replace('…', '')}${doing.startsWith('Running') ? ' for' : ''} ${name} on ${on} did not work.`;
-  const late = (error = null) => works.watched(on) || sayLate(title, error);
+  return ctrl;
+}
+
+/** Runs one thing for a project, for which `ctrl` keeps the machine. */
+async function work({ link, on, name, doing, run, ctrl = reserve(on, name, doing) }) {
+  const what = `${doing.replace('…', '')}${doing.startsWith('Running') ? ' for' : ''} ${name} on ${on}`;
+  const late = (error = null) => works.watched(on) || sayLate(what, error);
   try {
     const output = { name, ...(await run(ctrl.signal)) };
     works.patch(on, { output });
@@ -54,7 +61,7 @@ async function work({ link, on, name, doing, run }) {
     await load(link, on);
   } catch (error) {
     if (error?.code !== 'cancelled') {
-      works.patch(on, { failure: { name, title, error } });
+      works.patch(on, { failure: { name, title: failedTitle(what, error), error } });
       late(error);
     }
   } finally {
@@ -62,16 +69,28 @@ async function work({ link, on, name, doing, run }) {
   }
 }
 
-/** The project `on` is busy with, if any: one thing at a time. */
-export const busyProject = (on) => works.get(on).busy?.name || null;
-
-/** Clones a project `on` already lists. Its Projects tab shows how it goes and can stop it. */
-export function cloneProject({ link, on, name }) {
-  return work({
+/**
+ * Clones a project once `record` has put it on the list of `on`, which throws what goes wrong there.
+ * The clone goes on after that: the Projects tab shows how it goes and can stop it.
+ */
+export async function cloneProject({ link, on, name, record = null }) {
+  const doing = 'Cloning…';
+  const ctrl = reserve(on, name, doing);
+  const free = () => works.patch(on, { ctrl: null, busy: null });
+  try {
+    await record?.();
+  } catch (error) {
+    free();
+    throw error;
+  }
+  // It can be stopped before it began.
+  if (ctrl.signal.aborted) return free();
+  work({
     link,
     on,
     name,
-    doing: 'Cloning…',
+    doing,
+    ctrl,
     run: async (signal) => {
       const res = await link.call('proj.clone', { project: name }, { on, signal });
       return { text: res?.path ? `Cloned to ${res.path}` : 'Cloned.' };
@@ -96,22 +115,25 @@ export function projectFacts(project) {
     .join(', ') || project.description || '';
 }
 
-export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRefresh = null }) {
+/** `away`: what is shown while the machine is off. What broke off with it is said above that. */
+export function ProjectsTab({ machine, away = null, link, allowedSet, onOpenJob, onRegisterRefresh = null }) {
   const [menu, setMenu] = useState(null);
   const on = machine.name;
   const { busy = null, output = null, failure = null, loadError = null } = works.use(on, (w) => Boolean(w.busy));
-  const projects = seen.get(on) || null;
+  const known = seen.get(on) || null;
+  // One that is being cloned may not be on the list yet.
+  const projects = known && busy && !known.some((p) => p.name === busy.name) ? [...known, { name: busy.name }] : known;
   const may = (tool) => (allowedSet ? allowedSet.has(tool) : true);
 
   useEffect(() => {
-    load(link, on);
-  }, [on]);
+    if (!away) load(link, on);
+  }, [on, !away]);
   useReadAgain((name) => (name === on ? load(link, on) : null));
 
   useEffect(() => {
-    if (typeof onRegisterRefresh !== 'function') return undefined;
+    if (away || typeof onRegisterRefresh !== 'function') return undefined;
     return onRegisterRefresh(() => load(link, on));
-  }, [onRegisterRefresh, on]);
+  }, [onRegisterRefresh, on, !away]);
 
   // Stop takes the place of the button that started the work. Once it is over, the focus goes back
   // to that button, unless it went somewhere else meanwhile.
@@ -199,12 +221,14 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
   const failureNotice = (title) => html`
     <${Notice}
       title=${title}
-      error=${failure.error}
+      error=${title ? null : failure.error}
+      technical=${title ? true : undefined}
       hint=${title && plainErrorMessage(failure.error, '')}
       onDismiss=${() => works.patch(on, { failure: null })}
     />
   `;
 
+  if (away) return html`<div class="section">${failure ? failureNotice(failure.title) : null}${away}</div>`;
   return html`
     <div class="section">
       ${loadError ? html`<${UnreadNotice} error=${loadError} onRetry=${() => load(link, on)} />` : null}

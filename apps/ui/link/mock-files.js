@@ -2183,7 +2183,8 @@ export function createMockFilesState({
         const norm = normalizePath(args?.path || '');
         const existing = favourites.find((f) => f.machine === mName && f.path === norm);
         if (existing) {
-          if (typeof args?.pinned === 'boolean') existing.pinned = args.pinned;
+          // Like the node, it never unpins.
+          if (args?.pinned) existing.pinned = true;
           if (args?.label) existing.label = args.label;
           return { entry: { ...existing } };
         }

@@ -49,6 +49,15 @@
   overflow-wrap: break-word;
 }
 
+/* It waits for what its machine says now, which is mostly there before the button looks so. */
+.manage .btn.waits[disabled]:not([aria-busy="true"]) {
+  animation: manage-waits var(--quick) 400ms backwards;
+}
+
+@keyframes manage-waits {
+  from { opacity: 1; }
+}
+
 .manage-mark {
   flex: none;
   width: 8px;

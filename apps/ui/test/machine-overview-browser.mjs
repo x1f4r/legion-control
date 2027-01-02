@@ -478,7 +478,7 @@ overviewTest('stopping programs', async ({ url, browser, tracker, errors }) => {
   await sheet.getByRole('button', { name: 'Close' }).click();
   await sheet.waitFor({ state: 'hidden' });
   await letAnswer(page);
-  await page.getByText('python3 on tower did not stop.').waitFor();
+  await page.getByText('Stopping python3 on tower did not work.').waitFor();
   await page.evaluate(() => { window.__LEGION_MOCK_CALLS__ = []; });
   await page.locator('button.row', { hasText: 'python3' }).click();
   await sheet.getByRole('button', { name: 'Stop', exact: true }).click();
@@ -541,6 +541,39 @@ overviewTest('stopping programs', async ({ url, browser, tracker, errors }) => {
   assert.ok(allProcs.every((c) => c.args.limit === 30), 'only the sheet asks while it is open');
   await shot(page, 'phone-all-programs');
   await all.getByRole('button', { name: 'Close' }).click();
+  await ctx.close();
+});
+
+overviewTest('a restart is sent once, and a command goes on while its machine is taken to be off', async ({ url, browser, tracker, errors }) => {
+  const { ctx, page } = await openPage(browser, tracker, errors, { viewport: DESKTOP });
+  await page.goto(`${url}/?mock=multi#/machines/pi`, { waitUntil: 'domcontentloaded' });
+  const sheet = page.locator('.sheet');
+  const sent = (tool) => page.evaluate((name) => window.__LEGION_MOCK_CALLS__.filter((c) => c.tool === name).length, tool);
+  const more = page.locator('.power-button');
+  await more.click();
+  await page.evaluate(() => (window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) => (/^(power\.|exec\.run)/.test(tool) ? new Promise(() => {}) : null)));
+  await page.getByRole('button', { name: 'Restart', exact: true }).click();
+  await sheet.getByRole('button', { name: 'Restart pi' }).click();
+  await sheet.getByRole('button', { name: 'Close' }).click();
+  await page.locator('.toast-banner', { hasText: 'Restarting pi…' }).waitFor();
+  await more.click();
+  assert.ok(await page.getByRole('button', { name: 'Restart', exact: true }).isDisabled());
+  await page.keyboard.press('Escape');
+
+  await page.evaluate(() => (window.location.hash = '#/machines/pi/command'));
+  await page.locator('.prompt input').fill('make all');
+  await page.keyboard.press('Enter');
+  await page.locator('.terminal', { hasText: 'make all' }).waitFor();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK__.setMachineReachable('pi', false);
+    document.activeElement.blur();
+  });
+  await page.keyboard.press('Control+k');
+  await page.getByRole('option', { name: 'Check machines' }).click();
+  await page.getByText('Off just now').first().waitFor();
+  assert.match(await page.locator('.terminal').innerText(), /make all/);
+  assert.doesNotMatch(await page.locator('.terminal').innerText(), /Stopped/);
+  assert.equal(await sent('exec.run'), 1);
   await ctx.close();
 });
 

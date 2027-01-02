@@ -7,7 +7,7 @@ import { describeGaps, joinNames, readFrom, unexplainedFailures } from '../../li
 import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite, splitRoleDescription } from '../../lib/settings.js';
 import { CutOff, Notice, Sheet, UnreadNotice, useCutOff } from '../common.js';
 import { ChoiceList, Outcome } from '../connection-parts.js';
-import { answersTo, sayLate, useReadAgain, useSlow } from '../kept.js';
+import { answersTo, say, useReadAgain, useSending } from '../kept.js';
 
 export { ChoiceList };
 
@@ -17,7 +17,9 @@ const TOGETHER_MS = 400;
 /**
  * Calls one read-only tool on every machine that is on. What is already known stays while it is
  * asked again, and each machine shows up as soon as it answers, below the ones that did before: what
- * is on the screen does not move away under a finger. Opened again, it begins with what they said.
+ * is on the screen does not move away under a finger. Opened again, it begins with what they said
+ * then. A read `isNow` once its machine has answered since: what would do harm if it went by an old
+ * answer waits for that. What this device may do on a machine is asked with it.
  */
 export function useFleetRead({ capsStore, machines, tool, args = {}, onRegisterRefresh }) {
   const question = `${tool} ${JSON.stringify(args)}`;
@@ -52,9 +54,10 @@ export function useFleetRead({ capsStore, machines, tool, args = {}, onRegisterR
           const turn = (turns.current.get(name) || 0) + 1;
           turns.current.set(name, turn);
           put(name, { busy: true });
+          store.checkAccess(name).then(() => put(name, {}));
           const read = await readFrom(store, name, toolName, toolArgs).then(
-            ({ value }) => ({ value, error: null }),
-            (error) => ({ error }),
+            ({ value }) => ({ value, error: null, isNow: true }),
+            (error) => ({ error, isNow: false }),
           );
           if (turns.current.get(name) !== turn) return;
           // What was there before a change is not shown as if it still were.
@@ -115,6 +118,9 @@ export function useFleetRead({ capsStore, machines, tool, args = {}, onRegisterR
       .map((m) => m.name),
   };
 }
+
+/** The names in the list `key` of a `read`, as far as its machine has said them now: one that was freed elsewhere is not refused. */
+export const namesNow = (read, key) => (read?.isNow ? (read.value[key] || []).map((entry) => entry.name) : []);
 
 /** Whether this device may use `tool` on `machine`. */
 export function mayUse({ capsStore, allowedSet, nodeInfo }, machine, tool) {
@@ -182,41 +188,27 @@ export function Headline({ level = 'ok', busy = false, children, action = null }
 /**
  * A sheet with a form: Enter sends it, and it stays open with the reason when it fails. `onSubmit` says
  * false when nothing was sent. `locked`: what it is about is being changed. When a machine takes long
- * it can be closed, and what came of it is said then; `quiet`: a success is said elsewhere.
+ * it can be closed, and what came of what it is `doing` is said then; `quiet`: a success is said elsewhere.
  */
-export function FormSheet({ title, submit, onSubmit, onClose, onDone = onClose, quiet = false, children, ready = true, locked = false }) {
-  const [busy, setBusy] = useState(false);
-  const slow = useSlow(busy);
-  const [error, setError] = useState(null);
-  const alive = useRef(true);
+export function FormSheet({ title, doing, submit, onSubmit, onClose, onDone = onClose, quiet = false, children, ready = true, locked = false }) {
+  const { busy, slow, error, isOpen, send } = useSending();
   const form = useRef(null);
   useLayoutEffect(() => {
     // A keyboard that opens over the sheet hides what it asks for, so only a mouse gets the focus.
     if (window.matchMedia?.('(pointer: fine)').matches) form.current?.querySelector('input:not([type="radio"]), textarea')?.focus();
-    return () => {
-      alive.current = false;
-    };
   }, []);
-  async function send(e) {
+  async function submitForm(e) {
     e.preventDefault();
     if (busy || locked || !ready) return;
-    setBusy(true);
-    setError(null);
-    try {
-      if ((await onSubmit()) === false) return;
-      if (alive.current) onDone();
-      else if (!quiet) sayLate(`“${title}” is saved.`);
-    } catch (err) {
-      if (alive.current) setError(err);
-      else sayLate(`“${title}” did not work.`, err);
-    } finally {
-      if (alive.current) setBusy(false);
-    }
+    const done = await send(doing, onSubmit);
+    if (!done || done.result === false) return;
+    if (isOpen()) onDone();
+    else if (!quiet) say(`${doing} is done.`);
   }
   const isHeld = busy && !slow;
   return html`
     <${Sheet} title=${title} onClose=${isHeld ? () => {} : onClose} className="manage-sheet" isForm=${true}>
-      <form ref=${form} onSubmit=${send} noValidate>
+      <form ref=${form} onSubmit=${submitForm} noValidate>
         <fieldset disabled=${busy || locked}>${children}</fieldset>
         <${Outcome} of=${error}><${Notice} error=${error} /><//>
         <div class="actions">

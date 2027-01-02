@@ -5,9 +5,9 @@ import { describeTokenExpiry, describeTokenRights, makeSure, principalRole, read
 import { formatRelativeTime } from '../../lib/format.js';
 import { Choices, CopyButton, QrCode, Sheet, UnreadNotice } from '../common.js';
 import { OwnerSwitch } from '../connection-parts.js';
-import { change, keepState, sayLate, useChanges } from '../kept.js';
+import { change, keepState, say, useChanges } from '../kept.js';
 import { describeUnread, usePolicies, withAccess } from './access.js';
-import { ChoiceList, FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, useRoles, Waiting } from './parts.js';
+import { ChoiceList, FormSheet, Gaps, mayUse, namesNow, SelectField, TextField, useFleetRead, useRoles, Waiting } from './parts.js';
 
 const LASTS = [
   { value: '30', label: '30 days' },
@@ -50,6 +50,7 @@ export function TokensScreen(props) {
   function remove(machine, token) {
     onRequestConfirm({
       title: `Remove ${token.name}?`,
+      doing: `Removing ${token.name} from ${machine}`,
       summary: `Every browser that uses it is signed out of ${machine}.`,
       confirmLabel: 'Remove',
       onConfirm: () =>
@@ -69,7 +70,7 @@ export function TokensScreen(props) {
       const token = await work();
       setAdding(false);
       fresh.patch(me, { made: { machine, ...token } });
-      if (!fresh.watched(me)) sayLate(`${name} is made. Copy it under Access tokens.`);
+      if (!fresh.watched(me)) say(`${name} is made. Copy it under Access tokens.`);
     });
 
   return html`
@@ -109,7 +110,7 @@ export function TokensScreen(props) {
       <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload} />
       ${adding
         ? html`<${TokenForm} link=${link} tools=${tools} places=${places} machines=${machines} node=${nodeInfo?.node}
-            taken=${Object.fromEntries(groups.map((g) => [g.machine, g.tokens.map((t) => t.name)]))}
+            taken=${(name) => namesNow(reads.get(name), 'tokens')}
             onClose=${() => setAdding(false)} onMake=${make} />`
         : null}
       ${made ? html`<${TokenSheet} made=${made} here=${link.kind === 'http' && made.machine === nodeInfo?.node} onClose=${() => fresh.patch(me, { made: null })} />` : null}
@@ -128,11 +129,12 @@ function TokenForm({ link, tools, places, machines, node, taken, onClose, onMake
   const many = machines.length > 1;
   const chosen = (roles || []).some((r) => r.name === role) ? role : roles?.[0]?.name || null;
   const strong = Boolean(roles?.find((r) => r.name === chosen)?.ownerStrength);
-  const problem = (taken[machine] || []).includes(name) ? `${machine} already has a token called ${name}` : null;
+  const problem = taken(machine).includes(name) ? `${machine} already has a token called ${name}` : null;
 
   return html`
     <${FormSheet}
       title="Make a token"
+      doing=${`Making ${name} on ${machine}`}
       submit="Make it"
       quiet=${true}
       ready=${Boolean(name && chosen && !problem && !waiting && (!strong || allowOwner))}

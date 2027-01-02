@@ -4,7 +4,7 @@ import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm
 import { Icon } from '../icons.js';
 import { Choices, CopyButton, Loading, Notice, QrCode, UnreadNotice } from './common.js';
 import { Facts, LIST_HREF, Outcome, OwnerSwitch, RoleChoice } from './connection-parts.js';
-import { sayLate } from './kept.js';
+import { keepState, say, sayLate } from './kept.js';
 import { describeRolePlain } from '../lib/activity.js';
 import { joinNames, makeSure, readFrom } from '../lib/manage.js';
 import { MAX_QR_BYTES } from '../lib/qr.js';
@@ -30,8 +30,11 @@ function deviceKey(d) {
   return d?.id || d?.fingerprint || `${d?.name || ''}:${d?.principal || ''}`;
 }
 
-/** By machine, the invite made last: its code comes only once. Shown again for as long as the machine still has it open. */
-const made = new Map();
+/**
+ * By machine, the invite made last, `{ busy, invite, before }`: its code comes only once. It is shown again
+ * for as long as the machine still has it open. `busy` while one is being made, also when its page was left.
+ */
+const made = keepState();
 
 export function InvitePage({
   link,
@@ -102,10 +105,10 @@ export function InvitePage({
     Promise.all([
       toolsPromise,
       readFrom(link, targetNode, 'meta.whoami').catch(() => null),
-      kept && readFrom(link, targetNode, 'device.list').catch(() => null),
+      kept.invite && readFrom(link, targetNode, 'device.list').catch(() => null),
     ]).then(([toolsRes, whoamiRes, listRes]) => {
       if (!alive) return;
-      if (kept && Date.now() < kept.invite.expiresAt && listRes?.invites?.some((inv) => inv?.id === kept.invite.id)) {
+      if (kept.invite && Date.now() < kept.invite.expiresAt && listRes?.invites?.some((inv) => inv?.id === kept.invite.id)) {
         beforeDeviceKeysRef.current = kept.before;
         setInviteRes(kept.invite);
       }
@@ -175,12 +178,20 @@ export function InvitePage({
   const [policy, setPolicy] = useState(null);
   const [rolesStatus, setRolesStatus] = useState('idle'); // 'idle' | 'loading' | 'ready' | 'refused' | 'failed'
   const [rolesError, setRolesError] = useState(null);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const [inviteRes, setInviteRes] = useState(null);
   const [pairedDelivery, setPairedDelivery] = useState(null);
   const [ended, setEnded] = useState(false);
   const beforeDeviceKeysRef = useRef(new Set());
+  const { busy = false, invite = null, before = null } = made.use(targetNode, () => true);
+  const makingOn = useRef(null);
+  useEffect(() => {
+    if (!busy && invite && makingOn.current === targetNode) {
+      beforeDeviceKeysRef.current = before;
+      setInviteRes(invite);
+    }
+    makingOn.current = busy ? targetNode : null;
+  }, [busy, targetNode]);
 
   // Load roles from `device.roles` on the target machine when offered; otherwise fall back to
   // reading `policy.toml` on that same named machine. Never guess if both are refused/unavailable.
@@ -405,7 +416,7 @@ export function InvitePage({
   }, [inviteRes]);
 
   function startOver() {
-    made.delete(targetNode);
+    made.patch(targetNode, { invite: null });
     setInviteRes(null);
     setPairedDelivery(null);
     setError(null);
@@ -415,11 +426,11 @@ export function InvitePage({
     e.preventDefault();
     const who = activeLabel.trim();
     if (rolesPending || !who || !targetNode || !targetToolsReady || !inviteSpec) return;
-    setBusy(true);
+    made.patch(targetNode, { busy: true, invite: null });
     setError(null);
     setPairedDelivery(null);
     try {
-      beforeDeviceKeysRef.current = new Set((targetDevices || []).map(deviceKey));
+      let beforeKeys = new Set((targetDevices || []).map(deviceKey));
       const list = () => readFrom(link, targetNode, 'device.list');
       let before = null;
       if (canListDevices) {
@@ -427,7 +438,7 @@ export function InvitePage({
           before = await list();
           if (Array.isArray(before?.devices)) {
             setTargetDevices(before.devices);
-            beforeDeviceKeysRef.current = new Set(before.devices.map(deviceKey));
+            beforeKeys = new Set(before.devices.map(deviceKey));
           }
         } catch {
           // Keep target-scoped device snapshot.
@@ -456,13 +467,13 @@ export function InvitePage({
         expiresAt: Date.now() + validMinutes * 60_000,
         roleDescription: selectedRoleOption?.description || null,
       };
-      made.set(targetNode, { invite, before: beforeDeviceKeysRef.current });
-      setInviteRes(invite);
+      made.patch(targetNode, { invite, before: beforeKeys });
+      if (!made.watched(targetNode)) say(`The invite for ${who} is made. It is under Let a device in.`);
     } catch (err) {
       if (shown.current) setError(err);
-      else sayLate(`No invite was made on ${targetNode}.`, err);
+      else sayLate(`Making an invite on ${targetNode}`, err);
     } finally {
-      setBusy(false);
+      made.patch(targetNode, { busy: false });
       // Nobody saw its code, so it has to be on the list, where it can be cancelled.
       if (!shown.current) onDevicePairedRef.current?.();
     }

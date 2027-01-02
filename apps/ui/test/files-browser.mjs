@@ -2383,8 +2383,8 @@ filesTabTest('a machine that never answers holds up no sheet, no list and no lat
 
   // A deletion can be left after a moment. What came of it is said later, also that nobody knows.
   for (const [end, said] of [
-    [() => page.evaluate(() => window.refuse()), '“Delete notes.txt” did not work. The disk is full.'],
-    [() => page.clock.fastForward(15 * 60_000), 'Could not confirm the deletion.'],
+    [() => page.evaluate(() => window.refuse()), 'Deleting notes.txt from tower did not work. The disk is full.'],
+    [() => page.clock.fastForward(15 * 60_000), 'It is not known whether notes.txt was deleted from tower.'],
   ]) {
     await row.click({ button: 'right' });
     await sheetButton('Delete').click();
@@ -2517,7 +2517,7 @@ browserTest('Files tab: a refresh waits for the new answers, and what failed is 
     });
     await pause.waitFor({ state: 'detached' });
     await page.evaluate(() => window.refuse());
-    await page.getByText('Documents was not resumed.').waitFor();
+    await page.getByText('Resuming Documents did not work. The disk is full.').waitFor();
   } finally {
     await browser.close();
     await server.stop();
@@ -2545,6 +2545,52 @@ filesTabTest('a file deleted or renamed in a search is not listed there any more
   await page.locator('.sheet button').filter({ hasText: /^Rename$/ }).last().click();
   await page.locator('main a.file-row', { hasText: 'Journey.pdf' }).waitFor();
   assert.equal(await rows.count(), 1);
+});
+
+filesTabTest('one path on two machines is two files, a picture and a song', PHONE, async ({ server, page }) => {
+  await page.goto(`${server.url}/?mock=multi#/files`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.__LEGION_MOCK__);
+  const go = async (to) => {
+    await page.evaluate((hash) => (window.location.hash = hash), to);
+    await page.waitForTimeout(700);
+  };
+  await page.evaluate(() => {
+    const { addExternalFile } = window.__LEGION_MOCK__;
+    addExternalFile('studio', '/home/me/Pictures', 'IMG_2042.jpg', { size: 900000, sampleMedia: 'image' });
+    addExternalFile('studio', '/home/me', 'Music', { kind: 'dir' });
+    addExternalFile('studio', '/home/me/Music', 'Album', { kind: 'dir' });
+    addExternalFile('studio', '/home/me/Music/Album', '02 - Rain on Glass.mp3', { sampleMedia: 'audio' });
+  });
+  // Opened on studio, and again from Recent after the folder of tower with that path was seen.
+  for (const [folder, name] of [['Pictures', 'IMG_2042.jpg'], ['Music/Album', '02 - Rain on Glass.mp3']]) {
+    await go(`#/files/studio//home/me/${folder}`);
+    await page.getByText(name).first().click();
+    await page.waitForTimeout(700);
+    await go(`#/files/tower//home/me/${folder}`);
+    await go('#/files/@recent');
+    await page.getByText(name).first().click();
+    await page.getByRole('button', { name: 'More options' }).waitFor();
+    // What stands beside it on tower is not what follows it here.
+    assert.equal(await page.getByText(/^\d+ of \d+$/).count(), 0, name);
+  }
+});
+
+filesTabTest('a file that is gone already does not keep the others from being deleted', { width: 1180, height: 760 }, async ({ server, page }) => {
+  await page.goto(`${server.url}/?mock=multi#/files/tower//home/me/Documents`, { waitUntil: 'domcontentloaded' });
+  const names = ['broken-preview.jpg', 'long-log.txt', 'README.md'];
+  await page.getByRole('button', { name: 'Select', exact: true }).first().click();
+  for (const name of names) await page.locator('main .file-row', { hasText: name }).click();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool, args }) => {
+      if (tool !== 'fs.remove' || !args.path.endsWith('broken-preview.jpg')) return null;
+      window.__LEGION_MOCK__.vanishPath('tower', args.path);
+      throw { code: 'not_found', message: 'No such file.', hint: null, machine: 'tower' };
+    };
+  });
+  await page.getByRole('button', { name: /^Delete/ }).first().click();
+  await page.locator('.sheet').getByRole('button', { name: /^Delete/ }).click();
+  await page.locator('.sheet').waitFor({ state: 'detached' });
+  for (const name of names) await page.locator('main .file-row', { hasText: name }).waitFor({ state: 'detached' });
 });
 
 filesTabTest('a favourite is called gone once its machine is on again', PHONE, async ({ server, page }) => {

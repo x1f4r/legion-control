@@ -393,12 +393,14 @@ export function describePowerConfirm(toolName, target, args = {}, runningJobs = 
       return args?.into
         ? {
             title: `Restart ${target} into ${osLabel(args.into)}?`,
+            doing: `Restarting ${target} into ${osLabel(args.into)}`,
             confirmLabel: `Restart into ${osLabel(args.into)}`,
             buttonLabel: `Restart ${target}`,
             summary: interruptionSummary(),
           }
         : {
             title: `Restart ${target} now?`,
+            doing: `Restarting ${target}`,
             confirmLabel: args?.force ? 'Force restart' : `Restart ${target}`,
             buttonLabel: `Restart ${target}`,
             summary: interruptionSummary(),
@@ -406,6 +408,7 @@ export function describePowerConfirm(toolName, target, args = {}, runningJobs = 
     case 'power.shutdown':
       return {
         title: `Shut down ${target} now?`,
+        doing: `Shutting down ${target}`,
         confirmLabel: args?.force ? 'Force shut down' : `Shut down ${target}`,
         buttonLabel: `Shut down ${target}`,
         summary: interruptionSummary(),
@@ -413,6 +416,7 @@ export function describePowerConfirm(toolName, target, args = {}, runningJobs = 
     case 'power.sleep':
       return {
         title: `Put ${target} to sleep now?`,
+        doing: `Putting ${target} to sleep`,
         confirmLabel: args?.force ? 'Force sleep' : 'Sleep',
         buttonLabel: `Sleep ${target}`,
         summary: interruptionSummary(),
@@ -420,6 +424,7 @@ export function describePowerConfirm(toolName, target, args = {}, runningJobs = 
     case 'power.wake':
       return {
         title: `Wake ${machine}?`,
+        doing: `Waking ${machine}`,
         confirmLabel: 'Wake',
         buttonLabel: `Wake ${machine}`,
         summary: `Send a wake signal to ${machine}.`,
@@ -427,6 +432,7 @@ export function describePowerConfirm(toolName, target, args = {}, runningJobs = 
     case 'power.switch':
       return {
         title: args?.into ? `Switch ${machine} to ${args.into}?` : `Switch ${machine}?`,
+        doing: args?.into ? `Switching ${machine} to ${args.into}` : `Switching ${machine}`,
         confirmLabel: args?.into ? `Switch to ${args.into}` : `Switch ${machine}`,
         buttonLabel: args?.into ? `Switch ${machine} to ${args.into}` : `Switch ${machine}`,
         summary: interruptionSummary(),
@@ -434,6 +440,7 @@ export function describePowerConfirm(toolName, target, args = {}, runningJobs = 
     case 'power.cancel':
       return {
         title: `Cancel pending power action on ${target}?`,
+        doing: `Cancelling the power action on ${target}`,
         confirmLabel: 'Cancel action',
         buttonLabel: 'Cancel pending action',
         summary: `Stops any sleep, restart, or shutdown scheduled on ${target}.`,
@@ -441,6 +448,7 @@ export function describePowerConfirm(toolName, target, args = {}, runningJobs = 
     default:
       return {
         title: `Run ${toolName} on ${target}?`,
+        doing: `Running ${toolName} on ${target}`,
         confirmLabel: `Run ${toolName}`,
         buttonLabel: `Run ${toolName}`,
         summary: `This action will run on ${target}.`,

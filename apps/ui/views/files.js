@@ -1242,6 +1242,17 @@ function safeStorage() {
   }
 }
 
+/** A favourite that is to go and was taken away elsewhere is gone, and that is no failure. */
+function ifGone(error) {
+  if (error?.code !== 'not_found') throw error;
+}
+
+/** Whether the row of `path` in the open folder can be seen. */
+function isInView(path) {
+  const box = document.querySelector(`main a[data-entry-path="${CSS.escape(path)}"]`)?.getBoundingClientRect();
+  return Boolean(box) && box.bottom > 0 && box.top < window.innerHeight;
+}
+
 /** This node takes what is on another machine for a file, unless it is told. */
 function favouriteKind(entry) {
   return entry.kind === 'dir' ? 'dir' : 'file';
@@ -3583,6 +3594,8 @@ export function FilesSearchView({
   const lastSearchRef = useRef('');
   /** Runs the open search on the machines named. */
   const searchRef = useRef(null);
+  /** The machines that were asked what is searched for now. */
+  const searchedRef = useRef(new Set());
   const refreshResolversRef = useRef([]);
 
   const checkOffRef = useRef(null);
@@ -3737,11 +3750,12 @@ export function FilesSearchView({
       return { ...rest, entries: [...first.entries, ...rest.entries.filter((entry) => !seen.has(entry.path))] };
     };
 
-    searchRef.current = (names) =>
-      Promise.all(
+    searchRef.current = (names) => {
+      for (const name of names) searchedRef.current.add(name);
+      return Promise.all(
         names.map(async (mName) => {
           const show = (hit) => {
-            if (ctrl.signal.aborted) return;
+            if (ctrl.signal.aborted || !searchedRef.current.has(mName)) return;
             setHits((prev) => {
               const next = { ...prev[mName], searching: false, error: null, ...hit };
               // Half an answer does not take away what was found before.
@@ -3756,12 +3770,24 @@ export function FilesSearchView({
           }
         }),
       );
+    };
+    searchedRef.current.clear();
     searchRef.current(machineOrder).then(() => {
       if (!ctrl.signal.aborted) settle();
     });
 
     return () => ctrl.abort();
-  }, [q, kindsKey, size, changed, showHidden, scopeMachine, scopePath, searchedKey, capsStore, link, searchRev]);
+  }, [q, kindsKey, size, changed, showHidden, scopeMachine, scopePath, capsStore, link, searchRev]);
+
+  // One that comes on, or back, is searched too, and what one found that went off goes with it. What
+  // the others are doing goes on.
+  useEffect(() => {
+    const gone = [...searchedRef.current].filter((name) => !machineOrder.includes(name));
+    for (const name of gone) searchedRef.current.delete(name);
+    if (gone.length > 0) setHits((prev) => Object.fromEntries(Object.entries(prev).filter(([name]) => !gone.includes(name))));
+    const fresh = machineOrder.filter((name) => !searchedRef.current.has(name));
+    if (hasCriteria && fresh.length > 0) searchRef.current(fresh);
+  }, [searchedKey, hasCriteria]);
 
   useEffect(() => () => refreshResolversRef.current.splice(0).forEach((resolve) => resolve()), []);
 
@@ -4303,7 +4329,7 @@ function SyncFolderView({
       );
     } catch (err) {
       if (shownRef.current) setPauseError(err);
-      else sayLate(`${detail.name} was not ${checked ? 'paused' : 'resumed'}.`, err);
+      else sayLate(`${checked ? 'Pausing' : 'Resuming'} ${detail.name}`, err);
     }
   }
 
@@ -4311,6 +4337,7 @@ function SyncFolderView({
     if (!onRequestConfirm) return;
     onRequestConfirm({
       title: `Stop syncing ${detail.name}?`,
+      doing: `Ending the sync of ${detail.name}`,
       summary: 'The files stay on every machine, and future changes will no longer be copied between them.',
       confirmLabel: 'Stop syncing',
       danger: true,
@@ -4567,7 +4594,9 @@ export function FilesView({
   const setReadError = (list, error) => setReadErrors((prev) => ({ ...prev, [list]: error }));
   const [recentFiles, setRecentFiles] = useState(() => readRecentFiles(safeStorage()));
   const [missingRecents, setMissingRecents] = useState(() => new Set());
-  const [folderEntries, setFolderEntries] = useState([]);
+  /** What the folder that was open last holds, and on which machine. */
+  const [folder, setFolder] = useState({ machine: null, entries: [] });
+  const folderEntries = folder.entries;
   const [resolvedFolderPath, setResolvedFolderPath] = useState(route.path || '~');
   const [folderSummary, setFolderSummary] = useState({ totalCount: null, totalExact: true, partial: false });
   const [wideSearchSummary, setWideSearchSummary] = useState({ count: 0, machineCount: 0 });
@@ -5007,10 +5036,11 @@ export function FilesView({
       // Its folder may know more by now, and it may change while it is open.
       recentStatCacheRef.current.delete(`${machine}\0${entry.path}`);
       setRecentFiles(nextRecent);
-      setViewerEntryCache({ machine, entry, siblings: siblings || folderEntries, moreSiblings });
+      const isInFolder = folder.machine === machine && folder.entries.some((e) => e.path === entry.path);
+      setViewerEntryCache({ machine, entry, siblings: siblings || (isInFolder ? folder.entries : [entry]), moreSiblings });
       navigateHref(routeHref({ ...route, viewer: { machine, path: entry.path } }));
     },
-    [route, folderEntries, navigateHref],
+    [route, folder, navigateHref],
   );
 
   const machineCapsFor = useCallback(
@@ -5029,7 +5059,9 @@ export function FilesView({
     favLoadSeqRef.current += 1;
     setFavourites((prev) => {
       if (!now) return prev.filter((f) => f !== before && f.id !== before?.id);
-      return before ? prev.map((f) => (f.id === now.id ? { ...f, ...now } : f)) : [now, ...prev.filter((f) => f.id !== now.id)];
+      return prev.some((f) => f.id === now.id)
+        ? prev.map((f) => (f.id === now.id ? { ...f, ...now } : f))
+        : [now, ...prev.filter((f) => f.id !== before?.id)];
     });
   }, [setFavourites]);
 
@@ -5060,7 +5092,7 @@ export function FilesView({
       changeFavourite(machine, entry, 'Could not update favourite.', async (existing) => {
         const name = entry.name || baseFileName(entry.path);
         if (existing) {
-          await link.call('fav.remove', { id: existing.id }, { on: localNode });
+          await link.call('fav.remove', { id: existing.id }, { on: localNode }).catch(ifGone);
           return [`Removed ${name} from Favourites.`, null];
         }
         const { entry: now } = await link.call('fav.add', { machine, path: entry.path, kind: favouriteKind(entry), pinned: false }, { on: localNode });
@@ -5072,28 +5104,25 @@ export function FilesView({
   const togglePin = useCallback(
     (machine, entry) =>
       changeFavourite(machine, entry, 'Could not update pin.', async (existing) => {
-        if (existing) {
-          const label = existing.label || baseFileName(existing.path);
-          const { entry: now } = await link.call('fav.set', { id: existing.id, pinned: !existing.pinned }, { on: localNode });
-          return [existing.pinned ? `Unpinned ${label}.` : `Pinned ${label} to Files.`, now];
+        const label = existing?.label || entry.name || folderDisplayName(entry.path);
+        if (existing?.pinned) {
+          const res = await link.call('fav.set', { id: existing.id, pinned: false }, { on: localNode }).catch(ifGone);
+          return [`Unpinned ${label}.`, res?.entry || null];
         }
         const { entry: now } = await link.call('fav.add', { machine, path: entry.path, kind: favouriteKind(entry), pinned: true }, { on: localNode });
-        return [`Pinned ${entry.name || folderDisplayName(entry.path)} to Files.`, now];
+        return [`Pinned ${label} to Files.`, now];
       }),
     [changeFavourite, link, localNode],
   );
 
-  /** Stars what has no star yet. It never takes one away, whatever else is selected. */
+  /**
+   * Stars everything. It never takes a star away, and what has one already is asked for too: it
+   * stays as it is, and its star may have been taken away elsewhere.
+   */
   async function starAll(machine, items) {
-    const starred = new Set(favourites.filter((f) => f.machine === machine).map((f) => f.path));
-    const missing = items.filter((item) => !starred.has(item.path));
-    if (missing.length === 0) {
-      onToast?.('Already in Favourites.');
-      return;
-    }
     let added = 0;
     let error = null;
-    for (const item of missing) {
+    for (const item of items) {
       try {
         const { entry: now } = await link.call('fav.add', { machine, path: item.path, kind: favouriteKind(item), pinned: false }, { on: localNode });
         showFavourite(now);
@@ -5104,7 +5133,7 @@ export function FilesView({
       }
     }
     if (added > 0) loadFavourites({ forcePeers: true });
-    const what = missing.length === 1 ? missing[0].name : `${missing.length} items`;
+    const what = items.length === 1 ? items[0].name : `${items.length} items`;
     if (!error) onToast?.(`Starred ${what}.`);
     else {
       const why = plainErrorMessage(error, '', { technical, deviceNoun });
@@ -5311,6 +5340,7 @@ export function FilesView({
           onToast?.('Folder changed. Review the remaining files before deleting.', { tone: 'error' });
         },
         get title() { return `Delete ${remainingLabel()}?`; },
+        get doing() { return `Deleting ${remainingLabel()} from ${machine}`; },
         get summary() { return `Remove ${remainingLabel()} from ${location}. This cannot be undone.`; },
         tool: 'fs.remove',
         targetName: machine,
@@ -5337,11 +5367,17 @@ export function FilesView({
             const item = items[idx];
             if (removedPaths.has(item.path)) continue;
             const parent = parentFilePath(item.path) || '~';
+            const name = item.name || baseFileName(item.path);
             const args = { path: item.path, recursive: item.kind === 'dir' };
             removing = item.path;
             try {
-              if (capsStore) await capsStore.call('fs.remove', args, { on: machine, optional: ['recursive'] });
-              else await link.call('fs.remove', args, { on: machine });
+              await (capsStore
+                ? capsStore.call('fs.remove', args, { on: machine, optional: ['recursive'] })
+                : link.call('fs.remove', args, { on: machine })
+              ).catch((err) => {
+                // Someone else was faster, or the same was asked twice. Either way it is gone.
+                if (!isFileNotFoundError(err)) throw err;
+              });
             } catch (err) {
               if (removedPaths.size) {
                 setRecentFiles(readRecentFiles(storage));
@@ -5349,12 +5385,13 @@ export function FilesView({
               }
               if (err?.code !== 'timeout' && err?.code !== 'unreachable') {
                 removing = null;
-                throw err;
+                folderChanges?.changed(machine, parent, { reason: 'delete', removedPaths });
+                throw single ? err : { ...err, message: `${name}: ${err.message}` };
               }
               // The machine may have deleted the file before the reply was lost.
               // Refresh and require a new confirmation instead of replaying this batch.
               folderChanges?.changed(machine, parent, { reason: 'delete' });
-              onToast?.('Could not confirm the deletion. Check the folder before trying again.', { tone: 'error' });
+              onToast?.(`It is not known whether ${name} was deleted from ${machine}. Check the folder before trying again.`, { tone: 'error', late: true });
               return;
             }
             removedPaths.add(item.path);
@@ -5375,12 +5412,15 @@ export function FilesView({
           if (!folderChanges) setReloadToken((n) => n + 1);
           loadFavourites({ forcePeers: true });
           if (onToast) onToast(`Deleted ${label}.`);
-          // Escape may have dismissed this dialog and started another selection.
-          if (filesActions.confirmation !== request) return;
-          filesActions.endSelect();
-          if (nextFocus) {
+          // It may have been closed while this took its time. Then nothing that was begun since, like
+          // another sheet or another selection, is ended, and the list does not scroll.
+          const isOpen = filesActions.confirmation === request;
+          if (!isOpen && (filesActions.confirmation || filesActions.sheet)) return;
+          const selected = [...filesActions.selectedPaths];
+          if (isOpen || (selected.length > 0 && selected.every((path) => removedPaths.has(path)))) filesActions.endSelect();
+          if (nextFocus && (isOpen || isInView(nextFocus))) {
             focusedFile.current = nextFocus;
-            setReturnTarget({ machine, path: nextFocus, focus: true, token: ++returnTokenRef.current });
+            setReturnTarget({ machine, path: nextFocus, focus: true, restoreOnly: !isOpen, onlyIfOffscreen: !isOpen, token: ++returnTokenRef.current });
           }
         },
       };
@@ -5565,7 +5605,7 @@ export function FilesView({
           onViewModeResolved=${(m, rPath) => filesActions.setResolvedViewMode(m, rPath)}
           onEntriesChange=${(list, rPath, loading) => {
             if (!loading) filesActions.confirmation?.onListing?.(activeFolderMachine, rPath, list);
-            setFolderEntries(list);
+            setFolder({ machine: activeFolderMachine, entries: list });
             setResolvedFolderPath(rPath);
           }}
           onTotalChange=${({ totalCount, totalExact, partial, resolvedPath: rPath }) => {
@@ -5730,22 +5770,23 @@ export function FilesView({
 
   // Viewer resolution (works both from click and after reload/deep-link).
   const viewer = route.viewer;
+  // The same path on another machine is another file.
+  const entryInFolder = viewer?.machine === folder.machine ? folder.entries.find((e) => e.path === viewer?.path) : null;
   const viewerEntry = useMemo(() => {
     if (!viewer) return null;
-    const fromFolder = folderEntries.find((e) => e.path === viewer.path);
-    if (fromFolder) return fromFolder;
+    if (entryInFolder) return entryInFolder;
     if (viewerEntryCache && viewerEntryCache.machine === viewer.machine && viewerEntryCache.entry?.path === viewer.path) {
       return viewerEntryCache.entry;
     }
     return { name: baseFileName(viewer.path), path: viewer.path, kind: 'file' };
-  }, [viewer, folderEntries, viewerEntryCache]);
+  }, [viewer, entryInFolder, viewerEntryCache]);
 
   const viewerSiblings = useMemo(() => {
     if (!viewer) return [];
-    if (folderEntries.some((e) => e.path === viewer.path)) return folderEntries;
+    if (entryInFolder) return folder.entries;
     if (viewerEntryCache && viewerEntryCache.machine === viewer.machine) return viewerEntryCache.siblings || [];
     return [];
-  }, [viewer, folderEntries, viewerEntryCache]);
+  }, [viewer, entryInFolder, folder, viewerEntryCache]);
 
   const viewerHasMore =
     viewerSiblings === folderEntries ? folderSummary.partial : Boolean(viewerEntryCache?.moreSiblings);

@@ -16,7 +16,7 @@ import {
   ValueRow,
 } from './connection-parts.js';
 import { InvitePage } from './invite.js';
-import { change, sayLate, useChanges, useLastSaid, useReadAgain } from './kept.js';
+import { change, say, sayLate, useChanges, useLastSaid, useReadAgain } from './kept.js';
 import { PairFlow, usePairing } from './pair-flow.js';
 import { PairingAccess } from './start.js';
 import { describePlan, joinNames, makeSure, planRow, readCopies, readFrom, summarizeSync, syncArgs } from '../lib/manage.js';
@@ -475,7 +475,7 @@ function DevicePage({
       const names = !args.role ? [] : result.unsaid ? others.map((m) => m.name) : missedByFleet(result);
       const text = names.length ? `${joinNames(names)} ${result.unsaid ? 'may not have got this' : 'did not get this yet'}` : '';
       if (shown.current) setMissed(text);
-      else if (text) sayLate(`${result.name} was changed on ${node}. ${text}.`);
+      else if (text) say(`${result.name} was changed on ${node}. ${text}.`);
       // One without an id is found by its name, which is another now.
       if (args.rename && !device.id && shown.current) {
         await onRead();
@@ -483,7 +483,7 @@ function DevicePage({
       }
     } catch (err) {
       if (shown.current) setError(err);
-      else sayLate(`${device.name} was not changed.`, err);
+      else sayLate(`Changing ${device.name}`, err);
     }
   }
 
@@ -500,6 +500,7 @@ function DevicePage({
     ];
     onRequestConfirm({
       title: `Remove ${device.name}?`,
+      doing: `Removing ${device.name}`,
       summary: [own ? 'That is this device.' : '', now, ...more].filter(Boolean).join(' '),
       confirmLabel: 'Remove',
       danger: true,
@@ -811,18 +812,18 @@ export function ConnectionsPage({
 
   /** Reads the connections again after a change, which a failure here does not undo. */
   const readAgain = () =>
-    onDisconnected().catch((err) => sayLate('Your connections could not be read again.', err));
+    onDisconnected().catch((err) => say('Your connections could not be read again.', err));
 
-  /** `late` says what did not happen when its page is gone by then. */
-  async function attempt(late, work, doing = 'forget') {
-    setWorking((now) => ({ ...now, [here]: doing }));
+  /** `doing` names it for when its page is gone by then. */
+  async function attempt(doing, work, kind = 'forget') {
+    setWorking((now) => ({ ...now, [here]: kind }));
     setError(null);
     setNotice(null);
     try {
       await work();
     } catch (err) {
       if (hereRef.current === here) setError(err);
-      else sayLate(late, err);
+      else sayLate(doing, err);
     } finally {
       setWorking((now) => ({ ...now, [here]: null }));
     }
@@ -831,6 +832,7 @@ export function ConnectionsPage({
   function forget(name) {
     onRequestConfirm({
       title: isApp ? `Forget ${name}?` : `Forget this ${deviceNoun}?`,
+      doing: `Forgetting ${name}`,
       summary: isApp
         ? `This ${deviceNoun} loses its connection to ${name} until you pair it again.`
         : `This ${deviceNoun} will need a token again to connect.`,
@@ -838,7 +840,7 @@ export function ConnectionsPage({
       danger: isApp,
       async onConfirm() {
         let forgotten = false;
-        await attempt(`${name} was not forgotten.`, async () => {
+        await attempt(`Forgetting ${name}`, async () => {
           if (isApp && typeof link.unpair === 'function') {
             const res = await link.unpair(name);
             if (res?.message) setNotice(res.message);
@@ -855,15 +857,16 @@ export function ConnectionsPage({
 
   /** Looks first, as sending the list can also give the other machine another name. */
   function shareDeviceList(from, to) {
-    const late = `${to} did not get the device list.`;
+    const doing = `Sharing the device list with ${to}`;
     const look = async () => summarizeSync(await readFrom(link, from, 'fleet.sync', { direction: 'status', machines: [to] }));
-    return attempt(late, async () => {
+    return attempt(doing, async () => {
       const sum = await look();
       if (sum.unreachable.includes(to)) throw { code: 'unreachable', message: `${to} did not answer.`, hint: null, machine: to };
       if (hereRef.current !== here) return;
       const document = 'devices.toml';
       onRequestConfirm({
         title: `Share the device list with ${to}?`,
+        doing,
         summary: html`<${Lines} of=${describePlan(planRow(sum, to, { document, move: 'send' }), sum)} />`,
         confirmLabel: 'Share',
         danger: false,
@@ -886,7 +889,7 @@ export function ConnectionsPage({
             if (typeof link.learn === 'function') await link.learn().catch(() => {});
             await readAgain();
           };
-          await attempt(late, share, 'sync');
+          await attempt(doing, share, 'sync');
           return shared && hereRef.current === here ? goToList : null;
         },
       });
@@ -967,16 +970,16 @@ export function ConnectionsPage({
         busy=${changing(route.item, 'devices') ? 'sync' : busy}
         onSelect=${onSelectNode
           ? (name) =>
-              attempt(`${name} is not used first.`, async () => {
+              attempt(`Using ${name} first`, async () => {
                 await onSelectNode(name);
                 if (hereRef.current === here) goToList();
               }, 'select')
           : null}
         onAccept=${onAcceptIdentityChange
-          ? (name, prints) => attempt(`The new identity of ${name} was not accepted.`, () => onAcceptIdentityChange(name, prints), 'accept')
+          ? (name, prints) => attempt(`Accepting the new identity of ${name}`, () => onAcceptIdentityChange(name, prints), 'accept')
           : null}
         onDismiss=${onDismissIdentityChange
-          ? (name) => attempt(`The report about ${name} is still there.`, () => onDismissIdentityChange(name), 'dismiss')
+          ? (name) => attempt(`Putting away the report about ${name}`, () => onDismissIdentityChange(name), 'dismiss')
           : null}
         onForget=${forget}
         onSync=${shareDeviceList}
@@ -1011,7 +1014,7 @@ export function ConnectionsPage({
         onRead=${loadIncoming}
         onRemoved=${(text) => {
           setIncoming((now) => now && { ...now, devices: (now.devices || []).filter((d) => (d.id || d.name) !== (device.id || device.name)) });
-          if (hereRef.current !== here) return text && sayLate(text);
+          if (hereRef.current !== here) return text && say(text);
           setNotice(text || null);
           return goToList;
         }}
@@ -1129,7 +1132,7 @@ export function ConnectionsPage({
                                     aria-busy=${changing(node, `invite ${inv.id}`) ? 'true' : undefined}
                                     aria-label=${`Cancel the invite for ${inviteName(inv)}`}
                                     onClick=${() =>
-                                      attempt(`The invite for ${inviteName(inv)} still works.`, () =>
+                                      attempt(`Cancelling the invite for ${inviteName(inv)}`, () =>
                                         change(node, `invite ${inv.id}`, () =>
                                           makeSure(
                                             node,

@@ -337,7 +337,7 @@ export function ToolDetail({
         onContinue: async () => {
           const open = openForms.get(key);
           const answer = await (open || executeCallDirect)(args, on, (err) => {
-            if (!open) sayLate(`${offline.kind === 'transfer' ? 'The transfer' : 'The action'} did not work on ${offline.machine.name}.`, err);
+            if (!open) sayLate(`${offline.kind === 'transfer' ? 'The transfer' : 'The action'} on ${offline.machine.name}`, err);
           });
           out = answer ?? null;
           return answer !== undefined;
@@ -443,6 +443,7 @@ export function ToolDetail({
       const copy = describePowerConfirm(tool.name, where, args, targetJobs, busyReasons);
       onRequestConfirm({
         title: copy.title,
+        doing: copy.doing,
         summary: copy.summary,
         jobs: tool.effect === 'power' && tool.name !== 'power.wake' ? targetJobs : [],
         targetName: where,

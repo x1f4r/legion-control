@@ -5,7 +5,7 @@ import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm
 import { Icon } from '../icons.js';
 import { canAskAgain, ConfirmButton, Empty, Loading, Notice, Output, ProgressBar, UnreadNotice, useAskAgain, useCutOff } from './common.js';
 import { FileName, FileNameList, FileNameSingle, PaneName } from './file-name.js';
-import { keepState, sayLate, useLastSaid } from './kept.js';
+import { failedTitle, keepState, sayLate, useLastSaid } from './kept.js';
 import { SplitView } from './split-view.js';
 import {
   combineActivity,
@@ -129,8 +129,8 @@ export function useLiveTransferPolling(jobs, link, reload, key = '') {
 
 /**
  * Runs what a button asked for, and gives the notice for when it did not work. That one stays until
- * it is read or the next try: the list loading again says nothing about it. It says `title` and the
- * reason, and so does the edge of the window to whoever has left the screen by then.
+ * it is read or the next try: the list loading again says nothing about it. It says what was `doing`
+ * and the reason, and so does the edge of the window to whoever has left the screen by then.
  */
 export function useAction(technical = false) {
   const [failure, setFailure] = useState(null);
@@ -141,13 +141,13 @@ export function useAction(technical = false) {
     },
     [],
   );
-  async function run(act, title) {
+  async function run(act, doing) {
     setFailure(null);
     try {
       await act();
     } catch (err) {
-      if (hereRef.current) setFailure({ title, error: err });
-      else sayLate(title, err);
+      if (hereRef.current) setFailure({ title: failedTitle(doing, err), error: err });
+      else sayLate(doing, err);
     }
   }
   if (!failure) return [run, null];
@@ -162,9 +162,9 @@ export async function stopJob(link, id, on) {
   if (isActiveJob(res)) throw { code: 'failed', message: 'It is still running.', hint: null, machine: on };
 }
 
-/** What to say about a job that could not be stopped, once its list is gone. */
-export function notStopped(job, machine, technical) {
-  return `Could not stop ${shortLine(jobTitle(job, technical), 100)} on ${machine}.`;
+/** What stopping a job is called, should it not work. */
+export function stoppingJob(job, machine, technical) {
+  return `Stopping ${shortLine(jobTitle(job, technical), 100)} on ${machine}`;
 }
 
 /** The answer about one job names its command in another way than the list does. */
@@ -332,7 +332,7 @@ export function ActivityDetail({
       const st = await callWithTimeout(link, 'job.status', { id: jobId }, { on }).catch(() => null);
       if (st) setStatus(st);
       if (onChanged) onChanged();
-    }, notStopped(withCommand(status), machineName, technical));
+    }, stoppingJob(withCommand(status), machineName, technical));
     setStopping(false);
   }
 
@@ -342,7 +342,7 @@ export function ActivityDetail({
     await act(async () => {
       await reader.earlier();
       if (readerRef.current === reader) setLog({ text: reader.text, start: reader.start, loaded: true });
-    }, `Could not load earlier output from ${machineName}.`);
+    }, `Loading earlier output from ${machineName}`);
     setFetchingEarlier(false);
   }
 
@@ -811,6 +811,10 @@ export function ActivityView({
     return Array.from(set).sort();
   }, [snapshot?.machines, localNode]);
   const targetKey = targetNames.join('\0');
+  // What one that went off said last stays listed.
+  const awayNames = (snapshot?.machines || [])
+    .filter((m) => !targetNames.includes(m.name) && answers[m.name]?.jobs?.length > 0)
+    .map((m) => m.name);
 
   async function ask(machine) {
     flights.current.get(machine)?.abort();
@@ -867,9 +871,11 @@ export function ActivityView({
   const jobs = useMemo(() => {
     // What runs is known from the list of machines before a machine says what ran before.
     const flat = targetNames.flatMap((name) => answers[name]?.jobs || running.filter((job) => job.machine === name));
+    // How what ran on one that went off has ended, or whether it has, nobody here knows.
+    for (const name of awayNames) flat.push(...answers[name].jobs.map((job) => (isActiveJob(job) ? { ...job, state: 'unread' } : job)));
     // That nothing ran is not said before every machine has answered.
     return flat.length === 0 && !settled ? null : flat;
-  }, [answers, settled, targetKey, runningKey]);
+  }, [answers, settled, targetKey, awayNames.join('\0'), runningKey]);
 
   // The fleet hears of what starts elsewhere before this list does.
   useEffect(() => {
@@ -895,12 +901,12 @@ export function ActivityView({
       await stopJob(link, job.id, targetFor(job.machine, localNode));
       await ask(job.machine);
       if (onRefreshFleet) onRefreshFleet();
-    }, notStopped(job, job.machine, technical));
+    }, stoppingJob(job, job.machine, technical));
 
   const handleControlTransfer = (id, action) =>
     act(
       () => link.transferControl(id, action),
-      `Could not ${action} ${deviceTransfers.find((t) => t.id === id)?.name || 'the transfer'}.`,
+      `${{ pause: 'Pausing', resume: 'Resuming', cancel: 'Cancelling' }[action]} ${deviceTransfers.find((t) => t.id === id)?.name || 'the transfer'}`,
     );
 
   async function showOlder() {
@@ -922,7 +928,11 @@ export function ActivityView({
     // with that one, so something newer never takes the page away from who is reading it.
     if (listed.length > 0) firstShownRef.current ||= Date.now();
     const stays = Date.now() - firstShownRef.current > SETTLE_MS;
-    selected = (stays && listed.find((job) => jobKey(job) === openedRef.current)) || listed[0] || null;
+    selected =
+      (stays && listed.find((job) => jobKey(job) === openedRef.current)) ||
+      listed.find((job) => targetNames.includes(job.machine)) ||
+      listed[0] ||
+      null;
     openedRef.current = selected ? jobKey(selected) : '';
   }
   const count = (jobs?.length || 0) + deviceTransfers.length;
@@ -1003,7 +1013,7 @@ export function ActivityView({
               deviceTransfers=${shownTransfers}
               emptyText=${needle ? null : 'Nothing has run yet'}
               emptyHint=${needle ? 'Nothing found.' : 'Commands, transfers and power actions show up here.'}
-              includeMachine=${targetNames.length > 1}
+              includeMachine=${targetNames.length + awayNames.length > 1}
               technical=${technical}
               deviceNoun=${deviceNoun}
               canCancel=${canCancel}
@@ -1019,6 +1029,9 @@ export function ActivityView({
             />
             ${silent.length > 0 && !saidWhy
               ? html`<p class="act-silent" role="status">Could not read ${joinNames(silent)}, so this may be out of date.</p>`
+              : null}
+            ${awayNames.length > 0
+              ? html`<p class="act-silent">${joinNames(awayNames)} ${awayNames.length > 1 ? 'are' : 'is'} off, so this may be out of date.</p>`
               : null}
             ${hasOlder
               ? html`

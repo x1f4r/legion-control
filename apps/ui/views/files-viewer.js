@@ -41,7 +41,7 @@ import { formatBytePair, formatBytes, formatRelativeTime } from '../lib/format.j
 import { createFullscreenController, formatSpeed, PLAYBACK_SPEEDS, queueNeighbors } from '../lib/player.js';
 import { Choices, CutOff, Meter, Sheet, useAskAgain, useCutOff, useLongWait, writeClipboard } from './common.js';
 import { FileNameSingle } from './file-name.js';
-import { sayLate } from './kept.js';
+import { say } from './kept.js';
 import { MusicPlayer, VideoPlayer } from './player.js';
 import { TextReader } from './text-reader.js';
 
@@ -390,7 +390,7 @@ export function FilesViewer({
 
   /** Says what did not work, also over the next file, and outside the viewer once it is closed. */
   function sayFailed(what, err) {
-    if (activeFileKeyRef.current === null) sayLate(what, err);
+    if (activeFileKeyRef.current === null) say(what, err);
     else showViewerNotice(`${what} ${plainErrorMessage(err, '', { technical, deviceNoun })}`.trim(), 'error');
   }
 

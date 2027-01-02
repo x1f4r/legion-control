@@ -20,6 +20,49 @@ export function useSlow(busy) {
   return Boolean(busy) && slow;
 }
 
+/**
+ * What a sheet sends to a machine, one thing at a time. The sheet waits for the answer, and can be
+ * closed once that takes long (`slow`). From then on the edge of the window says that it still goes
+ * on and, should it fail, why.
+ */
+export function useSending() {
+  const [busy, setBusy] = useState(false);
+  const slow = useSlow(busy);
+  const [error, setError] = useState(null);
+  const isOpen = useRef(true);
+  const sent = useRef(null);
+  useLayoutEffect(() => () => {
+    isOpen.current = false;
+    // What closes its sheet itself, or is over in a moment, needs no word.
+    window.setTimeout(() => sent.current && sayWhile(sent.current.doing, sent.current.answer.catch(() => {})), 400);
+  }, []);
+  return {
+    busy,
+    slow,
+    error,
+    setError,
+    isOpen: () => isOpen.current,
+    /** `{ result }` of `work`, or null when it failed. `doing` names it for when the sheet is gone. */
+    async send(doing, work) {
+      if (sent.current) return null;
+      setBusy(true);
+      setError(null);
+      const answer = (async () => work())();
+      sent.current = { doing, answer };
+      try {
+        return { result: await answer };
+      } catch (err) {
+        if (isOpen.current) setError(err);
+        else sayLate(doing, err);
+        return null;
+      } finally {
+        sent.current = null;
+        setBusy(false);
+      }
+    },
+  };
+}
+
 /** State by key, outside any screen. `use` shows it and redraws with every change. */
 export function keepState() {
   const kept = new Map();
@@ -134,7 +177,16 @@ export function useChanges() {
   return (machine, id) => now[`${machine} ${id}`]?.doing || null;
 }
 
-/** Says at the edge of the window how something ended that no screen shows any more (`unsure`: nobody knows). */
-export function sayLate(title, error = null) {
-  window.dispatchEvent(new CustomEvent('legion:late', { detail: { title: error?.unsure ? '' : title, error } }));
+/** Says something at the edge of the window, as no screen shows it any more: `message`, and the reason of `error`. */
+export function say(message, error = null, until = null) {
+  window.dispatchEvent(new CustomEvent('legion:late', { detail: { message, error, until } }));
 }
+
+/** The title over why something failed. `doing` names it: "Updating tower". When nobody knows (`unsure`), it is only that. */
+export const failedTitle = (doing, error) => (error?.unsure ? doing : `${doing} did not work.`);
+
+/** Says the same at the edge of the window. */
+export const sayLate = (doing, error) => say(`${failedTitle(doing, error)}${error?.unsure ? ':' : ''}`, error);
+
+/** Says what goes on until `answer` is there. */
+export const sayWhile = (doing, answer) => say(`${doing}…`, null, answer);

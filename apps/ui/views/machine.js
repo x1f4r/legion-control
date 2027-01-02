@@ -2,16 +2,15 @@
 
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { MachineAway, UnreadNotice } from './common.js';
-import { ActivityDetail, ActivityGroups, notStopped, stopJob, useAction, useLiveTransferPolling } from './activity.js';
+import { ActivityDetail, ActivityGroups, stopJob, stoppingJob, useAction, useLiveTransferPolling } from './activity.js';
 import { useLastSaid } from './kept.js';
 import { leaveOverlay } from './menu.js';
-import { CommandComposer, CommandStream } from './command.js';
+import { CommandComposer, CommandStream, hasCommandLine } from './command.js';
 import { OverviewTab } from './machine-overview.js';
 import { ProjectsTab } from './projects.js';
 import { ServicesTab } from './services.js';
 import { callWithTimeout, DETAIL_TIMEOUT_MS } from '../lib/fleet.js';
 import { MACHINE_TABS, routeHref } from '../lib/route.js';
-import { mayWake } from '../lib/wake.js';
 
 export const TAB_LABELS = {
   overview: 'Overview',
@@ -156,7 +155,7 @@ function MachineActivityTab({
       await stopJob(link, job.id, on);
       await load();
       if (onRefreshFleet) onRefreshFleet();
-    }, notStopped(job, on, technical));
+    }, stoppingJob(job, on, technical));
 
   if (jobId) {
     return html`
@@ -302,7 +301,7 @@ export function MachineDetail({
         }}
       >
         ${stream}
-        ${machine.reachable || mayWake(machine, allowedSet)
+        ${hasCommandLine(machine, allowedSet, commandRuns.drafts[machine.name])
           ? html`
               <${CommandComposer}
                 machine=${machine}
@@ -323,13 +322,12 @@ export function MachineDetail({
     `;
   }
 
-  if (away && !jobId) return away;
-
   if (current === 'services') {
     return html`
       <${ServicesTab}
         key=${machine.name}
         machine=${machine}
+        away=${away}
         link=${link}
         allowedSet=${allowedSet}
         technical=${technical}
@@ -339,11 +337,12 @@ export function MachineDetail({
   }
 
   if (current === 'projects') {
-    if (projects) return projects;
+    if (projects) return away || projects;
     return html`
       <${ProjectsTab}
         key=${machine.name}
         machine=${machine}
+        away=${away}
         link=${link}
         allowedSet=${allowedSet}
         onOpenJob=${openJob}
@@ -351,6 +350,8 @@ export function MachineDetail({
       />
     `;
   }
+
+  if (away && !jobId) return away;
 
   return html`
     <${MachineActivityTab}

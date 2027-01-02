@@ -91,8 +91,8 @@ import { createLink } from './link/index.js';
 import { ActivityView } from './views/activity.js';
 import { CutOff, CutOffContext, MachineName, Notice, Sheet, useAskAgain, WakeSheet } from './views/common.js';
 import { FileNameSingle } from './views/file-name.js';
-import { sayLate, useSlow } from './views/kept.js';
-import { CommandComposer, mayCommand } from './views/command.js';
+import { sayLate, useSending } from './views/kept.js';
+import { CommandComposer, hasCommandLine, mayCommand } from './views/command.js';
 import { MachineTabs, openTab } from './views/machine.js';
 import { goUp, leaveEntry, pushOver, watchDialogHistory } from './lib/history.js';
 import { MachinesView } from './views/machines.js';
@@ -162,13 +162,9 @@ const PASSIVE_REFRESH_TOOLS = new Set([
 function ConfirmSheet({ request, technical, onClose }) {
   const [dryResult, setDryResult] = useState(null);
   const [dryError, setDryError] = useState(null);
-  const [realError, setRealError] = useState(null);
-  const [busy, setBusy] = useState(null);
-  const slow = useSlow(busy);
-  const shown = useRef(true);
-  useEffect(() => () => {
-    shown.current = false;
-  }, []);
+  const [isDry, setDry] = useState(false);
+  const { busy: isReal, slow, error: realError, isOpen, send } = useSending();
+  const busy = isDry || isReal;
 
   const resultRef = useRef(null);
   useLayoutEffect(() => {
@@ -178,7 +174,7 @@ function ConfirmSheet({ request, technical, onClose }) {
 
   async function runDry() {
     if (!request.onDryRun) return;
-    setBusy('dry');
+    setDry(true);
     setDryError(null);
     try {
       const res = await request.onDryRun();
@@ -186,7 +182,7 @@ function ConfirmSheet({ request, technical, onClose }) {
     } catch (err) {
       setDryError(err);
     } finally {
-      setBusy(null);
+      setDry(false);
     }
   }
 
@@ -202,18 +198,9 @@ function ConfirmSheet({ request, technical, onClose }) {
   }, [realError]);
 
   async function runReal(run) {
-    setBusy('real');
-    setRealError(null);
-    try {
-      const then = await run();
-      // Closed while it ran: another sheet may be open by now.
-      if (shown.current) onClose(typeof then === 'function' ? then : null);
-    } catch (err) {
-      if (shown.current) setRealError(err);
-      else sayLate(`“${request.title.replace(/\?$/, '')}” did not work.`, err);
-    } finally {
-      setBusy(null);
-    }
+    const done = await send(request.doing, run);
+    // Closed while it ran: another sheet may be open by now.
+    if (done && isOpen()) onClose(typeof done.result === 'function' ? done.result : null);
   }
 
   const commands = Array.isArray(dryResult?.commands)
@@ -281,11 +268,11 @@ function ConfirmSheet({ request, technical, onClose }) {
         : null}
 
       <div class="actions">
-        <button type="button" class="btn" disabled=${Boolean(busy) && !slow} onClick=${onClose}>${slow ? 'Close' : 'Cancel'}</button>
+        <button type="button" class="btn" disabled=${isReal && !slow} onClick=${onClose}>${slow ? 'Close' : 'Cancel'}</button>
         ${technical && request.canDryRun && !dryResult
           ? html`
-              <button type="button" class="btn" disabled=${Boolean(busy)}
-                aria-busy=${busy === 'dry' ? 'true' : undefined} onClick=${runDry}>
+              <button type="button" class="btn" disabled=${busy}
+                aria-busy=${isDry ? 'true' : undefined} onClick=${runDry}>
                 Dry run
               </button>
             `
@@ -293,8 +280,8 @@ function ConfirmSheet({ request, technical, onClose }) {
         <button
           type="button"
           class=${request.danger === false ? 'btn primary full' : 'btn danger full'}
-          disabled=${Boolean(busy) || (force && !forceReady)}
-          aria-busy=${busy === 'real' ? 'true' : undefined}
+          disabled=${busy || (force && !forceReady)}
+          aria-busy=${isReal ? 'true' : undefined}
           onClick=${() => runReal(force || request.onConfirm)}
         >
           ${force ? request.forceLabel : request.confirmLabel || 'Confirm'}
@@ -455,6 +442,8 @@ function App() {
   pairingOpenRef.current = pairingOpen;
   const filesSheetRef = useRef(filesSheet);
   filesSheetRef.current = filesSheet;
+  const filesSelectedPathsRef = useRef(filesSelectedPaths);
+  filesSelectedPathsRef.current = filesSelectedPaths;
   const wakeSheetOpenRef = useRef(false);
   // Work that waits for a machine is lost in a restart.
   wakeSheetOpenRef.current = Boolean(wakeUiState?.sheet || wakeUiState?.hasWork);
@@ -535,14 +524,15 @@ function App() {
     return `${failedList.length} transfers failed.`;
   };
 
+  function presentToast(next) {
+    clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = next?.ttlMs ? window.setTimeout(clearToast, next.ttlMs) : null;
+    toastRef.current = next;
+    setToast(next);
+  }
   const clearToast = useCallback(() => {
-    if (toastTimerRef.current) {
-      clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
     lastingToastsRef.current = lastingToastsRef.current.filter((t) => t !== toastRef.current);
-    toastRef.current = lastingToastsRef.current.at(-1) || null;
-    setToast(toastRef.current);
+    presentToast(lastingToastsRef.current.find((t) => t.late) || lastingToastsRef.current.at(-1) || null);
   }, []);
 
   useEffect(() => () => {
@@ -637,10 +627,6 @@ function App() {
       if (transferIds.length > 0 && allTrackedTransfersTerminal(transferIds, deviceTransfersRef.current)) {
         return;
       }
-      if (toastTimerRef.current) {
-        clearTimeout(toastTimerRef.current);
-        toastTimerRef.current = null;
-      }
       const tracksTransfer =
         transferIds.length > 0 ||
         transferJobs.length > 0 ||
@@ -657,28 +643,26 @@ function App() {
         suppressOnActivity,
         transferIds,
         transferJobs,
+        late: Boolean(opts.late),
+        ttlMs: opts.until
+          ? null
+          : typeof opts.ttlMs === 'number'
+            ? opts.ttlMs
+            : tracksTransfer || typeof opts.onAction === 'function'
+              ? 8000
+              : opts.tone === 'error'
+                ? 6000
+                : 4500,
       };
-      toastRef.current = nextToast;
-      setToast(nextToast);
-      if (opts.until) {
-        lastingToastsRef.current.push(nextToast);
-        opts.until.finally(() => {
-          if (toastRef.current === nextToast) clearToast();
-          else lastingToastsRef.current = lastingToastsRef.current.filter((t) => t !== nextToast);
-        });
-        return;
-      }
-      const ttlMs =
-        typeof opts.ttlMs === 'number'
-          ? opts.ttlMs
-          : tracksTransfer || nextToast.onAction
-            ? 8000
-            : opts.tone === 'error'
-              ? 6000
-              : 4500;
-      toastTimerRef.current = window.setTimeout(() => {
-        if (toastRef.current?.seq === seq) clearToast();
-      }, ttlMs);
+      if (opts.until || opts.late) lastingToastsRef.current.push(nextToast);
+      opts.until?.finally(() => {
+        if (toastRef.current === nextToast) clearToast();
+        else lastingToastsRef.current = lastingToastsRef.current.filter((t) => t !== nextToast);
+      });
+      // What failed unseen is read first, one after the other. Only what answers a press comes in
+      // between, and what goes on waits until the rest was read.
+      if (opts.until ? toastRef.current?.ttlMs : opts.late && toastRef.current?.late) return;
+      presentToast(nextToast);
 
       if (opts.transferIdsPromise && typeof opts.transferIdsPromise.then === 'function') {
         opts.transferIdsPromise
@@ -771,8 +755,10 @@ function App() {
         return;
       }
 
+      // One that is off is asked again when it is back.
+      const isOff = (name) => snapshotRef.current?.machines?.find((m) => m.name === name)?.reachable === false;
       const statuses = await Promise.all(
-        entries.map(([key, job]) =>
+        entries.filter(([, job]) => !isOff(job.machine)).map(([key, job]) =>
           callWithTimeout(link, 'job.status', { id: job.id }, { on: job.machine || nodeInfoRef.current?.node })
             .then((st) => ({ key, job, status: st }))
             // Asking again would not change that answer.
@@ -863,7 +849,8 @@ function App() {
         const oldest = Math.min(
           ...Array.from(activeTransferJobsRef.current.values()).map((j) => j.startedAt || Date.now()),
         );
-        const delayMs = Date.now() - oldest > 15_000 ? 1500 : 700;
+        const isAnswered = statuses.some(({ status }) => status);
+        const delayMs = !isAnswered ? 5000 : Date.now() - oldest > 15_000 ? 1500 : 700;
         timer = window.setTimeout(checkJobs, delayMs);
       }
     };
@@ -1115,6 +1102,7 @@ function App() {
       }
       setConfirmRequest({
         title: 'Update and restart now?',
+        doing: 'Installing the update',
         summary:
           'Something is still running in Legion. Installing the update will restart the app and interrupt it.',
         confirmLabel: 'Update now',
@@ -1461,10 +1449,10 @@ function App() {
   hydrateRef.current = hydrate;
   const showToastRef = useRef(showToast);
   useEffect(() => {
-    const onLate = ({ detail: { title, error } }) => {
-      if (!error) return showToastRef.current(title);
+    const onLate = ({ detail: { message, error, until } }) => {
+      if (!error) return showToastRef.current(message, { until });
       const why = plainErrorMessage(error, '', { technical: Boolean(settingsRef.current.technical), deviceNoun });
-      return showToastRef.current([title, why].filter(Boolean).join(' '), { tone: 'error' });
+      return showToastRef.current([message, why].filter(Boolean).join(' '), { tone: 'error', late: true });
     };
     window.addEventListener('legion:late', onLate);
     return () => window.removeEventListener('legion:late', onLate);
@@ -2129,7 +2117,7 @@ function App() {
         });
       },
       onWakeFailed(machineName, err) {
-        sayLate(`Could not wake ${machineName}.`, err);
+        sayLate(`Waking ${machineName}`, err);
       },
       onMachineAwake(machineName) {
         const prev = snapshotRef.current;
@@ -2262,6 +2250,8 @@ function App() {
     () => ({
       folderPositions: new Map(),
       get confirmation() { return confirmRequestRef.current; },
+      get sheet() { return filesSheetRef.current; },
+      get selectedPaths() { return filesSelectedPathsRef.current; },
       closeConfirm,
       pushHref(href) {
         const pushDirect = (targetHref) => {
@@ -2313,10 +2303,13 @@ function App() {
       closeViewer() {
         const cur = routeRef.current;
         const folderHref = routeHref({ ...cur, viewer: null });
-        const hadSheet = sheetHistoryRef.current;
+        // Whichever sheet lies over it goes with it.
+        const hadSheet = sheetHistoryRef.current || filesSheetHistoryRef.current;
         if (hadSheet) {
           sheetHistoryRef.current = false;
+          filesSheetHistoryRef.current = false;
           setConfirmRequest(null);
+          setFilesSheet(null);
         }
         if (viewerHistoryPushedRef.current) {
           viewerHistoryPushedRef.current = false;
@@ -2545,7 +2538,7 @@ function App() {
     inMachinePhone &&
     route.tab === 'command' &&
     mayCommand(allowedSet) &&
-    Boolean(selectedMachine?.reachable || mayWake(selectedMachine, allowedSet));
+    Boolean(selectedMachine && hasCommandLine(selectedMachine, allowedSet, commandDrafts[selectedMachine.name]));
   const filesRoute = useMemo(() => filesRouteOf(route), [route]);
   const isPhoneMachineFiles =
     inMachinePhone && route.tab === 'files' && Boolean(selectedMachine?.reachable);
@@ -3181,7 +3174,7 @@ function App() {
   const hideToastOnRoute =
     route.section === 'activity' &&
     Boolean(toast?.suppressOnActivity || toast?.actionHref === '#/activity');
-  const visibleToast = hideToastOnRoute || (filesSelecting && lastingToastsRef.current.includes(toast)) ? null : toast;
+  const visibleToast = hideToastOnRoute || (filesSelecting && lastingToastsRef.current.includes(toast) && !toast.late) ? null : toast;
   // Keep the list and its controls stationary. Share the folder title row for
   // confirmations, leaving the full message area available for errors.
   const inFolderTitle = (isFilesFolder || (wide && isFilesRoot && filesMeta.machine)) &&

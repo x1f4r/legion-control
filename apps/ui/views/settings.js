@@ -145,10 +145,10 @@ function hasUpdater(link, updateState) {
   );
 }
 
-const NOT_DONE = {
-  install: 'The update was not installed.',
-  check: 'Legion could not look for an update.',
-  auto: 'Automatic updates were not changed.',
+const DOING = {
+  install: 'Installing the update',
+  check: 'Looking for an update',
+  auto: 'Changing automatic updates',
 };
 
 function UpdateSettings({
@@ -184,7 +184,7 @@ function UpdateSettings({
       await work();
     } catch (err) {
       if (shown.current) setError(err);
-      else sayLate(NOT_DONE[what], err);
+      else sayLate(DOING[what], err);
     } finally {
       setBusy('');
     }
