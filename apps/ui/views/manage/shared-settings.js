@@ -6,7 +6,7 @@ import { plainErrorMessage } from '../../lib/errors.js';
 import { agreedSends, describePlan, describeRename, failedCopy, isLost, joinNames, planRow, planSync, readCopies, settleCopies, summarizeSync, syncArgs } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
 import { Lines, Outcome } from '../connection-parts.js';
-import { keepState, sayLate } from '../kept.js';
+import { change, keepState, sayLate } from '../kept.js';
 import { Gaps, Headline, Waiting } from './parts.js';
 
 /** By machine, how it stands and what runs: `{ sum, error, said, busy }`. */
@@ -49,20 +49,26 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
     const why = broke || results.find((r) => r.bad)?.error;
     if (why && id !== 'look' && !works.watched(node)) sayLate(now ? 'The settings were not made the same.' : 'It is not known whether the settings are the same now.', why);
     // A look that was under way when something else began has nothing more to say.
-    if (works.get(node).busy === id) put({ busy: null, error: broke, said: results });
+    // Without a fresh comparison nobody knows how things stand, so the last one is not shown either.
+    if (works.get(node).busy === id) put({ busy: null, error: broke, said: results, ...(now ? {} : { sum: null }) });
     if (id !== 'look') onRefreshFleet?.();
   }
   const refresh = () => act('look', () => {});
   useEffect(() => {
     refresh();
   }, [link, node]);
+  // What there was to choose from went with the comparison.
+  useEffect(() => {
+    if (!sum) setChoosing(null);
+  }, [!sum]);
   useEffect(() => onRegisterRefresh?.(refresh), [onRegisterRefresh, link, node]);
 
   /** One copy. Without an answer nobody knows, so every document counts as not copied until the next look. */
   async function copy(copies, machine, documents, move, options) {
     if (!documents.length) return;
     try {
-      copies.push(...readCopies(await link.call('fleet.sync', syncArgs(machine, documents, move, options), { on: node })));
+      const send = () => link.call('fleet.sync', syncArgs(machine, documents, move, options), { on: node });
+      copies.push(...readCopies(await change(move === 'get' ? node : machine, 'settings', send)));
     } catch (error) {
       if (!isLost(error)) throw error;
       const [from, on] = move === 'get' ? [machine, sum.here] : [sum.here, machine];
@@ -114,6 +120,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
   const open = sum ? sum.open : 0;
   const plan = sum ? planSync(sum) : [];
   const broken = sum ? sum.machines.flatMap((m) => m.rows).filter((r) => r.move === 'failed').length : 0;
+  const off = sum ? sum.unreachable.filter((m) => !sum.slow.includes(m)) : [];
   const alone = sum && sum.machines.length + sum.same.length + sum.unreachable.length === 0;
 
   return html`
@@ -187,13 +194,14 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
 
       ${sum
         ? html`<${Gaps} machines=${[]} reads=${new Map()}>
-            ${sum.unreachable.length ? html`<p>${joinNames(sum.unreachable)} ${sum.unreachable.length === 1 ? 'is' : 'are'} off.</p>` : null}
+            ${off.length ? html`<p>${joinNames(off)} ${off.length === 1 ? 'is' : 'are'} off.</p>` : null}
+            ${sum.slow.length ? html`<p>${joinNames(sum.slow)} did not answer in time.</p>` : null}
             ${sum.oddNames.map((line) => html`<p key=${line}>${line}</p>`)}
             ${sum.same.length && open + broken > 0 ? html`<p>${joinNames(sum.same)} ${sum.same.length === 1 ? 'has' : 'have'} the same settings as ${sum.here}.</p>` : null}
           <//>`
         : null}
 
-      ${choosing
+      ${choosing && sum
         ? html`
             <${Sheet} title=${`Which ${choosing.row.title.toLowerCase()}?`} onClose=${() => setChoosing(null)} className="manage-sheet">
               <p>

@@ -1,7 +1,7 @@
 // Work that outlives the screen that shows it. An update or a clone goes on while the person looks
 // at something else, so what it does and what came of it cannot live in the screen.
 
-import { useLayoutEffect, useState } from '../vendor/preact-htm.js';
+import { useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 
 /** State by key, outside any screen. `use` shows it and redraws with every change. */
 export function keepState() {
@@ -36,6 +36,53 @@ export function keepState() {
       return get(key);
     },
   };
+}
+
+const readers = new Set();
+
+/** Has every open screen that shows something of `machine` read it again. */
+export const readAgain = (machine) => Promise.allSettled([...readers].map((read) => read(machine)));
+
+/** `read(machine)` is called once something on a machine was changed from anywhere in the app. */
+export function useReadAgain(read) {
+  const latest = useRef(read);
+  latest.current = read;
+  useLayoutEffect(() => {
+    const reader = async (machine) => latest.current(machine);
+    readers.add(reader);
+    return () => {
+      readers.delete(reader);
+    };
+  }, []);
+}
+
+const changes = keepState();
+const ALL = 'all';
+
+/**
+ * Does `work`, which changes something on `machine`, and has the open screens read it again, however
+ * it ended. Until they have, `useChanges` says what is `doing` under `id`, also on a screen that was
+ * left and opened again. What `work` gives is there once they have read, what it throws at once.
+ */
+export async function change(machine, id, work, doing = true) {
+  const put = (now) => changes.patch(ALL, { [`${machine} ${id}`]: now });
+  const settle = () => readAgain(machine).then(() => put(null));
+  put(doing);
+  let result;
+  try {
+    result = await work();
+  } catch (error) {
+    settle();
+    throw error;
+  }
+  await settle();
+  return result;
+}
+
+/** `(machine, id)`: what `change` is doing there, or null. */
+export function useChanges() {
+  const now = changes.use(ALL, () => true);
+  return (machine, id) => now[`${machine} ${id}`] || null;
 }
 
 /** Says at the edge of the window how something ended that no screen shows any more (`unsure`: nobody knows). */

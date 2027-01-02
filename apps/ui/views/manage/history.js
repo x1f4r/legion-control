@@ -47,7 +47,7 @@ export function HistoryScreen({ item = null, capsStore, snapshot, tools, technic
           setShow(next);
           setLimit(PAGE);
         }} />
-        <${MachineSelect} names=${[...reads.keys()]} value=${machine} every=${true} onChange=${setMachine} />
+        <${MachineSelect} names=${all.map((m) => m.name).filter((name) => reads.has(name))} value=${machine} every=${true} onChange=${setMachine} />
       </div>
       ${groupByDay(rows.slice(0, limit)).map(
         (group) => html`

@@ -3,6 +3,7 @@
 import { html, useRef, useState } from '../../vendor/preact-htm.js';
 import { buildToolDefinition, makeSure, parseAsks, toCommandLine, toolDisplayName, toToolName } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
+import { change, useChanges } from '../kept.js';
 import { ToolDetail } from '../tools.js';
 import { ChoiceList, FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
 
@@ -29,15 +30,23 @@ const isSaved = (tool, args) =>
   ['description', 'effect', 'cmd', 'run'].every((key) => JSON.stringify(tool[key]) === JSON.stringify(args[key])) &&
   JSON.stringify(Object.keys(tool.params || {}).sort()) === JSON.stringify(Object.keys(args.params || {}).sort());
 
+/** Whether `spec`, which a machine offers, is the tool its list shows. Someone else can have changed it. */
+const isOffered = (spec, listed) =>
+  Boolean(spec) &&
+  ['description', 'effect'].every((key) => spec[key] === listed[key]) &&
+  Object.keys(spec.input_schema?.properties || {}).sort().join() === [...(listed.params || [])].sort().join();
+
 export function CustomToolsScreen(props) {
   const { link, capsStore, snapshot, nodeInfo, technical, onRequestConfirm, onEnsureAwake, onRegisterRefresh } = props;
   const machines = snapshot?.machines || [];
-  const { reads, reload, change, waiting, pending } = useFleetRead({ capsStore, machines, tool: 'ext.list', onRegisterRefresh });
+  const { reads, reload, waiting, pending } = useFleetRead({ capsStore, machines, tool: 'ext.list', onRegisterRefresh });
   const [editing, setEditing] = useState(null);
   const [running, setRunning] = useState(null);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState(null);
   const asked = useRef(null);
+  const changing = useChanges();
+  const isChanging = (machine, name) => changing(machine, `tool ${name}`) !== null;
 
   if (waiting) return html`<div class="manage"><${Waiting}>Reading your tools…<//></div>`;
 
@@ -45,7 +54,7 @@ export function CustomToolsScreen(props) {
     .map(([machine, read]) => ({ machine, tools: read.value?.tools || [], broken: read.value?.broken || [] }))
     .filter((g) => g.tools.length + g.broken.length > 0);
   const empty = groups.length === 0 && [...reads.values()].some((r) => r.value);
-  const places = [...reads.keys()].filter((m) => mayUse(props, m, 'ext.define'));
+  const places = machines.map((m) => m.name).filter((m) => reads.has(m) && mayUse(props, m, 'ext.define'));
 
   /** Asks for what a sheet shows. Only the tool pressed last opens one, and its row says a failure. */
   async function ask(machine, name, work) {
@@ -63,7 +72,8 @@ export function CustomToolsScreen(props) {
   }
   const open = (machine, tool) =>
     ask(machine, tool.name, async () => {
-      const entry = await capsStore.ensure(machine, { force: !capsStore.hasToolInCatalog(machine, tool.name) });
+      const isKnown = isOffered(capsStore.get(machine).toolMap?.get(tool.name), tool);
+      const entry = await capsStore.ensure(machine, { force: !isKnown });
       return () => setRunning({ machine, tool, spec: entry.toolMap.get(tool.name) || null });
     });
   const edit = (machine, name) =>
@@ -81,7 +91,7 @@ export function CustomToolsScreen(props) {
             <div class="list">
               ${tools.map(
                 (t) => html`
-                  <button key=${t.name} type="button" class="row" onClick=${() => open(machine, t)}>
+                  <button key=${t.name} type="button" class=${isChanging(machine, t.name) ? 'row off' : 'row'} disabled=${isChanging(machine, t.name)} onClick=${() => open(machine, t)}>
                     <span class="body">
                       <span class="title">${technical ? t.name : toolDisplayName(t.name)}</span>
                       <span class="sub wrap">${t.description}</span>
@@ -153,26 +163,27 @@ export function CustomToolsScreen(props) {
                     confirmLabel: 'Remove',
                     async onConfirm() {
                       const { machine, shown: { name } } = editing;
-                      await change(machine, () =>
-                        makeSure(machine, () => link.call('ext.remove', { name }, { on: machine }), async () => !(await readTool(link, machine, name))),
-                      );
-                      capsStore.invalidate(machine);
+                      await change(machine, `tool ${name}`, async () => {
+                        await makeSure(machine, () => link.call('ext.remove', { name }, { on: machine }), async () => !(await readTool(link, machine, name)));
+                        capsStore.invalidate(machine);
+                      });
                       setEditing(null);
                     },
                   })
               : null}
-            onFail=${(machine) => reload([machine])}
-            onDone=${async (machine) => {
+            onSave=${async (machine, name, work) => {
+              await change(machine, `tool ${name}`, async () => {
+                await work();
+                capsStore.invalidate(machine);
+              });
               setEditing(null);
-              capsStore.invalidate(machine);
-              await reload([machine]);
             }} />`
         : null}
     </div>
   `;
 }
 
-function ToolForm({ machine: first, shown, places, taken, link, onClose, onRemove, onFail, onDone }) {
+function ToolForm({ machine: first, shown, places, taken, link, onClose, onRemove, onSave }) {
   const [machine, setMachine] = useState(first);
   const [title, setTitle] = useState(shown ? toolDisplayName(shown.name) : '');
   const [description, setDescription] = useState(shown?.description || '');
@@ -188,11 +199,11 @@ function ToolForm({ machine: first, shown, places, taken, link, onClose, onRemov
       submit="Save"
       ready=${Boolean(name && description.trim() && command.trim() && !clash)}
       onClose=${onClose}
-      onFail=${() => onFail(machine)}
       onSubmit=${async () => {
         const args = buildToolDefinition({ name, description, command, effect, asks }, shown);
-        await makeSure(machine, () => link.call('ext.define', args, { on: machine }), async () => isSaved(await readTool(link, machine, name), args));
-        await onDone(machine);
+        await onSave(machine, name, () =>
+          makeSure(machine, () => link.call('ext.define', args, { on: machine }), async () => isSaved(await readTool(link, machine, name), args)),
+        );
       }}
     >
       ${shown

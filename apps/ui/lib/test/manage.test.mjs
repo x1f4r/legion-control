@@ -72,7 +72,8 @@ test('a check-up counts what is wrong and leaves standing advice out', () => {
   const full = { id: 'disk', group: 'health', ok: false };
   const late = { id: 'update', group: 'health', ok: true, warning: true, fix: { kind: 'update', allowed: true } };
   assert.equal(checkLevel(advice), 'ok');
-  const sum = summarizeCheckups(new Map([['tower', { value: { checks: [advice, late, full] } }], ['pi', { error: {} }]]));
+  const sum = summarizeCheckups(new Map([['tower', { value: { checks: [advice, late, full] } }], ['pi', { value: { checks: [full] }, error: {} }]]));
+  assert.equal(sum.machines.length, 1, 'what a machine said before its check failed does not count');
   assert.deepEqual([sum.total, sum.bad, sum.warn], [2, 1, 1]);
   assert.deepEqual(sum.machines[0].findings.map((c) => c.id), ['disk', 'update'], 'what failed comes first');
   assert.equal(checkAction(late, 'tower').tool, 'meta.update');
@@ -92,6 +93,11 @@ test('what a dry run of meta.update means', () => {
   assert.equal(describeUpdate(version, null, { code: 'denied' }).state, 'denied');
   assert.equal(describeUpdate(version, { strange: true }).state, 'unknown', 'an answer it cannot read is not a wait');
   assert.equal(describeUpdate(version).state, 'checking');
+  assert.deepEqual(
+    describeUpdate({ version: '0.3.0' }, run('0.3.0'), { code: 'timeout' }),
+    { state: 'unknown', current: '0.3.0', problem: { code: 'timeout' } },
+    'an update found before a look that failed is not offered',
+  );
 
   const rows = (...states) => states.map((state) => ({ state }));
   assert.equal(summarizeVersions(rows('new', 'current'), '0.3.0'), 'Legion 0.3.0 is ready');
@@ -111,10 +117,12 @@ test('shared settings: what differs, which way it goes and what that gives away'
       studio: { 'policy.toml': { status: 'both' }, 'tools.d/lamp.toml': { status: 'only_there' } },
       den: { 'fleet.toml': { status: 'same' } },
       nas: { 'fleet.toml': gone, 'policy.toml': gone },
+      attic: { 'fleet.toml': { status: 'error', error: { code: 'timeout', message: 'No.' } } },
     },
   });
   assert.deepEqual(sum.same, ['den']);
-  assert.deepEqual(sum.unreachable, ['nas']);
+  assert.deepEqual(sum.unreachable, ['attic', 'nas']);
+  assert.deepEqual(sum.slow, ['attic'], 'a slow machine is not called off');
   assert.equal(sum.open, 3);
   assert.deepEqual(
     sum.machines.flatMap((m) => m.rows.map((r) => [r.title, r.text, r.move])),

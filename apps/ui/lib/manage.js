@@ -133,13 +133,16 @@ export function checkAction(check, machine, { owner = false } = {}) {
   return null;
 }
 
-/** Splits every machine's checks into findings (worst first) and how many were fine. */
+/**
+ * Splits every machine's checks into findings (worst first) and how many were fine. What a machine
+ * said before a check that failed does not count.
+ */
 export function summarizeCheckups(reads) {
   const machines = [];
   let bad = 0;
   let warn = 0;
   for (const [machine, read] of reads) {
-    const checks = Array.isArray(read?.value?.checks) ? read.value.checks : null;
+    const checks = !read?.error && Array.isArray(read?.value?.checks) ? read.value.checks : null;
     if (!checks) continue;
     const findings = checks
       .filter((c) => checkLevel(c) !== 'ok')
@@ -155,11 +158,13 @@ export function summarizeCheckups(reads) {
 
 /** Where one machine stands: `new`, `current`, `package` (apt or pacman updates it) or `unknown`. */
 export function describeUpdate(version, dryRun, error) {
-  const current = dryRun?.previous_version || version?.version || '';
-  if (dryRun?.installed_version) {
-    return dryRun.installed_version === current
+  // What an earlier look found says nothing once a later one failed.
+  const found = error ? null : dryRun;
+  const current = found?.previous_version || version?.version || '';
+  if (found?.installed_version) {
+    return found.installed_version === current
       ? { state: 'current', current }
-      : { state: 'new', current, next: dryRun.installed_version };
+      : { state: 'new', current, next: found.installed_version };
   }
   // The node says so when it runs something newer than the last release.
   if (/^Refusing to downgrade/.test(error?.message || '')) return { state: 'current', current };
@@ -243,6 +248,8 @@ export function summarizeSync(result) {
     machines: open,
     same: machines.filter((m) => m.rows.length === 0).map((m) => m.machine),
     unreachable: unreachable.map((m) => m.machine),
+    /** Those of `unreachable` that did answer, but not in time. */
+    slow: unreachable.filter((m) => m.rows.some((r) => r.error.code === 'timeout')).map((m) => m.machine),
     open: open.flatMap((m) => m.rows).filter((r) => r.move !== 'failed').length,
     ...readNames(result?.node_names),
   };

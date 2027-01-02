@@ -5,6 +5,7 @@ import { agentTitle, joinNames, makeSure, principalRole } from '../../lib/manage
 import { shortAccess } from '../../lib/settings.js';
 import { Notice } from '../common.js';
 import { Lines, OwnerSwitch } from '../connection-parts.js';
+import { change, useChanges } from '../kept.js';
 import { describeUnread, usePolicies, withAccess } from './access.js';
 import { ChoiceList, FormSheet, Gaps, mayUse, useFleetRead, useRoles, Waiting } from './parts.js';
 
@@ -24,8 +25,9 @@ const register = (link, machine, tool, args) =>
 export function AgentsScreen(props) {
   const { link, capsStore, snapshot, tools, technical, onRequestConfirm, onRegisterRefresh } = props;
   const machines = snapshot?.machines || [];
-  const { reads, reload, change, waiting, pending } = useFleetRead({ capsStore, machines, tool: 'agent.list', onRegisterRefresh });
+  const { reads, reload, waiting, pending } = useFleetRead({ capsStore, machines, tool: 'agent.list', onRegisterRefresh });
   const [connecting, setConnecting] = useState(null);
+  const changing = useChanges();
 
   if (waiting) return html`<div class="manage"><${Waiting}>Looking for agents…<//></div>`;
 
@@ -40,7 +42,7 @@ export function AgentsScreen(props) {
       title: `Disconnect ${agentTitle(agent)} on ${machine}?`,
       summary: 'It can no longer use Legion. Sessions that are open keep it until they end.',
       confirmLabel: 'Disconnect',
-      onConfirm: () => change(machine, () => register(link, machine, 'agent.remove', { agent })),
+      onConfirm: () => change(machine, `agent ${agent}`, () => register(link, machine, 'agent.remove', { agent })),
     });
   }
 
@@ -54,6 +56,7 @@ export function AgentsScreen(props) {
               ${agents.map((a) => {
                 const connected = a.registered === 'yes';
                 const action = connected ? 'agent.remove' : 'agent.add';
+                const busy = Boolean(changing(machine, `agent ${a.agent}`));
                 return html`
                   <div key=${a.agent} class="row">
                     <span class="body">
@@ -63,7 +66,7 @@ export function AgentsScreen(props) {
                     </span>
                     ${mayUse(props, machine, action)
                       ? html`
-                          <button type="button" class="btn small"
+                          <button type="button" class="btn small" disabled=${busy} aria-busy=${busy ? 'true' : undefined}
                             aria-label=${`${connected ? 'Disconnect' : 'Connect'} ${agentTitle(a.agent)} on ${machine}`}
                             onClick=${() => (connected ? disconnect(machine, a.agent) : setConnecting({ machine, agent: a.agent }))}>
                             ${connected ? 'Disconnect' : 'Connect'}
@@ -84,18 +87,13 @@ export function AgentsScreen(props) {
         ${withAgents.length > 0 && without.length > 0 ? html`<p>No agent on ${without.join(', ')}.</p>` : null}
       <//>
       ${connecting
-        ? html`<${ConnectSheet} ...${connecting} machines=${machines} link=${link} tools=${tools} onClose=${() => setConnecting(null)}
-            onFail=${() => reload([connecting.machine])}
-            onDone=${() => {
-              setConnecting(null);
-              reload([connecting.machine]);
-            }} />`
+        ? html`<${ConnectSheet} ...${connecting} machines=${machines} link=${link} tools=${tools} onClose=${() => setConnecting(null)} />`
         : null}
     </div>
   `;
 }
 
-function ConnectSheet({ machine, agent, machines, link, tools, onClose, onFail, onDone }) {
+function ConnectSheet({ machine, agent, machines, link, tools, onClose }) {
   const { roles, options, error, readRoles } = useRoles({ link, machine, tools });
   const [role, setRole] = useState(null);
   const [allowOwner, setAllowOwner] = useState(false);
@@ -130,14 +128,15 @@ function ConnectSheet({ machine, agent, machines, link, tools, onClose, onFail, 
       submit="Connect"
       ready=${Boolean(chosen && isKnown && !waiting && (!strong || allowOwner))}
       onClose=${onClose}
-      onFail=${onFail}
       onSubmit=${async () => {
         const as = chosen === 'owner' ? 'owner' : principal;
         const taken = { message: `The roles on ${machine} changed meanwhile.`, hint: 'Close this and connect it again.' };
-        await withAccess({ link, machine, principal: as, role: chosen, was, taken }, () =>
-          register(link, machine, 'agent.add', { agent, as, ...(strong ? { allow_owner: true } : {}) }),
+        await change(machine, `agent ${agent}`, () =>
+          withAccess({ link, machine, principal: as, role: chosen, was, taken }, () =>
+            register(link, machine, 'agent.add', { agent, as, ...(strong ? { allow_owner: true } : {}) }),
+          ),
         );
-        onDone();
+        onClose();
       }}
     >
       ${error

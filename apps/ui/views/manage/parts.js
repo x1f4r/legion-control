@@ -6,7 +6,7 @@ import { describeGaps, joinNames, unexplainedFailures } from '../../lib/manage.j
 import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite, splitRoleDescription } from '../../lib/settings.js';
 import { Notice, Sheet } from '../common.js';
 import { ChoiceList, Outcome } from '../connection-parts.js';
-import { sayLate } from '../kept.js';
+import { sayLate, useReadAgain } from '../kept.js';
 
 export { ChoiceList };
 
@@ -14,13 +14,17 @@ const AT_ONCE = 6;
 
 /**
  * Calls one read-only tool on every machine that is on. What is already known stays while it is
- * asked again, and each machine shows up as soon as it answers.
+ * asked again, and each machine shows up as soon as it answers, below the ones that did before: what
+ * is on the screen does not move away under a finger.
  */
 export function useFleetRead({ capsStore, machines, tool, args, optional, onRegisterRefresh, enabled = true }) {
   const [reads, setReads] = useState(() => new Map());
   const alive = useRef(true);
   const asked = useRef(new Set());
   const turns = useRef(new Map());
+  const order = useRef([]);
+  // Machines where something was changed since they last answered.
+  const outdated = useRef(new Set());
   const latest = useRef(null);
   latest.current = { capsStore, tool, args, optional };
   useEffect(() => () => {
@@ -50,7 +54,11 @@ export function useFleetRead({ capsStore, machines, tool, args, optional, onRegi
           ({ value }) => ({ value, error: null }),
           (error) => ({ error }),
         );
-        if (turns.current.get(name) === turn) put(name, { busy: false, ...read });
+        if (turns.current.get(name) !== turn) continue;
+        // What was there before a change is not shown as if it still were.
+        if (read.error && outdated.current.has(name)) read.value = undefined;
+        else if (!read.error) outdated.current.delete(name);
+        put(name, { busy: false, ...read });
       }
     }
     await Promise.all(Array.from({ length: Math.min(AT_ONCE, queue.length) }, worker));
@@ -70,27 +78,24 @@ export function useFleetRead({ capsStore, machines, tool, args, optional, onRegi
     (names) => ask(Array.isArray(names) ? names : key.split('\n').filter(Boolean)),
     [ask, key],
   );
-  /** Does `work` on one machine and reads it again, also after a failure, which may have left something. */
-  const change = async (name, work) => {
-    await work().catch((error) => {
-      reload([name]);
-      throw error;
-    });
-    await reload([name]);
-  };
+  useReadAgain((name) => {
+    if (!asked.current.has(name)) return null;
+    outdated.current.add(name);
+    return ask([name]);
+  });
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function') return undefined;
     return onRegisterRefresh(() => reload());
   }, [onRegisterRefresh, reload]);
 
-  // In the order of the machines, and without the ones that went off.
-  const shown = new Map(on.filter((name) => reads.has(name)).map((name) => [name, reads.get(name)]));
-  const settled = on.filter((name) => shown.get(name)?.value !== undefined || shown.get(name)?.error);
+  // Without the ones that went off: those come back at the end.
+  const settled = on.filter((name) => reads.get(name)?.value !== undefined || reads.get(name)?.error);
+  const still = order.current.filter((name) => settled.includes(name));
+  order.current = [...still, ...settled.filter((name) => !still.includes(name))];
+  const shown = new Map([...new Set([...order.current, ...on])].filter((name) => reads.has(name)).map((name) => [name, reads.get(name)]));
   return {
     reads: shown,
     reload,
-    change,
-    put,
     /** Nothing has answered yet. */
     waiting: enabled && (on.length > 0 ? settled.length === 0 : machines.some((m) => m.asking)),
     /** Some machines have answered and some have not. */
@@ -148,8 +153,8 @@ export function Headline({ level = 'ok', busy = false, children, action = null }
   `;
 }
 
-/** A sheet with a form: Enter sends it, and it stays open with the reason when it fails (`onFail`). */
-export function FormSheet({ title, submit, onSubmit, onFail, onClose, children, ready = true, danger = false }) {
+/** A sheet with a form: Enter sends it, and it stays open with the reason when it fails. */
+export function FormSheet({ title, submit, onSubmit, onClose, children, ready = true, danger = false }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const alive = useRef(true);
@@ -169,7 +174,6 @@ export function FormSheet({ title, submit, onSubmit, onFail, onClose, children, 
     try {
       await onSubmit();
     } catch (err) {
-      onFail?.();
       if (alive.current) setError(err);
       else sayLate('That was not saved.', err);
     } finally {
@@ -219,8 +223,10 @@ export function TextField({ label, value, onInput, problem = null, hint = null, 
   `;
 }
 
-export function SelectField({ label, value, options, onChange }) {
+/** What was chosen stays in the list when it is no longer offered, as the form still goes by it. */
+export function SelectField({ label, value, options: offered, onChange }) {
   const [id] = useState(() => `manage-field-${++fieldCount}`);
+  const options = offered.some((o) => o.value === value) ? offered : [...offered, { value, label: value }];
   if (options.length < 2) return null;
   return html`
     <div class="field">
