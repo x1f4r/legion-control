@@ -401,6 +401,68 @@ fn a_flood_from_one_machine_fills_no_file_and_keeps_nobody_from_removing() {
 }
 
 #[test]
+fn a_full_book_keeps_what_the_list_says_only_in_part() {
+    let mut fleet = TestFleet::new(&["tower"]);
+    let own = fleet.key("tower");
+    let key = |n: usize| PeerKey(*blake3::hash(&n.to_le_bytes()).as_bytes());
+    let paired = |pairing: &str| Some(pairing.to_owned());
+    let phone = Change::Remove {
+        key: key(3),
+        pairing: paired("one"),
+        stolen: false,
+        ssh: Vec::new(),
+    };
+    fleet.change(&[
+        remove(key(1), false),
+        remove(key(2), false),
+        phone,
+        remove(key(4), false),
+    ]);
+    let mut book = Book::new(Opened::check(&fleet.fleet(), fleet.signed()).unwrap());
+    let signed = |n: usize| Block {
+        signed: true,
+        ..block(key(n), &[])
+    };
+    // Lists that are not in force have said more about three of these keys, and before that
+    // something about three others.
+    let more = [
+        Block {
+            ssh: vec!["ssh-ed25519 AAAA one".to_owned()],
+            ..signed(1)
+        },
+        Block {
+            stolen: true,
+            ..signed(2)
+        },
+        Block {
+            pairing: paired("two"),
+            ..signed(3)
+        },
+    ];
+    book.blocked = [signed(5), signed(6), signed(7)].to_vec();
+    book.blocked.extend(more.clone());
+    book.blocked.push(signed(4));
+
+    // Four more than there is room for, one by one, or there already when a list comes.
+    let fill = (book.blocked.len()..MAX_BLOCKS + 4).map(|n| block(key(100 + n), &[]));
+    let mut at_once = book.clone();
+    at_once.blocked.extend(fill.clone());
+    at_once.settle();
+    for block in fill {
+        book.block(block, &own).unwrap();
+    }
+    for book in [book, at_once] {
+        let left = book.blocked.iter().filter(|one| one.signed);
+        let left: Vec<Block> = left.cloned().collect();
+        // What the list says itself goes first, and then the oldest.
+        assert_eq!(left, more);
+        assert_eq!(book.blocked.len(), MAX_BLOCKS);
+        let whole = book.blocks();
+        assert!(whole.iter().any(|one| one.signed && one.key == key(4)));
+    }
+}
+
+#[test]
 fn a_removed_key_is_refused_also_if_only_the_list_still_says_it() {
     let mut fleet = TestFleet::new(&["tower", "pi"]);
     let (own, pi) = (fleet.key("tower"), fleet.key("pi"));
