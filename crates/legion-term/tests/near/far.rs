@@ -331,6 +331,18 @@ fn facts() -> PeerFacts {
     }
 }
 
+/// A machine of the test that breaks down looks like a cut to the near side, which goes on. So it is
+/// written down, and [`Far::check`] finds it.
+struct Up(Arc<Far>);
+
+impl Drop for Up {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.fault("the far side of the test panicked");
+        }
+    }
+}
+
 impl Far {
     pub fn new(program: Program) -> Arc<Far> {
         Arc::new_cyclic(|far: &std::sync::Weak<Far>| {
@@ -340,6 +352,7 @@ impl Far {
                     let far = far.upgrade();
                     Box::pin(async move {
                         if let Some(far) = far {
+                            let _up = Up(Arc::clone(&far));
                             if kind != Kind::Hold {
                                 far.fault(format!("a stream of kind {kind:?}"));
                             }
@@ -384,7 +397,7 @@ impl Far {
         Arc::clone(&sessions[0])
     }
 
-    /// The near side did nothing wrong.
+    /// The near side did nothing wrong, and neither did this one.
     pub fn check(&self) {
         assert_eq!(*lock(&self.faults), [""; 0]);
     }
@@ -687,7 +700,9 @@ impl View {
         let mute = self.far.rules().mute;
         let mut inside = self.session.now();
         let inside = &mut *inside;
-        if inside.viewers[&self.viewer].epoch != self.epoch {
+        // One that was forgotten meanwhile has lost its place, too.
+        let viewer = inside.viewers.get(&self.viewer);
+        if viewer.is_none_or(|viewer| viewer.epoch != self.epoch) {
             return None;
         }
         self.session.run(inside);
@@ -715,10 +730,11 @@ impl View {
         }
 
         let newest = inside.newest;
-        let behind = newest - self.sent > MIB && !self.session.every_byte();
+        // Behind a hole it is ahead of the program.
+        let skipped = newest.saturating_sub(self.sent);
+        let behind = skipped > MIB && !self.session.every_byte();
         if self.paint || behind {
             // The size of a picture does not grow with what was written.
-            let skipped = newest - self.sent;
             inside.pictures += 1;
             frames.push(
                 Snapshot {
@@ -788,10 +804,10 @@ impl View {
         let inside = &mut *inside;
         let limit = self.session.input_limit();
         let newest = inside.newest;
-        let viewer = inside.viewers.get_mut(&self.viewer).unwrap();
-        if viewer.epoch != self.epoch {
-            return Ok(Some(Over::Old));
-        }
+        let viewer = match inside.viewers.get_mut(&self.viewer) {
+            Some(viewer) if viewer.epoch == self.epoch => viewer,
+            _ => return Ok(Some(Over::Old)),
+        };
         if !self.control && !matches!(frame.tag, tag::HOLD_ACK | tag::DETACH) {
             return Err("one who looks may not say this".to_owned());
         }
@@ -876,8 +892,9 @@ impl View {
 
     fn end(&mut self, over: Over) {
         self.session.set(|inside| {
-            let viewer = inside.viewers.get_mut(&self.viewer).unwrap();
-            if viewer.epoch == self.epoch {
+            if let Some(viewer) = inside.viewers.get_mut(&self.viewer)
+                && viewer.epoch == self.epoch
+            {
                 viewer.attached = false;
                 viewer.cancelled += u32::from(over == Over::Cancelled);
             }

@@ -429,6 +429,7 @@ async fn a_picture_or_a_hole_ends_what_needs_every_byte() {
         // Nobody comes back for it.
         sleep(A_MOMENT).await;
         assert_eq!(far.only().viewer(VIEWER, |viewer| viewer.cancelled), 1);
+        far.check();
     }
 
     // And this one does not know that it was asked for every byte.
@@ -446,6 +447,7 @@ async fn a_picture_or_a_hole_ends_what_needs_every_byte() {
     let error = viewer.gone().await;
     assert!(error.message.contains("is lost"), "{error:?}");
     assert!(viewer.pictures.is_empty());
+    far.check();
 }
 
 #[tokio::test(start_paused = true)]
@@ -607,6 +609,7 @@ async fn a_machine_that_never_comes_back_is_given_up_at_the_limit() {
             // Waking up is when it can work, so it does not wait for the rest of a pause.
             assert!(watched.since(woke)[0] < 20);
         }
+        far.check();
     }
 
     // Without a limit it goes on, and is there as soon as the machine is.
@@ -619,6 +622,7 @@ async fn a_machine_that_never_comes_back_is_given_up_at_the_limit() {
     far.dialer.refuse(None);
     sleep(6 * SECOND).await;
     assert_eq!(viewer.state(), NearState::Live);
+    far.check();
 }
 
 /// How many bytes one whole run takes in each direction.
@@ -990,6 +994,7 @@ async fn closing_waits_for_two_seconds_at_most() {
     let since = Instant::now();
     assert!(!soon(viewer.hold.close()).await);
     assert!(since.elapsed() >= 2 * SECOND && since.elapsed() < 2100 * MS);
+    far.check();
 
     // It does, in the middle of a long pause, which the goodbye does not wait for.
     let far = Far::new(Program::writes(0));
@@ -1003,6 +1008,7 @@ async fn closing_waits_for_two_seconds_at_most() {
     assert!(since.elapsed() < A_MOMENT, "{:?}", since.elapsed());
     assert_eq!(far.only().viewer(VIEWER, |viewer| viewer.closes), 1);
     assert!(far.only().now().end.is_some());
+    far.check();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1069,6 +1075,7 @@ async fn output_that_the_holder_lost_is_told() {
     };
     far.only().set(|inside| inside.end = Some(end.clone()));
     assert_eq!(viewer.exit().await, end);
+    far.check();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1096,6 +1103,7 @@ async fn a_machine_that_forgot_it_ends_it_with_a_clear_error() {
         assert!(!viewer.handle().try_input(b"x"));
         sleep(MINUTE).await;
         assert_eq!(far.dialer.opened(), 2, "it is not started again");
+        far.check();
     }
 }
 
@@ -1134,6 +1142,7 @@ async fn a_refusal_is_told_as_it_is() {
             assert_eq!(error, denied.clone().with_machine("tower"));
         }
         assert!(lock(&far.sessions).is_empty());
+        far.check();
 
         // The same when it happens to one that was open, because its right was taken away.
         let far = Far::new(Program::writes(0));
@@ -1142,6 +1151,7 @@ async fn a_refusal_is_told_as_it_is() {
         far.rules().answer = answer;
         far.dialer.cut_all();
         assert_eq!(viewer.gone().await, error);
+        far.check();
     }
 }
 
@@ -1207,6 +1217,7 @@ async fn attempts_follow_the_row_and_a_hint_comes_first() {
         assert_eq!(hold.handle().state(), NearState::Live);
         assert!(matches!(hold.next().await, Some(NearEvent::Away { .. })));
         assert!(matches!(hold.next().await, Some(NearEvent::Back { .. })));
+        far.check();
     }
 
     // Hints without end do not make it dial without end.
@@ -1227,6 +1238,7 @@ async fn attempts_follow_the_row_and_a_hint_comes_first() {
     sleep(10 * SECOND).await;
     let tried = watched.since(since).len();
     assert!((100..=201).contains(&tried), "{tried}");
+    far.check();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1255,6 +1267,7 @@ async fn a_stream_that_breaks_each_time_is_not_dialled_without_a_pause() {
     let tried = watched.since(since);
     assert!((6..12).contains(&tried.len()), "{tried:?}");
     assert_eq!(far.opens().len(), tried.len() + 1, "each of them was there");
+    far.check();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1527,6 +1540,7 @@ async fn a_machine_that_does_not_answer_is_not_waited_for_for_ever() {
     took(since, 30 * SECOND);
     assert_eq!(error.code, ErrorCode::Timeout);
     assert!(error.message.contains("may run"), "{error:?}");
+    far.check();
 
     // It is reached, goes away before the answer, and something may run there by now. So it is waited
     // for as if it had answered.
@@ -1540,6 +1554,7 @@ async fn a_machine_that_does_not_answer_is_not_waited_for_for_ever() {
     assert_eq!(error.code, ErrorCode::Unreachable);
     assert!(error.message.contains("may run"), "{error:?}");
     far.only();
+    far.check();
 
     // It has no room. That may pass, and if it does not, nobody waits long for it.
     let busy = ErrorBody::new(ErrorCode::Busy, "There is no room.");
@@ -1560,6 +1575,7 @@ async fn a_machine_that_does_not_answer_is_not_waited_for_for_ever() {
     };
     let (hold, ()) = tokio::join!(open(&far, NearOptions::default()), wait);
     assert_eq!(hold.unwrap().handle().state(), NearState::Live);
+    far.check();
 
     // One that was open is not given up because of that.
     let far = Far::new(Program::writes(0));
@@ -1571,6 +1587,7 @@ async fn a_machine_that_does_not_answer_is_not_waited_for_for_ever() {
     far.rules().answer = None;
     sleep(6 * SECOND).await;
     assert_eq!(hold.handle().state(), NearState::Live);
+    far.check();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1595,6 +1612,7 @@ async fn another_language_is_no_reason_to_go_on() {
         assert_eq!(error.code, ErrorCode::Failed);
         assert!(error.message.contains("do not understand"), "{error:?}");
         assert_eq!(far.dialer.opened(), 1);
+        far.check();
     }
 }
 
