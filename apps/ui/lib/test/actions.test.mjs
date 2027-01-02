@@ -59,7 +59,7 @@ test('every action the Actions page had is found by "Jump to"', () => {
     ['command tower', 'Run a command on tower'],
     ['services tower', 'Services on tower'],
     ['projects tower', 'Projects on tower'],
-    ['copy', 'Copy between machines'],
+    ['copy', 'Files'],
     ['update legion', 'Update your machines'],
     ['update your machines', 'Update your machines'],
     ['ping', 'Check machines'],
@@ -86,6 +86,7 @@ test('"Jump to" lists only what this device may do', () => {
 test('tool names are searchable in technical mode only', () => {
   const source = { machines: [TOWER], tools: SAMPLE_TOOLS, allowedSet: ALL };
   assert.deepEqual(searchJump(jumpIndex(source), 'meta.update'), []);
+  assert.ok(!titles(jumpIndex(source)).includes('Copy between machines'));
   const tech = searchJump(jumpIndex({ ...source, technical: true }), 'meta.update');
   assert.equal(tech[0].href, '#/actions/all/meta.update');
 });

@@ -160,7 +160,7 @@ export function jumpIndex({
     });
   }
 
-  go('files', 'Files', 'files', { section: 'files' }, { group: 'Places', home: true });
+  go('files', 'Files', 'files', { section: 'files' }, { group: 'Places', home: true, aliases: 'copy move send transfer' });
   go('favourites', 'Favourites', 'star', { section: 'files', view: 'favourites' }, { group: 'Places', home: true, aliases: 'files starred pinned' });
   go('recent', 'Recent', 'timer', { section: 'files', view: 'recent' }, { group: 'Places', home: true, aliases: 'files opened' });
   go('activity', 'Activity', 'activity', { section: 'activity' }, { group: 'Places', home: true, aliases: 'jobs transfers running' });
@@ -170,7 +170,8 @@ export function jumpIndex({
   if (action('ping')) {
     add({ id: 'ping', title: 'Check machines', icon: 'refresh', run: 'check', group: 'Actions', home: true, aliases: action('ping').aliases });
   }
-  if (action('copy')) {
+  // Files sends between machines. This is the tool with everything it can be told.
+  if (technical && action('copy')) {
     go('copy', action('copy').title, 'copy', { section: 'actions', action: 'copy' }, { group: 'Actions', home: true, aliases: action('copy').aliases });
   }
   for (const a of actions) {
