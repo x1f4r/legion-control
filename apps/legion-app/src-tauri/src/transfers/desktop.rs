@@ -40,8 +40,9 @@ use crate::transfers::local::shell_path_from_canonical;
 use crate::transfers::local::{GONE_HINT, GONE_MESSAGE, NO_PERMISSION_HINT, NO_PERMISSION_MESSAGE};
 use crate::transfers::share::{NativeShare, parse_share_path};
 use crate::transfers::{
-    BatchNotice, DeviceTransfer, FileUploadSource, PickedUploadFile, QueueNotificationSummary,
-    TransferDirection, TransferManager, TransferPlatform, UploadByteSource,
+    BatchNotice, DeviceTransfer, FileUploadSource, OPEN_TO_GO_ON, PickedUploadFile,
+    QueueNotificationSummary, TransferDirection, TransferManager, TransferPlatform,
+    UploadByteSource,
 };
 
 /// What became of the transfers that were unfinished when the window was closed.
@@ -96,7 +97,7 @@ impl Drain {
             } else {
                 "Transfers paused"
             };
-            (title, format!("{missing}Open Legion to go on."))
+            (title, format!("{missing}{OPEN_TO_GO_ON}"))
         } else if failed > 0 {
             (
                 "Not everything arrived",

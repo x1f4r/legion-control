@@ -72,6 +72,9 @@ const SILENT_ASK_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 100 
 /// How long its answer to that may take.
 const SILENT_ASK_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
 
+/// Said where nothing goes on without the app.
+const OPEN_TO_GO_ON: &str = "Open Legion to go on.";
+
 /// Maximum session-scoped upload handles retained in memory at once.
 const MAX_PICKED_UPLOAD_HANDLES: usize = 128;
 
@@ -5400,8 +5403,14 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
             }
             n => format!("{n} transfers waiting"),
         };
+        // Once nothing else is at work either, a phone stops the app.
+        let detail = if active.is_empty() && cancelling.is_empty() {
+            OPEN_TO_GO_ON.to_owned()
+        } else {
+            format_progress_line(bytes_done, bytes_total)
+        };
         let only = (focus.len() == 1).then(|| first.id.clone());
-        (title, format_progress_line(bytes_done, bytes_total), only)
+        (title, detail, only)
     } else if active.len() == 1 {
         let t = active[0];
         let heading = match t.direction {
@@ -7843,6 +7852,7 @@ mod tests {
         assert!(fs::metadata(mgr.part_path(&down)).unwrap().len() > 0);
         let summary = mgr.notification_summary();
         assert_eq!(summary.title, "3 transfers waiting for tower");
+        assert_eq!(summary.detail, "Open Legion to go on.");
         assert_eq!((summary.active_count, summary.paused_count), (0, 4));
         assert!(summary.can_pause && !summary.can_resume);
 

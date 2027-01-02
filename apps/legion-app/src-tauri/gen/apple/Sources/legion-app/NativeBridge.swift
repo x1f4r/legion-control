@@ -79,6 +79,7 @@ final class LegionNativeBridge: NSObject {
     case "requestNotifications": LegionNotifications.shared.request(call)
     case "notificationsEnabled": LegionNotifications.shared.enabled(call)
     case "notify": LegionNotifications.shared.notify(call)
+    case "withdrawNotice": LegionNotifications.shared.withdraw(call)
     case "beginBackground": LegionBackgroundTime.shared.begin(call)
     case "endBackground": LegionBackgroundTime.shared.end(call)
     case "scanCode": LegionScannerController.scan(call)
@@ -254,6 +255,12 @@ final class LegionNotifications: NSObject, UNUserNotificationCenterDelegate {
     UNUserNotificationCenter.current().add(
       UNNotificationRequest(identifier: call.text("tag"), content: content, trigger: nil)
     )
+    call.succeed()
+  }
+
+  /// Takes a notification away that no longer says what is so.
+  func withdraw(_ call: LegionNativeBridge.Call) {
+    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [call.text("tag")])
     call.succeed()
   }
 
