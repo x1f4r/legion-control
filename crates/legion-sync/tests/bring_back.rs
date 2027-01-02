@@ -43,6 +43,11 @@ fn read(t: &Path, path: &str) -> Option<String> {
     fs::read_to_string(t.join(path)).ok()
 }
 
+fn taken_away(t: &Path, member: &str) {
+    fs::rename(t.join(member), t.join("the drive")).unwrap();
+    fs::create_dir(t.join(member)).unwrap();
+}
+
 /// Three members that have the same `n` files, one of them in a folder.
 fn three_with(t: &Path, n: usize) -> [Real; 3] {
     let [mut tower, mut studio, mut pi] = ALL.map(|m| open(t, m));
@@ -387,8 +392,7 @@ fn nothing_is_brought_back_into_the_place_of_a_drive_that_is_gone() {
     tower.resolve_deletion_brake(BringBack, ts(11)).unwrap();
     assert_eq!(tower.store().record_count().unwrap(), 0);
 
-    fs::rename(t.join("tower"), t.join("the drive")).unwrap();
-    fs::create_dir(t.join("tower")).unwrap();
+    taken_away(t, "tower");
     let nothing_there = |what: &str| {
         let there = fs::read_dir(t.join("tower")).unwrap().count();
         assert_eq!(there, 0, "{what}: {}", dump(&t.join("tower")));
@@ -497,6 +501,46 @@ fn deletions_of_several_members_count_together() {
         .unwrap();
         pull(&mut pi, &studio, 54).unwrap();
         assert!(!t.join(format!("pi/{}", each + 1)).exists());
+    }
+}
+
+/// An install that is not known rotates, and counts from nothing. That folder is no new one either,
+/// and neither is one that never held a file.
+#[test]
+fn no_folder_without_its_marker_is_taken_for_a_new_one() {
+    for had_files in [true, false] {
+        let root = scratch();
+        let t = root.path();
+        let [mut tower, _, pi] = three_with(t, 5);
+        if had_files {
+            wipe(&t.join("tower"));
+            assert!(tower.scan(ts(10)).unwrap().brake_tripped);
+            tower.resolve_deletion_brake(BringBack, ts(11)).unwrap();
+            drop(tower);
+            fs::remove_dir_all(token_store_dir(&t.join("tower"), "tower")).unwrap();
+        } else {
+            drop(tower);
+            fs::remove_dir_all(t.join("tower")).unwrap();
+            fs::remove_file(t.join("tower.redb")).unwrap();
+            fs::remove_dir_all(token_store_dir(&t.join("tower"), "tower")).unwrap();
+        }
+        let mut tower = open(t, "tower");
+        let meta = tower.meta().unwrap();
+        assert_eq!((meta.local_seq, tower.is_paused().unwrap()), (0, false));
+        taken_away(t, "tower");
+        for at in [12, 13] {
+            let refused = pull(&mut tower, &pi, at);
+            let gone = matches!(refused, Err(SyncError::FolderUnavailable { .. }));
+            assert!(gone, "{had_files}: {refused:?}");
+            let there = fs::read_dir(t.join("tower")).unwrap().count();
+            assert_eq!(there, 0, "{had_files}: {}", dump(&t.join("tower")));
+            drop(tower);
+            tower = open(t, "tower");
+        }
+        fs::remove_dir(t.join("tower")).unwrap();
+        fs::rename(t.join("the drive"), t.join("tower")).unwrap();
+        pull(&mut tower, &pi, 15).unwrap();
+        assert_eq!(read(t, "tower/1").unwrap(), "file 1");
     }
 }
 

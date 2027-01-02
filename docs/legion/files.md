@@ -757,8 +757,9 @@ across sooner when others are off.
 
 - **Scanning and deletion brakes.** Before every scan and apply, the engine checks
   `.legion-sync/marker.json` (folder id, member id, incarnation); a missing or mismatched marker
-  with a non-empty store stops without deleting anything. Changes are found by watching the folder
-  (inotify, FSEvents, `ReadDirectoryChangesW`, incremental subtree scans) plus periodic full scans
+  stops without deleting or writing anything, and a missing one is never made again by itself.
+  Changes are found by watching the folder (inotify, FSEvents, `ReadDirectoryChangesW`, incremental
+  subtree scans) plus periodic full scans
   (with optional checksum verification) and bin late-write checks. Still-changing files wait;
   unreadable paths are skipped and never deleted. The outbound brake ignores hash-matched moves,
   holds unmatched deletions for 30 seconds inside `.legion-sync/index.redb`, and pauses if distinct

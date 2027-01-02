@@ -481,11 +481,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                                 }
                                 None => {
                                     store.load_pending_op()?.is_some()
-                                        || (!is_unused(&store, &existing)?
-                                            && fs
-                                                .walk(&IgnoreMatcher::default())?
-                                                .entries
-                                                .is_empty())
+                                        || fs.walk(&IgnoreMatcher::default())?.entries.is_empty()
                                 }
                             };
                             if unavailable {
@@ -523,33 +519,16 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                             }
 
                             match fs.read_marker()? {
+                                // It is written before the index, so an index without it has lost
+                                // its folder, whether or not it ever held a file.
                                 None => {
-                                    if !is_unused(&store, &existing)? {
-                                        folder_problem = Some(SyncProblem {
-                                            path: String::new(),
-                                            kind: ProblemKind::FolderMarkerMissing,
-                                            peer: None,
-                                            sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
-                                        });
-                                        needs_recover = false;
-                                    } else {
-                                        fs.ensure_internal_dirs()?;
-                                        let marker = FolderMarker::new(
-                                            existing.folder_id.clone(),
-                                            existing.local_member.clone(),
-                                            existing.incarnation,
-                                        );
-                                        fs.write_marker(&marker)?;
-                                        if migrated_same_install {
-                                            let token = random_instance_token()?;
-                                            token_store.write_token(&config.id, &token)?;
-                                            existing.instance_token = token;
-                                            store.apply_batch(StoreBatch {
-                                                folder_meta: Some(existing),
-                                                ..StoreBatch::default()
-                                            })?;
-                                        }
-                                    }
+                                    folder_problem = Some(SyncProblem {
+                                        path: String::new(),
+                                        kind: ProblemKind::FolderMarkerMissing,
+                                        peer: None,
+                                        sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
+                                    });
+                                    needs_recover = false;
                                 }
                                 Some(marker) => {
                                     if marker.folder_id != existing.folder_id
@@ -4395,15 +4374,6 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             Some(m) if m.folder_id == meta.folder_id && m.member_id == meta.local_member => {
                 m.incarnation
             }
-            None if is_unused(&self.store, &meta)? => {
-                self.fs.ensure_internal_dirs()?;
-                self.fs.write_marker(&FolderMarker::new(
-                    meta.folder_id.clone(),
-                    meta.local_member.clone(),
-                    meta.incarnation,
-                ))?;
-                meta.incarnation
-            }
             _ => {
                 self.live().folder_problem = Some(SyncProblem {
                     path: String::new(),
@@ -5062,15 +5032,6 @@ fn prev_chain_fp_for(
             .then_some(cursor.head_fingerprint)
             .flatten()
     })
-}
-
-/// Whether this index has never held a file, so that a folder without a marker can be its new one.
-/// One that has no record now may have had them: bringing lost files back begins with that.
-fn is_unused<S: IndexStore>(store: &S, meta: &FolderMeta) -> Result<bool> {
-    Ok(meta.local_seq == 0
-        && store.record_count()? == 0
-        && store.load_pending_op()?.is_none()
-        && store.load_peer_cursors()?.values().all(|c| c.seq == 0))
 }
 
 fn recompute_peer_applied_ack(
