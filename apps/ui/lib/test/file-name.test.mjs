@@ -276,6 +276,13 @@ test('wrap break priority prefers space in last 40%, then _/-, then ., then lett
   const f5 = fitName(s5, null, null, measure, 142, 2);
   assertValidFit(f5, measure, 142, 2, '_ beats dot in last 40%');
   assert.deepEqual(f5.lineTexts, ['cluster-node_', 'primary.config.yaml']);
+
+  // The ending is not left over alone, nor torn, while there is another place.
+  for (const width of [128, 132]) {
+    const f6 = fitName('Downloading Beach.mp4', null, null, measure, width, 2);
+    assert.deepEqual(f6.lineTexts, ['Downloading ', 'Beach.mp4'], `${width}px`);
+  }
+  assert.deepEqual(fitName('Passport.pdf', null, null, measure, 70, 2).lineTexts, ['Passport.', 'pdf']);
 });
 
 test('splitNameEnding handles normal files, extensionless names, dotfiles, and multi-dot names', () => {

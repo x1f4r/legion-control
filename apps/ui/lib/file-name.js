@@ -163,7 +163,7 @@ function joinSlice(tokens, start, end) {
  * Wraps a token list into at most `maxLines` lines, each measuring `<= maxWidth`, preferring:
  *   1. Last space in the last 40% of the line
  *   2. Last `_` or `-` (outside a digit run) in the last 40% of the line
- *   3. Last `.` (outside a digit run) in the last 40% of the line
+ *   3. Last `.` (outside a digit run) in the last 40% of the line, unless only the ending follows it
  *   4. Last letter-digit or lower-to-upper case change (outside a digit run) in the last 40%
  *   5. Same tier order earlier on the line (never tearing a word that fits on the next line)
  *   6. Inside a word or digit run only when a single word or digit run alone exceeds `maxWidth`
@@ -178,6 +178,8 @@ function wrapTokens(tokens, measure, maxWidth, maxLines) {
   if (total === 0) return [{ start: 0, end: 0, text: '' }];
 
   const minGoodWidth = maxWidth * GOOD_BREAK_MIN_RATIO;
+  // Only when nothing else fits does a line begin with the ending, or within it.
+  const endingAt = splitNameEnding(tokens.map((token) => token.g)).dotIndex + 1;
 
   const wrapFrom = (pos, linesLeft) => {
     const restText = joinSlice(tokens, pos, total);
@@ -217,7 +219,7 @@ function wrapTokens(tokens, measure, maxWidth, maxLines) {
       const sliceWidth = measure(joinSlice(tokens, pos, i));
       if (sliceWidth > maxWidth) continue;
       if (lastAny[tier] === -1) lastAny[tier] = i;
-      if (sliceWidth >= minGoodWidth) {
+      if (sliceWidth >= minGoodWidth && (endingAt === 0 || i < endingAt)) {
         if (lastGood[tier] === -1) lastGood[tier] = i;
         if (tokens[i].isDimBoundary && dimGood[tier] === -1) dimGood[tier] = i;
       }

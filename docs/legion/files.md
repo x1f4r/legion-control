@@ -698,19 +698,20 @@ Scroll or use **Show more** to load another page. Actions depend on the machine'
 
 Two different names in a listing never look the same.
 
-- **Wrapping and breaks.** List rows wrap up to two lines, grid cells up to three, and pinned
-  tiles up to two. Rows are only as tall as their name needs, so a one-line name keeps its usual
-  height. A run of digits joined by `.`, `:`, `-`, or `,` (such as a time `14.03.19`, a date
-  `2026-11-25`, a version `1.4.2`, or a number `1,024`) counts as one atomic word: it is never
-  broken across lines unless that single run alone is wider than a line. When a name needs another
-  line, breaks prefer better places before worse ones: the last space in the last 40% of the line;
-  if there is none there, the last `_` or `-` outside a digit run; then `.` outside a digit run;
-  then a letter-digit or lower-to-upper case change; and inside a word only when a single word or
-  digit run is wider than a line. Within the winning break tier in the last 40% of the line, the
-  shared-lead boundary is preferred when the rest fits on the remaining line so the second line
-  begins with a whole word, ideally the part that differs (for example, line 1 `Screen Recording
-  2026-11-25 at ` and line 2 `14.03.19.mov`). Grapheme clusters are never torn apart, so emoji,
-  combining marks, and right-to-left names stay intact.
+- **Wrapping and breaks.** List rows wrap up to two lines, grid cells up to three, and pinned tiles
+  up to two. Rows are only as tall as their name needs, so a one-line name keeps its usual height. A
+  run of digits joined by `.`, `:`, `-`, or `,` (such as a time `14.03.19`, a date `2026-11-25`, a
+  version `1.4.2`, or a number `1,024`) counts as one atomic word: it is never broken across lines
+  unless that single run alone is wider than a line. When a name needs another line, breaks prefer
+  better places before worse ones: the last space in the last 40% of the line; if there is none
+  there, the last `_` or `-` outside a digit run; then `.` outside a digit run (but not where only
+  the extension would be left over, unless nothing else fits); then a letter-digit or lower-to-upper
+  case change; and inside a word only when a single word or digit run is wider than a line. Within
+  the winning break tier in the last 40% of the line, the shared-lead boundary is preferred when the
+  rest fits on the remaining line so the second line begins with a whole word, ideally the part that
+  differs (for example, line 1 `Screen Recording 2026-11-25 at ` and line 2 `14.03.19.mov`).
+  Grapheme clusters are never torn apart, so emoji, combining marks, and right-to-left names stay
+  intact.
 - **Ellipsis placement.** When a name still does not fit, it is shortened with an ellipsis and
   never cut at the end. The ending always stays: the extension and the eight characters before it
   (with names without an extension, dotfiles, and very long extensions handled cleanly). When a
