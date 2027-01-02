@@ -17,8 +17,8 @@ To look around in a network by hand:
 
 It takes Linux 5.16 or later with cgroup v2, `iproute2`, `nftables`, `util-linux`, `procps`, `ping` and
 Python 3.10; the cases for ssh also take the OpenSSH client and server, `rsync` and `tar`. The kernel
-needs the module `sch_netem`, which Ubuntu's kernels for clouds, and with them the runners of GitHub, may
-have only in the package `linux-modules-extra-$(uname -r)`.
+needs the module `sch_netem`. Some of Ubuntu's kernels for clouds have it only in the package
+`linux-modules-extra-$(uname -r)`; those for Azure 6.17 and 7.0, as on the runners of GitHub, bring it along.
 
 ## What is in a network
 

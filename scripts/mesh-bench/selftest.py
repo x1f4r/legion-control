@@ -9,7 +9,7 @@
     sudo scripts/mesh-bench/selftest.py together refused  several at the same time; a host that says no
     sudo scripts/mesh-bench/selftest.py baseline          ssh, for comparison with the mesh
 
-Without an argument it does all of this, in about 12 minutes. Rate, delay and loss have to be within
+Without an argument it does all of this, in about 15 minutes. Rate, delay and loss have to be within
 10 % of the wanted value. It compares the network settings of the host before and after as well.
 Not for a machine that is busy: what it finds then is the other work.
 """
