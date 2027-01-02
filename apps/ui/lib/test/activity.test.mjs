@@ -41,6 +41,37 @@ test('friendlyJobName keeps the name someone gave and else says the program, nev
   assert.equal(friendlyJobName({}), 'Command');
 });
 
+test('friendlyJobName never shows a piece of a value, neither from the command nor from the name its machine made of it', () => {
+  // The machine takes the end of the first word.
+  const cases = [
+    ["NOTE='one", "NOTE='one two three' make"],
+    ['PASS="a', 'PASS="a secret b" run'],
+    ['PW=a\\', 'PW=a\\ secret make'],
+    ['Secret', 'TOKEN=abc/Secret "$X"'],
+    ["Secret'", "TOKEN='abc/Secret' make"],
+    ['Secret', "TOKEN='abc/Secret/x y' make"],
+    ['Secret…', `TOKEN='abc/Secret${'x'.repeat(80)} y' make`],
+    ['Secret', `TOKEN='${'x'.repeat(190)}…`],
+    ['X=$(cat', 'X=$(cat secret) make'],
+    ['X=`cat', 'X=`cat secret` make'],
+    ['PASS=abc;make', 'PASS=abc;make secret'],
+    ['PASS=a', 'PASS=a\u00a0secret make'],
+    ['secret', 'my-token=abc/secret run'],
+    ['2FA=12', '2FA=12 secret'],
+    ['PASS=', 'PASS= secret'],
+  ];
+  for (const [name, command] of cases) {
+    assert.equal(friendlyJobName({ name, command }), 'Command', command);
+    assert.equal(friendlyJobName({ command }), 'Command', command);
+  }
+  // What follows can be one word of several, as the machine joins the words of a call with spaces.
+  assert.equal(friendlyJobName({ name: 'env', command: 'env PASS=one two make' }), 'env');
+  assert.equal(friendlyJobName({ name: 'sudo', command: 'sudo -p/my/secret make' }), 'sudo');
+  // A name someone gave stays, and a plain value hides nothing.
+  assert.equal(friendlyJobName({ name: 'Nightly', command: "PASS='a b' run" }), 'Nightly');
+  assert.equal(friendlyJobName({ name: 'A=1', command: 'A=1 B=x/y:z ~/bin/run.sh all' }), 'run.sh');
+});
+
 test('shortLine cuts a long command in the middle', () => {
   assert.equal(shortLine('make \\\n  all', 60), 'make \\ all');
   const long = shortLine(`rsync -a ${'photos/'.repeat(20)} nas:/volume1/photos/2024`, 60);
