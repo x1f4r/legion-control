@@ -4,7 +4,7 @@ import { html, useEffect, useRef } from '../vendor/preact-htm.js';
 import { callOffWork, Notice, runsOnceOn, useWaitingWork } from './common.js';
 import { sayLate } from './kept.js';
 import { friendlyJobName } from '../lib/activity.js';
-import { ACTION_TIMEOUT_MS, callWithTimeout } from '../lib/fleet.js';
+import { ACTION_TIMEOUT_MS, callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { formatDurationMs } from '../lib/format.js';
 import { unavailableReason } from '../lib/schema.js';
 import { isWatched } from '../lib/wake.js';
@@ -83,9 +83,12 @@ export function CommandComposer({
   async function startJob(trimmed, name) {
     onStateChange({ running: true, starting: true, error: null });
     try {
-      const args = { cmd: trimmed };
+      // A machine asked twice with one key starts it once, so a lost answer can be asked for again.
+      const args = { cmd: trimmed, key: `app-${Date.now()}-${Math.random().toString(36).slice(2)}` };
       if (name.trim()) args.name = name.trim();
-      const res = await callWithTimeout(link, 'job.start', args, { on }, ACTION_TIMEOUT_MS);
+      const ask = (ms) => callWithTimeout(link, 'job.start', args, { on }, ms);
+      const { makeSure } = await import('../lib/manage.js');
+      const res = await makeSure(on, () => ask(ACTION_TIMEOUT_MS), () => ask(READ_TIMEOUT_MS));
       onAppendRun(machine.name, {
         id: `run-${res.id}`,
         cmd: trimmed,
