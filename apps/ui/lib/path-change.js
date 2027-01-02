@@ -10,6 +10,7 @@ import {
   renamePathInViewModes,
   removePathFromViewModes,
 } from './files-store.js';
+import { callWithTimeout } from './fleet.js';
 import { LOCAL_PIPE_CONNECTION, PENDING_LOCAL_MACHINE_NAME, isRealMachineName } from './local-machine.js';
 import { createResumeStore } from './player.js';
 import { routeHref } from './route.js';
@@ -176,6 +177,24 @@ export function createMachineMatcher(machine, { localNode = null, isLocalMachine
     }
     return false;
   };
+}
+
+/** The closest folder above `path` that is still there, or `~`. */
+export async function findNearestExistingParent(link, machine, path) {
+  let cur = parentFilePath(path);
+  for (let step = 0; step < 6 && cur; step += 1) {
+    try {
+      await callWithTimeout(link, 'fs.stat', { path: cur }, { on: machine }, 5000);
+      return cur;
+    } catch (err) {
+      // A missing or closed folder leads further up. A machine that does not answer leads nowhere.
+      if (err?.code === 'unreachable' || err?.code === 'timeout') break;
+    }
+    const up = parentFilePath(cur);
+    if (!up || up === cur) break;
+    cur = up;
+  }
+  return '~';
 }
 
 /**

@@ -100,7 +100,7 @@ function readBufferedEnd(media) {
 // A wait this long is no longer a hiccup, so the screen says what it is waiting for.
 const WAIT_WORDS_MS = 6000;
 
-function useLongWait(waiting) {
+export function useLongWait(waiting) {
   const [long, setLong] = useState(false);
   useEffect(() => {
     setLong(false);
@@ -2067,7 +2067,7 @@ export function VideoPlayer({
 
       ${waiting
         ? html`
-            <div class="player-spinner" role="status" aria-label="Buffering">
+            <div class="player-spinner" role="status" aria-label="Loading">
               <span></span>
               ${longWait ? html`<p>Waiting for ${machine}…</p>` : null}
             </div>
