@@ -234,7 +234,7 @@ function ConfirmSheet({ request, technical, onClose }) {
     realError?.code === 'busy' && !realError.details?.inhibitors && request.onForce ? request.onForce : null;
 
   return html`
-    <${Sheet} title=${request.title} onClose=${isHeld ? () => {} : onClose} entry=${false}>
+    <${Sheet} title=${request.title} onClose=${onClose} entry=${false}>
       <p>${request.summary}</p>
       ${request.jobs?.length > 0
         ? html`

@@ -904,7 +904,7 @@ manageTest('what ends late leaves alone what was opened or typed since', {}, asy
   await button('Remove this tool', sheet).click();
   await holdAnswer(page, 'ext.remove');
   await button('Remove', sheet).click();
-  await page.locator('.sheet .actions button', { hasText: /^Close$/ }).click();
+  await page.keyboard.press('Escape');
   await page.waitForFunction(() => document.querySelectorAll('.sheet').length === 1);
   assert.ok(await button('Save', sheet).isDisabled());
   await button('Cancel', sheet).click();
