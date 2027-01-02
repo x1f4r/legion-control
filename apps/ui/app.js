@@ -2918,6 +2918,7 @@ function App() {
     showOffline: settings.showOffline !== false,
     technical: Boolean(settings.technical),
     canPair: link.kind === 'app',
+    canWaitForWifi: link.canWaitForWifi,
   };
 
   useLayoutEffect(() => {

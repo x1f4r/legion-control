@@ -143,6 +143,7 @@ export function jumpIndex({
   showOffline = true,
   technical = false,
   canPair = false,
+  canWaitForWifi = false,
 } = {}) {
   const out = [];
   const add = (entry) => out.push({ detail: '', aliases: '', home: false, ...entry });
@@ -211,6 +212,7 @@ export function jumpIndex({
   setting('connections', 'Connections', `this ${deviceNoun} paired devices pairing role permissions forget identity`);
   setting('appearance', 'Appearance', 'theme dark light accent colour color text size spacing');
   setting('refreshing', 'Machine list', 'refresh refreshing interval offline load bars');
+  if (canWaitForWifi) setting('transfers', 'Transfers', 'large wi-fi wifi mobile data');
   setting('about', 'Updates', 'about version update release');
   if (canPair) go('pair', 'Pair a machine', 'link', { section: 'settings', page: 'connections', sub: 'pair' }, { detail: 'Settings', aliases: 'invite scan qr code' });
   if (tools.some((t) => t?.name === 'device.invite') && (!allowedSet || allowedSet.has('device.invite'))) {

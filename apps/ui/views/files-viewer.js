@@ -2023,7 +2023,7 @@ export function FilesViewer({
 
   function openProgressLabel() {
     if (activeOpen.status === 'paused') {
-      return activeOpen.pausedReason === 'wifi_only' ? 'Paused until Wi-Fi.' : 'Paused.';
+      return activeOpen.pausedReason === 'wifi_only' ? 'Waiting for Wi-Fi.' : 'Paused.';
     }
     if (activeOpen.isWaiting) return `Waiting for ${shortName(machine)}.`;
     if (activeOpen.bytesTotal > 0) {
