@@ -3,7 +3,8 @@
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Loading, Notice, UnreadNotice } from './common.js';
 import { keepState, sayLate } from './kept.js';
-import { callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
+import { plainErrorMessage } from '../lib/errors.js';
+import { callWithTimeout, isSilence, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { Menu, MoreButton } from './menu.js';
 
 const FILTER_FROM = 9;
@@ -98,7 +99,8 @@ async function act({ link, on, technical, tool, svc }) {
   works.patch(on, { busy: null, said: state && works.watched(on) ? `${nameOf(svc, technical)}: ${STATE_WORDS[state] || state}` : '' });
 }
 
-function ServiceLog({ machine, service, link, reloadRef }) {
+/** `isSilent`: the list above it says already that its machine does not answer. */
+function ServiceLog({ machine, service, link, reloadRef, isSilent }) {
   const [log, setLog] = useState(null);
   const [error, setError] = useState(null);
 
@@ -131,8 +133,9 @@ function ServiceLog({ machine, service, link, reloadRef }) {
     };
   }, [machine.name, service.name, service.scope, service.state]);
 
-  const notice = error ? html`<${UnreadNotice} error=${error} onRetry=${() => reloadRef.current?.()} />` : null;
-  if (!log) return notice || html`<p class="late" role="status">Loading the log</p>`;
+  const notice = error && !isSilent ? html`<${UnreadNotice} error=${error} onRetry=${() => reloadRef.current?.()} />` : null;
+  if (!log && error) return notice;
+  if (!log) return html`<p class="late" role="status">Loading the log</p>`;
   return html`
     ${notice}
     ${log.lines?.length
@@ -198,7 +201,15 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
 
   const loadError = listError || hits?.error;
   const failureNotice = (title) =>
-    html`<${Notice} title=${title} error=${failure.error} onDismiss=${() => works.patch(on, { failure: null })} />`;
+    html`
+      <${Notice}
+        title=${title}
+        error=${failure.error}
+        hint=${title && plainErrorMessage(failure.error, '', { technical })}
+        technical=${title ? true : technical}
+        onDismiss=${() => works.patch(on, { failure: null })}
+      />
+    `;
 
   return html`
     <div class="section">
@@ -214,7 +225,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
             />
           `
         : null}
-      ${loadError ? html`<${UnreadNotice} error=${loadError} onRetry=${() => load(link, on)} />` : null}
+      ${loadError ? html`<${UnreadNotice} error=${loadError} onRetry=${() => Promise.all([load(link, on), logReloadRef.current?.()])} />` : null}
       ${/* Its row may be filtered out. */ failure && !shown.some((svc) => keyOf(svc) === failure.key) ? failureNotice(failure.title) : null}
       ${list === null
         ? loadError
@@ -285,7 +296,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
                       ${open
                         ? html`
                             <div class="item-more">
-                              <${ServiceLog} machine=${machine} service=${svc} link=${link} reloadRef=${logReloadRef} />
+                              <${ServiceLog} machine=${machine} service=${svc} link=${link} reloadRef=${logReloadRef} isSilent=${Boolean(loadError) && isSilence(loadError)} />
                             </div>
                           `
                         : null}

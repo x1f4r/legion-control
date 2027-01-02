@@ -4,6 +4,7 @@ import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/pr
 import { Loading, Notice, UnreadNotice } from './common.js';
 import { keepState, sayLate, useReadAgain } from './kept.js';
 import { Menu, MoreButton } from './menu.js';
+import { plainErrorMessage } from '../lib/errors.js';
 import { callWithTimeout, READ_TIMEOUT_MS } from '../lib/fleet.js';
 import { routeHref } from '../lib/route.js';
 
@@ -43,9 +44,8 @@ async function load(link, on) {
 async function work({ link, on, name, doing, run }) {
   const ctrl = new AbortController();
   works.patch(on, { ctrl, busy: { name, doing }, failure: null, output: null });
-  const late = (error = null) =>
-    works.watched(on) ||
-    sayLate(`${doing.replace('…', '')}${doing.startsWith('Running') ? ' for' : ''} ${name} on ${on} did not work.`, error);
+  const title = `${doing.replace('…', '')}${doing.startsWith('Running') ? ' for' : ''} ${name} on ${on} did not work.`;
+  const late = (error = null) => works.watched(on) || sayLate(title, error);
   try {
     const output = { name, ...(await run(ctrl.signal)) };
     works.patch(on, { output });
@@ -53,7 +53,7 @@ async function work({ link, on, name, doing, run }) {
     await load(link, on);
   } catch (error) {
     if (error?.code !== 'cancelled') {
-      works.patch(on, { failure: { name, error } });
+      works.patch(on, { failure: { name, title, error } });
       late(error);
     }
   } finally {
@@ -195,9 +195,19 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
     ];
   }
 
+  const failureNotice = (title) => html`
+    <${Notice}
+      title=${title}
+      error=${failure.error}
+      hint=${title && plainErrorMessage(failure.error, '')}
+      onDismiss=${() => works.patch(on, { failure: null })}
+    />
+  `;
+
   return html`
     <div class="section">
       ${loadError ? html`<${UnreadNotice} error=${loadError} onRetry=${() => load(link, on)} />` : null}
+      ${/* Its row may be gone. */ failure && !projects?.some((p) => p.name === failure.name) ? failureNotice(failure.title) : null}
       ${projects === null
         ? loadError
           ? null
@@ -261,7 +271,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                             : null}
                         </span>
                       </div>
-                      ${failure?.name === p.name ? html`<${Notice} error=${failure.error} onDismiss=${() => works.patch(on, { failure: null })} />` : null}
+                      ${failure?.name === p.name ? failureNotice() : null}
                       ${said?.job
                         ? html`
                             <div class="item-more run-job" role="status">
