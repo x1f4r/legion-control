@@ -3,8 +3,18 @@
 //!
 //! Terminals give many such answers. Every question that is known to get one from some terminal is
 //! taken out here. If there is no good answer, the program gets none, as from a terminal that does
-//! not know the question. Everything else passes as it came, and so do images.
+//! not know the question. Everything else passes as it came, and so do images. Only an image of
+//! Kitty that would be answered is told to be quiet. What is broken off is left out, and so are the
+//! few sequences against the rules that some terminal could take for a question.
+//!
+//! Terminals read what is against the rules in different ways: some count ten digits and some five,
+//! some pass over a character that another one stops at. Here a text counts as the worst that any of
+//! them makes of it. None that a program sends in earnest is open to doubt.
+//!
+//! What a viewer's terminal sends because its user does something is not meant here: keys, the
+//! mouse, pasted text, and the focus.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 
@@ -34,8 +44,9 @@ const ATTRIBUTES: &str = "\x1b[?62;22c";
 /// Win32 input mode, which ConPTY asks for. Keys would arrive in a form that no program behind it
 /// needs, and that the viewer cannot read.
 const WIN32_INPUT: u16 = 9001;
-/// Reports of the size in the stream. Every viewer's terminal would send one at once.
-const SIZE_REPORTS: u16 = 2048;
+/// Modes in which every viewer's terminal would send something by itself: whether it can be seen and
+/// its size, both at once, and questions about the clipboard instead of pasted text.
+const REPORTS: [u16; 3] = [2033, 2048, 5522];
 
 /// A single control character that asks for a name that somebody once wrote into the terminal.
 const CALL: u8 = 0x05;
@@ -52,9 +63,11 @@ pub struct Filter {
     scan: Scan,
     /// What becomes of the long sequence that we are in.
     long: Long,
+    /// It began with `ESC`, and not with the one character that means the same.
+    escaped: bool,
     /// A text for the clipboard whose end has not come.
     held: Vec<u8>,
-    /// What passed last was the start of a sequence that the program broke off.
+    /// What passed last was the start of a sequence that the program broke off, or of a character.
     broken: bool,
     /// How much of the output the screen has seen, within one call.
     fed: usize,
@@ -78,7 +91,20 @@ enum Long {
     Hold,
 }
 
-/// What becomes of a whole sequence.
+/// What a text is to the terminal that makes the worst of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sense {
+    /// None answers it.
+    Plain,
+    /// It goes to the clipboard.
+    Clipboard,
+    /// Some terminal answers it, or takes something else for it.
+    Asks,
+    /// It is not whole, and what comes next could make any of these of it.
+    Open,
+}
+
+/// What becomes of a whole sequence without a text.
 #[derive(PartialEq, Eq)]
 enum Fate {
     Pass,
@@ -98,6 +124,7 @@ impl Filter {
             windows: cfg!(windows),
             scan: Scan::default(),
             long: Long::Pass,
+            escaped: false,
             held: Vec::new(),
             broken: false,
             fed: 0,
@@ -168,6 +195,10 @@ impl Filter {
 
     /// Where in `out` the last call of [`Filter::pass`] has put texts for the clipboard. Only who
     /// may type into the terminal should get them.
+    ///
+    /// This is `ESC ] 52`, and the one form of `ESC ] 1337 ; Copy=` that holds all of the text.
+    /// Other ways to the clipboard come in parts that nobody could count, or are answered. They are
+    /// taken out.
     pub fn clipboard(&self) -> &[Range<usize>] {
         &self.clipboard
     }
@@ -193,7 +224,12 @@ impl Filter {
                 match self.long {
                     Long::Pass => {
                         self.emit(raw, out);
-                        self.broken = is_open(raw);
+                        if self.answers {
+                            // What has passed of it ends here for every terminal.
+                            out.extend_from_slice(b"\x1b\\");
+                        } else {
+                            self.broken = is_open(raw);
+                        }
                     }
                     Long::Hold | Long::Drop => self.end_broken(out),
                 }
@@ -201,15 +237,25 @@ impl Filter {
             }
             Piece::Begin(kind, raw) => {
                 self.long = self.long_fate(kind, raw);
-                if self.long == Long::Pass {
+                self.escaped = raw.first() == Some(&0x1b);
+                if self.long == Long::Pass && self.answers {
                     self.end_unseen(raw, out);
                     self.broken = false;
+                    self.emit(&hushed(kind, raw, false), out);
+                } else {
+                    self.more(raw, out);
                 }
-                self.more(raw, out);
             }
             Piece::More(raw) => self.more(raw, out),
             Piece::End(raw) => {
-                self.more(raw, out);
+                let passes = self.answers && self.long == Long::Pass;
+                match raw.strip_suffix(END) {
+                    Some(rest) if passes && self.escaped => {
+                        self.more(rest, out);
+                        self.more(b"\x1b\\", out);
+                    }
+                    _ => self.more(raw, out),
+                }
                 match self.long {
                     Long::Pass => {}
                     Long::Hold => {
@@ -231,10 +277,20 @@ impl Filter {
         out: &mut Vec<u8>,
         answers: &mut Vec<u8>,
     ) {
+        if self.answers && is_text(kind) {
+            self.text(kind, raw, screen, out, answers);
+            self.broken = false;
+            return;
+        }
         let apart = sequence::apart(kind, raw);
         let sequence = apart.as_ref().map_or(raw, |(_, rest)| rest);
         let controls = apart.as_ref().map_or(&[][..], |(controls, _)| controls);
-        if !controls.is_empty() && self.fate(kind, sequence, screen, &mut Vec::new()) != Fate::Pass
+        // `urxvt` sees no mark behind a control character, and so another sequence.
+        let hides = self.answers
+            && kind == Kind::Csi
+            && raw.get(INTRODUCER).is_some_and(u8::is_ascii_control);
+        if !controls.is_empty()
+            && (hides || self.fate(kind, sequence, screen, &mut Vec::new()) != Fate::Pass)
         {
             // They work before the sequence does, so an answer may depend on them.
             self.obey(controls, screen, out);
@@ -242,42 +298,65 @@ impl Filter {
             return;
         }
         match self.fate(kind, sequence, screen, answers) {
-            Fate::Pass if self.answers && is_clipboard(kind, sequence) => {
-                // Some viewers will not get it, and what is around it must not join for them.
-                self.end_broken(out);
-                let start = out.len();
-                self.emit(raw, out);
-                self.clipboard.push(start..out.len());
-            }
             Fate::Pass => {
                 self.end_unseen(raw, out);
                 self.emit(raw, out);
             }
-            Fate::Replace(rest) if rest.is_empty() => self.end_broken(out),
-            Fate::Replace(rest) => out.extend_from_slice(&rest),
+            Fate::Replace(rest) => self.replace(&rest, out),
         }
         self.broken = false;
     }
 
-    /// The start of a sequence that something else broke off. Terminals forget it, but for some
-    /// that take a text for whole then, so nothing of it may be a question, or a text for the
-    /// clipboard.
-    fn broken_off(&mut self, kind: Kind, raw: &[u8], screen: &mut Screen, out: &mut Vec<u8>) {
-        let apart = sequence::apart(kind, raw);
-        let controls = apart.as_ref().map_or(&[][..], |(controls, _)| controls);
-        let mut whole = apart.as_ref().map_or(raw, |(_, rest)| rest).to_vec();
-        let is_text = !matches!(kind, Kind::Escape | Kind::Csi);
-        whole.extend_from_slice(b"\x1b\\");
-        let asks = is_text
-            && (is_clipboard(kind, &whole)
-                || self.fate(kind, &whole, screen, &mut Vec::new()) != Fate::Pass);
-        if asks {
-            self.obey(controls, screen, out);
-        } else {
-            self.end_unseen(raw, out);
-            self.emit(raw, out);
-            self.broken = is_open(raw);
+    /// A whole sequence with a text.
+    fn text(
+        &mut self,
+        kind: Kind,
+        raw: &[u8],
+        screen: &mut Screen,
+        out: &mut Vec<u8>,
+        answers: &mut Vec<u8>,
+    ) {
+        match sense(kind, raw, true) {
+            Sense::Plain | Sense::Open => {
+                self.end_unseen(raw, out);
+                self.emit(&hushed(kind, raw, true), out);
+            }
+            Sense::Clipboard => {
+                // Some viewers will not get it, and what is around it must not join for them.
+                self.end_broken(out);
+                let start = out.len();
+                self.emit(&hushed(kind, raw, true), out);
+                self.clipboard.push(start..out.len());
+            }
+            Sense::Asks => {
+                if let Some((controls, _)) = sequence::apart(kind, raw)
+                    && !controls.is_empty()
+                {
+                    self.obey(&controls, screen, out);
+                }
+                let kept = self.reply(kind, raw, screen, answers);
+                self.replace(&kept, out);
+            }
         }
+    }
+
+    /// Passes on what is left of a sequence.
+    fn replace(&mut self, rest: &[u8], out: &mut Vec<u8>) {
+        if rest.is_empty() {
+            self.end_broken(out);
+        } else {
+            self.end_unseen(rest, out);
+            out.extend_from_slice(rest);
+        }
+    }
+
+    /// The start of a sequence that something else broke off. Most terminals forget it. But some
+    /// take a text for whole then, some do not see the end and go on with what comes next, and some
+    /// are still behind `ESC [` after they have cancelled it. So nothing of it passes but the
+    /// control characters in it, which worked before.
+    fn broken_off(&mut self, kind: Kind, raw: &[u8], screen: &mut Screen, out: &mut Vec<u8>) {
+        let (controls, _) = sequence::apart(kind, raw).unwrap_or_default();
+        self.obey(&controls, screen, out);
     }
 
     /// Passes on the control characters that stood in a sequence of which nothing passes.
@@ -341,101 +420,65 @@ impl Filter {
         if !self.answers {
             return Long::Pass;
         }
-        let apart = sequence::apart(kind, raw);
-        let raw = apart.as_ref().map_or(raw, |(_, rest)| rest);
-        let body = raw.get(INTRODUCER..).unwrap_or_default();
-        match kind {
-            Kind::Osc => match sequence::first_part(body) {
-                (number, Some(_)) => match sequence::decimal(number) {
-                    Some(52) => Long::Hold,
-                    Some(4 | 5 | 10..=19 | 21 | 22 | 50 | 60 | 61 | 99 | 5522) => Long::Drop,
-                    _ => Long::Pass,
-                },
-                // So far it may still become any of them.
-                (_, None) => Long::Drop,
-            },
-            Kind::Dcs if request(body).is_some() || request_kind(body).len() < 2 => Long::Drop,
-            Kind::Apc if is_image_question(body) || sequence::first_part(body).1.is_none() => {
-                Long::Drop
-            }
-            Kind::Csi | Kind::Escape => Long::Drop,
-            _ => Long::Pass,
+        if !is_text(kind) {
+            return Long::Drop;
+        }
+        match sense(kind, raw, false) {
+            Sense::Plain => Long::Pass,
+            Sense::Clipboard => Long::Hold,
+            Sense::Asks | Sense::Open => Long::Drop,
         }
     }
 
     fn fate(&self, kind: Kind, raw: &[u8], screen: &Screen, answers: &mut Vec<u8>) -> Fate {
-        if kind == Kind::Csi {
-            if !may_matter(raw) {
-                return Fate::Pass;
-            }
-            let csi = Csi::read(raw);
-            if (csi.mark, csi.between[0]) == (b'?', 0) && matches!(csi.last, b'h' | b'l') {
-                return self.modes(raw, &csi);
-            }
-            if !self.answers {
-                return Fate::Pass;
-            }
-            return match csi_answer(&csi, self, screen) {
-                Some(answer) => {
-                    // Nobody is asked by a sequence that is wrong. Some terminal may still think so.
-                    if csi.sound {
-                        put(&answer, answers);
-                    }
-                    TAKEN
-                }
-                None => Fate::Pass,
-            };
+        if self.answers && kind == Kind::Escape && matches!(raw, [0x1b, b'Z'] | [0xc2, 0x9a]) {
+            put(ATTRIBUTES, answers);
+            return TAKEN;
+        }
+        if kind != Kind::Csi || !may_matter(raw) {
+            return Fate::Pass;
+        }
+        let csi = Csi::read(raw);
+        if matches!(csi.last, b'h' | b'l') {
+            return self.modes(raw, &csi);
         }
         if !self.answers {
             return Fate::Pass;
         }
-        match kind {
-            Kind::Escape if matches!(raw, [0x1b, b'Z'] | [0xc2, 0x9a]) => {
-                put(ATTRIBUTES, answers);
+        match csi_answer(&csi, self, screen) {
+            Some(answer) => {
+                put(&answer, answers);
                 TAKEN
             }
-            Kind::Osc => self.osc(raw, screen, answers),
-            Kind::Dcs => match request(sequence::text(raw).0) {
-                Some((b"$q", what)) => {
-                    put(&setting(what, screen), answers);
-                    TAKEN
-                }
-                Some((kind, names)) => {
-                    // None of the names of terminfo means anything here.
-                    let sound = names.len() <= 512
-                        && names
-                            .iter()
-                            .all(|byte| byte.is_ascii_hexdigit() || *byte == b';');
-                    let names = match std::str::from_utf8(names) {
-                        Ok(names) if sound => names,
-                        _ => "",
-                    };
-                    let last = if kind == b"+q" { 'r' } else { 'R' };
-                    put(&format!("\x1bP0+{last}{names}\x1b\\"), answers);
-                    TAKEN
-                }
-                None => Fate::Pass,
-            },
-            Kind::Apc if is_image_question(sequence::text(raw).0) => TAKEN,
-            _ => Fate::Pass,
+            None => Fate::Pass,
         }
     }
 
     /// Takes out the modes that must not reach a viewer.
     fn modes(&self, raw: &[u8], csi: &Csi) -> Fate {
+        let usual = (csi.mark, csi.between[0]) == (b'?', 0);
         let out = |mode: u16| {
-            (self.windows && mode == WIN32_INPUT) || (self.answers && mode == SIZE_REPORTS)
+            let reports = |one: &u16| {
+                // Kitty counts the modes without `?` with the others, and looks at no other mark.
+                mode == *one || u32::from(mode) == u32::from(*one) << 5
+            };
+            (self.windows && usual && mode == WIN32_INPUT)
+                || (self.answers && REPORTS.iter().any(reports))
         };
-        if !csi.groups().any(|group| out(group[0])) {
+        if self.answers && csi.odd {
+            return TAKEN;
+        }
+        if !csi.all().iter().any(|&mode| out(mode)) {
             return Fate::Pass;
         }
         let kept: Vec<String> = csi
-            .groups()
-            .filter(|group| !out(group[0]))
-            .map(|group| group[0].to_string())
+            .all()
+            .iter()
+            .filter(|mode| !out(**mode))
+            .map(u16::to_string)
             .collect();
         // One that is wrong has no effect, so nothing of it has to be kept.
-        if kept.is_empty() || !csi.sound {
+        if kept.is_empty() || !csi.sound || !usual || csi.all().len() > csi.len() {
             return TAKEN;
         }
         let mut rest = raw[..INTRODUCER].to_vec();
@@ -443,61 +486,99 @@ impl Filter {
         Fate::Replace(rest)
     }
 
-    fn osc(&self, raw: &[u8], screen: &Screen, answers: &mut Vec<u8>) -> Fate {
-        let (body, end) = sequence::text(raw);
-        let (number, rest) = sequence::first_part(body);
+    /// Answers a text in which there is a question, as far as there is an answer, and says what has
+    /// to pass all the same.
+    fn reply(&self, kind: Kind, raw: &[u8], screen: &Screen, answers: &mut Vec<u8>) -> Vec<u8> {
+        let (head, body, end) = sequence::parts(kind, raw, true);
+        let text = plain(body);
+        match kind {
+            Kind::Osc => {
+                let head: &[u8] = if head[0] == 0x1b { b"\x1b]" } else { head };
+                let end = end_for(raw, end);
+                self.osc(&text, (head, end), screen, answers)
+            }
+            Kind::Dcs => {
+                match request(&text) {
+                    Some((b"$q", what)) => put(&setting(what, screen), answers),
+                    Some((kind @ (b"+q" | b"+Q"), names)) => {
+                        // None of the names of terminfo means anything here.
+                        let sound = names.len() <= 512
+                            && names
+                                .iter()
+                                .all(|byte| byte.is_ascii_hexdigit() || *byte == b';');
+                        let names = match std::str::from_utf8(names) {
+                            Ok(names) if sound => names,
+                            _ => "",
+                        };
+                        let last = if kind == b"+q" { 'r' } else { 'R' };
+                        put(&format!("\x1bP0+{last}{names}\x1b\\"), answers);
+                    }
+                    _ => {}
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn osc(
+        &self,
+        text: &[u8],
+        (head, end): (&[u8], &[u8]),
+        screen: &Screen,
+        answers: &mut Vec<u8>,
+    ) -> Vec<u8> {
+        let (number, rest) = sequence::first_part(text);
         let (Some(number), Some(rest)) = (sequence::decimal(number), rest) else {
-            return Fate::Pass;
+            return Vec::new();
         };
+        let mut kept = Vec::new();
+        if !has_question(rest) {
+            return kept;
+        }
         // The answer ends as the question does.
         let close = if end == b"\x07" { "\x07" } else { "\x1b\\" };
-        let has = |part: &[u8]| rest.windows(part.len()).any(|some| some == part);
-        let mut kept = Vec::new();
         let mut keep = |text: &[u8]| {
-            kept.extend_from_slice(&raw[..INTRODUCER]);
-            kept.extend_from_slice(text);
-            kept.extend_from_slice(end);
+            for part in [head, text, end] {
+                kept.extend_from_slice(part);
+            }
         };
-        let question = match number {
+        let parts = rest.split(|&byte| byte == b';');
+        match number {
             4 | 5 => {
-                let parts: Vec<&[u8]> = rest.split(|&byte| byte == b';').collect();
+                let parts: Vec<&[u8]> = parts.collect();
                 let mut others = Vec::new();
                 for pair in parts.chunks(2) {
-                    let [index, b"?"] = pair else {
-                        others.push(pair.join(&b';'));
+                    let [index, color] = pair else { continue };
+                    let Some(index) = sequence::decimal(index).filter(|index| *index < 256) else {
                         continue;
                     };
-                    let index = sequence::decimal(index).filter(|index| *index < 256);
-                    if let (4, Some(index)) = (number, index) {
+                    if !color.starts_with(b"?") {
+                        others.push(pair.join(&b';'));
+                    } else if number == 4 && *color == b"?" {
                         let color = text_of(self.palette(index as u16, screen));
                         put(&format!("\x1b]4;{index};{color}{close}"), answers);
                     }
                 }
-                let asked = others.len() < parts.chunks(2).len();
-                if asked && !others.is_empty() {
+                if !others.is_empty() {
                     keep(&[format!("{number};").as_bytes(), &others.join(&b';')].concat());
                 }
-                asked
             }
             // The second colour is the one of the next number, and so on.
-            10..=19 if rest.split(|&byte| byte == b';').any(|part| part == b"?") => {
-                for (number, part) in (number..=19).zip(rest.split(|&byte| byte == b';')) {
-                    if part != b"?" {
-                        if !part.is_empty() {
-                            keep(&[format!("{number};").as_bytes(), part].concat());
+            10..=19 => {
+                for (number, part) in (number..=19).zip(parts) {
+                    if part == b"?" {
+                        if let Some(color) = self.color(number as u16, screen) {
+                            put(&format!("\x1b]{number};{}{close}", text_of(color)), answers);
                         }
-                    } else if let Some(color) = self.color(number as u16, screen) {
-                        put(&format!("\x1b]{number};{}{close}", text_of(color)), answers);
+                    } else if !part.is_empty() && !part.starts_with(b"?") {
+                        keep(&[format!("{number};").as_bytes(), part].concat());
                     }
                 }
-                true
             }
             // What is on a viewer's clipboard is none of the program's business. An empty answer
             // says so at once; without one it would wait.
-            52 if sequence::first_part(rest)
-                .1
-                .is_some_and(|text| text.starts_with(b"?")) =>
-            {
+            52 => {
                 let which: String = sequence::first_part(rest)
                     .0
                     .iter()
@@ -506,31 +587,10 @@ impl Filter {
                     .map(|&byte| char::from(byte))
                     .collect();
                 put(&format!("\x1b]52;{which};{close}"), answers);
-                true
             }
-            21 => has(b"?"),
-            22 => rest.starts_with(b"?"),
-            50 => has(b"?"),
-            60 | 61 => true,
-            99 => has(b"p=?"),
-            1337 => [
-                &b"ReportCellSize"[..],
-                b"ReportVariable",
-                b"RequestUpload",
-                b"Capabilities",
-            ]
-            .iter()
-            .any(|name| rest.starts_with(name)),
-            5522 => has(b"type=read"),
-            // Titles and notices, which may be just that.
-            0..=3 | 9 | 30 | 777 => false,
-            _ => rest == b"?",
-        };
-        if question {
-            Fate::Replace(kept)
-        } else {
-            Fate::Pass
+            _ => {}
         }
+        kept
     }
 
     /// The colours of text, of what is behind it, and of the cursor. Nothing is known of others.
@@ -595,18 +655,26 @@ fn usual_color(index: u16) -> [u8; 3] {
 }
 
 /// Whether a sequence `ESC [` may be one that is looked at here. Most are about colours and the
-/// cursor, which their last character shows.
+/// cursor, which their last character shows, if there is nothing but numbers before it.
 fn may_matter(raw: &[u8]) -> bool {
-    match raw.last() {
-        Some(b'm') => raw.contains(&b'?'),
-        Some(last) => !b"ABCDEFGHJKLMPXadefgr".contains(last),
-        None => false,
-    }
+    let Some((last, rest)) = raw.split_last() else {
+        return false;
+    };
+    let numbers = rest.get(INTRODUCER..).unwrap_or_default();
+    !b"@ABCDEFGHJKLMPXadefgmr`".contains(last)
+        || !numbers.iter().all(|byte| matches!(byte, b'0'..=b';'))
 }
 
 /// The answer to a sequence `ESC [`, which may be empty, or `None` if it is no question.
 fn csi_answer(csi: &Csi, filter: &Filter, screen: &Screen) -> Option<String> {
+    if !csi.sound || csi.between[1] != 0 {
+        // Nobody is asked by a sequence that is wrong, or that there is not. Some terminal may still
+        // think so, which passes over a part of it.
+        return Some(String::new());
+    }
     let number = csi.number(0);
+    // Another terminal may read other numbers.
+    let unsure = csi.odd || csi.all().len() > csi.len();
     let (row, column) = screen.counted_cursor();
     let (cols, rows) = screen.size();
     Some(match (csi.mark, csi.between[0], csi.last) {
@@ -632,6 +700,9 @@ fn csi_answer(csi: &Csi, filter: &Filter, screen: &Screen) -> Option<String> {
             }
             _ => String::new(),
         },
+        // This is no question, but for some terminals that look at the last character alone.
+        (b'>', 0, b'n') if !csi.odd && !matches!(number, 5 | 6) => return None,
+        (_, _, b'n') => String::new(),
         (0 | b'>' | b'=', 0, b'c') if number != 0 => String::new(),
         (0, 0, b'c') => ATTRIBUTES.to_string(),
         // What `alacritty` says of itself. Programs know it, and expect of it about what the screen
@@ -642,7 +713,14 @@ fn csi_answer(csi: &Csi, filter: &Filter, screen: &Screen) -> Option<String> {
             format!("\x1bP>|legion {}\x1b\\", env!("CARGO_PKG_VERSION"))
         }
         (b'>', 0, b'q') => String::new(),
-        (mark @ (0 | b'?'), b'$', b'p') => {
+        // The cursors that Kitty shows beside its own. With other numbers it is told of them.
+        (b'>', b' ', b'q')
+            if csi.odd || matches!(number, 100 | 101) || (number == 0 && csi.len() == 1) =>
+        {
+            String::new()
+        }
+        (0 | b'>', _, b'c') | (b'<' | b'=' | b'>', b'$', b'p') => String::new(),
+        (mark, b'$', b'p') => {
             let (mark, state) = match mark {
                 0 => ("", screen.ansi_mode(number)),
                 _ => ("?", screen.mode_state(number)),
@@ -666,12 +744,21 @@ fn csi_answer(csi: &Csi, filter: &Filter, screen: &Screen) -> Option<String> {
             21 => "\x1b]l\x1b\\".to_string(),
             // Sizes in pixels, which differ from viewer to viewer.
             13..=16 => String::new(),
+            _ if unsure => String::new(),
             _ => return None,
         },
         (0, 0, b'x') if number < 2 => format!("\x1b[{};1;1;128;128;1;0x", number + 2),
         (0, 0, b'x') => String::new(),
         // No images for programs that ask first.
         (b'?', 0, b'S') => format!("\x1b[?{number};3;0S"),
+        // How keys are written, which xterm tells.
+        (b'>' | b'?', 0, b'g') => String::new(),
+        // `st` looks at no mark but this, and `urxvt` passes over what stands behind the numbers.
+        (b'?', _, b'c') if unsure || number == 0 => String::new(),
+        (0, _, b't') if unsure || matches!(number, 11 | 13..=16 | 18..=21) => String::new(),
+        (0, _, b'x') if unsure || number < 2 => String::new(),
+        // Runs what was stored before, which nobody has looked at.
+        (0, b'*', b'z') => String::new(),
         // Checksums, the state of everything at once, the place of a locator, and the like.
         (0, b'*', b'y')
         | (0, b'$', b'w' | b'u')
@@ -679,7 +766,7 @@ fn csi_answer(csi: &Csi, filter: &Filter, screen: &Screen) -> Option<String> {
         | (0, b'"', b'v')
         | (0, b'\'', b'|')
         | (0, b'+', b'x')
-        | (0, b'#', b'R' | b'S') => String::new(),
+        | (0, b'#', b'R' | b'S' | b'|') => String::new(),
         _ => return None,
     })
 }
@@ -700,39 +787,238 @@ fn setting(what: &[u8], screen: &Screen) -> String {
     format!("\x1bP1$r{value}{}\x1b\\", String::from_utf8_lossy(what))
 }
 
+/// The end of a text as one character, which not every terminal knows.
+const END: &[u8] = b"\xc2\x9c";
+
+fn is_text(kind: Kind) -> bool {
+    !matches!(kind, Kind::Escape | Kind::Csi)
+}
+
+/// What a terminal reads that passes over everything but plain characters. There are such, for
+/// control characters and for what is no text, and one that stops there reads no more than this.
+fn plain(body: &[u8]) -> Cow<'_, [u8]> {
+    let is_plain = |byte: &u8| (b' '..0x7f).contains(byte);
+    if body.iter().all(is_plain) {
+        return Cow::Borrowed(body);
+    }
+    Cow::Owned(body.iter().copied().filter(|byte| is_plain(byte)).collect())
+}
+
+/// What the text of a sequence is, which may be broken off or longer than we can look at.
+///
+/// Every rule holds for a start of the text as well, since some terminals stop earlier: once it is a
+/// question, nothing behind it changes that.
+fn sense(kind: Kind, raw: &[u8], whole: bool) -> Sense {
+    let (_, body, _) = sequence::parts(kind, raw, whole);
+    let text = plain(body);
+    // What it is if there is no question in it so far.
+    let open = if whole { Sense::Plain } else { Sense::Open };
+    match kind {
+        Kind::Osc => osc_sense(body, &text, open),
+        // To `$` and anything but `q` xterm answers, too: that it does not know it.
+        Kind::Dcs if text.starts_with(b"$") => Sense::Asks,
+        Kind::Dcs => {
+            let text = after_numbers(&text);
+            let asks = [&b"$q"[..], b"+q", b"+Q", b"@kitty-"];
+            // `p` begins a drawing that can ask, and the talk of `tmux` with iTerm.
+            if text.starts_with(b"p") || asks.iter().any(|start| text.starts_with(start)) {
+                Sense::Asks
+            } else if asks.iter().any(|start| start.starts_with(text)) {
+                open
+            } else {
+                Sense::Plain
+            }
+        }
+        Kind::Apc => match text.strip_prefix(b"G") {
+            Some(text) => match sequence::first_part(text) {
+                // A program that wants to know whether images can be shown sends a small one to try.
+                // Another question is for what an image holds.
+                (settings, _) if has_setting(settings, &[b"a=q", b"a=r"]) => Sense::Asks,
+                (_, None) => open,
+                _ => Sense::Plain,
+            },
+            // The shapes of characters, which Kitty is told and asked for.
+            None if text.starts_with(b"25a1") => Sense::Asks,
+            None if b"25a1".starts_with(&text) => open,
+            None => Sense::Plain,
+        },
+        _ => Sense::Plain,
+    }
+}
+
+fn osc_sense(body: &[u8], text: &[u8], open: Sense) -> Sense {
+    let digits = body.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    let number = match (digits, body.get(digits)) {
+        (0, None) => return open,
+        // The oldest titles begin with a letter, and the colours of the Linux console.
+        (0, Some(b';' | b'A'..=b'Z' | b'a'..=b'z')) => return Sense::Plain,
+        // No terminal reads fewer digits than this.
+        (1..=5, None | Some(b';')) => sequence::decimal(&body[..digits]).unwrap_or_default(),
+        // Where the number ends is not the same for all.
+        _ => return Sense::Asks,
+    };
+    let rest = match sequence::first_part(text) {
+        (_, Some(rest)) => rest,
+        (_, None) if open == Sense::Open => return open,
+        (_, None) => b"",
+    };
+    // `urxvt` takes what it cannot read for a question mark.
+    let strange = text.len() < body.len();
+    match number {
+        // Titles, folders, links, notices, and where a command begins.
+        0..=2 | 7..=9 | 30 | 133 | 633 | 777 => Sense::Plain,
+        52 if has_question(rest) || !body.is_ascii() => Sense::Asks,
+        52 => Sense::Clipboard,
+        // Kitty reads the numbers of those that set a colour back in the same way.
+        4 | 5 | 10..=19 | 104..=119 | 7704 if strange || has_question(rest) => Sense::Asks,
+        4 | 5 | 10..=19 | 104..=119 | 7704 => open,
+        // Kitty answers a name that it does not know, too.
+        21 if rest.split(|&byte| byte == b';').any(|one| !sets_color(one)) => Sense::Asks,
+        21 => open,
+        // What xterm can do, and files, the clipboard and what is dragged in Kitty.
+        60..=62 | 72 | 5113 | 5522 | 5524 | 5525 => Sense::Asks,
+        // Scrolling by less than a line, in Kitty.
+        2254 if rest.windows(3).any(|some| some == b"a=q") => Sense::Asks,
+        2254 => open,
+        99 => {
+            let (settings, text) = sequence::first_part(rest);
+            let mut settings = settings.split(|&byte| byte == b':');
+            if settings.any(|one| one.starts_with(b"p=?") || one.starts_with(b"p=alive")) {
+                Sense::Asks
+            } else if text.is_none() {
+                open
+            } else {
+                Sense::Plain
+            }
+        }
+        1337 => iterm_sense(rest, open),
+        // Names of fonts in xterm, and in iTerm the same as 1337.
+        50 if strange || rest.contains(&b'?') => Sense::Asks,
+        50 => match iterm_sense(rest, open) {
+            Sense::Plain => open,
+            other => other,
+        },
+        _ if rest.starts_with(b"?") => Sense::Asks,
+        _ if body.get(digits + 1).is_some_and(|first| !first.is_ascii()) => Sense::Asks,
+        _ if rest.is_empty() => open,
+        _ => Sense::Plain,
+    }
+}
+
+/// What iTerm does for a key of its own. It answers some of them, types something for others, and
+/// copies what comes between two of them.
+fn iterm_sense(text: &[u8], open: Sense) -> Sense {
+    const ASKS: [&[u8]; 9] = [
+        b"Report",
+        b"RequestUpload",
+        b"Capabilities",
+        b"CopyToClipboard",
+        b"EndCopy",
+        b"SendConductor",
+        b"it2ssh",
+        b"wrap",
+        b"Debug",
+    ];
+    if ASKS.iter().any(|key| text.starts_with(key)) {
+        return Sense::Asks;
+    }
+    let Some(copy) = text.strip_prefix(b"Copy=") else {
+        return if text.contains(&b'=') {
+            Sense::Plain
+        } else {
+            open
+        };
+    };
+    match copy.iter().position(|&byte| byte == b':') {
+        // All of the text at once. Otherwise it comes in parts.
+        Some(at) if matches!(&copy[..at], b"" | b"1") => Sense::Clipboard,
+        None if open == Sense::Open => open,
+        _ => Sense::Asks,
+    }
+}
+
+/// Whether one of the parts is a question mark, or begins with one.
+fn has_question(text: &[u8]) -> bool {
+    text.split(|&byte| byte == b';')
+        .any(|part| part.starts_with(b"?"))
+}
+
+/// Whether Kitty takes this for a colour that it has, and nothing to answer.
+fn sets_color(one: &[u8]) -> bool {
+    const NAMES: [&[u8]; 7] = [
+        b"foreground",
+        b"background",
+        b"selection_foreground",
+        b"selection_background",
+        b"cursor",
+        b"cursor_text",
+        b"visual_bell",
+    ];
+    let mut parts = one.splitn(2, |&byte| byte == b'=');
+    let (name, color) = (parts.next().unwrap_or_default(), parts.next());
+    let is_known =
+        NAMES.contains(&name) || sequence::decimal(name).is_some_and(|number| number < 256);
+    one.is_empty() || (is_known && !color.is_some_and(|color| color.starts_with(b"?")))
+}
+
+/// Whether one of the settings of an image begins like one of these.
+fn has_setting(settings: &[u8], wanted: &[&[u8]]) -> bool {
+    settings
+        .split(|&byte| byte == b',')
+        .any(|one| wanted.iter().any(|start| one.starts_with(start)))
+}
+
 /// A question in a text `ESC P`: its kind, and what it is about.
-fn request(body: &[u8]) -> Option<(&[u8], &[u8])> {
-    let (kind, what) = request_kind(body).split_at_checked(2)?;
-    matches!(kind, b"$q" | b"+q" | b"+Q").then_some((kind, what))
+fn request(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    after_numbers(text).split_at_checked(2)
 }
 
-/// What comes after the numbers.
-fn request_kind(body: &[u8]) -> &[u8] {
-    let numbers = body.iter().take_while(|byte| matches!(byte, b'0'..=b';'));
-    &body[numbers.count()..]
+fn after_numbers(text: &[u8]) -> &[u8] {
+    let numbers = text.iter().take_while(|byte| matches!(byte, b'0'..=b';'));
+    &text[numbers.count()..]
 }
 
-/// A program that wants to know whether images of Kitty can be shown sends a small one to try.
-fn is_image_question(body: &[u8]) -> bool {
-    let (settings, _) = sequence::first_part(body);
-    settings.strip_prefix(b"G").is_some_and(|settings| {
-        settings
-            .split(|&byte| byte == b',')
-            .any(|one| one == b"a=q")
-    })
+/// A text as it passes. Each terminal has to see its end, and none may answer it: Kitty does that
+/// for images that the program has given a number, unless it is told not to. The next part of an
+/// image can change what the first one said about it.
+fn hushed(kind: Kind, raw: &[u8], whole: bool) -> Cow<'_, [u8]> {
+    if !is_text(kind) {
+        return Cow::Borrowed(raw);
+    }
+    let (head, body, end) = sequence::parts(kind, raw, whole);
+    let right = end_for(raw, end);
+    if kind == Kind::Apc {
+        let data = body.iter().position(|&byte| byte == b';');
+        let (front, data) = body.split_at(data.unwrap_or(body.len()));
+        let text = plain(front);
+        let settings = text.strip_prefix(b"G").unwrap_or_default();
+        if has_setting(settings, &[b"i=", b"I=", b"q="]) {
+            // The last word counts, for a terminal that reads all of them.
+            let is_quiet = settings.rsplit(|&byte| byte == b',').next() == Some(b"q=2");
+            let quiet: &[u8] = if is_quiet { b"" } else { b",q=2" };
+            return Cow::Owned([head, &text, quiet, data, right].concat());
+        }
+    }
+    if right == end {
+        Cow::Borrowed(raw)
+    } else {
+        Cow::Owned([head, body, right].concat())
+    }
+}
+
+/// The end for a text that passes. What began with `ESC` is read by terminals that do not know an
+/// end of one character, and would take what follows for more of the text.
+fn end_for<'a>(raw: &[u8], end: &'a [u8]) -> &'a [u8] {
+    if raw.first() == Some(&0x1b) && end == END {
+        b"\x1b\\"
+    } else {
+        end
+    }
 }
 
 /// Whether a broken sequence still waits for its end. Otherwise it was cancelled.
 fn is_open(raw: &[u8]) -> bool {
     raw.last().is_none_or(|last| !CANCELS.contains(last))
-}
-
-fn is_clipboard(kind: Kind, raw: &[u8]) -> bool {
-    if kind != Kind::Osc {
-        return false;
-    }
-    let (number, _) = sequence::first_part(sequence::text(raw).0);
-    sequence::decimal(number) == Some(52)
 }
 
 #[cfg(test)]
@@ -773,7 +1059,7 @@ mod tests {
     const FRONT: &[u8] = b"\x1b[3;5Hab";
     const BEHIND: &[u8] = b"cd\x1b[1m";
 
-    const QUESTIONS: [(&str, &str); 77] = [
+    const QUESTIONS: [(&str, &str); 143] = [
         // Where the cursor is, and whether all is well.
         ("\x1b[6n", "\x1b[3;7R"),
         ("\u{9b}6n", "\x1b[3;7R"),
@@ -819,6 +1105,10 @@ mod tests {
         ("\x1bP$q q\x1b\\", "\x1bP1$r0 q\x1b\\"),
         ("\x1bP$q\"p\x1b\\", "\x1bP1$r62;1\"p\x1b\\"),
         ("\x1bP$qs\x1b\\", "\x1bP0$r\x1b\\"),
+        ("\x1b]62\x07", ""),
+        ("\x1b]62;allowWindowOps\x1b\\", ""),
+        ("\x1bP$\x1b\\", ""),
+        ("\x1bP$18t\x1b\\", ""),
         ("\x1bP+q544e;436f\x1b\\", "\x1bP0+r544e;436f\x1b\\"),
         ("\x1bP+qno name\x1b\\", "\x1bP0+r\x1b\\"),
         ("\x1bP+Q6e\x1b\\", "\x1bP0+R6e\x1b\\"),
@@ -871,10 +1161,78 @@ mod tests {
         ("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\", ""),
         // A terminal that reports its size does it in the input of the program.
         ("\x1b[?2048h", ""),
+        ("\x1b[?2033h", ""),
+        ("\x1b[?5522h", ""),
+        // How keys are written, the looks of a part of the screen, and what was stored to be run.
+        ("\x1b[>0g", ""),
+        ("\x1b[?4g", ""),
+        ("\x1b[1;1;1;1#|", ""),
+        ("\x1b[1*z", ""),
+        // The cursors of Kitty, and what it is told by its own programs.
+        ("\x1b[> q", ""),
+        ("\x1b[>100 q", ""),
+        ("\x1b[>101; q", ""),
+        ("\x1bP@kitty-cmd{\"cmd\":\"ls\"}\x1b\\", ""),
+        ("\x1bP@kitty-echo|aGk=\x1b\\", ""),
+        ("\x1bP@kitty-ssh|aGk=\x1b\\", ""),
+        ("\x1b]72;t=q\x1b\\", ""),
+        ("\x1b]99;p=alive;\x1b\\", ""),
+        ("\x1b]2254;a=q:e=d\x1b\\", ""),
+        ("\x1b]5113;ac=send;id=1\x1b\\", ""),
+        ("\x1b]5522;type=read;dGV4dC9wbGFpbg==\x1b\\", ""),
+        ("\x1b]5522;type=write\x1b\\", ""),
+        ("\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\", ""),
+        ("\x1b]7501;?\x1b\\", ""),
+        ("\x1b]21;foreground=red;no_such_name\x1b\\", ""),
+        ("\x1b_Ga=r,i=1;AAAA\x1b\\", ""),
+        ("\x1b_25a1;s\x1b\\", ""),
+        // Ways to the clipboard in parts, and what iTerm types for the program.
+        ("\x1b]1337;CopyToClipboard=general\x07", ""),
+        ("\x1b]1337;EndCopy\x07", ""),
+        ("\x1b]1337;Copy=2;abc:\x07", ""),
+        ("\x1b]1337;Copy=3;abc:aGk=\x07", ""),
+        ("\x1b]50;CopyToClipboard=find\x07", ""),
+        ("\x1b]1337;ReportVariable=c2Vzc2lvbi5uYW1l\x07", ""),
+        ("\x1b]1337;ReportWindowFrame\x07", ""),
+        ("\x1b]1337;Capabilities\x07", ""),
+        ("\x1b]1337;SendConductor=a\x07", ""),
+        ("\x1b]1337;it2ssh=a\x07", ""),
+        // What the window system keeps about the window, and what other terminals tell.
+        ("\x1b]3;?WM_CLASS\x07", ""),
+        ("\x1b]50;?1\x07", ""),
+        ("\x1b]60\x07", ""),
+        ("\x1b]61;allowWindowOps\x07", ""),
+        ("\x1b]702;?\x07", ""),
+        ("\x1b]7704;1;?\x07", ""),
+        ("\x1b]7771;?;20ac\x07", ""),
+        // Drawings that can ask.
+        ("\x1bP0pR(P)\x1b\\", ""),
+        // Against the rules, and still answered by some terminal.
+        ("\x1b[6 n", ""),
+        ("\x1b[?2004 $p", ""),
+        ("\x1b[?c", ""),
+        ("\x1b[?0;5c", ""),
+        ("\x1b[18 t", ""),
+        ("\x1b[1 8t", ""),
+        ("\x1b[1:8t", ""),
+        ("\x1b[1:4$t", ""),
+        ("\x1b[? 4m", ""),
+        ("\x1b[21;1;1;1;7$t", ""),
+        ("\x1b[*x", ""),
+        ("\x1b]110;#111;?\x1b\\", ""),
+        ("\x1b]117;?\x07", ""),
+        ("\x1b[>6n", ""),
+        ("\x1b[!c", ""),
+        ("\x1b[>4$p", ""),
+        ("\x1b[:18t", ""),
+        ("\x1b[65536h", ""),
+        ("\x1b[65056h", ""),
+        ("\x1b[?1:2048h", ""),
+        ("\x1b[?2048$h", ""),
     ];
 
     /// What nobody answers.
-    const OTHERS: [&str; 46] = [
+    const OTHERS: [&str; 65] = [
         "text \u{4e16}\u{754c} \u{e9}",
         "\r\n\t\x08\x07",
         "\x1b[1;31m",
@@ -915,12 +1273,31 @@ mod tests {
         "\x1b]133;A\x07",
         "\x1b]4;1;#102030\x07",
         "\x1b]104\x07",
+        "\x1b]104;1;2\x07",
+        "\x1b]110\x07",
+        "\x1b[3 t",
         "\x1b]11;#102030\x1b\\",
         "\x1b]22;pointer\x1b\\",
         "\x1b]1337;SetMark\x07",
         "\x1bPq#0;2;0;0;0#0!9~-\x1b\\",
         "\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\",
         "\x1b^a note\x1b\\",
+        "\x1b[>4n",
+        "\x1b[0;1;31m",
+        "\x1b[>29;2:3:4 q",
+        "\x1b[>0;4 q",
+        "\x1b]lan old title\x1b\\",
+        "\x1b]2;caf\u{e9}\x07",
+        "\x1b]3;WM_NAME=a\x07",
+        "\x1b]21;foreground=red;12=#111;cursor\x1b\\",
+        "\x1b]50;CursorShape=1\x07",
+        "\x1b]99;i=1:d=0:p=title;Done?\x1b\\",
+        "\x1b]633;P;Cwd=/home/me\x07",
+        "\x1b]1337;File=inline=1:AAAA\x07",
+        "\x1b]1337;Copy=:aGk=\x07",
+        "\x1b]2254;a=d:i=1\x1b\\",
+        "\x1b_Ga=T,i=3,f=24,s=1,v=1,q=2;AAAA\x1b\\",
+        "\x1bP1$r0m\x1b\\",
     ];
 
     #[test]
@@ -989,22 +1366,66 @@ mod tests {
     /// What passed holds no question any more, whatever broken sequences it is made of.
     #[test]
     fn nothing_that_passed_would_be_answered_by_the_viewer() {
-        const BITS: [&str; 36] = [
-            "\x1b", "[", "\x1b[", "\x1b]", "\x1bP", "\x1b_", "\x1b^", "\\", "\x1b\\", "\x07",
-            "\x18", "\x1a", "6", "n", "c", "?", ";", "4;1;", "10;", "52;c;", "$q", "+q", "m", "$",
-            "p", "u", ">", "q", "Ga=q", ",", ":", "\n", "\u{9b}", "\u{9d}", "\u{9c}", "a",
+        const BITS: [&str; 46] = [
+            "\x1b",
+            "[",
+            "\x1b[",
+            "\x1b]",
+            "\x1bP",
+            "\x1b_",
+            "\x1b^",
+            "\\",
+            "\x1b\\",
+            "\x07",
+            "\x18",
+            "\x1a",
+            "6",
+            "n",
+            "c",
+            "?",
+            ";",
+            "4;1;",
+            "10;",
+            "52;c;",
+            "$q",
+            "+q",
+            "m",
+            "$",
+            "p",
+            "u",
+            ">",
+            "q",
+            "Ga=q",
+            ",",
+            ":",
+            "\n",
+            "\u{9b}",
+            "\u{9d}",
+            "\u{9c}",
+            "a",
+            "0",
+            "\0",
+            "\x05",
+            "\u{feff}",
+            "1337;",
+            "Copy=",
+            "Ga=T,i=1;",
+            "50;",
+            "11",
+            "2;",
         ];
         for seed in 0..10_000 {
             let mut chance = Chance::new(seed + 1_000_000);
             let mut bytes = Vec::new();
             for _ in 0..1 + chance.below(40) {
                 match chance.below(12) {
-                    0 => bytes.extend_from_slice(QUESTIONS[chance.below(77)].0.as_bytes()),
-                    1 => bytes.extend_from_slice(OTHERS[chance.below(46)].as_bytes()),
+                    0 => bytes
+                        .extend_from_slice(QUESTIONS[chance.below(QUESTIONS.len())].0.as_bytes()),
+                    1 => bytes.extend_from_slice(OTHERS[chance.below(OTHERS.len())].as_bytes()),
                     2 => bytes.push(chance.below(256) as u8),
                     // What control characters can be made of.
                     3 => bytes.push(b"\xc2\x9b\x9d\xe2\x80\x05"[chance.below(6)]),
-                    _ => bytes.extend_from_slice(BITS[chance.below(36)].as_bytes()),
+                    _ => bytes.extend_from_slice(BITS[chance.below(BITS.len())].as_bytes()),
                 }
             }
             // So that nothing is left open.
@@ -1089,8 +1510,12 @@ mod tests {
             // This one means a question by itself.
             ("a\x05b", "a\0b"),
             ("\x1b[1\x05;2m", "\x1b[1\0;2m"),
+            ("\x1b[\n>2t", "\n\x1b[>2t"),
+            ("\x1b[\n\x05\x7f?2004h", "\n\x1b[?2004h"),
             ("\x1b\x05]2;a\x07", "\x1b\0]2;a\x07"),
-            ("\x1b[1\x05\x18m", "\x1b[1\0\x18m"),
+            // Nothing of what is broken off, but what worked before.
+            ("\x1b[1\x05\n\x18m", "\nm"),
+            ("\x1b\r\x1b[1m", "\r\x1b[1m"),
             ("\x1b]2;a\x05b\x07", "\x1b]2;a\0b\x07"),
         ] {
             let (out, _) = pass(&mut filter(), &[bytes.as_bytes()]);
@@ -1102,19 +1527,23 @@ mod tests {
     /// that sequence.
     #[test]
     fn a_sequence_that_a_question_broke_off_stays_broken_off() {
-        for (broken, question) in [
-            ("\x1b[3", "\x1b[6n"),
-            ("\x1b]2;half a title", "\x1b[c"),
-            ("\x1bPq~~", "\x1b]11;?\x07"),
-            ("\x1b", "\x1b[5n"),
+        let long = format!("\x1bP0;1q{}", "~".repeat(20_000));
+        for (broken, question, left) in [
+            ("\x1b[3", "\x1b[6n", ""),
+            ("\x1b]2;half a title", "\x1b[c", ""),
+            ("\x1bPq~~", "\x1b]11;?\x07", ""),
+            ("\x1b", "\x1b[5n", ""),
+            // What has passed already is ended.
+            (&long, "\x1b[6n", "\x1b\\"),
         ] {
             let bytes = [broken, question, "1m\x07text"].concat();
-            for cut in 0..=bytes.len() {
+            let started = if left.is_empty() { "" } else { broken };
+            for cut in (0..=bytes.len()).step_by(1 + bytes.len() / 100) {
                 let bytes = bytes.as_bytes();
                 let (out, answers) = pass(&mut filter(), &[&bytes[..cut], &bytes[cut..]]);
                 assert_eq!(
                     shown(&out),
-                    shown([broken, "\x181m\x07text"].concat().as_bytes())
+                    shown([started, left, "1m\x07text"].concat().as_bytes())
                 );
                 assert!(!answers.is_empty());
                 let mut screen = Screen::new(20, 2, 0);
@@ -1122,6 +1551,55 @@ mod tests {
                 assert_eq!(screen.text(0), "1mtext");
             }
         }
+    }
+
+    /// Some terminals are still in it after a cancel, or read on behind a sequence inside of it.
+    #[test]
+    fn a_sequence_that_is_broken_off_never_passes() {
+        for broken in [
+            "\x1b",
+            "\x1b[",
+            "\x1b[?",
+            "\x1b[1;31",
+            "\x1b[>4",
+            "\x1b[6 ",
+            "\x1b(",
+            "\x1b #",
+            "\u{9b}1",
+            "\x1b]2;a title",
+            "\x1b]8;;http://nas.example/",
+            "\x1bPq~~",
+            "\x1b_Ga=T;AA",
+            "\x1b^a note",
+        ] {
+            for end in [
+                "\x18",
+                "\x1a",
+                "\x1b[1m",
+                "\x1b_a\x1b\\",
+                "\x1b\\",
+                "\u{9b}1m",
+            ] {
+                let is_text =
+                    ["\x1b]", "\x1bP", "\x1b_", "\x1b^"].map(|start| broken.starts_with(start));
+                if end == "\x1b\\" && is_text.contains(&true) {
+                    // It ends there and is whole.
+                    continue;
+                }
+                let bytes = ["a", broken, end, "6n"].concat();
+                for length in [1, 2, 1 << 20] {
+                    let parts: Vec<&[u8]> = bytes.as_bytes().chunks(length).collect();
+                    let (out, answers) = pass(&mut filter(), &parts);
+                    let end = end.trim_matches(['\x18', '\x1a']);
+                    assert_eq!(shown(&out), shown(["a", end, "6n"].concat().as_bytes()));
+                    assert!(answers.is_empty());
+                }
+            }
+        }
+        // An ssh client gets its bytes as they are.
+        let bytes = b"a\x1b[\x186n\x1b]2;a\x1b[1m";
+        let (out, _) = pass(&mut Filter::for_ssh(), &[bytes]);
+        assert_eq!(shown(&out), shown(bytes));
     }
 
     #[test]
@@ -1151,6 +1629,19 @@ mod tests {
             &format!("\x1b]4;{long}1;?"),
             "\x1b]52;c;?",
             "\x1b]52;c;aGk=",
+            // Kitty does not take these for broken off, and goes on with what follows.
+            "\x1b]1",
+            "\x1b]11",
+            "\x1b]11;",
+            "\x1b]4;1;#111;1",
+            "\x1b]1337;",
+            "\x1b]1337;Copy=:aGk=",
+            "\x1b]777",
+            "\x1bP",
+            "\x1bP$",
+            "\x1bP@kitty",
+            "\x1b_",
+            "\x1b_Ga=T,i=3",
             &format!("\x1b]52;c;{}", "QUJD".repeat(4000)),
             "\x1bP$qm",
             "\x1bP+q6e",
@@ -1172,7 +1663,7 @@ mod tests {
             // Nor does it leave the sequence before it open.
             let bytes = ["\x1b[3", broken, "\x18", "1m"].concat();
             let (out, _) = pass(&mut filter(), &[bytes.as_bytes()]);
-            assert_eq!(shown(&out), shown(b"\x1b[3\x181m"));
+            assert_eq!(shown(&out), shown(b"1m"));
         }
     }
 
@@ -1194,6 +1685,239 @@ mod tests {
                 let parts: Vec<&[u8]> = bytes.as_bytes().chunks(length).collect();
                 let (out, _) = pass(&mut filter(), &parts);
                 assert_eq!(shown(&out).replace("\\x01", ""), "ab");
+            }
+        }
+    }
+
+    /// Nothing of it reaches a viewer, wherever it is cut. Says what the program is told.
+    #[track_caller]
+    fn refused(bytes: &[u8]) -> String {
+        let whole = [b"a", bytes, b"b"].concat();
+        let (out, answers) = pass(&mut filter(), &[&whole]);
+        assert_eq!(shown(&out), "ab", "{}", shown(&whole));
+        for length in [1, 7, 8191] {
+            let parts: Vec<&[u8]> = whole.chunks(length).collect();
+            let (out, again) = pass(&mut filter(), &parts);
+            assert_eq!(shown(&out), "ab", "{}, in parts of {length}", shown(&whole));
+            assert_eq!(shown(&again), shown(&answers));
+        }
+        shown(&answers)
+    }
+
+    /// Terminals count on through zeros in front of a number.
+    #[test]
+    fn zeros_in_front_of_a_number_hide_no_question() {
+        for count in [1, 2, 3, 4, 8, 10, 100, 8_000, 20_000] {
+            let zeros = "0".repeat(count);
+            for (number, text, answer) in [
+                ("4", "1;?", "\x1b]4;1;rgb:cdcd/0000/0000\x07"),
+                ("10", "?", "\x1b]10;rgb:e5e5/e5e5/e5e5\x07"),
+                ("11", "?", "\x1b]11;rgb:0000/0000/0000\x07"),
+                ("52", "c;?", "\x1b]52;c;\x07"),
+            ] {
+                let told = refused(format!("\x1b]{zeros}{number};{text}\x07").as_bytes());
+                // One that is longer than what is looked at gets no answer.
+                if count <= 8_000 {
+                    assert_eq!(told, shown(answer.as_bytes()), "{count} zeros, {number}");
+                }
+            }
+            // A few are still a number that every terminal reads alike.
+            for (number, text) in [("4", "1;#111"), ("10", "#111"), ("52", "c;aGk=")] {
+                let write = format!("\x1b]{zeros}{number};{text}\x07");
+                if count + number.len() > 5 {
+                    assert_eq!(refused(write.as_bytes()), "");
+                    continue;
+                }
+                let mut filter = filter();
+                let (out, _) = pass(&mut filter, &[write.as_bytes()]);
+                assert_eq!(shown(&out), shown(write.as_bytes()));
+                assert_eq!(filter.clipboard().len(), usize::from(number == "52"));
+            }
+        }
+        // The limit for the clipboard holds for it as well.
+        let long = format!("\x1b]0000000052;c;{}\x07", "QUJD".repeat(300_000));
+        assert_eq!(refused(long.as_bytes()), "");
+        // Numbers that grow beyond what a terminal counts begin again at 0 for some.
+        for number in ["4294967307", "4294967348", "18446744073709551668"] {
+            for text in ["?", "c;?", "c;aGk="] {
+                refused(format!("\x1b]{number};{text}\x07").as_bytes());
+            }
+        }
+    }
+
+    /// Some terminals pass over what is no text, and some stop at a zero.
+    #[test]
+    fn characters_that_some_terminals_do_not_count_hide_no_question() {
+        for bytes in [
+            &b"\x1b]\xff52;c;?\x07"[..],
+            b"\x1b]5\xff2;c;?\x07",
+            b"\x1b]52;c;\xff?\x07",
+            b"\x1b]52;\xe2\x82;?\x07",
+            b"\x1b]11;\xff?\x07",
+            b"\x1b]11;?\xff\x07",
+            b"\x1b]4;1;\x80?\x1b\\",
+            b"\x1bP\x80$qm\x1b\\",
+            b"\x1bP$\xfeqm\x1b\\",
+            b"\x1bP+\xc3q544e\x1b\\",
+            b"\x1b_G\xffa=q\x1b\\",
+            b"\x1b_Ga\xf5=q;\x1b\\",
+            // A mark for the order of bytes, and other characters.
+            "\x1b]1\u{feff}1;?\x07".as_bytes(),
+            "\x1b]11;\u{feff}?\x07".as_bytes(),
+            "\x1b]52;c;\u{e9}?\x07".as_bytes(),
+            "\x1bP\u{feff}$qm\x1b\\".as_bytes(),
+            // What comes behind a zero is nothing to xterm.
+            b"\x1b]11;?\x00x\x07",
+            b"\x1b]4;1;?\x00x\x07",
+            b"\x1b]60\x001;x\x07",
+            b"\x1b]52;c;?\x00x\x07",
+            b"\x1bP$qm\x00x\x1b\\",
+            // Kitty ends every text at a bell.
+            b"\x1bP$qm\x07x\x1b\\",
+            b"\x1b_Ga=q\x07x\x1b\\",
+            // And `urxvt` takes what it cannot read for a question mark.
+            b"\x1b]4;1;\x80\x1b\\",
+            b"\x1b]11;\xe9\x07",
+            b"\x1b]702;\xff\x07",
+            b"\x1b]52;c;\xff\x07",
+            b"\x1b]52;\xffc;aGk=\x07",
+        ] {
+            refused(bytes);
+        }
+        // A number with something else in it is a number to some only.
+        for bytes in [
+            &b"\x1b]\xff52;c;aGk=\x07"[..],
+            b"\x1b]5\xff2;c;aGk=\x07",
+            b"\x1b]52\x010;aGk=\x07",
+            b"\x1b]52a;aGk=\x07",
+            b"\x1b] 52;c;aGk=\x07",
+            "\x1b]5\u{feff}2;c;aGk=\x07".as_bytes(),
+            "\x1b]52\u{e9};c;aGk=\x07".as_bytes(),
+        ] {
+            assert_eq!(refused(bytes), "", "{}", shown(bytes));
+        }
+        // In the text it changes nothing of where the text goes.
+        for bytes in [
+            &b"\x1b]52;c;aGk=\x00?\x07"[..],
+            b"\x1b]52;c;aGk=\naGk=\n\x07",
+        ] {
+            let mut filter = filter();
+            let (out, answers) = pass(&mut filter, &[bytes]);
+            assert_eq!(
+                (shown(&out), shown(&answers)),
+                (shown(bytes), String::new())
+            );
+            let all = Range {
+                start: 0,
+                end: bytes.len(),
+            };
+            assert_eq!(filter.clipboard(), [all], "{}", shown(bytes));
+        }
+    }
+
+    /// Some terminals read the numbers of `ESC [` in another way, or look at less of it.
+    #[test]
+    fn numbers_against_the_rules_hide_no_question() {
+        let zeros = "0".repeat(20);
+        for bytes in [
+            format!("\x1b[{zeros}18t"),
+            "\x1b[4294967314t".to_string(),
+            "\x1b[65554t".to_string(),
+            format!("\x1b[{}18t", ":".repeat(3)),
+            format!("\x1b[?{zeros}2048h"),
+            "\x1b[?4294969344h".to_string(),
+            format!("\x1b[?{}2048h", "7;".repeat(40)),
+            format!("\x1b[>{zeros}100 q"),
+            format!("\x1b[{zeros}6n"),
+            "\x1b[?1;:2048h".to_string(),
+            "\x1b[>65056h".to_string(),
+        ] {
+            refused(bytes.as_bytes());
+        }
+        // An ordinary one may have a few zeros.
+        for bytes in ["\x1b[?0002004h", "\x1b[008;24;80t", "\x1b[?1;1000;1006h"] {
+            let (out, _) = pass(&mut filter(), &[bytes.as_bytes()]);
+            assert_eq!(shown(&out), shown(bytes.as_bytes()));
+        }
+    }
+
+    /// Not every terminal ends a text at the one character that stands for `ESC \`.
+    #[test]
+    fn a_text_that_passes_ends_for_every_terminal() {
+        let long = "a".repeat(20_000);
+        for (bytes, wanted) in [
+            ("\x1b]2;a\u{9c}b", "\x1b]2;a\x1b\\b"),
+            ("\x1b]11;#111\u{9c};?\x07", "\x1b]11;#111\x1b\\;?\x07"),
+            ("\x1b]52;c;aGk=\u{9c}b", "\x1b]52;c;aGk=\x1b\\b"),
+            ("\x1bPq~\u{9c}b", "\x1bPq~\x1b\\b"),
+            ("\x1b_Ga=T;AA\u{9c}b", "\x1b_Ga=T;AA\x1b\\b"),
+            ("\x1b^a\u{9c}b", "\x1b^a\x1b\\b"),
+            ("\x1b]4;1;?;2;#111\u{9c}b", "\x1b]4;2;#111\x1b\\b"),
+            // Who knows one of these characters knows the other one.
+            ("\u{9d}2;a\u{9c}b", "\u{9d}2;a\u{9c}b"),
+            (
+                &format!("\x1b]2;{long}\u{9c}b"),
+                &format!("\x1b]2;{long}\x1b\\b"),
+            ),
+            (
+                &format!("\u{9d}2;{long}\u{9c}b"),
+                &format!("\u{9d}2;{long}\u{9c}b"),
+            ),
+        ] {
+            for length in [1, 7, 8192, 1 << 20] {
+                let parts: Vec<&[u8]> = bytes.as_bytes().chunks(length).collect();
+                let (out, _) = pass(&mut filter(), &parts);
+                assert_eq!(shown(&out), shown(wanted.as_bytes()), "{length}");
+            }
+        }
+        // An ssh client gets its bytes as they are.
+        let mut ssh = Filter::for_ssh();
+        let bytes = format!("\x1b]2;a\u{9c}b\x1b_Gi=1;AA\x1b\\\x1b]2;{long}\u{9c}b");
+        assert_eq!(
+            shown(&pass(&mut ssh, &[bytes.as_bytes()]).0),
+            shown(bytes.as_bytes())
+        );
+    }
+
+    /// Kitty says for every image with a number whether it could be shown.
+    #[test]
+    fn an_image_that_would_be_answered_is_told_to_be_quiet() {
+        let long = "A".repeat(20_000);
+        for (bytes, wanted) in [
+            ("\x1b_Ga=T,i=3;AA\x1b\\", "\x1b_Ga=T,i=3,q=2;AA\x1b\\"),
+            ("\x1b_GI=3,q=1;AA\x1b\\", "\x1b_GI=3,q=1,q=2;AA\x1b\\"),
+            ("\x1b_Gm=0,q=1;AA\x1b\\", "\x1b_Gm=0,q=1,q=2;AA\x1b\\"),
+            ("\x1b_Ga=p,i=3\x1b\\", "\x1b_Ga=p,i=3,q=2\x1b\\"),
+            ("\x1b_Ga=p,i=3\u{9c}", "\x1b_Ga=p,i=3,q=2\x1b\\"),
+            (
+                "\x1b_Ga=T,\0i=3\u{e9};A\0A\x1b\\",
+                "\x1b_Ga=T,i=3,q=2;A\0A\x1b\\",
+            ),
+            ("\x1b_Gi=3,q=2\0;AA\x1b\\", "\x1b_Gi=3,q=2;AA\x1b\\"),
+            (
+                "\x1b_Ga=T,q=2,i=3;AA\x1b\\",
+                "\x1b_Ga=T,q=2,i=3,q=2;AA\x1b\\",
+            ),
+            // Nobody answers these.
+            ("\x1b_Ga=T,i=3,q=2;AA\x1b\\", "\x1b_Ga=T,i=3,q=2;AA\x1b\\"),
+            ("\x1b_Ga=T,s=1;i=3\x1b\\", "\x1b_Ga=T,s=1;i=3\x1b\\"),
+            ("\x1b_Gm=0;AA\x1b\\", "\x1b_Gm=0;AA\x1b\\"),
+            ("\x1b_Gq=2,m=0;AA\x1b\\", "\x1b_Gq=2,m=0,q=2;AA\x1b\\"),
+            ("\x1b_Gq=2;AA\x1b\\", "\x1b_Gq=2;AA\x1b\\"),
+            (
+                &format!("\x1b_Ga=T,i=3;{long}\x1b\\"),
+                &format!("\x1b_Ga=T,i=3,q=2;{long}\x1b\\"),
+            ),
+            (
+                &format!("\x1b_Ga=T,i=3;{long}\x18"),
+                &format!("\x1b_Ga=T,i=3,q=2;{long}\x18\x1b\\"),
+            ),
+        ] {
+            for length in [1, 7, 8192, 1 << 20] {
+                let parts: Vec<&[u8]> = bytes.as_bytes().chunks(length).collect();
+                let (out, answers) = pass(&mut filter(), &parts);
+                assert_eq!(shown(&out), shown(wanted.as_bytes()), "{length}");
+                assert!(answers.is_empty());
             }
         }
     }
@@ -1259,7 +1983,16 @@ mod tests {
     #[test]
     fn a_text_for_the_clipboard_can_be_found_in_the_output() {
         let long = format!("\x1b]52;c;{}\x1b\\", "QUJD".repeat(20_000));
-        for write in ["\x1b]52;c;aGVsbG8=\x07", "\u{9d}52;p;aGk=\u{9c}", &long] {
+        let other = format!("\x1b]1337;Copy=:{}\x07", "QUJD".repeat(5_000));
+        for write in [
+            "\x1b]52;c;aGVsbG8=\x07",
+            "\u{9d}52;p;aGk=\u{9c}",
+            "\x1b]1337;Copy=:aGk=\x07",
+            "\x1b]1337;Copy=1:aGk=\x1b\\",
+            "\x1b]50;Copy=:aGk=\x07",
+            &long,
+            &other,
+        ] {
             let bytes = format!("ab{write}cd{write}\x1b]2;t\x07");
             let cuts: Vec<usize> = match bytes.len() {
                 length if length > 1000 => vec![1, 4, 9, 8191, 8192, 8193, 20_000, length],
@@ -1288,29 +2021,36 @@ mod tests {
     #[test]
     fn what_is_around_a_text_for_the_clipboard_does_not_join_without_it() {
         let mut filter = filter();
-        let bytes = b"\x1b]11\x1b]52;c;aGk=\x07;?\x07";
-        let (out, _) = pass(&mut filter, &[bytes]);
-        let [range] = filter.clipboard() else {
-            panic!("there is one");
-        };
-        assert_eq!(shown(&out[range.clone()]), shown(b"\x1b]52;c;aGk=\x07"));
-        let others = [&out[..range.start], &out[range.end..]].concat();
-        assert_eq!(shown(&others), shown(b"\x1b]11\x18;?\x07"));
+        for (before, behind, left) in [
+            (&b"\x1b]11"[..], &b";?\x07"[..], &b";?\x07"[..]),
+            (b"\x1b]2;a", b";?\x07", b";?\x07"),
+            (b"\x1b[3", b"6n", b"6n"),
+            (b"\xc2", b"\x9b6n", b"\xc2\x18\x9b6n"),
+        ] {
+            let bytes = [before, b"\x1b]52;c;aGk=\x07", behind].concat();
+            let (out, _) = pass(&mut filter, &[&bytes]);
+            let [range] = filter.clipboard() else {
+                panic!("there is one");
+            };
+            assert_eq!(shown(&out[range.clone()]), shown(b"\x1b]52;c;aGk=\x07"));
+            let others = [&out[..range.start], &out[range.end..]].concat();
+            assert_eq!(shown(&others), shown(left));
+        }
     }
 
     #[test]
     fn a_clipboard_takes_100_kib_and_no_more() {
-        let write = |length: usize| {
-            let start = "\x1b]52;c;";
-            format!("{start}{}\x07", "A".repeat(length - start.len() - 1))
-        };
-        let (most, more) = (write(CLIPBOARD), write(CLIPBOARD + 1));
-        for length in [1000, 200_000] {
-            let bytes = ["a", &most, "b", &more, "c"].concat();
-            let parts: Vec<&[u8]> = bytes.as_bytes().chunks(length).collect();
-            let (out, answers) = pass(&mut filter(), &parts);
-            assert!(out == ["a", &most, "bc"].concat().as_bytes());
-            assert!(answers.is_empty());
+        for start in ["\x1b]52;c;", "\x1b]1337;Copy=:"] {
+            let write =
+                |length: usize| format!("{start}{}\x07", "A".repeat(length - start.len() - 1));
+            let (most, more) = (write(CLIPBOARD), write(CLIPBOARD + 1));
+            for length in [1000, 200_000] {
+                let bytes = ["a", &most, "b", &more, "c"].concat();
+                let parts: Vec<&[u8]> = bytes.as_bytes().chunks(length).collect();
+                let (out, answers) = pass(&mut filter(), &parts);
+                assert!(out == ["a", &most, "bc"].concat().as_bytes());
+                assert!(answers.is_empty());
+            }
         }
     }
 

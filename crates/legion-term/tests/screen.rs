@@ -22,6 +22,9 @@ use legion_term::query::Filter;
 use legion_term::screen::Screen;
 use legion_wire::{Frame, FrameWriter, MAX_DATA, Zip, tag};
 
+#[path = "screen/makes.rs"]
+mod makes;
+
 #[global_allocator]
 static COUNTING: CappedAlloc = CappedAlloc::new();
 
@@ -655,6 +658,195 @@ fn output_that_means_harm_is_taken_for_what_it_is() {
             }
         }
         set_memory_cap(0);
+    }
+}
+
+/// Terminals of other makes read what is against the rules in their own ways. None of them finds a
+/// question in what passes, nor a text for the clipboard that was not named.
+#[test]
+fn no_terminal_of_another_make_answers_what_passes() {
+    const BITS: [&[u8]; 97] = [
+        b"\x1b",
+        b"[",
+        b"]",
+        b"P",
+        b"_",
+        b"^",
+        b"\\",
+        b"\x1b[",
+        b"\x1b[",
+        b"\x1b[",
+        b"\x1b]",
+        b"\x1b]",
+        b"\x1b]",
+        b"\x1b]",
+        b"\x1bP",
+        b"\x1bP",
+        b"\x1b_",
+        b"\x1b_",
+        b"\x1b^",
+        b"\x1b\\",
+        b"\x1b\\",
+        b"\x07",
+        b"\x07",
+        b"\x07",
+        b"\x18",
+        b"\x1a",
+        b"\xc2\x9b",
+        b"\xc2\x9c",
+        b"\xc2\x9d",
+        b"\xc2",
+        b"\x9c",
+        b"\xff",
+        b"\x80",
+        b"\xe2\x82",
+        b"\xef\xbb\xbf",
+        b"\xc3\xa9",
+        b"\0",
+        b"\x01",
+        b"\n",
+        b"\x7f",
+        b"\x05",
+        b" ",
+        b"0",
+        b"00",
+        b"000000",
+        b"1",
+        b"2",
+        b"4",
+        b"5",
+        b"11",
+        b"10;",
+        b"11;",
+        b"4;1;",
+        b"52;",
+        b"52;c;",
+        b"52",
+        b"60",
+        b"5522;type=",
+        b"1337;",
+        b"50;",
+        b"99;",
+        b"21;",
+        b"777;",
+        b"?",
+        b"?",
+        b";",
+        b";",
+        b":",
+        b"c;aGk=",
+        b"Copy=",
+        b"Copy=:aGk=",
+        b"ReportCellSize",
+        b"p=?",
+        b"$q",
+        b"P$",
+        b"t",
+        b" ",
+        b"110;",
+        b"$",
+        b"q",
+        b"+q",
+        b"m",
+        b"@kitty-cmd",
+        b"Ga=q",
+        b"Ga=T,i=1",
+        b"G",
+        b",q=2",
+        b"Gm=0,q=1",
+        b"a=q",
+        b"6n",
+        b"c",
+        b"18t",
+        b">",
+        b"?2048h",
+        b"2048",
+        b"65536h",
+        b"4294967307",
+    ];
+    let _turn = alone();
+    let mut chance = Chance(4_711);
+    let mut passed = 0;
+    for input in 0..100_000 {
+        let mut bytes = Vec::new();
+        for _ in 0..2 + chance.below(14) {
+            bytes.extend_from_slice(BITS[chance.below(BITS.len())]);
+        }
+        // Whatever is still open ends here, in every terminal.
+        bytes.extend_from_slice(b"\x18\x1b\\\x07.");
+        let mut screen = Screen::new(9, 2, 0);
+        let mut filter = Filter::new(None);
+        let (out, _) = pass(&mut filter, &mut screen, &bytes);
+        // What a viewer gets that may not type.
+        let mut others = Vec::new();
+        let mut from = 0;
+        for range in filter.clipboard() {
+            others.extend_from_slice(&out[from..range.start]);
+            from = range.end;
+        }
+        others.extend_from_slice(&out[from..]);
+        passed += others.iter().filter(|&&byte| byte == 0x1b).count();
+        for (name, reader) in makes::MAKES {
+            let what = || {
+                let (bytes, out) = (bytes.escape_ascii(), out.escape_ascii());
+                format!("{name}, input {input}: {bytes} became {out}")
+            };
+            assert_eq!(makes::does(reader, &others), [], "{}", what());
+            let all = makes::does(reader, &out);
+            let answers = all.iter().any(|one| matches!(one, makes::Does::Answers(_)));
+            assert!(!answers, "{all:?} {}", what());
+        }
+    }
+    // Most of it is no question, and is still there.
+    assert!(passed > 100_000, "{passed}");
+}
+
+/// The readers of the test above see what these terminals are known to see.
+#[test]
+fn terminals_of_other_makes_read_in_their_own_ways() {
+    for (bytes, who) in [
+        (&b"\x1b]11;?\x07"[..], "kitty xterm xterm.js st urxvt"),
+        (b"\x1b]0000000011;?\x07", "xterm xterm.js st urxvt"),
+        (b"\x1b]4294967307;#111;?\x07", "xterm urxvt"),
+        (b"\x1b] 11;?\x07", "st"),
+        (b"\x1b]52c;?\x07", "kitty xterm st"),
+        (b"\x1b]1\xff1;?\x07", "xterm xterm.js"),
+        (b"\x1b]11;?\x00x\x07", "xterm st"),
+        (b"\x1b]11;\x18;?\x07", "kitty"),
+        (b"\x1b]11;\xc2\x9c;?\x07", "kitty xterm"),
+        (b"\x1b]11;?\x1b[m", "xterm xterm.js st"),
+        (b"\x1b]11;\x80\x07", "urxvt"),
+        (b"\x1b]110;;?\x07", "kitty xterm xterm.js st urxvt"),
+        (b"\xc2\x9b6n", "xterm.js st"),
+        (b"\x1b[?:2048h", "kitty urxvt"),
+        (b"\x1b[\n>18t", "urxvt"),
+        (b"\x1b[6$n", "kitty xterm xterm.js st urxvt"),
+        (b"\x1b[1$8t", "urxvt"),
+        (b"\x1b[\x186n", "st urxvt"),
+        (b"\x1b[6\x18n", "urxvt"),
+        (b"\x1b[6 $n", "xterm xterm.js st urxvt"),
+        (b"\x1b[6\x1b7n", "urxvt"),
+        (b"\x1b\x18[6n", "st"),
+        (b"\x1b[?2048;1h", "kitty xterm xterm.js st urxvt"),
+        (b"\x1b[65536h", "kitty xterm xterm.js st urxvt"),
+        (b"\x1bP$qm\x07", "kitty"),
+        (b"\x1bP1$qm\x1b\\", "xterm xterm.js st"),
+        (b"\x1bP1$t0\x1b\\", ""),
+        (b"\x1bP$t\x1b\\", "kitty xterm xterm.js st"),
+        (b"\x1b[6 5n", ""),
+        (b"\x1b[1:8t", "urxvt"),
+        (b"\x1b]99;p=?;\x07", "kitty xterm xterm.js st urxvt"),
+        (
+            b"\x1b]2;?\x07\x1b]99;;p=?\x07\x1b[31mtext\x1b_Ga=T;AA\x1b\\",
+            "",
+        ),
+    ] {
+        let answer: Vec<&str> = makes::MAKES
+            .iter()
+            .filter(|(_, reader)| !makes::does(*reader, bytes).is_empty())
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(answer.join(" "), who, "{}", bytes.escape_ascii());
     }
 }
 

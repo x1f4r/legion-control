@@ -8,6 +8,10 @@ pub(crate) const INTRODUCER: usize = 2;
 /// How many numbers of a sequence count. A terminal that gets more forgets the whole sequence.
 const NUMBERS: usize = 32;
 
+/// How many digits of a number every terminal counts. Beyond that some stop, and some begin again
+/// at 0.
+const DIGITS: usize = 9;
+
 /// A sequence of the kind `ESC [`, taken apart.
 #[derive(Debug)]
 pub(crate) struct Csi {
@@ -19,6 +23,10 @@ pub(crate) struct Csi {
     pub(crate) last: u8,
     /// It follows the rules. A terminal acts on no other, but may still answer one.
     pub(crate) sound: bool,
+    /// It has more numbers than are read here, or greater or longer ones than any terminal needs,
+    /// or one that belongs to none before it, or some where none may be. What they are to another
+    /// terminal is then open.
+    pub(crate) odd: bool,
     numbers: [u16; NUMBERS],
     /// Which of the numbers belong to the one before them, as in `4:3`.
     below: u32,
@@ -33,26 +41,35 @@ impl Csi {
             between: [0; 2],
             last: 0,
             sound: true,
+            odd: false,
             numbers: [0; NUMBERS],
             below: 0,
             count: 1,
         };
         let mut first = true;
+        let mut digits = 0;
         for &byte in raw.get(INTRODUCER..).unwrap_or_default() {
             match byte {
                 b'<'..=b'?' if first => csi.mark = byte,
                 b'<'..=b'?' => csi.sound = false,
-                b'0'..=b'9' | b':' | b';' if csi.between[0] != 0 => csi.sound = false,
+                b'0'..=b'9' | b':' | b';' if csi.between[0] != 0 => {
+                    (csi.sound, csi.odd) = (false, true);
+                }
                 b'0'..=b'9' => {
                     let number = &mut csi.numbers[csi.count - 1];
-                    *number = number
-                        .saturating_mul(10)
-                        .saturating_add(u16::from(byte - b'0'));
+                    let more = number
+                        .checked_mul(10)
+                        .and_then(|number| number.checked_add(u16::from(byte - b'0')));
+                    *number = more.unwrap_or(u16::MAX);
+                    digits += 1;
+                    csi.odd |= more.is_none() || digits > DIGITS;
                 }
-                b':' | b';' if csi.count == NUMBERS => csi.sound = false,
+                b':' | b';' if csi.count == NUMBERS => (csi.sound, csi.odd) = (false, true),
                 b':' | b';' => {
+                    csi.odd |= byte == b':' && digits == 0;
                     csi.below |= u32::from(byte == b':') << csi.count;
                     csi.count += 1;
+                    digits = 0;
                 }
                 b' '..=b'/' => match csi.between.iter_mut().find(|place| **place == 0) {
                     Some(place) => *place = byte,
@@ -69,6 +86,11 @@ impl Csi {
     /// How many numbers there are, not counting those that belong to another one.
     pub(crate) fn len(&self) -> usize {
         self.count - self.below.count_ones() as usize
+    }
+
+    /// Every number, also those that belong to another one.
+    pub(crate) fn all(&self) -> &[u16] {
+        &self.numbers[..self.count]
     }
 
     /// The numbers, each with those that belong to it.
@@ -110,20 +132,7 @@ pub(crate) fn apart(kind: Kind, raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     {
         return None;
     }
-    let opens: &[u8] = match kind {
-        Kind::Escape => b"",
-        Kind::Csi => b"[",
-        Kind::Osc => b"]",
-        Kind::Dcs => b"P",
-        Kind::Apc => b"_",
-        Kind::Note => b"X^",
-    };
-    // Where the numbers or the text begin. A character of the second set is a whole start.
-    let start = match raw {
-        [0xc2, ..] => INTRODUCER,
-        _ if opens.is_empty() => 1,
-        _ => raw.iter().position(|byte| opens.contains(byte))? + 1,
-    };
+    let start = start(kind, raw)?;
     let is_text = !matches!(kind, Kind::Escape | Kind::Csi);
     let belongs = |byte: u8| {
         let ends = byte == 0x1b || (byte == 0x07 && kind == Kind::Osc);
@@ -150,6 +159,37 @@ pub(crate) fn apart(kind: Kind, raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((controls, rest))
 }
 
+/// Where the numbers or the text of a sequence begin. `None` if it is broken off before that.
+fn start(kind: Kind, raw: &[u8]) -> Option<usize> {
+    let opens: &[u8] = match kind {
+        Kind::Escape => b"",
+        Kind::Csi => b"[",
+        Kind::Osc => b"]",
+        Kind::Dcs => b"P",
+        Kind::Apc => b"_",
+        Kind::Note => b"X^",
+    };
+    match raw {
+        // A character of the second set is a whole start.
+        [0xc2, ..] => Some(INTRODUCER),
+        _ if opens.is_empty() => Some(1),
+        _ => Some(raw.iter().position(|byte| opens.contains(byte))? + 1),
+    }
+}
+
+/// The start of a sequence with a text, the text, and its end, which one that is not whole has not.
+pub(crate) fn parts(kind: Kind, raw: &[u8], whole: bool) -> (&[u8], &[u8], &[u8]) {
+    let start = start(kind, raw).unwrap_or(raw.len()).min(raw.len());
+    let (head, body) = raw.split_at(start);
+    let end = match body.last() {
+        _ if !whole => 0,
+        Some(0x07) => 1,
+        _ => body.len().min(2),
+    };
+    let (body, end) = body.split_at(body.len() - end);
+    (head, body, end)
+}
+
 /// What stands between the start and the end of a whole sequence with a text, and its end.
 pub(crate) fn text(raw: &[u8]) -> (&[u8], &[u8]) {
     let body = raw.get(INTRODUCER..).unwrap_or_default();
@@ -168,15 +208,18 @@ pub(crate) fn first_part(text: &[u8]) -> (&[u8], Option<&[u8]>) {
     }
 }
 
-/// A decimal number that is nothing else.
+/// A decimal number that is nothing else. Zeros in front of it do not count.
 pub(crate) fn decimal(text: &[u8]) -> Option<u32> {
-    if text.is_empty() || text.len() > 9 || !text.iter().all(u8::is_ascii_digit) {
+    if text.is_empty() || !text.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    Some(
-        text.iter()
-            .fold(0, |number, &digit| number * 10 + u32::from(digit - b'0')),
-    )
+    let zeros = text.iter().take_while(|&&digit| digit == b'0').count();
+    let digits = &text[zeros..];
+    (digits.len() <= DIGITS).then(|| {
+        digits
+            .iter()
+            .fold(0, |number, &digit| number * 10 + u32::from(digit - b'0'))
+    })
 }
 
 /// A colour as programs write it: `#rgb` with one to four digits for each part, or `rgb:r/g/b`.
@@ -253,6 +296,24 @@ mod tests {
         assert!(Csi::read(many(NUMBERS).as_bytes()).sound);
         assert!(!Csi::read(many(NUMBERS + 1).as_bytes()).sound);
         assert!(!Csi::read(many(5000).as_bytes()).sound);
+        // Another terminal may read more of them, or read long ones in another way.
+        assert!(!Csi::read(many(NUMBERS).as_bytes()).odd);
+        assert!(Csi::read(many(NUMBERS + 1).as_bytes()).odd);
+        for (raw, odd) in [
+            ("\x1b[1;000000018t", false),
+            ("\x1b[1;0000000018t", true),
+            ("\x1b[?65535h", false),
+            ("\x1b[?65536h", true),
+            ("\x1b[4:3;58:2::1:2:3m", true),
+            ("\x1b[4:3;58:2:0:1:2:3m", false),
+            ("\x1b[:18t", true),
+            ("\x1b[;18t", false),
+            ("\x1b[1 t", false),
+            ("\x1b[1 8t", true),
+        ] {
+            assert_eq!(Csi::read(raw.as_bytes()).odd, odd, "{raw:?}");
+        }
+        assert_eq!(Csi::read(b"\x1b[1;4:3m").all(), [1, 4, 3]);
     }
 
     #[test]
@@ -299,6 +360,35 @@ mod tests {
     }
 
     #[test]
+    fn a_sequence_with_a_text_has_three_parts() {
+        for (kind, raw, whole, parted) in [
+            (Kind::Osc, "\x1b]2;a\x07", true, ("\x1b]", "2;a", "\x07")),
+            (
+                Kind::Osc,
+                "\u{9d}2;\x1b\\",
+                true,
+                ("\u{9d}", "2;", "\x1b\\"),
+            ),
+            (
+                Kind::Osc,
+                "\x1b\n]\x012\u{9c}",
+                true,
+                ("\x1b\n]", "\x012", "\u{9c}"),
+            ),
+            (Kind::Dcs, "\x1bP$q\x18", false, ("\x1bP", "$q\x18", "")),
+            (Kind::Apc, "\x1b_", false, ("\x1b_", "", "")),
+            (Kind::Apc, "\x1b", false, ("\x1b", "", "")),
+        ] {
+            let (head, body, end) = parted;
+            assert_eq!(
+                parts(kind, raw.as_bytes(), whole),
+                (head.as_bytes(), body.as_bytes(), end.as_bytes()),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
     fn colours_are_read_in_every_form() {
         for (text, wanted) in [
             ("#fff", [0xf0, 0xf0, 0xf0]),
@@ -328,6 +418,9 @@ mod tests {
             assert_eq!(color(text.as_bytes()), None, "{text}");
         }
         assert_eq!(decimal(b"255"), Some(255));
+        assert_eq!(decimal(b"0"), Some(0));
+        assert_eq!(decimal(b"0000000000011"), Some(11));
+        assert_eq!(decimal(b"999999999"), Some(999_999_999));
         for text in ["", "-1", "1a", "1234567890"] {
             assert_eq!(decimal(text.as_bytes()), None);
         }

@@ -408,8 +408,8 @@ impl Canvas {
             }
             // The first would make another kind of terminal of it, the second change its size, the
             // third allow margins at the sides. The others end by themselves, or the holder takes
-            // them out of the stream.
-            2 | 3 | 69 | 2026 | 2048 | 9001 => {}
+            // them out of the stream. The last is what every greater number becomes.
+            2 | 3 | 69 | 2026 | 2033 | 2048 | 5522 | 9001 | u16::MAX => {}
             _ => {
                 if on {
                     for group in [&MOUSE[..], &MOUSE_FORM[..]] {
