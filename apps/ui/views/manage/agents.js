@@ -2,8 +2,10 @@
 
 import { html, useState } from '../../vendor/preact-htm.js';
 import { agentTitle, joinNames, makeSure, principalRole, readFrom } from '../../lib/manage.js';
+import { LONG_LINE, shortName } from '../../lib/format.js';
 import { shortAccess } from '../../lib/settings.js';
 import { UnreadNotice } from '../common.js';
+import { FileNameSingle } from '../file-name.js';
 import { Lines, OwnerSwitch } from '../connection-parts.js';
 import { change, useChanges } from '../kept.js';
 import { describeUnread, usePolicies, withAccess } from './access.js';
@@ -39,8 +41,8 @@ export function AgentsScreen(props) {
 
   function disconnect(machine, agent) {
     onRequestConfirm({
-      title: `Disconnect ${agentTitle(agent)} on ${machine}?`,
-      doing: `Disconnecting ${agentTitle(agent)} on ${machine}`,
+      title: `Disconnect ${agentTitle(agent)} on ${shortName(machine)}?`,
+      doing: `Disconnecting ${agentTitle(agent)} on ${shortName(machine)}`,
       summary: 'It can no longer use Legion. Sessions that are open keep it until they end.',
       confirmLabel: 'Disconnect',
       onConfirm: () => change(machine, `agent ${agent}`, () => register(link, machine, 'agent.remove', { agent })),
@@ -52,7 +54,7 @@ export function AgentsScreen(props) {
       ${withAgents.map(
         ({ machine, agents }) => html`
           <section key=${machine}>
-            <h2 class="label">${machine}</h2>
+            <h2 class="label"><${FileNameSingle} name=${machine} lines=${2} /></h2>
             <div class="list">
               ${agents.map((a) => {
                 const connected = a.registered === 'yes';
@@ -63,7 +65,7 @@ export function AgentsScreen(props) {
                     <span class="body">
                       <span class="title">${agentTitle(a.agent)}</span>
                       <span class="sub wrap">${connected ? 'Uses Legion' : a.registered === 'no' ? 'Not connected' : 'Could not be asked'}</span>
-                      ${technical && (a.detail || a.path) ? html`<span class="sub wrap mono">${a.detail || a.path}</span>` : null}
+                      ${technical && (a.detail || a.path) ? html`<span class="sub wrap mono" title=${a.path}>${a.detail || shortName(a.path, LONG_LINE)}</span>` : null}
                     </span>
                     ${mayUse(props, machine, action)
                       ? html`
@@ -121,12 +123,12 @@ function ConnectSheet({ machine, agent, machines, link, tools, onClose }) {
             (r) => `On ${joinNames(elsewhere.filter((e) => e[1] === r).map(([m]) => m))} it has: ${roleLabel(r)}.`,
           ),
           describeUnread(unread, 'it'),
-          many && `This also counts for ${title} on your other machines when it works on ${machine}.`,
+          many && `This also counts for ${title} on your other machines when it works on ${shortName(machine)}.`,
         ].filter(Boolean);
   return html`
     <${FormSheet}
       title=${`What may ${title} do?`}
-      doing=${`Connecting ${title} on ${machine}`}
+      doing=${`Connecting ${title} on ${shortName(machine)}`}
       submit="Connect"
       ready=${Boolean(chosen && isKnown && !waiting && (!strong || allowOwner))}
       onClose=${onClose}
@@ -146,7 +148,7 @@ function ConnectSheet({ machine, agent, machines, link, tools, onClose }) {
           ? html`<p>Only an owner can connect an agent.</p>`
           : roles && isKnown
             ? html`
-                <${ChoiceList} label=${chosen === 'owner' && many ? 'On every machine' : `On ${machine}`} options=${options} value=${chosen}
+                <${ChoiceList} label=${chosen === 'owner' && many ? 'On every machine' : `On ${shortName(machine)}`} options=${options} value=${chosen}
                   onChange=${(next) => {
                     setRole(next);
                     setAllowOwner(false);

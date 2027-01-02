@@ -2,7 +2,7 @@
 
 import { html, useMemo, useState } from '../../vendor/preact-htm.js';
 import { describeCaller, groupByDay, mergeHistory, timeOfDay } from '../../lib/manage.js';
-import { formatDurationMs } from '../../lib/format.js';
+import { formatDurationMs, LONG_LINE, shortName } from '../../lib/format.js';
 import { Choices } from '../common.js';
 import { Gaps, MachineSelect, useFleetRead, Waiting } from './parts.js';
 
@@ -76,7 +76,7 @@ function HistoryRow({ row, where, open, technical, onToggle }) {
       <button type="button" class="row" aria-expanded=${String(open)} onClick=${onToggle}>
         <span class="body">
           <span class="title">${technical ? entry.tool : row.title}${row.count > 1 ? html` <span class="manage-count">${row.count} times</span>` : null}</span>
-          <span class="sub">${row.who}${where ? ` on ${row.machine}` : ''}${row.object ? html`, <bdi>${row.object}</bdi>` : null}</span>
+          <span class="sub">${shortName(row.who)}${where ? ` on ${shortName(row.machine)}` : ''}${row.object ? html`, <bdi>${shortName(row.object, LONG_LINE)}</bdi>` : null}</span>
         </span>
         ${row.failed ? html`<span class="state failed">${entry.outcome === 'denied' ? 'Not allowed' : 'Failed'}</span>` : null}
         <time class="manage-time" datetime=${entry.time}>${timeOfDay(row.at)}</time>
@@ -92,7 +92,7 @@ function EntryDetail({ entry }) {
   const args = entry.args && typeof entry.args === 'object' ? Object.entries(entry.args) : [];
   const message = typeof entry.message === 'string' ? entry.message : null;
   return html`
-    <dl class="manage-facts">
+    <dl class="facts manage-facts">
       ${message ? html`<div><dt>Why</dt><dd>${message}</dd></div>` : null}
       <div><dt>By</dt><dd>${describeCaller(entry)}${DOORS[entry.door] ? `, ${DOORS[entry.door].toLowerCase()}` : ''}</dd></div>
       <div><dt>When</dt><dd>${new Date(entry.time).toLocaleString()}${entry.duration >= 1 ? `, took ${formatDurationMs(entry.duration * 1000)}` : ''}</dd></div>

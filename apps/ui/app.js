@@ -284,7 +284,7 @@ function ConfirmSheet({ request, technical, onClose }) {
           aria-busy=${isReal ? 'true' : undefined}
           onClick=${() => runReal(force || request.onConfirm)}
         >
-          ${force ? request.forceLabel : request.confirmLabel || 'Confirm'}
+          <span>${force ? request.forceLabel : request.confirmLabel || 'Confirm'}</span>
         </button>
       </div>
     <//>

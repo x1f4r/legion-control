@@ -259,9 +259,23 @@ export function cleanOutput(text) {
     .join('\n');
 }
 
+/**
+ * A name as part of a sentence, a line of facts or a button. One of 200 characters would be all there
+ * is to see, so a longer one than `most` is cut in its middle: its end is what tells it from others.
+ */
+export function shortName(name, most = 48) {
+  const letters = Array.from(String(name ?? ''));
+  if (letters.length <= most) return letters.join('');
+  const end = Math.floor(most * 0.45);
+  return `${letters.slice(0, most - end - 1).join('')}…${letters.slice(-end).join('')}`;
+}
+
+/** What fits a path or a line of code on a row, in `shortName`. */
+export const LONG_LINE = 96;
+
 /** "a", "a and b", "a, b and c". */
 export function joinNames(names) {
-  const list = (names || []).filter(Boolean);
+  const list = (names || []).filter(Boolean).map((name) => shortName(name));
   if (list.length < 2) return list[0] || '';
   return `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
 }

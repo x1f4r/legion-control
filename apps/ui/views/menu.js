@@ -2,6 +2,7 @@
 
 import { html, useLayoutEffect, useRef } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
+import { FileNameSingle } from './file-name.js';
 
 const GAP_PX = 6;
 const EDGE_PX = 8;
@@ -102,7 +103,7 @@ export function Menu({ title, items, anchor, onClose, children = null, note = nu
       }}
     >
       <div class="menu-box" ref=${boxRef}>
-        <h2 class="menu-title">${title}</h2>
+        <h2 class="menu-title"><${FileNameSingle} name=${title} lines=${2} /></h2>
         ${children}
         ${items.map(
           (item) => html`

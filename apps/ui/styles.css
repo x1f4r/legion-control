@@ -289,6 +289,8 @@ body {
   background: var(--bg);
   color: var(--text);
   font: var(--text-base) / 1.45 var(--sans);
+  /* A word breaks only where it is longer than its line, so no name widens the page. */
+  overflow-wrap: break-word;
   font-synthesis: none;
   -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;
@@ -1055,7 +1057,7 @@ textarea {
 }
 
 /* A fitted name asks for the width of the whole one: what it is cut to depends on what it gets. */
-.pane-title-text > .fn-slot::before {
+:is(.pane-title-text, .row-pair > .title) > .fn-slot::before {
   content: attr(title);
   display: block;
   height: 0;
@@ -2000,6 +2002,7 @@ button.row:active {
   justify-content: center;
   gap: 8px;
   min-height: var(--tap);
+  max-width: 100%;
   padding: 6px 16px;
   border: 0;
   border-radius: var(--radius-s);
@@ -2013,6 +2016,11 @@ button.row:active {
   user-select: none;
   -webkit-user-select: none;
   transition: transform var(--quick) ease, background-color var(--quick) ease, color var(--quick) ease;
+}
+
+/* Words with a name among them take a second line where one is too narrow. */
+.btn > span {
+  min-width: 0;
 }
 
 @media (hover: hover) {
@@ -2151,6 +2159,7 @@ button.row:active {
 }
 
 .btn.icon {
+  max-width: none;
   isolation: isolate;
   flex: none;
   width: var(--tap);
@@ -2283,6 +2292,7 @@ fieldset {
   display: flex;
   align-items: baseline;
   gap: 8px;
+  overflow-wrap: anywhere;
   font: 500 var(--text-sub) var(--sans);
 }
 
@@ -2714,6 +2724,8 @@ input[type="search"]::-webkit-search-cancel-button {
 .update-note-text {
   display: inline-flex;
   align-items: center;
+  min-width: 0;
+  overflow-wrap: anywhere;
   min-height: 36px;
 }
 
@@ -3062,7 +3074,9 @@ input[type="search"]::-webkit-search-cancel-button {
   overscroll-behavior: contain;
   box-shadow: 0 0 0 1px var(--line), var(--lift);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
   margin: 0 auto;
   padding: 7px 7px 7px 16px;
@@ -3084,6 +3098,7 @@ input[type="search"]::-webkit-search-cancel-button {
 .toast-banner.file-note {
   position: static;
   align-self: center;
+  flex-wrap: nowrap;
   max-height: none;
   min-width: 0;
   max-width: min(460px, 56%);
@@ -3154,7 +3169,8 @@ input[type="search"]::-webkit-search-cancel-button {
 
 .toast-banner > span {
   overflow-wrap: anywhere;
-  flex: 1;
+  /* The buttons go below where large text leaves the words too little room beside them. */
+  flex: 1 1 6em;
   min-width: 0;
   font-size: var(--text-sub);
 }

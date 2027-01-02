@@ -59,7 +59,7 @@ import {
 import { plainErrorMessage } from '../lib/errors.js';
 import { joinNames } from '../lib/manage.js';
 import { createCoalescedRefetch, STALE_AFTER_MS } from '../lib/folder-changes.js';
-import { formatBytes, formatElapsed, formatRelativeTime, primaryDisk } from '../lib/format.js';
+import { formatBytes, formatElapsed, formatRelativeTime, primaryDisk, shortName } from '../lib/format.js';
 import { formatMachineStateLine } from '../lib/machine-monitor.js';
 import {
   isRealMachineName,
@@ -85,7 +85,7 @@ import {
   SyncBinSheet,
   SyncConflictsSheet,
 } from './files-sheets.js';
-import { FileName, FileNameList } from './file-name.js';
+import { FileName, FileNameList, FileNameSingle } from './file-name.js';
 import { FilesViewer } from './files-viewer.js';
 import { change, readAgain, sayLate, useChanges, useLastSaid, useReadAgain } from './kept.js';
 import { goUp } from '../lib/history.js';
@@ -2083,7 +2083,7 @@ export function FilesHome({
                       lines=${2}
                       titleOnHover=${false}
                     />
-                    <span class="tile-where">${where}</span>
+                    <span class="tile-where">${shortName(where)}</span>
                   </a>
                 `;
               })}
@@ -3896,7 +3896,7 @@ export function FilesSearchView({
               if (!hits[mName]) {
                 return html`
                   <div key=${mName} class="search-group">
-                    ${named ? null : html`<p class="label">${mName}</p>`}
+                    ${named ? null : html`<p class="label"><${FileNameSingle} name=${mName} lines=${2} /></p>`}
                     <p class="search-note late">Searching…</p>
                   </div>
                 `;
@@ -3904,7 +3904,7 @@ export function FilesSearchView({
               if (!items?.length) return null;
               return html`
                 <div key=${mName} class="search-group">
-                  ${named ? null : html`<p class="label">${mName}</p>`}
+                  ${named ? null : html`<p class="label"><${FileNameSingle} name=${mName} lines=${2} /></p>`}
                   <${FileNameList} className="list" lines=${2} dim=${false}>
                     ${items.map((entry, idx) => {
                       const parent = parentFilePath(entry.path) || '~';
@@ -4045,7 +4045,7 @@ function FavouritesView({
         const missing = isFavouriteMissing(item, reachableMap);
         const sub = missing
           ? missingReasonSubtitle(item)
-          : `${item.machine}, ${formatPathForDisplay(parentFilePath(item.path) || item.path, { technical })}`;
+          : `${shortName(item.machine)}, ${formatPathForDisplay(parentFilePath(item.path) || item.path, { technical })}`;
         const href =
           item.kind === 'dir'
             ? routeHref({ section: 'files', view: 'folder', machine: item.machine, path: item.path })
@@ -4176,7 +4176,7 @@ function RecentView({
           (!reachableMap.has(item.machine) || reachableMap.get(item.machine));
         const sub = missing
           ? 'Moved or deleted'
-          : `${item.machine}, ${formatPathForDisplay(parentFilePath(item.path) || item.path, { technical })}`;
+          : `${shortName(item.machine)}, ${formatPathForDisplay(parentFilePath(item.path) || item.path, { technical })}`;
         return html`
           <div class="entry-line" key=${`${item.machine}:${item.path}`}>
           <a
@@ -4336,8 +4336,8 @@ function SyncFolderView({
   function confirmStopSync() {
     if (!onRequestConfirm) return;
     onRequestConfirm({
-      title: `Stop syncing ${detail.name}?`,
-      doing: `Ending the sync of ${detail.name}`,
+      title: `Stop syncing ${shortName(detail.name)}?`,
+      doing: `Ending the sync of ${shortName(detail.name)}`,
       summary: 'The files stay on every machine, and future changes will no longer be copied between them.',
       confirmLabel: 'Stop syncing',
       danger: true,
@@ -5257,10 +5257,10 @@ export function FilesView({
                 ? [res.id]
                 : [];
           if (onToast) {
-            onToast(`Uploading to ${machine}.`, {
+            onToast(`Uploading to ${shortName(machine)}.`, {
               actionLabel: 'Activity',
               actionHref: '#/activity',
-              summary: `Uploading to ${machine}`,
+              summary: `Uploading to ${shortName(machine, 24)}`,
               transferIds,
             });
           }
@@ -5316,8 +5316,8 @@ export function FilesView({
       const label = single ? single.name || baseFileName(single.path) : `${items.length} items`;
       const parent = parentFilePath(items[0].path);
       const location = parent && items.every(item => parentFilePath(item.path) === parent)
-        ? `${formatPathForDisplay(parent)} on ${machine}`
-        : machine;
+        ? `${formatPathForDisplay(parent)} on ${shortName(machine)}`
+        : shortName(machine);
       // Confirm can be retried after a partial failure. Never delete a completed path twice.
       const removedPaths = new Set();
       let removing = null;

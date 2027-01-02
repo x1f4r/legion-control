@@ -116,7 +116,7 @@ export function VersionsScreen(props) {
       ${unexplainedFailures(machines, unread).map(
         // Every look asks the release server, which allows a few an hour: again only when someone wants it.
         // Where nothing else is going on, the headline says already what did not work.
-        ({ machines: names, error }) => html`<${UnreadNotice} key=${names.join()} kind="neutral" error=${{ ...error, machine: joinNames(names) }}
+        ({ machines: names, error }) => html`<${UnreadNotice} key=${names.join()} kind="neutral" error=${{ ...error, machine: names }}
           title=${ready.length || checking ? `Could not look for a newer Legion on ${joinNames(names)}.` : null}
           onRetry=${() => checks.reload(names)} onAsk=${() => {}} />`,
       )}

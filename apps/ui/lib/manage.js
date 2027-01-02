@@ -2,7 +2,7 @@
 // agents, tokens, history and custom tools.
 
 import { outcomeUnknown, READ_MS, within } from './errors.js';
-import { joinNames } from './format.js';
+import { joinNames, shortName } from './format.js';
 
 export { joinNames };
 
@@ -275,17 +275,17 @@ function readNames(names) {
       oddNames.add(`${joinNames([machine, ...(n.other_entries || [])].sort())} answer as one and the same machine.`);
     } else if (n.status === 'name_mismatch') {
       if (n.source === 'host' && n.error?.details?.reason !== 'missing_node_id') renames[machine] = n.reported;
-      else oddNames.add(`${machine} calls itself ${n.reported}.`);
+      else oddNames.add(`${shortName(machine)} calls itself ${shortName(n.reported)}.`);
     }
   }
   return { renames, oddNames: [...oddNames] };
 }
 
 function describeDifference({ status, error }, here, there) {
-  if (status === 'changed_here') return `Newer on ${here}`;
-  if (status === 'changed_there') return `Newer on ${there}`;
-  if (status === 'only_here') return `Not on ${there} yet`;
-  if (status === 'only_there') return `Not on ${here} yet`;
+  if (status === 'changed_here') return `Newer on ${shortName(here)}`;
+  if (status === 'changed_there') return `Newer on ${shortName(there)}`;
+  if (status === 'only_here') return `Not on ${shortName(there)} yet`;
+  if (status === 'only_there') return `Not on ${shortName(here)} yet`;
   if (status === 'both' || status === 'conflict') return 'Changed on both';
   return error?.message || 'Could not be compared';
 }
@@ -359,7 +359,7 @@ export function describePlan(plan, sum) {
     for (const { from, to } of copies) {
       for (const machine of from) receivers.set(machine, [...new Set([...(receivers.get(machine) || []), to])]);
     }
-    for (const [from, to] of receivers) lines.push(words(from, joinNames(to), to.length > 1));
+    for (const [from, to] of receivers) lines.push(words(shortName(from), joinNames(to), to.length > 1));
   }
   const of = (document) => plan.filter((c) => c.document === document);
   say(of('devices.toml'), (from, to) => `Every device paired with ${from} gets the same access to ${to}.`);
@@ -381,7 +381,7 @@ export function describePlan(plan, sum) {
 }
 
 export function describeRename(name, machine) {
-  return `${name} is renamed to ${machine}, its name in your list.`;
+  return `${shortName(name)} is renamed to ${shortName(machine)}, its name in your list.`;
 }
 
 /** The fleet.sync call that carries documents one way. */
@@ -412,7 +412,7 @@ export function readCopies(result) {
         const error = outcome?.error || { code: 'failed', message: message || 'It could not be copied.', machine };
         out.push({ ...failedCopy(document, from, on, error), partly: outcome?.status === 'partial' });
       } else if (outcome.warnings?.length) {
-        out.push({ title: `${documentTitle(document)} on ${on}`, hint: outcome.warnings.join(' ') });
+        out.push({ title: `${documentTitle(document)} on ${shortName(on)}`, hint: outcome.warnings.join(' ') });
       }
     }
   }
@@ -421,13 +421,13 @@ export function readCopies(result) {
     if (n.status === 'set') {
       const left = (n.conflicts || []).map((c) => c.project || c.old_path);
       out.push({
-        title: `${n.reported} is now called ${machine}`,
+        title: `${shortName(n.reported)} is now called ${shortName(machine)}`,
         hint: left.length ? `These still have the old name: ${joinNames(left)}.` : null,
       });
     } else if (n.source === 'host') {
       out.push({
         bad: true,
-        title: `${machine} is still called ${n.reported}`,
+        title: `${shortName(machine)} is still called ${shortName(n.reported)}`,
         error: n.error || { code: 'failed', message: n.detail || 'It could not be renamed.', machine },
       });
     }
@@ -609,7 +609,7 @@ export function describeTokenExpiry(token, nowMs = Date.now()) {
 /** What a token may do, unless it stands for a principal of its own and so says nothing new. */
 export function describeTokenRights(token) {
   if (token?.principal === 'owner') return 'may do everything';
-  return token?.principal && token.principal !== `token:${token.name}` ? `acts as ${token.principal}` : '';
+  return token?.principal && token.principal !== `token:${token.name}` ? `acts as ${shortName(token.principal)}` : '';
 }
 
 // ── History (audit.tail) ────────────────────────────────────────────────────────────────────

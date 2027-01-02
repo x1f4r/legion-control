@@ -764,6 +764,7 @@ a[data-entry-path] {
 .pins .tile strong:last-child { align-self: center; }
 
 .pins .tile-where {
+  min-width: 0;
   color: var(--dim);
   font-size: var(--text-sub);
   line-height: 1.35;

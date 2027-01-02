@@ -22,7 +22,7 @@ import {
 import { isAnswerLost } from '../lib/errors.js';
 import { isFileNotFoundError } from '../lib/path-change.js';
 import { isOn } from '../lib/fleet.js';
-import { formatBytes, formatRelativeTime, primaryDisk } from '../lib/format.js';
+import { formatBytes, formatRelativeTime, primaryDisk, shortName } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { mayWake } from '../lib/wake.js';
 import { useMenu } from './files-menu.js';
@@ -357,7 +357,7 @@ export function SendToSheet({
     ? `Download to this ${deviceNoun}`
     : dest === sourceMachine
       ? `${effectiveMode === 'move' ? 'Move' : 'Copy'} here`
-      : `${effectiveMode === 'move' ? 'Move' : 'Copy'} to ${dest}`;
+      : `${effectiveMode === 'move' ? 'Move' : 'Copy'} to ${shortName(dest)}`;
 
   function handleConfirm() {
     if (!dest || items.length === 0) return;
@@ -531,7 +531,7 @@ export function SendToSheet({
       ${lead}
       <span class="row-pair name-pair">
         <span class="body">
-          <span class="title">${name}</span>
+          <${FileNameSingle} className="title fn-title" name=${name} lines=${2} />
           ${sub ? html`<span class="sub">${sub}</span>` : null}
         </span>
         ${fact ? html`<span class="row-fact">${fact}</span>` : null}
@@ -563,14 +563,14 @@ export function SendToSheet({
   }
 
   return html`
-    <${Sheet} entry=${false} className="files-sheet" title=${picking ? `Folder on ${dest}` : title} step=${picking ? 'folder' : ''}
+    <${Sheet} entry=${false} className="files-sheet" title=${picking ? `Folder on ${shortName(dest)}` : title} step=${picking ? 'folder' : ''}
       onBack=${() => setPickingFolder(false)} onClose=${onClose}>
       ${picking
         ? html`
             ${folderRows(pinnedDirsForDest.map((p) => ({ path: p.path, name: p.label || baseFileName(p.path) })))}
             ${recentDirsForDest.length > 0
               ? html`
-                  <p class="label">Last used on ${dest}</p>
+                  <p class="label">Last used on ${shortName(dest)}</p>
                   ${folderRows(recentDirsForDest.map((path) => ({ path, name: folderDisplayName(path, { technical }) })))}
                 `
               : null}
@@ -635,7 +635,7 @@ export function SendToSheet({
             </div>
           `
         : html`
-            <p class="sheet-sub">${allSizesKnown ? `${formatBytes(totalBytes)} from ${sourceMachine}` : `From ${sourceMachine}`}</p>
+            <p class="sheet-sub">${allSizesKnown ? `${formatBytes(totalBytes)} from ${shortName(sourceMachine)}` : `From ${shortName(sourceMachine)}`}</p>
             ${!isDeviceDest && canMove
               ? html`
                   <${Choices}
@@ -663,7 +663,7 @@ export function SendToSheet({
                         <div key=${m.name} class="row off">
                           <span class="dot off" aria-hidden="true"></span>
                           <span class="body">
-                            <span class="title">${m.name}</span>
+                            <${FileNameSingle} className="title fn-title" name=${m.name} lines=${2} />
                             <span class="sub" role="status">${waking ? 'Waking…' : m.unanswered ? 'Not reachable' : m.asking ? 'Checking' : 'Off'}</span>
                           </span>
                           ${onEnsureAwake && mayWake(m, allowedSet) && !waking
@@ -694,7 +694,7 @@ export function SendToSheet({
 
             ${dest && !isDeviceDest
               ? html`
-                  <p class="label">Folder on ${dest}</p>
+                  <p class="label">Folder on ${shortName(dest)}</p>
                   <div class="list">
                     <button
                       type="button"
@@ -723,7 +723,7 @@ export function SendToSheet({
                 disabled=${!dest || isDestOff}
                 onClick=${handleConfirm}
               >
-                ${confirmLabel}
+                <span>${confirmLabel}</span>
               </button>
             </div>
           `}
@@ -845,7 +845,7 @@ export function ItemSheet({
       <p class="sheet-sub">
         ${facts}
         ${showWhere && !technical && machine && where
-          ? html`<span class="sheet-where">${machine}, ${formatPathForDisplay(where)}</span>`
+          ? html`<span class="sheet-where">${shortName(machine)}, ${formatPathForDisplay(where)}</span>`
           : null}
       </p>
       ${technical
@@ -994,7 +994,7 @@ export function GoToFolderSheet({ machine, path, onGo, onClose }) {
         if (target.trim()) onGo(target.trim());
       }}>
         <label class="field">
-          <span>Folder path on ${machine}</span>
+          <span>Folder path on ${shortName(machine)}</span>
           <input ref=${field} class="input plain" type="text" value=${target}
             onInput=${(e) => setTarget(e.target.value)}
             autocomplete="off" autocapitalize="off" spellcheck=${false} />
@@ -1365,7 +1365,7 @@ export function SyncAddMachineSheet({ syncFolder, localNode, machines, link, onC
                 </select>
               </label>
               <label class="field">
-                <span>Folder path on ${machine}</span>
+                <span>Folder path on ${shortName(machine)}</span>
                 <input
                   class="input plain"
                   type="text"
@@ -1379,7 +1379,7 @@ export function SyncAddMachineSheet({ syncFolder, localNode, machines, link, onC
               <div class="actions">
                 ${cancel}
                 <button type="submit" class="btn primary" disabled=${busy} aria-busy=${busy ? 'true' : undefined}>
-                  Add ${machine}
+                  <span>Add ${shortName(machine)}</span>
                 </button>
               </div>
             </form>

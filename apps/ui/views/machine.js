@@ -10,6 +10,7 @@ import { OverviewTab } from './machine-overview.js';
 import { ProjectsTab } from './projects.js';
 import { ServicesTab } from './services.js';
 import { callWithTimeout, DETAIL_TIMEOUT_MS } from '../lib/fleet.js';
+import { shortName } from '../lib/format.js';
 import { MACHINE_TABS, routeHref } from '../lib/route.js';
 
 export const TAB_LABELS = {
@@ -189,7 +190,7 @@ function MachineActivityTab({
         hrefForJob=${(job) =>
           routeHref({ section: 'machines', machine: machine.name, tab: 'activity', jobId: job.id })}
         onStopJob=${handleStop}
-        emptyText=${`Nothing has run on ${machine.name} yet.`}
+        emptyText=${`Nothing has run on ${shortName(machine.name)} yet.`}
         from=${machine.name}
       />`}
       ${truncated ? html`<p class="section-note">The latest ${jobs.length}. Older ones are under Activity.</p>` : null}

@@ -3,6 +3,7 @@
 import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { leaveScreenFor } from '../../lib/history.js';
 import { joinNames, makeSure, nameFoundProjects, readFrom, SEARCH_MS } from '../../lib/manage.js';
+import { LONG_LINE, shortName } from '../../lib/format.js';
 import { routeHref } from '../../lib/route.js';
 import { UnreadNotice } from '../common.js';
 import { Outcome } from '../connection-parts.js';
@@ -107,8 +108,8 @@ export function AddProjectScreen(props) {
   }
   function remove(project) {
     onRequestConfirm({
-      title: `Forget ${project.name} on ${machine}?`,
-      doing: `Forgetting ${project.name} on ${machine}`,
+      title: `Forget ${shortName(project.name)} on ${shortName(machine)}?`,
+      doing: `Forgetting ${shortName(project.name)} on ${shortName(machine)}`,
       summary: 'Its files stay where they are.',
       confirmLabel: 'Forget',
       onConfirm: () =>
@@ -152,7 +153,7 @@ export function AddProjectScreen(props) {
                     <div key=${p.path} class="row">
                       <span class="body">
                         <${FileNameSingle} className="title fn-title" name=${p.name} lines=${2} />
-                        <span class="sub"><bdi>${p.path}</bdi></span>
+                        <span class="sub"><bdi title=${p.path}>${shortName(p.path, LONG_LINE)}</bdi></span>
                       </span>
                       ${mayAdd
                         ? html`<button type="button" class="btn small" disabled=${looking || adding !== null} aria-busy=${adding === p.path ? 'true' : undefined} aria-label=${`Add ${p.name}`} onClick=${() => add([p])}>
@@ -185,7 +186,7 @@ export function AddProjectScreen(props) {
                   <div key=${p.name} class="row">
                     <span class="body">
                       <${FileNameSingle} className="title fn-title" name=${p.name} lines=${2} />
-                      <span class="sub"><bdi>${p.path}</bdi></span>
+                      <span class="sub"><bdi title=${p.path}>${shortName(p.path, LONG_LINE)}</bdi></span>
                     </span>
                     ${mayUse(props, machine, 'proj.remove')
                       ? html`<button type="button" class="btn small" disabled=${Boolean(changing(machine, `project ${p.name}`))} aria-label=${`Forget ${p.name}`} onClick=${() => remove(p)}>Forget</button>`
@@ -221,7 +222,7 @@ function CloneForm({ machine: first, places, link, projects, onClose, onStarted 
     list.some((p) => p.name === name && (p.path || p.elsewhere?.length !== 0)) ? `${machine} already has a project called ${name}` : null;
   const clash = clashIn(projects(machine));
   return html`
-    <${FormSheet} title="Clone a project" doing=${`Cloning ${name} on ${machine}`} submit="Clone" quiet=${true}
+    <${FormSheet} title="Clone a project" doing=${`Cloning ${shortName(name)} on ${shortName(machine)}`} submit="Clone" quiet=${true}
       ready=${Boolean(repo.trim() && name && !clash)} onClose=${onClose} onDone=${() => onStarted(machine)}
       onSubmit=${() =>
         cloneProject({

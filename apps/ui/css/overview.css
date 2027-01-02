@@ -330,6 +330,7 @@
 
 /* What the machine cannot say, as the last fact about it. */
 .ov-unreported {
+  flex-wrap: wrap;
   width: 100%;
   min-height: var(--tap);
   padding: 6px var(--row-px);
@@ -342,8 +343,7 @@
 
 .ov-unreported-words {
   flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
+  min-width: min-content;
   color: var(--text);
 }
 
@@ -488,7 +488,7 @@
 
 .ov-facts {
   display: grid;
-  grid-template-columns: fit-content(50%) minmax(0, 1fr);
+  grid-template-columns: fit-content(60%) minmax(0, 1fr);
   gap: 8px 12px;
   margin: 0;
   padding: 6px var(--row-px);
@@ -496,7 +496,6 @@
 
 .ov-facts dt {
   min-width: var(--facts-term);
-  overflow-wrap: anywhere;
   color: var(--dim);
 }
 

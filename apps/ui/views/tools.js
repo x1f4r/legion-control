@@ -759,7 +759,7 @@ export function ToolsView({
                           >
                             <span class="body">
                               <span class="title mono">
-                                <span>${tool.name}</span>
+                                <span title=${tool.name}>${tool.name}</span>
                                 <span class=${`chip fx ${tool.effect}`}>${tool.effect}</span>
                               </span>
                               <span class="sub">

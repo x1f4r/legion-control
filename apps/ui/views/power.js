@@ -5,7 +5,7 @@ import { Icon } from '../icons.js';
 import { powerChoices } from '../lib/actions.js';
 import { machineRefused } from '../lib/activity.js';
 import { ACTION_TIMEOUT_MS, callWithTimeout } from '../lib/fleet.js';
-import { formatBusyReasonLines } from '../lib/format.js';
+import { formatBusyReasonLines, shortName } from '../lib/format.js';
 import { formatPendingPower } from '../lib/machine-monitor.js';
 import { describePowerConfirm } from '../lib/schema.js';
 import { keepState } from './kept.js';
@@ -76,7 +76,8 @@ export function powerRequest({ machine, choice, link, onDone }) {
 }
 
 /** "tower restarts in 3 s", for the moment after an action was accepted. */
-export function pendingSentence(name, result) {
+export function pendingSentence(machine, result) {
+  const name = shortName(machine);
   const verb = PENDING_VERBS[result?.action];
   if (!verb) return `Sent to ${name}`;
   const into = result.into ? ` into ${result.into}` : '';

@@ -588,7 +588,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
                         runAction(b.action);
                       }}
                     >
-                      ${b.label}
+                      <span>${b.label}</span>
                     </button>
                   `,
                 )}
@@ -679,7 +679,7 @@ function MachinePicker({ rows, selected, settled, loading, deviceNoun, onPick, o
                 label: html`
                   <span class="share-machine-lead" aria-hidden="true"><span class=${`share-machine-dot ${dot}`}></span></span>
                   <span class="share-machine-text">
-                    <span class="share-machine-name">${row.name}</span>
+                    <${FileNameSingle} className="share-machine-name" name=${row.name} lines=${2} />
                     ${/* The dot says on and off. */ row.status === 'on' || row.status === 'off'
                       ? null
                       : html`<span class="share-machine-sub">${sub}</span>`}

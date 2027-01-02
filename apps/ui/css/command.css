@@ -47,7 +47,7 @@
 /* A result shown as names and values; nested values indent. */
 .kv {
   display: grid;
-  grid-template-columns: fit-content(50%) minmax(0, 1fr);
+  grid-template-columns: fit-content(60%) minmax(0, 1fr);
   gap: 6px 16px;
   margin: 0;
   padding: 13px 14px;
@@ -59,7 +59,6 @@
   color: var(--dim);
   font-family: var(--mono);
   font-size: var(--text-sub);
-  overflow-wrap: break-word;
 }
 
 .kv dd {

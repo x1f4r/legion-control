@@ -1,8 +1,10 @@
 // Your tools: commands saved under a name, which every door of Legion can then run.
 
 import { html, useRef, useState } from '../../vendor/preact-htm.js';
+import { shortName } from '../../lib/format.js';
 import { buildToolDefinition, makeSure, parseAsks, readFrom, toCommandLine, toolDisplayName, toToolName } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
+import { FileNameSingle } from '../file-name.js';
 import { change, useChanges } from '../kept.js';
 import { ToolDetail } from '../tools.js';
 import { ChoiceList, FormSheet, Gaps, mayUse, namesNow, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
@@ -97,13 +99,13 @@ export function CustomToolsScreen(props) {
       ${groups.map(
         ({ machine, tools, broken }) => html`
           <section key=${machine}>
-            <h2 class="label">${machine}</h2>
+            <h2 class="label"><${FileNameSingle} name=${machine} lines=${2} /></h2>
             <div class="list">
               ${tools.map(
                 (t) => html`
                   <button key=${t.name} type="button" class=${isChanging(machine, t.name) || opening === `${machine}:${t.name}` ? 'row off' : 'row'} aria-busy=${opening === `${machine}:${t.name}` ? 'true' : undefined} disabled=${isChanging(machine, t.name)} onClick=${() => open(machine, t)}>
                     <span class="body">
-                      <span class="title">${technical ? t.name : toolDisplayName(t.name)}</span>
+                      <${FileNameSingle} className="title fn-title" name=${technical ? t.name : toolDisplayName(t.name)} lines=${2} />
                       <span class="sub wrap">${t.description}</span>
                     </span>
                   </button>
@@ -140,7 +142,7 @@ export function CustomToolsScreen(props) {
 
       ${running
         ? html`
-            <${Sheet} title=${technical ? running.tool.name : toolDisplayName(running.tool.name)} onClose=${() => working || setRunning(null)} className="manage-sheet" isForm=${true}>
+            <${Sheet} title=${shortName(technical ? running.tool.name : toolDisplayName(running.tool.name))} onClose=${() => working || setRunning(null)} className="manage-sheet" isForm=${true}>
               ${running.spec
                 ? html`<${ToolDetail} tool=${running.spec} allowed=${mayUse(props, running.machine, running.tool.name)}
                     initialTarget=${running.machine} hideTargetPicker=${true} nodeInfo=${nodeInfo} machines=${machines}
@@ -167,11 +169,11 @@ export function CustomToolsScreen(props) {
             onRemove=${editing.shown && mayUse(props, editing.machine, 'ext.remove')
               ? () =>
                   onRequestConfirm({
-                    title: `Remove ${toolDisplayName(editing.shown.name)}?`,
-                    doing: `Removing ${toolDisplayName(editing.shown.name)} from ${editing.machine}`,
+                    title: `Remove ${shortName(toolDisplayName(editing.shown.name))}?`,
+                    doing: `Removing ${shortName(toolDisplayName(editing.shown.name))} from ${shortName(editing.machine)}`,
                     summary: machines.length > 1
-                      ? `It is gone from ${editing.machine}. A copy on another machine stays, and comes back when settings are shared.`
-                      : `It is gone from ${editing.machine}.`,
+                      ? `It is gone from ${shortName(editing.machine)}. A copy on another machine stays, and comes back when settings are shared.`
+                      : `It is gone from ${shortName(editing.machine)}.`,
                     confirmLabel: 'Remove',
                     async onConfirm() {
                       const { machine, shown: { name } } = editing;
@@ -207,8 +209,8 @@ function ToolForm({ machine: first, shown, places, taken, link, locked, onClose,
   const values = parseAsks(asks);
   return html`
     <${FormSheet}
-      title=${shown ? `${toolDisplayName(shown.name)} on ${machine}` : 'New tool'}
-      doing=${`Saving ${toolDisplayName(name)} on ${machine}`}
+      title=${shown ? `${shortName(toolDisplayName(shown.name))} on ${shortName(machine)}` : 'New tool'}
+      doing=${`Saving ${shortName(toolDisplayName(name))} on ${shortName(machine)}`}
       submit="Save"
       ready=${Boolean(name && description.trim() && command.trim() && !clash)}
       locked=${locked}

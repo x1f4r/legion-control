@@ -688,6 +688,72 @@ browserTest('the head of a machine keeps the end of a long name on the smallest 
   }
 });
 
+browserTest('a name of 200 characters widens no screen and leaves room for the rest', { timeout: 90_000 }, async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  const name = `${'a_very_long_machine_name_'.repeat(8)}tower`.slice(-200);
+  try {
+    for (const [viewport, screens] of [
+      [{ width: 320, height: 568 }, ['settings/checkup', 'settings/sync', 'settings/agents', `settings/connections/node/${name}`, `machines/${name}`]],
+      [{ width: 834, height: 1112 }, ['activity', 'settings/checkup']],
+    ]) {
+      const page = await browser.newPage({ viewport });
+      tracker.attach(page);
+      await page.addInitScript(() => localStorage.setItem('legion.settings.v1', JSON.stringify({ textSize: 'large' })));
+      await page.route('**/link/mock*.js', async (route) => {
+        const body = await (await route.fetch()).text();
+        await route.fulfill({ contentType: 'text/javascript', body: body.replace(/(?<![\w./-])tower(?![\w.-])/g, name) });
+      });
+      for (const screen of screens) {
+        tracker.setStep(`${screen.split('/').slice(0, 3).join('/').slice(0, 40)} at ${viewport.width}`);
+        await page.goto(`${server.url}/?mock=fleet&at=${screens.indexOf(screen)}#/${screen}`);
+        await page.locator('.row, .facts').first().waitFor();
+        await page.waitForFunction(() => !document.querySelector('.manage-wait, .loading') && /tower/.test(document.body.innerText));
+        await waitForLayoutSettled(page, 2);
+        const wide = await page.evaluate(() =>
+          [document.documentElement, ...document.querySelectorAll('.scroll-container, .settings-pane, .split-body')]
+            .filter((el) => el.scrollWidth > el.clientWidth + 1)
+            .map((el) => `${el.className || el.tagName} ${el.scrollWidth} > ${el.clientWidth}`),
+        );
+        assert.deepEqual(wide, []);
+        // No row or heading is the whole name.
+        const tall = await page.evaluate(() =>
+          [...document.querySelectorAll('h1, h2, .row .title, .row .sub:not(.wrap)')]
+            .filter((el) => el.getClientRects().length && el.getBoundingClientRect().height > 5.5 * parseFloat(getComputedStyle(el).lineHeight))
+            .map((el) => el.textContent.slice(0, 60)),
+        );
+        assert.deepEqual(tall, []);
+      }
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
+browserTest('with text twice as large a fact stands below its name, in whole words', async () => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 320, height: 568 } });
+    await page.goto(`${server.url}/?mock=fleet#/settings/connections/node/pi`);
+    await page.locator('.facts').first().waitFor();
+    const below = () =>
+      page.locator('.facts > div').evaluateAll((rows) =>
+        rows.map((row) => row.querySelector('dd').getBoundingClientRect().top >= row.querySelector('dt').getBoundingClientRect().bottom));
+    assert.ok((await below()).every((is) => !is));
+    await page.evaluate(() => {
+      const root = document.documentElement;
+      for (const size of ['--text-base', '--text-sub']) root.style.setProperty(size, `${2 * parseFloat(getComputedStyle(root).getPropertyValue(size))}px`);
+    });
+    assert.ok((await below()).every(Boolean));
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
 browserTest('a keyboard covers no field that is typed in, upright or on the side', { timeout: 60_000 }, async () => {
   const server = await startStaticUiServer();
   const browser = await launchBrowser();

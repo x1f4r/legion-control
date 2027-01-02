@@ -4,7 +4,9 @@
 import { html, useEffect, useState } from '../../vendor/preact-htm.js';
 import { plainErrorMessage } from '../../lib/errors.js';
 import { agreedSends, describePlan, describeRename, failedCopy, joinNames, planRow, planSync, readCopies, readFrom, settleCopies, summarizeSync, syncArgs } from '../../lib/manage.js';
+import { shortName } from '../../lib/format.js';
 import { Notice, Sheet, UnreadNotice } from '../common.js';
+import { FileNameSingle } from '../file-name.js';
 import { Lines, Outcome } from '../connection-parts.js';
 import { keepState, readAgain, say } from '../kept.js';
 import { Gaps, Headline, Waiting } from './parts.js';
@@ -115,7 +117,8 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
     return onRequestConfirm({ title, doing: 'Sharing settings', summary: html`<${Lines} of=${lines} />`, confirmLabel: label, danger: false, onConfirm: work });
   }
   function settle(machine, row) {
-    const title = `${ROW_LABELS[row.move]} ${row.title.toLowerCase()}${row.move === 'send' ? ` to ${machine}` : row.move === 'get' ? ` from ${machine}` : ''}?`;
+    const other = shortName(machine);
+    const title = `${ROW_LABELS[row.move]} ${shortName(row.title.toLowerCase())}${row.move === 'send' ? ` to ${other}` : row.move === 'get' ? ` from ${other}` : ''}?`;
     ask(`${machine}:${row.document}`, title, ROW_LABELS[row.move], planRow(sum, machine, row));
   }
   function keep({ machine, row }, move) {
@@ -177,7 +180,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
       ${(sum?.machines || []).map(
         ({ machine, rows }) => html`
           <section key=${machine}>
-            <h2 class="label">${sum.here} and ${machine}</h2>
+            <h2 class="label">${joinNames([sum.here, machine])}</h2>
             <div class="list">
               ${rows.map((row) => {
                 const id = `${machine}:${row.document}`;
@@ -185,7 +188,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
                 return html`
                   <div key=${id} class="row">
                     <span class="body">
-                      <span class="title">${row.title}</span>
+                      <${FileNameSingle} className="title fn-title" name=${row.title} lines=${2} />
                       <span class="sub wrap">${row.text}</span>
                     </span>
                     ${maySettle && row.move !== 'failed'
@@ -211,7 +214,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
             ${off.length ? html`<p>${joinNames(off)} ${off.length === 1 ? 'is' : 'are'} off.</p>` : null}
             ${sum.slow.length ? html`<p>${joinNames(sum.slow)} did not answer in time.</p>` : null}
             ${sum.oddNames.map((line) => html`<p key=${line}>${line}</p>`)}
-            ${sum.same.length && open + broken > 0 ? html`<p>${joinNames(sum.same)} ${sum.same.length === 1 ? 'has' : 'have'} the same settings as ${sum.here}.</p>` : null}
+            ${sum.same.length && open + broken > 0 ? html`<p>${joinNames(sum.same)} ${sum.same.length === 1 ? 'has' : 'have'} the same settings as ${shortName(sum.here)}.</p>` : null}
           <//>`
         : null}
 
@@ -219,15 +222,15 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
         ? html`
             <${Sheet} title=${`Which ${choice.row.title.toLowerCase()}?`} onClose=${() => setChoosing(null)} className="manage-sheet">
               <p>
-                Changed on ${sum.here} and on ${choice.machine}. The other copy is replaced and kept as a backup.
+                Changed on ${shortName(sum.here)} and on ${shortName(choice.machine)}. The other copy is replaced and kept as a backup.
                 ${choice.row.document === 'policy.toml' ? ' Both then follow the roles you keep.' : ''}
                 ${choice.row.document === 'policy.toml' && hasOpenDevices(choice.machine) ? ' A device that only the other one knows loses its access there until you share the paired devices.' : ''}
-                ${sum.renames[choice.machine] ? ` If you keep ${sum.here}, ${describeRename(sum.renames[choice.machine], choice.machine)}` : ''}
+                ${sum.renames[choice.machine] ? ` If you keep ${shortName(sum.here)}, ${describeRename(sum.renames[choice.machine], choice.machine)}` : ''}
               </p>
               <div class="actions">
                 ${[['send', sum.here], ['get', choice.machine]].map(
                   ([move, from]) => html`
-                    <button key=${move} type="button" class="btn" disabled=${busy !== null && busy !== 'look'} onClick=${() => keep(choice, move)}>Keep ${from}</button>
+                    <button key=${move} type="button" class="btn" disabled=${busy !== null && busy !== 'look'} onClick=${() => keep(choice, move)}><span>Keep ${shortName(from)}</span></button>
                   `,
                 )}
               </div>

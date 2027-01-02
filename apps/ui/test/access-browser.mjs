@@ -152,6 +152,13 @@ accessTest('a second Enter on a page that just opened changes nothing', PHONE, a
   await page.waitForFunction(() => document.activeElement.matches('main'));
 });
 
+accessTest('the time an invite has left stands beside its name', PHONE, async (page, open) => {
+  await open('#/settings/connections', 'fleet,requests');
+  const row = page.locator('.value-row', { hasText: 'Invite, ' });
+  const [name, time] = await Promise.all(['.title', '.value'].map((part) => row.locator(part).boundingBox()));
+  assert.ok(time.y < name.y + name.height, 'the time is below the name');
+});
+
 accessTest('moving the focused file hands the focus to its neighbour', DESK, async (page, open) => {
   await open('#/files/tower/~');
   const file = page.locator('a[data-entry-path="/home/me/notes.txt"]');

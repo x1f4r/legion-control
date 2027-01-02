@@ -6,6 +6,7 @@ import { Choices, CopyButton, Loading, Notice, QrCode, UnreadNotice } from './co
 import { Facts, LIST_HREF, Outcome, OwnerSwitch, RoleChoice } from './connection-parts.js';
 import { keepState, say, sayLate } from './kept.js';
 import { describeRolePlain } from '../lib/activity.js';
+import { shortName } from '../lib/format.js';
 import { joinNames, makeSure, readFrom } from '../lib/manage.js';
 import { MAX_QR_BYTES } from '../lib/qr.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
@@ -479,7 +480,7 @@ export function InvitePage({
     }
   }
 
-  const where = targetNode || 'this machine';
+  const where = shortName(targetNode) || 'this machine';
   const rolesRefused = Boolean(roleProp && rolesStatus === 'refused' && roleOptions.length === 0);
 
   if (pairedDelivery) {

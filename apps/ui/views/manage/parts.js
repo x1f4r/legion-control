@@ -155,7 +155,7 @@ export function Gaps({ machines, reads, pending = [], onRetry = null, children =
     ${cutOff && hasNothing ? html`<${CutOff} />` : null}
     ${failed.map(
       ({ machines: names, error }) =>
-        html`<${UnreadNotice} key=${names.join()} error=${{ ...error, machine: joinNames(names) }} onRetry=${() => onRetry?.(names)} />`,
+        html`<${UnreadNotice} key=${names.join()} error=${{ ...error, machine: names }} onRetry=${() => onRetry?.(names)} />`,
     )}
     ${lines.length || waitsFor.length || children
       ? html`

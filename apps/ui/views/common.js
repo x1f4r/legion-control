@@ -7,13 +7,14 @@ import { machineRefused } from '../lib/activity.js';
 import { formatErrorForDisplay } from '../lib/errors.js';
 import { isSilence } from '../lib/fleet.js';
 import { openDialog } from '../lib/history.js';
-import { clampPct, cleanOutput, formatElapsed, formatRelativeTime, meterLevel, tokenizeCode } from '../lib/format.js';
+import { clampPct, cleanOutput, formatElapsed, formatRelativeTime, meterLevel, shortName, tokenizeCode } from '../lib/format.js';
 import { classifyRowSwipe } from '../lib/gestures.js';
 import { qrSvgData } from '../lib/qr.js';
 import { buildTraceGeometry, TRACE_WINDOW_MS } from '../lib/machine-monitor.js';
 import { classifyResult, fanOutEntries, isFanOut } from '../lib/result.js';
 import { routeHref } from '../lib/route.js';
 import { cancelWork, waitingWork, watchWork } from '../lib/wake.js';
+import { FileNameSingle } from './file-name.js';
 import { say } from './kept.js';
 
 // Renders text with single-backtick spans turned into inline <code> elements (text nodes only).
@@ -246,8 +247,8 @@ export function Empty({ title = null, icon = null, children = null, action = nul
               ${actions.map(({ label, href, onClick, primary }) => {
                 const look = primary ? 'btn primary' : 'btn';
                 return href
-                  ? html`<a key=${label} class=${look} href=${href} onClick=${onClick}>${label}</a>`
-                  : html`<button key=${label} type="button" class=${look} onClick=${onClick}>${label}</button>`;
+                  ? html`<a key=${label} class=${look} href=${href} onClick=${onClick}><span>${label}</span></a>`
+                  : html`<button key=${label} type="button" class=${look} onClick=${onClick}><span>${label}</span></button>`;
               })}
             </div>
           `
@@ -258,7 +259,8 @@ export function Empty({ title = null, icon = null, children = null, action = nul
 
 /** What stands in for anything of a machine that does not answer: why, and how to change that. */
 export function MachineAway({ machine, allowedSet, wakePending, technical = false, onEnsureAwake }) {
-  const { name, canWake } = machine;
+  const { canWake } = machine;
+  const name = shortName(machine.name);
   if (useCutOff()) return html`<${CutOff} />`;
   if (machine.status === 'asking' || machine.asking) {
     if (machine.unanswered) return html`<${Empty} title=${`Can't reach ${name} right now.`} />`;
@@ -275,11 +277,11 @@ export function MachineAway({ machine, allowedSet, wakePending, technical = fals
   const ago = machine.lastSeenAt ? formatRelativeTime(machine.lastSeenAt) : '';
   const last = ago && ago !== 'just now' ? `Last on ${ago}.` : null;
   if (!canWake) {
-    const setUp = { label: 'Set up waking', href: routeHref({ section: 'actions', action: 'add-machine', item: name }) };
+    const setUp = { label: 'Set up waking', href: routeHref({ section: 'actions', action: 'add-machine', item: machine.name }) };
     const canAdd = allowedSet?.has('fleet.add');
     return html`
       <${Empty} title=${title} action=${canAdd && allowedSet.has('config.read') && !machine.byHand && setUp}>
-        ${last} Waking it from here is not set up.${canAdd && machine.byHand ? ` Its wake address has to be added by hand, in fleet.toml on ${machine.byHand}.` : ''}
+        ${last} Waking it from here is not set up.${canAdd && machine.byHand ? ` Its wake address has to be added by hand, in fleet.toml on ${shortName(machine.byHand)}.` : ''}
       <//>
     `;
   }
@@ -958,7 +960,8 @@ export function callOffWork(key, form) {
  */
 export function WakeSheet({ sheet, onConfirm, onRetry, onStop, onDismiss }) {
   if (!sheet) return null;
-  const { machineName, phase, elapsedS, error, continueText } = sheet;
+  const { phase, elapsedS, error, continueText } = sheet;
+  const machineName = shortName(sheet.machineName);
 
   if (phase === 'waking') {
     return html`
@@ -1072,7 +1075,7 @@ export function ResultView({ value, title = 'Result' }) {
           ? fanOutEntries(value).map(
               (entry) => html`
                 <div key=${entry.machine}>
-                  <h2 class="label">${entry.machine}</h2>
+                  <h2 class="label"><${FileNameSingle} name=${entry.machine} lines=${2} /></h2>
                   ${entry.ok
                     ? html`<div class="list"><${ResultNode} node=${classifyResult(entry.value)} /></div>`
                     : html`<${Notice} error=${entry.error} />`}

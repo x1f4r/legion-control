@@ -1,6 +1,6 @@
 // Pure JSON Schema form helpers and tool catalog grouping.
 
-import { firstSentence, formatBusyReasonLines, osLabel } from './format.js';
+import { firstSentence, formatBusyReasonLines, osLabel, shortName } from './format.js';
 
 function baseType(prop) {
   if (!prop || typeof prop !== 'object') return 'json';
@@ -377,7 +377,8 @@ export function describeRoleAccess(whoami, tools) {
 }
 
 export function describePowerConfirm(toolName, target, args = {}, runningJobs = [], busyReasons = []) {
-  const machine = args?.machine || target || 'this machine';
+  const on = shortName(target);
+  const machine = shortName(args?.machine || target || 'this machine');
   const jobs = Array.isArray(runningJobs) ? runningJobs : [];
   const reasonLines = formatBusyReasonLines(busyReasons);
 
@@ -392,33 +393,33 @@ export function describePowerConfirm(toolName, target, args = {}, runningJobs = 
     case 'power.restart':
       return args?.into
         ? {
-            title: `Restart ${target} into ${osLabel(args.into)}?`,
-            doing: `Restarting ${target} into ${osLabel(args.into)}`,
+            title: `Restart ${on} into ${osLabel(args.into)}?`,
+            doing: `Restarting ${on} into ${osLabel(args.into)}`,
             confirmLabel: `Restart into ${osLabel(args.into)}`,
-            buttonLabel: `Restart ${target}`,
+            buttonLabel: `Restart ${on}`,
             summary: interruptionSummary(),
           }
         : {
-            title: `Restart ${target} now?`,
-            doing: `Restarting ${target}`,
-            confirmLabel: args?.force ? 'Force restart' : `Restart ${target}`,
-            buttonLabel: `Restart ${target}`,
+            title: `Restart ${on} now?`,
+            doing: `Restarting ${on}`,
+            confirmLabel: args?.force ? 'Force restart' : `Restart ${on}`,
+            buttonLabel: `Restart ${on}`,
             summary: interruptionSummary(),
           };
     case 'power.shutdown':
       return {
-        title: `Shut down ${target} now?`,
-        doing: `Shutting down ${target}`,
-        confirmLabel: args?.force ? 'Force shut down' : `Shut down ${target}`,
-        buttonLabel: `Shut down ${target}`,
+        title: `Shut down ${on} now?`,
+        doing: `Shutting down ${on}`,
+        confirmLabel: args?.force ? 'Force shut down' : `Shut down ${on}`,
+        buttonLabel: `Shut down ${on}`,
         summary: interruptionSummary(),
       };
     case 'power.sleep':
       return {
-        title: `Put ${target} to sleep now?`,
-        doing: `Putting ${target} to sleep`,
+        title: `Put ${on} to sleep now?`,
+        doing: `Putting ${on} to sleep`,
         confirmLabel: args?.force ? 'Force sleep' : 'Sleep',
-        buttonLabel: `Sleep ${target}`,
+        buttonLabel: `Sleep ${on}`,
         summary: interruptionSummary(),
       };
     case 'power.wake':
@@ -439,19 +440,19 @@ export function describePowerConfirm(toolName, target, args = {}, runningJobs = 
       };
     case 'power.cancel':
       return {
-        title: `Cancel pending power action on ${target}?`,
-        doing: `Cancelling the power action on ${target}`,
+        title: `Cancel pending power action on ${on}?`,
+        doing: `Cancelling the power action on ${on}`,
         confirmLabel: 'Cancel action',
         buttonLabel: 'Cancel pending action',
-        summary: `Stops any sleep, restart, or shutdown scheduled on ${target}.`,
+        summary: `Stops any sleep, restart, or shutdown scheduled on ${on}.`,
       };
     default:
       return {
-        title: `Run ${toolName} on ${target}?`,
-        doing: `Running ${toolName} on ${target}`,
+        title: `Run ${toolName} on ${on}?`,
+        doing: `Running ${toolName} on ${on}`,
         confirmLabel: `Run ${toolName}`,
         buttonLabel: `Run ${toolName}`,
-        summary: `This action will run on ${target}.`,
+        summary: `This action will run on ${on}.`,
       };
   }
 }
