@@ -2,7 +2,7 @@
 
 import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { leaveScreenFor } from '../../lib/history.js';
-import { joinNames, makeSure, nameFoundProjects, readFrom } from '../../lib/manage.js';
+import { joinNames, makeSure, nameFoundProjects, readFrom, SEARCH_MS } from '../../lib/manage.js';
 import { routeHref } from '../../lib/route.js';
 import { UnreadNotice } from '../common.js';
 import { Outcome } from '../connection-parts.js';
@@ -51,7 +51,7 @@ export function AddProjectScreen(props) {
     setError(null);
     setLooking(true);
     try {
-      const { value } = await readFrom(capsStore, machine, 'proj.discover', { root: where.trim() || '~' });
+      const { value } = await readFrom(capsStore, machine, 'proj.discover', { root: where.trim() || '~' }, { ms: SEARCH_MS });
       if (mine !== turn.current) return;
       setFound(value);
       setUnseen(null);
@@ -215,14 +215,15 @@ function CloneForm({ machine: first, places, link, read, reload, onClose, onStar
   }, []);
   const clean = (text) => text.replace(/[^\w.-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '');
   // Adding a name that is known would change where that project comes from, so nothing is cloned
-  // before the machine has said which ones it knows.
+  // before the machine has said which ones it knows. One that is on no machine, after a clone from a
+  // wrong address, takes the right one.
   const { value: list, error: unread } = read(machine) || {};
   useEffect(() => {
     if (unread) reload([machine]);
   }, [machine]);
   const clash = unread
     ? `${machine} did not say which names it already has`
-    : (list?.projects || []).some((p) => p.name === name)
+    : (list?.projects || []).some((p) => p.name === name && (p.path || p.elsewhere?.length !== 0))
       ? `${machine} already has a project called ${name}`
       : null;
   return html`

@@ -422,6 +422,12 @@ manageTest('a clone goes on in the Projects of its machine, with a way to stop i
   });
   await letAnswer(page);
   await page.locator('.toast-banner.error', { hasText: 'Cloning atlas-maps did not work.' }).waitFor();
+  // A wrong address can be put right under the same name.
+  await go(page, '#/actions/add-project/tower');
+  await button('Clone from an address').click();
+  await sheet.getByLabel('Address').fill('https://git.example/you/atlas-maps.git');
+  await sheet.getByText('~/projects/atlas-maps').waitFor();
+  assert.ok(await button('Clone', sheet).isEnabled());
 });
 
 manageTest('an update goes on while the person looks elsewhere', {}, async ({ page, open, button }) => {
