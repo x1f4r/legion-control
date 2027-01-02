@@ -289,8 +289,9 @@ export function formatErrorForDisplay({
   technical = false,
   deviceNoun = 'device',
 } = {}) {
-  // When nobody knows whether it was done, nothing says that it was not.
-  if (error?.unsure) return { heading: error.message, detail: null, machinePrefix: '', canRepair: false };
+  // When nobody knows whether it was done, nothing says that it was not. A machine that did answer
+  // (an upload's second try is `unsure` too) keeps the words for its code.
+  if (error?.unsure && error.code === 'timeout') return { heading: error.message, detail: null, machinePrefix: '', canRepair: false };
   const reason = error?.details?.reason;
   const code = String(error?.code || '').toLowerCase();
   const canRepair =
