@@ -27,6 +27,7 @@ pub mod net_addr;
 pub mod oom;
 pub mod open_regular;
 pub mod pipe;
+pub mod private;
 pub mod procid;
 pub mod protected;
 pub mod pty;
