@@ -220,7 +220,7 @@
 }
 
 .manage-filter > .seg,
-.manage-filter > .input {
+.manage-filter > :is(.input, .select) {
   flex: 1 1 auto;
   width: auto;
   min-width: 0;
@@ -236,13 +236,13 @@
   flex-basis: 160px;
 }
 
-.manage-filter > select:has(~ .btn) {
+.manage-filter > .select:has(~ .btn) {
   flex: 0 1 auto;
   max-width: 50%;
 }
 
 @container shell (max-width: 599px) {
-  .manage-filter > select:has(~ .btn) {
+  .manage-filter > .select:has(~ .btn) {
     flex-basis: 100%;
     max-width: none;
   }

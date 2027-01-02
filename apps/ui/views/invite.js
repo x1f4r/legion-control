@@ -2,7 +2,7 @@
 
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { Choices, CopyButton, Loading, Notice, QrCode, UnreadNotice } from './common.js';
+import { Choices, CopyButton, Loading, Notice, QrCode, Select, UnreadNotice } from './common.js';
 import { Facts, LIST_HREF, Outcome, OwnerSwitch, RoleChoice } from './connection-parts.js';
 import { keepState, say, sayLate } from './kept.js';
 import { describeRolePlain } from '../lib/activity.js';
@@ -566,19 +566,18 @@ export function InvitePage({
       ? html`
           <label class="field">
             <span>Machine</span>
-            <select
+            <${Select}
               value=${targetNode}
               disabled=${busy}
-              onChange=${(e) => {
-                setTargetNode(e.target.value);
+              options=${availableNodes.map((name) => ({ value: name, label: name }))}
+              onChange=${(next) => {
+                setTargetNode(next);
                 setRole('');
                 setRoleTouched(false);
                 setAllowOwner(false);
                 setError(null);
               }}
-            >
-              ${availableNodes.map((name) => html`<option key=${name} value=${name}>${name}</option>`)}
-            </select>
+            />
           </label>
         `
       : null;

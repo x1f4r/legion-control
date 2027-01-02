@@ -71,6 +71,11 @@
     appearance: auto !important;
   }
 
+  /* It writes the chosen name itself then. */
+  :root .select > span {
+    display: none !important;
+  }
+
   :root input[type="search"]::-webkit-search-cancel-button {
     appearance: auto !important;
   }
