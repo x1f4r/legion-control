@@ -17,6 +17,7 @@ Not for a machine that is busy: what it finds then is the other work.
 import contextlib
 import json
 import os
+import pty
 import re
 import shutil
 import signal
@@ -113,14 +114,15 @@ def busy(name):
     return False
 
 
+def of_laptop(name, file):
+    """This file of /proc for each program that runs on the laptop of a network."""
+    numbers = [number for group in groups(name) for number in read(group / "laptop" / "cgroup.procs").split()]
+    return [text for text in (read(Path("/proc", number, file)) for number in numbers) if text]
+
+
 def in_laptop(name):
     """The names of the programs that run on the laptop of a network."""
-    found = []
-    for group in groups(name):
-        for number in (group / "laptop" / "cgroup.procs").read_text().split():
-            with contextlib.suppress(OSError):
-                found.append(Path("/proc", number, "comm").read_text().strip())
-    return found
+    return of_laptop(name, "comm")
 
 
 def leftovers(name):
@@ -503,6 +505,16 @@ case_run() {
   echo "$stopped $dark $again" | report stopped times dark times again times
 }
 """,
+    "signals": """
+# Which of SIGINT and SIGQUIT the programs of a case ignore, as bits. Bash makes what it starts in the
+# background ignore both, and then nobody could interrupt anything on a terminal there.
+ignored() { echo $((16#$(awk '$1 == "SigIgn:" { print $2 }') & 6)); }
+case_run() {
+  start tower started cat /proc/self/status
+  until grep -q SigIgn "$B/log/tower-started"; do sleep 0.02; done
+  echo "$(on laptop cat /proc/self/status | ignored) $(ignored <"$B/log/tower-started")" | report on signals start signals
+}
+""",
     "nobody": """
 case_run() { wait_udp laptop tower 5000; echo 1 | report never ms; }
 """,
@@ -549,6 +561,9 @@ def check_cases():
         result = run(command, "wan", "ends")
         found = {row["metric"]: row["max"] for row in map(json.loads, result.stdout.splitlines())}
         check(found == {"stopped": 1, "dark": 0, "again": 1}, f"cases: others hear of a machine that is stopped, and not of one that sleeps before: {found or result.stderr}")
+        result = run(command, "lan", "signals")
+        found = {row["metric"]: row["max"] for row in map(json.loads, result.stdout.splitlines())}
+        check(found == {"on": 0, "start": 0}, f"cases: programs can be interrupted: {found or result.stderr}")
         result = run(command, "lan", "nobody")
         check(result.returncode == 1 and "nobody answers at tower UDP port 5000" in result.stderr, "cases: to wait for a UDP server that is not there ends")
         result = run(command, "move", "elsewhere")
@@ -737,6 +752,25 @@ def check_kills():
     bench.send_signal(signal.SIGTERM)
     status = bench.wait(10)
     gone(network, "kill: a run that is told to stop")
+    check(status == 143, f"kill: and it ends with {status}")
+
+    # On a terminal. Ctrl-C is for the run alone, as the programs of a case do not belong to that terminal.
+    number, terminal = pty.fork()
+    if number == 0:
+        os.execv(RUN, [RUN, "wan", "ssh-shared", "RUNS=100000"])
+    network = Network(f"wan.{number}")
+    # Of the fields after the name of a program, which can hold anything, the fifth is its terminal.
+    terminals = set()
+    wait_until(lambda: terminals.update(stat.rpartition(")")[2].split()[4] for stat in of_laptop(network.profile, "stat")) or terminals, 20)
+    network.namespaces = namespaces() - before
+    check(terminals == {"0"}, f"kill: the programs of a run on a terminal have none themselves: {terminals}")
+    os.write(terminal, b"\x03")
+    with contextlib.suppress(OSError):
+        while os.read(terminal, 65536):
+            pass
+    status = os.waitstatus_to_exitcode(os.waitpid(number, 0)[1])
+    os.close(terminal)
+    gone(network, "kill: a run that Ctrl-C ends")
     check(status == 143, f"kill: and it ends with {status}")
 
     # Without --root a program changes its user on the way, and has to end all the same.

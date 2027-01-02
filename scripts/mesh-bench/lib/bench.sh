@@ -13,14 +13,15 @@ say() { echo "mesh-bench: $*" >&2; }
 has_machine() { [[ " ${MACHINES[*]} relay " == *" $1 "* ]] || die "there is no machine '$1' in this network; there are: ${MACHINES[*]} relay"; }
 
 # Become a program of a machine: in its network, with its host name and home, and among the
-# processes that sleep and end together.
+# processes that sleep and end together. A case runs in the background, where bash ignores Ctrl-C for
+# all that it starts.
 become_root() {
   local machine="$1"
   shift
   has_machine "$machine"
   echo 0 >"$CGROUP/$machine/cgroup.procs"
   exec nsenter --net="/run/netns/$machine" --mount="$B/ns/$machine.mnt" --uts="$B/ns/$machine.uts" -- \
-    env -i -C /run/me HOME=/run/me USER=root LOGNAME=root SHELL=/bin/bash TMPDIR=/run/me/tmp TERM="${TERM:-xterm-256color}" \
+    env -i --default-signal=INT,QUIT -C /run/me HOME=/run/me USER=root LOGNAME=root SHELL=/bin/bash TMPDIR=/run/me/tmp TERM="${TERM:-xterm-256color}" \
     LANG=C.UTF-8 PATH="$B/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" PROFILE="$PROFILE" "$@"
 }
 become() {

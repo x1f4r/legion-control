@@ -165,13 +165,14 @@ down() {
 }
 
 # Enter a bench and run one of the commands of lib/inside.sh there. Should this side be killed, the
-# one inside is told, too.
+# one inside is told, too. A case is not on the terminal: Ctrl-C there is for run.sh, which ends the case.
 enter() {
-  local target
+  local target session=()
   target="$(keeper "$1")" || die "'$1' is not up; net.sh up $1"
   shift
+  if [[ "$1" == case ]]; then session=(setsid); fi
   exec setpriv --pdeathsig TERM nsenter --target "$target" --net --mount --uts --pid -- \
-    setpriv --pdeathsig TERM bash /run/bench/lib/inside.sh "$@"
+    setpriv --pdeathsig TERM "${session[@]}" bash /run/bench/lib/inside.sh "$@"
 }
 
 # The supervisor: starts the keeper, and clears up after it. It has got the directory from `begin`.
