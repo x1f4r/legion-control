@@ -204,9 +204,11 @@ supervise() {
     local parent
     [[ -s "$directory/ready" ]] && read -r _ _ _ parent _ <"/proc/$$/stat" && [[ "$parent" == "$owner" ]]
   }
+  # Ignored before `exit`, or a second one in between would make bash leave `clear_up` out.
+  leave() { trap '' USR1 TERM INT HUP; told=yes; exit 143; }
   trap clear_up EXIT
-  trap 'told=yes; exit 143' USR1
-  trap 'needed || { told=yes; exit 143; }' TERM INT HUP
+  trap leave USR1
+  trap 'needed || leave' TERM INT HUP
   [[ -z "$owner" || "$PPID" == "$owner" ]] || { told=yes; exit 1; }
   echo "$$" >"$directory/supervisor"
   echo "$machines" >"$directory/machines"

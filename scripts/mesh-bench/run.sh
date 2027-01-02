@@ -57,7 +57,9 @@ end() {
   down "$name"
 }
 trap end EXIT
-trap 'exit 143' TERM INT HUP
+# Ignored from here on and not only in `end`: a second one in between, as when a terminal is closed that `sudo`
+# watches as well, would make bash leave `end` out.
+trap 'trap "" TERM INT HUP; exit 143' TERM INT HUP
 
 status=0
 for name_of_case in "${cases[@]}"; do

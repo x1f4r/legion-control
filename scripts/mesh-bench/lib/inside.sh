@@ -66,7 +66,8 @@ case_teardown() { :; }
 source "$B/cases/$CASE.sh"
 case_profiles || { say "the case '$CASE' cannot run in the profile '$PROFILE'"; exit 3; }
 trap end EXIT
-trap 'told=yes; exit 143' TERM INT HUP
+# Ignored at once, as in run.sh.
+trap 'trap "" TERM INT HUP; told=yes; exit 143' TERM INT HUP
 case_setup
 case_run
 finished=yes

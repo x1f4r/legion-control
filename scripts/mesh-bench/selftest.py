@@ -642,6 +642,9 @@ def check_teardown(command, places):
         # As `timeout` does it.
         ("SIGTERM for all in the foreground", busy, lambda number, terminal: os.killpg(number, signal.SIGTERM), 143),
         ("SIGTERM for all that belong to the run", busy, lambda number, terminal: end_all(number), 143),
+        # Several times, as not every one of them meets the wrong moment.
+        *[("SIGTERM and SIGHUP again and again", busy, lambda number, terminal: insist(os.kill, number), 143)] * 5,
+        *[("SIGTERM and SIGHUP again and again for the case alone", busy, lambda number, terminal: insist(os.killpg, case_of(number)), 1)] * 5,
         ("a terminal that is closed", busy, lambda number, terminal: os.close(terminal), 143),
     ):
         number, terminal = on_terminal(command, "lan", "outside", f"PLACES={places}", f"MEANWHILE={meanwhile}")
@@ -670,6 +673,21 @@ def end_all(number):
         if above == number and read(Path("/proc", str(process), "cgroup")) == group:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(process, signal.SIGTERM)
+
+
+def case_of(number):
+    """The shell that runs the case of a run, below the program that has entered the network."""
+    return int(need("pgrep", "-P", need("pgrep", "-P", str(number), "nsenter").strip()))
+
+
+def insist(kill, number):
+    """SIGTERM and SIGHUP in turns for 3 ms, so that the next one comes at any moment after the first."""
+    start = time.monotonic()
+    for turn in range(150):
+        while time.monotonic() < start + turn * 20e-6:
+            pass
+        with contextlib.suppress(ProcessLookupError):
+            kill(number, signal.SIGHUP if turn % 2 else signal.SIGTERM)
 
 
 def on_terminal(*command):
