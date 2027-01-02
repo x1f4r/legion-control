@@ -5013,6 +5013,16 @@ export function FilesView({
     [capsStore, allowedSet, folderCaps, keepsFavourites],
   );
 
+  /** Shows a favourite as it is now, or that `before` is none any more. */
+  const showFavourite = useCallback((now, before = null) => {
+    // The list that is being read may be older than this change.
+    favLoadSeqRef.current += 1;
+    setFavourites((prev) => {
+      if (!now) return prev.filter((f) => f !== before && f.id !== before?.id);
+      return before ? prev.map((f) => (f.id === now.id ? { ...f, ...now } : f)) : [now, ...prev.filter((f) => f.id !== now.id)];
+    });
+  }, []);
+
   /** One change at a time for each file. `change` gives the words for it, and the favourite as it is now or null. */
   const changeFavourite = useCallback(
     async (machine, entry, fallback, change) => {
@@ -5022,12 +5032,7 @@ export function FilesView({
       try {
         const before = favourites.find((f) => f.machine === machine && f.path === entry.path);
         const [said, now] = await change(before);
-        // Shown at once, and the list that is being read may be older than this change.
-        favLoadSeqRef.current += 1;
-        setFavourites((prev) => {
-          if (!now) return prev.filter((f) => f !== before && f.id !== before?.id);
-          return before ? prev.map((f) => (f.id === now.id ? { ...f, ...now } : f)) : [now, ...prev.filter((f) => f.id !== now.id)];
-        });
+        showFavourite(now, before);
         onToast?.(said);
       } catch (err) {
         onToast?.(plainErrorMessage(err, fallback, { technical, deviceNoun }), { tone: 'error' });
@@ -5036,7 +5041,7 @@ export function FilesView({
         loadFavourites({ forcePeers: true });
       }
     },
-    [favourites, loadFavourites, onToast, technical, deviceNoun],
+    [favourites, loadFavourites, showFavourite, onToast, technical, deviceNoun],
   );
 
   const toggleStar = useCallback(
@@ -5079,7 +5084,8 @@ export function FilesView({
     let error = null;
     for (const item of missing) {
       try {
-        await link.call('fav.add', { machine, path: item.path, kind: favouriteKind(item), pinned: false }, { on: localNode });
+        const { entry: now } = await link.call('fav.add', { machine, path: item.path, kind: favouriteKind(item), pinned: false }, { on: localNode });
+        showFavourite(now);
         added += 1;
       } catch (err) {
         error ||= err;

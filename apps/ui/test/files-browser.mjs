@@ -2371,6 +2371,21 @@ filesTabTest('a star for a folder on another machine says that it is a folder', 
   assert.equal(sent, 'dir');
 });
 
+filesTabTest('a name whose change got no answer is read again', PHONE, async ({ server, page }) => {
+  await page.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday`, { waitUntil: 'domcontentloaded' });
+  await page.locator('.list a.row', { hasText: 'notes.txt' }).click({ button: 'right' });
+  await page.locator('.sheet button', { hasText: 'Rename' }).click();
+  await page.locator('.sheet input').fill('other.txt');
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALLS__.length = 0;
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) => {
+      if (tool === 'fs.move') throw { code: 'timeout', message: 'No answer.', machine: 'tower' };
+    };
+  });
+  await page.locator('.sheet button[type="submit"]').click();
+  await page.waitForFunction(() => window.__LEGION_MOCK_CALLS__.some((call) => call.tool === 'fs.list'));
+});
+
 browserTest('Files tab: a refresh waits for the new answers, and what failed is not "nothing found"', async (_t, tracker) => {
   const server = await startStaticUiServer();
   const browser = await launchBrowser();

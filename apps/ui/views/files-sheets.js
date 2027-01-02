@@ -1046,8 +1046,9 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
         ? capsStore.call('fs.mkdir', { path: target, parents: false }, { on: machine, optional: ['parents'] })
         : link.call('fs.mkdir', { path: target, parents: false }, { on: machine }),
     );
-    if (!made) return;
+    // It may have happened without an answer.
     folderChanges?.changed(machine, parentPath, { reason: 'mkdir' });
+    if (!made) return;
     closeIfShown();
     if (onCreated) onCreated(target);
   }
@@ -1104,8 +1105,9 @@ export function RenameSheet({ machine, entry, link, capsStore = null, folderChan
         ? capsStore.call('fs.move', args, { on: machine, optional: ['overwrite'] })
         : link.call('fs.move', args, { on: machine }),
     );
-    if (!renamed) return;
+    // It may have happened without an answer.
     folderChanges?.changed(machine, parent || '~', { reason: 'rename' });
+    if (!renamed) return;
     closeIfShown();
     if (onRenamed) onRenamed(nextPath, trimmed);
   }
