@@ -320,7 +320,7 @@ function App() {
   }, [rawLink]);
   const sessionCache = useMemo(() => createSessionCache(), []);
   const persistentCache = useMemo(() => createPersistentCache(), []);
-  const thumbCache = useMemo(() => createThumbCache({ maxEntries: 180, storage: null }), []);
+  const thumbCache = useMemo(() => createThumbCache(), []);
   const capsStore = useMemo(() => createCapabilitiesStore(link), [link]);
   const folderChanges = useMemo(() => createFolderChangesStore(), []);
   const musicController = useMemo(
@@ -2924,7 +2924,7 @@ function App() {
       const members = folder?.members?.length || 0;
       return subHeader(folder?.name || 'Synced folder', {
         isName: true,
-        fact: members > 0 ? `Kept in sync on ${members} machines` : null,
+        fact: members > 0 ? `Kept in sync on ${members === 1 ? '1 machine' : `${members} machines`}` : null,
       });
     }
     if (route.view === 'favourites') return subHeader('Favourites');

@@ -2008,6 +2008,7 @@ export function FilesHome({
                 const prevLabel = idx > 0 ? pinned[idx - 1].label || baseFileName(pinned[idx - 1].path) : null;
                 const nextLabel =
                   idx + 1 < pinned.length ? pinned[idx + 1].label || baseFileName(pinned[idx + 1].path) : null;
+                const hasTwin = pinned.some((o) => o !== item && o.machine === item.machine && (o.label || baseFileName(o.path)) === label);
                 const missing = isFavouriteMissing(item, reachableMap);
                 const href =
                   item.kind === 'dir'
@@ -2060,7 +2061,9 @@ export function FilesHome({
                       lines=${2}
                       titleOnHover=${false}
                     />
-                    <span class="tile-where">${missing ? missingReasonSubtitle(item) : item.machine}</span>
+                    <span class="tile-where">
+                      ${missing ? missingReasonSubtitle(item) : hasTwin ? formatPathForDisplay(parentFilePath(item.path) || '~') : item.machine}
+                    </span>
                   </a>
                 `;
               })}
@@ -3436,7 +3439,7 @@ function FolderBrowser({
       ${error?.code === 'denied' || isFileNotFoundError(error) || isFile
         ? null
         : loading
-          ? html`<${Loading} label="Loading folder" />`
+          ? html`<${Loading} label="Loading folder" from=${machine} />`
           : entries.length === 0 && !error
             ? kindFilter
               ? html`
@@ -3833,7 +3836,7 @@ export function FilesSearchView({
           />`
         : null}
       ${nothingYet
-        ? html`<${Loading} label="Searching" />`
+        ? html`<${Loading} label="Searching" from=${joinNames(machineOrder.filter((mName) => !hits[mName]))} />`
         : nothingFound
           ? html`
               <${Empty}
@@ -4132,7 +4135,7 @@ function RecentView({
           (!reachableMap.has(item.machine) || reachableMap.get(item.machine));
         const sub = missing
           ? 'Moved or deleted'
-          : item.machine;
+          : `${item.machine}, ${formatPathForDisplay(parentFilePath(item.path) || item.path, { technical })}`;
         return html`
           <div class="entry-line" key=${`${item.machine}:${item.path}`}>
           <a
@@ -4190,6 +4193,7 @@ function SyncFolderView({
   machines,
   link,
   technical,
+  canChange,
   onRegisterRefresh = null,
   onNavigateFolder,
   onRequestConfirm,
@@ -4228,6 +4232,18 @@ function SyncFolderView({
     load();
   }, [load]);
 
+  // While files are on their way, how many are left is asked again once the last answer is here.
+  useEffect(() => {
+    if (!detail?.members?.some((mem) => mem.state === 'syncing')) return undefined;
+    let asked = false;
+    const timer = window.setInterval(() => {
+      if (asked || !isForegroundVisible(link)) return;
+      asked = true;
+      load();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [detail, load, link]);
+
   useEffect(() => {
     shownRef.current = true;
     return () => {
@@ -4245,7 +4261,7 @@ function SyncFolderView({
       ? html`<${Empty}>This folder is not kept in sync any more.<//>`
       : html`<${UnreadNotice} className=${isSilence(error) ? 'home-away' : ''} error=${error} onRetry=${load} alone=${true} />`;
   }
-  if (!detail) return html`<${Loading} label="Loading synced folder" />`;
+  if (!detail) return html`<${Loading} label="Loading synced folder" from=${localNode} />`;
 
   const onlineMap = new Map((machines || []).map((m) => [m.name, m]));
 
@@ -4341,7 +4357,7 @@ function SyncFolderView({
         <span>Open on</span>
         ${detail.file_count
           ? html`<span class="label-fact">
-              ${`${detail.file_count.toLocaleString()} files, ${formatBytes(detail.total_bytes || 0)}`}
+              ${`${detail.file_count === 1 ? '1 file' : `${detail.file_count.toLocaleString()} files`}, ${formatBytes(detail.total_bytes || 0)}`}
             </span>`
           : null}
       </p>
@@ -4379,23 +4395,27 @@ function SyncFolderView({
         })}
       </div>
 
-      <div class="list files-shortcuts">
-        <label class="row switch row-switch">
-          <span class="body"><span class="title">Pause syncing</span></span>
-          <input
-            type="checkbox"
-            disabled=${wanted !== null}
-            checked=${wanted?.paused ?? Boolean(detail.paused)}
-            onChange=${(e) => togglePause(e.target.checked)}
-          />
-        </label>
-        ${pauseError ? html`<${Notice} error=${pauseError} />` : null}
-      </div>
+      ${canChange
+        ? html`
+            <div class="list files-shortcuts">
+              <label class="row switch row-switch">
+                <span class="body"><span class="title">Pause syncing</span></span>
+                <input
+                  type="checkbox"
+                  disabled=${wanted !== null}
+                  checked=${wanted?.paused ?? Boolean(detail.paused)}
+                  onChange=${(e) => togglePause(e.target.checked)}
+                />
+              </label>
+              ${pauseError ? html`<${Notice} error=${pauseError} />` : null}
+            </div>
 
-      <div class="actions">
-        <button type="button" class="btn" onClick=${() => openSyncSheet('sync-add')}>Add a machine</button>
-        <button type="button" class="btn" disabled=${wanted !== null} onClick=${confirmStopSync}>Stop syncing</button>
-      </div>
+            <div class="actions">
+              <button type="button" class="btn" onClick=${() => openSyncSheet('sync-add')}>Add a machine</button>
+              <button type="button" class="btn" disabled=${wanted !== null} onClick=${confirmStopSync}>Stop syncing</button>
+            </div>
+          `
+        : null}
     </div>
   `;
 }
@@ -5324,6 +5344,7 @@ export function FilesView({
           setRecentFiles(readRecentFiles(storage));
           if (!folderChanges) setReloadToken((n) => n + 1);
           loadFavourites({ forcePeers: true });
+          if (onToast) onToast(`Deleted ${label}.`);
           // Escape may have dismissed this dialog and started another selection.
           if (filesActions.confirmation !== request) return;
           filesActions.endSelect();
@@ -5331,7 +5352,6 @@ export function FilesView({
             focusedFile.current = nextFocus;
             setReturnTarget({ machine, path: nextFocus, focus: true, token: ++returnTokenRef.current });
           }
-          if (onToast) onToast(`Deleted ${label}.`);
         },
       };
       onRequestConfirm(request);
@@ -5400,6 +5420,17 @@ export function FilesView({
     });
   }
 
+  /** Moves or copies within one machine. What takes longer than a moment says so until it is done. */
+  async function sendHere(machine, { items, targetDir, isMove }, how) {
+    const what = items.length === 1 ? items[0].name || baseFileName(items[0].path) : `${items.length} items`;
+    const slow = window.setTimeout(() => onToast?.(`${isMove ? 'Moving' : 'Copying'} ${what}…`, { ttlMs: 60_000 }), 1000);
+    const result = await sendWithinMachine({
+      machine, items, targetDir, isMove, link, capsStore, folderChanges, technical, deviceNoun,
+    });
+    window.clearTimeout(slow);
+    finishLocalSend(machine, result, how);
+  }
+
   async function undoMove(machine, moved) {
     const byFolder = new Map();
     for (const item of moved) {
@@ -5407,10 +5438,7 @@ export function FilesView({
       byFolder.set(dir, [...(byFolder.get(dir) || []), { path: item.to, kind: item.kind, name: baseFileName(item.to) }]);
     }
     for (const [targetDir, items] of byFolder) {
-      const result = await sendWithinMachine({
-        machine, items, targetDir, isMove: true, link, capsStore, folderChanges, technical, deviceNoun,
-      });
-      finishLocalSend(machine, result, { undone: true });
+      await sendHere(machine, { items, targetDir, isMove: true }, { undone: true });
     }
   }
 
@@ -5438,7 +5466,7 @@ export function FilesView({
       if (to.machine !== activeFolderMachine) return Boolean(folderCaps?.hasTransfer);
       return Boolean(folderCaps?.hasMove || folderCaps?.hasCopy) && canDropInto(to.path, items);
     },
-    async onDrop(target, items, { copy }) {
+    onDrop(target, items, { copy }) {
       const to = resolveDrop(target);
       if (to.machine !== activeFolderMachine) {
         filesActions.openSheet({
@@ -5448,10 +5476,7 @@ export function FilesView({
       }
       const isMove = folderCaps.hasMove && !(copy && folderCaps.hasCopy);
       if (filesState.selecting) filesActions.endSelect();
-      const result = await sendWithinMachine({
-        machine: to.machine, items, targetDir: to.path, isMove, link, capsStore, folderChanges, technical, deviceNoun,
-      });
-      finishLocalSend(to.machine, result);
+      sendHere(to.machine, { items, targetDir: to.path, isMove });
     },
   });
 
@@ -5635,6 +5660,7 @@ export function FilesView({
           machines=${machines}
           link=${link}
           technical=${technical}
+          canChange=${localCaps.hasSyncWrite}
           onRegisterRefresh=${onRegisterRefresh}
           onNavigateFolder=${navigateFolder}
           onRequestConfirm=${onRequestConfirm}
@@ -5882,7 +5908,7 @@ export function FilesView({
       const sf = (syncFolders || []).find((f) => f.id === route.syncId);
       const memberCount = sf?.members?.length || 0;
       rightTitle = sf?.name || 'Synced folder';
-      rightFact = memberCount > 0 ? `${memberCount} machines` : null;
+      rightFact = memberCount > 0 ? `${memberCount} ${memberCount === 1 ? 'machine' : 'machines'}` : null;
       rightBody = renderMainContent();
     } else {
       rightEmpty = 'Choose a place on the left.';
@@ -5941,7 +5967,6 @@ export function FilesView({
               onToggleStar=${(item) => toggleStar(viewer.machine, item)}
               onTogglePin=${(item) => togglePin(viewer.machine, item)}
               onSendTo=${(items) => filesActions.openSheet({ kind: 'send', sourceMachine: viewer.machine, items })}
-              onDownload=${(item) => startDownload(viewer.machine, [item])}
               onOpenExternally=${(item) => startOpenExternally(viewer.machine, item)}
               onRename=${(item) => filesActions.openSheet({ kind: 'rename', machine: viewer.machine, entry: item })}
               onDelete=${(items) => requestDelete(viewer.machine, items, neighbourOf(items))}
@@ -5968,7 +5993,7 @@ export function FilesView({
               onRefreshFleet=${onRefreshFleet}
               initialDest=${sheet.dest || null}
               initialDir=${sheet.dir || null}
-              onLocalDone=${(result) => finishLocalSend(sheet.sourceMachine, result, { focusNext: true })}
+              onSendHere=${(what) => sendHere(sheet.sourceMachine, what, { focusNext: true })}
               onStarted=${(info) => {
                 filesActions.finishBulkAction();
                 if (onToast && info.message) {

@@ -753,13 +753,6 @@ export function createVideoController({
     }, STALL_SPINNER_DELAY_MS);
   }
 
-  function stopStall() {
-    clearStallTimer();
-    if (state.stalled) {
-      state = { ...state, stalled: false };
-    }
-  }
-
   function setPlaying(playing) {
     const nextPlaying = Boolean(playing);
     if (!nextPlaying) {
@@ -1080,7 +1073,6 @@ export function createVideoController({
     handlePictureTap,
     showResumeChip,
     dismissResumeChip,
-    stopStall,
     dispose,
   };
 }
@@ -1154,9 +1146,6 @@ export function classifyPlayerKey(
   return null;
 }
 
-/**
- * Computes the next playback speed in `PLAYBACK_SPEEDS`.
- */
 export function clampVolume(v) {
   if (!Number.isFinite(v)) return 1;
   return Math.max(0, Math.min(1, Math.round(v * 100) / 100));

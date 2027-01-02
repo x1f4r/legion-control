@@ -469,7 +469,7 @@ test('path helpers, crumbs, and fallback history stepping handle Unix and Window
 
 test('thumb cache enforces LRU bounds and files-store persists device preferences', () => {
   const storage = memoryStorage();
-  const cache = createThumbCache({ maxEntries: 2, storage });
+  const cache = createThumbCache({ maxEntries: 2 });
   const k1 = thumbCacheKey('tower', '/a.jpg', '1');
   const k2 = thumbCacheKey('tower', '/b.jpg', '1');
   const k3 = thumbCacheKey('tower', '/c.jpg', '1');

@@ -3,6 +3,7 @@
 // native/browser immersive full screen, and music listening screen with tags, covers & MediaSession.
 
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { useLongWait } from './common.js';
 import { VideoSettings } from './video-settings.js';
 import { Icon } from '../icons.js';
 import {
@@ -95,20 +96,6 @@ function readBufferedEnd(media) {
   } catch {
     return 0;
   }
-}
-
-// A wait this long is no longer a hiccup, so the screen says what it is waiting for.
-const WAIT_WORDS_MS = 6000;
-
-export function useLongWait(waiting) {
-  const [long, setLong] = useState(false);
-  useEffect(() => {
-    setLong(false);
-    if (!waiting) return undefined;
-    const timer = window.setTimeout(() => setLong(true), WAIT_WORDS_MS);
-    return () => window.clearTimeout(timer);
-  }, [waiting]);
-  return waiting && long;
 }
 
 // ── Accessible position slider (drag previews under finger, commits ONE seek on release) ─────
@@ -286,7 +273,7 @@ function VolumeControl({ volume, muted, onToggleMute, onSetVolume, onInteract })
       <button
         type="button"
         class="btn icon player-btn"
-        aria-label=${effective === 0 ? 'Unmute' : 'Mute'}
+        aria-label="Mute"
         aria-pressed=${effective === 0 ? 'true' : 'false'}
         onClick=${(e) => {
           e.stopPropagation();
@@ -2549,7 +2536,7 @@ export function MusicPlayer({
               <button
                 type="button"
                 class=${shuffle ? 'btn icon music-mode-btn active' : 'btn icon music-mode-btn'}
-                aria-label=${shuffle ? 'Shuffle on' : 'Shuffle off'}
+                aria-label="Shuffle"
                 aria-pressed=${shuffle ? 'true' : 'false'}
                 onClick=${handleToggleShuffle}
               >

@@ -21,7 +21,6 @@ import {
 } from '../lib/files-store.js';
 import { isAnswerLost } from '../lib/errors.js';
 import { isFileNotFoundError } from '../lib/path-change.js';
-import { sendWithinMachine } from '../lib/files-local.js';
 import { isOn } from '../lib/fleet.js';
 import { formatBytes, formatRelativeTime, primaryDisk } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
@@ -151,7 +150,7 @@ export function SendToSheet({
   link,
   onEnsureAwake,
   onRefreshFleet,
-  onLocalDone,
+  onSendHere,
   onStarted,
   onClose,
   initialDest = null,
@@ -261,10 +260,9 @@ export function SendToSheet({
   }, [dest, recentDirsRev]);
 
   // Drop recent Send-to destinations that no longer exist on a reachable destination machine.
+  const isDestOff = machines.some((m) => m.name === dest && !m.reachable);
   useEffect(() => {
-    if (!dest || dest === '__device__' || recentDirsForDest.length === 0) return undefined;
-    const destMachineObj = machines.find((m) => m.name === dest);
-    if (destMachineObj && !destMachineObj.reachable) return undefined;
+    if (!dest || dest === '__device__' || isDestOff || recentDirsForDest.length === 0) return undefined;
     let alive = true;
     const toCheck = recentDirsForDest.slice(0, 8);
     (async () => {
@@ -289,7 +287,7 @@ export function SendToSheet({
     return () => {
       alive = false;
     };
-  }, [dest, machines, capsStore, link, recentDirsForDest.join('\0')]);
+  }, [dest, isDestOff, capsStore, link, recentDirsForDest.join('\0')]);
 
   const [homes, setHomes] = useState({});
   const home = homes[dest] || folderChanges?.getHome(dest) || null;
@@ -432,10 +430,7 @@ export function SendToSheet({
 
     // Same-machine Move uses `fs.move` and same-machine Copy uses `fs.copy` — instant, no job.
     if (destMachine === sourceMachine && ((isMove && sourceCaps?.hasMove) || (!isMove && sourceCaps?.hasCopy))) {
-      // Only once the machine has answered does a toast say what happened.
-      sendWithinMachine({
-        machine: sourceMachine, items, targetDir, isMove, link, capsStore, folderChanges, technical, deviceNoun,
-      }).then((result) => onLocalDone?.(result));
+      onSendHere({ items, targetDir, isMove });
       if (onStarted) onStarted({ kind: isMove ? 'move' : 'copy', local: true });
       return;
     }
@@ -1203,7 +1198,7 @@ function useSyncFiles({ syncFolder, localNode, link, folderChanges = null, onCha
   const [files, setFiles] = useState(known?.length ? known : null);
   const [unread, setUnread] = useState(null);
   const [reads, setReads] = useState(0);
-  const [busyPath, setBusyPath] = useState('');
+  const [busyOn, setBusyOn] = useState('');
 
   useEffect(() => {
     let alive = true;
@@ -1221,10 +1216,12 @@ function useSyncFiles({ syncFolder, localNode, link, folderChanges = null, onCha
   }, [syncFolder.id, reads]);
 
   async function act(file, failed, action, args = {}) {
-    setBusyPath(file.path);
+    setBusyOn(`${file.path}\0${args.keep || ''}`);
     const done = await commit(failed, () =>
       link.call(action, { id: syncFolder.id, path: file.path, ...args }, { on: localNode }),
     );
+    // It may have happened without an answer, and an answer from before this would bring the file back.
+    setReads((n) => n + 1);
     if (!done) return;
     for (const mem of folderChanges ? syncFolder.members || [] : []) {
       if (!mem?.machine || !mem?.path) continue;
@@ -1232,8 +1229,6 @@ function useSyncFiles({ syncFolder, localNode, link, folderChanges = null, onCha
       folderChanges.changed(mem.machine, parentFilePath(full) || mem.path, { reason: 'sync' });
     }
     setFiles((prev) => prev.filter((item) => item.path !== file.path));
-    // Reading again also drops an answer from before this, which would bring the file back.
-    setReads((n) => n + 1);
     if (onChanged) onChanged();
   }
 
@@ -1242,7 +1237,7 @@ function useSyncFiles({ syncFolder, localNode, link, folderChanges = null, onCha
     busy,
     close,
     act,
-    isBusy: (file) => (busy && busyPath === file.path ? 'true' : undefined),
+    isBusy: (file, keep = '') => (busy && busyOn === `${file.path}\0${keep}` ? 'true' : undefined),
     notice: error
       ? html`<${Notice} error=${error} />`
       : unread
@@ -1254,7 +1249,7 @@ function useSyncFiles({ syncFolder, localNode, link, folderChanges = null, onCha
 }
 
 export function SyncConflictsSheet(props) {
-  const { files, busy, close, act, notice } = useSyncFiles(
+  const { files, busy, close, act, isBusy, notice } = useSyncFiles(
     props, props.syncFolder.conflicts, 'sync.conflicts', 'conflicts',
   );
   const resolve = (c, keep) => act(c, `${c.path} still has two versions.`, 'sync.resolve', { keep });
@@ -1284,6 +1279,7 @@ export function SyncConflictsSheet(props) {
                           class="btn small"
                           aria-label=${`Keep newer, ${c.path}`}
                           disabled=${busy}
+                          aria-busy=${isBusy(c, 'newer')}
                           onClick=${() => resolve(c, 'newer')}
                         >
                           Keep newer
@@ -1293,6 +1289,7 @@ export function SyncConflictsSheet(props) {
                           class="btn small"
                           aria-label=${`Keep both, ${c.path}`}
                           disabled=${busy}
+                          aria-busy=${isBusy(c, 'both')}
                           onClick=${() => resolve(c, 'both')}
                         >
                           Keep both

@@ -1015,8 +1015,6 @@ a[data-entry-path] {
   .selection-tools .bar4 button { display: flex; align-items: center; gap: 7px; padding-inline: 10px; font-size: var(--text-sub); }
 }
 
-/* Two labels in one cell: the hidden one keeps the button's size while the other shows, so a
-   label change ("Open in…" to "Opening…") never moves anything. */
 /* Kind filters by the search box. */
 .filters {
   display: flex;
@@ -1063,13 +1061,6 @@ a[data-entry-path] {
 @media (pointer: coarse) {
   .filters button,
   .tabs button { min-height: var(--tap); border-radius: 22px; }
-}
-
-.transfer-ctl {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
 }
 
 /* ── Sheets ── */

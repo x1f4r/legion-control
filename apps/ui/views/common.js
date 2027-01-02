@@ -101,12 +101,28 @@ export function ProgressBar({ value, className = '', label = 'Progress' }) {
   return html`<span ref=${ref} class=${cls} role="progressbar" aria-label=${label} aria-valuenow=${pct} aria-valuemin="0" aria-valuemax="100"><i></i></span>`;
 }
 
+// A wait this long is no longer a hiccup, so the screen says what it is waiting for.
+const WAIT_WORDS_MS = 6000;
+
+export function useLongWait(waiting) {
+  const [long, setLong] = useState(false);
+  useEffect(() => {
+    setLong(false);
+    if (!waiting) return undefined;
+    const timer = window.setTimeout(() => setLong(true), WAIT_WORDS_MS);
+    return () => window.clearTimeout(timer);
+  }, [waiting]);
+  return waiting && long;
+}
+
 /**
  * The first load of a list: still bars where the rows will be, so nothing jumps when they arrive.
  * They show only after a moment, and a screen reader hears `label` only when the wait is a real one.
+ * After a long one everybody is told which machine, `from`, has not answered.
  */
-export function Loading({ label = 'Loading', rows = 4 }) {
+export function Loading({ label = 'Loading', rows = 4, from = '' }) {
   const [said, setSaid] = useState(false);
+  const long = useLongWait(Boolean(from));
   useEffect(() => {
     const timer = window.setTimeout(() => setSaid(true), 400);
     return () => window.clearTimeout(timer);
@@ -114,10 +130,10 @@ export function Loading({ label = 'Loading', rows = 4 }) {
   if (useCutOff()) return html`<${CutOff} />`;
   return html`
     <div class="loading">
-      <p class="sr-only" role="status">${said ? label : ''}</p>
       <div aria-hidden="true">
         ${Array.from({ length: rows }, (_, i) => html`<div key=${i} class="loading-row"><i></i><i></i></div>`)}
       </div>
+      <p class=${long ? 'sheet-note' : 'sr-only'} role="status">${long ? `Waiting for ${from}…` : said ? label : ''}</p>
     </div>
   `;
 }

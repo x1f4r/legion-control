@@ -39,10 +39,10 @@ import { isSilence } from '../lib/fleet.js';
 import { afterSheets } from '../lib/history.js';
 import { formatBytePair, formatBytes, formatRelativeTime } from '../lib/format.js';
 import { createFullscreenController, formatSpeed, PLAYBACK_SPEEDS, queueNeighbors } from '../lib/player.js';
-import { Choices, CutOff, Meter, Sheet, useAskAgain, useCutOff, writeClipboard } from './common.js';
+import { Choices, CutOff, Meter, Sheet, useAskAgain, useCutOff, useLongWait, writeClipboard } from './common.js';
 import { FileNameSingle } from './file-name.js';
 import { sayLate } from './kept.js';
-import { MusicPlayer, useLongWait, VideoPlayer } from './player.js';
+import { MusicPlayer, VideoPlayer } from './player.js';
 import { TextReader } from './text-reader.js';
 
 const MEDIA_RECOVERY_WINDOW_MS = 10_000;
