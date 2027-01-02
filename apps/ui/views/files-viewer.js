@@ -34,6 +34,7 @@ import {
 import { buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
 import { TEXT_CHUNK_BYTES, textPage } from '../lib/text-reader.js';
 import { followTransfers } from '../lib/transfers.js';
+import { afterSheets } from '../lib/history.js';
 import { formatBytePair, formatBytes, formatRelativeTime } from '../lib/format.js';
 import { createFullscreenController, formatSpeed, PLAYBACK_SPEEDS, queueNeighbors } from '../lib/player.js';
 import { Choices, Meter, Sheet, writeClipboard } from './common.js';
@@ -576,6 +577,11 @@ export function FilesViewer({
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, [fullscreenController, onRegisterPopState]);
+
+  // Leaving full screen takes the history entries over it along, the menu's too.
+  useEffect(() => {
+    if (!fullscreenState.active) setMoreOpen(false);
+  }, [fullscreenState.active]);
 
   // Picture viewer: hidden viewer bars and hidden system bars are one state owned by the controller.
   useEffect(() => {
@@ -2595,6 +2601,8 @@ export function FilesViewer({
 
   async function runOutsideFullscreen(fn) {
     setMoreOpen(false);
+    // What comes next may have a history entry of its own, so the menu's has to be gone.
+    await new Promise((gone) => afterSheets(gone));
     if (fullscreenController.getState().active) {
       await fullscreenController.leave();
     }
@@ -2777,7 +2785,8 @@ export function FilesViewer({
 
       ${moreOpen
         ? html`
-            <${Sheet} title=${name} className="viewer-menu" entry=${false} onClose=${() => setMoreOpen(false)}>
+            <${Sheet} title=${name} className="viewer-menu" entry=${false} step="menu"
+              onBack=${() => setMoreOpen(false)} onClose=${() => setMoreOpen(false)}>
               ${technical
                 ? html`
                     <dl class="kv">

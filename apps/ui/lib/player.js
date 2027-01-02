@@ -2,6 +2,7 @@
 // 200-file resume store, folder queue helpers, music metadata formatting, and key mapping.
 
 import { baseFileName, entryCategory } from './files.js';
+import { dropSteps } from './history.js';
 import { pathMatchesTarget, rewriteMatchedPath } from './path-change.js';
 
 export const OVERLAY_HIDE_DELAY_MS = 3000;
@@ -1241,8 +1242,9 @@ export function createFullscreenController({
       }, 120);
       try {
         // A platform exit (e.g. desktop Escape) can dismiss fullscreen while
-        // playback settings still own the top entry. Return directly to the viewer.
-        if (history.state?.legionPlaybackSettings && history.go) history.go(-2);
+        // a sheet over it still owns the top entries. Return directly to the viewer.
+        const above = (history.state?.legionPlaybackSettings ? 1 : 0) + dropSteps();
+        if (above && history.go) history.go(-1 - above);
         else history.back();
       } catch {
         suppressNextPop = false;

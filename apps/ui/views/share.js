@@ -5,6 +5,7 @@
 import { Icon } from '../icons.js';
 import { recordRecentDestination } from '../lib/files-store.js';
 import { formatPathForDisplay } from '../lib/files.js';
+import { leaveEntry, openDialog } from '../lib/history.js';
 import { routeHref } from '../lib/route.js';
 import {
   defaultShareFolder,
@@ -321,7 +322,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
         closingRef.current = true;
         // Navigate only once the share's history entry is gone, or Back would undo it.
         if (then) window.addEventListener('popstate', then, { once: true });
-        window.history.back();
+        leaveEntry();
       } else if (then) {
         then();
       }
@@ -428,7 +429,6 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
           return;
         case 'choose_machine':
           setChoosing(true);
-          setSendError(null);
           setPicked('');
           return;
         case 'pair':
@@ -441,7 +441,13 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     [doSend, selected, target, dir, screen, summary, discard, send, busy, finish, resumePaused],
   );
 
-  backRef.current = () => runAction(view.back);
+  // Choosing another machine is a step: back from it is what went wrong with the first one.
+  const again = choosing && Boolean(send);
+  useLayoutEffect(() => (again ? openDialog(() => backRef.current(), { step: true }) : undefined), [again]);
+  backRef.current = () => {
+    if (!again) runAction(view.back);
+    else if (!busy) setChoosing(false);
+  };
 
   // One history entry, so Android Back answers: Cancel before sending, Hide while sending, Done.
   useEffect(() => {
@@ -524,7 +530,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
         data-state=${screen.kind}
       >
         <header class="share-head">
-          <button type="button" class="btn icon" aria-label=${view.closeLabel} onClick=${() => backRef.current?.()}>
+          <button type="button" class="btn icon" aria-label=${again ? 'Back' : view.closeLabel} onClick=${() => backRef.current?.()}>
             <${Icon} name="back" />
           </button>
           <h1 id="share-title" class="share-title" tabindex="-1" ref=${headingRef}>Send to a machine</h1>

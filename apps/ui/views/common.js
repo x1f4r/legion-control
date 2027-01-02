@@ -710,10 +710,10 @@ let sheetSequence = 0;
 
 /**
  * `entry`: whether Back closes it. False where who opens it keeps the history itself. `step`: the name
- * of what it shows in place of its first page. The button that opens a step has it as `data-step`, and
- * gets the focus back after it.
+ * of what it shows in place of its first page, which Escape and Back leave with `onBack`. The button that
+ * opens a step has it as `data-step`, and gets the focus back after it.
  */
-export function Sheet({ title, onClose, children, className = '', entry = true, step = '' }) {
+export function Sheet({ title, onClose, children, className = '', entry = true, step = '', onBack = null }) {
   const sheetRef = useRef(null);
   const [titleId] = useState(() => `sheet-title-${++sheetSequence}`);
   // The latest onClose, so a parent that re-renders (a screen refreshing underneath) never moves
@@ -721,7 +721,12 @@ export function Sheet({ title, onClose, children, className = '', entry = true, 
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
+  const onBackRef = useRef(null);
+  onBackRef.current = step ? onBack : null;
+  const deep = Boolean(onBackRef.current);
+
   useLayoutEffect(() => (entry ? openDialog(() => onCloseRef.current()) : undefined), []);
+  useLayoutEffect(() => (deep ? openDialog(() => onBackRef.current?.(), { step: !entry }) : undefined), [deep]);
 
   useLayoutEffect(() => {
     const prev = document.activeElement;
@@ -751,7 +756,7 @@ export function Sheet({ title, onClose, children, className = '', entry = true, 
         }
       } else if (e.key === 'Escape') {
         e.preventDefault();
-        onCloseRef.current();
+        (onBackRef.current || onCloseRef.current)();
       }
     };
     window.addEventListener('keydown', onKey);

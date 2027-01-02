@@ -105,9 +105,10 @@ function ScanSheet({ readFrame, openImage, onDone }) {
   // A picture can come from anyone, so its target is named before it is used.
   if (fromImage) {
     return html`
-      <${Sheet} title=${`Pair with ${inviteTargetNode(fromImage) || 'this machine'}?`} onClose=${() => onDone('')}>
+      <${Sheet} title=${`Pair with ${inviteTargetNode(fromImage) || 'this machine'}?`} step="image" onBack=${() => setFromImage('')}
+        onClose=${() => onDone('')}>
         <div class="actions">
-          <button type="button" class="btn" onClick=${() => onDone('')}>Cancel</button>
+          <button type="button" class="btn" onClick=${() => setFromImage('')}>Cancel</button>
           <button type="button" class="btn primary" onClick=${() => onDone(fromImage)}>Pair</button>
         </div>
       <//>
@@ -140,7 +141,7 @@ function ScanSheet({ readFrame, openImage, onDone }) {
         : null}
       <div class="actions">
         <button type="button" class="btn" onClick=${() => onDone('')}>Cancel</button>
-        <button type="button" class=${problem ? 'btn primary' : 'btn'} onClick=${pickImage}>Open an image</button>
+        <button type="button" class=${problem ? 'btn primary' : 'btn'} data-step="image" onClick=${pickImage}>Open an image</button>
       </div>
     <//>
   `;

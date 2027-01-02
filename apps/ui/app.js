@@ -89,7 +89,7 @@ import { MachineName, Notice, readable, Sheet, WakeSheet } from './views/common.
 import { sayLate } from './views/kept.js';
 import { CommandComposer, mayCommand } from './views/command.js';
 import { MachineTabs, openTab } from './views/machine.js';
-import { goUp, watchDialogHistory } from './lib/history.js';
+import { goUp, leaveEntry, watchDialogHistory } from './lib/history.js';
 import { MachinesView } from './views/machines.js';
 import { leaveOverlay } from './views/menu.js';
 import { MiniPlayer } from './views/music-mini.js';
@@ -359,7 +359,7 @@ function App() {
   const closingOverlay = useRef(false);
   function popOverlay() {
     closingOverlay.current = true;
-    window.history.back();
+    leaveEntry();
   }
   const filesSheetHistoryRef = useRef(false);
   const filesSelectHistoryRef = useRef(false);
@@ -2249,11 +2249,7 @@ function App() {
         }
         if (viewerHistoryPushedRef.current) {
           viewerHistoryPushedRef.current = false;
-          if (hadSheet) {
-            window.history.go(-2);
-          } else {
-            window.history.back();
-          }
+          leaveEntry(hadSheet ? 2 : 1);
           return;
         }
         if (hadSheet) {
@@ -2320,7 +2316,7 @@ function App() {
           pops += 1;
         }
         if (pops > 0) {
-          window.history.go(-pops);
+          leaveEntry(pops);
         }
       },
       toggleSelect(path) {
@@ -3041,7 +3037,7 @@ function App() {
     setMusicTransitionFromRect(null);
     if (musicOverlayHistoryRef.current) {
       musicOverlayHistoryRef.current = false;
-      window.history.back();
+      leaveEntry();
     }
   }, []);
 

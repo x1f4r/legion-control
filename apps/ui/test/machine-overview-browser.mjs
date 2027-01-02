@@ -419,8 +419,6 @@ overviewTest('stopping programs', async ({ url, browser, tracker, errors }) => {
   await sheet.getByRole('button', { name: 'Stop all 12' }).waitFor();
   await shot(page, 'phone-program-confirm-group');
   await sheet.getByRole('button', { name: 'Cancel' }).click();
-  await sheet.getByRole('button', { name: 'Stop', exact: true }).waitFor();
-  await sheet.getByRole('button', { name: 'Close' }).click();
   await sheet.waitFor({ state: 'hidden' });
 
   // One program that ignores the request until forced.

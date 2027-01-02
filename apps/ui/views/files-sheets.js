@@ -587,7 +587,8 @@ export function SendToSheet({
   }
 
   return html`
-    <${Sheet} entry=${false} className="files-sheet" title=${picking ? `Folder on ${dest}` : title} step=${picking ? 'folder' : ''} onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title=${picking ? `Folder on ${dest}` : title} step=${picking ? 'folder' : ''}
+      onBack=${() => setPickingFolder(false)} onClose=${onClose}>
       ${picking
         ? html`
             ${folderRows(pinnedDirsForDest.map((p) => ({ path: p.path, name: p.label || baseFileName(p.path) })))}
