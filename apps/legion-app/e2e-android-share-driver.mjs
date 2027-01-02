@@ -1219,6 +1219,9 @@ async function buttonsAfterAndroidEndedLegion(page) {
   }
   await close(page);
   await shareClosed(page);
+  // Closing a share goes back to where it came from, here the home screen.
+  launchApp();
+  await sleep(1500);
   return page;
 }
 
