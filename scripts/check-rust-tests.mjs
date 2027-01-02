@@ -32,6 +32,8 @@ export const READS = {
   'legion-cli': ['examples/legion/'],
   // Its interop tests start the legion program, and any crate can be part of that.
   'legion-link': ['crates/', 'Cargo.toml', 'Cargo.lock'],
+  // One of its tests looks through the sources of all crates.
+  'legion-os': ['crates/'],
 };
 
 // How the tests are run and with which settings. Everything passed under the old one only.
