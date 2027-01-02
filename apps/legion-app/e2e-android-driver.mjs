@@ -882,19 +882,19 @@ async function runPhoneSuite() {
   await page.evaluate(() => {
     window.location.hash = '#/settings/connections/invite';
   });
-  const role = (name) => page.locator(`.choices input[type="radio"][value="${name}"]`);
-  await role('owner').waitFor({ state: 'visible', timeout: 15000 });
+  const role = (label) => page.getByRole('radiogroup', { name: 'Access' }).getByRole('radio', { name: new RegExp(`^${label}`) });
+  await role('Everything').waitFor({ state: 'visible', timeout: 15000 });
   await page.getByText('Name for this device').waitFor({ state: 'visible' });
   await page.locator('label.field input[type="text"]').fill('tablet-peer');
 
   // Verify owner-strength switch gates owner role.
-  await role('owner').check();
+  await role('Everything').check();
   await page.getByText('Allow full owner access').waitFor({ state: 'visible' });
   const makeInviteBtn = page.getByRole('button', { name: 'Make invite' });
   assert.equal(await makeInviteBtn.isDisabled(), true, 'Owner invite must stay disabled until confirmed');
 
   // Choose observer role (plain description "Look only...") and create the invite.
-  await role('observer').check();
+  await role('Look only').check();
   await page.locator('.choice:has(input:checked)', { hasText: /Look only/i }).waitFor({ state: 'visible' });
   const plainInviteText = await page.locator('main.main').innerText();
   const inviteLeaks = plainInviteText.match(/\b(?:power|fs|exec|job|svc|proj|fleet|sys|meta|device|token|config)\.[a-z_]+\b/g) || [];

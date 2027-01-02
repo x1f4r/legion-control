@@ -727,6 +727,11 @@ async function namesStayAsTheyAre(page) {
   adb(['push', local, '/data/local/tmp/picked.txt']);
   shell(`cp /data/local/tmp/picked.txt ${quote(`/sdcard/Download/${picked}`)}`);
   shell('content call --uri content://media --method scan_volume --arg external_primary');
+  // Done went back to the app shared from, and Android opens no picker for an app behind another one.
+  launchApp();
+  for (const deadline = Date.now() + 10000; !appInFront(); await sleep(200)) {
+    assert.ok(Date.now() < deadline, 'Legion did not come to the front');
+  }
   const upload = invoke(page, 'transfer_upload', { machine: 'tower', dir, handles: null });
   upload.catch(() => {});
   await tapOutside(picked);
