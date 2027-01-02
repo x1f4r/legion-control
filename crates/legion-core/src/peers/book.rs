@@ -462,8 +462,8 @@ impl Book {
         own: &PeerKey,
         now: Timestamp,
     ) -> Result<Request, ErrorBody> {
-        shape_of_change(&self.list.list, &request.change)?;
         self.may_come_in(&request.change)?;
+        shape_of_change(&self.list.list, &request.change)?;
         if request.by.len() > MAX_BY {
             return Err(too_much("names too many machines it was made for"));
         }
