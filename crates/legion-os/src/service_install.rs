@@ -351,6 +351,7 @@ mod tests {
             &["--uid"][..],
             &["--home", "/home/me"],
             &["--allow-lan", "192.168.1.0/24"],
+            &["--later", "1"],
         ] {
             let mut args = args.clone();
             args.extend(more.iter().map(OsString::from));
