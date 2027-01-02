@@ -699,11 +699,9 @@ export function ActivityGroups({
   if (groups.length === 0) return waiting || html`<${Empty} title=${emptyText} action=${emptyAction}>${emptyHint}<//>`;
 
   // Names are fitted against their neighbours, so the part that differs stays in sight.
-  const nameOf = (item) => {
-    if (!item) return null;
-    if (item._transfer) return formatDeviceTransferTitle(item._transfer, technical);
-    return jobTitle(item, technical);
-  };
+  const nameOf = (item) =>
+    item._transfer ? formatDeviceTransferTitle(item._transfer, technical) : jobTitle(item, technical);
+  const namesByGroup = groups.map((group) => group.items.map(nameOf));
 
   return html`
     <div class="activity">
@@ -713,9 +711,10 @@ export function ActivityGroups({
             ${!(hideFirstLabel && idx === 0) ? html`<h2 class="label">${group.label}</h2>` : null}
             <${FileNameList} className="list" lines=${1}>
               ${group.items.map((item, i) => {
-                const beforeTitle = nameOf(group.items[i - 1]);
-                const afterTitle = nameOf(group.items[i + 1]);
-                const hasTwin = group.items.some((other) => other !== item && nameOf(other) === nameOf(item));
+                const names = namesByGroup[idx];
+                const beforeTitle = names[i - 1] ?? null;
+                const afterTitle = names[i + 1] ?? null;
+                const hasTwin = names.indexOf(names[i]) !== names.lastIndexOf(names[i]);
                 if (item._transfer) {
                   return html`
                     <${DeviceTransferRow}
