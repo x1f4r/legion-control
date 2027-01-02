@@ -204,8 +204,8 @@ pub struct Session {
     transport: Arc<tokio::sync::Mutex<Option<BoxHandle>>>,
     stream_opener: Option<Arc<dyn crate::content::StreamOpener>>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
-    /// Cancelled once the far side says nothing more or the session is closed, so that nobody goes on
-    /// writing to it.
+    /// Cancelled once the far side says nothing more or the session is closed or dropped, so that
+    /// nobody goes on writing to it.
     silent: CancellationToken,
     /// Cancelled once the reader has told every call what became of it.
     read_out: CancellationToken,
@@ -713,6 +713,10 @@ impl Session {
     /// `gate` guards a call sent to an unsealed relay on behalf of another machine (see
     /// [`RelayGate`]): it is asked under the stdin lock, in the step that writes the request's
     /// first byte, and a refusal is [`CallError::Refused`].
+    ///
+    /// The session ends if this is dropped while the request is written and a part of it was taken.
+    /// The calls that run on it may still get their answers, and new ones are
+    /// [`CallError::NotWritten`].
     pub async fn call(
         &self,
         params: CallParams,
@@ -857,7 +861,7 @@ impl Session {
         };
 
         // Acquire stdin lock while respecting cancellation before any byte is written.
-        let mut stdin_guard = tokio::select! {
+        let stdin_guard = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 drop(guard);
@@ -865,30 +869,28 @@ impl Session {
             }
             lock = self.stdin.lock() => lock,
         };
-
-        let Some(writer) = stdin_guard.as_mut() else {
-            drop(stdin_guard);
-            drop(guard);
-            return Err(CallError::NotWritten(self.dead_session_error(false)));
-        };
-        if !self.is_alive() {
+        if stdin_guard.is_none() || !self.is_alive() {
             drop(stdin_guard);
             drop(guard);
             return Err(CallError::NotWritten(self.dead_session_error(false)));
         }
 
-        let mut frame = match gate {
-            Some(gate) => gate.frame(encoded.into_bytes()),
-            None => Frame::direct(encoded.into_bytes()),
+        let mut line = LineWriter {
+            stdin: stdin_guard,
+            alive: &self.alive,
+            frame: match gate {
+                Some(gate) => gate.frame(encoded.into_bytes()),
+                None => Frame::direct(encoded.into_bytes()),
+            },
         };
         let status = tokio::select! {
             biased;
-            status = write_line_tracking(writer.as_mut(), &mut frame) => Some(status),
+            status = line.write() => Some(status),
             () = self.silent.cancelled() => None,
         };
         let status = status.unwrap_or_else(|| {
             let error = io::ErrorKind::BrokenPipe.into();
-            if frame.started() {
+            if line.frame.started() {
                 WriteStatus::FailedAfterWrite(error)
             } else {
                 WriteStatus::NeverWritten(error)
@@ -896,18 +898,17 @@ impl Session {
         });
         match status {
             WriteStatus::Written => {
-                drop(stdin_guard);
+                drop(line);
             }
             WriteStatus::Refused(refusal) => {
                 // Nothing was written, so the pipe is as healthy as before.
-                drop(stdin_guard);
+                drop(line);
                 drop(guard);
                 return Err(CallError::Refused(refusal));
             }
             WriteStatus::NeverWritten(io_err) => {
-                *stdin_guard = None;
-                self.alive.store(false, Ordering::Release);
-                drop(stdin_guard);
+                line.end_session();
+                drop(line);
                 let last_word = self.last_word(&mut reply_rx).await;
                 drop(guard);
                 return Err(CallError::NotWritten(match last_word {
@@ -916,9 +917,8 @@ impl Session {
                 }));
             }
             WriteStatus::FailedAfterWrite(io_err) => {
-                *stdin_guard = None;
-                self.alive.store(false, Ordering::Release);
-                drop(stdin_guard);
+                line.end_session();
+                drop(line);
                 let last_word = self.last_word(&mut reply_rx).await;
                 drop(guard);
                 return match last_word {
@@ -988,6 +988,7 @@ impl Session {
             .get_or_init(|| Instant::now() + self.last_word_wait)
     }
 
+    /// Asks the far side to end a call, and waits a moment until that is written.
     async fn send_cancel(&self, target_id: &Id) {
         let cancel_id = Id::Number(self.next_id.fetch_add(1, Ordering::Relaxed));
         let req = Request::new(
@@ -1002,19 +1003,27 @@ impl Session {
             return;
         };
         line.push('\n');
-        let sent = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut stdin_guard = self.stdin.lock().await;
-            if let Some(writer) = stdin_guard.as_mut()
-                && writer.write_all(line.as_bytes()).await.is_ok()
-            {
-                let _ = writer.flush().await;
+        let stdin = Arc::clone(&self.stdin);
+        let alive = Arc::clone(&self.alive);
+        let silent = self.silent.clone();
+        // On its own, so that it is not given up half way when the time is over: the far side still
+        // wants to know once it reads on, and the other calls need the session.
+        let sent = tokio::spawn(async move {
+            let write = async {
+                let mut line = LineWriter {
+                    stdin: stdin.lock().await,
+                    alive: &alive,
+                    frame: Frame::direct(line.into_bytes()),
+                };
+                let _ = line.write().await;
+            };
+            tokio::select! {
+                biased;
+                () = silent.cancelled() => {}
+                () = write => {}
             }
         });
-        tokio::select! {
-            biased;
-            _ = sent => {}
-            () = self.silent.cancelled() => {}
-        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), sent).await;
     }
 
     /// Closes stdin to signal EOF, waits briefly for clean exit, and closes the underlying
@@ -1115,6 +1124,8 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+        // A cancel that is still being written gives the writer back.
+        self.silent.cancel();
         if let Ok(mut guard) = self.stdin.try_lock() {
             guard.take();
         }
@@ -1162,26 +1173,53 @@ enum WriteStatus {
     FailedAfterWrite(io::Error),
 }
 
-/// Writes one request line, telling apart a request the remote never saw from one it may have.
-async fn write_line_tracking<W: AsyncWrite + Unpin + ?Sized>(
-    writer: &mut W,
-    frame: &mut Frame,
-) -> WriteStatus {
-    match frame.write_to(writer).await {
-        Ok(()) => {}
-        Err(FrameWriteError::Refused(refusal)) => return WriteStatus::Refused(refusal),
-        Err(FrameWriteError::Io {
-            error,
-            started: false,
-        }) => return WriteStatus::NeverWritten(error),
-        Err(FrameWriteError::Io {
-            error,
-            started: true,
-        }) => return WriteStatus::FailedAfterWrite(error),
+/// The writer of a session while one line is written to it.
+///
+/// A line that is given up half way, also because whoever writes it is dropped, ends the session.
+/// The next one would be joined to it, and the far side could read neither of them, nor say whose
+/// they were.
+struct LineWriter<'a> {
+    stdin: tokio::sync::MutexGuard<'a, Option<BoxWriter>>,
+    alive: &'a AtomicBool,
+    frame: Frame,
+}
+
+impl LineWriter<'_> {
+    /// Writes the line, telling apart a request the remote never saw from one it may have.
+    async fn write(&mut self) -> WriteStatus {
+        let Some(writer) = self.stdin.as_mut() else {
+            return WriteStatus::NeverWritten(io::ErrorKind::BrokenPipe.into());
+        };
+        match self.frame.write_to(writer).await {
+            Ok(()) => {}
+            Err(FrameWriteError::Refused(refusal)) => return WriteStatus::Refused(refusal),
+            Err(FrameWriteError::Io {
+                error,
+                started: false,
+            }) => return WriteStatus::NeverWritten(error),
+            Err(FrameWriteError::Io {
+                error,
+                started: true,
+            }) => return WriteStatus::FailedAfterWrite(error),
+        }
+        match writer.flush().await {
+            Ok(()) => WriteStatus::Written,
+            Err(err) => WriteStatus::FailedAfterWrite(err),
+        }
     }
-    match writer.flush().await {
-        Ok(()) => WriteStatus::Written,
-        Err(err) => WriteStatus::FailedAfterWrite(err),
+
+    /// Nothing is written to the far side any more. What it still says is read.
+    fn end_session(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        *self.stdin = None;
+    }
+}
+
+impl Drop for LineWriter<'_> {
+    fn drop(&mut self) {
+        if self.frame.started() && !self.frame.is_done() {
+            self.end_session();
+        }
     }
 }
 

@@ -25,7 +25,8 @@ use legion_wire::{
 };
 use serde_json::{Value, json};
 use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+    DuplexStream, Lines,
 };
 use tokio::task::JoinHandle;
 
@@ -632,6 +633,183 @@ async fn no_call_outlives_its_session() {
             }
         }
     }
+}
+
+/// The next line that the far side reads, if it can be read at all.
+async fn line_of<R: AsyncBufRead + Unpin>(lines: &mut Lines<R>) -> Option<Value> {
+    let line = lines.next_line().await.unwrap().unwrap();
+    serde_json::from_str(&line).ok()
+}
+
+/// Calls, and gives the call up after so many milliseconds.
+async fn give_up_after(millis: u64, session: &Session, args: Value) {
+    let limit = Duration::from_millis(millis);
+    let result = tokio::time::timeout(limit, call(session, args)).await;
+    assert!(result.is_err(), "{result:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_is_dropped_half_way_leaves_no_other_call_waiting() {
+    for known in [true, false] {
+        let (from_far, far_out) = tokio::io::duplex(1024);
+        let (to_far, far_in) = tokio::io::duplex(1024);
+        let (session, mut far_out) = over_pipes(known, (from_far, to_far), far_out).await;
+        let far = async move {
+            let mut lines = BufReader::new(far_in).lines();
+            if !known {
+                line_of(&mut lines).await.unwrap();
+            }
+            let first = line_of(&mut lines).await.unwrap();
+            // It is busy until the large request has been dropped and another one was made.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(line_of(&mut lines).await, None, "half a request");
+            assert_eq!(lines.next_line().await.unwrap(), None);
+            // As `legion rpc` does, it still answers what it runs when it is asked nothing more.
+            let reply = json!({"jsonrpc": "2.0", "id": first["id"], "result": {"done": true}});
+            let _ = far_out.write_all(format!("{reply}\n").as_bytes()).await;
+        };
+        let others = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            give_up_after(300, &session, json!({"text": "x".repeat(5000)})).await;
+            call(&session, json!({})).await
+        };
+        let (first, next, ()) = within("a call", async {
+            tokio::join!(call(&session, json!({})), others, far)
+        })
+        .await;
+        assert_eq!(first.unwrap(), json!({"done": true}), "known: {known}");
+        // So whoever makes it may make it once more in a new session.
+        assert!(
+            matches!(next, Err(CallError::NotWritten(_))),
+            "known: {known}: {next:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_is_dropped_half_way_cuts_a_stream() {
+    let (session, far) = over_a_stream();
+    let far = async move {
+        let mut frames = FrameReader::new(far.recv);
+        request(&mut frames).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        // The second one is no request, and the far side ends with the stream that broke.
+        assert_eq!(request(&mut frames).await, None);
+        drop(far.send);
+    };
+    let others = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        give_up_after(300, &session, large()).await;
+        call(&session, json!({})).await
+    };
+    let (first, next, ()) = within("a call", async {
+        tokio::join!(call(&session, json!({})), others, far)
+    })
+    .await;
+    assert!(
+        matches!(first, Err(CallError::LostInFlight(_))),
+        "{first:?}"
+    );
+    assert!(matches!(next, Err(CallError::NotWritten(_))), "{next:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_is_dropped_before_or_behind_its_line_costs_nothing() {
+    // Nothing of it was taken.
+    let (from_far, far_out) = tokio::io::duplex(1024);
+    let (session, _far_out) = over_pipes(true, (from_far, Full(true)), far_out).await;
+    give_up_after(300, &session, json!({})).await;
+    assert!(session.is_alive());
+
+    // All of it was taken, and it only waits until that is under way.
+    let (session, far) = over_a_stream();
+    give_up_after(300, &session, json!({"text": "x".repeat(200_000)})).await;
+    assert!(session.is_alive());
+    let far = async move {
+        let mut frames = FrameReader::new(far.recv);
+        let mut out = FrameWriter::new(far.send, Zip::Off);
+        request(&mut frames).await.unwrap();
+        let next = request(&mut frames).await.unwrap();
+        out.send(answer(&next["id"], json!({"done": true})))
+            .await
+            .unwrap();
+        (frames, out)
+    };
+    let (next, _far) = within("the next call", async {
+        tokio::join!(call(&session, json!({})), far)
+    })
+    .await;
+    assert_eq!(next.unwrap(), json!({"done": true}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_that_finds_no_room_is_still_written_as_one_line() {
+    for known in [true, false] {
+        let (from_far, far_out) = tokio::io::duplex(1024);
+        let (to_far, mut far_in) = tokio::io::duplex(1024);
+        let (session, mut far_out) = over_pipes(known, (from_far, to_far), far_out).await;
+        if !known {
+            far_in
+                .read_buf(&mut Vec::with_capacity(1024))
+                .await
+                .unwrap();
+        }
+        let cancel = CancellationToken::new();
+        // Behind this there is room for the beginning of a line.
+        let text = json!({"text": "x".repeat(900)});
+        let first = call_until(&session, text, cancel.clone());
+        let next = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            cancel.cancel();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            call(&session, json!({})).await
+        };
+        let far = async move {
+            // Longer than a cancel is waited for, and not so long as the answer to it.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let mut lines = BufReader::new(far_in).lines();
+            let first = line_of(&mut lines).await.expect("the first call");
+            let cancel = line_of(&mut lines).await.expect("the cancel");
+            assert_eq!(cancel["method"], json!("cancel"));
+            assert_eq!(cancel["params"], json!({"id": first["id"]}));
+            let next = line_of(&mut lines).await.expect("the next call");
+            for asked in [first, next] {
+                let reply = json!({"jsonrpc": "2.0", "id": asked["id"], "result": asked["id"]});
+                let reply = format!("{reply}\n");
+                far_out.write_all(reply.as_bytes()).await.unwrap();
+            }
+            (lines, far_out)
+        };
+        let (first, next, _far) = within("a call", async { tokio::join!(first, next, far) }).await;
+        assert!(first.is_ok(), "known: {known}: {first:?}");
+        assert!(next.is_ok(), "known: {known}: {next:?}");
+        assert!(session.is_alive());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_is_dropped_writes_nothing_more() {
+    let (from_far, far_out) = tokio::io::duplex(1024);
+    let (to_far, mut far_in) = tokio::io::duplex(1024);
+    let (session, _far_out) = over_pipes(true, (from_far, to_far), far_out).await;
+    let cancel = CancellationToken::new();
+    let text = json!({"text": "x".repeat(900)});
+    let asked = tokio::time::timeout(
+        Duration::from_secs(5),
+        call_until(&session, text, cancel.clone()),
+    );
+    let (asked, ()) = tokio::join!(asked, async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // There is no room for it.
+        cancel.cancel();
+    });
+    assert!(asked.is_err(), "{asked:?}");
+    drop(session);
+    let mut all = Vec::new();
+    within("the end", far_in.read_to_end(&mut all))
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 1024);
 }
 
 /// Numbers that are the same in every run.
