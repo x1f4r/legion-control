@@ -255,19 +255,26 @@ switch() {
 }
 plug() { ip -n "$1" link set "$2" master bridge up; }
 
+# The numbers in a list such as 0-3,8,10-11, one on each line.
+numbers() { local part; for part in ${1//,/ }; do seq "${part%-*}" "${part#*-}"; done; }
+
 # One processor takes in all that arrives here, at the other end of a queue that several feed. A queue
 # lets a packet go on the processor that has put it in. While that has other work, the next packet, from
 # another one, overtakes. Behind this place all stay on one processor, in order, also in later queues.
 # Only where it takes that: each time costs a packet the moment in which another processor wakes up. And
 # what a program sends would pile up there, and be more at once than the first queue holds.
 in_order() {
-  local processor mask
-  processor=$(($(ip netns exec "$1" cat "/sys/class/net/$2/ifindex") % $(nproc --all)))
-  # A mask in groups of 32 bits, as the kernel wants it. The ends of the cables take turns.
+  local index processor mask
+  index="$(ip netns exec "$1" cat "/sys/class/net/$2/ifindex")"
+  # The ends of the cables take turns.
+  processor="${PROCESSORS[index % ${#PROCESSORS[@]}]}"
+  # A mask in groups of 32 bits, as the kernel wants it.
   printf -v mask '%x' $((1 << processor % 32))
-  for ((; processor >= 32; processor -= 32)); do mask+=,00000000; done
+  for ((index = processor / 32; index > 0; index--)); do mask+=,00000000; done
+  # It also takes the mask of a processor that it cannot use, and does nothing then.
   # shellcheck disable=SC2016
-  ip netns exec "$1" bash -euc 'echo "$1" >"$2"' - "$mask" "/sys/class/net/$2/queues/rx-0/rps_cpus"
+  ip netns exec "$1" bash -euc 'echo "$1" >"$2"; grep -q "[1-9a-f]" "$2"' - "$mask" "/sys/class/net/$2/queues/rx-0/rps_cpus" ||
+    die "processor $processor does not take in the packets that arrive at $2 of $1"
 }
 
 # The line from a router to the internet. Each direction first has to get through at its rate and then
@@ -395,6 +402,9 @@ keep() {
   DELAY="$(awk -v rtt="$rtt" -v lines="$lines" 'BEGIN { printf "%d", rtt * 1000 / 2 / lines - 100 }')"
   LOST="$(awk -v loss="$loss" -v lines="$lines" 'BEGIN { printf "%.4f", 100 * (1 - (1 - loss / 100) ^ (1 / lines)) }')"
   QUEUE="$(awk -v rate="$rate" -v queue="$queue" 'BEGIN { printf "%d", 1 + rate * queue * 1000 / 8 / 1514 }')"
+
+  # Those that are there. A virtual machine may have room for many more.
+  mapfile -t PROCESSORS < <(numbers "$(</sys/devices/system/cpu/online)")
 
   local homes=(192.168.1 192.168.10 192.168.50 10.0.0) index name kind address reach
   # The relay is on the internet itself, or on the switch like the machines.

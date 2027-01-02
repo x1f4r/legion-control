@@ -243,6 +243,24 @@ def packet_sizes(network, name, server):
     check(1400 < size <= 1514, f"{name}: a full stream is sent in packets of {size:.0f} bytes")
 
 
+def queue_checks(network, name, way):
+    """Behind a queue that several feed one processor takes in the packets, or they would overtake each other."""
+
+    def inside(*command):
+        return need(NET, "exec", name, "--root", "relay", *command).split()
+
+    if way == "switch":
+        places = [(space, "eth0") for space in inside("ls", "/run/netns") if space != "internet"]
+    else:
+        places = [(space, device) for space in inside("ls", "/run/netns") if space.endswith("-line") for device in ("home", "net")]
+    wrong = {}
+    for space, device in places:
+        mask = inside("ip", "netns", "exec", space, "cat", f"/sys/class/net/{device}/queues/rx-0/rps_cpus")[0]
+        if int(mask.replace(",", ""), 16).bit_count() != 1:
+            wrong[f"{space} {device}"] = mask
+    check(places and not wrong, f"{name}: one processor takes in the packets behind each of {len(places)} queues{f', but not so: {wrong}' if wrong else ''}")
+
+
 def routers_checks(network, name, way):
     """Two machines behind a router each try to reach each other directly."""
     sides = [("tower", "laptop"), ("laptop", "tower")]
@@ -355,6 +373,7 @@ def check_profile(name, wanted):
         else:
             server, part = "tower", 1
             network.serve("tower", WEB)
+        queue_checks(network, name, way)
         packet_sizes(network, name, server)
         line_checks(network, name, wanted, "laptop", server, part)
         if way in ("nat", "strict"):

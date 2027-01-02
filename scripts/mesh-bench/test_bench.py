@@ -274,6 +274,13 @@ class Networks(unittest.TestCase):
         self.assertEqual((result.returncode, result.stderr), (0, ""))
 
 
+    def test_the_processors_that_are_there_may_have_gaps_between_them(self):
+        for text, wanted in (("0-3", "0 1 2 3"), ("0", "0"), ("0-1,4,62-65", "0 1 4 62 63 64 65")):
+            play = 'source "$1"; numbers "$2"'
+            result = subprocess.run(["bash", "-c", play, "-", str(HERE / "net.sh"), text], capture_output=True, text=True, check=False)
+            self.assertEqual((result.stdout.split(), result.stderr), (wanted.split(), ""))
+
+
 class Settings(unittest.TestCase):
     def test_every_budget_can_be_compared(self):
         profiles = compare.round_trips(PROFILES)
