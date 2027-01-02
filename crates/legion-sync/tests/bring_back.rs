@@ -993,7 +993,7 @@ fn an_interrupted_first_start_does_not_take_the_folder_of_another_index() {
 /// What others deleted here still counts when the list of it would go with what is known of them.
 #[test]
 fn deletions_count_together_after_a_new_start() {
-    for what in ["token lost", "restored", "rebuilt", "left"] {
+    for what in ["token lost", "restored", "rebuilt", "left", "other anew"] {
         let root = scratch();
         let t = root.path();
         let [mut tower, _, mut pi] = three_with(t, 5);
@@ -1024,10 +1024,18 @@ fn deletions_count_together_after_a_new_start() {
                 fs::remove_file(t.join("pi/new")).unwrap();
             }
             "rebuilt" => drop(pi.rebuild_from_disk(ts(12)).unwrap()),
-            _ => pi.remove_member("tower").unwrap(),
+            "left" => pi.remove_member("tower").unwrap(),
+            _ => {
+                let before = tower.meta().unwrap().incarnation;
+                drop(tower);
+                fs::remove_dir_all(token_store_dir(&t.join("tower"), "tower")).unwrap();
+                let tower = open(t, "tower");
+                assert_ne!(tower.meta().unwrap().incarnation, before);
+                pull(&mut pi, &tower, 12).unwrap();
+            }
         }
         let rotated = pi.meta().unwrap().incarnation != before;
-        assert_eq!(rotated, what != "left", "{what}");
+        assert_eq!(rotated, !matches!(what, "left" | "other anew"), "{what}");
         fs::remove_file(t.join("pi/4")).unwrap();
         fs::remove_file(t.join("pi/dir/deep")).unwrap();
         assert!(pi.scan(ts(13)).unwrap().brake_tripped, "{what}");

@@ -3740,6 +3740,9 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 cursor.prior_incarnations.remove(0);
             }
         }
+        // All but what it deleted here: that is as gone as before, and the brakes count it.
+        let mut meta = self.meta()?;
+        keep_recently_gone(&mut meta, [&cursor]);
         cursor.incarnation = new_inc;
         cursor.done_ahead.clear();
         cursor.last_seen_fingerprint = None;
@@ -3776,11 +3779,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             .map(|d| (d.peer, d.path))
             .collect();
 
-        let needs_rollback_confirm = self
-            .meta()
-            .ok()
-            .and_then(|m| m.rollback_claims_by_peer.get(peer_id).cloned())
-            .is_some_and(|s| s.needs_confirm());
+        let claims = meta.rollback_claims_by_peer.get(peer_id);
+        let needs_rollback_confirm = claims.is_some_and(|s| s.needs_confirm());
         let mut remove_problems = vec![
             peer_problem_key(peer_id, ProblemKind::DuplicateMemberId, ""),
             peer_problem_key(peer_id, ProblemKind::HeldBackLimitReached, ""),
@@ -3797,6 +3797,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         }
 
         let mut batch = StoreBatch {
+            folder_meta: Some(meta),
             remove_held_back,
             remove_deferrals,
             remove_problems,
