@@ -33,6 +33,7 @@ import {
 } from '../lib/files.js';
 import { buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
 import { TEXT_CHUNK_BYTES, textPage } from '../lib/text-reader.js';
+import { followTransfers } from '../lib/transfers.js';
 import { formatBytePair, formatBytes, formatRelativeTime } from '../lib/format.js';
 import { createFullscreenController, formatSpeed, PLAYBACK_SPEEDS, queueNeighbors } from '../lib/player.js';
 import { Choices, Meter, Sheet, writeClipboard } from './common.js';
@@ -374,6 +375,7 @@ export function FilesViewer({
   const downloadingKeyRef = useRef(null);
   // The open that was asked for last, so Cancel reaches one that has no transfer yet.
   const openAskRef = useRef(null);
+  const followingRef = useRef(null);
   const playbackRef = useRef({ key: fileKey, time: 0, wantPlay: false });
   const pendingResumeRef = useRef(null);
   const recoveryRef = useRef({ key: fileKey, lastAttemptAt: 0, inFlight: false });
@@ -727,7 +729,6 @@ export function FilesViewer({
   }, []);
 
   function syncOpenStateFromTransfers(list) {
-    if (!Array.isArray(list)) return;
     const cur = openStateRef.current;
     if (cur.key !== fileKey) return;
 
@@ -813,27 +814,8 @@ export function FilesViewer({
     setTextToolsOpen(false);
     if (!allowExternalOpen) return undefined;
 
-    let alive = true;
-    const unsub =
-      typeof link?.onTransferEvent === 'function'
-        ? link.onTransferEvent((list) => {
-            if (alive) syncOpenStateFromTransfers(list);
-          })
-        : () => {};
-
-    if (typeof link?.transfers === 'function') {
-      link
-        .transfers()
-        .then((list) => {
-          if (alive) syncOpenStateFromTransfers(list);
-        })
-        .catch(() => {});
-    }
-
-    return () => {
-      alive = false;
-      if (typeof unsub === 'function') unsub();
-    };
+    followingRef.current = followTransfers(link, syncOpenStateFromTransfers);
+    return followingRef.current.stop;
   }, [fileKey, allowExternalOpen, link]);
 
   async function handleOpenExternally() {
@@ -916,16 +898,7 @@ export function FilesViewer({
               }
             : prev,
         );
-        if (typeof link?.transfers === 'function') {
-          link
-            .transfers()
-            .then((list) => {
-              if (activeFileKeyRef.current === targetKey) {
-                syncOpenStateFromTransfers(list);
-              }
-            })
-            .catch(() => {});
-        }
+        followingRef.current?.read();
         return;
       }
 
@@ -1305,9 +1278,8 @@ export function FilesViewer({
       } else if (
         category === 'image' &&
         caps?.hasRead &&
-        effectiveEntry.size != null &&
-        effectiveEntry.size > 0 &&
-        effectiveEntry.size <= 1048576
+        effectiveEntry.size !== 0 &&
+        !(effectiveEntry.size > 1048576)
       ) {
         // Inline fallback for small pictures on older machines without content addresses or thumbnails.
         setMediaState({

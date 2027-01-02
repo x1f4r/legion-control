@@ -2479,3 +2479,18 @@ filesTabTest('a favourite is called gone once its machine is on again', PHONE, a
   await pullDown(page);
   await page.locator('main .row', { hasText: 'Passport.pdf' }).filter({ hasText: 'Moved or deleted' }).waitFor();
 });
+
+filesTabTest('a recent file tells its size and date as they are, not as they were', PHONE, async ({ server, page }) => {
+  await page.goto(`${server.url}/?mock=multi#/files`, { waitUntil: 'domcontentloaded' });
+  await page.evaluate(() => {
+    const seen = { machine: 'tower', path: '/home/me/notes.txt', name: 'notes.txt', kind: 'file', category: 'text', size: 7, mtime: '2024-01-02T03:04:05Z' };
+    localStorage.setItem('legion.files.recent.v1', JSON.stringify([{ ...seen, openedAt: Date.now() - 86_400_000 }]));
+  });
+  await page.goto(`${server.url}/?mock=multi&again#/files/@recent`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.__LEGION_MOCK_CALLS__?.some((call) => call.tool === 'fs.stat'));
+  await page.waitForTimeout(300);
+  await page.locator('.file-row', { hasText: 'notes.txt' }).click();
+  await page.locator('.viewer').getByRole('button', { name: 'More' }).click();
+  const facts = await page.locator('.viewer-menu .sheet-sub').innerText();
+  assert.match(facts, /^Text, 124 B, changed 1 h ago, on tower$/);
+});
