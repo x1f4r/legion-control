@@ -465,6 +465,75 @@ test('pause holds the place without holding up other uploads, and cancel removes
   assert.ok(![...machine.files.keys()].some((name) => name.includes('legion-part') || name.includes('b.mkv')));
 });
 
+test('a silent machine holds up no other, and its own uploads go on in their order', async () => {
+  let away = true;
+  const waits = [];
+  const machine = fakeMachine({
+    before: (c) => {
+      if (away && c.on === 'laptop') throw offline;
+    },
+  });
+  const { uploads, settled } = start(machine, { wait: () => new Promise((resolve) => waits.push(resolve)) });
+  const listed = async (ids) => (await uploads.transfers()).filter((item) => ids.includes(item.id));
+  const files = (...names) => names.map((name) => fileOf(name, bytesOf(2 * MIB)));
+  const late = await uploads.upload({ machine: 'laptop', dir: '~', files: files('1.bin', '2.bin', '3.bin', '4.bin') });
+  const other = await uploads.upload({ machine: 'tower', dir: '~', files: files('a.bin', 'b.bin', 'c.bin', 'd.bin') });
+  for (const id of other.ids) assert.equal((await settled(id)).state, 'done');
+  assert.deepEqual((await listed(late.ids)).map((item) => [item.state, item.waiting]), [
+    ['running', true],
+    ['running', true],
+    ['running', true],
+    ['queued', true],
+  ]);
+  away = false;
+  uploads.retryNow();
+  for (const id of late.ids) assert.equal((await settled(id)).state, 'done');
+  assert.ok((await listed(late.ids)).every((item) => !item.waiting));
+});
+
+test('no more than three files are on their way, also once a silent machine is back', async () => {
+  let away = true;
+  let now = 0;
+  let most = 0;
+  const machine = fakeMachine({
+    before: async (c) => {
+      if (away && c.on === 'laptop') throw offline;
+      if (c.tool !== 'fs.write') return;
+      most = Math.max(most, (now += 1));
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      now -= 1;
+    },
+  });
+  const { uploads, settled } = start(machine, { wait: () => new Promise((resolve) => setTimeout(resolve, 2)) });
+  const films = (...names) => names.map((name) => fileOf(name, bytesOf(8 * MIB)));
+  const late = await uploads.upload({ machine: 'laptop', dir: '~', files: films('1.bin', '2.bin', '3.bin') });
+  const other = await uploads.upload({ machine: 'tower', dir: '~', files: films('a.bin', 'b.bin', 'c.bin') });
+  await settled(other.ids[0], ['running']);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  away = false;
+  for (const id of [...late.ids, ...other.ids]) assert.equal((await settled(id)).state, 'done');
+  assert.equal(most, 3);
+});
+
+test('Cancel does not wait for a silent machine, which loses the partial file once it answers', async () => {
+  let silent = false;
+  const machine = fakeMachine({ after: (c) => (silent ||= c.number === 2 && c.tool === 'fs.write') });
+  const call = (tool, args, { signal, ...options }) => {
+    if (!silent) return machine.call(tool, args, options);
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject({ code: 'cancelled' })));
+  };
+  const { uploads, settled } = start({ call }, { wait: () => new Promise((resolve) => setTimeout(resolve, 1)) });
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('film.mkv', bytesOf(20 * MIB))] });
+  while (!silent) await new Promise((resolve) => setTimeout(resolve, 1));
+  const from = Date.now();
+  await uploads.transferControl(id, 'cancel');
+  assert.equal((await settled(id)).state, 'cancelled');
+  assert.ok(Date.now() - from < 10_000);
+  assert.equal(machine.files.size, 1);
+  silent = false;
+  while (machine.files.size > 0) await new Promise((resolve) => setTimeout(resolve, 1));
+});
+
 test('a folder is one row, keeps its tree, and never merges into a folder of the same name', async () => {
   const machine = fakeMachine();
   machine.dirs.add('~/trip');

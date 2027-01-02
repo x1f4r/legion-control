@@ -24,6 +24,8 @@ const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 const KEEP_FINISHED = 50;
 const NAME_TRIES = 200;
 const PROGRESS_INTERVAL_MS = 150;
+// How often a silent machine is asked to remove what it still has of an upload that is over: half an hour.
+const MAX_REMOVE_TRIES = 60;
 // Linux takes no more in a name, and a machine needs some of it for its own while it writes a file.
 const MAX_NAME_BYTES = 255;
 const MAX_WRITE_NAME_BYTES = 200;
@@ -200,12 +202,19 @@ export function createUploads({
   const listeners = new Set();
   let sequence = 0;
   let clears = 0;
-  let sending = 0;
-  const places = [];
+  /** The files on their way and their uploads, and who waits to be one of them. */
+  const places = new Map();
+  const line = [];
   let chunkBytes = FIRST_CHUNK_BYTES;
   let notifyTimer = null;
 
-  const snapshot = () => jobs.map((job) => ({ ...job.item }));
+  /** Machines that gave no answer and are asked again after a while. */
+  const silentMachines = () => new Set(jobs.filter(({ item }) => item.waiting).map(({ item }) => item.machine));
+
+  function snapshot() {
+    const silent = silentMachines();
+    return jobs.map(({ item }) => ({ ...item, waiting: item.waiting || (item.state === 'queued' && silent.has(item.machine)) }));
+  }
 
   function notify({ soon = false } = {}) {
     if (soon) {
@@ -225,7 +234,7 @@ export function createUploads({
   }
 
   function setState(job, state, extra = {}) {
-    Object.assign(job.item, { state, error: null, rate: null, unsent: null, unsure: false }, extra);
+    Object.assign(job.item, { state, error: null, rate: null, unsent: null, unsure: false, waiting: false }, extra);
     if (!jobs.includes(job)) return;
     if (TERMINAL.has(state)) job.item.finished = new Date(now()).toISOString();
     notify();
@@ -248,6 +257,28 @@ export function createUploads({
 
   function wakeUp(job) {
     for (const resume of job.waiting.splice(0)) resume();
+    moveUp();
+  }
+
+  /** Ends the waits and the calls of a `job` that was cancelled. */
+  function stopNow(job) {
+    for (const call of job.calls) call.abort();
+    wakeUp(job);
+  }
+
+  const moveUp = () => line.splice(0).forEach((look) => look());
+
+  /** Waits until `entry` is one of the few files on their way. One that was before comes first. */
+  async function takePlace(job, entry, { again = false } = {}) {
+    while (!places.has(entry) && places.size >= PARALLEL) {
+      await new Promise((look) => (again ? line.unshift(look) : line.push(look)));
+      checkpoint(job);
+    }
+    places.set(entry, job);
+  }
+
+  function leavePlace(entry) {
+    if (places.delete(entry)) moveUp();
   }
 
   const woken = (job) => new Promise((resolve) => job.waiting.push(resolve));
@@ -258,16 +289,45 @@ export function createUploads({
     if (job.paused) throw PAUSED;
   }
 
-  /** Waits before asking a machine again that did not answer, or gives up with its error. */
+  /**
+   * Waits before asking a machine again that did not answer, or gives up with its error. What goes
+   * to other machines moves up meanwhile.
+   */
   async function backOff(job, attempt, err) {
     checkpoint(job);
     if (attempt >= RETRY_DELAYS_MS.length) throw err;
+    job.item.waiting = true;
+    notify();
+    for (const [entry, of] of places) if (of === job) leavePlace(entry);
+    pump();
     await Promise.race([wait(RETRY_DELAYS_MS[attempt]), woken(job)]);
     checkpoint(job);
   }
 
-  const tool = (job, name, args, signal = AbortSignal.timeout(CALL_TIMEOUT_MS)) =>
-    job.call(name, args, { on: job.item.machine, signal });
+  async function tool(job, name, args, look) {
+    const limit = new AbortController();
+    const late = setTimeout(() => limit.abort(new DOMException('No answer in time.', 'TimeoutError')), CALL_TIMEOUT_MS);
+    // What may have made the finished file by now is waited for, also after Cancel.
+    if (!look && name !== 'fs.move' && args.mode !== 'create') job.calls.add(limit);
+    try {
+      const answer = await job.call(name, args, { on: job.item.machine, signal: look || limit.signal });
+      answered(job);
+      return answer;
+    } catch (err) {
+      if (!isLost(err)) answered(job);
+      throw err;
+    } finally {
+      clearTimeout(late);
+      job.calls.delete(limit);
+    }
+  }
+
+  function answered(job) {
+    if (!job.item.waiting) return;
+    job.item.waiting = false;
+    notify();
+    pump();
+  }
 
   /** Calls a tool whose repetition does no harm until it answers, or once when it is part of a `look`. */
   async function ask(job, name, args, look) {
@@ -482,6 +542,8 @@ export function createUploads({
       const length = Math.min(chunkBytes, file.size - offset);
       const content = await read(file, file.slice(offset, offset + length));
       checkpoint(job);
+      // Whether the machine answers again is asked without a place.
+      if (!job.item.waiting) await takePlace(job, entry, { again: true });
       const startedAt = now();
       try {
         if ((await append(job, entry, offset, content)) !== offset + length) throw notWhole();
@@ -517,11 +579,10 @@ export function createUploads({
 
   /** Sends one file, when one of the few places for it is free. */
   async function send(job, entry, dir, name) {
-    while (sending >= PARALLEL) await new Promise((resolve) => places.push(resolve));
-    sending += 1;
     entry.dir = dir;
     try {
       checkpoint(job);
+      await takePlace(job, entry);
       const small = entry.file.size <= SMALL_FILE_BYTES && bytesIn(name) <= MAX_WRITE_NAME_BYTES;
       const sent = small ? sendSmall : sendLarge;
       entry.name = await sent(job, entry, dir, name);
@@ -531,8 +592,7 @@ export function createUploads({
       await settle(job, entry);
       if (!entry.done) throw err;
     } finally {
-      sending -= 1;
-      places.shift()?.();
+      leavePlace(entry);
     }
     progress(job, entry, entry.file.size);
   }
@@ -557,8 +617,9 @@ export function createUploads({
         // Of a folder without its partial one, nobody can tell whose it is.
         there = file ? await holds(job, joinFilePath(entry.dir, maybe), await read(file), file.size, look) : undefined;
       }
-    } catch {
+    } catch (err) {
       there = undefined;
+      if (part && isLost(err) && jobs.includes(job)) removeLater(job, part);
     }
     if (there) Object.assign(entry, { name: entry.name || maybe, done: true });
     else if (there === false) entry.maybe = null;
@@ -579,6 +640,15 @@ export function createUploads({
     } catch (err) {
       if (err?.code === 'not_found') return true;
       throw err;
+    }
+  }
+
+  /** Asks for the removal of `part` until the machine answers. Nobody waits for that. */
+  async function removeLater(job, part) {
+    for (let attempt = 0; attempt < MAX_REMOVE_TRIES && jobs.includes(job); attempt += 1) {
+      await wait(RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)]);
+      const err = await tool(job, 'fs.remove', { path: part }).then(() => null, (error) => error);
+      if (!isLost(err)) return;
     }
   }
 
@@ -863,8 +933,10 @@ export function createUploads({
   }
 
   function pump() {
-    const active = jobs.filter((job) => job.started).length;
-    for (const job of jobs.filter((each) => each.item.state === 'queued' && !each.started).slice(0, PARALLEL - active)) {
+    const silent = silentMachines();
+    const active = jobs.filter((job) => job.started && !job.item.waiting).length;
+    const next = jobs.filter(({ item, started }) => item.state === 'queued' && !started && !silent.has(item.machine));
+    for (const job of next.slice(0, Math.max(0, PARALLEL - active))) {
       job.started = true;
       run(job).then(pump);
     }
@@ -894,6 +966,7 @@ export function createUploads({
         cancelled: false,
         started: false,
         waiting: [],
+        calls: new Set(),
         rateFrom: null,
         allowed: null,
         unsentNames: [],
@@ -912,6 +985,7 @@ export function createUploads({
           bytes_total: group.files.reduce((sum, { file }) => sum + file.size, 0),
           rate: null,
           error: null,
+          waiting: false,
           created: new Date(now()).toISOString(),
           finished: null,
         },
@@ -930,6 +1004,7 @@ export function createUploads({
     if (action === 'pause' && (state === 'running' || state === 'queued')) {
       job.paused = true;
       setState(job, 'paused', { pausedReason: 'user' });
+      wakeUp(job);
     } else if (action === 'resume' && (state === 'paused' || state === 'failed')) {
       job.paused = false;
       setState(job, job.started ? 'running' : 'queued', { pausedReason: undefined, finished: null });
@@ -938,7 +1013,7 @@ export function createUploads({
     } else if (action === 'cancel' && state !== 'cancelling' && (!TERMINAL.has(state) || state === 'failed')) {
       job.cancelled = true;
       setState(job, 'cancelling');
-      wakeUp(job);
+      stopNow(job);
       if (!job.started) {
         await removeParts(job);
         finish(job);
@@ -962,7 +1037,7 @@ export function createUploads({
       clears += 1;
       for (const job of stopped) {
         job.cancelled = true;
-        wakeUp(job);
+        stopNow(job);
         if (!job.started) removeParts(job);
       }
       notify();

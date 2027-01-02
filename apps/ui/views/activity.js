@@ -618,7 +618,7 @@ export function DeviceTransferRow({
             : null}
           ${problem ? html`<span class="sub wrap">${problem}</span>` : null}
         </span>
-        ${live ? html`<${LiveLine} progress=${transfer} word=${word} still=${st !== 'running'} />` : null}
+        ${live ? html`<${LiveLine} progress=${transfer} word=${word} still=${st !== 'running' || transfer.waiting} />` : null}
       </div>
       ${controls
         ? html`
