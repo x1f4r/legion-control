@@ -1992,6 +1992,77 @@ fn a_mistake_in_guests_toml_lets_nobody_in_by_it_and_is_named() {
     assert!(says(&Guests::problems(&store), &["several relays"]));
 }
 
+#[test]
+fn guests_of_several_relays_can_be_taken_out_one_by_one() {
+    let fleet = TestFleet::new(&["tower"]);
+    let (store, book) = with_guests(&fleet);
+    let now = time(NOW);
+    let invite = |name: &str, seed: u8, relay: &str| {
+        let guest = Guest {
+            relay: relay.to_owned(),
+            ..invited(name, seed, to_notes())
+        };
+        Guests::edit(&store, &book, |guests| guests.invite(guest, now))
+    };
+    let take_out = |name: &str| {
+        let gone = Guests::edit(&store, &book, |guests| Ok(guests.remove(name)));
+        assert_eq!(gone.unwrap().unwrap().name, name);
+    };
+    let door = || Guests::load(&store).unwrap().door_relay();
+    let (first, second) = ("https://one.example", "https://two.example");
+    invite("carla", 0xc0, RELAY).unwrap();
+    // No change of ours names a second relay.
+    let error = invite("dora", 0xd0, first).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(door().as_deref(), Some(RELAY));
+
+    // A person does, and now nobody is let in.
+    let file = fleet.paths("tower").config_file("guests.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let three = text.replacen(RELAY, first, 1).replacen(RELAY, second, 1);
+    assert_eq!(three.matches(RELAY).count(), 1, "{three}");
+    write(&file, &three);
+    assert_eq!(door(), None);
+    // Whoever is invited now would get a line that leads nowhere, whichever relay it names.
+    for relay in [RELAY, first, "https://three.example"] {
+        let error = invite("dora", 0xd0, relay).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict, "{relay}");
+        assert!(error.hint.unwrap().contains("remove"), "{relay}");
+    }
+    // One who is there may get the relay of another, but not one more.
+    let moved = |name: &str, relay: &str| {
+        Guests::edit(&store, &book, |guests| {
+            let mut guest = guests.remove(name).unwrap();
+            guest.relay = relay.to_owned();
+            guests.invite(guest, now)
+        })
+    };
+    let error = moved("anna", "https://three.example").unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), three);
+    moved("anna", second).unwrap();
+    assert_eq!(door(), None);
+
+    write(&file, &three);
+    take_out("anna");
+    assert_eq!(door(), None);
+    take_out("bert");
+    assert_eq!(door().as_deref(), Some(RELAY));
+    assert!(Guests::problems(&store).is_empty());
+    take_out("carla");
+    assert!(Guests::load(&store).unwrap().all().is_empty());
+
+    // So can those whose time is over, or a clock that goes back would bring them back.
+    let over = "until = \"2026-12-31T12:00:00Z\"";
+    let ended = three.replacen("until = \"2027-01-02T12:00:00Z\"", over, 1);
+    assert_ne!(ended, three);
+    write(&file, &ended);
+    let dropped = Guests::drop_ended(&store, &book, now).unwrap();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].name, "anna");
+    assert_eq!(Guests::load(&store).unwrap().all().len(), 2);
+}
+
 // ---- Who can read the files ----
 
 /// Lets every account read a folder, and on Windows and macOS all that is made in it too.

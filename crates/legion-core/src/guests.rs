@@ -299,12 +299,20 @@ impl Guests {
                 return Ok(done);
             }
             new.keys_are_free(&before, book)?;
-            if !all_the_same(new.guests.iter().map(|guest| &guest.relay)) {
+            // Only a person can have written several, and then nobody is let in. Whatever leads out of
+            // that has to work, such as taking out one after the other.
+            let was_there = |guest: &Guest| {
+                before.iter().any(|was| was.seed_key == guest.seed_key)
+                    && before.iter().any(|was| was.relay == guest.relay)
+            };
+            if !all_the_same(new.guests.iter().map(|guest| &guest.relay))
+                && !new.guests.iter().all(was_there)
+            {
                 return Err(ErrorBody::new(
                     ErrorCode::Conflict,
-                    "All guests of this machine come through one relay, and this names another one.",
+                    "All guests of this machine come through one relay, and with this there would be several.",
                 )
-                .with_hint("Use that relay, or remove the other guests first: `legion guest.list` shows them."));
+                .with_hint("Use the relay that the others have, or remove guests until one relay is left: `legion guest.list` shows them."));
             }
 
             let mut doc = edit::document(&text)?;
