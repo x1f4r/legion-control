@@ -87,6 +87,9 @@ mod sys {
     /// it may be of another account.
     const TRIES: u32 = 500;
 
+    /// The memory of a thread that waits for the end of a group.
+    pub(super) const STACK: usize = 64 * 1024;
+
     #[derive(Debug)]
     pub(super) struct Group(PathBuf);
 
@@ -180,7 +183,7 @@ mod sys {
             // says that something changed.
             let waiting = std::thread::Builder::new()
                 .name("legion-cgroup".to_owned())
-                .stack_size(64 * 1024)
+                .stack_size(STACK)
                 .spawn(move || {
                     let mut empty = 0;
                     while empty < TRIES && matches!(remove(&self.0), Rest::Running) {
@@ -196,7 +199,8 @@ mod sys {
     }
 
     /// What is left of a group.
-    enum Rest {
+    #[derive(Debug)]
+    pub(super) enum Rest {
         Nothing,
         /// Something runs in it.
         Running,
@@ -204,18 +208,24 @@ mod sys {
         Group,
     }
 
-    /// Takes a group away with those below it, which a program may have made in there. Nothing is
-    /// touched while something runs in it.
-    fn remove(group: &Path) -> Rest {
+    /// Takes a group away with those below it, which a program may have made in there, as deep as it
+    /// liked. Nothing is touched while something runs in it.
+    pub(super) fn remove(group: &Path) -> Rest {
         if populated(&fs::read_to_string(group.join(EVENTS)).unwrap_or_default()) {
             return Rest::Running;
         }
-        if let Ok(below) = fs::read_dir(group) {
-            for entry in below.flatten() {
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    remove(&entry.path());
-                }
+        // Each stands before those in it, so they go in the other order.
+        let mut below = vec![group.to_owned()];
+        let mut looked = 0;
+        while let Some(next) = below.get(looked) {
+            if let Ok(entries) = fs::read_dir(next) {
+                let folder = |entry: &fs::DirEntry| entry.file_type().is_ok_and(|it| it.is_dir());
+                below.extend(entries.flatten().filter(folder).map(|entry| entry.path()));
             }
+            looked += 1;
+        }
+        for inner in below.drain(1..).rev() {
+            let _ = fs::remove_dir(inner);
         }
         match fs::remove_dir(group) {
             Ok(()) => Rest::Nothing,
@@ -385,6 +395,26 @@ mod tests {
         assert!(!sys::populated(""));
     }
 
+    /// A program may make as many groups in each other as it likes. They are folders, and are taken
+    /// away as such.
+    #[test]
+    fn many_groups_in_each_other_are_taken_away_with_little_memory() {
+        let home = tempfile::tempdir().unwrap();
+        let group = home.path().join("call-1");
+        for (inside, depth) in [("a/", 1000), ("b/", 3)] {
+            fs::create_dir_all(group.join(inside.repeat(depth))).unwrap();
+        }
+        let top = group.clone();
+        let rest = std::thread::Builder::new()
+            .stack_size(sys::STACK)
+            .spawn(move || sys::remove(&top))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(matches!(rest, sys::Rest::Nothing), "{rest:?}");
+        assert!(!group.exists());
+    }
+
     /// With a controller switched on in the group of the service, systemd before 254 cannot start
     /// the service again while a terminal lives.
     #[test]
@@ -538,13 +568,15 @@ mod tests {
     fn goes_when_the_last_one_ended(service: &Path) {
         let group = own_subgroup("call-3").unwrap();
         let before = group.cpu().unwrap();
-        // Uses a processor, and then makes a group below its own, as a program for containers does.
-        let busy = "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done; \
+        // Uses a processor, and then makes groups below its own, as a program for containers does, and
+        // more of them in each other than any needs.
+        let busy = "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done; mkdir -p \"$1/$2\"; \
              mkdir \"$1/inside\" && echo $$ > \"$1/inside/cgroup.procs\" && echo done; read end";
         let path = service.join("call-3");
         let mut child = Command::new("sh")
             .args(["-c", &format!("read go; {busy}"), "sh"])
             .arg(&path)
+            .arg("deep/".repeat(200))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
