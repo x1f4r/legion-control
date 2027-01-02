@@ -8,6 +8,7 @@
 //! a restart that is over by then.
 
 use std::io;
+use std::mem;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -24,7 +25,7 @@ use legion_wire::{
 };
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::bytes::{Buf, Bytes};
 
@@ -56,6 +57,8 @@ struct Answer {
     frame: Frame,
     reader: FrameReader<BoxRead>,
     writer: BoxWrite,
+    /// Comes back once the node has closed the connection, however much of it is unread.
+    gone: BoxFuture<'static, ()>,
     /// The node was away when it was asked first.
     was_away: bool,
 }
@@ -129,6 +132,7 @@ impl LocalNode {
             mut reader,
             writer,
             was_away,
+            ..
         } = self.ask_open(&SelfOp::Watch).await?;
         let (events, receiver) = mpsc::channel(EVENTS);
         match frame.tag {
@@ -251,6 +255,7 @@ impl LocalNode {
                 };
             }
         };
+        let gone = Box::pin(stream.gone());
         let (reader, writer) = stream.split();
         let mut writer = FrameWriter::new(writer, Zip::Off);
         match writer.send(open).await {
@@ -265,6 +270,7 @@ impl LocalNode {
                 frame,
                 reader,
                 writer: writer.into_inner(),
+                gone,
                 was_away: false,
             }),
             Ok(None) | Err(WireError::Io(_)) => Tried::Closed,
@@ -298,7 +304,7 @@ impl LocalNode {
                     .map_err(|error| io(error.to_string()))?;
                 let (reader, first) = answer.reader.into_parts();
                 Ok(Opened {
-                    io: stream(reader, first, answer.writer),
+                    io: stream(reader, first, answer.writer, answer.gone),
                     facts: Arc::new(ready.facts),
                     binding: [0; 32],
                     datagrams: None,
@@ -390,17 +396,25 @@ fn strange(error: &WireError) -> ErrorBody {
     .with_hint("It may be another version: `legion node status` shows which one runs.")
 }
 
-/// A stream to a peer over the socket, whose node has said READY.
+/// A stream to a peer over the socket, whose node has said READY. `gone` comes back once the node has
+/// closed the socket.
 ///
 /// The socket can say less than a stream between machines: it is open or closed, without a code. So
 /// its end counts as a cut, for every kind says its end in a frame before. And a sender that is
 /// dropped before its time closes all of it, which the node passes on as the end of this program.
-fn stream(reader: BoxRead, first: Bytes, writer: BoxWrite) -> StreamIo {
-    let (broke, broken) = oneshot::channel();
-    let shared = Arc::new(Shared(Mutex::new(Reading {
+fn stream(
+    reader: BoxRead,
+    first: Bytes,
+    writer: BoxWrite,
+    gone: BoxFuture<'static, ()>,
+) -> StreamIo {
+    let shared = Arc::new(Shared(Mutex::new(State {
         reader: Some(reader),
-        waiting: None,
-        broke: Some(broke),
+        reading: None,
+        looks: false,
+        finished: false,
+        broke: None,
+        watching: None,
     })));
     StreamIo {
         recv: Box::new(Receiver {
@@ -410,50 +424,91 @@ fn stream(reader: BoxRead, first: Bytes, writer: BoxWrite) -> StreamIo {
         send: Box::new(Sender {
             writer: Some(writer),
             over: false,
-            shared,
+            shared: Arc::clone(&shared),
         }),
         // The node cannot be told a code.
         reset_with: ResetCode::default(),
-        // Not before everything that came was read: the last of it may be the clean end, after which
-        // the node closes the socket as well.
-        broken: Box::pin(async move {
-            match broken.await {
-                Ok(ended) => ended,
-                // Nobody reads any more.
-                Err(_) => std::future::pending().await,
-            }
-        }),
+        broken: Box::pin(Broken { shared, gone }),
     }
 }
 
-const CUT: Code = Code::Cut;
+/// How every stream over the socket breaks.
+fn cut() -> Ended {
+    Ended::stream(Code::Cut)
+}
 
-struct Shared(Mutex<Reading>);
+/// What the halves of a stream have in common.
+struct Shared(Mutex<State>);
 
-struct Reading {
-    /// Gone once the stream has ended.
+struct State {
+    /// Gone once all was read, or the sender was dropped before its time.
     reader: Option<BoxRead>,
-    waiting: Option<Waker>,
-    broke: Option<oneshot::Sender<Ended>>,
+    /// The task that reads, while there is nothing for it.
+    reading: Option<Waker>,
+    /// Such a read began after [`Broken`] was last asked.
+    looks: bool,
+    /// The sender was shut down.
+    finished: bool,
+    /// The node takes nothing any more, whatever is still to be read.
+    broke: Option<Ended>,
+    /// The task that waits for that.
+    watching: Option<Waker>,
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, Reading> {
+    fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl Reading {
-    fn end(&mut self) -> io::Error {
-        let ended = Ended::stream(CUT);
+impl State {
+    /// The node is gone. What it sent before can still be read.
+    fn broke(&mut self) -> Ended {
+        if let Some(watching) = self.watching.take() {
+            watching.wake();
+        }
+        *self.broke.get_or_insert(cut())
+    }
+
+    /// Nothing can be read any more either.
+    fn end(&mut self) -> Ended {
         self.reader = None;
-        if let Some(broke) = self.broke.take() {
-            let _ = broke.send(ended);
+        if let Some(reading) = self.reading.take() {
+            reading.wake();
         }
-        if let Some(waiting) = self.waiting.take() {
-            waiting.wake();
+        self.broke()
+    }
+}
+
+/// Waits for the stream to break.
+///
+/// A node that closed the socket takes nothing more from here, which counts as on any other stream,
+/// however much is unread. After a shutdown nothing more was to come from here anyway, and then the
+/// node closes the socket also because all is well. Only what is unread says which it is, so then
+/// this waits until the reader has all of it.
+struct Broken {
+    shared: Arc<Shared>,
+    gone: BoxFuture<'static, ()>,
+}
+
+impl Future for Broken {
+    type Output = Ended;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Ended> {
+        {
+            let mut state = self.shared.lock();
+            if let Some(ended) = state.broke {
+                return Poll::Ready(ended);
+            }
+            state.watching = Some(cx.waker().clone());
+            // A read that waits wakes this same task when the socket closes, so there is no need to
+            // look for that time and again while nothing happens.
+            if state.finished || mem::take(&mut state.looks) {
+                return Poll::Pending;
+            }
         }
-        ended.into()
+        ready!(self.gone.as_mut().poll(cx));
+        Poll::Ready(self.shared.lock().broke())
     }
 }
 
@@ -478,34 +533,34 @@ impl AsyncRead for Receiver {
             self.first.advance(count);
             return Poll::Ready(Ok(()));
         }
-        let mut reading = self.shared.lock();
+        let mut state = self.shared.lock();
         let before = into.filled().len();
-        let read = match &mut reading.reader {
+        let read = match &mut state.reader {
             Some(reader) => Pin::new(reader).poll_read(cx, into),
-            None => return Poll::Ready(Err(Ended::stream(CUT).into())),
+            None => return Poll::Ready(Err(cut().into())),
         };
+        state.looks = read.is_pending();
         match read {
             Poll::Pending => {
-                reading.waiting = Some(cx.waker().clone());
+                state.reading = Some(cx.waker().clone());
                 Poll::Pending
             }
             Poll::Ready(Ok(())) if into.filled().len() > before => Poll::Ready(Ok(())),
-            Poll::Ready(_) => Poll::Ready(Err(reading.end())),
+            Poll::Ready(_) => Poll::Ready(Err(state.end().into())),
         }
     }
 }
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        let mut reading = self.shared.lock();
-        reading.reader = None;
-        // Whoever waits for the stream to break has nobody left who could notice it.
-        reading.broke = None;
+        let mut state = self.shared.lock();
+        state.reader = None;
+        state.looks = false;
     }
 }
 
 struct Sender {
-    /// Gone after a shutdown or an error.
+    /// Gone after a shutdown.
     writer: Option<BoxWrite>,
     /// It was shut down, or a write failed and the reason may still be on its way to the reader.
     over: bool,
@@ -515,11 +570,10 @@ struct Sender {
 impl Sender {
     /// What every call gives once the other side is gone.
     fn failed<T>(&mut self, done: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
-        let done = ready!(done);
-        if done.is_err() {
+        Poll::Ready(ready!(done).map_err(|_| {
             self.over = true;
-        }
-        Poll::Ready(done.map_err(|_| Ended::stream(CUT).into()))
+            self.shared.lock().broke().into()
+        }))
     }
 }
 
@@ -550,6 +604,7 @@ impl AsyncWrite for Sender {
         ready!(self.as_mut().poll_flush(cx))?;
         self.over = true;
         self.writer = None;
+        self.shared.lock().finished = true;
         Poll::Ready(Ok(()))
     }
 }
@@ -575,6 +630,7 @@ mod tests {
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio::sync::oneshot;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
@@ -611,12 +667,14 @@ mod tests {
         open: LocalOpen,
         reader: FrameReader<BoxRead>,
         writer: BoxWrite,
+        gone: BoxFuture<'static, ()>,
     }
 
     impl Asked {
         /// The next program and what it wants.
         async fn next(listener: &LocalListener) -> Asked {
             let (stream, _) = listener.accept().await.unwrap();
+            let gone = Box::pin(stream.gone());
             let (reader, writer) = stream.split();
             let mut reader = FrameReader::new(reader);
             let open = reader.next().await.unwrap().expect("an OPEN");
@@ -624,6 +682,7 @@ mod tests {
                 open: LocalOpen::read(&open).unwrap(),
                 reader,
                 writer,
+                gone,
             }
         }
 
@@ -906,9 +965,8 @@ mod tests {
         assert_eq!(ended(&error), Some(&Ended::stream(Code::Cut)), "{error}");
     }
 
-    #[tokio::test]
-    async fn a_break_is_told_only_once_all_was_read() {
-        let home = home();
+    /// A stream whose node has sent `the end` and is gone, none of which was read yet.
+    async fn cut_behind_bytes(home: &Home) -> StreamIo {
         let listener = home.listen();
         let node = async {
             let mut asked = Asked::next(&listener).await;
@@ -917,14 +975,72 @@ mod tests {
             asked.writer.flush().await.unwrap();
         };
         let ((), opened) =
+            soon(async { tokio::join!(node, dial(home, Duration::from_secs(5))) }).await;
+        opened.unwrap().io
+    }
+
+    async fn read_the_end(recv: &mut BoxRead) {
+        let mut got = [0; 7];
+        recv.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"the end");
+        let error = recv.read_u8().await.unwrap_err();
+        assert_eq!(ended(&error), Some(&Ended::stream(Code::Cut)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_break_is_told_although_much_is_unread() {
+        let home = home();
+        for writes in [false, true] {
+            let mut io = cut_behind_bytes(&home).await;
+            if writes {
+                // Whoever writes learns it there, and then waiting for it takes no time.
+                while io.send.write_all(b"more").await.is_ok() {}
+                let at_once = timeout(Duration::ZERO, &mut io.broken).await;
+                assert_eq!(at_once, Ok(Ended::stream(Code::Cut)));
+            } else {
+                assert_eq!(soon(&mut io.broken).await, Ended::stream(Code::Cut));
+            }
+            // It takes nothing from the reader.
+            read_the_end(&mut io.recv).await;
+        }
+        // Also if somebody waited for more before, and does not any more.
+        let listener = home.listen();
+        let node = async {
+            let mut asked = Asked::next(&listener).await;
+            asked.ready().await;
+            asked
+        };
+        let (mut asked, opened) =
             soon(async { tokio::join!(node, dial(&home, Duration::from_secs(5))) }).await;
         let mut io = opened.unwrap().io;
-        // Otherwise whoever waits for both might not read the frame that says that all is well.
+        let nothing = timeout(Duration::from_millis(200), async {
+            tokio::select! {
+                read = io.recv.read_u8() => panic!("{read:?}"),
+                ended = &mut io.broken => panic!("{ended:?}"),
+            }
+        });
+        assert!(nothing.await.is_err());
+        let gone = async {
+            sleep(Duration::from_millis(200)).await;
+            asked.writer.write_all(b"the end").await.unwrap();
+            asked.writer.flush().await.unwrap();
+            drop(asked);
+        };
+        let (ended, ()) = soon(async { tokio::join!(&mut io.broken, gone) }).await;
+        assert_eq!(ended, Ended::stream(Code::Cut));
+        read_the_end(&mut io.recv).await;
+    }
+
+    #[tokio::test]
+    async fn after_the_own_end_a_break_is_told_once_all_was_read() {
+        let home = home();
+        let mut io = cut_behind_bytes(&home).await;
+        // Nothing more is to come from here, so the node may have closed the socket because all is
+        // well. Only what is still unread says that.
+        io.send.shutdown().await.unwrap();
         let early = timeout(Duration::from_millis(300), &mut io.broken).await;
         assert!(early.is_err(), "{early:?}");
-        let mut got = [0; 7];
-        io.recv.read_exact(&mut got).await.unwrap();
-        assert!(io.recv.read_u8().await.is_err());
+        read_the_end(&mut io.recv).await;
         soon(io.broken).await;
     }
 
@@ -979,7 +1095,7 @@ mod tests {
                 exit: Box::pin(async { exit.await.unwrap() }),
                 stop: Box::new(|| {}),
             };
-            let io = stream(reader, first, asked.writer);
+            let io = stream(reader, first, asked.writer, asked.gone);
             let gone = CancellationToken::new();
             let progress = Progress::default();
             serve_child(io, child, Zip::Off, Gather::Line, progress, gone).await
