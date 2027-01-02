@@ -83,6 +83,15 @@ manageTest('every machine gets the newest Legion, and a package is left to its m
   assert.ok(await button('Update tower').isEnabled());
   await letAnswer(page);
   await page.locator('.manage-head .btn:enabled', { hasText: 'Update all' }).waitFor();
+
+  // What is known already still counts while it is asked for again.
+  await holdAnswer(page, 'meta.update');
+  await page.evaluate(() => (window.__LEGION_MOCK_CALLS__ = []));
+  await page.keyboard.press('Control+k');
+  await page.keyboard.type('Check machines');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => window.__LEGION_MOCK_CALLS__.some((c) => c.tool === 'meta.update'));
+  assert.ok(await button('Update all').isEnabled());
 });
 
 manageTest('shared settings: sends, gets, and asks which side to keep', {}, async ({ page, open, button, sheet }) => {
@@ -92,7 +101,19 @@ manageTest('shared settings: sends, gets, and asks which side to keep', {}, asyn
   for (const line of ['Every device paired with tower gets the same access to pi.', 'A device that was removed on one of them is removed on all.', 'Machines from studio also go to pi.', 'custom.free_the_gpu from tower can then run on studio.']) {
     await sheet.getByText(line, { exact: true }).waitFor();
   }
+  // Once all is copied the question goes, also while the machines are compared again.
+  await page.evaluate(() => {
+    let isSent = false;
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool, args }) => {
+      isSent ||= args.direction === 'push';
+      return isSent && tool === 'fleet.sync' && args.direction === 'status' ? new Promise((done) => (window.letAnswer = done)) : null;
+    };
+  });
   await button('Make the same', sheet).click();
+  await sheet.waitFor({ state: 'detached' });
+  await page.waitForFunction(() => window.letAnswer);
+  assert.ok(await button('Make the same').isDisabled());
+  await letAnswer(page);
   await page.getByText('One difference').waitFor();
   await button(/^Choose/).click();
   await button('Keep tower', sheet).click();

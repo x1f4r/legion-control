@@ -60,7 +60,7 @@ export function VersionsScreen(props) {
   const newest = rows.find((r) => r.next)?.next;
   const checking = rows.some((r) => r.state === 'checking');
   // Until every machine has said whether there is something for it, "all" would leave some out.
-  const asking = versions.pending.length > 0 || rows.some((r) => checks.reads.get(r.machine)?.busy !== false);
+  const asking = versions.pending.length > 0 || checking;
 
   // One after the other, and last the machine every other one is reached through.
   async function updateAll() {

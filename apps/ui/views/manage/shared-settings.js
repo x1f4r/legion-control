@@ -100,7 +100,11 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
   }
 
   function ask(id, title, label, plan) {
-    const work = () => act(id, (copies) => carryOut(plan, copies));
+    // The question goes once all is copied. The look after that shows on the screen.
+    const work = () =>
+      new Promise((done) => {
+        act(id, (copies) => carryOut(plan, copies).finally(done)).finally(done);
+      });
     const lines = describePlan(plan, sum);
     if (!lines.length) return work();
     return onRequestConfirm({ title, summary: html`<${Lines} of=${lines} />`, confirmLabel: label, danger: false, onConfirm: work });
