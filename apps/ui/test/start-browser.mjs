@@ -138,3 +138,20 @@ browserTest('a view that is not there any more offers to load the page again', a
     await start.stop();
   }
 });
+
+browserTest('a door that was out of reach at the start is asked again who this browser is', async (t, tracker) => {
+  const start = await startPage(tracker);
+  try {
+    await start.page.addInitScript(() => {
+      localStorage.setItem('legion.door', JSON.stringify({ node: 'tower', principal: 'me', role: 'viewer', via: 'http' }));
+    });
+    start.answer(() => [502, null]);
+    await start.page.goto(`${start.url}/#/settings/connections`);
+    await start.page.getByText('tower, not answering').waitFor();
+    start.answer((tool) => (tool === 'sys.info' ? [200, { os: { family: 'linux' } }] : door(tool)));
+    await start.page.getByText('tower, not answering').waitFor({ state: 'detached', timeout: 25_000 });
+    await start.page.getByText('May do everything').waitFor();
+  } finally {
+    await start.stop();
+  }
+});

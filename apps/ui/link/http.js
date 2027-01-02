@@ -621,6 +621,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         build: version?.build || null,
         protocol: version?.protocol ?? 1,
         whoami,
+        reachable: true,
       };
       // Not when the person forgot this browser while the machine was answering.
       if (isHeld()) keep(node);

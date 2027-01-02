@@ -274,8 +274,9 @@ async function runPool(items, concurrency, worker) {
  *    per-machine `sys.info`, `job.list`, and `power.status` calls, each with its own timeout.
  *
  * When no machine answers at all, it is this device that is cut off: every machine keeps its last
- * known state, one that never answered is marked `unanswered`, and the refresh fails. In the app, whose calls do not all go through one machine, the
- * others are asked directly when the one that should ask them is silent.
+ * known state, one that never answered is marked `unanswered`, and the refresh fails. In the app,
+ * whose calls do not all go through one machine, the others are asked directly when the one that
+ * should ask them is silent.
  *
  * `onUpdate` draws the whole interface again, and a refresh has four answers per machine. What a
  * person would see appear (a machine, whether it is on, its first figures) is passed on at once;

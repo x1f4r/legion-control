@@ -1555,6 +1555,12 @@ function App() {
     if (here?.reachable && !capsStore.isKnown(here.name)) capsStore.ensure(here.name).catch(() => {});
   }, [capsStore, snapshot, refreshing]);
 
+  // Who this device is there is read at the start. A machine that was silent then is asked once it answers.
+  const isFirstBack = nodeInfo?.reachable === false && Boolean(snapshot?.machines?.some((m) => m.thisNode && m.reachable));
+  useEffect(() => {
+    if (isFirstBack) link.state().then(mergeBackendState, () => {});
+  }, [link, isFirstBack, mergeBackendState]);
+
   // Track any user interaction (including wheel/scroll) and subscribe to live updater state.
   // Startup auto-install runs once during boot before the first full screen renders — never on
   // subsequent live state pushes mid-session.
