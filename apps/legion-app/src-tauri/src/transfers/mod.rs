@@ -1533,7 +1533,7 @@ impl TransferManager {
             .collect()
     }
 
-    /// Resumes transfers previously paused for `reason` (used when iOS returns to foreground).
+    /// Resumes transfers previously paused for `reason` (used when the app is on screen again).
     pub fn resume_paused_for(&self, reason: PauseReason) {
         let mut changed = false;
         {

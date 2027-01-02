@@ -560,6 +560,10 @@ fn came_back(app: &tauri::AppHandle) {
         platform.0.entered_foreground();
     }
     if let Some(transfers) = app.try_state::<SharedTransfers>() {
+        #[cfg(target_os = "android")]
+        transfers
+            .0
+            .resume_paused_for(transfers::PauseReason::FgsTimeout);
         transfers.0.ask_silent_machines();
     }
 }
@@ -686,9 +690,6 @@ pub fn run() {
                 transfers::android::AndroidTransferPlatform::new(app.handle().clone(), &data_dir)
                     .map_err(|err| std::io::Error::other(err.message))?;
             app.manage(SharedAndroidTransferPlatform(Arc::clone(&android_platform)));
-            if let Some(plugin) = app.try_state::<SharedAndroidTransferPlugin>() {
-                android_platform.attach_plugin(Arc::clone(&plugin.0));
-            }
             android_platform
         };
 
@@ -716,6 +717,10 @@ pub fn run() {
         #[cfg(target_os = "android")]
         if let Some(android_platform) = app.try_state::<SharedAndroidTransferPlatform>() {
             android_platform.0.attach_manager(&transfers);
+            // Kotlin speaks as soon as it is connected, so the queue has to hear it by then.
+            if let Some(plugin) = app.try_state::<SharedAndroidTransferPlugin>() {
+                android_platform.0.attach_plugin(Arc::clone(&plugin.0));
+            }
         }
         #[cfg(target_os = "ios")]
         if let Some(ios_platform) = app.try_state::<SharedIosTransferPlatform>() {
