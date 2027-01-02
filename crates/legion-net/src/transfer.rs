@@ -3051,21 +3051,19 @@ impl Transfer<'_> {
             real.map(|path| end.with_path(path.clone()))
         };
         let (real_from, real_to) = (really(from, source_stat), really(to, &there));
-        // A copy changes only the destination, and no way there if it takes nothing away.
+        // What a copy deletes at the destination, or a link it replaces there, may be on a way.
         let takes = !plan.delete.is_empty()
-            || plan.send.iter().any(|path| {
-                dest_listed.contains_key(path.as_str())
-                    || !dest.skipped.is_empty()
-                    || !args.exclude.is_empty()
-            });
-        let unknown = if args.move_source {
-            let ends = [(from, &real_from), (to, &real_to)];
-            ends.iter()
-                .find_map(|(end, real)| real.is_none().then_some(*end))
-        } else {
-            (takes && real_to.is_none() && there.resolved_path.is_some()).then_some(to)
-        };
-        if ways_may_change && let Some(end) = unknown {
+            || (if_exists == IfExists::Replace
+                && plan.send.iter().any(|path| {
+                    let there = dest_listed.get(path.as_str());
+                    there.is_some_and(|entry| entry.kind == EntryKind::Symlink)
+                }));
+        if (args.move_source || takes)
+            && ways_may_change
+            && let Some(end) = [(from, &real_from), (to, &real_to)]
+                .iter()
+                .find_map(|(end, real)| real.is_none().then_some(end))
+        {
             return Err(ErrorBody::new(
                 ErrorCode::InvalidArgs,
                 format!(
