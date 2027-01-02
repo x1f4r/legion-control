@@ -98,9 +98,10 @@ Only what goes through `report` reaches the output, and only when the whole case
 that fails ends the case. Each case gets a new network, so nothing that one leaves behind, such as a program
 or a hole in a router, helps or harms the next case of the same run.
 
-`case_teardown` also runs when the case fails, and when Ctrl-C, SIGTERM or a closed terminal ends `run.sh`. That
-sends SIGTERM to the case and to what it has started, and gives the teardown 5 seconds. What the case has left
-outside the network stays there if something in the foreground ignores SIGTERM for so long, and after `kill -9`.
+`case_teardown` also runs when the case fails, and when Ctrl-C, SIGTERM or a closed terminal ends `run.sh`, be it
+alone or with all that belongs to it, as `systemctl stop` does. `run.sh` sends SIGTERM to the case and to what it
+has started, and gives the teardown 5 seconds. What the case has left outside the network stays there if something
+in the foreground ignores SIGTERM for so long, and after `kill -9`.
 
 ## Results and budgets
 

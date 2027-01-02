@@ -158,7 +158,7 @@ down() {
     # Who has it after that builds another one.
     if ! held "$STATE/$1"; then sweep; return 0; fi
     # It may have taken the directory just now, and not have written its number yet.
-    if number="$(process_of "$1" supervisor __supervise)"; then kill -TERM "$number" 2>/dev/null || true; fi
+    if number="$(process_of "$1" supervisor __supervise)"; then kill -USR1 "$number" 2>/dev/null || true; fi
     sleep 0.02
   done
   die "the supervisor of '$1' does not end"
@@ -181,12 +181,14 @@ enter() {
 }
 
 # The supervisor: starts the keeper, and clears up after it. It has got the directory from `begin`.
-# With an owner it ends with that process, which may be gone before this line.
+# With an owner it ends with that process, which may be gone before this line. `down` tells it by a signal of
+# its own: what others send may be for the whole run, as from `systemctl stop`, and then the owner needs the
+# network until its case has been torn down.
 supervise() {
   # Not local: when a command fails, the trap runs after this function has ended.
   name="$1" profile="$2" machines="$3" owner="${4:-}" directory="$STATE/$1" told=""
   clear_up() {
-    trap '' TERM INT HUP
+    trap '' USR1 TERM INT HUP
     if [[ -z "$told" && ! -s "$directory/ready" ]]; then echo failed >"$directory/failed" || true; fi
     # The keeper first. It may have begun a moment ago and not be in its group yet, and would be missed
     # there. By its number as a job, as its process number may already be that of another program.
@@ -197,8 +199,14 @@ supervise() {
     rm -rf "${directory:?}"
     rmdir "$STATE" 2>/dev/null || true
   }
+  # Whether there is a network, and the owner is still there. The second field after the name is the parent.
+  needed() {
+    local parent
+    [[ -s "$directory/ready" ]] && read -r _ _ _ parent _ <"/proc/$$/stat" && [[ "$parent" == "$owner" ]]
+  }
   trap clear_up EXIT
-  trap 'told=yes; exit 143' TERM INT HUP
+  trap 'told=yes; exit 143' USR1
+  trap 'needed || { told=yes; exit 143; }' TERM INT HUP
   [[ -z "$owner" || "$PPID" == "$owner" ]] || { told=yes; exit 1; }
   echo "$$" >"$directory/supervisor"
   echo "$machines" >"$directory/machines"
@@ -218,7 +226,8 @@ supervise() {
     sleep 0.01
   done
   mv "$directory/keeper.new" "$directory/keeper"
-  wait "$parent" || true
+  # A signal ends `wait`, also one that changes nothing.
+  while kill -0 "$parent" 2>/dev/null; do wait "$parent" || true; done
 }
 
 # --- Inside the namespaces: the keeper builds the network ------------------------------------------

@@ -641,6 +641,7 @@ def check_teardown(command, places):
         ("SIGTERM", busy, lambda number, terminal: os.kill(number, signal.SIGTERM), 143),
         # As `timeout` does it.
         ("SIGTERM for all in the foreground", busy, lambda number, terminal: os.killpg(number, signal.SIGTERM), 143),
+        ("SIGTERM for all that belong to the run", busy, lambda number, terminal: end_all(number), 143),
         ("a terminal that is closed", busy, lambda number, terminal: os.close(terminal), 143),
     ):
         number, terminal = on_terminal(command, "lan", "outside", f"PLACES={places}", f"MEANWHILE={meanwhile}")
@@ -653,6 +654,22 @@ def check_teardown(command, places):
         check(wait_until(lambda number=number: not leftovers(f"lan.{number}")), f"cases: {what} leaves no network behind")
         for place in left:
             place.rmdir()
+
+
+def end_all(number):
+    """SIGTERM at the same moment for a run and all below it in its control group, as `systemctl stop` does it."""
+    parents, group = {}, read(Path("/proc", str(number), "cgroup"))
+    for process in Path("/proc").glob("[0-9]*"):
+        # The second field after the name of a program, which can hold anything.
+        if stat := read(process / "stat"):
+            parents[int(process.name)] = int(stat.rpartition(")")[2].split()[1])
+    for process in parents:
+        above = process
+        while above != number and above in parents:
+            above = parents[above]
+        if above == number and read(Path("/proc", str(process), "cgroup")) == group:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(process, signal.SIGTERM)
 
 
 def on_terminal(*command):
