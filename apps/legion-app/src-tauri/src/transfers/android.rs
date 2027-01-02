@@ -123,14 +123,21 @@ impl BridgeClient {
             })?
     }
 
-    fn resolve(&self, id: u64, res: Result<Value, AppError>) {
-        if let Some(tx) = self
+    fn resolve(self: &Arc<Self>, id: u64, res: Result<Value, AppError>) {
+        let asked = self
             .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&id)
+            .remove(&id);
+        let unheard = match asked {
+            Some(tx) => tx.send(res).err(),
+            None => Some(res),
+        };
+        // Nobody waits for this file any more, so nobody else closes it.
+        if let Some(Ok(late)) = unheard
+            && let Some(handle) = late.get("handle").and_then(Value::as_u64)
         {
-            let _ = tx.send(res);
+            AndroidUriUploadSource::close(Arc::clone(self), handle);
         }
     }
 
@@ -597,20 +604,21 @@ struct AndroidUriUploadSource {
     client: Arc<BridgeClient>,
     handle: u64,
     size: Option<u64>,
-    closed: bool,
+}
+
+impl AndroidUriUploadSource {
+    fn close(client: Arc<BridgeClient>, handle: u64) {
+        tokio::spawn(async move {
+            let _ = client
+                .call("closeUriRead", json!({ "handle": handle }))
+                .await;
+        });
+    }
 }
 
 impl Drop for AndroidUriUploadSource {
     fn drop(&mut self) {
-        if !self.closed {
-            let client = Arc::clone(&self.client);
-            let handle = self.handle;
-            tokio::spawn(async move {
-                let _ = client
-                    .call("closeUriRead", json!({ "handle": handle }))
-                    .await;
-            });
-        }
+        Self::close(Arc::clone(&self.client), self.handle);
     }
 }
 
@@ -767,7 +775,6 @@ impl TransferPlatform for AndroidTransferPlatform {
                 client,
                 handle,
                 size,
-                closed: false,
             }) as Box<dyn UploadByteSource>)
         })
     }
