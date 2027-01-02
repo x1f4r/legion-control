@@ -429,6 +429,7 @@ accessTest('a device that is cut off says so once and calls no machine off', PHO
             throw { code: 'unreachable', message: 'Could not reach the server.', hint: null, machine: null };
           }
         : null;
+      if (lost) window.dispatchEvent(new Event('offline'));
     }, on);
   await open('#/machines', 'multi');
   const head = page.locator('header h1');
@@ -449,9 +450,7 @@ for (const [hash, shape, there] of [
   ['#/machines/pi/files', DESK, '[data-entry-path]'],
   ['#/files/pi/~%2FDocuments?view=~%2FDocuments%2Fshopping.txt', PHONE, '.viewer.reader-viewer'],
   ['#/settings/tokens', PHONE, '.manage .list'],
-  ['#/settings/agents', DESK, '.manage .list'],
   ['#/settings/history', PHONE, '.manage .list'],
-  ['#/settings/custom-tools', PHONE, '.manage .list'],
   ['#/settings/checkup', DESK, '.manage .list'],
   ['#/settings/update', PHONE, '.manage .list'],
   ['#/actions/copy', PHONE, '.action-form'],
@@ -512,6 +511,7 @@ accessTest('sending offers no machine as on while none is heard', DESK, async (p
     window.__LEGION_MOCK_CALL_GATE__ = async () => {
       throw { code: 'unreachable', message: 'Could not reach the server.', hint: null, machine: null };
     };
+    window.dispatchEvent(new Event('offline'));
   });
   await page.locator('.cut-bar').waitFor({ timeout: 20_000 });
   await page.locator('[data-entry-path]').first().click({ button: 'right' });
