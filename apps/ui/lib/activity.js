@@ -63,12 +63,14 @@ function programName(command) {
  */
 function isMadeUp(name, command) {
   if (/\s/.test(name)) return false;
-  // The machine does not split at U+FEFF.
-  const first = command.trim().split(/[^\S\ufeff]+/)[0];
+  // The machine does not split at U+FEFF, but at U+0085.
+  const first = command.trim().split(/(?:[^\S\ufeff]|\x85)+/)[0];
   if (!first) return !/^[\w.+-]+$/.test(name);
   const program = IS_PROGRAM.exec(first)?.[1];
   if (program) return name === program;
-  return first.endsWith('…') || first.includes(name.replace(/…$/, ''));
+  if (first.endsWith('…')) return true;
+  const end = (word) => word.replace(/[\s/\\.]+$/, '');
+  return name.endsWith('…') ? first.includes(name.slice(0, -1)) : end(first).endsWith(end(name));
 }
 
 /** What a job is called: the name it was given, or else the program it runs. */

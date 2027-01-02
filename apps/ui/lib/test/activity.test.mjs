@@ -49,7 +49,7 @@ test('friendlyJobName never shows a piece of a value, neither from the command n
     ['PW=a\\', 'PW=a\\ secret make'],
     ['Secret', 'TOKEN=abc/Secret "$X"'],
     ["Secret'", "TOKEN='abc/Secret' make"],
-    ['Secret', "TOKEN='abc/Secret/x y' make"],
+    ['x', "TOKEN='abc/Secret/x y' make"],
     ['Secret…', `TOKEN='abc/Secret${'x'.repeat(80)} y' make`],
     ['Secret', `TOKEN='${'x'.repeat(190)}…`],
     ['X=$(cat', 'X=$(cat secret) make'],
@@ -69,6 +69,7 @@ test('friendlyJobName never shows a piece of a value, neither from the command n
   assert.equal(friendlyJobName({ name: 'sudo', command: 'sudo -p/my/secret make' }), 'sudo');
   // A name someone gave stays, and a plain value hides nothing.
   assert.equal(friendlyJobName({ name: 'Nightly', command: "PASS='a b' run" }), 'Nightly');
+  assert.equal(friendlyJobName({ name: 'backup', command: 'C:\\Tools\\backup.exe /all' }), 'backup');
   assert.equal(friendlyJobName({ name: 'A=1', command: 'A=1 B=x/y:z ~/bin/run.sh all' }), 'run.sh');
 });
 
