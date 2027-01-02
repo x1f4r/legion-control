@@ -86,8 +86,16 @@ fn a_list_counts_before_it_is_written<Closed>(
     let (pi, nas) = (fleet.key("pi"), fleet.key("nas"));
     let paths = fleet.paths("tower");
     let tower = PeerBook::open_with(&paths, Duration::from_millis(50));
+    let first = fleet.signed().clone();
+    tower.take(&fleet.change(&[])).unwrap();
     let old = tower.rev();
     let closed = closed(&fleet);
+
+    // A list that says nothing new leaves nothing to write.
+    assert_eq!(tower.take(&first).unwrap(), Took::default());
+    assert_eq!(tower.rev(), old);
+    assert!(tower.problems().is_empty(), "{:?}", tower.problems());
+    assert!(!tower.inner.kept().trying);
 
     let took = tower.take(&fleet.change(&[remove(nas, true)])).unwrap();
     assert!(took.new && took.removed == [nas]);
@@ -112,6 +120,9 @@ fn a_list_counts_before_it_is_written<Closed>(
     }
     assert!(tower.pin(&pi).is_some() && tower.asked().is_empty());
 
+    // The old list is no news now either, and the other one still waits.
+    assert_eq!(tower.take(&first).unwrap(), Took::default());
+    assert_eq!(tower.problems(), problems);
     // It is tried again meanwhile, and a further list comes.
     std::thread::sleep(Duration::from_millis(200));
     assert!(!tower.reload());
@@ -198,6 +209,22 @@ fn a_list_that_was_not_written_joins_what_others_wrote_meanwhile() {
     assert_eq!(again.rev(), fleet.signed().rev());
     assert!(again.stolen(&[nas]) && again.pin(&pi).is_none());
     assert_eq!(again.blocked().len(), 3);
+
+    // If another one writes the same list, nothing waits here any more.
+    let tower = waiting(
+        &mut fleet,
+        Change::Set {
+            key: pi,
+            principal: None,
+            name: Some("shed".to_owned()),
+            addrs: None,
+        },
+    );
+    let waits = |problem: &String| problem.contains("not on the disk");
+    assert!(tower.problems().iter().any(waits));
+    again.take(fleet.signed()).unwrap();
+    assert!(tower.reload());
+    assert!(!tower.problems().iter().any(waits));
 
     // If another one goes over to another fleet, the lists of the old one are nothing to it.
     let tower = waiting(&mut fleet, remove(pi, false));

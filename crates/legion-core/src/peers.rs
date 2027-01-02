@@ -568,6 +568,10 @@ impl Inner {
             Some((more, _)) if more.fleet() == book.fleet() => {
                 let mut whole = Book::clone(&book);
                 whole.merge(more);
+                if whole.same(&book) {
+                    // Another program has written it meanwhile.
+                    kept.unwritten = None;
+                }
                 Arc::new(whole)
             }
             // It went over to another fleet meanwhile, whose lists know nothing of ours.
@@ -647,14 +651,15 @@ impl Inner {
     fn take(self: &Arc<Self>, list: &Opened) -> Result<Took, ErrorBody> {
         let mut kept = self.kept();
         let lock = files::hold(&self.lock());
-        let mut book = match self.look(&mut kept) {
-            Found::Book(book) => Book::clone(&book),
+        let before = match self.look(&mut kept) {
+            Found::Book(book) => book,
             Found::Nothing => return Err(no_fleet()),
             Found::Unusable(why) => return Err(self.unusable(&why)),
         };
-        if book.fleet() != list.list.fleet {
+        if before.fleet() != list.list.fleet {
             return Err(ListError::OtherFleet.into());
         }
+        let mut book = Book::clone(&before);
         let took = book.take(list);
         let written = lock.and_then(|lock| {
             self.write(&mut kept, &book)?;
@@ -662,7 +667,10 @@ impl Inner {
             Ok(())
         });
         let book = Arc::new(book);
-        if let Err(error) = written {
+        // If the list has changed nothing, no more waits to be written than before.
+        if let Err(error) = written
+            && !book.same(&before)
+        {
             kept.unwritten = Some((Arc::clone(&book), error.message));
             self.try_again(&mut kept);
         }
