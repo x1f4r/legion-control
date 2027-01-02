@@ -20,7 +20,7 @@ const NEVER_DISABLED_BUTTON_CLASSES = [
 ];
 
 // Buttons rendered inside these containers (including .swipe-action inside .swipe-actions).
-const NEVER_DISABLED_CONTAINER_CLASSES = ['seg', 'tabs', 'filters', 'swipe-actions'];
+const NEVER_DISABLED_CONTAINER_CLASSES = ['tabs', 'filters', 'swipe-actions'];
 
 function walkJs(dir) {
   const out = [];

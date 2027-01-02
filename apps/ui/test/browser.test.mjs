@@ -337,7 +337,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   );
   await realSendSheet.getByRole('button', { name: 'Copy to pi' }).waitFor();
   assert.equal(
-    await realSendSheet.getByRole('button', { name: 'Move', exact: true }).count(),
+    await realSendSheet.getByRole('radio', { name: 'Move', exact: true }).count(),
     0,
     'Real node without move capability must offer only Copy when sending to another machine',
   );
@@ -431,13 +431,13 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
 
   // On a phone the appearance controls are on Settings itself: live accent/text changes, no reload.
   await page.locator('header.top a[aria-label="Settings"]').click();
-  await page.getByRole('button', { name: 'Blue' }).click();
+  await page.getByRole('radio', { name: 'Blue' }).click();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.accent), 'blue');
-  await page.getByRole('button', { name: 'Large' }).click();
+  await page.getByRole('radio', { name: 'Large' }).click();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.text), 'large');
   await maybeShot(page, 'real-phone-dark-appearance');
-  await page.getByRole('button', { name: 'Green' }).click();
-  await page.getByRole('button', { name: 'Medium' }).click();
+  await page.getByRole('radio', { name: 'Green' }).click();
+  await page.getByRole('radio', { name: 'Medium' }).click();
 
   // Technical details is a switch on the same screen.
   await page.getByLabel(/Technical details/i).check();
@@ -652,7 +652,7 @@ for (const [label, viewport] of mockViewports) {
     assert.ok(qrD && qrD.length > 200, 'Expected non-trivial SVG QR path');
     const qrBoxWidth = await p.locator('.qr-box').evaluate((el) => el.getBoundingClientRect().width);
     assert.ok(qrBoxWidth <= 320, `Expected square QR box <= 320px wide, got ${qrBoxWidth}`);
-    await p.getByText(/^Once, until \d/).waitFor();
+    await p.getByText(/^Once, until /).waitFor();
     await p.getByText('Do everything except change permissions').waitFor();
     assert.ok(!(await p.locator('main.main').innerText()).includes('for phone (operator)'));
     await assertNoToolNames(p, `mock ${label} invite qr`);

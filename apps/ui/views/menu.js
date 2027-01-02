@@ -79,13 +79,12 @@ export function Menu({ title, items, anchor, onClose, children = null, note = nu
   }
 
   function keyDown(e) {
-    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
-    if (!step) return;
     const buttons = [...ref.current.querySelectorAll('button:not(:disabled)')];
-    if (buttons.length === 0) return;
-    e.preventDefault();
     const at = buttons.indexOf(document.activeElement);
-    buttons[(at + step + buttons.length) % buttons.length].focus();
+    const next = { ArrowDown: at + 1, ArrowUp: Math.max(at, 0) - 1, Home: 0, End: -1 }[e.key];
+    if (next === undefined) return;
+    e.preventDefault();
+    buttons.at(next % buttons.length)?.focus();
   }
 
   return html`

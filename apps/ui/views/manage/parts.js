@@ -5,8 +5,10 @@ import { html, useCallback, useEffect, useLayoutEffect, useRef, useState } from 
 import { describeGaps, joinNames, unexplainedFailures } from '../../lib/manage.js';
 import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite, splitRoleDescription } from '../../lib/settings.js';
 import { Notice, Sheet } from '../common.js';
-import { Outcome } from '../connection-parts.js';
+import { ChoiceList, Outcome } from '../connection-parts.js';
 import { sayLate } from '../kept.js';
+
+export { ChoiceList };
 
 const AT_ONCE = 6;
 
@@ -165,12 +167,10 @@ export function FormSheet({ title, submit, onSubmit, onClose, children, ready = 
     }
   }
   return html`
-    <${Sheet} title=${title} onClose=${busy ? () => {} : onClose} className="manage-sheet manage-form">
+    <${Sheet} title=${title} onClose=${busy ? () => {} : onClose} className="manage-sheet">
       <form ref=${form} onSubmit=${send} noValidate>
-        <div class="manage-fields">
-          ${children}
-          <${Outcome} of=${error}><${Notice} error=${error} /><//>
-        </div>
+        <fieldset disabled=${busy}>${children}</fieldset>
+        <${Outcome} of=${error}><${Notice} error=${error} /><//>
         <div class="actions">
           <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
           <button type="submit" class=${danger ? 'btn danger' : 'btn primary'} disabled=${busy || !ready}
@@ -231,27 +231,6 @@ export function MachineSelect({ names, value, every = false, onChange }) {
       ${every ? html`<option value="">Every machine</option>` : null}
       ${shown.map((name) => html`<option key=${name} value=${name}>${name}</option>`)}
     </select>
-  `;
-}
-
-/** One choice out of a few that each need a line of explanation. */
-export function ChoiceList({ label, options, value, onChange }) {
-  const [name] = useState(() => `manage-choice-${++fieldCount}`);
-  return html`
-    <fieldset class="manage-choices">
-      <legend>${label}</legend>
-      ${options.map(
-        (o) => html`
-          <label key=${o.value} class="row choice">
-            <span class="body">
-              <span class="title">${o.label}</span>
-              ${o.detail ? html`<span class="sub wrap">${o.detail}</span>` : null}
-            </span>
-            <input type="radio" name=${name} checked=${o.value === value} onChange=${() => onChange(o.value)} />
-          </label>
-        `,
-      )}
-    </fieldset>
   `;
 }
 

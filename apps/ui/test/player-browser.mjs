@@ -3320,7 +3320,7 @@ browserTest('Player: playback settings, timer, keyboard focus and opt-in autopla
     await video.evaluate((v) => { v.addTextTrack('captions', 'English', 'en'); });
     await gear.tap();
     await setting('Captions').tap();
-    await page.locator('.video-choices').getByRole('button', { name: 'English', exact: true }).tap();
+    await page.locator('.video-choices').getByRole('radio', { name: 'English', exact: true }).tap();
     assert.equal(await video.evaluate((v) => v.textTracks[0].mode), 'showing');
     // A second tap this close to the first would belong to it.
     await page.waitForTimeout(600);
@@ -3344,6 +3344,10 @@ browserTest('Player: playback settings, timer, keyboard focus and opt-in autopla
     assert.equal(await video.evaluate((v) => v.loop), true, 'turning off autoplay keeps the current loop');
     await autoplay.tap();
     await setting('Sleep timer').tap();
+    await page.getByText('5 minutes', { exact: true }).tap();
+    await gear.tap();
+    await setting('Sleep timer').tap();
+    assert.equal(await page.locator('.sheet [aria-checked=true]').innerText(), '5 minutes');
     await page.getByText('5 minutes', { exact: true }).tap();
     await page.waitForFunction(() => typeof window.expireTimer === 'function');
     await video.evaluate(async (v) => {
@@ -3430,7 +3434,7 @@ browserTest('Player: active playback choices retain contrast on hover and press 
     };
     await openSpeed();
     await page.evaluate(() => { document.documentElement.dataset.accent = 'blue'; });
-    const selection = page.locator('.video-settings button[aria-pressed=true]');
+    const selection = page.locator('.video-settings button[aria-checked=true]');
     const colors = () => selection.evaluate((el) => {
       const css = getComputedStyle(el);
       return [css.backgroundColor, css.color];

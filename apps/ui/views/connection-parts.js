@@ -1,6 +1,6 @@
 // What the pages under Settings > Connections are built from.
 
-import { html, useLayoutEffect, useRef } from '../vendor/preact-htm.js';
+import { html, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { routeHref } from '../lib/route.js';
 import { splitRoleDescription } from '../lib/settings.js';
 
@@ -62,34 +62,38 @@ export function ValueRow({ href, title, value, warn = false, lead = null, select
   `;
 }
 
-/** Roles as rows to choose from, each saying what it lets a device do. */
-export function RoleChoice({ options, value, onChange, disabled = false, showNames = false }) {
-  const titles = options.map((o) => splitRoleDescription(o.description, o.name).title);
+let choiceCount = 0;
+
+/** One out of a few that each need a line of explanation. `said`: the label is for a screen reader only. */
+export function ChoiceList({ label, said = false, options, value, onChange, disabled = false }) {
+  const [name] = useState(() => `choice-${++choiceCount}`);
   return html`
-    <div class="choices" role="radiogroup" aria-label="Access">
-      ${options.map((opt, i) => {
-        const { title, detail } = splitRoleDescription(opt.description, opt.name);
-        const twin = titles.indexOf(title) !== i || titles.lastIndexOf(title) !== i;
-        const named = opt.name && title.toLowerCase() !== opt.name.toLowerCase() && (twin || showNames);
-        return html`
-          <label class="row choice" key=${opt.name || 'shared'}>
+    <fieldset class="choices" role="radiogroup" disabled=${disabled}>
+      <legend class=${said ? 'sr-only' : undefined}>${label}</legend>
+      ${options.map(
+        (o) => html`
+          <label class="row choice" key=${o.value}>
             <span class="body">
-              <span class="title">${title}${named ? html` <span class="dim">${opt.name}</span>` : null}</span>
-              ${detail ? html`<span class="sub wrap">${detail}</span>` : null}
+              <span class="title">${o.label}</span>
+              ${o.detail ? html`<span class="sub wrap">${o.detail}</span>` : null}
             </span>
-            <input
-              type="radio"
-              name="access"
-              value=${opt.name}
-              checked=${value === opt.name}
-              disabled=${disabled}
-              onChange=${() => onChange(opt.name)}
-            />
+            <input type="radio" name=${name} checked=${o.value === value} onChange=${() => onChange(o.value)} />
           </label>
-        `;
-      })}
-    </div>
+        `,
+      )}
+    </fieldset>
   `;
+}
+
+/** Roles to choose from, each saying what it lets a device do. */
+export function RoleChoice({ options, showNames = false, ...rest }) {
+  const roles = options.map((o) => ({ name: o.name, ...splitRoleDescription(o.description, o.name) }));
+  const shown = roles.map(({ name, title, detail }) => {
+    const twin = roles.filter((r) => r.title === title).length > 1;
+    const named = name && title.toLowerCase() !== name.toLowerCase() && (twin || showNames);
+    return { value: name, label: named ? html`${title} <span class="dim">${name}</span>` : title, detail };
+  });
+  return html`<${ChoiceList} label="Access" said options=${shown} ...${rest} />`;
 }
 
 /** Sentences below each other, as one paragraph of names and rights is hard to check. */

@@ -2,7 +2,7 @@
 
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { CopyButton, Notice, QrCode } from './common.js';
+import { Choices, CopyButton, Notice, QrCode } from './common.js';
 import { Facts, LIST_HREF, Outcome, OwnerSwitch, RoleChoice } from './connection-parts.js';
 import { sayLate } from './kept.js';
 import { describeRolePlain } from '../lib/activity.js';
@@ -634,24 +634,17 @@ export function InvitePage({
 
       <div class="setting">
         <span class="title">Valid for</span>
-        <div class="seg" role="group" aria-label="Valid for">
-          ${[
-            [15, '15 min'],
-            [60, '1 hour'],
-            [1440, '1 day'],
-          ].map(
-            ([mins, label]) => html`
-              <button
-                type="button"
-                key=${mins}
-                aria-pressed=${validMinutes === mins ? 'true' : 'false'}
-                onClick=${() => setValidMinutes(mins)}
-              >
-                ${label}
-              </button>
-            `,
-          )}
-        </div>
+        <${Choices}
+          className="seg"
+          aria-label="Valid for"
+          value=${validMinutes}
+          onChange=${setValidMinutes}
+          options=${[
+            { value: 15, label: '15 min' },
+            { value: 60, label: '1 hour' },
+            { value: 1440, label: '1 day' },
+          ]}
+        />
       </div>
 
       <${Outcome} of=${error}><${Notice} error=${error} /><//>

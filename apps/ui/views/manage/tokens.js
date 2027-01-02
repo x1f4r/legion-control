@@ -3,7 +3,7 @@
 import { html, useState } from '../../vendor/preact-htm.js';
 import { describeTokenExpiry, describeTokenRights } from '../../lib/manage.js';
 import { formatRelativeTime } from '../../lib/format.js';
-import { CopyButton, Notice, QrCode, Sheet } from '../common.js';
+import { Choices, CopyButton, Notice, QrCode, Sheet } from '../common.js';
 import { OwnerSwitch } from '../connection-parts.js';
 import { readPrincipalRoles, withAccess } from './access.js';
 import { ChoiceList, FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, useRoles, Waiting } from './parts.js';
@@ -129,11 +129,7 @@ function TokenForm({ link, tools, places, many, node, taken, onClose, onDone }) 
         }} />
       <div class="field">
         <span id="token-lasts">Works for</span>
-        <div class="seg" role="group" aria-labelledby="token-lasts">
-          ${LASTS.map(
-            (o) => html`<button key=${o.value} type="button" aria-pressed=${String(lasts === o.value)} onClick=${() => setLasts(o.value)}>${o.label}</button>`,
-          )}
-        </div>
+        <${Choices} className="seg" aria-labelledby="token-lasts" options=${LASTS} value=${lasts} onChange=${setLasts} />
       </div>
       ${error
         ? html`<${Notice} error=${error} onRetry=${readRoles} />`

@@ -480,8 +480,8 @@ overviewTest('stopping programs', async ({ url, browser, tracker, errors }) => {
   const all = page.locator('.sheet.ov-all-sheet');
   await all.getByRole('heading', { name: 'All programs' }).waitFor();
   await all.locator('button.row', { hasText: 'systemd' }).waitFor();
-  await all.getByRole('button', { name: 'Graphics' }).waitFor();
-  await all.getByRole('button', { name: 'Memory' }).click();
+  await all.getByRole('radio', { name: 'Graphics' }).waitFor();
+  await all.getByRole('radio', { name: 'Memory' }).click();
   await page.waitForFunction(() =>
     (window.__LEGION_MOCK_CALLS__ || []).some((c) => c.tool === 'sys.procs' && c.args?.sort === 'memory'),
   );

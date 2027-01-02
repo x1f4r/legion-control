@@ -3,7 +3,7 @@
 
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { CopyButton, Notice } from './common.js';
+import { Choices, CopyButton, Notice } from './common.js';
 import { Facts, ValueRow } from './connection-parts.js';
 import { ConnectionsPage } from './connections.js';
 import { sayLate } from './kept.js';
@@ -29,20 +29,13 @@ function ChoiceRow({ name, options, value, onChange }) {
   return html`
     <div class="setting">
       <span class="title">${name}</span>
-      <div class="seg" role="group" aria-label=${name}>
-        ${options.map(
-          ([id, label]) => html`
-            <button
-              type="button"
-              key=${id}
-              aria-pressed=${value === id ? 'true' : 'false'}
-              onClick=${() => onChange(id)}
-            >
-              ${label}
-            </button>
-          `,
-        )}
-      </div>
+      <${Choices}
+        className="seg"
+        aria-label=${name}
+        value=${value}
+        onChange=${onChange}
+        options=${options.map(([id, label]) => ({ value: id, label }))}
+      />
     </div>
   `;
 }
@@ -74,20 +67,13 @@ function AppearanceSettings({ settings, onUpdateSettings }) {
       />
       <div class="setting">
         <span class="title">Accent <span class="dim">${accent.label}</span></span>
-        <div class="swatches" role="group" aria-label="Accent colour">
-          ${ACCENT_SWATCHES.map(
-            (sw) => html`
-              <button
-                type="button"
-                key=${sw.id}
-                class=${`swatch ${sw.id}`}
-                aria-label=${sw.label}
-                aria-pressed=${accent.id === sw.id ? 'true' : 'false'}
-                onClick=${() => onUpdateSettings({ accent: sw.id })}
-              ></button>
-            `,
-          )}
-        </div>
+        <${Choices}
+          className="swatches"
+          aria-label="Accent colour"
+          value=${accent.id}
+          onChange=${(id) => onUpdateSettings({ accent: id })}
+          options=${ACCENT_SWATCHES.map((sw) => ({ value: sw.id, class: `swatch ${sw.id}`, 'aria-label': sw.label }))}
+        />
       </div>
       <${ChoiceRow}
         name="Text size"

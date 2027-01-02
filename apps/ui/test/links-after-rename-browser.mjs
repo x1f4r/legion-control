@@ -280,7 +280,7 @@ browserTest(
       await page.locator('.sheet [role="radio"]', { hasText: 'tower' }).click();
       await page.locator('.sheet .label', { hasText: 'Folder on tower' }).waitFor();
       await page.locator('.sheet .label:has-text("Folder on tower") + .list button.row').click();
-      await page.locator('.sheet .label', { hasText: 'Choose folder on tower' }).waitFor();
+      await page.locator('.sheet h2', { hasText: 'Folder on tower' }).waitFor();
       assert.equal(
         await page.locator('.sheet button', { hasText: 'Photos' }).count(),
         0,

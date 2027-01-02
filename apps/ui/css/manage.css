@@ -331,16 +331,8 @@
 
 /* ── Sheets with a form ─────────────────────────────────────────────────────────────────────── */
 
-.manage-choices {
-  margin: 16px 0 0;
-  padding: 0;
-  border: 0;
-  min-width: 0;
-}
-
-.manage-choices legend {
-  padding: 0 0 4px;
-  font: 500 var(--text-sub) var(--sans);
+.manage-sheet .choices {
+  margin-top: 16px;
 }
 
 .manage-sheet .input[aria-invalid="true"] {
@@ -369,31 +361,4 @@
 .manage-secret {
   user-select: all;
   -webkit-user-select: all;
-}
-
-/* The fields of a long form scroll between its title and its buttons, so nothing is ever under
-   those. Where there is no room even for that, the whole sheet scrolls. */
-.manage-form {
-  display: flex;
-  flex-direction: column;
-}
-
-.manage-form > form {
-  display: contents;
-}
-
-.manage-form > h2,
-.manage-form .actions {
-  flex: none;
-}
-
-.manage-fields {
-  flex: 0 1 auto;
-  min-height: calc(var(--tap) * 2);
-  margin-inline: -12px;
-  padding-inline: 12px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scroll-padding-block: 8px;
-  overflow-wrap: anywhere;
 }

@@ -513,7 +513,7 @@ export function ToolDetail({
 
       ${!hideTargetPicker && targetMode === 'multi'
         ? html`
-            <div class="chips" role="group" aria-label="Select target machines">
+            <fieldset class="chips" aria-label="Select target machines" disabled=${running}>
               ${machineList.map((m) => {
                 const active = multiTargets.includes(m.name);
                 const stateHint =
@@ -534,7 +534,7 @@ export function ToolDetail({
                   </button>
                 `;
               })}
-            </div>
+            </fieldset>
           `
         : null}
 
@@ -545,6 +545,7 @@ export function ToolDetail({
               <input
                 type="checkbox"
                 checked=${rawMode}
+                disabled=${running}
                 onChange=${(e) => toggleRaw(e.target.checked)}
               />
             </label>
@@ -557,32 +558,34 @@ export function ToolDetail({
           handleRun(false);
         }}
       >
-        ${rawMode
-          ? html`
-              <label class="field" htmlFor="tool-raw-json">
-                <span>arguments <em>JSON object</em></span>
-                <textarea
-                  id="tool-raw-json"
-                  value=${rawText}
-                  onInput=${(e) => setRawText(e.target.value)}
-                  spellcheck="false"
-                ></textarea>
-              </label>
-            `
-          : visibleFields.map(
-              (field) => html`
-                <${FieldInput}
-                  key=${field.name}
-                  field=${field}
-                  value=${values[field.name]}
-                  error=${fieldErrors[field.name]}
-                  idPrefix="arg"
-                  technical=${technical}
-                  onChange=${(nextVal) =>
-                    setValues((prev) => ({ ...prev, [field.name]: nextVal }))}
-                />
-              `,
-            )}
+        <fieldset disabled=${running}>
+          ${rawMode
+            ? html`
+                <label class="field" htmlFor="tool-raw-json">
+                  <span>arguments <em>JSON object</em></span>
+                  <textarea
+                    id="tool-raw-json"
+                    value=${rawText}
+                    onInput=${(e) => setRawText(e.target.value)}
+                    spellcheck="false"
+                  ></textarea>
+                </label>
+              `
+            : visibleFields.map(
+                (field) => html`
+                  <${FieldInput}
+                    key=${field.name}
+                    field=${field}
+                    value=${values[field.name]}
+                    error=${fieldErrors[field.name]}
+                    idPrefix="arg"
+                    technical=${technical}
+                    onChange=${(nextVal) =>
+                      setValues((prev) => ({ ...prev, [field.name]: nextVal }))}
+                  />
+                `,
+              )}
+        </fieldset>
 
         ${error ? html`<${Notice} error=${error} />` : null}
 

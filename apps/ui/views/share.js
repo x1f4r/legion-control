@@ -23,6 +23,7 @@ import {
   shareView,
 } from '../lib/share.js';
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { Choices } from './common.js';
 import { FileNameSingle } from './file-name.js';
 import { sayLate } from './kept.js';
 
@@ -622,67 +623,44 @@ function ShareSummary({ lines }) {
 }
 
 function MachinePicker({ rows, selected, settled, loading, deviceNoun, onPick }) {
-  const groupRef = useRef(null);
-  const onKeyDown = (e) => {
-    const keys = ['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft', ' '];
-    if (!keys.includes(e.key)) return;
-    e.preventDefault();
-    const usable = rows.filter((r) => r.available);
-    if (usable.length === 0) return;
-    const current = e.target?.dataset?.machine || selected;
-    if (e.key === ' ') {
-      const row = rows.find((r) => r.name === current);
-      if (row?.available) onPick(row.name);
-      return;
-    }
-    const at = Math.max(0, usable.findIndex((r) => r.name === current));
-    const step = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : -1;
-    const next = usable[(at + step + usable.length) % usable.length];
-    onPick(next.name);
-    const el = groupRef.current?.querySelector(`[data-machine="${CSS.escape(next.name)}"]`);
-    el?.focus();
-  };
   return html`
     <h2 class="label share-label" id="share-to">To</h2>
-    <div
-      ref=${groupRef}
-      class="list share-machines"
-      role="radiogroup"
-      aria-labelledby="share-to"
-      data-settled=${settled ? '1' : undefined}
-      onKeyDown=${onKeyDown}
-    >
-      ${loading && rows.length === 0
-        ? html`<div class="share-machine placeholder" aria-hidden="true"><span class="share-machine-text"><span class="share-machine-sub">Checking…</span></span></div>`
-        : null}
-      ${rows.map((row) => {
-        const checked = row.name === selected;
-        const sub = machineSubLine(row.status, { deviceNoun });
-        const dot = row.dot === 'on' ? 'dot' : row.dot === 'checking' ? 'dot asking' : 'dot off';
-        return html`
-          <button
-            type="button"
-            role="radio"
-            class=${['share-machine', checked ? 'checked' : '', row.available ? '' : 'unavailable'].filter(Boolean).join(' ')}
-            aria-checked=${checked ? 'true' : 'false'}
-            aria-disabled=${row.available ? undefined : 'true'}
-            aria-label=${`${row.name}, ${sub.toLowerCase()}`}
-            tabindex=${checked ? '0' : '-1'}
-            data-machine=${row.name}
-            onClick=${() => row.available && onPick(row.name)}
-          >
-            <span class="share-machine-lead" aria-hidden="true"><span class=${`share-machine-dot ${dot}`}></span></span>
-            <span class="share-machine-text">
-              <span class="share-machine-name">${row.name}</span>
-              ${/* The dot says on and off. */ row.status === 'on' || row.status === 'off'
-                ? null
-                : html`<span class="share-machine-sub">${sub}</span>`}
-            </span>
-            ${row.available ? html`<span class="share-radio" aria-hidden="true"></span>` : null}
-          </button>
-        `;
-      })}
-    </div>
+    ${loading && rows.length === 0
+      ? html`
+          <div class="list share-machines">
+            <div class="share-machine placeholder" aria-hidden="true"><span class="share-machine-text"><span class="share-machine-sub">Checking…</span></span></div>
+          </div>
+        `
+      : html`
+          <${Choices}
+            className="list share-machines"
+            aria-labelledby="share-to"
+            data-settled=${settled ? '1' : undefined}
+            value=${selected}
+            onChange=${onPick}
+            options=${rows.map((row) => {
+              const sub = machineSubLine(row.status, { deviceNoun });
+              const dot = row.dot === 'on' ? 'dot' : row.dot === 'checking' ? 'dot asking' : 'dot off';
+              return {
+                value: row.name,
+                disabled: !row.available,
+                class: ['share-machine', row.name === selected ? 'checked' : '', row.available ? '' : 'unavailable'].filter(Boolean).join(' '),
+                'aria-label': `${row.name}, ${sub.toLowerCase()}`,
+                'data-machine': row.name,
+                label: html`
+                  <span class="share-machine-lead" aria-hidden="true"><span class=${`share-machine-dot ${dot}`}></span></span>
+                  <span class="share-machine-text">
+                    <span class="share-machine-name">${row.name}</span>
+                    ${/* The dot says on and off. */ row.status === 'on' || row.status === 'off'
+                      ? null
+                      : html`<span class="share-machine-sub">${sub}</span>`}
+                  </span>
+                  ${row.available ? html`<span class="share-radio" aria-hidden="true"></span>` : null}
+                `,
+              };
+            })}
+          />
+        `}
   `;
 }
 

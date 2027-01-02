@@ -1,7 +1,7 @@
-import { html, useLayoutEffect, useRef } from '../vendor/preact-htm.js';
+import { html, useLayoutEffect } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import { DOUBLE_TAP_STEPS, formatSpeed, PLAYBACK_SPEEDS } from '../lib/player.js';
-import { Sheet } from './common.js';
+import { Choices, Sheet } from './common.js';
 
 const titles = {
   settings: 'Playback',
@@ -45,27 +45,16 @@ function shortcuts(skip) {
   ];
 }
 
-function Setting({ label, value, checked, more = false, className = '', onClick }) {
+function Setting({ label, value, checked, step, className = '', onClick }) {
   const toggle = typeof checked === 'boolean';
   return html`
-    <button type="button" class=${`video-setting ${className}`} onClick=${onClick}
+    <button type="button" class=${`video-setting ${className}`} data-step=${step} onClick=${onClick}
       role=${toggle ? 'switch' : undefined} aria-checked=${toggle ? String(checked) : undefined}>
       <span>${label}</span>
       ${value ? html`<span class="video-setting-value">${value}</span>` : null}
       ${toggle ? html`<span class="video-switch" aria-hidden="true"></span>` : null}
-      ${more ? html`<${Icon} name="back" />` : null}
+      ${step ? html`<${Icon} name="back" />` : null}
     </button>
-  `;
-}
-
-// One of several: the chosen one is filled.
-function Choices({ items, onPick }) {
-  return html`
-    <div class="video-choices">
-      ${items.map(([value, label, chosen]) => html`
-        <button type="button" key=${value} aria-pressed=${String(chosen)} onClick=${() => onPick(value)}>${label}</button>
-      `)}
-    </div>
   `;
 }
 
@@ -73,7 +62,6 @@ export function VideoSettings({
   page, open, onClose, prefs, update, applyRate, loop, setLoop, sleep, setSleep, dims, tracks,
   pipMode, onTogglePip,
 }) {
-  const content = useRef(null);
   // Android Back calls WebView.goBack(). Give the entire settings sheet a single
   // history entry above the viewer (and above full screen, when active).
   useLayoutEffect(() => {
@@ -100,19 +88,18 @@ export function VideoSettings({
     };
   }, []);
 
-  // Keep the focus inside the sheet as the list changes. The player restores focus on close.
-  useLayoutEffect(() => {
-    const sheet = content.current.closest('.sheet');
-    sheet.scrollTop = 0;
-    sheet.focus({ preventScroll: true });
-  }, [page]);
-
-  const sleepLabel = sleep ? new Date(sleep).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : 'Off';
-  const captions = tracks.map((t, i) => [i, t.label || t.language || `Track ${i + 1}`, t.mode === 'showing']);
-  const shownCaptions = captions.find(([, , showing]) => showing);
+  const sleepLabel = sleep ? new Date(sleep.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : 'Off';
+  const captions = tracks.map((t, i) => ({ value: i, label: t.label || t.language || `Track ${i + 1}` }));
+  const shownCaptions = tracks.findIndex((t) => t.mode === 'showing');
+  // A press also closes the sheet. The arrow keys do not, so they can go on.
+  const choices = (className, options, value, choose) => html`
+    <${Choices} className=${className} aria-label=${titles[page]} options=${options} value=${value} onChange=${choose}
+      onPick=${(chosen) => { choose(chosen); onClose(); }} />
+  `;
   return html`
-    <${Sheet} title=${titles[page]} className=${page === 'settings' ? 'video-settings' : 'video-settings subpage'} entry=${false} onClose=${onClose}>
-      <div ref=${content}>
+    <${Sheet} title=${titles[page]} className=${page === 'settings' ? 'video-settings' : 'video-settings subpage'} entry=${false}
+      step=${page === 'settings' ? '' : page} onClose=${onClose}>
+      <div>
         ${page !== 'settings' && html`
           <button type="button" class="btn icon video-settings-close back" aria-label="Back to playback settings"
             onClick=${() => open('settings')}><${Icon} name="back" /></button>
@@ -121,12 +108,12 @@ export function VideoSettings({
           <${Icon} name="close" />
         </button>
         ${page === 'settings' && html`
-          <${Setting} label="Speed" value=${formatSpeed(prefs.speed)} more onClick=${() => open('speed')} />
+          <${Setting} label="Speed" value=${formatSpeed(prefs.speed)} step="speed" onClick=${() => open('speed')} />
           ${tracks.length > 0 && html`
-            <${Setting} label="Captions" value=${shownCaptions ? shownCaptions[1] : 'Off'} more onClick=${() => open('captions')} />
+            <${Setting} label="Captions" value=${captions[shownCaptions]?.label || 'Off'} step="captions" onClick=${() => open('captions')} />
           `}
-          <${Setting} label="Sleep timer" value=${sleepLabel} more onClick=${() => open('sleep')} />
-          <${Setting} label="Double-tap to seek" value=${`${prefs.skip} seconds`} more onClick=${() => open('skip')} />
+          <${Setting} label="Sleep timer" value=${sleepLabel} step="sleep" onClick=${() => open('sleep')} />
+          <${Setting} label="Double-tap to seek" value=${`${prefs.skip} seconds`} step="skip" onClick=${() => open('skip')} />
           <${Setting} label="Loop video" checked=${loop} onClick=${() => setLoop(!loop)} />
           <${Setting} label="Autoplay next video" checked=${prefs.autoplay}
             onClick=${() => {
@@ -134,7 +121,7 @@ export function VideoSettings({
               update({ autoplay: !prefs.autoplay });
             }} />
           ${pipMode && html`<${Setting} className="player-pip-btn" label="Picture in picture" onClick=${onTogglePip} />`}
-          <${Setting} label="Shortcuts" more onClick=${() => open('guide')} />
+          <${Setting} label="Shortcuts" step="guide" onClick=${() => open('guide')} />
           ${dims.width > 0 && html`
             <div class="video-setting video-source">
               <span>Quality</span>
@@ -150,28 +137,20 @@ export function VideoSettings({
               aria-label="Fine playback speed" aria-valuetext=${formatSpeed(prefs.speed)}
               onInput=${(e) => applyRate(Number(e.currentTarget.value))} />
           </div>
-          <div class="player-speed-menu">
-            ${[0.25, ...PLAYBACK_SPEEDS].map((rate) => html`
-              <button type="button" key=${rate} aria-pressed=${String(rate === prefs.speed)}
-                onClick=${() => { applyRate(rate); onClose(); }}>${formatSpeed(rate)}</button>
-            `)}
-          </div>
+          ${choices('player-speed-menu', [0.25, ...PLAYBACK_SPEEDS].map((rate) => ({ value: rate, label: formatSpeed(rate) })), prefs.speed, applyRate)}
         `}
         ${page === 'captions' && html`
-          <${Choices} items=${[[-1, 'Off', !shownCaptions], ...captions]}
-            onPick=${(chosen) => {
-              tracks.forEach((t, i) => { t.mode = i === chosen ? 'showing' : 'disabled'; });
-              onClose();
-            }} />
+          ${choices('video-choices', [{ value: -1, label: 'Off' }, ...captions], shownCaptions, (chosen) => {
+            tracks.forEach((t, i) => { t.mode = i === chosen ? 'showing' : 'disabled'; });
+          })}
         `}
         ${page === 'skip' && html`
-          <${Choices} items=${DOUBLE_TAP_STEPS.map((n) => [n, `${n} seconds`, n === prefs.skip])}
-            onPick=${(n) => { update({ skip: n }); onClose(); }} />
+          ${choices('video-choices', DOUBLE_TAP_STEPS.map((n) => ({ value: n, label: `${n} seconds` })), prefs.skip, (n) => update({ skip: n }))}
         `}
         ${page === 'sleep' && html`
           ${sleep && html`<p class="video-note">Pauses at ${sleepLabel}</p>`}
-          <${Choices} items=${[[0, 'Off', !sleep], ...SLEEP_MINUTES.map((n) => [n, `${n} minutes`, false])]}
-            onPick=${(n) => { setSleep(n ? Date.now() + n * 60000 : null); onClose(); }} />
+          ${choices('video-choices', [{ value: 0, label: 'Off' }, ...SLEEP_MINUTES.map((n) => ({ value: n, label: `${n} minutes` }))], sleep?.minutes || 0,
+            (minutes) => setSleep(minutes ? { minutes, at: Date.now() + minutes * 60000 } : null))}
         `}
         ${page === 'guide' && html`
           <dl class="video-guide">
