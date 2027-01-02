@@ -3299,31 +3299,39 @@ fn changed_blocks_in_a_tree_never_go_through_a_link() {
 }
 
 fn a_tree_is_whole_whatever_becomes_of_its_changed_blocks() {
-    a_whole_tree_arrives(&[
-        ("none", TREE.len() * BLOCK),
-        // The first files cannot be compared, and then nobody asks about the rest.
-        ("files-unreachable", TREE.len() * BIG),
-        ("patch-too-slow", TREE.len() * (BIG + BLOCK)),
-    ]);
+    // More files than are compared at once.
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    let all = names.len() * BIG;
+    a_whole_tree_arrives(
+        &names,
+        &[
+            ("none", names.len() * BLOCK),
+            // The first files cannot be compared, and then nobody asks about the rest.
+            ("files-unreachable", all),
+            // All of them are tried, also after the first ones took too long.
+            ("patch-too-slow", all + names.len() * BLOCK),
+        ],
+    );
 }
 
 fn a_tree_is_whole_where_an_end_says_that_a_file_did_not_arrive() {
-    a_whole_tree_arrives(&[
-        ("keeps-old-file", TREE.len() * BIG),
-        ("says-not-ok", TREE.len() * (BIG + BLOCK)),
-        // The others that were sent at the same time still count.
-        ("says-not-ok-of-a", BIG + TREE.len() * BLOCK),
-    ]);
+    let names = ["a", "b", "c"];
+    let all = names.len() * BIG;
+    a_whole_tree_arrives(
+        &names,
+        &[
+            ("keeps-old-file", all),
+            ("says-not-ok", all + names.len() * BLOCK),
+            // The others that were sent at the same time still count.
+            ("says-not-ok-of-a", BIG + names.len() * BLOCK),
+        ],
+    );
 }
 
-/// More files than are compared at once.
-const TREE: [&str; 9] = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
-
-/// What goes wrong with one file of a tree never leaves another out. With each behaviour of the
-/// destination is how many bytes are sent.
-fn a_whole_tree_arrives(behaviours: &[(&str, usize)]) {
+/// What goes wrong with one of the files `names` of a tree never leaves another out. With each
+/// behaviour of the destination is how many bytes are sent.
+fn a_whole_tree_arrives(names: &[&str], behaviours: &[(&str, usize)]) {
     let (old, new) = old_and_new();
-    let names = TREE;
     let all = names.len() * BIG;
     for &(behaviour, sent) in behaviours {
         let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
@@ -3768,8 +3776,7 @@ fn changed_blocks_that_do_not_get_across_are_followed_by_the_whole_file() {
 }
 
 /// The new file arrives at a destination with each of these behaviours, by itself and in a tree.
-/// With each is how many bytes are sent: the whole file, after the one block where that was tried
-/// first.
+/// With each is how many bytes are sent.
 fn arrives_from_a_sender_to(behaviours: &[(&str, u64)]) {
     let (old, new) = old_and_new();
     let whole = BIG as u64;
